@@ -93,8 +93,8 @@ impl Daemon {
     }
 }
 
-/// This machine's name as people know it ("exon-desk", "Ryan's MacBook
-/// Pro"), for "change this on …" and `hello`.
+/// This machine's name as people know it ("studio-pc", "Studio Mac"),
+/// for "change this on …" and `hello`.
 pub(crate) fn machine_name() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {

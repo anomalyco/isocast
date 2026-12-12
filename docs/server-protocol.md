@@ -193,7 +193,7 @@ recovery attempts and 100 ms backoff, retaining subscribers. Permanent failure
 ends that monitor; it never blocks capture or a recording writer.
 
 Qualification so far: Mac native/VM ladder decoding, concurrent frames plus
-one/three WHEP viewers, unchanged recording timing/zero loss on basebook, and
+one/three WHEP viewers, unchanged recording timing/zero loss on a Mac, and
 injected-device-loss recovery pass. Windows builds pass; the desktop-client
 lane owns fresh Windows runtime and bidirectional five-minute LAN qualification
 with the real app after merge. Linux scaler runtime proof remains deferred;
@@ -331,7 +331,7 @@ loss; they are not a count of raw pre-recovery network loss.
 
 ### Monitor-audio verification, 2026-10-23
 
-On basebook with synthetic flash/beep sources over normal R1, a 14-second
+On a Mac with synthetic flash/beep sources over normal R1, a 14-second
 receive run after the 40 ms/recovery fixes measured Opus **18.69 ms p50 /
 22.50 ms p95** (previously ~214 ms). Actual RTCP SRs mapped 13 decoded
 flash/beep pairs into one capture timeline: **2.43 ms worst absolute skew**,
@@ -362,7 +362,7 @@ LAN jitter and final desktop playout still require their own qualification.
 
 ### Original transport verification, 2026-10-22
 
-Normal R1 pairing on an isolated signed basebook engine: H.264 received and
+Normal R1 pairing on an isolated signed Mac engine: H.264 received and
 independently decoded, Opus decoded, 1 and 3 viewers. Three 720p60 recordings
 totaled **2,177 frames, zero dropped/repeated frames and zero audio dropouts**.
 Revocation and remote-disable closed media in about 59 ms while recording

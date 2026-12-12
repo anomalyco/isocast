@@ -66,7 +66,7 @@ impl Report {
 
 /// How long a stream's slowest recent arrival counts: longer than the
 /// gaps between a Windows client's sound bursts (one every ~10 s on
-/// exon-desk), so the delay keeps covering them in between.
+/// the test PC), so the delay keeps covering them in between.
 const JITTER_WINDOW: f64 = 15.0;
 
 /// One stream's recent transits (arrival here minus sender time): the

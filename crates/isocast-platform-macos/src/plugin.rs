@@ -429,10 +429,10 @@ mod tests {
     #[test]
     fn profiles_quote_paths_and_grant_only_what_is_given() {
         let sandbox = Sandbox {
-            home: "/Users/ryan".into(),
-            readable: vec!["/Users/ryan/Library/Application Support/Isocast/plugins/deck".into()],
+            home: "/Users/alex".into(),
+            readable: vec!["/Users/alex/Library/Application Support/Isocast/plugins/deck".into()],
             writable: vec![
-                "/Users/ryan/Library/Application Support/Isocast/plugins/deck/data".into(),
+                "/Users/alex/Library/Application Support/Isocast/plugins/deck/data".into(),
             ],
             programs: vec!["/opt/homebrew/bin/python3".into()],
             program_folders: vec!["/opt/homebrew/Cellar/python@3.14/3.14.7".into()],
@@ -443,11 +443,11 @@ mod tests {
             not_projects: Vec::new(),
         };
         let profile = sandbox.profile();
-        assert!(profile.contains("(deny file-read* (subpath \"/Users/ryan\"))"));
+        assert!(profile.contains("(deny file-read* (subpath \"/Users/alex\"))"));
         assert!(profile.contains(
-            "(allow file-read-metadata (literal \"/Users/ryan/Library/Application Support/Isocast/plugins\")"
+            "(allow file-read-metadata (literal \"/Users/alex/Library/Application Support/Isocast/plugins\")"
         ));
-        assert!(profile.contains("(literal \"/Users/ryan\")"));
+        assert!(profile.contains("(literal \"/Users/alex\")"));
         assert!(
             profile
                 .contains("(allow network-outbound (literal \"/private/tmp/a \\\"b\\\".sock\"))")

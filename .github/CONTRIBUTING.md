@@ -12,9 +12,8 @@ written with one. Please do.
 - **Use the latest state-of-the-art model, at its highest reasoning
   setting.** Older or smaller models make more mistakes. Agents are very
   good at this work when they're the best available.
-- **Point your agent at [AGENTS.md](../AGENTS.md).** It holds the rules
-  every agent working on Isocast follows: how to build, how to verify, and
-  what never to do.
+- **Point your agent at this guide.** Follow the [project rules](#rules-of-the-project)
+  and [build and check](#build-and-check) instructions below.
 - **The evidence is the agent's job.** Have it run the real commands, take
   the screenshots, read the `ffprobe` output and measure before and after,
   then paste the results into the pull request.
@@ -68,8 +67,6 @@ when that section is empty.
   valid options.
 - **Never lose a recording.** Crash-safe writing, a disk-space check before
   starting, and dropped frames reported, never hidden.
-
-The full rules are in [AGENTS.md](../AGENTS.md).
 
 ## Build and check
 
@@ -150,9 +147,7 @@ closed with a link to it.
 
 - [docs/architecture.md](../docs/architecture.md): how the engine and its
   clients fit together.
-- [PLAN.md](../PLAN.md): the roadmap; the work itself is in GitHub issues.
-- [docs/STATE.md](../docs/STATE.md): current facts, machines and gotchas.
-  Older decisions and measurements are archived in `docs/archive/`.
+- [GitHub issues](https://github.com/anomalyco/isocast/issues): planned and ongoing work.
 
 By contributing, you agree that your contribution is licensed under MIT OR
 Apache-2.0, like the rest of Isocast.

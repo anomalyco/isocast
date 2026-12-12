@@ -416,7 +416,7 @@ measured. And CPU readings on the test Macs drift several points between
 sessions (notes, 2026-10-13), more than some differences below. T.3a
 measures again on Console, with an A/A pass for the noise (section 10).
 
-CPU and memory (isocast-m2-a, four interleaved runs each, median; CPU in
+CPU and memory (base M2, four interleaved runs each, median; CPU in
 % of one core):
 
 | Build | CPU | Peak RSS | Footprint |
@@ -428,7 +428,7 @@ CPU and memory (isocast-m2-a, four interleaved runs each, median; CPU in
 | interpreter, the same two pieces as `.slint` files | 21.2% | 124 MB | 61 MB |
 | whole UI interpreted (Slint live preview) | 24.2% | 357 MB | 298 MB |
 
-Launch, spawn to the first frame with live meters (isocast-m2-b, median
+Launch, spawn to the first frame with live meters (base M2, median
 of 5 warm and 3 cold runs):
 
 | Build | Warm | Cold (after `purge`) |
@@ -441,13 +441,13 @@ of 5 warm and 3 cold runs):
 The theme step takes about 6 ms. Cold launches are mostly paging in the
 binary and system frameworks (2.3–3.2 s before the window exists).
 
-Switching (isocast-m2-a), from `isocast theme X` to the relaunched
+Switching (base M2), from `isocast theme X` to the relaunched
 window's first frame with meters: a median of 483–587 ms per theme over
 24 relaunches while recording and streaming (range 247–595 ms), 457–575
 ms idle. Of that, exec to backend ready is 60–140 ms, the theme 6–16 ms,
 window shown to first frame 130–400 ms.
 
-Binary (stripped) and release build of `isocast-ui` (isocast-m2-b, clean /
+Binary (stripped) and release build of `isocast-ui` (base M2, clean /
 after touching one `.slint` file):
 
 | Build | Size | Clean | After a `.slint` edit |
@@ -1120,7 +1120,7 @@ sources (cameras) stay open across a relaunch that takes under a second.
 
 Verified twice on 2026-10-13:
 
-- **Spike** (isocast-m2-a): a 60.7 s take and a stream to a local server,
+- **Spike** (base M2): a 60.7 s take and a stream to a local server,
   with 24 relaunches across themes. Stream live throughout: 1818 frames
   sent, 0 dropped, 0 audio dropouts, 0 reconnects. Program file
   H.264+AAC, 1817 frames; bars ISO file HEVC+AAC, 3634 frames; both 0
@@ -1725,7 +1725,7 @@ Settings with the first field focused.
 ## 10. Performance budget
 
 What a theme may cost, against Console in the same session on
-isocast-m2-a (base M2), release builds:
+Base M2, release builds:
 
 - **Baseline:** Console after N.5, measured in T.3a, not the spike's
   numbers (2.6).
@@ -1849,9 +1849,8 @@ T starts after A ("other themes" wait for the alpha).
 | T.8 | What waits | Ryan | tabbed docks, workspaces, real windows, code pieces |
 
 How every slice verifies: isolated engines (`ISOCAST_SOCKET` in scratch),
-synthetic sources, offscreen snapshots on Ryan's Mac (no windows), real
-windows only on the test Macs through `scripts/testmac.sh` (isocast-m2-a
-preferred; hold the benchmark lock when measuring), scratch output in
+synthetic sources, offscreen snapshots, real windows only on test Macs
+(hold the benchmark lock when measuring), scratch output in
 `target/scratch/` or the test Mac's scratch folder. Paper values come
 from `get_tokens`, `get_jsx` and `get_computed_styles`.
 
@@ -1887,12 +1886,8 @@ docs/notes.md, on `ui/console` until N.5 merges).
 - **Every built-in theme is re-checked** in each T slice, and in any
   later change to `ui/kit.slint`, `ui/slots/` or a container, so a kit
   change can't silently move a theme that isn't being worked on.
-- **The scripts aren't in git.** `pair.py`, `rules.py` and `ink.py` live
-  in `/Volumes/IsocastBuild/console-foundation/scripts/` and the A/B CPU
-  script in `/Volumes/IsocastBuild/n2-fix/remote/ab.sh`; a fresh session
-  or a test Mac can't run them. AGENTS.md asks for Ryan's approval before
-  adding harnesses, so "Questions for Ryan" asks to commit them under
-  `scripts/`; T.3a waits for that.
+- **The scripts aren't in git.** T.3a waits for `pair.py`, `rules.py`, `ink.py`
+  and the A/B CPU script to be available under `scripts/`.
 
 ### T.1 The setting and the theme kind
 
@@ -1944,7 +1939,7 @@ and View › Theme.
 
 Verify: Console's snapshots identical to the commit before, pixel for
 pixel, at 1280×800 1x and 2x, in every snapshot state; `--a11y` output
-identical. On isocast-m2-a with a window: `isocast theme set console
+identical. On a base M2 with a window: `isocast theme set console
 --reload` relaunches in ≤ 1 s and the window comes back in the same
 place and size (also on a second display where the test Mac has one, and
 full screen); with another app frontmost, a relaunch leaves that app

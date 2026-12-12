@@ -11,7 +11,7 @@ scripts/motion.sh --scenario canvas-corner --variant recording
 scripts/motion.sh --clock lockstep --no-timing   # what CI runs
 scripts/motion.sh --suite scripts/motion/controls.toml   # the harness's own controls
 scripts/motion/compare.py OUT_A OUT_B            # two lockstep runs must be identical
-ISOCAST_TESTMAC=isocast-m2-b scripts/testmac.sh gui 'scripts/motion.sh --window --bin target/release'
+scripts/motion.sh --window --bin target/release
 ```
 
 Results go to `target/scratch/motion/<time>/` (or `--out DIR`):
@@ -219,8 +219,8 @@ bar).
 
 ## Real window (test Macs)
 
-`scripts/motion.sh --window` (scripts/motion/window.py), through
-`scripts/testmac.sh gui`, holding the benchmark lock:
+`scripts/motion.sh --window` (scripts/motion/window.py), in a desktop
+session with the benchmark lock held:
 
 1. a test engine with `scripts/motion/setup.toml` and the app in a window
    (background mode, its own layout file);

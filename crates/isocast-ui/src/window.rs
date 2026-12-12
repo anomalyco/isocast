@@ -750,7 +750,7 @@ fn start_drag_test(app: &AppWindow, seconds: f64, mode: DragMode) {
                         // Right after the release (the next turn of the
                         // event loop, or ISOCAST_DRAG_SELECT_MS): before
                         // isocastd's frame showing the final size (about
-                        // 5 ms later on isocast-m2-b), as a click or key
+                        // 5 ms later on a base M2), as a click or key
                         // right after letting go can be.
                         let delay = std::env::var("ISOCAST_DRAG_SELECT_MS")
                             .ok()

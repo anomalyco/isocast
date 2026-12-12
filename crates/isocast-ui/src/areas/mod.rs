@@ -66,7 +66,7 @@
 //!
 //! Build with your own `CARGO_TARGET_DIR`; snapshot offscreen against an
 //! isolated engine (ISOCAST_SOCKET, ISOCAST_SETUP, ISOCAST_DEV_APP); real
-//! windows only on a test Mac (scripts/testmac.sh). `cargo fmt`, `cargo
+//! windows only on a test Mac. `cargo fmt`, `cargo
 //! clippy --all-targets -- -D warnings` and `cargo test` clean before each
 //! commit.
 

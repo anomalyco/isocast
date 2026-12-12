@@ -44,7 +44,7 @@ for editing while the hardware encoders do a quarter of the program's work:
 isocast plan --patch '{"recording":{"program":{"width":1920,"height":1080}}}'
 ```
 
-On a base M2 (isocast-m2-a, macOS 27.0, 2026-10-13) the synthetic flagship
+On a base M2 (macOS 27.0, 2026-10-13) the synthetic flagship
 (4K60 desktop and 1080p60 camera ISOs, 4K60 program) kept 1044–1054 of
 1440 frames per file in 24 s; with a 1920×1080 program file from the same
 4K canvas, all three files had 1440/1440.
@@ -106,7 +106,7 @@ failure), `start` notes it when nothing was measured and it can't keep
 up, and while recording the engine sends `encoder_overload` once per take
 when files drop because the encoders fell behind.
 
-On a base M2 (isocast-m2-b, 25 s synthetic takes, 2026-10-15): a 4K60 ISO
+On a base M2 (25 s synthetic takes, 2026-10-15): a 4K60 ISO
 plus a 1080p60 program, 0.78 `fits`, dropped nothing; adding a 1080p60
 ISO, 0.93 `no_margin`, dropped nothing; adding a 1080p60 stream, 1.23
 `cannot_keep_up`, dropped half the ISO frames (and `encoder_overload`

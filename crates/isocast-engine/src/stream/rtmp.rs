@@ -1028,11 +1028,11 @@ mod tests {
             vec![a("10.0.0.5:1"), a("[::1]:1"), a("10.0.0.6:1")]
         );
         let unreachable = io::Error::from(io::ErrorKind::HostUnreachable);
-        assert!(blocked_locally(&a("10.0.10.165:1935"), &unreachable));
+        assert!(blocked_locally(&a("10.0.0.2:1935"), &unreachable));
         assert!(blocked_locally(&a("[fe80::1%1]:1935"), &unreachable));
         assert!(!blocked_locally(&a("8.8.8.8:1935"), &unreachable));
         let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
-        assert!(!blocked_locally(&a("10.0.10.165:1935"), &refused));
+        assert!(!blocked_locally(&a("10.0.0.2:1935"), &refused));
         let v6 = |s: &str| s.parse::<std::net::Ipv6Addr>().unwrap().octets();
         let slash64 = v6("ffff:ffff:ffff:ffff::");
         assert!(same_prefix(

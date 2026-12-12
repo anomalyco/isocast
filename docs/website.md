@@ -59,11 +59,8 @@ gets a new folder.
 
 ## Preview
 
-The LaunchAgent `dev.isocast.website` serves the website worktree's
-`website/public/` (`.claude/worktrees/website/website/public`) on
-127.0.0.1:8790, published on the tailnet as https://isocast-site.i.vogel.dev
-(OpenCan). It applies no `_headers` and has no 404 page; those show on the
-deployed site (`curl -sI https://isocast.com/nope`).
+Serve `website/public/` locally for a static preview. Check `_headers` and
+404 handling on the deployed site (`curl -sI https://isocast.com/nope`).
 
 ## A new release
 

@@ -1224,8 +1224,8 @@ mod tests {
     #[test]
     fn local_files_become_file_urls() {
         assert_eq!(
-            file_url(Path::new(r"C:\Users\Ryan Vogel\page #1.html")),
-            "file:///C:/Users/Ryan%20Vogel/page%20%231.html"
+            file_url(Path::new(r"C:\Users\Alex Smith\page #1.html")),
+            "file:///C:/Users/Alex%20Smith/page%20%231.html"
         );
         assert_eq!(
             file_url(Path::new(r"\\server\share\a.html")),

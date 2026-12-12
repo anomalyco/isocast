@@ -12,7 +12,7 @@ Research brief for the Isocast Windows lanes (W.5 onward). Written 2026-10-18.
 - Both clones are in `/private/var/folders/2j/6mslx1715gx8frsyn66sf1sh0000gn/T/opencode/obs-research/`.
 - The UI tree is now `frontend/`, not `UI/obs-app`.
 
-Throughout, "estimate" means an engineering estimate that has not been measured on exon-desk. Every item says how to measure it.
+Throughout, "estimate" means an engineering estimate that has not been measured on the test PC. Every item says how to measure it.
 
 ---
 
@@ -357,7 +357,7 @@ The ranking weighs expected impact on the stated targets: CPU at most half of OB
 
 ### How to compare against OBS (one harness for all 15)
 
-1. Use matched scenes on exon-desk: a 1080p60 and a 4K60 canvas; one WGC window, one display and one camera; the program plus per-source ISOs.
+1. Use matched scenes on the test PC: a 1080p60 and a 4K60 canvas; one WGC window, one display and one camera; the program plus per-source ISOs.
 2. Configure OBS to match: portable/isolated profile, same codec, preset and bitrate, `hybrid_mp4`, and Source Record for the ISOs. Run it once elevated and once not, because GPU priority only works elevated.
 3. Warm up for 30 s, then measure for 60 s steady state.
 4. CPU: process CPU time delta from `GetProcessTimes`, or `typeperf "\Process(isocastd)\% Processor Time"`.
@@ -657,7 +657,7 @@ Measure with spans: process start → engine ready → first preview frame → r
 
 ### 9. Open questions and assumptions (no action needed from Ryan)
 
-- The RTX 5070's NVENC clock affects per-engine fps. Calibrate with a short encode run on exon-desk instead of trusting the 5090-class table.
+- The RTX 5070's NVENC clock affects per-engine fps. Calibrate with a short encode run on the test PC instead of trusting the 5090-class table.
 - Whether NVIDIA's D3D12 NVENC path supports the async-event model or only fence plus `SetEventOnCompletion` completion. Spike it; either way the completion thread waits on events, not by spinning.
 - NVENC RGB-input colour handling (matrix and range) on Blackwell. Validate it against our shader conversion with a test pattern before using it for ISOs.
-- The exact OBS CPU breakdown on exon-desk. Capture one WPR trace of OBS (isolated profile) with 1080p60 and with 4K60 + Source Record before claiming per-item savings. Expect the busy-wait, the keyed-mutex/copy path and the serialised encode thread to show up near the top.
+- The exact OBS CPU breakdown on the test PC. Capture one WPR trace of OBS (isolated profile) with 1080p60 and with 4K60 + Source Record before claiming per-item savings. Expect the busy-wait, the keyed-mutex/copy path and the serialised encode thread to show up near the top.

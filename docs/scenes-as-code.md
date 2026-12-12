@@ -179,7 +179,7 @@ S.3's to tackle (see "Fit with P and S").
 
 ## Performance budget
 
-Measured on the slowest Mac we support (base M2: isocast-m2-a/-b),
+Measured on the slowest Mac we support (base M2),
 release builds, a 1080p60 canvas unless noted, isolated engines, holding
 the benchmark lock. The reference scene ("scenes" benchmark): 2 live
 sources, 40 items of which 10 are text, 10 animated properties, one item
@@ -202,7 +202,7 @@ filter, and a chat component fed 20 messages a second.
 | Content textures | ≤ 256 MB by default, least recently shown off-air content dropped first | GPU memory | `engine.scenes.content_mb` |
 
 The gate for every slice besides its own numbers: the flagship benchmark
-(`scripts/bench.py`, flagship and flagship-1080) on isocast-m2-a, main
+(`scripts/bench.py`, flagship and flagship-1080) on a base M2, main
 against the branch, 3 runs each: no more dropped frames and no more
 daemon CPU than main.
 
@@ -1559,7 +1559,7 @@ Verify: today's snapshot checks give the same numbers (3.2's 7 pixel
 checks, 4.1's 10, 4.8's nested values, 4.12a's 140,000-pixel fit model,
 4.12c's 28 blend pixels) and a fixed scene with every item feature
 snapshots with max difference 0 against main; 4.12d's show/hide timings
-unchanged; on isocast-m2-a, compositor CPU per tick on the flagship and a
+unchanged; on a base M2, compositor CPU per tick on the flagship and a
 40-item static scene before and after (target: half or less), 0 dropped
 frames; a static scene records 60 fps with `reused` ≈ ticks after the
 first frame and identical frames (`ffmpeg -f framemd5`); allocations per
@@ -1578,7 +1578,7 @@ with `fit = "contain"`; Ryan's facecam placed with `right`/`bottom`
 matches its `rect` version pixel for pixel. `get --resolved` agrees within
 0.5 px. `examples/recording.toml` and a copy of Ryan's setup round-trip
 byte for byte. A generated 1,000-item flex scene resolves in ≤ 1 ms on
-isocast-m2-a; 100 live applies of layout changes at 30 a second: 0 missed
+a base M2; 100 live applies of layout changes at 30 a second: 0 missed
 program frames.
 
 ### 5.5a Data store, content items, bound text
@@ -1617,7 +1617,7 @@ properties stays within 0.2 µs per property; existing transitions record
 the same frames.
 
 Built 2026-10-13 (PLAN log, 5.2a; numbers in docs/archive/2026-10-22/notes.md, Benchmarks).
-Every check passed on isocast-m2-a; each animated property costs 0.04–0.06
+Every check passed on a base M2; each animated property costs 0.04–0.06
 µs with the clocks up (0.24 µs at 100 properties, where a fixed ~20 µs a
 tick once anything animates dominates) and ~0.44 µs at rest, where the
 whole tick runs ~8× slower. The "As built" notes under "Evaluation" say where it

@@ -282,8 +282,7 @@ portals and replace the environment secrets when necessary.
 
 ### 4a. The virtual camera's two provisioning profiles
 
-Make them as the guide in `~/dev/isocast-status/guides/virtual-camera-profiles.html`
-says (Developer ID profiles, Distribution → Developer ID), choosing **the
+Create both profiles under Distribution → Developer ID. Choose **the
 Developer ID Application certificate releases are signed with**, not the
 newest one in the account. Identify it by serial number from a signed
 release (the portal lists certificates by expiry date and serial):
@@ -513,9 +512,8 @@ an Apple ID app-specific password. Rotate it once the hosted run works:
      version's new features are added, and anything still unreleased sits
      under "coming";
    - the screenshots show this version's app: retake any that changed (new
-     buttons, dialogs, layout) from the release build, always through
-     `scripts/snapshot.sh` or `scripts/screenshots/take.sh`, never against
-     Ryan's own engine;
+     buttons, dialogs, layout) from the release build with `scripts/snapshot.sh` against an isolated
+     engine;
    - the Isocast vs OBS table, FAQ, requirements and benchmark numbers are
      still true; every image link resolves and has alt text.
    Commit it as `README: <version>` (or "README checked for <version>, no

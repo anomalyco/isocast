@@ -55,11 +55,8 @@ machine → zero copy; otherwise → encoded streams. Callers of
 
 ## Decisions
 
-Made by the delegator on 2026-10-22, then revised the same night after an
-independent design review
-(`/Volumes/IsocastBuild/delegator/scratch/remote-engines-REVIEW.md`) and
-prior-art research (Sunshine/Moonlight, Syncthing, HomeKit, Matter, NDI,
-rustls; `/Volumes/IsocastBuild/delegator/scratch/remote-research.md`).
+Revised on 2026-10-22 after an independent design review and research
+into Sunshine/Moonlight, Syncthing, HomeKit, Matter, NDI and rustls.
 
 Ryan confirmed on 2026-10-22: the standalone default and the two switches,
 local network only, several clients with full control, control only,
@@ -103,7 +100,7 @@ itself, a window per engine, and agents allowed. He can overrule the rest.
    - "Full control" means the show, not the machine (decision 4).
 4. **Machine control stays on the machine.** The engine refuses
    these from any network caller with `NOT_PERMITTED` and "change this on
-   exon-desk":
+   studio-pc":
    - `remote_*` changes (pair, unpair, revoke, enable, disable);
    - `websocket_enable`, `websocket_disable`;
    - `plugin_add`, `plugin_remove`, `plugin_set_enabled`;
@@ -118,7 +115,7 @@ itself, a window per engine, and agents allowed. He can overrule the rest.
    the same controls.
 5. **One window = one engine.**
    - With "Control other computers" on, the engine picker lives in the
-     title area ("This Mac", "exon-desk", "Add engine…").
+     title area ("This Mac", "studio-pc", "Add engine…").
    - The window title always names the engine it controls.
    - Opening another engine opens a new window. The first window stays on
      this machine's engine, so both are visible side by side.
@@ -393,10 +390,8 @@ itself, a window per engine, and agents allowed. He can overrule the rest.
 
 ## The work
 
-Each milestone is done only when its "done when" passes on real machines:
-basebook (Mac engine) ↔ exon-desk (Windows engine), with exonbook as an
-SSH-run Mac client. R1 adds a loopback mode, so most work can also be
-checked on one machine and in CI.
+Verify each milestone with a Mac and a Windows PC, testing each as both
+engine and client. R1 adds a loopback mode for single-machine checks and CI.
 
 ### R1. Foundation: the CLI drives an engine on another machine
 
@@ -441,9 +436,9 @@ Tier 1.
     permission belongs to Isocast.
 
 **Done when:**
-- the Mac CLI pairs with exon-desk and runs `status`, `devices` and a 30 s
+- the Mac CLI pairs with the Windows engine and runs `status`, `devices` and a 30 s
   recording with start and stop, and the Windows CLI does the same against
-  basebook;
+  the Mac engine;
 - pulling the network mid-recording leaves the file whole, the client says
   "Reconnecting…" within 10 s and then shows the true state;
 - a revoked client is cut off at once and can't reconnect;
@@ -467,7 +462,7 @@ Tier 1.
   recording.
 - **Wording by the engine's OS** (decision 22).
 - **Permissions are the engine machine's:** the app shows their status and
-  "Grant on exon-desk", and the engine machine shows its own prompt.
+  "Grant on studio-pc", and the engine machine shows its own prompt.
 - **App-side file reads move to methods:** waveforms (`waves.rs`),
   thumbnails, setup import and export.
 - **Engine file pickers** (`files_roots`, `files_list`):
@@ -475,7 +470,7 @@ Tier 1.
   - every path is checked to stay inside a root after resolving symlinks;
   - hidden entries are skipped;
   - listing only, never file contents;
-  - "Show in Finder" becomes "Show on exon-desk".
+  - "Show in Finder" becomes "Show on studio-pc".
 - **Projector ownership** (decision 24).
 - **Live program video (required, Ryan 2026-10-22):** a remote window shows
   the program moving, even at low quality.
@@ -580,7 +575,7 @@ while the engine machine's own hotkeys keep working.
     installing;
   - the app updates itself when it's the older side.
 
-**Done when** exon-desk boots, logs in and is reachable from the Mac app
+**Done when** the Windows PC boots, logs in and is reachable from the Mac app
 with no app open there, and a version mismatch is resolved from the Mac.
 
 ### R7. Hardening
@@ -627,14 +622,6 @@ frame, and fuzzing finds nothing.
 
 ## Verification hosts
 
-- **Mac ↔ Windows:**
-  - basebook (Ryan's Mac, 10.0.10.26) is the Mac engine. It runs the signed
-    dev engine, which already has LAN access; heavy builds run elsewhere.
-  - exon-desk (10.0.10.149) is the Windows engine. TCP 47470 is open on
-    any profile, from LocalSubnet and Tailscale (100.64/10).
-  - exonbook (10.0.10.165) is the SSH-run Mac client only; its firewall
-    would prompt for an engine.
-- **Same-OS pairs and CI:** the loopback mode; exon-desk ↔ the
-  `isocast-pkg` VM.
-- **Real runs are the default.** Any new harness or test files go to
-  "Questions for Ryan" first (AGENTS.md).
+- **Mac ↔ Windows:** use an isolated engine on each test machine. Allow
+  inbound TCP 47470 on the test network and check both directions.
+- **Same-OS pairs and CI:** use loopback mode or a separate VM.

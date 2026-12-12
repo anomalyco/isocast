@@ -184,7 +184,7 @@ pub struct Projector {
     /// computer opened it; none for this machine's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    /// That client's name ("basebook"), for people.
+    /// That client's name ("edit-mac"), for people.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_name: Option<String>,
 }

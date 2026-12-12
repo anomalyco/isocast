@@ -1,5 +1,5 @@
 // A temporary HiDPI display for the screenshots, for test Macs whose own
-// screen is too small for the app window (isocast-m2-b: 960x720 points at
+// screen is too small for the app window (for example, 960x720 points at
 // 2x). It lasts as long as this process:
 //
 //   clang -fobjc-arc -framework Foundation -framework CoreGraphics \

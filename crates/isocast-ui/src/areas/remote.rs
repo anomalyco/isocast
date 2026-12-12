@@ -620,7 +620,7 @@ impl Area for Remote {
             "remote-window" => {
                 self.remote_window.set(true);
                 area.set_remote_window(true);
-                area.set_engine_name(if arg.is_empty() { "exon-desk" } else { arg }.into());
+                area.set_engine_name(if arg.is_empty() { "studio-pc" } else { arg }.into());
                 self.sample(app);
             }
             "remote-pairing" => {
@@ -628,8 +628,8 @@ impl Area for Remote {
                 let mut pairing = self.pairing.borrow_mut();
                 *pairing = Pairing {
                     step: if arg.is_empty() { "address" } else { arg }.into(),
-                    address: "exon-desk.local".into(),
-                    name: "exon-desk".into(),
+                    address: "studio-pc.local".into(),
+                    name: "studio-pc".into(),
                     ..Pairing::default()
                 };
                 match arg {
@@ -642,7 +642,7 @@ impl Area for Remote {
                         pairing.step = "code".into();
                         pairing.error = pair_error(
                             "pairing confirmation failed; open a new window locally",
-                            "exon-desk",
+                            "studio-pc",
                         );
                     }
                     _ => {}
@@ -661,23 +661,23 @@ impl Area for Remote {
                 *self.browser.borrow_mut() = Some(Browser {
                     desktop_fallback: false,
                     roots: vec![
-                        (r"C:\Users\Ryan\Videos".into(), "Videos".into()),
-                        (r"C:\Users\Ryan\Pictures".into(), "Pictures".into()),
-                        (r"C:\Users\Ryan\Desktop".into(), "Desktop".into()),
+                        (r"C:\Users\Alex\Videos".into(), "Videos".into()),
+                        (r"C:\Users\Alex\Pictures".into(), "Pictures".into()),
+                        (r"C:\Users\Alex\Desktop".into(), "Desktop".into()),
                     ],
-                    path: r"C:\Users\Ryan\Videos".into(),
+                    path: r"C:\Users\Alex\Videos".into(),
                     parent: None,
                     entries: entries
                         .iter()
                         .map(|(name, folder, detail)| RemoteFileRow {
                             name: (*name).into(),
-                            path: format!(r"C:\Users\Ryan\Videos\{name}").into(),
+                            path: format!(r"C:\Users\Alex\Videos\{name}").into(),
                             folder: *folder,
                             detail: (*detail).into(),
                         })
                         .collect(),
-                    selected: r"C:\Users\Ryan\Videos\intro.mov".into(),
-                    home: r"C:\Users\Ryan".into(),
+                    selected: r"C:\Users\Alex\Videos\intro.mov".into(),
+                    home: r"C:\Users\Alex".into(),
                     folders: false,
                     show_only: false,
                     extensions: Vec::new(),
@@ -685,7 +685,7 @@ impl Area for Remote {
                     busy: false,
                     done: None,
                 });
-                area.set_engine_name("exon-desk".into());
+                area.set_engine_name("studio-pc".into());
                 area.set_browser_title("Choose a Video".into());
                 area.set_browser_prompt("Choose".into());
                 self.show_browser(app);
@@ -743,7 +743,7 @@ impl Remote {
                 .is_some_and(|(_, name)| name == by)
     }
 
-    /// "exon-desk" (the engine's own name once `hello` said it).
+    /// "studio-pc" (the engine's own name once `hello` said it).
     fn engine_name(&self, app: &Rc<App>) -> String {
         app.window()
             .map(|w| w.global::<RemoteArea>().get_engine_name().to_string())
@@ -1721,7 +1721,7 @@ impl Remote {
             running: true,
             identity: Some(isocast_protocol::remote::RemoteIdentity {
                 id: "6f1c0a93d2e84b7f5a0c9e13b4d27f86a1e09c5d3b7f2e48c6a1d90b3e5f7a24".into(),
-                name: "basebook".into(),
+                name: "edit-mac".into(),
                 spki: String::new(),
             }),
             address: Some("0.0.0.0:47470".into()),
@@ -1740,8 +1740,8 @@ impl Remote {
             connections: Some(connections),
         };
         *self.clients.borrow_mut() = vec![
-            peer("a1", "exon-desk", 3, Some(now)),
-            peer("b2", "exonbook", 0, Some(now - 1800)),
+            peer("a1", "studio-pc", 3, Some(now)),
+            peer("b2", "laptop", 0, Some(now - 1800)),
         ];
         let home = isocast_protocol::api::home_folder();
         let root = |path: &str, why: &str, read_only: bool| isocast_protocol::roots::FolderRoot {
@@ -1766,8 +1766,8 @@ impl Remote {
             custom: false,
         });
         *self.paired.borrow_mut() = vec![RemotePeer {
-            address: Some("tls://10.0.10.149:47470".into()),
-            ..peer("c3", "exon-desk", 0, None)
+            address: Some("tls://192.168.1.20:47470".into()),
+            ..peer("c3", "studio-pc", 0, None)
         }];
         self.show(app);
     }
@@ -1963,7 +1963,7 @@ mod engine_path {
         c == '/' || c == '\\'
     }
 
-    /// The last part ("Videos" of `C:\Users\Ryan\Videos`), or the whole
+    /// The last part ("Videos" of `C:\Users\Alex\Videos`), or the whole
     /// path for a root (`C:\`, `/`).
     pub fn name(path: &str) -> &str {
         let trimmed = path.trim_end_matches(separator);
@@ -2020,24 +2020,24 @@ mod engine_path {
 
         #[test]
         fn windows_paths_from_a_mac_and_back() {
-            assert_eq!(name(r"C:\Users\Ryan\Videos"), "Videos");
-            assert_eq!(name(r"C:\Users\Ryan\Videos\"), "Videos");
+            assert_eq!(name(r"C:\Users\Alex\Videos"), "Videos");
+            assert_eq!(name(r"C:\Users\Alex\Videos\"), "Videos");
             assert_eq!(name(r"C:\"), r"C:\");
-            assert_eq!(name("/Users/ryan/Movies"), "Movies");
+            assert_eq!(name("/Users/alex/Movies"), "Movies");
             assert_eq!(name("/"), "/");
-            assert_eq!(parent(r"C:\Users\Ryan\a.mov"), Some(r"C:\Users\Ryan"));
+            assert_eq!(parent(r"C:\Users\Alex\a.mov"), Some(r"C:\Users\Alex"));
             assert_eq!(parent(r"C:\Videos"), Some(r"C:\"));
             assert_eq!(parent("/Users"), Some("/"));
             assert_eq!(parent("a.mov"), None);
-            assert!(within(r"C:\Users\Ryan\Videos\a.mov", r"c:\users\ryan\"));
-            assert!(!within(r"C:\Users\Ryanne", r"C:\Users\Ryan"));
-            assert!(within("/Users/ryan", "/Users/ryan"));
-            assert!(!within("/Users/Ryan/x", "/Users/ryan"));
+            assert!(within(r"C:\Users\Alex\Videos\a.mov", r"c:\users\alex\"));
+            assert!(!within(r"C:\Users\Alexis", r"C:\Users\Alex"));
+            assert!(within("/Users/alex", "/Users/alex"));
+            assert!(!within("/Users/Alex/x", "/Users/alex"));
             assert_eq!(
-                abbreviate(r"C:\Users\Ryan\Videos", r"C:\Users\Ryan"),
+                abbreviate(r"C:\Users\Alex\Videos", r"C:\Users\Alex"),
                 r"~\Videos"
             );
-            assert_eq!(abbreviate("/tmp/x", "/Users/ryan"), "/tmp/x");
+            assert_eq!(abbreviate("/tmp/x", "/Users/alex"), "/tmp/x");
             assert_eq!(abbreviate("/tmp/x", ""), "/tmp/x");
         }
     }
@@ -2071,7 +2071,7 @@ pub fn reveal(app: &Rc<App>, path: &str) {
     app.remote.list(app, &folder, Some(path.to_string()));
 }
 
-/// The words for "Show in Finder" on `app`'s window: "Show on exon-desk"
+/// The words for "Show in Finder" on `app`'s window: "Show on studio-pc"
 /// for another computer's engine.
 pub fn reveal_label(app: &App) -> String {
     if is_remote(app) {
@@ -2092,12 +2092,13 @@ mod tests {
     #[test]
     fn local_addresses_are_private_link_local_loopback_and_tailscale() {
         for ip in [
-            "10.0.10.26",
+            "10.0.0.1",
             "192.168.1.4",
             "172.16.0.1",
             "169.254.3.3",
             "127.0.0.1",
-            "100.78.27.26",
+            "100.64.0.0", // RFC 6598 shared address space, first and last addresses
+            "100.127.255.255",
             "::1",
             "fd00::1",
             "fe80::1",
@@ -2112,9 +2113,9 @@ mod tests {
 
     #[test]
     fn hosts_without_scheme_or_port() {
-        assert_eq!(host_of("tls://10.0.10.149:47470"), "10.0.10.149");
-        assert_eq!(host_of(" exon-desk.local "), "exon-desk.local");
-        assert_eq!(host_of("exon-desk.local:47470"), "exon-desk.local");
+        assert_eq!(host_of("tls://192.168.1.20:47470"), "192.168.1.20");
+        assert_eq!(host_of(" studio-pc.local "), "studio-pc.local");
+        assert_eq!(host_of("studio-pc.local:47470"), "studio-pc.local");
         assert_eq!(host_of("[fe80::1]:47470"), "fe80::1");
         assert_eq!(host_of("fe80::1"), "fe80::1");
         assert_eq!(host_of("[fd00::2]"), "fd00::2");
@@ -2122,15 +2123,15 @@ mod tests {
 
     #[test]
     fn literal_and_dot_local_addresses_need_no_lookup() {
-        assert!(address_is_local("exon-desk.local"));
-        assert!(address_is_local("tls://10.0.10.149:47470"));
+        assert!(address_is_local("studio-pc.local"));
+        assert!(address_is_local("tls://192.168.1.20:47470"));
         assert!(!address_is_local("8.8.8.8:47470"));
     }
 
     #[test]
     fn pairing_errors_say_what_to_do() {
-        let wrong = pair_error("pairing confirmation failed", "exon-desk");
-        assert!(wrong.contains("didn't match") && wrong.contains("exon-desk"));
+        let wrong = pair_error("pairing confirmation failed", "studio-pc");
+        assert!(wrong.contains("didn't match") && wrong.contains("studio-pc"));
         assert!(pair_error("the code expired", "x").contains("expired"));
         assert!(pair_error("timed out waiting", "x").contains("expired"));
         assert!(pair_error("expected six digits", "x").contains("6 digits"));

@@ -36,7 +36,7 @@ names the first wrong picture, expected vs actual, with a contact sheet.
   --quick      the lanes' suite while they work (about 2-3 min on the VM)
   --full       every scenario (the default), before a merge
   --selftest   the fixture and decoder alone, through every encoder ffmpeg
-               has here; runs on any OS (Windows: scripts/oracle-windows.sh)
+               has here; runs on any OS
   --pattern-oracle MOVIE --fps N
                a file of the engine's test pattern, frame by frame (any OS)
 It is strict, unconditionally: any mismatch fails with a contact sheet.
@@ -57,7 +57,7 @@ markers): strict at --windows-profile 180p30 for 18 s in hosted CI, 60 s from
 Windows compiler CI: win_program_cut checks a five-second program recording
 with a hard cut at 180p30: exact source and frame IDs, zero drops or repeats.
 The full five-output win_record and cut/fade/slide win_scenes remain separate
-qualification runs on aws-win and exon-desk, not hosted WARP capacity claims.
+qualification runs on Windows VMs and GPU hardware, not hosted WARP capacity claims.
 
 Linux capture: --only linux_capture records the real capture paths (the
 ScreenCast portal over PipeWire, PipeWire desktop audio, a microphone and a
@@ -5026,7 +5026,7 @@ def scenario_win_take_device_recovery(e, cfg, evidence):
                         if not all(sources.get(id,{}).get('state')=='running' for id in ('bars2','still','label')): return None
                         web=sources.get('web',{})
                         if web.get('state')=='running': return 'running'
-                        # aws-win's SSH service has no composition desktop. Exercise the
+                        # The Windows VM’s SSH service has no composition desktop. Exercise the
                         # real configured browser's refusal there; hosted CI must render.
                         if (e.env.get('ISOCAST_TEST_SERVICE_WEBVIEW')=='1' and snapshot['windows_gpu']['session_type']=='service'
                                 and web.get('state')=='failed' and 'Compositor: Access is denied. (0x80070005)' in web.get('error','')):
@@ -6673,26 +6673,26 @@ function tone() {
     # using `browser_sync_check` (`1/fps + 2 ms` per-pulse bound for ~60 Hz rAF
     # adjacent-slot quantization + `|median| <= 0.5/fps` across `26/27 s`
     # phase-stepped pulses so any constant shift >= half a frame fails):
-    # - strict (`lost=None`, zero drops, median gate) on test Macs and Windows GPU hardware (`exon-desk`);
+    # - strict (`lost=None`, zero drops, median gate) on test Macs and Windows GPU hardware;
     # - sequence-barcode hold-accounted `1/fps + 1/60 + 2 ms` (`52 ms` at 30 fps)
     #   per-pulse bound (no median gate) on hosted Linux, where two free-running
     #   30 Hz timers (`isocast-browser`'s `glib::timeout` snapshot loop and
     #   `isocastd`'s `IsoRunner`) plus 60 Hz `rAF` span `1/30 + 1/60 = 50 ms` on
     #   software Broadway/llvmpipe while still catching any >= 2-frame (66.7 ms) shift;
     # - skipped on hosted macOS VMs (no CoreAudio hardware, #203) and on
-    #   software-WARP Windows VMs (`windows-latest` and `aws-win`, which have no
+    #   software-WARP Windows VMs (`windows-latest` and cloud VMs, which have no
     #   GPU and no audio output device so `baseLatency + outputLatency == 0 ms`
     #   against 32–66 ms CPU Chromium + WARP DWM composition; `win_browser` stays
-    #   strict there, and `exon-desk` runs Take 3 strictly).
+    #   strict there, and the GPU test PC runs Take 3 strictly).
     hosted_av = bool(loss_limit(evidence))
     if hosted_av and sys.platform == "darwin":
         evidence["av_sync"] = {
-            "skipped": "hosted macOS VMs lack CoreAudio hardware so WebKit's dummy AudioWorklet timer stalls under rAF + software snapshots (#203); strict on test Macs and exon-desk, hold-accounted on hosted Linux",
+            "skipped": "hosted macOS VMs lack CoreAudio hardware so WebKit's dummy AudioWorklet timer stalls under rAF + software snapshots (#203); strict on test Macs and Windows GPU hardware, hold-accounted on hosted Linux",
         }
         return
     if WINDOWS and software_graphics(e, cfg):
         evidence["av_sync"] = {
-            "skipped": "Windows software WARP VMs (windows-latest, aws-win) have no GPU and no audio output device (0 ms WASAPI compensation vs 32–66 ms CPU WARP DWM composition); win_browser stays strict here and exon-desk runs Take 3 strictly",
+            "skipped": "Windows software WARP VMs (windows-latest, cloud VMs) have no GPU and no audio output device (0 ms WASAPI compensation vs 32–66 ms CPU WARP DWM composition); win_browser stays strict here and the GPU test PC runs Take 3 strictly",
         }
         return
     hold_accounted = hosted_av
@@ -8441,7 +8441,7 @@ def main():
         require(args.timeout > 0, "--timeout must be positive")
         scratch.mkdir(parents=True, exist_ok=True)
         with open(scratch / ".bench.lock", "a") as lock:
-            if fcntl:  # on Windows the runner holds exon-desk's gpu.lock
+            if fcntl:  # on Windows the runner holds the GPU lock
                 print("e2e: waiting for benchmark lock", file=sys.stderr)
                 fcntl.flock(lock, fcntl.LOCK_EX)
             if args.capabilities_from:
