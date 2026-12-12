@@ -7,12 +7,8 @@
         [--seconds 20] [--powermetrics-log FILE] [--detach]
     scripts/obs-bench.py --work ... --summary     # the table from results.jsonl
 
-OBS needs the desktop session, so on a test Mac run it through the bridge;
---detach returns at once and logs to <work>/log-<time>.txt, so a long run
-doesn't hold the bridge (other agents' jobs) for its whole length:
-
-    scripts/testmac.sh run 'cargo build --release -p isocast-daemon -p isocast-cli'
-    scripts/testmac.sh gui 'python3 scripts/obs-bench.py --work "$ISOCAST_SCRATCH/obs-bench" --detach'
+Run OBS in a desktop session. --detach returns at once and logs to
+<work>/log-<time>.txt.
 
 Every scenario is the same scene in both apps, from scripts/bench.py's
 synthetic sources (no devices, so no privacy prompts): a looping 4K60

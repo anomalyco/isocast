@@ -69,7 +69,7 @@ const IGNORE_FORGOTTEN: Duration = Duration::from_secs(300);
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Browse answers this long after the browse started came from the
 /// network, not the cache (which answers at once: within milliseconds on
-/// exon-desk, the network after about a second).
+/// the test PC, the network after about a second).
 const HEARD_AFTER: Duration = Duration::from_millis(300);
 /// Resolves running at once.
 const MAX_RESOLVING: usize = 4;
@@ -1277,8 +1277,8 @@ mod tests {
     #[test]
     fn instance_names_come_from_full_service_names() {
         assert_eq!(
-            instance_of("exon-desk._isocast._tcp.local").as_deref(),
-            Some("exon-desk")
+            instance_of("studio-pc._isocast._tcp.local").as_deref(),
+            Some("studio-pc")
         );
         assert_eq!(
             instance_of("A.b._ISOCAST._TCP.LOCAL.").as_deref(),

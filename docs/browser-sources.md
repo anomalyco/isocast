@@ -143,14 +143,14 @@ across `<video>` MP4 playback and WebAudio (`raw currentTime` vs
      two Mac hosts and both `48 kHz` and `44.1 kHz` AAC MP4s showed that
      `MTAudioProcessingTap`'s pre-roll depends on the system `WebKit.framework`
      version (and is independent of media sample rate):
-     - **`isocast-m2-b` (`Mac14,3` Apple M2, `macOS 26.7` `25G229`, WebKit
+     - **Apple M2 (`Mac14,3`, `macOS 26.7` `25G229`, WebKit
        `21624` / `21624.5.1.11.3`):** `MTAudioProcessingTap` delivers decoded
        PCM **`+99 ms`** ahead of `video.currentTime` (`48 kHz`).
-     - **`isocast-m2-a` (`Mac14,3` Apple M2, `macOS 27.0` `26A428`, WebKit
+     - **Apple M2 (`Mac14,3`, `macOS 27.0` `26A428`, WebKit
        `22625` / `22625.1.29.11.27`):** `MTAudioProcessingTap` delivers decoded
        PCM **`+14.48 ms`** (`48 kHz`, `[14.33 .. 14.65 ms]`) and **`+13.60 ms`**
        (`44.1 kHz`, `[13.41 .. 13.71 ms]`) ahead of `video.currentTime` (with a
-       fixed `100 ms` `DelayNode`, `m2-a` landed `+73.66 ms` / `+78.25 ms` late).
+       fixed `100 ms` `DelayNode`, the macOS 27.0 run landed `+73.66 ms` / `+78.25 ms` late).
      - Because `WKWebView` freezes `navigator.userAgent` (`Mac OS X 10_15_7 ...
        AppleWebKit/605.1.15`), `isocast-platform-macos` reads `WebKit.framework`'s
        `CFBundleShortVersionString` once per process (`window.__isocastAppleWebKitVersion`)
@@ -178,7 +178,7 @@ across `<video>` MP4 playback and WebAudio (`raw currentTime` vs
      composition has `~66.7 ms` visual pipeline latency, matching WASAPI's
      `10 + 40 = 50.0 ms` `baseLatency + outputLatency` (`55 ms` cap). Pages
      keying `rAF` to `ctx.currentTime` align at **`-16.15 ms`** (`-17.40 ms`
-     over 60 s; `-12.19 ms` Take 3 median on `exon-desk`). Pages on Chromium
+     over 60 s; `-12.19 ms` Take 3 median on the Windows test PC). Pages on Chromium
      that additionally delay their own `rAF` draw
      by `ctx.getOutputTimestamp()` (`53.5 ms` behind `currentTime`) draw
      `~70–83 ms` after the audio render time (`-82.81 ms`), matching what a
@@ -196,11 +196,11 @@ across `<video>` MP4 playback and WebAudio (`raw currentTime` vs
 
 | Platform & default output | `base + output` | `<video>` MP4 | WebAudio (`currentTime` / `rAF`) | WebAudio (`getOutputTimestamp` / `rAF`) |
 |---|---:|---:|---:|---:|
-| macOS 26.7 M2 (`m2-b`, WebKit `21624`) — built-in speakers | `2.7 + 10.0 = 12.7 ms` | **`-2.19 ms` / `-11.08 ms`** 48 kHz (`+0.03 ms` mean), **`-2.17 ms`** 44.1 kHz (`100 ms` delay; `-114.3 ms` without) | **`-28.77 ms`** 60 s / **`+7.85 ms`** 16 s (was `-44.52 ms`) | **`-25.48 ms`** |
-| macOS 26.7 M2 (`m2-b`, WebKit `21624`) — virtual 90 ms output | `2.7 + 90.0 = 92.7 ms` | **`-15.7 ms`** (`-115.7 ms` no-delay; `-208.4 ms` uncomp) | **`-3.46 ms`** (unscoped `+65.60 ms`) | **`-3.46 ms`** |
-| macOS 26.7 M2 (`m2-b`, WebKit `21624`) — virtual 200 ms output | `2.7 + 200.0 = 202.7 ms` | **`+2.2 ms`** (`-180.5 ms` 120 ms cap/no-delay; `-300.5 ms` uncomp) | **`<= +26 ms`** (120 ms cap `+98.44 ms`) | **`<= +26 ms`** |
-| macOS 27.0 M2 (`m2-a`, WebKit `22625`) — built-in speakers | `2.7 + 10.0 = 12.7 ms` | **`-11.03 ms`** 48 kHz (`+10.98 ms` 1 Hz) / **`-4.93 ms`** 44.1 kHz (`-14.90 ms` 1 Hz) (`15 ms` delay; was `+73.66` / `+78.25 ms` at `100 ms`) | **`+5.6 ms`** 10-run Take 3 median (`[+3.31 .. +14.27 ms]`, `10/10` PASS) | — |
-| Windows RTX 5070 (`exon-desk`) — USB WASAPI | `10.0 + 40.0 = 50.0 ms` | **`-7.81 ms`** (`+54.29 ms` with `outputLatency`) | **`-16.15 ms`** 16 s / **`-17.40 ms`** 60 s (was `-87.73 ms`) | `-82.81 ms` (page-delayed draw + 67 ms DWM) |
+| macOS 26.7 M2 (WebKit `21624`) — built-in speakers | `2.7 + 10.0 = 12.7 ms` | **`-2.19 ms` / `-11.08 ms`** 48 kHz (`+0.03 ms` mean), **`-2.17 ms`** 44.1 kHz (`100 ms` delay; `-114.3 ms` without) | **`-28.77 ms`** 60 s / **`+7.85 ms`** 16 s (was `-44.52 ms`) | **`-25.48 ms`** |
+| macOS 26.7 M2 (WebKit `21624`) — virtual 90 ms output | `2.7 + 90.0 = 92.7 ms` | **`-15.7 ms`** (`-115.7 ms` no-delay; `-208.4 ms` uncomp) | **`-3.46 ms`** (unscoped `+65.60 ms`) | **`-3.46 ms`** |
+| macOS 26.7 M2 (WebKit `21624`) — virtual 200 ms output | `2.7 + 200.0 = 202.7 ms` | **`+2.2 ms`** (`-180.5 ms` 120 ms cap/no-delay; `-300.5 ms` uncomp) | **`<= +26 ms`** (120 ms cap `+98.44 ms`) | **`<= +26 ms`** |
+| macOS 27.0 M2 (WebKit `22625`) — built-in speakers | `2.7 + 10.0 = 12.7 ms` | **`-11.03 ms`** 48 kHz (`+10.98 ms` 1 Hz) / **`-4.93 ms`** 44.1 kHz (`-14.90 ms` 1 Hz) (`15 ms` delay; was `+73.66` / `+78.25 ms` at `100 ms`) | **`+5.6 ms`** 10-run Take 3 median (`[+3.31 .. +14.27 ms]`, `10/10` PASS) | — |
+| Windows RTX 5070 — USB WASAPI | `10.0 + 40.0 = 50.0 ms` | **`-7.81 ms`** (`+54.29 ms` with `outputLatency`) | **`-16.15 ms`** 16 s / **`-17.40 ms`** 60 s (was `-87.73 ms`) | `-82.81 ms` (page-delayed draw + 67 ms DWM) |
 | Linux arm64 VM — PipeWire null | `2.7 + 0.0 = 2.7 ms` | **`+17.19 ms`** | **`-5.81 ms`** 16 s / **`-21.17 ms`** 60 s (was `-40.54 ms`) | **`-5.81 ms`** |
 
 ### End-to-end test coverage (`scenario_browser_audio_gap` Take 3)
@@ -221,8 +221,7 @@ canvas flash + WebAudio beep pulses on both `web` and `program` using
   sample all 9 sub-frame phases rather than aliasing to one fixed phase, and
   enforces **`|median(beep - flash)| <= 0.5 / fps`** (`16.67 ms` at `30 fps`) so
   any constant shift of half a frame or more fails.
-- **Hardware vs hosted runners:** Test Macs (including `scripts/hw-batch.py`'s
-  `SMOKE_E2E` merge smoke) and Windows GPU hardware (`exon-desk`)
+- **Hardware vs hosted runners:** Test Macs and Windows GPU hardware
   run Take 3 strictly (`lost = None`, zero writer drops, zero audio dropouts,
   `1 / fps + 2 ms`, and `|median| <= 0.5 / fps`). Hosted Linux (`--hosted` on
   software `gtk4-broadwayd` + `llvmpipe` + PipeWire `auto_null`) uses a
@@ -234,7 +233,7 @@ canvas flash + WebAudio beep pulses on both `web` and `program` using
   any shift of `>= 2` frames (`66.7 ms`). Hosted `macos-15` VMs (no CoreAudio
   hardware, leaving WebKit's dummy `AudioWorklet` `nanosleep` timer subject to
   `> 150 ms` timer-coalescing stalls, #203) and Windows software-WARP VMs
-  (`windows-latest` and `aws-win`, which have no GPU and no audio output device,
+  (`windows-latest` and cloud VMs, which have no GPU and no audio output device,
   so `AudioContext` reports `0 ms` WASAPI latency against `32–66 ms` CPU
   Chromium + WARP DWM composition) skip Take 3 while keeping `win_browser`
   strict on `windows-latest`.

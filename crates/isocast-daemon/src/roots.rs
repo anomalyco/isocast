@@ -906,7 +906,7 @@ mod tests {
             assert!(local_only_address(ip.parse().unwrap()), "{ip}");
         }
         for ip in [
-            "10.0.10.26",
+            "10.0.0.1",
             "192.168.1.5",
             "8.8.8.8",
             "2001:db8::1",

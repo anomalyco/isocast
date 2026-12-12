@@ -35,7 +35,7 @@ Settings → Saved replies, or copy them from here.
 > checked: the description doesn't show it working, and parts of it don't
 > build or don't match how Isocast works. Coding agents are welcome here.
 > Use the latest state-of-the-art model at its highest reasoning setting,
-> point it at AGENTS.md, and have it run and show the evidence. I'm closing
+> point it at CONTRIBUTING.md, and have it run and show the evidence. I'm closing
 > this one; a verified version is welcome.
 
 ## Clean-room concern

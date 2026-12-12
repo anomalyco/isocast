@@ -825,7 +825,7 @@ GATE_METRICS = (
     # name, value of a run, relative floor, absolute floor (worse = higher), required.
     # The relative floors are about 2.5 x the run-to-run spread measured in
     # A/A runs on the test Macs (2026-10-18, 72 runs: CPU 3.4%, GPU 1.6%,
-    # compositor p50 3.3%, p99 6.9% on M2-b; 2.5 x is 8.5/4/8.25/17.25%,
+    # compositor p50 3.3%, p99 6.9% on a base M2; 2.5 x is 8.5/4/8.25/17.25%,
     # rounded to 8/5/8/15), since three pairs alone can underestimate the
     # noise. A screen for material regressions: a steady change below a
     # floor (40 -> 43% CPU) passes.

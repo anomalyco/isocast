@@ -12,7 +12,7 @@ native recording, encoder-loss accounting, ownership/cancel and killed-writer
 recovery. full also captures the main display briefly, ONLY with an already
 granted permission; it does not prompt, save screen pixels or change settings.
 Media/full require ffmpeg+ffprobe. Acquire the shared hardware/timing lock in
-the machine's normal runner (hw-batch on Mac; gpu.lock on exon-desk).
+the machine's normal runner (benchmark lock on Mac; GPU lock on Windows).
 
 --backend stub is an explicit CPU-placeholder baseline, never native parity.
 Missing native implementations/permissions are UNAVAILABLE, not passes.

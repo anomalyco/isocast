@@ -36,7 +36,7 @@ the engine asks macOS to activate it (`<engine> --install-camera-extension
   **"Isocast Engine" would like to use a new camera extension**: it names
   the requesting process's executable, not its bundle (#69), so since #83
   the engine's executable is `Contents/MacOS/Isocast Engine` (it was
-  `isocastd`, and the alert said "isocastd"; checked on isocast-m2-b,
+  `isocastd`, and the alert said "isocastd"; checked on a base M2,
   2026-10-16). The password sheets that follow use the bundle name
   ("Isocast Engine is trying to modify a System Extension").
 - **Not in /Applications** (run from the DMG): Start says to move Isocast
@@ -53,7 +53,7 @@ the engine asks macOS to activate it (`<engine> --install-camera-extension
 ### Remove Virtual Camera
 
 Moving Isocast.app to the Trash does **not** remove the camera (checked on
-isocast-m2-b: it stays activated and listed). **Remove Virtual Camera…** in
+a base M2: it stays activated and listed). **Remove Virtual Camera…** in
 the camera's popover (the gear beside Virtual Camera), `isocast vcam remove
 [--json]`, MCP `virtual_camera_remove` and the API's `virtual_camera_remove`
 stop the camera and ask macOS to deactivate the extension; macOS asks for an
@@ -76,7 +76,7 @@ does the same from a terminal:
 To delete Isocast: Remove Virtual Camera, then move the app to the Trash
 (docs/install.md, "Delete Isocast").
 
-Checked on isocast-m2-b (macOS 26.7, notarized Developer ID build,
+Checked on a base M2 (macOS 26.7, notarized Developer ID build,
 2026-10-15): Finder's Move to Trash leaves the camera listed (showing the
 waiting card) until deactivated. Deactivation asks for an administrator
 password.
@@ -162,7 +162,7 @@ overwrite the first.
 **Why not a nonce (#69).** The suggested stronger check was a secret the
 engine writes into the Team-ID app group container, presented to the
 extension as a custom stream property. It can't work: the extension runs as
-**`_cmiodalassistants`** (checked on isocast-m2-b: `ps` shows
+**`_cmiodalassistants`** (checked on a base M2: `ps` shows
 `_cmiodalassistants … IsocastCamera`), so its app group container is under
 `/var/db/cmiodalassistants`, not the user's `~/Library/Group Containers`,
 and the engine (the user) can't write there. Any secret the engine can store

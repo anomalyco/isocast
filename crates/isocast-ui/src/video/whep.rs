@@ -296,7 +296,7 @@ pub(crate) fn lost_between(last: u32, now: u32, packet: u32) -> u32 {
 /// A 4 MB receive buffer on Windows: room for a burst of the engine's
 /// packets while this thread is busy (Windows gives a UDP socket 64 KB).
 /// It didn't change the ~1 in 1,000 sound packets lost on the way to
-/// exon-desk (concealed instead, see [`SOUND_HOLD_BACK`]); kept as cheap
+/// the test PC (concealed instead, see [`SOUND_HOLD_BACK`]); kept as cheap
 /// headroom.
 const RECEIVE_BUFFER: i32 = 4 << 20;
 

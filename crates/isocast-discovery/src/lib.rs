@@ -113,7 +113,7 @@ impl Txt {
 pub struct Found {
     /// Its DNS-SD instance name (what it advertised; untrusted).
     pub name: String,
-    /// The host its service record points at, like `exon-desk.local`.
+    /// The host its service record points at, like `studio-pc.local`.
     pub host: String,
     pub port: u16,
     /// Where to connect: IPv4 first, then IPv6 (link-local ones with
@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn instance_names_are_cleaned() {
-        assert_eq!(instance_name("  exon.desk\n "), "exon-desk");
+        assert_eq!(instance_name("  studio.pc\n "), "studio-pc");
         assert_eq!(instance_name("..."), "---");
         assert_eq!(instance_name("\u{7}"), "");
         let long = "é".repeat(40);
@@ -329,7 +329,7 @@ mod tests {
     fn untrusted_text_is_bounded() {
         assert_eq!(clean("a\u{0}b\u{1b}[2Jc", 255), "ab[2Jc");
         assert_eq!(clean("ééé", 3), "é");
-        assert_eq!(clean_host("Exon-Desk.local."), "Exon-Desk.local");
+        assert_eq!(clean_host("Studio-PC.local."), "Studio-PC.local");
     }
 
     #[test]

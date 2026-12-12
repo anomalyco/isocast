@@ -11,8 +11,6 @@
 # (2880x1800 PNGs): main, studio, properties, settings and mixer. Nothing
 # opens on screen and your own setup isn't touched. The video area shows a
 # stand-in test picture offscreen; judge the interface around it.
-#
-# For the README's real-window screenshots, see scripts/screenshots/take.sh.
 set -eu
 
 cd "$(dirname "$0")/.."

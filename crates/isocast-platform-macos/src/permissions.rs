@@ -106,7 +106,7 @@ fn bundles() -> Vec<PathBuf> {
 
 /// The bundle macOS lists `permission` under, if this process runs from
 /// one: the outermost app (Isocast.app, not the Isocast Engine.app inside
-/// it), for all three. tccd says so on a Developer ID build (isocast-m2-a,
+/// it), for all three. tccd says so on a Developer ID build (base M2,
 /// macOS 27, 2026-10-15): "executable path …/Isocast Engine.app/Contents/
 /// MacOS/isocastd resolves to attributed bundle: …/Isocast.app/" (the
 /// team ids match), so screen recording, camera and microphone are all
@@ -206,7 +206,7 @@ pub(crate) fn preflight_status(permissions: &Permissions) -> u8 {
 /// quit"), so a running engine keeps its old answer. The child disclaims
 /// isocastd's responsibility, so it is checked as the engine's bundle,
 /// afresh (as its own child it inherited the stale answer: measured on
-/// isocast-m2-a, macOS 27).
+/// base M2, macOS 27).
 fn granted_after_restart() -> Option<[bool; KINDS]> {
     let exe = std::env::current_exe().ok()?;
     if exe

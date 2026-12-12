@@ -196,7 +196,7 @@ impl Queue {
 
 /// How long a read-ahead peak is held: longer than the gaps between the
 /// output's biggest requests (WASAPI's ~40 ms ones came about every 10 s on
-/// exon-desk), so the estimate never sags below them in between.
+/// the test PC), so the estimate never sags below them in between.
 const PEAK_HOLD: Duration = Duration::from_secs(15);
 
 /// The largest value seen over the last [`PEAK_HOLD`] (to twice that):

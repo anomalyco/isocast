@@ -25,7 +25,7 @@ pub struct Hello {
     /// one for remote connections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_id: Option<String>,
-    /// The engine machine's name, as people know it ("exon-desk").
+    /// The engine machine's name, as people know it ("studio-pc").
     pub name: String,
     /// Which build answered: only what the version rule compares (no
     /// paths or process ids).

@@ -258,7 +258,7 @@ must be added to the 500 ms fragment interval, not hidden by that number.
   cadence there is no bounded power-loss window while recording, only at
   pause and Stop. No power cut was tested.
 
-## Measured (test Mac isocast-m2-a, base M2, macOS 27.0, synthetic sources)
+## Measured (base M2, macOS 27.0, synthetic sources)
 
 Kill matrix, flag on (15 seeded runs, `kill -9` at random media times,
 during a pause, right after start, 160 ms into a split's new take, after
@@ -275,9 +275,7 @@ this branch with the flag off is identical (562.3 vs 562.3 M instructions/s,
 49.8 vs 50.0 % CPU; after the fix round 562.9 vs 562.3); flag on retires
 11 % fewer instructions (499.9 M/s; 498.2 after the fix round), uses 14 %
 less daemon CPU, +24 MB RSS, the same VT load, the same file sizes within
-3 %, no drops. Full tables and the raw rows:
-`/Volumes/IsocastBuild/g3b-crash-safe/scratch/REPORT.md`; summary in
-`docs/notes.md` (Benchmarks, 2026-10-14).
+3 %, no drops.
 
 Fix round 1 (after the adversarial review): the reviewer's SIGSTOP stall
 cases finish with `mdhd` = `stts` = edit = ffprobe video end =

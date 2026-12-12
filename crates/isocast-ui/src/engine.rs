@@ -92,7 +92,7 @@ pub fn pick(mac: &'static str, windows: &'static str) -> &'static str {
     platform_text::pick(os(), mac, windows)
 }
 
-/// The engine's name as people know it ("exon-desk"), for a remote window:
+/// The engine's name as people know it ("studio-pc"), for a remote window:
 /// its own (from `hello`), else the name it was paired under, else the
 /// target given. `None` for this machine's engine.
 pub fn name() -> Option<String> {

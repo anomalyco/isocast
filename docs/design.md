@@ -862,11 +862,8 @@ Shadows map to `drop-shadow-*` on the floating windows only.
 
 ## 5. Change list
 
-All "before" snapshots are 1440×900 at 2×, unless noted, in
-`/Volumes/IsocastBuild/ui-polish/spec/shots/` on Ryan's Mac. The same
-files are in `~/isocast-scratch/spec/shots/` on `isocast-m2-a`. Zoomed
-crops are in `/Volumes/IsocastBuild/ui-polish/spec/crops/`. Section 6
-says how to retake them.
+All "before" snapshots are 1440×900 at 2× unless noted. Section 6 says
+how to retake them.
 
 Each item says what to change, where, and how to check it. Work in this
 order; each item is one small commit.
@@ -1227,9 +1224,7 @@ mineral palette)" at this file. In `docs/notes.md`, add the dated decision
 
 ## 6. Snapshots: how they were made and how to retake them
 
-The setup is `/Volumes/IsocastBuild/ui-polish/spec/setup.toml` (also
-`~/isocast-scratch/spec/setup.toml` on `isocast-m2-a`): a 1920×1080 at 30
-canvas with these sources:
+Use a 1920×1080 canvas at 30 fps with these sources:
 
 - Backdrop (color);
 - Test Pattern;
@@ -1243,10 +1238,8 @@ Its scenes are Main, Bars, Clip Only and Empty Scene.
 The run uses an isolated engine:
 `ISOCAST_SOCKET=/tmp/isocast-spec.sock ISOCAST_SETUP=… ISOCAST_MONITOR_SILENT=1`.
 The baseline UI is a `git archive` of a24edf5 served with `ISOCAST_UI_DIR`,
-so other agents' edits don't leak into "before". The driver scripts are
-`snap.sh`, `batch-a.sh`, `batch-b.sh` and `batch-c.sh`, with one `--eval`
-file per view in `js/`, all in `/Volumes/IsocastBuild/ui-polish/spec/`. They are queued through the
-test Mac's desktop bridge (`scripts/testmac-bridge.sh queue`).
+so other agents' edits don't leak into "before". Run one `--eval` file per view
+in the test Mac’s desktop session.
 
 Two caveats:
 

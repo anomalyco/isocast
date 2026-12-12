@@ -288,8 +288,8 @@ mod tests {
         let remote = Caller {
             origin: Origin::Remote {
                 client_id: "ab".into(),
-                name: "vogel-mac".into(),
-                addr: "10.0.10.26:50000".parse().unwrap(),
+                name: "edit-mac".into(),
+                addr: "10.0.0.1:50000".parse().unwrap(),
             },
         };
         let obs = Caller {
@@ -313,10 +313,10 @@ mod tests {
         ] {
             let method = method(json);
             assert!(local_only_reason(&method).is_some(), "{json}");
-            let message = remote.refusal(&method, "exon-desk").unwrap();
-            assert!(message.ends_with("on exon-desk"), "{message}");
-            assert!(obs.refusal(&method, "exon-desk").is_some(), "{json}");
-            assert!(Caller::local().refusal(&method, "exon-desk").is_none());
+            let message = remote.refusal(&method, "studio-pc").unwrap();
+            assert!(message.ends_with("on studio-pc"), "{message}");
+            assert!(obs.refusal(&method, "studio-pc").is_some(), "{json}");
+            assert!(Caller::local().refusal(&method, "studio-pc").is_none());
         }
         for json in [
             r#"{"method":"status"}"#,
@@ -328,14 +328,14 @@ mod tests {
             r#"{"method":"folder_roots"}"#,
         ] {
             assert!(
-                remote.refusal(&method(json), "exon-desk").is_none(),
+                remote.refusal(&method(json), "studio-pc").is_none(),
                 "{json}"
             );
         }
         let message = remote
             .refusal(
                 &method(r#"{"method":"bug_report","params":{"submit":true}}"#),
-                "exon-desk",
+                "studio-pc",
             )
             .unwrap();
         assert!(

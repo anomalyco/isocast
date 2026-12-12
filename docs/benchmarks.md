@@ -81,13 +81,12 @@ panics, a slow shutdown and any API error that isn't a documented refusal.
 | text_web | long text sources (up to 23,000 characters), four data-bound texts set 20 times a second, and 4 animated browser sources |
 | disk | a 2 GB disk image with `keep_free_gb = 0.5`: too-long timed takes are refused (and an immediate retry is refused for the same reason), then another program fills the disk under a recording, which must stop by itself with every file finished |
 
-Run it on a test Mac with `scripts/hw-batch.py submit stress [--scenario
-isos,cycles]` (about 15 minutes for all nine), or directly with
-`python3 scripts/stress.py --scenario NAME --out DIR`. `--profile quick`
+Run `python3 scripts/stress.py --scenario NAME --out DIR` on a test Mac
+(about 15 minutes for all nine scenarios). `--profile quick`
 records 720p30 with fewer clients and cycles, and reports drops without
 failing on them, for slow machines.
 
-On isocast-m2-b (base M2, macOS 26.7, main d66fbb8, 2026-10-16; hardware
+On a base M2 (macOS 26.7, main d66fbb8, 2026-10-16; hardware
 job 20261016-032046-stress-suite-stress), every file the engine wrote
 played and decoded with its frames accounted for (224 takes, 244 files,
 40 replay saves), and no scenario left a thread or file descriptor
