@@ -1,0 +1,96 @@
+name: Publish to Anomaly
+
+# GitHub is the release gate. Building, tagging or editing a draft never
+# changes the stable channel. Dispatch on main can mirror the latest release
+# if it predates this workflow, or if its publication event was suppressed.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: isocast-anomaly-stable
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'anomalyco/isocast' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease &&
+        !github.event.release.draft && startsWith(github.ref, 'refs/tags/v')) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/release/release-client.sh
+
+      - name: Pin the published release and verify every installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view -R anomalyco/isocast --json tagName,isDraft,isPrerelease,url,assets > github.json
+          tag=$(jq -er 'select(.isDraft == false and .isPrerelease == false) | .tagName' github.json)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable version tag"; exit 1; }
+          if [[ -n "$EVENT_TAG" && "$EVENT_TAG" != "$tag" ]]; then
+            echo "This release is not latest. Keeping the current channel."
+            exit 0
+          fi
+          version=${tag#v}
+          mkdir dist
+          target() {
+            local key=$1 name=$2 digest
+            digest=$(jq -er --arg name "$name" '
+              [.assets[] | select(.name == $name)] | select(length == 1) | .[0].digest
+              | select(test("^sha256:[a-f0-9]{64}$"))' github.json)
+            curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+              --max-time 240 -o "dist/$name" "https://github.com/anomalyco/isocast/releases/download/$tag/$name"
+            echo "${digest#sha256:}  dist/$name" | sha256sum -c -
+            echo "$key=dist/$name" >> targets
+          }
+          target macos-arm64 "Isocast-$version-arm64.dmg"
+          # A Mac-only release has no Linux assets. If any are present,
+          # require the complete set before changing the channel.
+          if jq -e 'any(.assets[]; .name == "SHA256SUMS" or (.name | endswith(".deb") or startswith("isocast-linux-")))' github.json >/dev/null; then
+            for cpu in x64 arm64; do
+              if [[ $cpu == x64 ]]; then machine=x86_64; arch=amd64; else machine=aarch64; arch=arm64; fi
+              target "linux-$cpu" "isocast-linux-$machine.tar.gz"
+              target "linux-$cpu-deb-debian12" "isocast-$version-debian12-$arch.deb"
+              target "linux-$cpu-deb-ubuntu2404" "isocast-$version-ubuntu24.04-$arch.deb"
+            done
+          fi
+          if jq -e 'any(.assets[]; .name | contains("windows"))' github.json >/dev/null; then
+            target windows-x64 "Isocast-$version-windows-x64-setup.exe"
+          fi
+          latest=$(gh release view -R anomalyco/isocast --json tagName --jq .tagName)
+          [[ "$latest" == "$tag" ]] || { echo "A new release superseded this one."; exit 0; }
+          jq --arg version "$version" '{channel:"stable", version:$version,
+            notes_url:.url, distributions:[{kind:"direct"}]}' github.json > release.json
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+        id: assets
+
+      - name: Publish the stable desktop manifest and verify downloads
+        if: steps.assets.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Public client from anomalyco/release at 75a32af6c28c4ae9dea7d4fc14678f76ff99b855.
+          echo '1bd87dd8ee6249d7d2ace5c407edd79b9e5d667814eae4b508d5b28c355c630c  .github/release/release-client.sh' | sha256sum -c -
+          args=()
+          while IFS= read -r spec; do args+=(--target "$spec"); done < targets
+          bash .github/release/release-client.sh publish --app isocast --artifact desktop \
+            --release release.json "${args[@]}" --out manifest.json --verify-downloads
+          echo 'Published and verified [Isocast stable](https://anoma.ly/release/isocast/desktop/stable.json).' >> "$GITHUB_STEP_SUMMARY"
