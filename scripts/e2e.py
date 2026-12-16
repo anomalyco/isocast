@@ -884,8 +884,8 @@ BROWSER_PULSE_PERIOD = 26 / 27  # 28 + 8/9 frames at 30 fps: 9 pulses sample all
 
 
 def browser_sync_check(path, fps=30, period=BROWSER_PULSE_PERIOD, lost=None, check_median=True, near=None):
-    """Browser Take 3 A/V oracle (asynchronous ~60 Hz rAF + WebAudio captured at
-    `fps`). Unlike engine-internal `test_pattern` + `tone` (shared clock), an
+    """Browser Takes 3 and 4 A/V oracle (asynchronous ~60 Hz rAF + WebAudio or
+    54 fps `<video>` captured at `fps`). Unlike engine-internal `test_pattern` + `tone` (shared clock), an
     asynchronous page's rAF paint can land in either adjacent `fps` slot, giving
     an inherent quantization span up to `1/fps + 2 ms` when the capture pacer is
     phase-aligned, while the signed median across phase-stepped pulses (`26/27 s`
@@ -918,7 +918,7 @@ def browser_sync_check(path, fps=30, period=BROWSER_PULSE_PERIOD, lost=None, che
 
 def browser_pulse_check(name, flashes, beeps, end, fps, period=BROWSER_PULSE_PERIOD, lost=None,
                         check_median=True, near=None):
-    """Check browser flash/beep pulses (Take 3 only):
+    """Check browser flash/beep pulses (Takes 3 and 4):
     - per-pulse bound `near`: defaults to `1/fps + 2 ms` (hardware and
       `windows-browser`), or `1/fps + 1/60 + 2 ms` (`52 ms` at 30 fps) on hosted
       Linux (two free-running 30 Hz timers + 60 Hz rAF);
@@ -4122,6 +4122,62 @@ def oracle_rules_selftest(work):
             browser_pulses([-66.7] * 9, lost=set(), check_median=False,
                            near=1 / 30 + 1 / 60 + 0.002), "fail"),
     })
+    # Generated <video> pulse clip and loopback byte-range server (Take 4):
+    # verify exact 26/27 s flash/beep alignment, readiness strip transition,
+    # 16-bit sequence barcode, and HTTP 200/206/416/404 responses.
+    video_dir = work / "browser-video-selftest"
+    video_dir.mkdir(parents=True, exist_ok=True)
+    video_clip = browser_video_pulse_clip(video_dir / "av_video.mp4")
+    video_sync = browser_sync_check(video_clip, fps=BROWSER_VIDEO_PULSE_FPS, period=BROWSER_PULSE_PERIOD)
+    require(video_sync["flashes"] == BROWSER_VIDEO_PULSE_COUNT
+            and video_sync["beeps"] == BROWSER_VIDEO_PULSE_COUNT
+            and video_sync["max_sync_ms"] < 2.0
+            and abs(video_sync["median_sync_ms"]) < 1.0,
+            f"browser <video> pulse clip out of sync: {video_sync}")
+    total_video_frames = BROWSER_VIDEO_PULSE_FRAMES * BROWSER_VIDEO_PULSE_COUNT
+    video_bars = ffmpeg(
+        "-i", video_clip, "-map", "0:v:0", "-an",
+        "-vf", "crop=iw:ih/4:0:0,scale=16:1:flags=area",
+        "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-", timeout=90
+    ).stdout
+    require(len(video_bars) == total_video_frames * 16,
+            f"browser <video> pulse clip decoded {len(video_bars) // 16} barcode frames, expected {total_video_frames}")
+    bad_seqs = [idx for idx in range(total_video_frames)
+                if sum((1 << (15 - b)) for b in range(16) if video_bars[idx * 16 + b] > 128) != idx + 1]
+    require(not bad_seqs, f"browser <video> pulse clip barcode mismatch at frame {bad_seqs[0]}" if bad_seqs else "")
+    ready_strip = ffmpeg(
+        "-i", video_clip, "-map", "0:v:0", "-an",
+        "-vf", "crop=iw:ih/4:0:ih/4,scale=1:1:flags=area",
+        "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-", timeout=90
+    ).stdout
+    require(len(ready_strip) == total_video_frames
+            and all(v <= 128 for v in ready_strip[:BROWSER_VIDEO_READY_FRAME])
+            and all(v > 128 for v in ready_strip[BROWSER_VIDEO_READY_FRAME:]),
+            "browser <video> pulse clip readiness strip did not transition at expected frame")
+    import urllib.error
+    import urllib.request
+    clip_bytes = video_clip.read_bytes()
+    with serve_local_dir(video_dir) as base_url:
+        with urllib.request.urlopen(f"{base_url}/av_video.mp4", timeout=10) as resp:
+            require(resp.status == 200 and resp.headers.get("Accept-Ranges") == "bytes"
+                    and resp.read() == clip_bytes, "loopback HTTP 200 response mismatch")
+        for rng, expected in (("bytes=0-1", clip_bytes[0:2]),
+                              ("bytes=10-29", clip_bytes[10:30]),
+                              ("bytes=-16", clip_bytes[-16:])):
+            req = urllib.request.Request(f"{base_url}/av_video.mp4", headers={"Range": rng})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                require(resp.status == 206 and resp.read() == expected,
+                        f"loopback HTTP 206 mismatch for {rng}")
+        for path_part, headers, status in (
+            ("av_video.mp4", {"Range": f"bytes={len(clip_bytes)}-"}, 416),
+            ("../outside.mp4", {}, 404),
+        ):
+            try:
+                urllib.request.urlopen(urllib.request.Request(f"{base_url}/{path_part}", headers=headers), timeout=10)
+                raise Failure(f"loopback HTTP {path_part} unexpectedly succeeded")
+            except urllib.error.HTTPError as err:
+                require(err.code == status, f"loopback HTTP {path_part} returned {err.code}, expected {status}")
+    cases["browser <video> pulse clip sync, barcode and range server"] = ("pass", "pass")
     # A take whose ISO file is missing, and a file far later than the cap.
     def take_rows(files, sources):
         manifest = {"status": "complete", "errors": [], "files": [
@@ -6565,6 +6621,180 @@ draw();
 </script></body></html>""")
 
 
+BROWSER_VIDEO_PULSE_FPS = 54
+BROWSER_VIDEO_PULSE_FRAMES = 52  # 52 / 54 s == 26 / 27 s == BROWSER_PULSE_PERIOD
+BROWSER_VIDEO_PULSE_COUNT = 27   # 27 * 52 == 1404 frames == 26.0 s exact
+BROWSER_VIDEO_READY_FRAME = 5    # first 5 frames (~93 ms) stay dark so av_ready waits for live playback
+
+
+def browser_video_pulse_clip(path):
+    """Generate a small 320x180 54 fps H.264/AAC MP4 pulse clip for Take 4 of
+    `browser_audio_gap`.
+
+    Uses the exact same three-band layout as Take 3's canvas:
+    - top quarter: 16-bit 1-based frame sequence barcode (for hold accounting on
+      hosted Linux);
+    - second quarter: white readiness band from frame 5 onward (so readiness
+      triggers only once playback advances past the poster frame);
+    - bottom half: 5-frame (~92.6 ms) white flash synced to an 80 ms 1 kHz stereo
+      sine burst every 52 frames (52/54 = 26/27 s == BROWSER_PULSE_PERIOD, exact
+      even across loop wraps).
+    """
+    path = Path(path)
+    fps = BROWSER_VIDEO_PULSE_FPS
+    total_frames = BROWSER_VIDEO_PULSE_FRAMES * BROWSER_VIDEO_PULSE_COUNT
+    duration_s = total_frames / fps
+    flash_starts = [BROWSER_VIDEO_PULSE_FRAMES // 2 + k * BROWSER_VIDEO_PULSE_FRAMES
+                    for k in range(BROWSER_VIDEO_PULSE_COUNT)]
+    flash_frames = {s + d for s in flash_starts for d in range(5)}
+    raw = path.with_suffix(".gray")
+    sound = path.with_suffix(".wav")
+    partial = path.with_name(f".{path.stem}.partial{path.suffix}")
+    try:
+        with open(raw, "wb") as out:
+            for n in range(total_frames):
+                seq = n + 1
+                row0 = bytes(255 if (seq >> (15 - b)) & 1 else 0 for b in range(16))
+                row1 = bytes([255 if n >= BROWSER_VIDEO_READY_FRAME else 0] * 16)
+                row_flash = bytes([255 if n in flash_frames else 0] * 16)
+                out.write(row0 + row1 + row_flash + row_flash)
+        total_samples = int(round(duration_s * RATE))
+        beep_len = int(round(0.08 * RATE))
+        samples = array.array("h", [0] * (total_samples * 2))
+        for s in flash_starts:
+            start = int(round(s * RATE / fps))
+            for i in range(beep_len):
+                if start + i < total_samples:
+                    val = int(16000 * math.sin(2 * math.pi * 1000 * i / RATE))
+                    samples[2 * (start + i)] = val
+                    samples[2 * (start + i) + 1] = val
+        if sys.byteorder != "little":
+            samples.byteswap()
+        with wave.open(str(sound), "wb") as out:
+            out.setparams((2, 2, RATE, 0, "NONE", "not compressed"))
+            out.writeframes(samples.tobytes())
+        res = ffmpeg(
+            "-f", "rawvideo", "-pixel_format", "gray", "-video_size", "16x4",
+            "-framerate", fps, "-i", raw, "-i", sound,
+            "-vf", "scale=320:180:flags=neighbor",
+            "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast", "-bf", "0",
+            "-crf", "12", "-pix_fmt", "yuv420p", "-g", fps,
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            "-y", partial, timeout=180, check=False,
+        )
+        require(res.returncode == 0,
+                f"could not generate browser <video> pulse clip: {res.stderr.decode(errors='replace')[-800:]}")
+        partial.rename(path)
+    finally:
+        for tmp in (raw, sound, partial):
+            if tmp.exists():
+                tmp.unlink()
+    return path
+
+
+@contextlib.contextmanager
+def serve_local_dir(root):
+    """Serve files directly inside `root` over loopback HTTP with byte-range
+    (206 Partial Content) support so `<video>` elements work cleanly with
+    `createMediaElementSource` across WKWebView, WebView2, and WebKitGTK."""
+    import http.server
+    import threading
+
+    root = Path(root).resolve()
+    types = {".html": "text/html; charset=utf-8", ".mp4": "video/mp4"}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def _serve(self, send_body):
+            rel = urllib.parse.unquote(self.path.split("?", 1)[0]).lstrip("/")
+            target = (root / rel).resolve()
+            if not rel or target.parent != root or not target.is_file():
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                try:
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            data = target.read_bytes()
+            total = len(data)
+            ctype = types.get(target.suffix.lower(), "application/octet-stream")
+            hdr = self.headers.get("Range")
+            if hdr:
+                m = re.fullmatch(r"bytes=(\d*)-(\d*)", hdr.strip())
+                if not m or (not m.group(1) and not m.group(2)):
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                    try:
+                        self.end_headers()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else total - 1
+                else:
+                    suffix = int(m.group(2))
+                    start = max(0, total - suffix)
+                    end = total - 1
+                if start >= total or end < start:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total}")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                    try:
+                        self.end_headers()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+                end = min(end, total - 1)
+                chunk = data[start:end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            else:
+                chunk = data
+                self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            try:
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            self._serve(True)
+
+        def do_HEAD(self):
+            self._serve(False)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def software_graphics(e, cfg):
     """Whether the engine composites on a software adapter, as the engine
     itself reports it: its capacity estimate lists a `software_renderer`
@@ -6669,36 +6899,109 @@ function tone() {
                 f"{source}: expected distinct suspend and handoff holes, got {holes}")
         evidence["lifecycle"][source] = {"dropouts": entry["audio_dropouts"], "holes_s": holes}
 
-    # A third take checks browser A/V sync on simultaneous flash + beep pulses
-    # using `browser_sync_check` (`1/fps + 2 ms` per-pulse bound for ~60 Hz rAF
-    # adjacent-slot quantization + `|median| <= 0.5/fps` across `26/27 s`
-    # phase-stepped pulses so any constant shift >= half a frame fails):
+    # Takes 3 (pure WebAudio) and 4 (`<video>` media element, covering the
+    # WebKit version-selected media DelayNode) check browser A/V sync on
+    # simultaneous flash + beep pulses using `browser_sync_check` (`1/fps + 2 ms`
+    # per-pulse bound for asynchronous adjacent-slot quantization +
+    # `|median| <= 0.5/fps` across `26/27 s` phase-stepped pulses so any
+    # constant shift >= half a frame fails):
     # - strict (`lost=None`, zero drops, median gate) on test Macs and Windows GPU hardware;
     # - sequence-barcode hold-accounted `1/fps + 1/60 + 2 ms` (`52 ms` at 30 fps)
     #   per-pulse bound (no median gate) on hosted Linux, where two free-running
     #   30 Hz timers (`isocast-browser`'s `glib::timeout` snapshot loop and
-    #   `isocastd`'s `IsoRunner`) plus 60 Hz `rAF` span `1/30 + 1/60 = 50 ms` on
-    #   software Broadway/llvmpipe while still catching any >= 2-frame (66.7 ms) shift;
+    #   `isocastd`'s `IsoRunner`) plus ~60 Hz page frames span `1/30 + 1/60 = 50 ms`
+    #   on software Broadway/llvmpipe while still catching any >= 2-frame (66.7 ms) shift;
     # - skipped on hosted macOS VMs (no CoreAudio hardware, #203) and on
     #   software-WARP Windows VMs (`windows-latest` and cloud VMs, which have no
     #   GPU and no audio output device so `baseLatency + outputLatency == 0 ms`
     #   against 32–66 ms CPU Chromium + WARP DWM composition; `win_browser` stays
-    #   strict there, and the GPU test PC runs Take 3 strictly).
+    #   strict there, and the GPU test PC runs Takes 3 and 4 strictly).
     hosted_av = bool(loss_limit(evidence))
     if hosted_av and sys.platform == "darwin":
-        evidence["av_sync"] = {
-            "skipped": "hosted macOS VMs lack CoreAudio hardware so WebKit's dummy AudioWorklet timer stalls under rAF + software snapshots (#203); strict on test Macs and Windows GPU hardware, hold-accounted on hosted Linux",
-        }
+        skip_reason = (
+            "hosted macOS VMs lack CoreAudio hardware so WebKit's dummy AudioWorklet timer "
+            "stalls under rAF + software snapshots (#203); strict on test Macs and Windows "
+            "GPU hardware, hold-accounted on hosted Linux"
+        )
+        evidence["av_sync"] = {"skipped": skip_reason}
+        evidence["video_av_sync"] = {"skipped": skip_reason}
         return
     if WINDOWS and software_graphics(e, cfg):
-        evidence["av_sync"] = {
-            "skipped": "Windows software WARP VMs (windows-latest, cloud VMs) have no GPU and no audio output device (0 ms WASAPI compensation vs 32–66 ms CPU WARP DWM composition); win_browser stays strict here and the GPU test PC runs Take 3 strictly",
-        }
+        skip_reason = (
+            "Windows software WARP VMs (windows-latest, cloud VMs) have no GPU and no audio "
+            "output device (0 ms WASAPI compensation vs 32–66 ms CPU WARP DWM composition); "
+            "win_browser stays strict here and the GPU test PC runs Takes 3 and 4 strictly"
+        )
+        evidence["av_sync"] = {"skipped": skip_reason}
+        evidence["video_av_sync"] = {"skipped": skip_reason}
         return
     hold_accounted = hosted_av
     hosted_linux = hosted_av and LINUX
     check_median = not hosted_linux
     pulse_near = (1 / 30 + 1 / 60 + 0.002) if hosted_linux else (1 / 30 + 0.002)
+
+    def run_av_pulse_take(label, source_cfg, probe_name, seq_wrap=None):
+        cfg["sources"] = [source_cfg]
+        e.apply(cfg)
+        e.rpc("engine", {"running": True}, timeout=60 if WINDOWS else 30)
+
+        def av_ready():
+            try:
+                png = base64.b64decode(e.rpc("snapshot", {"source": "web"})["png_base64"])
+            except RpcError:
+                return False
+            probe_png = e.root / probe_name
+            probe_png.write_bytes(png)
+            px = ffmpeg("-i", probe_png, "-vf", "crop=iw:ih/4:0:ih/4,scale=1:1:flags=area",
+                        "-pix_fmt", "gray", "-f", "rawvideo", "-").stdout
+            return bool(px) and px[0] > 128
+
+        until(av_ready, 60 if WINDOWS else 30, f"{label} page painting", interval=0.2)
+        time.sleep(1.0)
+        av_started = e.rpc("start", {"seconds": 9}, timeout=60 if WINDOWS else 30)
+        av_path = Path(av_started["manifest"])
+        av_manifest = until(lambda: finished(av_started["manifest"]), 45, f"{label} finalization")
+        until(lambda: e.rpc("status")["state"] == "idle", description="idle recorder")
+        result = {"mode": "hold_accounted" if hold_accounted else "strict"}
+        for source in ("web", "program"):
+            file, entry = manifest_file(av_path, av_manifest, source)
+            require(entry["audio_dropouts"] == 0, f"{source}: {label} take had audio dropouts")
+            if not hosted_av:
+                require(entry["dropped_frames"] == 0,
+                        f"{source}: {label} take dropped {entry['dropped_frames']} frame(s)")
+            lost = None
+            if hold_accounted:
+                frames_info = json.loads(command([
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_frames", "-show_entries", "frame=best_effort_timestamp_time",
+                    "-of", "json", file
+                ], timeout=90).stdout)["frames"]
+                times = [float(f["best_effort_timestamp_time"]) for f in frames_info]
+                bars = ffmpeg(
+                    "-i", file, "-map", "0:v:0", "-an",
+                    "-vf", "crop=iw:ih/4:0:0,scale=16:1:flags=area",
+                    "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-", timeout=90
+                ).stdout
+                lost = set()
+                prev_seq = None
+                for idx, t in enumerate(times):
+                    row = bars[idx * 16:(idx + 1) * 16]
+                    seq = sum((1 << (15 - b)) for b in range(16) if row[b] > 128) if len(row) == 16 else 0
+                    if seq == 0 or seq == prev_seq:
+                        lost.add(round(t * 30))
+                    elif prev_seq is not None and idx > 0:
+                        delta = ((seq - prev_seq) % seq_wrap) if seq_wrap else ((seq - prev_seq) & 0xffff)
+                        if delta >= 3:
+                            # A >= 3 source-frame jump in one 30 fps slot means slot idx - 1
+                            # got only an early pre-pulse frame while >= 2 newer frames were
+                            # held uncomposited by software WARP/WebKit.
+                            lost.add(round(times[idx - 1] * 30))
+                    prev_seq = seq
+            result[source] = browser_sync_check(
+                file, 30, BROWSER_PULSE_PERIOD, lost=lost, check_median=check_median, near=pulse_near
+            )
+        return result
+
     av_page = e.root / "av_pulse.html"
     av_page.write_text("""<body style='margin:0;background:#000;overflow:hidden'>
 <canvas id='c' width='320' height='180' style='width:100vw;height:100vh;display:block'></canvas>
@@ -6739,64 +7042,45 @@ function tone() {
   requestAnimationFrame(frame);
 })();
 </script></body>""")
-    cfg["sources"] = [{"id": "web", "kind": "browser", "file": str(av_page), "width": 320,
-                       "height": 180, "fps": 30, "control_audio": True}]
-    e.apply(cfg)
-    e.rpc("engine", {"running": True}, timeout=60 if WINDOWS else 30)
+    evidence["av_sync"] = run_av_pulse_take(
+        "browser A/V pulse",
+        {"id": "web", "kind": "browser", "file": str(av_page), "width": 320,
+         "height": 180, "fps": 30, "control_audio": True},
+        "av_ready.png",
+    )
 
-    def av_ready():
+    # Take 4 exercises a plain `<video>` element routed through `audio.js`'s
+    # `createMediaElementSource` + version-selected `DelayNode` path. Stop the
+    # engine first so Take 3's WebView and AudioContext are torn down cleanly
+    # and cannot satisfy Take 4's readiness check.
+    e.rpc("engine", {"running": False})
+    video_dir = e.root / "av_video"
+    video_dir.mkdir(parents=True, exist_ok=True)
+    browser_video_pulse_clip(video_dir / "av_video.mp4")
+    (video_dir / "av_video.html").write_text("""<!doctype html>
+<body style='margin:0;background:#000;overflow:hidden'>
+<video id='v' src='av_video.mp4' loop playsinline preload='auto'
+  style='width:100vw;height:100vh;display:block;object-fit:fill'></video>
+<script>
+const v = document.getElementById('v');
+const start = () => { if (v.paused) v.play().catch(() => {}); };
+v.addEventListener('canplay', start);
+start();
+</script></body>""")
+    with serve_local_dir(video_dir) as base_url:
         try:
-            png = base64.b64decode(e.rpc("snapshot", {"source": "web"})["png_base64"])
-        except RpcError:
-            return False
-        probe_png = e.root / "av_ready.png"
-        probe_png.write_bytes(png)
-        px = ffmpeg("-i", probe_png, "-vf", "crop=iw:ih/4:0:ih/4,scale=1:1:flags=area",
-                    "-pix_fmt", "gray", "-f", "rawvideo", "-").stdout
-        return bool(px) and px[0] > 128
-
-    until(av_ready, 60 if WINDOWS else 30, "browser A/V pulse page painting", interval=0.2)
-    time.sleep(1.0)
-    av_started = e.rpc("start", {"seconds": 9}, timeout=60 if WINDOWS else 30)
-    av_path = Path(av_started["manifest"])
-    av_manifest = until(lambda: finished(av_started["manifest"]), 45, "browser A/V pulse finalization")
-    until(lambda: e.rpc("status")["state"] == "idle", description="idle recorder")
-    evidence["av_sync"] = {"mode": "hold_accounted" if hold_accounted else "strict"}
-    for source in ("web", "program"):
-        file, entry = manifest_file(av_path, av_manifest, source)
-        require(entry["audio_dropouts"] == 0, f"{source}: browser A/V pulse take had audio dropouts")
-        if not hosted_av:
-            require(entry["dropped_frames"] == 0,
-                    f"{source}: browser A/V pulse take dropped {entry['dropped_frames']} frame(s)")
-        lost = None
-        if hold_accounted:
-            frames_info = json.loads(command([
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_frames", "-show_entries", "frame=best_effort_timestamp_time",
-                "-of", "json", file
-            ], timeout=90).stdout)["frames"]
-            times = [float(f["best_effort_timestamp_time"]) for f in frames_info]
-            bars = ffmpeg(
-                "-i", file, "-map", "0:v:0", "-an",
-                "-vf", "crop=iw:ih/4:0:0,scale=16:1:flags=area",
-                "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-", timeout=90
-            ).stdout
-            lost = set()
-            prev_seq = None
-            for idx, t in enumerate(times):
-                row = bars[idx * 16:(idx + 1) * 16]
-                seq = sum((1 << (15 - b)) for b in range(16) if row[b] > 128) if len(row) == 16 else 0
-                if seq == 0 or seq == prev_seq:
-                    lost.add(round(t * 30))
-                elif prev_seq is not None and ((seq - prev_seq) & 0xffff) >= 3 and idx > 0:
-                    # A >= 3 rAF jump in one 30 fps slot means slot idx - 1 got
-                    # only an early pre-pulse rAF while >= 2 newer rAF paints
-                    # were held uncomposited by software WARP/WebKit.
-                    lost.add(round(times[idx - 1] * 30))
-                prev_seq = seq
-        evidence["av_sync"][source] = browser_sync_check(
-            file, 30, BROWSER_PULSE_PERIOD, lost=lost, check_median=check_median, near=pulse_near
-        )
+            evidence["video_av_sync"] = run_av_pulse_take(
+                "browser <video> A/V pulse",
+                {"id": "web", "kind": "browser", "url": f"{base_url}/av_video.html", "width": 320,
+                 "height": 180, "fps": 30, "control_audio": True},
+                "av_video_ready.png",
+                seq_wrap=BROWSER_VIDEO_PULSE_FRAMES * BROWSER_VIDEO_PULSE_COUNT,
+            )
+        finally:
+            try:
+                e.rpc("engine", {"running": False})
+            except RpcError:
+                pass
 
 
 def scenario_linux_browser(e, cfg, evidence):
