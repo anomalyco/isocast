@@ -1,3 +1,7 @@
+//! Same-user, same-session camera reader shared by the Windows camera DLLs.
+//! Only the private callback table crosses the SDK boundary.
+#![cfg(windows)]
+
 use isocast_ipc::Stream;
 use isocast_vcam_wire::{HEADER_BYTES, Header, Mode, destination};
 use std::{
@@ -281,8 +285,8 @@ fn render(mode: Mode, yuy2: bool, picture: Option<&Picture>) -> Vec<u8> {
     packed
 }
 
-// The SDK filter owns this box for one Run interval. Only its delivery thread
-// calls fill; Stop joins that thread before returning ownership to close.
+// Each SDK source owns one box per run. The caller serializes fill and
+// returns ownership to close after the last fill.
 extern "C" fn camera_open(format: Format, yuy2: bool) -> *mut c_void {
     catch_unwind(|| {
         Mode::new(format.width, format.height, format.fps)
@@ -315,46 +319,27 @@ unsafe extern "C" fn camera_fill(receiver: *mut c_void, data: *mut u8, len: usiz
 unsafe extern "C" fn camera_close(receiver: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !receiver.is_null() {
-            // SAFETY: the filter joined the delivery thread (or never started it) and returns the open box once.
+            // SAFETY: the caller stopped delivery and returns the open box exactly once.
             drop(unsafe { Box::from_raw(receiver.cast::<Receiver>()) });
         }
     }));
 }
 
 // Hand the native factory private callbacks, not DLL exports callable by apps.
-// Layout and calling conventions match CameraApi in native/camera.h.
+// Layout and calling conventions match CameraApi in native/receiver.h.
 #[repr(C)]
-struct CameraApi {
+pub struct CameraApi {
     probe: extern "C" fn() -> Format,
     open: extern "C" fn(Format, bool) -> *mut c_void,
     fill: unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> bool,
     close: unsafe extern "C" fn(*mut c_void),
 }
-static API: CameraApi = CameraApi {
+pub static API: CameraApi = CameraApi {
     probe: camera_probe,
     open: camera_open,
     fill: camera_fill,
     close: camera_close,
 };
-
-unsafe extern "C" {
-    fn camera_factory(
-        api: &CameraApi,
-        cls: *const c_void,
-        iid: *const c_void,
-        out: *mut *mut c_void,
-    ) -> i32;
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "system" fn DllGetClassObject(
-    cls: *const c_void,
-    iid: *const c_void,
-    out: *mut *mut c_void,
-) -> i32 {
-    // SAFETY: COM supplies the CLSID, IID and output slot per DllGetClassObject's ABI; API lives for the DLL's lifetime.
-    unsafe { camera_factory(&API, cls, iid, out) }
-}
 
 #[cfg(test)]
 mod tests {

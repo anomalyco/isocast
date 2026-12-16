@@ -1,6 +1,11 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        for file in ["native/filter.cpp", "native/server.cpp", "native/camera.h"] {
+        for file in [
+            "native/filter.cpp",
+            "native/server.cpp",
+            "native/camera.h",
+            "../isocast-vcam-receiver/native/receiver.h",
+        ] {
             println!("cargo:rerun-if-changed={file}");
         }
         cc::Build::new()
