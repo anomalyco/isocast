@@ -544,18 +544,25 @@ fn guarded_files(setup: &Setup, home: &str) -> Vec<String> {
             SourceKind::Browser(page) => files.extend(page.file.as_deref()),
             _ => {}
         }
-        for filter in &source.filters {
-            match &filter.kind {
-                FilterKind::ImageMask(mask) => files.push(&mask.path),
-                FilterKind::ApplyLut(lut) => files.push(&lut.path),
-                _ => {}
-            }
+    }
+    for filter in setup
+        .sources
+        .iter()
+        .flat_map(|s| &s.filters)
+        .chain(setup.scenes.iter().flat_map(|s| &s.filters))
+    {
+        match &filter.kind {
+            FilterKind::ImageMask(mask) => files.push(&mask.path),
+            FilterKind::ApplyLut(lut) => files.push(&lut.path),
+            FilterKind::Shader(shader) => files.push(&shader.file),
+            _ => {}
         }
     }
     for (_, transition) in setup.transitions() {
         match &transition.kind {
             TransitionKind::LumaWipe(wipe) => files.extend(wipe.image.as_deref()),
             TransitionKind::Stinger(stinger) => files.push(&stinger.file),
+            TransitionKind::Shader(shader) => files.push(&shader.file),
             _ => {}
         }
     }

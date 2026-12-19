@@ -3,7 +3,7 @@ use isocast_protocol::virtual_camera::{VirtualCameraRemoval, VirtualCameraStatus
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Start the live setup's virtual_camera selection. Never installs anything.
+    /// Start the live setup's virtual_camera selection.
     Start {
         #[arg(long)]
         json: bool,
@@ -18,8 +18,14 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Remove the camera from macOS before deleting Isocast (release app):
-    /// stops it, then macOS asks for an administrator password.
+    /// Install or repair the signed DirectShow camera for this Windows user.
+    #[command(visible_alias = "repair")]
+    Install {
+        /// Print camera registration and readiness as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove this user's Windows camera registration or the macOS extension.
     Remove {
         #[arg(long)]
         json: bool,
@@ -33,7 +39,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
                 "{}",
                 isocast_protocol::platform_text::select_linux(
                     "Removing Isocast Virtual Camera: enter an administrator password when macOS asks…",
-                    "Requesting removal of Isocast Virtual Camera; Windows support depends on this build",
+                    "Removing Isocast Camera for this Windows user…",
                     "Isocast does not remove Linux v4l2loopback devices"
                 )
             );
@@ -51,11 +57,17 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::Start { json } => (Method::VirtualCameraStart, json),
         Command::Stop { json } => (Method::VirtualCameraStop, json),
         Command::Status { json } => (Method::VirtualCameraStatus, json),
+        Command::Install { json } => (Method::VirtualCameraInstall, json),
         Command::Remove { .. } => unreachable!("handled above"),
     };
+    let installing = matches!(method, Method::VirtualCameraInstall);
     let status: VirtualCameraStatus = Client::connect_or_launch()?.call(method)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&status)?);
+    } else if installing {
+        println!(
+            "Isocast Camera registered for this Windows user. Start it with `isocast vcam start`."
+        );
     } else {
         print(&status);
     }

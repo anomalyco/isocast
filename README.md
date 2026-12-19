@@ -186,7 +186,7 @@ per source and the session file that lines them up.
 **Studio Mode.** Line up the next scene in the preview while the program
 stays on air, then take it live with a cut, a fade or a stinger.
 
-![Studio Mode while recording: the Starting soon intro in preview on the left, the live Screen scene in the program on the right, the Transition button with Cut, Fade and Fade to Black between them, and in the scene list a red PGM tag on Screen and a green PVW tag on Intro](docs/images/studio.png)
+![Studio Mode while recording: Intro is in preview on the left and Main is live on the right. The Transition button, Cut, Fade and Fade to Black sit between them.](docs/images/studio.png)
 
 **Multiview.** The preview, the program and every scene in one window,
 with a red tally on what's on air and green on what's next.
@@ -284,11 +284,11 @@ sudo apt install -t bookworm-backports libpipewire-0.3-0 pipewire wireplumber
 sha256sum --ignore-missing -c SHA256SUMS && sudo apt install ./isocast-*-debian12-$(dpkg --print-architecture).deb
 ```
 
-**Browser sources:** the Ubuntu 24.04 `.deb` includes the browser helper
-and installs its dependencies; the Debian 12 `.deb` omits it. The portable
-tarball includes the helper for systems with glibc 2.39 or newer, WebKitGTK 6
-and GTK 4's `gtk4-broadwayd`. Without that runtime only browser sources are
-unavailable; `isocast doctor` reports why.
+**Browser sources:** in 0.0.10 the Ubuntu 24.04 `.deb` includes the browser
+helper and the Debian 12 `.deb` omits it. Starting with 0.0.11 both packages
+build the helper for their own distribution. The tarball needs WebKitGTK 6
+and GTK 4's `gtk4-broadwayd`. On Ubuntu, use the `.deb` to install the
+AppArmor profile for WebKit's sandbox. Run `isocast doctor` to check it.
 
 **Other glibc distributions (including Arch), or a per-user install:**
 choose `isocast-linux-<arch>.tar.gz` for `uname -m` (`x86_64` or `aarch64`).
@@ -351,7 +351,8 @@ Allow TCP 47470 only from intended clients on your LAN or VPN. See
 The install downloads verified Cisco OpenH264 for software H.264 recording
 and streaming (`--engine-only --no-openh264` skips it). GStreamer adds file
 decoding; PipeWire adds desktop capture and playback; GTK 4 and WebKitGTK 6
-add browser sources on glibc 2.39+. None is needed for synthetic takes or RTMP.
+add browser sources when WebKit's sandbox is available. None is needed for
+synthetic takes or RTMP.
 
 ## First steps
 

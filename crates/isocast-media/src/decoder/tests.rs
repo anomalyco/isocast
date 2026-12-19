@@ -619,6 +619,13 @@ fn live_recorded_webm_has_its_real_length() {
     let pictures = pictures(&path);
     assert_pictures(&pictures, (256, 144), 30, 90);
     assert!(pictures.last().unwrap().2 < info.duration);
+    // Both a loop and a stinger need time for the last frame to play.
+    let video_end = pictures.last().unwrap().2 + Duration::from_secs(1) / 30;
+    assert!(
+        close(info.duration, video_end, Duration::from_millis(20)),
+        "video ends at {video_end:?}, duration {:?}",
+        info.duration
+    );
     let (samples, chunks) = sound(&path);
     assert_contiguous(&chunks);
     assert!((samples.len() / 2).abs_diff(144_000) < 1_000);
@@ -638,10 +645,10 @@ fn live_recorded_webm_has_its_real_length() {
 
 #[test]
 fn matroska_header_says_whether_its_length_is_stored() {
-    assert!(!matroska_lacks_duration(&fixture("vp9-opus.webm")));
-    assert!(matroska_lacks_duration(&fixture("live.webm")));
-    assert!(matroska_lacks_duration(&fixture("live-sound.webm")));
-    assert!(!matroska_lacks_duration(&fixture("h264-aac.mp4")));
+    assert!(matroska_has_duration(&fixture("vp9-opus.webm")));
+    assert!(!matroska_has_duration(&fixture("live.webm")));
+    assert!(!matroska_has_duration(&fixture("live-sound.webm")));
+    assert!(!matroska_has_duration(&fixture("h264-aac.mp4")));
     // Truncated or hostile headers never panic.
     let header = [0x1A, 0x45, 0xDF, 0xA3, 0x80];
     let segment = [
@@ -650,42 +657,57 @@ fn matroska_header_says_whether_its_length_is_stored() {
     let with = |rest: &[u8]| [&header[..], &segment, rest].concat();
     // A SeekHead naming Info's ID as data, then Info with a Duration.
     let seek = [0x11, 0x4D, 0x9B, 0x74, 0x84, 0x15, 0x49, 0xA9, 0x66];
-    let info = [0x15, 0x49, 0xA9, 0x66, 0x84, 0x44, 0x89, 0x81, 0x00];
+    let info = [
+        0x15, 0x49, 0xA9, 0x66, 0x87, 0x44, 0x89, 0x84, 0x3F, 0x80, 0, 0,
+    ];
     assert_eq!(
-        ebml_info_lacks_duration(&with(&[&seek[..], &info].concat())),
-        Some(false)
-    );
-    assert_eq!(
-        ebml_info_lacks_duration(&with(&[0x15, 0x49, 0xA9, 0x66, 0x80])),
+        ebml_info_has_duration(&with(&[&seek[..], &info].concat())),
         Some(true)
     );
-    assert_eq!(ebml_info_lacks_duration(&with(&seek)), None);
+    // A placeholder Duration does not turn a live recording into an indexed file.
+    let prefix = [0x15, 0x49, 0xA9, 0x66, 0x8B, 0x44, 0x89, 0x88];
+    for ticks in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let bytes = with(&[&prefix[..], &ticks.to_be_bytes()].concat());
+        assert_eq!(ebml_info_has_duration(&bytes), Some(false));
+    }
+    let bytes = with(&[&prefix[..], &1000f64.to_be_bytes()].concat());
+    assert_eq!(ebml_info_has_duration(&bytes), Some(true));
+    assert_eq!(ebml_info_has_duration(&bytes[..bytes.len() - 4]), None);
     assert_eq!(
-        ebml_info_lacks_duration(&with(&[0x15, 0x49, 0xA9, 0x66, 0xFF, 0x00])),
+        ebml_info_has_duration(&with(&[0x15, 0x49, 0xA9, 0x66, 0x80])),
+        Some(false)
+    );
+    assert_eq!(ebml_info_has_duration(&with(&seek)), None);
+    assert_eq!(
+        ebml_info_has_duration(&with(&[0x15, 0x49, 0xA9, 0x66, 0xFF, 0x00])),
         None
     );
-    assert_eq!(ebml_info_lacks_duration(&[0x1A, 0x45, 0xDF]), None);
-    assert_eq!(ebml_info_lacks_duration(&[0; 64]), None);
+    assert_eq!(ebml_info_has_duration(&[0x1A, 0x45, 0xDF]), None);
+    assert_eq!(ebml_info_has_duration(&[0; 64]), None);
 }
 
 #[test]
 fn a_live_recording_too_long_to_read_through_is_refused() {
     // No time to read it through: the length read so far is never used.
-    let path = fixture("live.webm");
-    let so_far = Some(Duration::from_millis(121));
-    let err = scan_length(&path, so_far, true, Duration::ZERO).unwrap_err();
-    let text = format!("{err:#}");
-    assert!(
-        text.contains("live.webm") && text.contains("-c copy"),
-        "{text}"
-    );
-    // A length that is only an estimate is kept instead.
+    for name in ["live.webm", "live-sound.webm"] {
+        let path = fixture(name);
+        let opened = open(&path, Want::Info).unwrap();
+        let err = matroska_duration(&path, &opened, Duration::ZERO).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains(name) && text.contains("-c copy"), "{text}");
+    }
+    // A stored length needs no scan budget.
+    let path = fixture("vp9-opus.webm");
+    let opened = open(&path, Want::Info).unwrap();
+    let stored = opened.duration().unwrap();
     assert_eq!(
-        scan_length(&path, so_far, false, Duration::ZERO).unwrap(),
-        so_far
+        matroska_duration(&path, &opened, Duration::ZERO).unwrap(),
+        stored
     );
     // With time, the whole file is read.
-    let read = scan_length(&path, so_far, true, SCAN).unwrap().unwrap();
+    let path = fixture("live.webm");
+    let opened = open(&path, Want::Info).unwrap();
+    let read = matroska_duration(&path, &opened, SCAN).unwrap();
     assert!(
         close(read, Duration::from_secs(3), Duration::from_millis(60)),
         "{read:?}"

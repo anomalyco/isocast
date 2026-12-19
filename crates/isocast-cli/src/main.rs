@@ -684,7 +684,7 @@ enum Command {
         #[command(subcommand)]
         command: projector::Command,
     },
-    /// Feed a picture to Isocast Virtual Camera (extension approval required once).
+    /// Configure and control Isocast Virtual Camera.
     Vcam {
         #[command(subcommand)]
         command: virtual_camera::Command,
@@ -859,8 +859,8 @@ enum StreamCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Show each destination's state, bitrates, dropped frames, congestion
-    /// and reconnects, and whether its stream key is set.
+    /// Show each destination's state, bitrates, dropped frames, outages,
+    /// congestion and reconnects, and whether its stream key is set.
     Status {
         /// Which canvas: main ([stream]), or vertical ([vertical.stream],
         /// with its own destinations and keys).
@@ -4982,7 +4982,7 @@ fn print_stream_lines(stream: &StreamStatus) {
         } else {
             "; turned off"
         },
-        match (stream.key_set, main) {
+        match (stream.key_set || stream.key_problem.is_some(), main) {
             (true, _) => String::new(),
             (false, true) => "; no stream key set (`isocast stream key set`)".into(),
             (false, false) => format!(
@@ -5030,8 +5030,17 @@ fn print_stream_lines(stream: &StreamStatus) {
             stream.reconnects
         );
     }
+    if stream.outage_frames > 0 || stream.outage_seconds > 0.0 {
+        println!(
+            "  Network outages: {} frames lost, {:.1} s reconnecting",
+            stream.outage_frames, stream.outage_seconds
+        );
+    }
     if let Some(error) = &stream.last_error {
         println!("  last error: {error}");
+    }
+    if let Some(problem) = &stream.key_problem {
+        println!("  {problem}");
     }
     if let Some(warning) = &stream.bitrate_warning {
         println!("  warning: {warning}");

@@ -27,6 +27,7 @@ A complete session description.
 | `sources` | list of [Source](#source) | Every input the session can use. Default `[]`. |
 | `stream` | [StreamSettings](#streamsettings) (optional) | Live streaming of the program, if set up. The stream key is never part of a setup: `isocast stream key set` keeps it in the Keychain. |
 | `transition` | [Transition](#transition) | How the program changes scenes unless a switch says otherwise. |
+| `transition_presets` | map of [Transition](#transition) | Named scene transitions saved with the collection, including their settings and duration. |
 | `version` (required) | integer | Setup format version. Must be 1. |
 | `vertical` | [VerticalCanvas](#verticalcanvas) (optional) | A second, vertical canvas (for Shorts, Reels, TikTok) showing the same scenes, with its own recording and stream. Absent: none. |
 | `virtual_camera` | [VirtualCameraSettings](#virtualcamerasettings) | |
@@ -60,7 +61,7 @@ One of:
 
 ## VerticalCanvas
 
-Another canvas, upright by default, that shows the setup's scenes: the `[vertical]` canvas or one of `[[canvases]]`. A scene is laid out on it by its arrangement for it (`vertical`, or `canvases.<id>`) if it has one, else it shows the main picture fitted inside this canvas and centred (letterboxed; items placed by `layout` are laid out again on this canvas's size). Its program has the same audio mix as the main one (`recording.program.audio`).
+Another canvas, upright by default, that shows the setup's scenes: the `[vertical]` canvas or one of `[[canvases]]`. A scene is laid out on it by its arrangement for it (`vertical`, or `canvases.<id>`) if it has one, else it shows the main picture fitted inside this canvas and centred (letterboxed; items placed by `layout` are laid out again on this canvas's size). It uses the main program's audio sources (`recording.program.audio`); scene-following sources follow this canvas.
 
 | Field | Type | Description |
 |---|---|---|
@@ -75,11 +76,11 @@ Another canvas, upright by default, that shows the setup's scenes: the `[vertica
 
 ## VerticalRecording
 
-How the vertical program is recorded, in `recording.folder` alongside the main program. Its sound is the main program's mix (`recording.program.audio`): both canvases share one audio mix.
+How the vertical program is recorded, in `recording.folder` alongside the main program. Both canvases use `recording.program.audio`; each hears scene-following sources only in its own visible scene tree.
 
 | Field | Type | Description |
 |---|---|---|
-| `audio` | list of string | Must be empty: the vertical program has the main program's audio mix (`recording.program.audio`). |
+| `audio` | list of string | Must be empty: list audio sources in `recording.program.audio`. |
 | `enabled` | boolean |  Default `true`. |
 | `encoder` | [Encoder](#encoder) |  Default `{"bit_depth": 8, "codec": "hevc", "container": "mov", "quality": "high"}`. |
 | `filename` | string | File name without extension. Tokens: {date}, {time}. Must differ from `recording.program.filename`. Default `"{date} {time} vertical"`. |
@@ -248,13 +249,14 @@ Pixels cut from the edges of a source.
 
 ## Easing
 
-How motion speeds up and slows down: one of four names, or CSS's `cubic-bezier()` and `steps()`.
+How motion speeds up and slows down: one of four names, CSS's `cubic-bezier()` and `steps()`, or a damped harmonic oscillator `spring`.
 
 One of:
 
 - [EasingName](#easingname)
 - [CubicBezierForm](#cubicbezierform)
 - [StepsForm](#stepsform)
+- [SpringForm](#springform)
 
 ## EasingName
 
@@ -294,6 +296,24 @@ One of:
 - `"end"`: At the end of each step: the last jump is at the end.
 - `"both"`: At both ends: n + 1 levels, from 0 to 1, each held as long.
 - `"none"`: At neither: n levels from 0 to 1, the first and last held as long as the others.
+
+## SpringForm
+
+Spring easing: `{ spring = { stiffness = 170, damping = 26, mass = 1 } }`.
+
+| Field | Type | Description |
+|---|---|---|
+| `spring` (required) | [SpringParams](#springparams) | |
+
+## SpringParams
+
+Parameters for a damped harmonic oscillator spring.
+
+| Field | Type | Description |
+|---|---|---|
+| `damping` | number | Damping coefficient (> 0, finite; 26 if absent). Default `26.0`. |
+| `mass` | number | Mass (> 0, finite; 1 if absent). Default `1.0`. |
+| `stiffness` | number | Spring stiffness (> 0, finite; 170 if absent). Default `170.0`. |
 
 ## Radius
 
@@ -384,11 +404,13 @@ The ISO files' encoder: [`Encoder`]'s fields, but `bit_depth` can be left out (i
 | Field | Type | Description |
 |---|---|---|
 | `canvases` | map of [SceneLayout](#scenelayout) | Its arrangements on the setup's `[[canvases]]`, by canvas id, as `vertical` is on the vertical canvas. |
+| `filters` | list of [Filter](#filter) | Video filters applied in order to the composited scene, including when nested. These keep the canvas size and never affect source ISOs. Crop, scaling, size-limited scroll and live source masks are source-only. |
 | `id` (required) | string | |
 | `items` | list of [SceneItem](#sceneitem) | Items drawn back to front. Default `[]`. |
 | `layout` | [Layout](#layout) (optional) | How its items with a `layout` are laid out: the scene is their root container, the size of the canvas (CSS block layout if absent). Only the fields for children apply. |
 | `name` | string (optional) | |
 | `transition` | [Transition](#transition) (optional) | How the program changes to this scene, in place of the setup's transition, unless a switch names its own (OBS's transition override). |
+| `transition_from` | map of [Transition](#transition) | Per-pair transition overrides: the transition used when switching to this scene from the named scene id, in place of `transition` and the setup's transition (unless the switch itself names one). |
 | `vertical` | [SceneLayout](#scenelayout) (optional) | Its arrangement on the setup's vertical canvas, in place of `layout` and `items`. Absent: the main picture fitted inside the vertical canvas and centred (letterboxed): items placed by `rect` are scaled and centred with it, items placed by `layout` are laid out again on the vertical canvas's size. |
 
 ## SceneLayout
@@ -402,16 +424,19 @@ How a scene is arranged on the vertical canvas, in place of its own `layout` and
 
 ## SceneItem
 
-Something drawn in a scene: a video source, a scene, content (text or an image made from settings), or (with none of them) a box that is just its style, and a group for the items in `children`.
+An item in a scene: a source, a scene, content (text or an image made from settings), or a styled box that groups the items in `children`. Audio-only items have no visual placement.
 
 | Field | Type | Description |
 |---|---|---|
 | `align` | [Align](#align) | Where the picture sits in the rect when it doesn't fill it, and which part shows when it overflows (OBS's alignment in the bounding box). Centred by default. |
+| `animate_changes` | [AnimateChanges](#animatechanges) (optional) | Animates changes to the item's properties from their current on-screen values to the new ones (CSS's `transition`). |
 | `animations` | list of [Animation](#animation) | Keyframe sets it plays (CSS's `animation`), each on its clock: `[{ keyframes = "slide-in", duration_ms = 400 }]`. A later one wins over an earlier one on the same property. |
 | `blend` | [Blend](#blend) | How the item combines with what is drawn below it (OBS's blending modes): `normal` (the default), `additive`, `subtract`, `screen`, `multiply`, `lighten` or `darken`. Its children use their own. |
 | `children` | list of [SceneItem](#sceneitem) | Items drawn on top of this one, back to front, placed relative to its rect and moved, scaled, rotated and faded with it. |
 | `content` | [Content](#content) (optional) | Or text or an image the engine makes from these settings, without a source: `{ kind = "text", text = "Hi", size = 48 }` (the text source's settings; `data = "key"` shows a data key's value) or `{ kind = "image", path = "logo.png" }`. Give it an `id` to patch it. |
 | `crop` | [Crop](#crop) | Pixels cut from each edge of the source before it is scaled. |
+| `enter` | [Animation](#animation) (optional) | Keyframe animation played when the item appears (added or made visible); cannot be set together with `show_transition`. |
+| `exit` | [Animation](#animation) (optional) | Keyframe animation played when the item disappears (removed or hidden); leaves layout flow immediately and keeps drawing until it ends. Cannot be set together with `hide_transition`. |
 | `fit` | [Fit](#fit) | How the picture fills the rect. New API items use `none` (native size times transform scale). Omission in old files retains legacy stretch; explicitly chosen `stretch` is always saved. |
 | `hide_transition` | [ItemTransition](#itemtransition) (optional) | How it disappears when hidden (OBS's hide transition). |
 | `id` | string (optional) | Identifies the item for patches and transitions; its source's id if absent. Unique within its scene. |
@@ -421,8 +446,9 @@ Something drawn in a scene: a video source, a scene, content (text or an image m
 | `scale_filter` | [ScaleFilter](#scalefilter) | How the picture is resampled to the size it is drawn at: `point`, `bilinear` (the default), `bicubic`, `lanczos` or `area` (OBS's scale filtering). |
 | `scene` | string (optional) | Or the id of a scene it shows (OBS's nested scenes): the scene drawn at the canvas size, transparent where it shows nothing, and scaled to fill the rect like a source. |
 | `show_transition` | [ItemTransition](#itemtransition) (optional) | How it appears when it becomes visible (OBS's show transition): a `fade`, or a `slide` in from a side; at once if absent. |
-| `source` | string (optional) | The id of the video source it shows; absent for a box or group. |
+| `source` | string (optional) | The id of the source. Audio-only sources have neither `rect` nor `layout`; visibility controls their audio when `audio.follow_scene` is set on the source. |
 | `style` | [Style](#style) | |
+| `temporal` | [ItemTemporal](#itemtemporal) (optional) | Opt-in temporal playback (`delay_ms`, `freeze`, `speed`) sampled from this item's video source ring buffer (`sources[].history_frames`). |
 | `visible` | boolean |  Default `true`. |
 
 ## Align
@@ -430,6 +456,31 @@ Something drawn in a scene: a video source, a scene, content (text or an image m
 Where a picture sits in its item's rect.
 
 One of: `"center"`, `"top"`, `"bottom"`, `"left"`, `"right"`, `"top_left"`, `"top_right"`, `"bottom_left"`, `"bottom_right"`.
+
+## AnimateChanges
+
+Animates changes to an item's properties from their current on-screen values to the new ones (CSS's `transition`).
+
+| Field | Type | Description |
+|---|---|---|
+| `duration_ms` (required) | integer | How long each change takes, in milliseconds. |
+| `easing` | [Easing](#easing) | How motion speeds up and slows down (`ease_in_out` if absent). |
+| `properties` | list of [AnimatedProperty](#animatedproperty) | Which properties animate when they change; all of them if absent or empty (`layout`, `opacity`, `transform`, `background`, `border`, `radius`, `shadow`, `crop`). |
+
+## AnimatedProperty
+
+A property [`AnimateChanges`] can interpolate when an apply, data or layout change alters it.
+
+One of:
+
+- `"layout"`: The item's resolved rect (FLIP: layout never runs per frame).
+- `"opacity"`: The item's opacity.
+- `"transform"`: The item's `style.transform`.
+- `"background"`: The item's `style.background` colour.
+- `"border"`: The item's `style.border` width and colour.
+- `"radius"`: The item's `style.radius`.
+- `"shadow"`: The item's `style.shadow`.
+- `"crop"`: The item's `crop`.
 
 ## Animation
 
@@ -770,298 +821,24 @@ Moves, scales, rotates and flips an item around its centre.
 | `scale` | number |  Default `1.0`. |
 | `translate` | list of number | [x, y] in pixels. Default `[0.0, 0.0]`. |
 
-## Transition
+## ItemTemporal
 
-How the program changes from one scene to the next.
-
-| Field | Type | Description |
-|---|---|---|
-| `duration_ms` | integer | How long it takes, in milliseconds (300 if absent, at most 10 s). A cut ignores it, and a stinger lasts as long as its video. Default `300`. |
-
-Plus one of these, chosen by its tag:
-
-- `kind = "cut"`. Straight to the next scene.
-- `kind = "fade"`. The next scene fades in over the current one.
-- `kind = "swipe"`: [Swipe](#swipe) The next scene slides in over the current one, or the current one slides away to uncover it.
-- `kind = "slide"`: [Slide](#slide) The next scene pushes the current one off the canvas.
-- `kind = "fade_to_color"`: [FadeToColor](#fadetocolor) The current scene fades to a colour, then the colour fades to the next scene.
-- `kind = "luma_wipe"`: [LumaWipe](#lumawipe) The next scene appears in the order of a greyscale pattern's brightness, dark first.
-- `kind = "stinger"`: [Stinger](#stinger) A video plays over the switch, hiding it (OBS's Stinger).
-- `kind = "move"`: [Move](#move) Items in both scenes (the same id, showing the same thing) move, resize, turn and fade to their new place; the others fade out or in.
-
-## Swipe
+Per-item temporal playback over a video source's opt-in frame ring buffer (`sources[].history_frames`). Lets one item play a source delayed, frozen, or in slow motion while another item shows the same source live.
 
 | Field | Type | Description |
 |---|---|---|
-| `direction` | [Direction](#direction) | Which way the moving scene goes: left (it comes in from the right edge, or leaves by the left), right, up or down. Default `"left"`. |
-| `easing` | [Easing](#easing) |  Default `"ease_in_out"`. |
-| `swipe_in` | boolean | The next scene slides in over the current one (true, the default), or the current one slides away to uncover the next (false). Default `true`. |
-
-## Slide
-
-| Field | Type | Description |
-|---|---|---|
-| `direction` | [Direction](#direction) | Which way both scenes move: left (the next comes in from the right edge), right, up or down. Default `"left"`. |
-| `easing` | [Easing](#easing) |  Default `"ease_in_out"`. |
-
-## FadeToColor
-
-| Field | Type | Description |
-|---|---|---|
-| `color` | [Color](#color) | The colour passed through (`#rgb` or `#rrggbb`; black by default). Default `"#000000"`. |
-| `switch_point` | number | How far through the transition, 0 to 100 (%), the colour is at its fullest and the scenes switch behind it. Default `50.0`. |
-
-## LumaWipe
-
-| Field | Type | Description |
-|---|---|---|
-| `image` | string (optional) | Or a picture whose brightness gives the order (dark first), stretched over the canvas: absolute, `~/...`, or relative to the setup file. If it can't be read, the pattern is used. |
-| `invert` | boolean | Reverse the order: bright first. Default `false`. |
-| `pattern` | [LumaPattern](#lumapattern) |  Default `"horizontal"`. |
-| `softness` | number | How soft the edge is, 0 (sharp) to 1. Default `0.029999999329447746`. |
-
-## LumaPattern
-
-A built-in greyscale pattern for a luma wipe; the next scene appears where it is darkest first.
-
-One of:
-
-- `"horizontal"`: From the left edge to the right.
-- `"vertical"`: From the top edge to the bottom.
-- `"diagonal"`: From the top left corner to the bottom right.
-- `"barn_door_horizontal"`: From a vertical line down the middle out to the left and right.
-- `"barn_door_vertical"`: From a horizontal line across the middle out to the top and bottom.
-- `"box"`: A rectangle growing from the centre.
-- `"circle"`: A circle growing from the centre.
-- `"diamond"`: A diamond growing from the centre.
-- `"clock"`: A hand sweeping clockwise from twelve o'clock.
-- `"blinds_horizontal"`: Eight horizontal bands, each wiping down.
-- `"blinds_vertical"`: Eight vertical bands, each wiping right.
-- `"checkerboard"`: A checkerboard of squares wiping right, the white squares after the black.
-
-## Stinger
-
-A video played over the switch (OBS's Stinger). It lasts as long as the video. Transparent parts need a video with alpha (ProRes 4444 or HEVC with alpha in a .mov, or VP9 or VP8 with alpha in a .webm, as OBS uses), or a matte.
-
-| Field | Type | Description |
-|---|---|---|
-| `cut_point_ms` | integer (optional) | When the scenes switch behind the video, in milliseconds from its start; half way through if absent. Not used with a matte. |
-| `file` (required) | string | The video: absolute, `~/...`, or relative to the setup file. It must be in the setup's transitions when a recording starts, which loads it. |
-| `matte` | [Matte](#matte) (optional) | A track matte in the same video (OBS's track matte): where it is white the next scene shows, where black the current one, and grey blends them; the video's other half plays on top. |
-
-## Matte
-
-| Field | Type | Description |
-|---|---|---|
-| `invert` | boolean | Swap black and white. Default `false`. |
-| `layout` | [MatteLayout](#mattelayout) |  Default `"side_by_side"`. |
-
-## MatteLayout
-
-Where the matte is in the stinger's video.
-
-One of:
-
-- `"side_by_side"`: The picture on the left half, the matte on the right.
-- `"stacked"`: The picture on the top half, the matte below.
-
-## Move
-
-| Field | Type | Description |
-|---|---|---|
-| `easing` | [Easing](#easing) |  Default `"ease_in_out"`. |
-
-## Source
-
-One input. `id` is the stable machine identifier; `name` is a label.
-
-| Field | Type | Description |
-|---|---|---|
-| `audio` | [AudioSettings](#audiosettings) | For audio sources: the program mix and sync settings. |
-| `audio_filters` | list of [AudioFilter](#audiofilter) | For audio sources: filters run on the sound, in order, before the program mix (ISO files keep it as captured unless `recording.iso.filtered`). |
-| `encoder` | [SourceEncoder](#sourceencoder) | For video sources: how its own ISO file is encoded, over `recording.iso.encoder`. Left out, it follows the recording settings. |
-| `filters` | list of [Filter](#filter) | For video sources: effect filters run on the picture, in order, wherever it is shown (ISO files keep it as captured). |
-| `id` (required) | string | Stable identifier, lowercase letters, digits and dashes. |
-| `name` | string (optional) | Display label. Defaults to the id. |
-
-Plus one of these, chosen by its tag:
-
-- `kind = "display"`: [DisplaySource](#displaysource)
-- `kind = "window"`: [WindowSource](#windowsource)
-- `kind = "application"`: [ApplicationSource](#applicationsource)
-- `kind = "application_audio"`: [ApplicationAudioSource](#applicationaudiosource)
-- `kind = "camera"`: [CameraSource](#camerasource)
-- `kind = "microphone"`: [MicrophoneSource](#microphonesource)
-- `kind = "system_audio"`: [SystemAudioSource](#systemaudiosource)
-- `kind = "color"`: [ColorSource](#colorsource)
-- `kind = "image"`: [ImageSource](#imagesource)
-- `kind = "slideshow"`: [SlideshowSource](#slideshowsource)
-- `kind = "text"`: [TextSource](#textsource)
-- `kind = "media"`: [MediaSource](#mediasource)
-- `kind = "browser"`: [BrowserSource](#browsersource)
-- `kind = "test_pattern"`: [TestPatternSource](#testpatternsource)
-- `kind = "tone"`: [ToneSource](#tonesource)
-
-## AudioSettings
-
-How an audio source sounds in the program mix, and its sync offset. ISO files keep the source's audio as captured, only shifted by the offset.
-
-| Field | Type | Description |
-|---|---|---|
-| `balance` | number | Where it sits between left (−1) and right (1) in the program mix; 0, the centre, keeps both sides as captured. `audio.pan_law` says how the far side is lowered. Mono sources start centred. Default `0.0`. |
-| `gain_db` | number | Volume change in the program mix, in dB (0 keeps it as captured). Default `0.0`. |
-| `iso` | boolean (optional) | Include this source's own sound in its ISO. Absent follows the ISO audio policy; false is an explicit opt-out, true an explicit opt-in. |
-| `monitor` | [Monitoring](#monitoring) | Whether it is heard through the monitoring device (`audio.monitoring_device`) while recording, after gain, mute and balance. Default `"off"`. |
-| `mono` | boolean | Downmix stereo to mono in the program and monitoring, before balance: (left + right) / 2 in both channels. Raw ISO audio stays as captured. |
-| `muted` | boolean | Left out of the program mix. Default `false`. |
-| `offset_ms` | integer | Shift the audio later (positive) or earlier, in milliseconds, in every file, to line it up with the video. Default `0`. |
-
-## Monitoring
-
-Whether a source is heard through the monitoring device, as in OBS's Advanced Audio Properties.
-
-One of:
-
-- `"off"`: Not heard (Monitor Off).
-- `"monitor_only"`: Heard, but left out of the program mix; ISO files still have it (Monitor Only).
-- `"monitor_and_output"`: Heard, and in the program mix (Monitor and Output).
-
-## AudioFilter
-
-One filter in a source's audio chain.
-
-| Field | Type | Description |
-|---|---|---|
-| `enabled` | boolean | A filter that is off is skipped. |
-| `id` | string (optional) | Identifies the filter for patches; its kind if absent. Unique within its source. |
-
-Plus one of these, chosen by its tag:
-
-- `kind = "gain"`: [Gain](#gain)
-- `kind = "invert_polarity"`: [InvertPolarity](#invertpolarity)
-- `kind = "noise_gate"`: [NoiseGate](#noisegate)
-- `kind = "noise_suppression"`: [NoiseSuppression](#noisesuppression)
-- `kind = "compressor"`: [Compressor](#compressor)
-- `kind = "limiter"`: [Limiter](#limiter)
-- `kind = "expander"`: [Expander](#expander)
-- `kind = "upward_compressor"`: [UpwardCompressor](#upwardcompressor)
-- `kind = "equalizer"`: [Equalizer](#equalizer)
-
-## Gain
-
-Raises or lowers the volume (OBS's Gain).
-
-| Field | Type | Description |
-|---|---|---|
-| `gain_db` | number | −30 to 30 dB. Default `0.0`. |
-
-## InvertPolarity
-
-Flips the waveform upside down, to fix a microphone that cancels another out (OBS's Invert Polarity).
-
-Type: object.
-
-## NoiseGate
-
-Silences the sound while it is quieter than a threshold, cutting background noise between words (OBS's Noise Gate).
-
-| Field | Type | Description |
-|---|---|---|
-| `attack_ms` | number | 1 to 10000 ms to fade in when opening. Default `25.0`. |
-| `close_threshold_db` | number | −96 to 0 dBFS: an open gate closes when the sound falls below this. Set it above the background noise. Default `-32.0`. |
-| `hold_ms` | number | 0 to 10000 ms to stay open after the sound falls below the close threshold, so pauses between words don't close it. Default `200.0`. |
-| `open_threshold_db` | number | −96 to 0 dBFS: a closed gate opens when the sound rises above this. Set it a little below your voice. Default `-26.0`. |
-| `release_ms` | number | 1 to 10000 ms to fade out when closing. Default `150.0`. |
-
-## NoiseSuppression
-
-Removes background noise (fans, hum, hiss) while keeping voices, with RNNoise, a small neural network (OBS's Noise Suppression, RNNoise method). It works 20 ms behind, which the program mix and filtered ISO files make up for, so the sound stays in sync.
-
-Type: object.
-
-## Compressor
-
-Turns down the sound above a threshold, evening out loud and quiet parts; or, with a sidechain source, turns this source down while that one makes sound (ducking music under a voice) (OBS's Compressor).
-
-| Field | Type | Description |
-|---|---|---|
-| `attack_ms` | number | 1 to 500 ms to react when the sound gets louder. Default `6.0`. |
-| `output_gain_db` | number | −32 to 32 dB added afterwards to bring the level back up; not applied when ducking with a sidechain source. Default `0.0`. |
-| `ratio` | number | 1 to 32: how much sound above the threshold is reduced; at 4, 8 dB over comes out 2 dB over. Default `10.0`. |
-| `release_ms` | number | 1 to 1000 ms to recover when it gets quieter. Default `60.0`. |
-| `sidechain_source` | string (optional) | The id of another audio source whose sound drives the reduction instead of this one's (ducking). |
-| `threshold_db` | number | −60 to 0 dBFS: where reduction starts. Default `-18.0`. |
-
-## Limiter
-
-Keeps peaks from ever going over a level (OBS's Limiter). Best last in the chain.
-
-| Field | Type | Description |
-|---|---|---|
-| `release_ms` | number | 1 to 1000 ms to recover after a peak. Default `60.0`. |
-| `threshold_db` | number | −60 to 0 dBFS: no sample comes out louder than this. Default `-6.0`. |
-
-## Expander
-
-Turns down the sound below a threshold, more the quieter it is: a gentler noise gate (OBS's Expander).
-
-| Field | Type | Description |
-|---|---|---|
-| `attack_ms` | number | 1 to 100 ms to open up when the sound gets louder. Default `10.0`. |
-| `detection` | [Detection](#detection) |  Default `"rms"`. |
-| `output_gain_db` | number | −32 to 32 dB added afterwards. Default `0.0`. |
-| `ratio` | number | 1 to 20: at 2, sound 10 dB under the threshold comes out 20 dB under; high ratios act like a gate. Default `2.0`. |
-| `release_ms` | number | 1 to 1000 ms to turn down when it gets quieter. Default `50.0`. |
-| `threshold_db` | number | −60 to 0 dBFS: sound above this is left alone. Default `-40.0`. |
-
-## Detection
-
-How a level-driven filter measures the sound.
-
-One of:
-
-- `"rms"`: The average power over the last 10 ms: steadier, a tone reads 3 dB under its peak.
-- `"peak"`: The highest sample: quicker to react.
-
-## UpwardCompressor
-
-Turns up the sound below a threshold, bringing quiet parts closer to loud ones (OBS's Upward Compressor). Sound under −60 dBFS is raised no more than sound at −60 dBFS, so silence and hiss aren't raised without limit.
-
-| Field | Type | Description |
-|---|---|---|
-| `attack_ms` | number | 1 to 100 ms to back off when the sound gets louder. Default `10.0`. |
-| `detection` | [Detection](#detection) |  Default `"rms"`. |
-| `output_gain_db` | number | −32 to 32 dB added afterwards. Default `0.0`. |
-| `ratio` | number | 1 to 20: at 2, sound 20 dB under the threshold comes out 10 dB under. Default `2.0`. |
-| `release_ms` | number | 1 to 1000 ms to raise it when it gets quieter. Default `50.0`. |
-| `threshold_db` | number | −60 to 0 dBFS: sound above this is left alone. Default `-20.0`. |
-
-## Equalizer
-
-Turns the lows, mids and highs up or down (OBS's 3-Band Equalizer). The bands meet at 250 Hz and 4 kHz; at 0 dB each, the sound is unchanged.
-
-| Field | Type | Description |
-|---|---|---|
-| `high_db` | number | −20 to 20 dB above 4 kHz. Default `0.0`. |
-| `low_db` | number | −20 to 20 dB below 250 Hz. Default `0.0`. |
-| `mid_db` | number | −20 to 20 dB from 250 Hz to 4 kHz. Default `0.0`. |
-
-## SourceEncoder
-
-A video source's own ISO file encoding, over `recording.iso.encoder`.
-
-| Field | Type | Description |
-|---|---|---|
-| `bit_depth` | integer (optional) | 8 or 10: this source's ISO file depth, over `recording.iso.encoder.bit_depth` (an 8 here stays 8 even at the incredible preset). 10-bit HEVC uses the Main 10 profile, which avoids banding in gradients, at more encoder work and bigger files; a display, window or application is then also captured in 10 bits. Needs a 10-bit ISO codec (HEVC; ProRes is always 10-bit). Left out, the file follows the recording settings. Max 255. |
+| `delay_ms` | integer | Delay behind live capture, in milliseconds (0 to 10000). |
+| `freeze` | boolean | Hold the exact frame at the item's activation/delay tick until turned off or changed. |
+| `speed` | number | Playback speed through buffered frames (0.0 to 2.0, default 1.0). For example, `0.5` plays buffered frames at half speed (1 source frame every 2 ticks) while another item shows the same source live at 1.0x. |
 
 ## Filter
 
-One filter in a source's chain.
+One filter in a source or scene's chain.
 
 | Field | Type | Description |
 |---|---|---|
 | `enabled` | boolean | A filter that is off is skipped. |
-| `id` | string (optional) | Identifies the filter for patches; its kind if absent. Unique within its source. |
+| `id` | string (optional) | Identifies the filter for patches; its kind if absent. Unique within its source or scene. |
 
 Plus one of these, chosen by its tag:
 
@@ -1079,6 +856,7 @@ Plus one of these, chosen by its tag:
 - `kind = "shape_mask"`: [ShapeMask](#shapemask)
 - `kind = "gradient_mask"`: [GradientMask](#gradientmask)
 - `kind = "source_mask"`: [SourceMask](#sourcemask)
+- `kind = "shader"`: [ShaderFilter](#shaderfilter)
 
 ## ColorCorrection
 
@@ -1397,6 +1175,327 @@ One of:
 - `"contain"`: As large as fits inside, keeping its shape; outside it nothing shows.
 - `"cover"`: Covers the picture, keeping its shape; its overflow is cut off.
 - `"none"`: Pixel for pixel, at its own size.
+
+## ShaderFilter
+
+Custom WGSL fragment shader effect (Shader ABI 1).
+
+| Field | Type | Description |
+|---|---|---|
+| `feedback` | boolean | Keep the previous output frame in `prev` (`sample_prev(uv)`) for temporal feedback effects. Only allocates a feedback texture when enabled or referenced by the shader. |
+| `file` (required) | string | Path to the `.wgsl` shader file: absolute, `~/...`, or relative to the setup file. |
+| `params` | object | Named parameters matching `struct Params` in the shader (missing fields default to zero; `#rrggbb` / `#rrggbbaa` strings fill `vec4<f32>`). |
+
+## Transition
+
+How the program changes from one scene to the next.
+
+| Field | Type | Description |
+|---|---|---|
+| `duration_ms` | integer | How long it takes, in milliseconds (300 if absent, at most 10 s). A cut ignores it, and a stinger lasts as long as its video. Default `300`. |
+| `freeze_before` | boolean | Freeze the outgoing scene on the exact tick the transition begins so it holds that still frame (or pose for `move`) while the incoming scene runs live underneath. Ignored on `cut`. |
+
+Plus one of these, chosen by its tag:
+
+- `kind = "cut"`. Straight to the next scene.
+- `kind = "fade"`. The next scene fades in over the current one.
+- `kind = "swipe"`: [Swipe](#swipe) The next scene slides in over the current one, or the current one slides away to uncover it.
+- `kind = "slide"`: [Slide](#slide) The next scene pushes the current one off the canvas.
+- `kind = "fade_to_color"`: [FadeToColor](#fadetocolor) The current scene fades to a colour, then the colour fades to the next scene.
+- `kind = "luma_wipe"`: [LumaWipe](#lumawipe) The next scene appears in the order of a greyscale pattern's brightness, dark first.
+- `kind = "stinger"`: [Stinger](#stinger) A video plays over the switch, hiding it (OBS's Stinger).
+- `kind = "move"`: [Move](#move) Items in both scenes (the same id, showing the same thing) move, resize, turn and fade to their new place; the others play their own enter/exit animation or fade out or in.
+- `kind = "keyframes"`: [KeyframesTransition](#keyframestransition) Keyframe sets played on the outgoing and incoming scenes' canvases.
+- `kind = "shader"`: [ShaderTransition](#shadertransition) Custom WGSL fragment shader transition (Shader ABI 1).
+
+## Swipe
+
+| Field | Type | Description |
+|---|---|---|
+| `direction` | [Direction](#direction) | Which way the moving scene goes: left (it comes in from the right edge, or leaves by the left), right, up or down. Default `"left"`. |
+| `easing` | [Easing](#easing) |  Default `"ease_in_out"`. |
+| `swipe_in` | boolean | The next scene slides in over the current one (true, the default), or the current one slides away to uncover the next (false). Default `true`. |
+
+## Slide
+
+| Field | Type | Description |
+|---|---|---|
+| `direction` | [Direction](#direction) | Which way both scenes move: left (the next comes in from the right edge), right, up or down. Default `"left"`. |
+| `easing` | [Easing](#easing) |  Default `"ease_in_out"`. |
+
+## FadeToColor
+
+| Field | Type | Description |
+|---|---|---|
+| `color` | [Color](#color) | The colour passed through (`#rgb` or `#rrggbb`; black by default). Default `"#000000"`. |
+| `switch_point` | number | How far through the transition, 0 to 100 (%), the colour is at its fullest and the scenes switch behind it. Default `50.0`. |
+
+## LumaWipe
+
+| Field | Type | Description |
+|---|---|---|
+| `image` | string (optional) | Or a picture whose brightness gives the order (dark first), stretched over the canvas: absolute, `~/...`, or relative to the setup file. If it can't be read, the pattern is used. |
+| `invert` | boolean | Reverse the order: bright first. Default `false`. |
+| `pattern` | [LumaPattern](#lumapattern) |  Default `"horizontal"`. |
+| `softness` | number | How soft the edge is, 0 (sharp) to 1. Default `0.029999999329447746`. |
+
+## LumaPattern
+
+A built-in greyscale pattern for a luma wipe; the next scene appears where it is darkest first.
+
+One of:
+
+- `"horizontal"`: From the left edge to the right.
+- `"vertical"`: From the top edge to the bottom.
+- `"diagonal"`: From the top left corner to the bottom right.
+- `"barn_door_horizontal"`: From a vertical line down the middle out to the left and right.
+- `"barn_door_vertical"`: From a horizontal line across the middle out to the top and bottom.
+- `"box"`: A rectangle growing from the centre.
+- `"circle"`: A circle growing from the centre.
+- `"diamond"`: A diamond growing from the centre.
+- `"clock"`: A hand sweeping clockwise from twelve o'clock.
+- `"blinds_horizontal"`: Eight horizontal bands, each wiping down.
+- `"blinds_vertical"`: Eight vertical bands, each wiping right.
+- `"checkerboard"`: A checkerboard of squares wiping right, the white squares after the black.
+
+## Stinger
+
+A video played over the switch (OBS's Stinger). It lasts as long as the video. Transparent parts need a video with alpha (ProRes 4444 or HEVC with alpha in a .mov, or VP9 or VP8 with alpha in a .webm, as OBS uses), or a matte.
+
+| Field | Type | Description |
+|---|---|---|
+| `cut_point_ms` | integer (optional) | When the scenes switch behind the video, in milliseconds from its start; half way through if absent. Not used with a matte. |
+| `file` (required) | string | The video: absolute, `~/...`, or relative to the setup file. It must be in the setup's transitions when a recording starts, which loads it. |
+| `matte` | [Matte](#matte) (optional) | A track matte in the same video (OBS's track matte): where it is white the next scene shows, where black the current one, and grey blends them; the video's other half plays on top. |
+
+## Matte
+
+| Field | Type | Description |
+|---|---|---|
+| `invert` | boolean | Swap black and white. Default `false`. |
+| `layout` | [MatteLayout](#mattelayout) |  Default `"side_by_side"`. |
+
+## MatteLayout
+
+Where the matte is in the stinger's video.
+
+One of:
+
+- `"side_by_side"`: The picture on the left half, the matte on the right.
+- `"stacked"`: The picture on the top half, the matte below.
+
+## Move
+
+| Field | Type | Description |
+|---|---|---|
+| `easing` | [Easing](#easing) |  Default `"ease_in_out"`. |
+| `stagger_ms` | integer | Delay between successive items starting their motion, in milliseconds (0 if absent, at most 2000). Items cascade in deterministic draw order, clamped cleanly inside `duration_ms`. |
+
+## KeyframesTransition
+
+Keyframe sets played on the outgoing and incoming scenes' canvases.
+
+| Field | Type | Description |
+|---|---|---|
+| `easing` | [Easing](#easing) | How each stretch between stops speeds up and slows down unless a stop sets its own (`ease_in_out` if absent). |
+| `enter` | string (optional) | Keyframe set id played on the incoming scene's canvas (a setup or built-in keyframe set id). |
+| `exit` | string (optional) | Keyframe set id played on the outgoing scene's canvas (a setup or built-in keyframe set id). |
+
+## ShaderTransition
+
+Custom WGSL fragment shader transition (Shader ABI 1).
+
+| Field | Type | Description |
+|---|---|---|
+| `easing` | [Easing](#easing) | Easing applied to `globals.progress` (0 to 1). Default `"ease_in_out"`. |
+| `feedback` | boolean | Keep the previous composited transition frame in `prev` (`sample_prev(uv)`, initialized to `before` on frame 0) for temporal feedback transitions. Only allocates a feedback texture when enabled or referenced by the shader. |
+| `file` (required) | string | Path to the `.wgsl` shader file: absolute, `~/...`, or relative to the setup file. |
+| `params` | object | Named parameters matching `struct Params` in the shader (missing fields default to zero; `#rrggbb` / `#rrggbbaa` strings fill `vec4<f32>`). |
+
+## Source
+
+One input. `id` is the stable machine identifier; `name` is a label.
+
+| Field | Type | Description |
+|---|---|---|
+| `audio` | [AudioSettings](#audiosettings) | For audio sources: the program mix and sync settings. |
+| `audio_filters` | list of [AudioFilter](#audiofilter) | For audio sources: filters run on the sound, in order, before the program mix (ISO files keep it as captured unless `recording.iso.filtered`). |
+| `encoder` | [SourceEncoder](#sourceencoder) | For video sources: how its own ISO file is encoded, over `recording.iso.encoder`. Left out, it follows the recording settings. |
+| `filters` | list of [Filter](#filter) | For video sources: effect filters run on the picture, in order, wherever it is shown (ISO files keep it as captured). |
+| `history_frames` | integer | Opt-in per-source temporal frame ring buffer depth in frames (0 = off, capped at 600 = 10 s at 60 fps). Keeping 0 allocates no ring slots or extra VRAM. Required when a scene item references this source with `temporal` (`delay_ms`, `freeze`, or `speed != 1.0`). |
+| `id` (required) | string | Stable identifier, lowercase letters, digits and dashes. |
+| `name` | string (optional) | Display label. Defaults to the id. |
+
+Plus one of these, chosen by its tag:
+
+- `kind = "display"`: [DisplaySource](#displaysource)
+- `kind = "window"`: [WindowSource](#windowsource)
+- `kind = "application"`: [ApplicationSource](#applicationsource)
+- `kind = "application_audio"`: [ApplicationAudioSource](#applicationaudiosource)
+- `kind = "camera"`: [CameraSource](#camerasource)
+- `kind = "microphone"`: [MicrophoneSource](#microphonesource)
+- `kind = "system_audio"`: [SystemAudioSource](#systemaudiosource)
+- `kind = "color"`: [ColorSource](#colorsource)
+- `kind = "image"`: [ImageSource](#imagesource)
+- `kind = "slideshow"`: [SlideshowSource](#slideshowsource)
+- `kind = "text"`: [TextSource](#textsource)
+- `kind = "media"`: [MediaSource](#mediasource)
+- `kind = "browser"`: [BrowserSource](#browsersource)
+- `kind = "test_pattern"`: [TestPatternSource](#testpatternsource)
+- `kind = "tone"`: [ToneSource](#tonesource)
+
+## AudioSettings
+
+How an audio source sounds in the program mix, and its sync offset. ISO files keep the source's audio as captured, only shifted by the offset.
+
+| Field | Type | Description |
+|---|---|---|
+| `balance` | number | Where it sits between left (−1) and right (1) in the program mix; 0, the centre, keeps both sides as captured. `audio.pan_law` says how the far side is lowered. Mono sources start centred. Default `0.0`. |
+| `follow_scene` | boolean | Hear this source only while a visible item of it is on air on the output's canvas. Off by default: the source plays in every scene. Independent of ISO routing and mute. |
+| `gain_db` | number | Volume change in the program mix, in dB (0 keeps it as captured). Default `0.0`. |
+| `iso` | boolean (optional) | Include this source's own sound in its ISO. Absent follows the ISO audio policy; false is an explicit opt-out, true an explicit opt-in. |
+| `monitor` | [Monitoring](#monitoring) | Whether it is heard through the monitoring device (`audio.monitoring_device`) while recording, after gain, mute and balance. Default `"off"`. |
+| `mono` | boolean | Downmix stereo to mono in the program and monitoring, before balance: (left + right) / 2 in both channels. Raw ISO audio stays as captured. |
+| `muted` | boolean | Left out of the program mix. Default `false`. |
+| `offset_ms` | integer | Shift the audio later (positive) or earlier, in milliseconds, in every file, to line it up with the video. Default `0`. |
+
+## Monitoring
+
+Whether a source is heard through the monitoring device, as in OBS's Advanced Audio Properties.
+
+One of:
+
+- `"off"`: Not heard (Monitor Off).
+- `"monitor_only"`: Heard, but left out of the program mix; ISO files still have it (Monitor Only).
+- `"monitor_and_output"`: Heard, and in the program mix (Monitor and Output).
+
+## AudioFilter
+
+One filter in a source's audio chain.
+
+| Field | Type | Description |
+|---|---|---|
+| `enabled` | boolean | A filter that is off is skipped. |
+| `id` | string (optional) | Identifies the filter for patches; its kind if absent. Unique within its source. |
+
+Plus one of these, chosen by its tag:
+
+- `kind = "gain"`: [Gain](#gain)
+- `kind = "invert_polarity"`: [InvertPolarity](#invertpolarity)
+- `kind = "noise_gate"`: [NoiseGate](#noisegate)
+- `kind = "noise_suppression"`: [NoiseSuppression](#noisesuppression)
+- `kind = "compressor"`: [Compressor](#compressor)
+- `kind = "limiter"`: [Limiter](#limiter)
+- `kind = "expander"`: [Expander](#expander)
+- `kind = "upward_compressor"`: [UpwardCompressor](#upwardcompressor)
+- `kind = "equalizer"`: [Equalizer](#equalizer)
+
+## Gain
+
+Raises or lowers the volume (OBS's Gain).
+
+| Field | Type | Description |
+|---|---|---|
+| `gain_db` | number | −30 to 30 dB. Default `0.0`. |
+
+## InvertPolarity
+
+Flips the waveform upside down, to fix a microphone that cancels another out (OBS's Invert Polarity).
+
+Type: object.
+
+## NoiseGate
+
+Silences the sound while it is quieter than a threshold, cutting background noise between words (OBS's Noise Gate).
+
+| Field | Type | Description |
+|---|---|---|
+| `attack_ms` | number | 1 to 10000 ms to fade in when opening. Default `25.0`. |
+| `close_threshold_db` | number | −96 to 0 dBFS: an open gate closes when the sound falls below this. Set it above the background noise. Default `-32.0`. |
+| `hold_ms` | number | 0 to 10000 ms to stay open after the sound falls below the close threshold, so pauses between words don't close it. Default `200.0`. |
+| `open_threshold_db` | number | −96 to 0 dBFS: a closed gate opens when the sound rises above this. Set it a little below your voice. Default `-26.0`. |
+| `release_ms` | number | 1 to 10000 ms to fade out when closing. Default `150.0`. |
+
+## NoiseSuppression
+
+Removes background noise (fans, hum, hiss) while keeping voices, with RNNoise, a small neural network (OBS's Noise Suppression, RNNoise method). It works 20 ms behind, which the program mix and filtered ISO files make up for, so the sound stays in sync.
+
+Type: object.
+
+## Compressor
+
+Turns down the sound above a threshold, evening out loud and quiet parts; or, with a sidechain source, turns this source down while that one makes sound (ducking music under a voice) (OBS's Compressor).
+
+| Field | Type | Description |
+|---|---|---|
+| `attack_ms` | number | 1 to 500 ms to react when the sound gets louder. Default `6.0`. |
+| `output_gain_db` | number | −32 to 32 dB added afterwards to bring the level back up; not applied when ducking with a sidechain source. Default `0.0`. |
+| `ratio` | number | 1 to 32: how much sound above the threshold is reduced; at 4, 8 dB over comes out 2 dB over. Default `10.0`. |
+| `release_ms` | number | 1 to 1000 ms to recover when it gets quieter. Default `60.0`. |
+| `sidechain_source` | string (optional) | The id of another audio source whose sound drives the reduction instead of this one's (ducking). |
+| `threshold_db` | number | −60 to 0 dBFS: where reduction starts. Default `-18.0`. |
+
+## Limiter
+
+Keeps peaks from ever going over a level (OBS's Limiter). Best last in the chain.
+
+| Field | Type | Description |
+|---|---|---|
+| `release_ms` | number | 1 to 1000 ms to recover after a peak. Default `60.0`. |
+| `threshold_db` | number | −60 to 0 dBFS: no sample comes out louder than this. Default `-6.0`. |
+
+## Expander
+
+Turns down the sound below a threshold, more the quieter it is: a gentler noise gate (OBS's Expander).
+
+| Field | Type | Description |
+|---|---|---|
+| `attack_ms` | number | 1 to 100 ms to open up when the sound gets louder. Default `10.0`. |
+| `detection` | [Detection](#detection) |  Default `"rms"`. |
+| `output_gain_db` | number | −32 to 32 dB added afterwards. Default `0.0`. |
+| `ratio` | number | 1 to 20: at 2, sound 10 dB under the threshold comes out 20 dB under; high ratios act like a gate. Default `2.0`. |
+| `release_ms` | number | 1 to 1000 ms to turn down when it gets quieter. Default `50.0`. |
+| `threshold_db` | number | −60 to 0 dBFS: sound above this is left alone. Default `-40.0`. |
+
+## Detection
+
+How a level-driven filter measures the sound.
+
+One of:
+
+- `"rms"`: The average power over the last 10 ms: steadier, a tone reads 3 dB under its peak.
+- `"peak"`: The highest sample: quicker to react.
+
+## UpwardCompressor
+
+Turns up the sound below a threshold, bringing quiet parts closer to loud ones (OBS's Upward Compressor). Sound under −60 dBFS is raised no more than sound at −60 dBFS, so silence and hiss aren't raised without limit.
+
+| Field | Type | Description |
+|---|---|---|
+| `attack_ms` | number | 1 to 100 ms to back off when the sound gets louder. Default `10.0`. |
+| `detection` | [Detection](#detection) |  Default `"rms"`. |
+| `output_gain_db` | number | −32 to 32 dB added afterwards. Default `0.0`. |
+| `ratio` | number | 1 to 20: at 2, sound 20 dB under the threshold comes out 10 dB under. Default `2.0`. |
+| `release_ms` | number | 1 to 1000 ms to raise it when it gets quieter. Default `50.0`. |
+| `threshold_db` | number | −60 to 0 dBFS: sound above this is left alone. Default `-20.0`. |
+
+## Equalizer
+
+Turns the lows, mids and highs up or down (OBS's 3-Band Equalizer). The bands meet at 250 Hz and 4 kHz; at 0 dB each, the sound is unchanged.
+
+| Field | Type | Description |
+|---|---|---|
+| `high_db` | number | −20 to 20 dB above 4 kHz. Default `0.0`. |
+| `low_db` | number | −20 to 20 dB below 250 Hz. Default `0.0`. |
+| `mid_db` | number | −20 to 20 dB from 250 Hz to 4 kHz. Default `0.0`. |
+
+## SourceEncoder
+
+A video source's own ISO file encoding, over `recording.iso.encoder`.
+
+| Field | Type | Description |
+|---|---|---|
+| `bit_depth` | integer (optional) | 8 or 10: this source's ISO file depth, over `recording.iso.encoder.bit_depth` (an 8 here stays 8 even at the incredible preset). 10-bit HEVC uses the Main 10 profile, which avoids banding in gradients, at more encoder work and bigger files; a display, window or application is then also captured in 10 bits. Needs a 10-bit ISO codec (HEVC; ProRes is always 10-bit). Left out, the file follows the recording settings. Max 255. |
 
 ## DisplaySource
 

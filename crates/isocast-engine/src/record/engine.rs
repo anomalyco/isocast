@@ -30,9 +30,9 @@ use super::disk::{DiskMeter, DiskProbe};
 use super::file::{Done, IsoDemand, Split, file_end, split_channel, write_files};
 use super::frame_stream::{self, FrameFeed};
 use super::iso_frames::IsoFrames;
-use super::mix::{MIX_DELAY, Meter, Mixer, StereoMeter};
+use super::mix::{MIX_DELAY, Meter, Mixer, ProgramAudio, StereoMeter};
 use super::monitor::{Closing, Monitor, MonitorSlot, Tap};
-use super::program::{Compositor, Feed};
+use super::program::{self, Compositor, Feed};
 use super::scene_feeds::{self, SceneFeeds};
 use super::scenes::{SceneInput, SceneThread};
 use super::shared_frames::{self, SharedFeed};
@@ -53,7 +53,7 @@ use super::{write_manifest, write_manifest_durable};
 use crate::audio_filter::AudioStage;
 use crate::critical::Critical;
 use crate::gpu::{Completion, Gpu, PendingFrame};
-use crate::source::{self, Audio, AudioFeed, FrameSlot, Timeline, Video};
+use crate::source::{self, ActiveConsumer, Audio, AudioFeed, FrameSlot, Timeline, Video};
 use crate::transition::stinger_id;
 use crate::{FileWriter, Platform, SAMPLE_RATE, Time, space};
 #[cfg(windows)]
@@ -247,7 +247,7 @@ impl<F: Clone> Routes<F> {
         mixed: bool,
         id: &str,
         control: Arc<SessionControl>,
-        program: Arc<Routes<F>>,
+        program: Arc<ProgramAudio<F>>,
     ) -> u64
     where
         F: Send + 'static,
@@ -257,7 +257,7 @@ impl<F: Clone> Routes<F> {
             Box::new(move |until, duration| {
                 let settings = control.audio_settings(&id).unwrap_or_default();
                 if !settings.muted && settings.in_program() {
-                    program.source_gap(until, duration);
+                    program.source_gap(&id, until, duration);
                 }
             }) as source::GapCallback
         });
@@ -459,8 +459,8 @@ impl<P: Platform> ProgramTapSource<P> {
         let inner = &self.0;
         let state = inner.state.read();
         let program = state
-            .mixer
-            .as_ref()
+            .mixers
+            .get(&CanvasId::Main)
             .context("program audio mixer is not running")?;
         let epoch = program.shared.epoch;
         let from = inner.platform.now().ticks_since(epoch, SAMPLE_RATE).max(0);
@@ -489,7 +489,13 @@ impl<P: Platform> ProgramTapSource<P> {
         // optional copy never waits on it and never changes the record queue.
         let (input, received) = sync_channel(MIX_QUEUE_DEPTH);
         let (output, packets) = sync_channel(depth);
-        let mut mixer = Mixer::new(mixed, setup.audio.pan_law, received, Arc::default());
+        let mut mixer = Mixer::new(
+            mixed,
+            setup.audio.pan_law,
+            received,
+            Arc::default(),
+            inner.main.program_audio.clone(),
+        );
         for (id, channels, _) in inputs.iter().filter(|(_, _, mixed)| !*mixed) {
             mixer.add_key(id.clone(), *channels, settings(id));
         }
@@ -506,8 +512,8 @@ impl<P: Platform> ProgramTapSource<P> {
         // under the same read guard, so a source reopen cannot race the adds.
         let state = inner.state.read();
         if !state
-            .mixer
-            .as_ref()
+            .mixers
+            .get(&CanvasId::Main)
             .is_some_and(|mixer| Arc::ptr_eq(&mixer.shared, &program_shared))
         {
             bail!("program audio changed while opening monitor; reoffer");
@@ -611,7 +617,7 @@ impl<P: Platform> ProgramTapSource<P> {
                     false,
                 )
             }),
-            inner.program_audio.add_counted(
+            output.program_audio.routes.add_counted(
                 super::tap::Output::Live(tx),
                 0,
                 from,
@@ -625,7 +631,7 @@ impl<P: Platform> ProgramTapSource<P> {
             missed_frames,
             missed_audio_chunks,
             video: output.program_video.clone(),
-            audio: inner.program_audio.clone(),
+            audio: output.program_audio.routes.clone(),
             keys,
         })
     }
@@ -657,16 +663,14 @@ struct Inner<P: Platform> {
     wake: Condvar,
     main: CanvasOutput<P>,
     /// The extra canvases' outputs (`[vertical]`, `[[canvases]]`, #84),
-    /// each created when a setup first enables it. Their source slots and
-    /// audio mix belong to the same engine; only composition and output
-    /// are separate.
+    /// each created when a setup first enables it. They share captured
+    /// sources and, when their routing is identical, the main mix.
     extras: ExtraOutputs<P>,
     /// Scenes drawn for monitors on air or not (`scene:ID` targets:
     /// projectors and the multiview), off the program's thread.
     scene_feeds: Arc<SceneFeeds<P::Frame>>,
     /// A camera-only source is needed only while that output is running.
     camera_source: Mutex<Option<String>>,
-    program_audio: Arc<Routes<P::Frame>>,
     program_meter: Arc<StereoMeter>,
     /// Monitors' H.264 streams, by what they show.
     frame_streams: Arc<frame_stream::Streams>,
@@ -810,6 +814,7 @@ struct CanvasOutput<P: Platform> {
     /// they change.
     scenes: SceneThread<P::Frame>,
     program_video: Arc<Routes<P::Frame>>,
+    program_audio: Arc<ProgramAudio<P::Frame>>,
     /// The setup revision each recent program (and preview) frame was
     /// drawn from, by tick, so monitors can tell clients which layout a
     /// frame shows.
@@ -830,9 +835,9 @@ struct CanvasOutput<P: Platform> {
 struct State<P: Platform> {
     setup: Arc<Setup>,
     sources: BTreeMap<String, Live<P>>,
-    /// Stinger videos by file, and how long each plays.
-    stingers: HashMap<String, (source::Opened<P>, Duration)>,
-    mixer: Option<MixerRun<P::Frame>>,
+    /// Cued transition media, shared by canvases, separate from ISO sources.
+    stingers: HashMap<String, source::Stinger<P>>,
+    mixers: BTreeMap<CanvasId, MixerRun<P::Frame>>,
     compositor: Option<CompositorRun>,
     /// The extra canvases' compositors, by canvas.
     extra_compositors: BTreeMap<CanvasId, CompositorRun>,
@@ -887,6 +892,9 @@ impl<F> Drop for AudioRun<F> {
 
 struct MixerRun<F> {
     shared: Arc<Shared>,
+    /// First sample of this run, to align a newly independent mix with
+    /// the shared mix's last 10 ms block.
+    from: i64,
     thread: Option<JoinHandle<()>>,
     /// Its inputs: source, channels, and whether it is mixed (or only a
     /// sidechain); an input's track is its index.
@@ -956,6 +964,7 @@ impl<P: Platform> CanvasOutput<P> {
             camera_preview_wanted: AtomicU32::new(0),
             scenes,
             program_video: Arc::default(),
+            program_audio: Arc::default(),
             drawn: Arc::default(),
             frames_drawn: AtomicU64::new(0),
             frames_missed: Arc::default(),
@@ -1042,7 +1051,11 @@ impl<P: Platform> Inner<P> {
                 || self.wanted.is_broken()
                 || self.loudest.is_broken()
                 || self.main.program_video.list.is_broken()
-                || self.program_audio.list.is_broken();
+                || self.main.program_audio.routes.list.is_broken()
+                || self
+                    .extras
+                    .iter()
+                    .any(|e| e.output.program_audio.routes.list.is_broken());
             if broken {
                 self.emergency.store(true, Ordering::SeqCst);
             } else if compositor_canvas(name).is_some()
@@ -1070,6 +1083,10 @@ impl<P: Platform> Inner<P> {
                     .store(0.0f64.to_bits(), Ordering::Relaxed);
                 self.timeline
                     .set_on_air(canvas, std::iter::empty(), self.platform.now());
+                self.timeline
+                    .clear_consumer(ActiveConsumer::Preview(canvas));
+                self.timeline
+                    .clear_consumer(ActiveConsumer::SceneFeeds(canvas));
             }
             self.event(EngineEvent::WorkerFailed {
                 name: name.into(),
@@ -1103,6 +1120,32 @@ impl<P: Platform> Inner<P> {
                     }
                 }
             }
+        }
+    }
+
+    /// Mark direct video source `id` (and any sources its masks read) as
+    /// active for [`PREVIEW_HOLD`]: covers source projectors, source previews,
+    /// direct frame requests, and virtual camera `target = source`.
+    fn want_source(&self, id: &str) {
+        let now = std::time::Instant::now();
+        let until = now + PREVIEW_HOLD;
+        if self.timeline.refresh_source_lease(id, now, until) {
+            if let Some(scenes) = self.main.scenes.latest()
+                && let Some(index) = scenes.compiled.source_index(id)
+                && !scenes.masks[index as usize].is_empty()
+            {
+                let mut sources = Vec::new();
+                program::source_with_masks(Some(&scenes), id, &mut sources);
+                for source in sources {
+                    self.timeline.want_source_until(&source, now, until);
+                }
+            }
+            return;
+        }
+        let mut sources = Vec::new();
+        program::source_with_masks(self.main.scenes.latest().as_deref(), id, &mut sources);
+        for source in sources {
+            self.timeline.want_source_until(&source, now, until);
         }
     }
 
@@ -1170,7 +1213,7 @@ impl<P: Platform> Engine<P> {
             ),
             extras: ExtraOutputs::new(),
             control,
-            scene_feeds: Arc::new(SceneFeeds::new(timeline.clone())),
+            scene_feeds: Arc::new(SceneFeeds::new(CanvasId::Main, timeline.clone())),
             timeline,
             epoch: AtomicI64::new(i64::MIN),
             on_event,
@@ -1179,7 +1222,7 @@ impl<P: Platform> Engine<P> {
                 setup: setup.clone(),
                 sources: BTreeMap::new(),
                 stingers: HashMap::new(),
-                mixer: None,
+                mixers: BTreeMap::new(),
                 compositor: None,
                 extra_compositors: BTreeMap::new(),
                 pins: Vec::new(),
@@ -1190,7 +1233,6 @@ impl<P: Platform> Engine<P> {
             opening: Mutex::new(HashSet::new()),
             wake: Condvar::new(),
             camera_source: Mutex::new(None),
-            program_audio: Arc::default(),
             program_meter: Arc::default(),
             frame_streams: Arc::default(),
             opus_stream: Mutex::default(),
@@ -1211,7 +1253,9 @@ impl<P: Platform> Engine<P> {
             let ready = {
                 let state = inner.state.read();
                 state.sources.values().all(|live| {
-                    live.video.as_ref().is_none_or(|v| v.slot.has_frame())
+                    live.video
+                        .as_ref()
+                        .is_none_or(|v| v.slot.has_frame() || v.slot.stopped().is_some())
                         && live
                             .audio
                             .as_ref()
@@ -1320,12 +1364,12 @@ impl<P: Platform> Engine<P> {
         for thread in self.threads.lock().drain(..) {
             let _ = thread.join();
         }
-        let (compositor, extra_compositors, mixer, sources, stingers) = {
+        let (compositor, extra_compositors, mixers, sources, stingers) = {
             let mut state = inner.state.lock();
             (
                 state.compositor.take(),
                 std::mem::take(&mut state.extra_compositors),
-                state.mixer.take(),
+                std::mem::take(&mut state.mixers),
                 std::mem::take(&mut state.sources),
                 std::mem::take(&mut state.stingers),
             )
@@ -1340,8 +1384,9 @@ impl<P: Platform> Engine<P> {
         for extra in inner.extras.iter() {
             extra.output.scenes.stop();
             extra.output.program_video.clear();
+            extra.output.program_audio.routes.clear();
         }
-        if let Some(mixer) = mixer {
+        for mixer in mixers.into_values() {
             stop_mixer(inner, mixer, &BTreeMap::new());
         }
         drop(sources);
@@ -1350,7 +1395,7 @@ impl<P: Platform> Engine<P> {
         // A tap holds these routes itself, so they outlive the engine:
         // dropping the outputs is what tells a stream the program ended.
         inner.main.program_video.clear();
-        inner.program_audio.clear();
+        inner.main.program_audio.routes.clear();
     }
 
     /// The control the engine follows: scene switches, markers, live audio
@@ -1918,6 +1963,23 @@ impl<P: Platform> Engine<P> {
         } else {
             None
         };
+        let scene_guard = if settings.target == Target::Scene && !P::CAMERA_IS_MONITOR {
+            let guard = CameraSceneGuard(inner.timeline.clone());
+            if let Some(scene_id) = settings.scene.as_deref()
+                && let Some(scenes) = inner.main.scenes.latest()
+            {
+                let mut sources = Vec::new();
+                program::scenes_sources(&scenes, [scene_id], &mut sources);
+                inner.timeline.set_consumer(
+                    ActiveConsumer::VirtualCameraScene,
+                    sources.iter().map(|id| &**id),
+                );
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let vcam_scene_version = AtomicU64::new(0);
         let began = std::time::Instant::now();
         super::virtual_camera::start(
             &self.inner.platform,
@@ -1925,12 +1987,24 @@ impl<P: Platform> Engine<P> {
             status,
             move |after, fps| {
                 let _keep_source_open = &source_guard;
+                let _keep_scene_active = &scene_guard;
                 if inner.stopping.load(Ordering::SeqCst) {
                     bail!("virtual_camera: the engine stopped");
                 }
                 if settings.target == Target::Scene && !P::CAMERA_IS_MONITOR {
+                    let scene_id = settings.scene.as_deref().unwrap();
                     return Ok(inner.main.scenes.latest().map(|scenes| {
-                        super::virtual_camera::Input::Scene(scenes, settings.scene.clone().unwrap())
+                        if vcam_scene_version.swap(scenes.version, Ordering::Relaxed)
+                            != scenes.version
+                        {
+                            let mut sources = Vec::new();
+                            program::scenes_sources(&scenes, [scene_id], &mut sources);
+                            inner.timeline.set_consumer(
+                                ActiveConsumer::VirtualCameraScene,
+                                sources.iter().map(|id| &**id),
+                            );
+                        }
+                        super::virtual_camera::Input::Scene(scenes, scene_id.to_owned())
                     }));
                 }
                 if !P::CAMERA_IS_MONITOR
@@ -2085,6 +2159,44 @@ impl<P: Platform> Engine<P> {
         *inner.audio_stops.lock() = None;
         inner.recording.store(false, Ordering::SeqCst);
         result
+    }
+}
+
+/// Clears `ActiveConsumer::VirtualCameraScene` when the virtual camera stops.
+struct CameraSceneGuard(Arc<Timeline>);
+
+impl Drop for CameraSceneGuard {
+    fn drop(&mut self) {
+        self.0.clear_consumer(ActiveConsumer::VirtualCameraScene);
+    }
+}
+
+/// Clears `ActiveConsumer::IsoRecording` when a recording ends or aborts.
+struct IsoActiveGuard(Arc<Timeline>);
+
+impl IsoActiveGuard {
+    fn new<'a>(timeline: Arc<Timeline>, sources: impl IntoIterator<Item = &'a str>) -> Self {
+        timeline.set_consumer(ActiveConsumer::IsoRecording, sources);
+        Self(timeline)
+    }
+}
+
+impl Drop for IsoActiveGuard {
+    fn drop(&mut self) {
+        self.0.clear_consumer(ActiveConsumer::IsoRecording);
+    }
+}
+
+/// Clears `ActiveConsumer::Preview(canvas)` when a program compositor stops.
+struct ClearPreviewConsumer {
+    timeline: Arc<Timeline>,
+    canvas: CanvasId,
+}
+
+impl Drop for ClearPreviewConsumer {
+    fn drop(&mut self) {
+        self.timeline
+            .clear_consumer(ActiveConsumer::Preview(self.canvas));
     }
 }
 
@@ -2570,7 +2682,14 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>, setup: Arc<Setup>) {
                 let setup = &setup;
                 scope.spawn(move || {
                     let id = stinger_id(file);
-                    source::stinger(platform, setup, &id, file, &inner.timeline)
+                    source::stinger(
+                        platform,
+                        setup,
+                        &id,
+                        file,
+                        &inner.timeline,
+                        &inner.control.stinger_audio,
+                    )
                 })
             })
             .collect();
@@ -2581,7 +2700,7 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>, setup: Arc<Setup>) {
     let mut events = Vec::new();
     {
         let mut state = inner.state.lock();
-        let current = state.setup.clone();
+        let current = stinger_files(&state.setup);
         let attempted: Vec<String> = missing.iter().map(|file| (*file).clone()).collect();
         let mut failed = HashMap::new();
         for (file, result) in missing.into_iter().zip(stingers) {
@@ -2600,18 +2719,16 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>, setup: Arc<Setup>) {
         let unused: Vec<String> = state
             .stingers
             .keys()
-            .filter(|file| !files.contains(file))
+            .filter(|file| !current.contains(file))
             .cloned()
             .collect();
         for file in unused {
-            if let Some((opened, _)) = state.stingers.remove(&file) {
-                replaced.push(Live::<P>::closed(opened));
+            if let Some(stinger) = state.stingers.remove(&file) {
+                replaced.push(stinger);
             }
         }
         publish(inner, &mut state);
-        inner
-            .control
-            .loaded_stingers(&attempted, failed, &stinger_files(&current));
+        inner.control.loaded_stingers(&attempted, failed, &current);
     }
     drop(replaced);
     for event in events {
@@ -2780,7 +2897,9 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
                                     .map_or(0, |s| i64::from(s.offset_ms) * 1_000_000);
                                 let pts = Time::from_nanos(pts.as_nanos() + offset);
                                 meter.add(&samples);
-                                tap.play(&platform, Some(&control), &samples);
+                                tap.play(&platform, Some(&control), &samples, || {
+                                    fault_inner.main.program_audio.audible(&id, pts)
+                                });
                                 routes.audio(&samples, pts);
                                 // A source a recording noted as stopped is
                                 // back (the engine opened it again).
@@ -2830,10 +2949,15 @@ fn publish<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
         .filter_map(|(id, live)| Some((id.clone(), live.video.as_ref()?.slot.clone())))
         .collect();
     let mut program_slots = slots.clone();
-    for (file, (opened, _)) in &state.stingers {
-        if let Some(video) = &opened.video {
-            program_slots.push((stinger_id(file), video.slot.clone()));
+    let mut loaded = HashMap::new();
+    for file in stinger_files(&setup) {
+        let Some(stinger) = state.stingers.get(&file) else {
+            continue;
+        };
+        if let Some(video) = &stinger.opened.video {
+            program_slots.push((stinger_id(&file), video.slot.clone()));
         }
+        loaded.insert(file, (stinger.duration, stinger.audio));
     }
     inner.main.scenes.submit(SceneInput {
         setup: setup.clone(),
@@ -2841,6 +2965,10 @@ fn publish<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
         slots: program_slots.clone(),
     });
 
+    let at = inner.platform.now();
+    let scoped = setup.sources.iter().any(|source| source.audio.follow_scene);
+    let mut mixes = vec![CanvasId::Main];
+    let mut shared = Vec::new();
     for canvas in setup.extra_canvas_ids() {
         let Some(canvas_setup) = setup.for_canvas(canvas) else {
             continue;
@@ -2854,7 +2982,7 @@ fn publish<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
                 Arc::new(SessionControl::with_data(inner.control.data().clone())),
                 &inner.on_event,
             ),
-            scene_feeds: Arc::new(SceneFeeds::new(inner.timeline.clone())),
+            scene_feeds: Arc::new(SceneFeeds::new(canvas, inner.timeline.clone())),
         });
         let output = match made {
             Ok(extra) => &extra.output,
@@ -2895,6 +3023,31 @@ fn publish<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
                 *staged = preview;
             }
         }
+        // Keep one reader per source. Only canvases that can hear a
+        // different set need their own mix (including independent DSP
+        // for sidechains). Keep it until the canvas goes away so live
+        // relinking never overlaps two producers on an output.
+        if state.mixers.contains_key(&canvas)
+            || (!follow && !state.stingers.is_empty())
+            || (scoped
+                && (!follow
+                    || setup
+                        .scenes
+                        .iter()
+                        .any(|scene| scene.arrangement(canvas).is_some())))
+        {
+            let clock = if follow {
+                &inner.control
+            } else {
+                &output.control
+            };
+            output
+                .program_audio
+                .publish(&canvas_setup, clock.clone(), Vec::new(), at);
+            mixes.push(canvas);
+        } else {
+            shared.push(output.program_audio.routes.clone());
+        }
         output.scenes.submit(SceneInput {
             setup: Arc::new(canvas_setup),
             revision: state.revision,
@@ -2903,6 +3056,10 @@ fn publish<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
     }
 
     let control = &inner.control;
+    inner
+        .main
+        .program_audio
+        .publish(&setup, control.clone(), shared, at);
     let mut frames = slots;
     frames.push((PROGRAM.to_string(), inner.main.program.clone()));
     for canvas in setup.extra_canvas_ids() {
@@ -2916,11 +3073,7 @@ fn publish<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
         .iter()
         .filter_map(|(id, live)| Some((id.clone(), live.opened.as_ref()?.browser()?)))
         .collect();
-    *control.stingers.lock() = state
-        .stingers
-        .iter()
-        .map(|(file, (_, length))| (file.clone(), *length))
-        .collect();
+    control.set_stingers(loaded, inner.platform.now());
     control.set_audio(&setup);
     control.set_filters(&setup);
 
@@ -2932,7 +3085,16 @@ fn publish<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
     }
 
     if inner.epoch().is_some() && !inner.stopping.load(Ordering::SeqCst) {
-        ensure_mixer(inner, state);
+        for extra in inner.extras.iter() {
+            if !mixes.contains(&extra.id)
+                && let Some(old) = state.mixers.remove(&extra.id)
+            {
+                stop_mixer(inner, old, &state.sources);
+            }
+        }
+        for canvas in mixes {
+            ensure_mixer(inner, state, canvas, at);
+        }
         ensure_compositor(inner, state);
         ensure_extra_compositors(inner, state);
     }
@@ -2940,7 +3102,14 @@ fn publish<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
 
 /// Run the program mix with the setup's inputs, starting it again only if
 /// they changed, and route each input's reader to it.
-fn ensure_mixer<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
+fn ensure_mixer<P: Platform>(
+    inner: &Arc<Inner<P>>,
+    state: &mut State<P>,
+    canvas: CanvasId,
+    at: Time,
+) {
+    let output = inner.output(canvas).expect("mix on an enabled canvas");
+    let program = &output.program_audio;
     let setup = state.setup.clone();
     let channels = |id: &str| {
         state
@@ -2961,18 +3130,24 @@ fn ensure_mixer<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
         }
     }
     if state
-        .mixer
-        .as_ref()
+        .mixers
+        .get(&canvas)
         .is_none_or(|mixer| mixer.inputs != wanted)
     {
         let epoch = inner.epoch().expect("the engine clock has started");
         // The new mix takes over exactly where the old one stops.
-        let now = inner.platform.now();
-        let from = now.ticks_since(epoch, SAMPLE_RATE).max(0);
-        if let Some(old) = state.mixer.take() {
+        let mut from = at.ticks_since(epoch, SAMPLE_RATE).max(0);
+        if let Some(old) = state.mixers.remove(&canvas) {
             old.shared
                 .stop_at(epoch.add_ticks(from as u64, SAMPLE_RATE));
             stop_mixer(inner, old, &state.sources);
+        } else if let Some(main) = state.mixers.get(&CanvasId::Main) {
+            // The main mixer still delivers every block starting before
+            // the edit. Begin at its first block on or after the edit.
+            if epoch.add_ticks(from as u64, SAMPLE_RATE) < at {
+                from += 1;
+            }
+            from += (main.from - from).rem_euclid(source::AUDIO_CHUNK as i64);
         }
         let (tx, rx) = sync_channel(MIX_QUEUE_DEPTH);
         let settings = |id: &str| setup.source(id).map(|s| s.audio).unwrap_or_default();
@@ -2981,7 +3156,12 @@ fn ensure_mixer<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
             .filter(|(_, _, mixed)| *mixed)
             .map(|(id, channels, _)| (id.clone(), *channels, settings(id)))
             .collect();
-        let mut mixer = Mixer::new(mixed, setup.audio.pan_law, rx, inner.program_meter.clone());
+        let meter = if canvas.is_main() {
+            inner.program_meter.clone()
+        } else {
+            Arc::default()
+        };
+        let mut mixer = Mixer::new(mixed, setup.audio.pan_law, rx, meter, program.clone());
         for (id, channels, _) in wanted.iter().filter(|(_, _, mixed)| !*mixed) {
             mixer.add_key(id.clone(), *channels, settings(id));
         }
@@ -2994,24 +3174,27 @@ fn ensure_mixer<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
             let fault_inner = inner.clone();
             let platform = inner.platform.clone();
             let control = inner.control.clone();
-            let outputs = inner.program_audio.clone();
             let shared = shared.clone();
             move || {
                 platform.audio_thread();
                 let _ = fault_inner.worker("mixer", || {
-                    mixer.run(&platform, &shared, from, Some(&control), &outputs)
+                    mixer.run(&platform, &shared, from, Some(&control))
                 });
             }
         });
-        state.mixer = Some(MixerRun {
-            shared,
-            thread: Some(thread),
-            inputs: wanted,
-            tx,
-            routed: HashMap::new(),
-        });
+        state.mixers.insert(
+            canvas,
+            MixerRun {
+                shared,
+                from,
+                thread: Some(thread),
+                inputs: wanted,
+                tx,
+                routed: HashMap::new(),
+            },
+        );
     }
-    let Some(mixer) = &mut state.mixer else {
+    let Some(mixer) = state.mixers.get_mut(&canvas) else {
         return;
     };
     for (track, (id, _, mixed)) in mixer.inputs.iter().enumerate() {
@@ -3026,7 +3209,7 @@ fn ensure_mixer<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
                 *mixed,
                 id,
                 inner.control.clone(),
-                inner.program_audio.clone(),
+                program.clone(),
             );
             mixer.routed.insert(id.clone(), (reader, key));
         }
@@ -3139,6 +3322,10 @@ fn ensure_extra_compositor<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State
         inner
             .timeline
             .set_on_air(id, std::iter::empty(), inner.platform.now());
+        inner.timeline.clear_consumer(ActiveConsumer::Preview(id));
+        inner
+            .timeline
+            .clear_consumer(ActiveConsumer::SceneFeeds(id));
         return;
     };
     // Broken canvas-local scene state would fail a new compositor at once:
@@ -3338,42 +3525,46 @@ fn slot_of_sized<P: Platform>(
             }
         }
         id => {
-            let state = inner.state.read();
-            // An audio source has no frames to wait for.
-            match state.sources.get(id).and_then(|live| live.video.as_ref()) {
-                Some(video) => Ok(video.slot.clone()),
-                None => {
-                    // A canvas target (`vertical-program`) of a canvas
-                    // that's off.
-                    if !state.sources.contains_key(id)
-                        && let Some((canvas, _)) = CanvasId::from_target(id)
-                    {
-                        return Err(canvas_off(canvas));
-                    }
-                    let ids: Vec<&str> = state
-                        .sources
-                        .iter()
-                        .filter(|(_, live)| live.video.is_some())
-                        .map(|(id, _)| id.as_str())
-                        .collect();
-                    let why = match state.sources.get(id) {
-                        Some(Live {
-                            error: Some(error), ..
-                        }) => format!(" (it failed: {error})"),
-                        Some(_) => " (it has no picture)".into(),
-                        None => String::new(),
-                    };
-                    Err(format!(
-                        "target: {id:?} is not a running video source{why}; give \
-                         \"program\", \"preview\", \"scene:ID\" or one of: {}",
-                        if ids.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            ids.join(", ")
+            let slot = {
+                let state = inner.state.read();
+                // An audio source has no frames to wait for.
+                match state.sources.get(id).and_then(|live| live.video.as_ref()) {
+                    Some(video) => Ok(video.slot.clone()),
+                    None => {
+                        // A canvas target (`vertical-program`) of a canvas
+                        // that's off.
+                        if !state.sources.contains_key(id)
+                            && let Some((canvas, _)) = CanvasId::from_target(id)
+                        {
+                            return Err(canvas_off(canvas));
                         }
-                    ))
+                        let ids: Vec<&str> = state
+                            .sources
+                            .iter()
+                            .filter(|(_, live)| live.video.is_some())
+                            .map(|(id, _)| id.as_str())
+                            .collect();
+                        let why = match state.sources.get(id) {
+                            Some(Live {
+                                error: Some(error), ..
+                            }) => format!(" (it failed: {error})"),
+                            Some(_) => " (it has no picture)".into(),
+                            None => String::new(),
+                        };
+                        Err(format!(
+                            "target: {id:?} is not a running video source{why}; give \
+                             \"program\", \"preview\", \"scene:ID\" or one of: {}",
+                            if ids.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                ids.join(", ")
+                            }
+                        ))
+                    }
                 }
-            }
+            }?;
+            inner.want_source(id);
+            Ok(slot)
         }
     }
 }
@@ -3416,7 +3607,14 @@ fn scene_slot<P: Platform>(
                 .scene_feeds
         }
     };
-    let (slot, start) = watched.want(id, fps, max_size)?;
+    let (slot, start, added) = watched.want(id, fps, max_size)?;
+    if added || start {
+        let latest = match canvas {
+            CanvasId::Main => inner.main.scenes.latest(),
+            other => inner.output(other).and_then(|o| o.scenes.latest()),
+        };
+        watched.sync_active(latest.as_deref());
+    }
     if start {
         let weak = Arc::downgrade(inner);
         let failed = watched.clone();
@@ -3518,8 +3716,14 @@ fn run_program<P: Platform>(
     let mut version = 0;
     let mut warned = false;
     let mut retry_gpu = std::time::Instant::now();
-    // The sources on air, kept between ticks.
+    let _clear_preview = ClearPreviewConsumer {
+        timeline: inner.timeline.clone(),
+        canvas,
+    };
+    // The sources on air and staged in preview, kept between ticks.
     let mut on_air_sources: Vec<Arc<str>> = Vec::new();
+    let mut preview_sources: Vec<Arc<str>> = Vec::new();
+    let mut preview_key: Option<(u64, Arc<str>)> = None;
     // The rates monitors show the program and the preview at.
     let mut program_rates = Rates::default();
     let mut preview_rates = Rates::default();
@@ -3742,6 +3946,18 @@ fn run_program<P: Platform>(
         let scene = preview_wanted
             .then(|| output.preview_scene.lock().clone())
             .flatten();
+        let next_preview_key = scene.as_ref().map(|scene| (version, scene.clone()));
+        if next_preview_key != preview_key {
+            preview_key = next_preview_key;
+            preview_sources.clear();
+            if let Some(scene) = &scene {
+                compositor.scene_sources(scene, &mut preview_sources);
+            }
+            inner.timeline.set_consumer(
+                ActiveConsumer::Preview(canvas),
+                preview_sources.iter().map(|id| &**id),
+            );
+        }
         match scene {
             Some(scene)
                 if preview_rates.draws_preview(n, fps) || camera_preview_rates.draws(n, fps) =>
@@ -4679,6 +4895,10 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
     let mut formats = Formats {
         video: BTreeMap::new(),
         audio: BTreeMap::new(),
+        // A live edit may still be opening the file. Once opened, a
+        // writer cannot acquire a track it didn't start with.
+        stinger_audio: control.stingers.lock().values().any(|(_, audio)| *audio)
+            || !control.loading_stingers.lock().is_empty(),
         cameras: BTreeMap::new(),
         recording: next_recording(),
     };
@@ -4743,6 +4963,28 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
     }
     let first = plan_take(setup, &formats, &folder, 1)?;
     let plans = &first.plans;
+    // Keep every ISO video and audio target (and masks of filtered ISO video
+    // sources) active across the whole take, even for ISO-only recordings where
+    // the source is never shown on any program canvas.
+    let _iso_active = {
+        let scenes = inner.main.scenes.latest();
+        let mut iso_active: Vec<Arc<str>> = Vec::new();
+        for plan in plans {
+            if !is_program(plan) {
+                if iso.filtered {
+                    program::source_with_masks(scenes.as_deref(), &plan.source, &mut iso_active);
+                } else if !iso_active.iter().any(|s| s.as_ref() == plan.source) {
+                    iso_active.push(Arc::from(plan.source.as_str()));
+                }
+            }
+            for audio_id in &plan.audio {
+                if audio_id != PROGRAM && !iso_active.iter().any(|s| s.as_ref() == audio_id) {
+                    iso_active.push(Arc::from(audio_id.as_str()));
+                }
+            }
+        }
+        IsoActiveGuard::new(inner.timeline.clone(), iso_active.iter().map(|id| &**id))
+    };
 
     // Check the disk has room before creating anything.
     let rate: f64 = plans.iter().map(|p| space::bytes_per_second(&p.spec)).sum();
@@ -4939,9 +5181,12 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                             "the recording was stopped before it started, so nothing was recorded"
                         )
                     }
+                    Err(NoPicture::SourceStopped(reason)) => {
+                        bail!("recording.iso.sources: {id:?} stopped: {reason}")
+                    }
                     Err(NoPicture::TimedOut) => bail!(
                         "recording.iso.sources: {id:?} has no input picture yet (waited {} s after \
-                         it opened).\nCheck that it shows a picture in a preview, or set its \
+                         it opened). Check that it shows a picture in a preview, or set its \
                          fps (for example 30) in its source settings.",
                         FIRST_FRAME_TIMEOUT.as_secs()
                     ),
@@ -5095,7 +5340,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
         }
         for (track, id) in plan.audio.iter().enumerate() {
             let reader = if id == PROGRAM {
-                Some(&inner.program_audio)
+                Some(&program_output(plan).program_audio.routes)
             } else {
                 readers.get(id)
             };
@@ -6859,6 +7104,37 @@ encoder = { codec = "hevc", quality = 70 }
     }
 
     #[test]
+    fn stinger_only_sound_adds_one_track_to_each_program_and_none_to_the_iso() {
+        let mut setup = one_window();
+        setup.recording.iso.enabled = true;
+        setup.recording.iso.sources = vec!["terminal".into()];
+        setup.vertical = Some(isocast_protocol::VerticalCanvas {
+            recording: Some(Default::default()),
+            ..Default::default()
+        });
+        for stinger_audio in [false, true] {
+            let formats = Formats {
+                video: BTreeMap::from([("terminal".into(), (64, 64, 30))]),
+                audio: Default::default(),
+                stinger_audio,
+                cameras: Default::default(),
+                recording: 1,
+            };
+            let take = plan_take(&setup, &formats, Path::new("."), 1).unwrap();
+            assert_eq!(take.plans.len(), 3);
+            for plan in take.plans {
+                if is_program(&plan) && stinger_audio {
+                    assert_eq!(plan.audio, [PROGRAM]);
+                    assert_eq!(plan.spec.audio.len(), 1);
+                    assert_eq!(plan.spec.audio[0].channels, 2);
+                } else {
+                    assert!(plan.audio.is_empty() && plan.spec.audio.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn failed_take_probes_recorded_duration_before_estimating_from_slots() {
         let folder =
             std::env::temp_dir().join(format!("isocast-duration-manifest-{}", std::process::id()));
@@ -6867,6 +7143,7 @@ encoder = { codec = "hevc", quality = 70 }
         let formats = Formats {
             video: Default::default(),
             audio: Default::default(),
+            stinger_audio: false,
             cameras: Default::default(),
             recording: 1,
         };
@@ -7007,6 +7284,7 @@ encoder = { codec = "hevc", quality = 70 }
         let formats = Formats {
             video: Default::default(),
             audio: Default::default(),
+            stinger_audio: false,
             cameras: Default::default(),
             recording: 1,
         };
@@ -7133,6 +7411,84 @@ encoder = { codec = "hevc", quality = 70 }
             ),
             (o, 0, 11)
         );
+    }
+
+    #[test]
+    fn scene_audio_reaches_only_the_independent_canvas_showing_it() {
+        let setup = Setup::from_json(
+            r#"{
+            "version": 1, "name": "t", "canvas": {"width": 64, "height": 64, "fps": 30},
+            "vertical": {"width": 64, "height": 64, "follow_main": false},
+            "sources": [{"id": "beat", "kind": "tone", "audio": {"follow_scene": true}}],
+            "scenes": [
+                {"id": "quiet"},
+                {"id": "solo", "vertical": {"items": [{"source": "beat"}]}}
+            ],
+            "recording": {"folder": "/nonexistent/isocast-engine-test",
+                "program": {"encoder": {"codec": "hevc"}, "audio": ["beat"]}}
+        }"#,
+        )
+        .unwrap();
+        let platform = inert::Inert::default();
+        let engine = Engine::start(&platform, &setup, None, None).unwrap();
+        let main = engine.tap_program(256);
+        let vertical = engine
+            .canvas_tap_source(CanvasId::Vertical)
+            .unwrap()
+            .tap(256, Arc::default())
+            .unwrap();
+        let at = platform.now();
+        engine
+            .switch_canvas_scene(CanvasId::Vertical, at, "solo".into(), Transition::default())
+            .unwrap();
+        // The synthetic source beeps for 100 ms every second. Allow two
+        // pulses in case the first elapsed while the engine was starting.
+        let timeout = Duration::from_secs(3);
+        let heard = (0..200)
+            .find_map(|_| {
+                let Packet::Audio { pts, samples, .. } =
+                    vertical.packets.recv_timeout(timeout).unwrap()
+                else {
+                    return None;
+                };
+                (pts >= at && samples.iter().any(|s| s.abs() > 0.25)).then_some(pts)
+            })
+            .expect("the vertical arrangement should play the tone");
+        loop {
+            if let Packet::Audio { pts, samples, .. } = main.packets.recv_timeout(timeout).unwrap()
+            {
+                assert!(
+                    samples.iter().all(|s| *s == 0.0),
+                    "tone leaked into the main program"
+                );
+                if pts >= heard {
+                    break;
+                }
+            }
+        }
+        // ISO tracks attach directly to this reader, independently of
+        // either canvas's program mix.
+        let (tx, rx) = sync_channel(4);
+        let source = engine.inner.state.read().sources["beat"]
+            .audio
+            .as_ref()
+            .unwrap()
+            .routes
+            .clone();
+        let key = source.add(tx, 0, platform.now(), None);
+        engine
+            .switch_canvas_scene(
+                CanvasId::Vertical,
+                platform.now(),
+                "quiet".into(),
+                Transition::default(),
+            )
+            .unwrap();
+        let quiet = platform.now();
+        assert!((0..200).any(|_| matches!(rx.recv_timeout(timeout).unwrap(),
+            Packet::Audio { pts, samples, .. } if pts >= quiet && samples.iter().any(|s| s.abs() > 0.25)
+        )), "an off-air ISO must still get the tone");
+        source.remove(key);
     }
 
     #[test]
@@ -7288,5 +7644,95 @@ encoder = { codec = "hevc", quality = 70 }
         }
         assert!(engine.reopen("terminal"), "deferred with no recording");
         engine.stop();
+    }
+
+    /// Scene feeds (`scene:ID` multiview / scene projectors), direct source
+    /// leases (`slot_of`), and ISO recording guards all keep a browser source
+    /// active even when it is absent from every program canvas.
+    #[test]
+    fn scene_feeds_and_iso_guard_keep_off_air_browser_active() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "bars"
+kind = "test_pattern"
+[[sources]]
+id = "web"
+kind = "browser"
+url = "https://example.test/"
+shutdown_when_hidden = true
+[[scenes]]
+id = "on_air"
+[[scenes.items]]
+id = "bars"
+source = "bars"
+rect = { x = 0, y = 0, width = 64, height = 64 }
+[[scenes]]
+id = "off_air"
+[[scenes.items]]
+id = "web"
+source = "web"
+rect = { x = 0, y = 0, width = 64, height = 64 }
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+        let timeline = Arc::new(Timeline::default());
+        timeline.set_start(Time::from_nanos(0));
+        timeline.track_on_air();
+        timeline.set_on_air(CanvasId::Main, ["bars"], Time::from_nanos(1));
+
+        let mut ids = crate::compiled::NodeIds::default();
+        let compiled = Arc::new(crate::compiled::compile(
+            setup.scenes.clone().into(),
+            (64, 64),
+            &mut ids,
+            None,
+            &setup.keyframes,
+            &mut |_| None,
+        ));
+        let scenes = super::super::scenes::ProgramScenes::<()> {
+            version: 1,
+            revision: 1,
+            generation: 1,
+            scene_assets: Arc::default(),
+            slots: vec![None; compiled.sources.len()],
+            filters: vec![Arc::from([]); compiled.sources.len()],
+            history_frames: vec![0; compiled.sources.len()],
+            moving: vec![false; compiled.sources.len()],
+            masks: vec![Vec::new(); compiled.sources.len()],
+            masking: vec![false; compiled.sources.len()],
+            all: Vec::new(),
+            shader_transitions: Vec::new(),
+            compiled,
+        };
+        let now = std::time::Instant::now();
+        assert!(!timeline.is_source_active_at("web", now));
+
+        // Watching `scene:off_air` (multiview / scene projector) activates `web`.
+        let feeds = SceneFeeds::<()>::new(CanvasId::Main, timeline.clone());
+        let (_, start, added) = feeds.want("off_air", 30, (None, None)).unwrap();
+        assert!(start && added);
+        feeds.sync_active(Some(&scenes));
+        assert!(timeline.is_source_active_at("web", std::time::Instant::now()));
+
+        // Closing the scene feed clears it again.
+        feeds.stopped();
+        assert!(!timeline.is_source_active_at("web", std::time::Instant::now()));
+
+        // Active ISO recording keeps `web` active until the guard drops.
+        let guard = IsoActiveGuard::new(timeline.clone(), ["web"]);
+        assert!(timeline.is_source_active_at("web", std::time::Instant::now()));
+        drop(guard);
+        assert!(!timeline.is_source_active_at("web", std::time::Instant::now()));
     }
 }

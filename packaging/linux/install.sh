@@ -241,7 +241,7 @@ fi
 # The tarball doesn't have a package manager to resolve dependencies. Check
 # linked libraries (including the browser helper), then those the graphics
 # backend opens on demand. Warn rather than blocking a headless installation.
-exes='isocast isocastd isocast-media isocast-browser'
+exes='isocast isocastd isocast-media isocast-browser isocast-vst2'
 checks='isocast isocastd'
 graphics='libvulkan.so.1 libpipewire-0.3.so.0'
 if [ "$engine_only" = 0 ]; then
@@ -269,12 +269,13 @@ mkdir -p "$lib" "$bin"
 # The installed copy, run again, has nothing to copy (and copying a file
 # onto itself fails): it refreshes the links and OpenH264.
 if [ "$here" != "$(cd "$lib" && pwd -P)" ]; then
-  # Only the sibling browser helper uses the newer Ubuntu runtime. Copy it
-  # without invoking it; an unavailable browser must not block installation.
-  for name in $exes install.sh "$license"; do
+  # Copy helpers without invoking them: optional runtimes can be absent.
+  for name in $exes install.sh; do
     install -m 755 "$here/$name" "$lib/$name"
   done
-  chmod 644 "$lib/$license"
+  for name in "$license" LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES; do
+    install -m 644 "$here/$name" "$lib/$name"
+  done
 fi
 if [ "$engine_only" = 0 ] && [ "$here" != "$(cd "$lib" && pwd -P)" ]; then
   mkdir -p "$apps"
@@ -299,7 +300,7 @@ ln -sf "$lib/isocast" "$bin/isocast"
 if [ "$engine_only" = 1 ]; then
   ln -sf "$lib/isocastd" "$bin/isocastd"
   echo "Isocast engine installed: isocast and isocastd in $bin (no desktop UI)."
-  echo 'Optional: GStreamer decodes media files; PipeWire enables desktop capture and sound playback; GTK 4 and WebKitGTK 6 enable browser sources on glibc 2.39+. Run isocast doctor for details.'
+  echo 'Optional: GStreamer decodes media files; PipeWire enables desktop capture and sound playback; WebKitGTK 6 and gtk4-broadwayd enable browser sources. Run isocast doctor for details.'
 else
   ln -sf "$lib/isocast-ui" "$bin/isocast-ui"
   echo "Isocast installed: Isocast in your app menu, or isocast-ui and isocast in $bin."

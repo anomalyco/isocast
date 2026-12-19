@@ -1,11 +1,15 @@
 //! Bounded CPU frame pools, uploaded to Vulkan for compositing. Rendered
-//! outputs keep their texture until the software encoder reads them back.
+//! outputs keep their texture until the encoder reads them back.
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use isocast_engine::Time;
 use isocast_engine::gpu::{FrameImporter, Gpu, GpuFrame, GpuPixels};
+use isocast_engine::record::ProgramScaler;
+
+use crate::LinuxPlatform;
 
 const MAX_POOL_FRAMES: usize = 32;
 
@@ -29,6 +33,37 @@ struct Staging {
     buffer: wgpu::Buffer,
     send: mpsc::SyncSender<Result<(), wgpu::BufferAsyncError>>,
     receive: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
+
+/// Per output worker. Scale the canvas (or a CPU benchmark frame) before
+/// readback so only the encoder's output size crosses back to the CPU.
+pub(crate) struct EncoderInput {
+    scaler: ProgramScaler<LinuxPlatform>,
+    readback: Readback,
+}
+
+impl EncoderInput {
+    pub(crate) fn new(width: u32, height: u32) -> Self {
+        Self {
+            scaler: ProgramScaler::new(LinuxPlatform, (width, height)),
+            readback: Readback::default(),
+        }
+    }
+
+    /// Matching frames are borrowed as-is. A full scaler pool is a drop;
+    /// a failed draw, readback or color conversion is an encoder error.
+    pub(crate) fn convert(
+        &mut self,
+        frame: &Frame,
+        pts: Time,
+        convert: impl FnOnce(&[u8], usize) -> Result<()>,
+    ) -> Result<bool> {
+        let Some(frame) = self.scaler.prepare(frame, pts)? else {
+            return Ok(false);
+        };
+        frame.with_bgra(&mut self.readback, convert)??;
+        Ok(true)
+    }
 }
 
 impl Frame {
@@ -392,5 +427,18 @@ mod tests {
                 .iter()
                 .all(|p| *p == [0, 0, 255, 255])
         );
+        // The encoder gets the composited picture fitted into its own
+        // target, with black bars rather than a stretched red square.
+        let mut input = EncoderInput::new(16, 16);
+        let converted = input
+            .convert(&frame, Time::from_nanos(0), |bytes, stride| {
+                let center = 8 * stride + 8 * 4;
+                assert_eq!(&bytes[..4], &[0, 0, 0, 255]);
+                assert_eq!(&bytes[center..center + 4], &[0, 0, 255, 255]);
+                assert_eq!(&bytes[15 * stride..][..4], &[0, 0, 0, 255]);
+                Ok(())
+            })
+            .unwrap();
+        assert!(converted);
     }
 }

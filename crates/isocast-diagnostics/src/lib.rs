@@ -235,6 +235,7 @@ pub fn init(process: &str, console: bool) -> Guard {
             }
             loop {
                 let _ = rx.recv_timeout(Duration::from_secs(30));
+                preview::expire(Instant::now());
                 poll::flush(false);
                 prune(&folder);
             }

@@ -406,9 +406,10 @@ pub fn result(method: &str, g: &mut SchemaGenerator) -> Option<(String, Schema)>
                 "required": ["queued"],
             }),
         )),
-        "virtual_camera_start" | "virtual_camera_stop" | "virtual_camera_status" => {
-            of::<virtual_camera::VirtualCameraStatus>(g)
-        }
+        "virtual_camera_start"
+        | "virtual_camera_stop"
+        | "virtual_camera_status"
+        | "virtual_camera_install" => of::<virtual_camera::VirtualCameraStatus>(g),
         "virtual_camera_remove" => of::<virtual_camera::VirtualCameraRemoval>(g),
         // The stopped session's report, or null if nothing was recording.
         "shutdown" => of::<Option<api::Report>>(g),

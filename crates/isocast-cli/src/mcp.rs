@@ -1289,7 +1289,8 @@ impl Isocast {
     #[tool(
         description = "Stop streaming (to every destination, or `only` those ids; the others \
                        keep going). Returns the final status of the first stopped, plus every \
-                       destination's: frames sent and dropped, reconnects and the last error. \
+                       destination's: frames sent and dropped, outage_frames, outage_seconds, \
+                       reconnects and the last error. \
                        Stops one canvas's streams: canvas \"main\" (the default) or \
                        \"vertical\".",
         annotations(
@@ -1306,7 +1307,7 @@ impl Isocast {
     }
 
     #[tool(
-        description = "Start Isocast Virtual Camera. Takes no arguments: configure virtual_camera.target/scene/source/width/height through plan_change and apply_change first (target \"vertical\" needs the vertical canvas on). Requires a macOS camera extension or a writable Linux v4l2loopback device. Recording and streaming stay independent.",
+        description = "Start Isocast Virtual Camera. Takes no arguments: configure virtual_camera.target/scene/source/width/height through plan_change and apply_change first (target \"vertical\" needs the vertical canvas on). Requires an installed Windows DirectShow camera, a macOS camera extension or a writable Linux v4l2loopback device. Recording and streaming stay independent.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1336,7 +1337,22 @@ impl Isocast {
     }
 
     #[tool(
-        description = wording::select_linux("Remove Isocast Virtual Camera from macOS (the release app's camera extension), for deleting Isocast cleanly: stops the camera, then macOS asks the user for an administrator password; waits for it (up to about 4 minutes). Ask the user first. A later virtual_camera_start installs it again.", "Request removal of Isocast Virtual Camera. Windows support depends on the native backend; an unsupported operation is reported without installing or removing anything. Ask the user first.",
+        description = "Install or repair the signed Isocast Camera for this Windows user (DirectShow, local only). Ask the user first. The camera must be stopped and stays off.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn virtual_camera_install(
+        &self,
+        Parameters(Strict(_)): Parameters<Strict<CameraNoArgs>>,
+    ) -> Result<Json<isocast_protocol::virtual_camera::VirtualCameraStatus>, String> {
+        self.call(Method::VirtualCameraInstall).await
+    }
+
+    #[tool(
+        description = wording::select_linux("Remove Isocast Virtual Camera from macOS (the release app's camera extension), for deleting Isocast cleanly: stops the camera, then macOS asks the user for an administrator password; waits for it (up to about 4 minutes). Ask the user first. A later virtual_camera_start installs it again.", "Remove the stopped DirectShow camera for this Windows user (local only). Ask the user first.",
             "Linux v4l2loopback devices are managed by the administrator; Isocast never removes them."),
         annotations(
             read_only_hint = false,
@@ -1379,7 +1395,7 @@ impl Isocast {
     }
 
     #[tool(
-        description = "Read virtual camera state, output format, sent/dropped frame counts, enqueue latency and last error. diagnostic-iosurface means a development probe, not an installed camera.",
+        description = "Read virtual camera state, availability, installation options, format, frame counts, enqueue latency and last error. diagnostic-iosurface and windows-pipe-nv12 are development probes, not installed cameras.",
         annotations(read_only_hint = true, idempotent_hint = true)
     )]
     async fn virtual_camera_status(
@@ -1442,7 +1458,8 @@ impl Isocast {
     #[tool(
         description = "Whether Isocast is idle or recording, with live frame and drop counters, \
                        the files being written, the scene on air, the last session's report, \
-                       the stream (state, bitrates, dropped frames, congestion, reconnects, \
+                       the stream (state, bitrates, dropped frames, outage_frames, \
+                       outage_seconds, congestion, reconnects, \
                        whether a key is set), the live engine's frame rate (engine.fps of \
                        canvas.fps), each live source's size and frame rate (engine.sources: \
                        fps opened at, received_fps measured), isocastd's CPU use \

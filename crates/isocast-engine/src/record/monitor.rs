@@ -531,6 +531,7 @@ impl Tap {
         platform: &P,
         control: Option<&SessionControl>,
         samples: &[f32],
+        on_air: impl FnOnce() -> bool,
     ) {
         if let Some(control) = control {
             if let Some(settings) = control.audio_settings(&self.id) {
@@ -538,7 +539,8 @@ impl Tap {
             }
             self.law = control.pan_law();
         }
-        let heard = self.settings.monitor != Monitoring::Off;
+        let heard =
+            self.settings.monitor != Monitoring::Off && (!self.settings.follow_scene || on_air());
         let monitor = self.monitor.lock().clone();
         // The setup changed the device: stop playing through the old one.
         if let Some(old) = self.playing.take_if(|old| !Arc::ptr_eq(old, &monitor)) {

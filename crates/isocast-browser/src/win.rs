@@ -58,8 +58,8 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
-    GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, SetEvent, SetWaitableTimer,
-    TIMER_ALL_ACCESS,
+    GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, SetEvent,
+    SetWaitableTimer, TIMER_ALL_ACCESS,
 };
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -1054,33 +1054,49 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
     loop {
         // Wait for the next tick (or FrameArrived when waiting), handling
         // messages (WebView2's events and the input thread's wake-ups) meanwhile.
+        // While unloaded (after sending the one empty frame), park indefinitely
+        // on thread messages instead of arming the frame timer.
         let mut frame_woke = false;
         loop {
-            let now = Instant::now();
-            let due = pacer.due();
-            if now >= due {
-                break;
+            if !loaded && !cleared {
+                // Waiting for room: a dropped one would leave the last page
+                // picture showing while the page is unloaded.
+                cleared = true;
+                let mut record = out.buffer();
+                protocol::frame(&mut record, width, height);
+                out.send_wait(record);
             }
-            let wait = due - now;
-            let mut handles = Vec::with_capacity(2);
-            if waiting_for_frame {
-                handles.push(capture.ready);
-            }
-            if let Some(timer) = &timer {
-                let relative = -((wait.as_nanos() / 100) as i64).max(1);
+            let woke = if !loaded {
                 unsafe {
-                    let _ = SetWaitableTimer(*timer, &relative, 0, None, None, false);
+                    MsgWaitForMultipleObjectsEx(None, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
                 }
-                handles.push(*timer);
-            }
-            let millis = (wait.as_millis() as u32).saturating_add(1);
-            let woke = unsafe {
-                MsgWaitForMultipleObjectsEx(
-                    Some(&handles),
-                    millis,
-                    QS_ALLINPUT,
-                    MWMO_INPUTAVAILABLE,
-                )
+            } else {
+                let now = Instant::now();
+                let due = pacer.due();
+                if now >= due {
+                    break;
+                }
+                let wait = due - now;
+                let mut handles = Vec::with_capacity(2);
+                if waiting_for_frame {
+                    handles.push(capture.ready);
+                }
+                if let Some(timer) = &timer {
+                    let relative = -((wait.as_nanos() / 100) as i64).max(1);
+                    unsafe {
+                        let _ = SetWaitableTimer(*timer, &relative, 0, None, None, false);
+                    }
+                    handles.push(*timer);
+                }
+                let millis = (wait.as_millis() as u32).saturating_add(1);
+                unsafe {
+                    MsgWaitForMultipleObjectsEx(
+                        Some(&handles),
+                        millis,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    )
+                }
             };
             pump();
             while let Ok(command) = commands.try_recv() {
@@ -1093,15 +1109,22 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                         cleared = false;
                         waiting_for_frame = false;
                         unsafe {
+                            let _ = controller.SetIsVisible(false);
                             let _ = webview.Navigate(w!("about:blank"));
                         }
                     }
                     "load" if !loaded => {
+                        let now = Instant::now();
                         loaded = true;
                         waiting_for_frame = false;
                         state.loading.set(true);
-                        state.load_started.set(Instant::now());
+                        state.load_started.set(now);
+                        pacer.start = now;
+                        pacer.tick = 0;
+                        last_sent = now;
+                        reported = now;
                         unsafe {
+                            let _ = controller.SetIsVisible(true);
                             let _ = webview.Navigate(&url);
                         }
                     }
@@ -1119,7 +1142,7 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                 std::thread::sleep(Duration::from_millis(200));
                 return Ok(4);
             }
-            if waiting_for_frame && woke == WAIT_OBJECT_0 {
+            if loaded && waiting_for_frame && woke == WAIT_OBJECT_0 {
                 frame_woke = true;
                 break;
             }
@@ -1136,17 +1159,6 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                 let ticks = (now - pacer.start).as_nanos() * u128::from(pacer.fps) / 1_000_000_000;
                 pacer.tick = ticks as u64;
             }
-        }
-        if !loaded {
-            if !cleared {
-                // Waiting for room: a dropped one would leave the last page
-                // picture showing while the page is unloaded.
-                cleared = true;
-                let mut record = out.buffer();
-                protocol::frame(&mut record, width, height);
-                out.send_wait(record);
-            }
-            continue;
         }
         // Nothing until the page has loaded (as on macOS): the first
         // picture a source shows is the page, not an empty view. A page

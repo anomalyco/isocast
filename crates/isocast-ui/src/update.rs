@@ -27,7 +27,8 @@
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    automatic, available, check_now, feed_url, set_automatic, staged, start, stopping_engine,
+    automatic, available, busy, check_now, feed_url, set_automatic, staged, start, stopping_engine,
+    tick,
 };
 
 #[cfg(windows)]
@@ -41,11 +42,6 @@ pub use windows::{
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod other {
-    use std::rc::Rc;
-
-    use crate::app::App;
-
-    pub fn start(_app: &Rc<App>) {}
     pub fn available() -> bool {
         false
     }
@@ -67,7 +63,7 @@ mod other {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 pub use other::{
-    automatic, available, check_now, feed_url, set_automatic, staged, start, stopping_engine,
+    automatic, available, check_now, feed_url, set_automatic, staged, stopping_engine,
 };
 
 /// Windows currently supports only user-requested checks: WinSparkle cannot
@@ -125,7 +121,6 @@ fn busy_with(
 mod mac {
     use std::cell::{Cell, RefCell};
     use std::ptr::{self, NonNull};
-    use std::rc::{Rc, Weak};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -135,13 +130,8 @@ mod mac {
     use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
     use objc2::{ClassType, class, define_class, msg_send, sel};
 
-    use crate::app::App;
     use crate::platform::{ns_string, rust_string};
-    use crate::toasts::Toast;
-    use crate::{ToastKind, daemon};
-
-    /// The stale-engine notices' toast key: the restart replaces the notice.
-    const STALE_KEY: &str = "stale-engine";
+    use crate::{daemon, session::Session, update_host as host};
 
     /// The menu item's tag, to find it again after the menu bar is rebuilt.
     const MENU_TAG: isize = 0x150CA57;
@@ -154,11 +144,7 @@ mod mac {
     }
 
     thread_local! {
-        static APP: RefCell<Weak<App>> = const { RefCell::new(Weak::new()) };
         static SPARKLE: RefCell<Option<Sparkle>> = const { RefCell::new(None) };
-        /// `tick`'s timer, with or without Sparkle: an older engine is
-        /// restarted either way.
-        static TICKER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
         /// The installation Sparkle let us postpone, until isocastd is idle.
         static INSTALL: RefCell<Option<RcBlock<dyn Fn()>>> = const { RefCell::new(None) };
         /// A scheduled check waited for isocastd.
@@ -204,7 +190,7 @@ mod mac {
                 error: *mut *mut AnyObject,
             ) -> Bool {
                 const IN_BACKGROUND: isize = 1;
-                let busy = app().and_then(|app| busy(&app));
+                let busy = host::busy();
                 isocast_diagnostics::debug!(
                     "updates: check asked (background: {}, isocastd busy: {busy:?})",
                     check == IN_BACKGROUND
@@ -244,7 +230,8 @@ mod mac {
                 STAGED.set(true);
                 TOLD.set(false);
                 RETRY_AT.set(None);
-                tick();
+                // The next main-window tick observes this request after
+                // Sparkle has received our postponement.
                 Bool::YES
             }
 
@@ -304,10 +291,6 @@ mod mac {
         }
     );
 
-    fn app() -> Option<Rc<App>> {
-        APP.with(|a| a.borrow().upgrade())
-    }
-
     /// Whether an update waits to install when the app quits.
     pub fn staged() -> bool {
         STAGED.get() || INSTALL.with(|i| i.borrow().is_some())
@@ -336,9 +319,7 @@ mod mac {
             quiet_for(5);
             isocast_diagnostics::diagnostic!("warn";
                 "updates: {why} after isocastd was stopped; starting it again");
-            if let Some(app) = app() {
-                app.refresh_status(true);
-            }
+            host::refresh();
         }
     }
 
@@ -351,11 +332,17 @@ mod mac {
         }
     }
 
-    fn busy(app: &App) -> Option<&'static str> {
-        let Ok(s) = app.session.try_borrow() else {
+    pub fn busy(s: &Session) -> Option<&'static str> {
+        if s.busy_record || s.busy_stream || s.busy_canvas_stream || s.busy_vcam {
             return Some("the engine’s work");
-        };
-        let stream = s.stream.as_ref().is_some_and(|x| x.is_active());
+        }
+        let stream = s
+            .stream
+            .iter()
+            .chain(&s.streams)
+            .chain(&s.vertical_streams)
+            .chain(s.canvases.iter().flat_map(|c| &c.streams))
+            .any(|x| x.is_active());
         let camera = s.vcam.as_ref().is_some_and(|c| {
             use isocast_protocol::virtual_camera::VirtualCameraState as V;
             matches!(c.state, V::Starting | V::Running | V::Stopping)
@@ -368,11 +355,7 @@ mod mac {
     }
 
     /// Start Sparkle if this bundle carries it (released builds do).
-    pub fn start(app: &Rc<App>) {
-        if app.mode.offscreen {
-            return;
-        }
-        APP.with(|a| *a.borrow_mut() = Rc::downgrade(app));
+    pub fn start() {
         // SAFETY: AppKit and Sparkle on the main thread.
         match unsafe { load() } {
             Ok(sparkle) => {
@@ -382,9 +365,6 @@ mod mac {
             }
             Err(why) => isocast_diagnostics::diagnostic!("info"; "updates: off ({why})"),
         }
-        let timer = slint::Timer::default();
-        timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), tick);
-        TICKER.with(|t| *t.borrow_mut() = Some(timer));
     }
 
     unsafe fn load() -> Result<Sparkle, String> {
@@ -481,8 +461,7 @@ mod mac {
 
     /// Every second: run a check that waited, and finish an update once
     /// isocastd is idle.
-    fn tick() {
-        let Some(app) = app() else { return };
+    pub fn tick(s: &Session) {
         // Sparkle had the go-ahead a minute ago and the app still runs: the
         // installation didn't happen without an abort being reported.
         if INSTALLED_AT
@@ -490,8 +469,12 @@ mod mac {
             .is_some_and(|at| at.elapsed() > Duration::from_secs(60))
         {
             recover_engine("the installation didn't start within a minute");
+            host::warning(
+                "Update interrupted",
+                "Reopen Isocast and check for updates again.".into(),
+            );
         }
-        let busy = busy(&app);
+        let busy = busy(s);
         let waiting = INSTALL.with(|i| i.borrow().is_some());
         if waiting {
             // The waiting installation supersedes a waiting check.
@@ -510,13 +493,12 @@ mod mac {
             return;
         }
         if !waiting {
-            restart_stale_engine(&app, busy);
+            restart_stale_engine(s, busy);
             return;
         }
         if let Some(what) = busy {
             if !TOLD.replace(true) {
-                app.toast(
-                    ToastKind::Info,
+                host::info(
                     "Update ready",
                     format!("Isocast installs it and restarts after {what} stops."),
                 );
@@ -535,7 +517,7 @@ mod mac {
     /// and the link then starts the bundled one. While it records, streams
     /// or does other work (`busy`), a notice says it restarts afterwards.
     /// Once per engine process.
-    fn restart_stale_engine(app: &Rc<App>, busy: Option<&'static str>) {
+    fn restart_stale_engine(s: &Session, busy: Option<&'static str>) {
         // Only this machine's engine is compared with the bundled build and
         // restarted; another computer's is never touched (decision 21).
         if !crate::engine::is_local() {
@@ -547,37 +529,28 @@ mod mac {
         {
             return;
         }
-        let stale = app.session.try_borrow().ok().and_then(|s| {
-            let status = s
-                .status
-                .as_ref()
-                .filter(|_| s.link == Some(daemon::Link::Connected))?;
-            isocast_client::stale_engine(status.daemon.as_ref())
-        });
+        let stale = s
+            .status
+            .as_ref()
+            .filter(|_| s.link == Some(daemon::Link::Connected))
+            .and_then(|status| isocast_client::stale_engine(status.daemon.as_ref()));
         let Some(stale) = stale else { return };
         if let Some(what) = busy {
             // The shared local handshake already showed its busy notice.
-            if !app.session.borrow().link_error.is_empty() {
+            if !s.link_error.is_empty() {
                 return;
             }
             if STALE_TOLD.replace(Some(stale.pid)) != Some(stale.pid) {
                 isocast_diagnostics::diagnostic!("info";
                     "updates: isocastd {} is older than this app (build {}); restarting it after {what} stops",
                     stale.running, stale.expected);
-                // Stays until dismissed, or replaced (same key) once the
-                // engine restarts.
-                app.show_toast(
-                    Toast::new(
-                        ToastKind::Info,
-                        "Older engine running",
-                        format!(
-                            "isocastd {} is older than this Isocast. It keeps running {what} \
-                             and restarts as this version’s engine once {what} stops.",
-                            stale.running
-                        ),
-                    )
-                    .key(STALE_KEY)
-                    .action2("OK", |_| {}),
+                host::older(
+                    format!(
+                        "isocastd {} is older than this Isocast. It keeps running {what} \
+                     and restarts as this version’s engine once {what} stops.",
+                        stale.running
+                    ),
+                    false,
                 );
             }
             return;
@@ -595,7 +568,7 @@ mod mac {
             // This window can outlive its app bundle on disk. The numeric
             // periodic fallback must not bypass the handshake's identity guard.
             if let Err(why) = isocast_client::verify_installed_engine() {
-                let _ = slint::invoke_from_event_loop(move || {
+                host::dispatch(move || {
                     FINISHING.set(false);
                     QUIET_UNTIL.set(None);
                     isocast_diagnostics::diagnostic!("warn"; "updates: keeping the running engine: {why}");
@@ -603,7 +576,7 @@ mod mac {
                 return;
             }
             let result = stop_engine();
-            let _ = slint::invoke_from_event_loop(move || {
+            host::dispatch(move || {
                 FINISHING.set(false);
                 match result {
                     Stopped::Done => {
@@ -611,21 +584,12 @@ mod mac {
                         // The status shown is the old engine's until the
                         // new one answers.
                         RESTART_PAUSE.set(Some(Instant::now() + Duration::from_secs(15)));
-                        if let Some(app) = self::app() {
-                            app.show_toast(
-                                Toast::new(
-                                    ToastKind::Info,
-                                    "Engine restarted",
-                                    format!(
-                                        "Isocast Engine {} was still running from an older Isocast; \
-                                         Isocast restarted it with this version’s engine.",
-                                        stale.running
-                                    ),
-                                )
-                                .key(STALE_KEY),
-                            );
-                            app.refresh_status(true);
-                        }
+                        host::restarted(format!(
+                            "Isocast Engine {} was still running from an older Isocast; \
+                             Isocast restarted it with this version’s engine.",
+                            stale.running
+                        ));
+                        host::refresh();
                     }
                     // Busy again (or with what the status doesn't show,
                     // as a `tune` benchmark): try again in a while.
@@ -638,27 +602,19 @@ mod mac {
                         QUIET_UNTIL.set(None);
                         isocast_diagnostics::diagnostic!("warn";
                             "updates: couldn't restart the older isocastd: {why}");
-                        if let Some(app) = self::app() {
-                            let pid = stale.pid.map_or_else(
-                                || "`pgrep -f 'Isocast Engine'`".to_string(),
-                                |pid| pid.to_string(),
-                            );
-                            app.show_toast(
-                                Toast::new(
-                                    ToastKind::Warning,
-                                    "Older engine running",
-                                    format!(
-                                        "Isocast Engine {} is older than this Isocast and couldn’t be \
-                                         restarted ({why}). Quit Isocast, end it with `kill {pid}` \
-                                         (it finishes its files first), then open Isocast again.",
-                                        stale.running
-                                    ),
-                                )
-                                .key(STALE_KEY)
-                                // Stays until dismissed: it says what to do.
-                                .action2("OK", |_| {}),
-                            );
-                        }
+                        let pid = stale.pid.map_or_else(
+                            || "`pgrep -f 'Isocast Engine'`".to_string(),
+                            |pid| pid.to_string(),
+                        );
+                        host::older(
+                            format!(
+                                "Isocast Engine {} is older than this Isocast and couldn’t be \
+                             restarted ({why}). Quit Isocast, end it with `kill {pid}` \
+                             (it finishes its files first), then open Isocast again.",
+                                stale.running
+                            ),
+                            true,
+                        );
                     }
                 }
             });
@@ -674,7 +630,7 @@ mod mac {
         isocast_diagnostics::diagnostic!("info"; "updates: stopping isocastd to install");
         std::thread::spawn(|| {
             let result = stop_engine();
-            let _ = slint::invoke_from_event_loop(move || finished(result));
+            host::dispatch(move || finished(result));
         });
     }
 
@@ -740,19 +696,18 @@ mod mac {
                 daemon::NO_LAUNCH.store(false, Ordering::SeqCst);
                 RETRY_AT.set(Some(Instant::now() + Duration::from_secs(15)));
                 isocast_diagnostics::diagnostic!("warn"; "updates: couldn't stop isocastd: {why}");
-                if let Some(app) = app() {
-                    app.toast(
-                        ToastKind::Warning,
-                        "Update waiting",
-                        format!("Isocast couldn’t stop isocastd to install the update ({why}). It tries again shortly."),
-                    );
-                }
+                host::warning(
+                    "Update waiting",
+                    format!(
+                        "Isocast couldn’t stop isocastd to install the update ({why}). It tries again shortly."
+                    ),
+                );
             }
         }
     }
 
     /// Put Isocast › Check for Updates… after About, in the application
-    /// menu Slint makes (and makes again whenever the menu bar changes).
+    /// menu the desktop makes (and makes again whenever the menu bar changes).
     unsafe fn ensure_menu_item() {
         // SAFETY (whole function): AppKit's menus, on the main thread.
         unsafe {

@@ -264,18 +264,25 @@ jobs:
           spec = importlib.util.spec_from_file_location("release", "scripts/release-finalize.py")
           release = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(release)
+          import hashlib, os, tempfile
           mac = {"Isocast-1.2.3-arm64.dmg", "Isocast-1.2.3-arm64.dmg.sha256", "appcast.xml"}
           windows = release.windows_asset_names("1.2.3")
+          win_unsigned = release.windows_unsigned_asset_names("1.2.3")
+          win_exe = "Isocast-1.2.3-windows-x64-setup.exe"
           linux = {"SHA256SUMS", *release.linux_packages("1.2.3")}
           current = {}
           def read_only(*args, **kwargs):
               assert args[:2] == ("gh", "api") and "--method" not in args
               return json.dumps(current)
           release.command = read_only
-          for names, accepted in [(mac, True), (mac | windows, True),
+          for names, accepted in [(mac, True), (mac | windows, True), (mac | win_unsigned, True),
                                   (mac | linux, True), (mac | linux | windows, True),
+                                  (mac | linux | win_unsigned, True),
                                   (mac | (linux - {"SHA256SUMS"}), False),
                                   (mac | {"SHA256SUMS"}, False),
+                                  (mac | {win_exe}, False),
+                                  (mac | {win_exe + ".sha256"}, False),
+                                  (mac | win_unsigned | {"appcast-windows.xml"}, False),
                                   (mac | {"appcast-windows.xml"}, False),
                                   (mac | windows | {"unexpected.exe"}, False)]:
               current = {"tag_name": "v1.2.3", "draft": False,
@@ -291,15 +298,93 @@ jobs:
           release.command = forbidden
           release.appcast = forbidden
           release.release_notes = lambda version: "Qualification notes"
-          release.all_releases = lambda: [{"tag_name": "v1.2.3", "draft": True,
-                                          "assets": [{"name": name} for name in mac | windows]}]
-          try:
-              release.draft_release(Path("unused"), {"version": "1.2.3"}, [], replace=True)
-          except ValueError as error:
-              assert "Windows assets" in str(error)
-          else:
-              raise AssertionError("Mac-only replacement accepted a Windows draft")
-          print("Mac-only/full Windows sets accepted; partial/unknown sets and destructive replacement refused")
+          for win_set in (windows, win_unsigned):
+              release.all_releases = lambda s=win_set: [{"tag_name": "v1.2.3", "draft": True,
+                                              "assets": [{"name": name} for name in mac | s]}]
+              try:
+                  release.draft_release(Path("unused"), {"version": "1.2.3"}, [], replace=True)
+              except ValueError as error:
+                  assert "Windows assets" in str(error)
+              else:
+                  raise AssertionError("Mac-only replacement accepted a Windows draft")
+          with tempfile.TemporaryDirectory() as tmp:
+              art = Path(tmp) / "art"
+              out = Path(tmp) / "out"
+              art.mkdir()
+              exe_bytes = b"fake-unsigned-windows-installer"
+              digest = hashlib.sha256(exe_bytes).hexdigest()
+              (art / win_exe).write_bytes(exe_bytes)
+              (art / (win_exe + ".sha256")).write_text(f"{digest}  {win_exe}\r\n", encoding="ascii")
+              os.environ["ISOCAST_WINDOWS_ARTIFACTS"] = str(art)
+              release.attach_windows(out, "1.2.3", dry_run=True)
+              # Corrupt checksum must be rejected before any GitHub call.
+              (art / (win_exe + ".sha256")).write_text("0" * 64 + f"  {win_exe}\n", encoding="ascii")
+              try:
+                  release.attach_windows(out, "1.2.3", dry_run=True)
+              except ValueError as error:
+                  assert "does not match" in str(error)
+              else:
+                  raise AssertionError("attach_windows accepted a bad checksum")
+              (art / (win_exe + ".sha256")).write_text(f"{digest}  {win_exe}\n", encoding="ascii")
+              # Mock full attachment to a Mac+Linux draft and verify idempotent body update.
+              draft_state = {
+                  "id": 42, "tag_name": "v1.2.3", "draft": True,
+                  "body": "Release notes\n\n**Full Changelog**: https://example.test",
+                  "assets": [{"id": i, "name": n, "size": 10 + i, "digest": f"sha256:{i:064x}"}
+                             for i, n in enumerate(sorted(mac | linux), start=1)],
+              }
+              release.all_releases = lambda: [draft_state]
+              def fake_gh(*args, **kwargs):
+                  if args[:3] == ("gh", "api", "repos/anomalyco/isocast/releases/42"):
+                      return json.dumps(draft_state)
+                  if args[:3] == ("gh", "release", "upload"):
+                      p = Path(args[4])
+                      raw = p.read_bytes()
+                      entry = {"id": 100 + len(draft_state["assets"]), "name": p.name,
+                               "size": len(raw), "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}
+                      draft_state["assets"] = [a for a in draft_state["assets"] if a["name"] != p.name] + [entry]
+                      return ""
+                  if args[:5] == ("gh", "api", "--method", "PATCH", "repos/anomalyco/isocast/releases/42"):
+                      assert args[5] == "-f" and args[6].startswith("body=")
+                      draft_state["body"] = args[6].removeprefix("body=")
+                      return json.dumps(draft_state)
+                  raise AssertionError(f"unexpected gh call: {args}")
+              release.command = fake_gh
+              release.attach_windows(out, "1.2.3", dry_run=False)
+              assert win_unsigned <= {a["name"] for a in draft_state["assets"]}
+              assert "**Windows install (unsigned)**" in draft_state["body"]
+              assert "More info -> Run anyway" in draft_state["body"]
+              assert draft_state["body"].index("**Windows install (unsigned)**") < draft_state["body"].index("**Full Changelog**")
+              # Running again is idempotent (no duplicate heading).
+              body_before = draft_state["body"]
+              release.attach_windows(out, "1.2.3", dry_run=False)
+              assert draft_state["body"] == body_before
+              # Refuses to overwrite a draft that already has signed Windows assets.
+              draft_state["assets"].append({"id": 999, "name": "appcast-windows.xml", "size": 5, "digest": "sha256:" + "a" * 64})
+              try:
+                  release.attach_windows(out, "1.2.3", dry_run=False)
+              except ValueError as error:
+                  assert "signed/unknown Windows assets" in str(error)
+              else:
+                  raise AssertionError("attach_windows allowed clobbering signed Windows assets")
+              # attach_linux also accepts a draft that already carries unsigned Windows assets.
+              lroot = Path(tmp) / "linux_art"
+              for name, relpath in release.linux_packages("1.2.3").items():
+                  p = lroot / relpath
+                  p.parent.mkdir(parents=True, exist_ok=True)
+                  p.write_bytes(f"pkg-{name}".encode())
+              os.environ["ISOCAST_LINUX_ARTIFACTS"] = str(lroot)
+              draft_state["assets"] = [
+                  {"id": i, "name": n, "size": 10 + i, "digest": f"sha256:{i:064x}"}
+                  for i, n in enumerate(sorted(mac | win_unsigned), start=1)
+              ]
+              draft_state["body"] = "Release notes\n\n**Windows install (unsigned)**\n\nWin note\n\n**Full Changelog**: https://example.test"
+              release.attach_linux(out, "1.2.3", dry_run=False)
+              assert linux <= {a["name"] for a in draft_state["assets"]}
+              assert win_unsigned <= {a["name"] for a in draft_state["assets"]}
+              assert "**Linux install and update**" in draft_state["body"]
+              assert "**Windows install (unsigned)**" in draft_state["body"]
+          print("Mac-only/signed/unsigned Windows sets and attachment checks passed")
           PY
 
   linux:
@@ -550,6 +635,14 @@ jobs:
         timeout-minutes: 20
         run: |
           . "$FIXTURE/session.env"
+          helper=target/release/isocast-browser
+          # WebKit needs user namespaces. Use the package profile on the
+          # runner's actual helper, just as the Ubuntu .deb does on install.
+          if grep -qx 1 /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null; then
+            sed "s|/usr/bin/isocast-browser|$(realpath "$helper")|" packaging/deb/apparmor/isocast-browser > "$RUNNER_TEMP/isocast-browser.profile"
+            sudo apparmor_parser -r -T "$RUNNER_TEMP/isocast-browser.profile"
+          fi
+          LD_BIND_NOW=1 "$helper" --sandbox-status | grep -Fx 'sandbox on'
           python3 scripts/e2e.py --hosted --only linux_capture --only linux_audio_exclude --only linux_media --only linux_browser --only browser_audio_gap --linux-profile 360p30 --codec h264 \
             --work "$RUNNER_TEMP/linux-capture" --keep-failures --report linux-capture.json
           # A skipped scenario would pass silently: all five must have run.
@@ -606,7 +699,8 @@ jobs:
     needs: gate
     if: needs.gate.outputs.linux_app != 'skip'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 65
+    # A cold Rune + Slint build can take over an hour before X11 and packaging.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -619,6 +713,7 @@ jobs:
             runner: ubuntu-24.04-arm
     env:
       MODE: ${{ needs.gate.outputs.linux_app }}
+      ISOCAST_APP_TARGET: isocast-rune
       XDG_RUNTIME_DIR: /tmp/isocast-runtime
       # The OpenH264 load test fails, not skips, without the library.
       ISOCAST_OPENH264_REQUIRED: 1
@@ -672,13 +767,20 @@ jobs:
 
       - name: Build app, engine, CLI and browser helper
         if: env.MODE == 'full' || steps.cache.outputs.cache-hit != 'true'
-        run: cargo build --release --locked -p isocast-ui -p isocast-daemon -p isocast-cli -p isocast-browser -p isocast-media
+        run: cargo build --release --locked -p "$ISOCAST_APP_TARGET" -p isocast-daemon -p isocast-cli -p isocast-browser -p isocast-media
 
       - name: App checks
         if: env.MODE == 'full'
         run: |
-          cargo clippy --release --locked --all-targets -p isocast-ui -p isocast-protocol -p isocast-diagnostics -p isocast-browser -- -D warnings
-          cargo test --release --locked -p isocast-ui -p isocast-protocol -p isocast-diagnostics -p isocast-browser
+          cargo clippy --release --locked --all-targets -p "$ISOCAST_APP_TARGET" -p isocast-protocol -p isocast-diagnostics -p isocast-browser -- -D warnings
+          cargo test --release --locked -p "$ISOCAST_APP_TARGET" -p isocast-protocol -p isocast-diagnostics -p isocast-browser
+
+      - name: Slint fallback checks
+        if: env.MODE == 'full' && !inputs.linux_release_commit
+        run: |
+          cargo build --release --locked -p isocast-ui
+          cargo clippy --release --locked --all-targets -p isocast-ui -- -D warnings
+          cargo test --release --locked -p isocast-ui
 
       - name: X11 screen and window capture without a portal
         if: env.MODE == 'full'
@@ -688,14 +790,31 @@ jobs:
           .github/scripts/apt-install.sh xvfb xauth xdotool ffmpeg libxkbcommon-x11-0
           bash scripts/linux-x11-capture-check.sh
 
+      - name: Slint fallback X11 capture
+        if: env.MODE == 'full' && !inputs.linux_release_commit
+        run: ISOCAST_APP_TARGET=isocast-ui bash scripts/linux-x11-capture-check.sh
+
       - name: Synthetic take without GStreamer or PipeWire
         if: env.MODE == 'full'
         run: |
           codec=("$HOME"/.local/lib/isocast/libopenh264-*.so)
           ISOCAST_OPENH264="${codec[0]}" bash scripts/linux-media-minimal.sh
 
-      - name: Offscreen snapshot against a local engine
+      - name: Rune snapshots against a local engine
         if: env.MODE == 'full'
+        run: |
+          work="$RUNNER_TEMP/linux-app"
+          mkdir -p "$work"
+          export ISOCAST_SOCKET="$work/rune.sock" ISOCAST_SETUP="$work/rune.toml" ISOCAST_CALIBRATION=off
+          trap 'target/release/isocast engine shutdown || true' EXIT
+          target/release/isocast apply --revision 0 packaging/linux/test-setup.toml
+          target/release/"$ISOCAST_APP_TARGET" --snapshot "$work/rune.png" --size 1280x800 --scale 1 --wait-ms 3000
+          target/release/"$ISOCAST_APP_TARGET" --snapshot "$work/rune-settings.png" --size 1280x800 --scale 1 --state settings
+          test -s "$work/rune.png"
+          test -s "$work/rune-settings.png"
+
+      - name: Slint fallback snapshots and filtered preview
+        if: env.MODE == 'full' && !inputs.linux_release_commit
         run: |
           work="$RUNNER_TEMP/linux-app"
           mkdir -p "$work"
@@ -737,7 +856,9 @@ jobs:
 
       - name: Stage Ubuntu binaries for dpkg-shlibdeps and pre-strip codec checks
         if: env.MODE == 'full'
-        run: tar -C target/release -cf ubuntu-binaries.tar isocast isocastd isocast-ui isocast-media isocast-browser
+        run: |
+          target/release/"$ISOCAST_APP_TARGET" --version | grep -F '(Rune)'
+          tar -C target/release -cf ubuntu-binaries.tar isocast isocastd "$ISOCAST_APP_TARGET" isocast-media isocast-browser isocast-vst2
 
       - name: Upload Ubuntu package inputs
         if: env.MODE == 'full'
@@ -765,6 +886,7 @@ jobs:
     timeout-minutes: 30
     env:
       MODE: ${{ needs.gate.outputs.deb }}
+      ISOCAST_APP_TARGET: isocast-rune
     strategy:
       fail-fast: false
       matrix:
@@ -823,7 +945,7 @@ jobs:
     # Debian 12 .debs and portable tarballs share one build. PipeWire comes from
     # bookworm-backports (capture needs 1.0.5 or newer).
     name: .deb Debian 12 (${{ matrix.arch }})
-    needs: [gate, linux-app]
+    needs: gate
     if: needs.gate.outputs.deb != 'skip'
     runs-on: ${{ matrix.runner }}
     container: debian:12
@@ -841,6 +963,7 @@ jobs:
             runner: ubuntu-24.04-arm
     env:
       MODE: ${{ needs.gate.outputs.deb }}
+      ISOCAST_APP_TARGET: isocast-rune
       CARGO_TERM_COLOR: always
       CFLAGS: -O2
     steps:
@@ -858,7 +981,7 @@ jobs:
         run: |
           echo 'deb http://deb.debian.org/debian bookworm-backports main' > /etc/apt/sources.list.d/backports.list
           apt-get -o Acquire::Retries=3 update
-          apt-get -o Acquire::Retries=3 install -y --no-install-recommends ca-certificates curl git build-essential pkg-config cmake clang libclang-dev libssl-dev libfontconfig1-dev libfreetype-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev python3 dpkg-dev lintian binutils xz-utils file
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends ca-certificates curl git build-essential pkg-config cmake clang libclang-dev libssl-dev libfontconfig1-dev libfreetype-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libwebkitgtk-6.0-dev libgtk-4-dev libgtk-4-bin python3 dpkg-dev lintian binutils xz-utils file
           apt-get -o Acquire::Retries=3 install -y --no-install-recommends -t bookworm-backports libpipewire-0.3-dev
           # rustup-init pinned by version and SHA-256 (not a piped script).
           case "$(uname -m)" in
@@ -881,19 +1004,13 @@ jobs:
           key: deb-debian12-${{ matrix.arch }}
           save-if: ${{ !inputs.linux_release_commit && github.ref == 'refs/heads/main' }}
 
-      - name: Build app, engine and CLI
-        # No browser helper: it needs GTK 4.10+ and bookworm has 4.8, so the
-        # Debian 12 package ships without browser sources (package-deb.sh).
-        run: cargo build --release --locked -p isocast-ui -p isocast-daemon -p isocast-cli -p isocast-media
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: ubuntu-binaries-${{ matrix.arch }}
-          path: ubuntu
-      - name: Package tarball and check core (glibc 2.36) and WebKit helper (2.39)
+      - name: Build desktop, engine, CLI and both source helpers on Debian 12
         run: |
-          tar -C ubuntu -xf ubuntu/ubuntu-binaries.tar isocast-browser
-          scripts/package-linux.sh target/release ubuntu/isocast-browser
+          cargo build --release --locked -p "$ISOCAST_APP_TARGET" -p isocast-daemon -p isocast-cli -p isocast-media -p isocast-browser
+          LD_BIND_NOW=1 target/release/isocast-browser --sandbox-status
+
+      - name: Package tarball and check every executable against glibc 2.36
+        run: scripts/package-linux.sh target/release
 
       - name: Upload portable tarball
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -943,94 +1060,27 @@ jobs:
           .github/scripts/apt-install.sh ffmpeg
           bash scripts/linux-engine-only.sh isocast-linux-${{ matrix.arch }}.tar.gz
 
-  tarball-test:
-    name: Portable tarball (${{ matrix.image }}, ${{ matrix.arch }})
-    needs: deb-debian
-    runs-on: ${{ matrix.runner }}
-    container: ${{ matrix.image }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {image: 'debian:12', arch: x86_64, runner: ubuntu-24.04}
-          - {image: 'debian:12', arch: aarch64, runner: ubuntu-24.04-arm}
-          - {image: 'archlinux:latest', arch: x86_64, runner: ubuntu-24.04}
-    steps:
-      - name: Debian runtime and recording probe
-        if: matrix.image == 'debian:12'
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl bzip2 libgstreamer-plugins-base1.0-0 mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libpipewire-0.3-0 ffmpeg python3
-      - name: Arch runtime and recording probe
-        if: matrix.image == 'archlinux:latest'
-        run: pacman -Syu --needed --noconfirm libpipewire gst-plugins-base-libs vulkan-swrast vulkan-icd-loader ffmpeg python curl bzip2 webkitgtk-6.0 gtk4 dbus
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ inputs.linux_release_commit || github.sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: isocast-linux-${{ matrix.arch }}
-      - name: Install tarball and decode a synthetic take
-        env:
-          ISOCAST_CALIBRATION: 'off'
-        run: |
-          tar xzf isocast-linux-$(uname -m).tar.gz
-          isocast-linux-$(uname -m)/install.sh
-          export PATH="$HOME/.local/bin:$PATH"
-          trap 'isocast engine shutdown || true' EXIT
-          isocast start packaging/linux/test-setup.toml --json > /tmp/take.json
-          sleep 5
-          isocast stop --wait --json
-          python3 - <<'PY'
-          import json, subprocess
-          files = json.load(open('/tmp/take.json'))['files']
-          assert len(files) == 3, files
-          for path in files:
-              data = subprocess.check_output(['ffprobe', '-v', 'error', '-count_frames', '-show_entries',
-                                              'stream=codec_name,nb_read_frames', '-of', 'json', path])
-              counts = {s['codec_name']: int(s['nb_read_frames']) for s in json.loads(data)['streams']}
-              print(path, counts)
-              assert counts['h264'] > 0 and counts['aac'] > 0, counts
-          PY
-
-      - name: Debian desktop and doctor with the incompatible browser helper and stock PipeWire
-        if: matrix.image == 'debian:12'
+      # Run the page on the native host: the container cannot provide
+      # user namespaces for WebKit's nested sandbox.
+      - name: Record a sandboxed browser source with the portable tarball
         env:
           ISOCAST_CALIBRATION: 'off'
           ISOCAST_SOCKET: /tmp/browser-check/engine.sock
           ISOCAST_SETUP: /tmp/browser-check/setup.toml
           XDG_RUNTIME_DIR: /tmp/browser-check
         run: |
+          .github/scripts/apt-install.sh libwebkitgtk-6.0-4 libgtk-4-bin dbus libvulkan1 mesa-vulkan-drivers
+          tar xzf "isocast-linux-$(uname -m).tar.gz"
+          "isocast-linux-$(uname -m)/install.sh" --engine-only
           export PATH="$HOME/.local/bin:$PATH"
-          mkdir -m 700 "$XDG_RUNTIME_DIR"
-          trap 'isocast engine shutdown || true' EXIT
-          test -x "$HOME/.local/lib/isocast/isocast-browser"
-          isocast doctor --json > /tmp/doctor.json
-          python3 - <<'PY'
-          import json
-          checks = {c['name']: c for c in json.load(open('/tmp/doctor.json'))['checks']}
-          check = checks['browser sources']
-          print(check)
-          assert check['status'] == 'warning' and ('is missing' in check['detail'] or 'GLIBC_' in check['detail']), check
-          pw = checks['PipeWire capture and playback']
-          print(pw)
-          assert pw['status'] == 'warning' and 'loaded 0.3.65, needs 1.0.5 (bookworm-backports)' in pw['detail'], pw
-          PY
-          isocast apply --revision 0 packaging/linux/test-setup.toml
-          isocast-ui --snapshot /tmp/desktop.png --size 640x400
-          test -s /tmp/desktop.png
-
-      - name: Record the optional WebKit browser source on Arch
-        if: matrix.image == 'archlinux:latest'
-        env:
-          ISOCAST_CALIBRATION: 'off'
-          ISOCAST_SOCKET: /tmp/browser-check/engine.sock
-          ISOCAST_SETUP: /tmp/browser-check/setup.toml
-          XDG_RUNTIME_DIR: /tmp/browser-check
-        run: |
-          export PATH="$HOME/.local/bin:$PATH"
+          helper="$HOME/.local/lib/isocast/isocast-browser"
+          # WebKit needs user namespaces. Use the package profile on the
+          # runner's actual helper, just as the Ubuntu .deb does on install.
+          if grep -qx 1 /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null; then
+            sed "s|/usr/bin/isocast-browser|$(realpath "$helper")|" packaging/deb/apparmor/isocast-browser > "$RUNNER_TEMP/isocast-browser.profile"
+            sudo apparmor_parser -r -T "$RUNNER_TEMP/isocast-browser.profile"
+          fi
+          LD_BIND_NOW=1 "$helper" --sandbox-status | grep -Fx 'sandbox on'
           mkdir -m 700 "$XDG_RUNTIME_DIR"
           printf '%s\n' '<html style="background:#00ff00"></html>' > /tmp/green.html
           cat > /tmp/browser.toml <<'TOML'
@@ -1066,6 +1116,89 @@ jobs:
           print(f'{path}: {green}/{len(pixels)//3} frames show the green HTML page')
           assert green >= 2, 'the recorded program did not show the browser page'
           PY
+
+  tarball-test:
+    name: Portable tarball (${{ matrix.image }}, ${{ matrix.arch }})
+    needs: deb-debian
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {image: 'debian:12', arch: x86_64, runner: ubuntu-24.04}
+          - {image: 'debian:12', arch: aarch64, runner: ubuntu-24.04-arm}
+          - {image: 'archlinux:latest', arch: x86_64, runner: ubuntu-24.04}
+    steps:
+      - name: Debian runtime and recording probe
+        if: matrix.image == 'debian:12'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl bzip2 libgstreamer-plugins-base1.0-0 mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libpipewire-0.3-0 ffmpeg python3
+      - name: Arch runtime and recording probe
+        if: matrix.image == 'archlinux:latest'
+        run: pacman -Syu --needed --noconfirm libpipewire gst-plugins-base-libs vulkan-swrast vulkan-icd-loader ffmpeg python curl bzip2 webkitgtk-6.0 gtk4 dbus
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.linux_release_commit || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: isocast-linux-${{ matrix.arch }}
+      - name: Install tarball and decode a synthetic take
+        env:
+          ISOCAST_CALIBRATION: 'off'
+        run: |
+          tar xzf "isocast-linux-$(uname -m).tar.gz"
+          "isocast-linux-$(uname -m)/install.sh"
+          export PATH="$HOME/.local/bin:$PATH"
+          trap 'isocast engine shutdown || true' EXIT
+          isocast start packaging/linux/test-setup.toml --json > /tmp/take.json
+          sleep 5
+          isocast stop --wait --json
+          python3 - <<'PY'
+          import json, subprocess
+          files = json.load(open('/tmp/take.json'))['files']
+          assert len(files) == 3, files
+          for path in files:
+              data = subprocess.check_output(['ffprobe', '-v', 'error', '-count_frames', '-show_entries',
+                                              'stream=codec_name,nb_read_frames', '-of', 'json', path])
+              counts = {s['codec_name']: int(s['nb_read_frames']) for s in json.loads(data)['streams']}
+              print(path, counts)
+              assert counts['h264'] > 0 and counts['aac'] > 0, counts
+          PY
+
+      - name: Debian desktop and doctor without WebKit and with stock PipeWire
+        if: matrix.image == 'debian:12'
+        env:
+          ISOCAST_CALIBRATION: 'off'
+          ISOCAST_SOCKET: /tmp/browser-check/engine.sock
+          ISOCAST_SETUP: /tmp/browser-check/setup.toml
+          XDG_RUNTIME_DIR: /tmp/browser-check
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          trap 'isocast engine shutdown || true' EXIT
+          test -x "$HOME/.local/lib/isocast/isocast-browser"
+          isocast doctor --json > /tmp/doctor.json
+          python3 - <<'PY'
+          import json
+          checks = {c['name']: c for c in json.load(open('/tmp/doctor.json'))['checks']}
+          check = checks['browser sources']
+          print(check)
+          assert check['status'] == 'warning' and 'is missing' in check['detail'], check
+          pw = checks['PipeWire capture and playback']
+          print(pw)
+          assert pw['status'] == 'warning' and 'loaded 0.3.65, needs 1.0.5 (bookworm-backports)' in pw['detail'], pw
+          PY
+          isocast apply --revision 0 packaging/linux/test-setup.toml
+          isocast-ui --snapshot /tmp/desktop.png --size 640x400
+          test -s /tmp/desktop.png
+
+      - name: Check the optional browser helper against Arch's WebKit and GTK
+        if: matrix.image == 'archlinux:latest'
+        run: LD_BIND_NOW=1 "$HOME/.local/lib/isocast/isocast-browser" --sandbox-status
 
   deb-ubuntu-test:
     # The Ubuntu .deb on a clean runner (no build tools): apt resolves its
@@ -1326,13 +1459,13 @@ jobs:
       - name: Build UI and its test binary (do not run)
         if: env.MODE == 'full' || steps.cache.outputs.cache-hit != 'true'
         id: native_build
-        run: cargo build --locked --all-targets -j 1 -p isocast-client -p isocast-cli -p isocast-ui
+        run: cargo build --locked --all-targets -j 1 -p isocast-client -p isocast-cli -p isocast-ui -p isocast-rune
 
       - name: Check updater clients
         if: env.MODE == 'full'
         run: |
-          cargo clippy --locked --all-targets -j 1 -p isocast-discovery -p isocast-client -p isocast-cli -p isocast-ui -- -D warnings
-          cargo test --locked -j 1 -p isocast-client -p isocast-cli -p isocast-ui
+          cargo clippy --locked --all-targets -j 1 -p isocast-discovery -p isocast-client -p isocast-cli -p isocast-ui -p isocast-rune -- -D warnings
+          cargo test --locked -j 1 -p isocast-client -p isocast-cli -p isocast-ui -p isocast-rune
 
       - name: Check Platform contract harness
         if: env.MODE == 'full'
@@ -1359,7 +1492,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/bins/first" | Out-Null
-          foreach ($exe in @('isocast.exe', 'isocastd.exe', 'isocast-ui.exe', 'isocast-capture.exe', 'isocast-browser.exe')) { Copy-Item "target/debug/$exe" "$env:RUNNER_TEMP/bins/first/" }
+          foreach ($exe in @('isocast.exe', 'isocastd.exe', 'isocast-ui.exe', 'isocast-rune.exe', 'isocast-capture.exe', 'isocast-browser.exe')) { Copy-Item "target/debug/$exe" "$env:RUNNER_TEMP/bins/first/" }
           ./scripts/windows/stage-dxc.ps1 -Destination "$env:RUNNER_TEMP/bins/first" -ToolsDir "$env:RUNNER_TEMP/package-tools"
 
       # A distinct compiled build, with the same qualification key, lets the
@@ -1373,7 +1506,7 @@ jobs:
           # and the interface are reused. The version change reruns
           # isocast-client's build script (it reads ISOCAST_WINDOWS_BUILD_VERSION),
           # so isocast-client and the app recompile and isocast.exe relinks.
-          cargo build --locked -j 1 -p isocast-client -p isocast-cli -p isocast-ui
+          cargo build --locked -j 1 -p isocast-client -p isocast-cli -p isocast-ui -p isocast-rune
 
       - name: Keep the second build
         # After the UI build, even if a check above failed: its binaries stay available.
@@ -1381,7 +1514,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/bins/next" | Out-Null
-          foreach ($exe in @('isocast.exe', 'isocastd.exe', 'isocast-ui.exe', 'isocast-capture.exe', 'isocast-browser.exe')) { Copy-Item "target/debug/$exe" "$env:RUNNER_TEMP/bins/next/" }
+          foreach ($exe in @('isocast.exe', 'isocastd.exe', 'isocast-ui.exe', 'isocast-rune.exe', 'isocast-capture.exe', 'isocast-browser.exe')) { Copy-Item "target/debug/$exe" "$env:RUNNER_TEMP/bins/next/" }
           ./scripts/windows/stage-dxc.ps1 -Destination "$env:RUNNER_TEMP/bins/next" -ToolsDir "$env:RUNNER_TEMP/package-tools"
 
       - name: Hand the builds to the qualification jobs
@@ -1658,6 +1791,9 @@ jobs:
     timeout-minutes: 30
     env:
       MODE: ${{ needs.gate.outputs.win_package }}
+      # Package both update candidates with Rune. The wording job still
+      # uses the Slint executable and its accessibility snapshot flags.
+      ISOCAST_APP_TARGET: isocast-rune
     defaults:
       run:
         shell: bash

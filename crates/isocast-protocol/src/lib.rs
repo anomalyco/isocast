@@ -43,6 +43,7 @@ pub mod replay;
 pub mod roots;
 mod source;
 pub mod stream;
+pub mod temporal;
 mod transition;
 pub mod virtual_camera;
 pub mod websocket;
@@ -56,6 +57,10 @@ pub use layout::Layout;
 pub use manifest::CameraCaptureMetadata;
 pub use mask::*;
 pub use source::*;
+pub use temporal::{
+    ItemTemporal, MAX_HISTORY_FRAMES, MAX_TEMPORAL_DELAY_MS, MAX_TEMPORAL_SPEED,
+    MAX_TOTAL_HISTORY_FRAMES,
+};
 pub use transition::*;
 
 use std::collections::{BTreeMap, HashSet};
@@ -89,6 +94,10 @@ pub struct Setup {
     /// How the program changes scenes unless a switch says otherwise.
     #[serde(default, skip_serializing_if = "Transition::is_cut")]
     pub transition: Transition,
+    /// Named scene transitions saved with the collection, including their
+    /// settings and duration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transition_presets: BTreeMap<String, Transition>,
     /// How sources' balance pans them, and where monitored sources play.
     #[serde(default, skip_serializing_if = "AudioSetup::is_default")]
     pub audio: AudioSetup,
@@ -403,8 +412,8 @@ impl JsonSchema for CanvasId {
 /// by its arrangement for it (`vertical`, or `canvases.<id>`) if it has
 /// one, else it shows the main picture fitted inside this canvas and
 /// centred (letterboxed; items placed by `layout` are laid out again on
-/// this canvas's size). Its program has the same audio mix as the main
-/// one (`recording.program.audio`).
+/// this canvas's size). It uses the main program's audio sources
+/// (`recording.program.audio`); scene-following sources follow this canvas.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VerticalCanvas {
@@ -623,6 +632,12 @@ impl Fitting<'_> {
         for animation in &mut item.animations {
             (self.on_animation)(animation, fit);
         }
+        if let Some(enter) = &mut item.enter {
+            (self.on_animation)(enter, fit);
+        }
+        if let Some(exit) = &mut item.exit {
+            (self.on_animation)(exit, fit);
+        }
     }
 
     fn shows_letterboxed(&self, item: &SceneItem) -> bool {
@@ -782,8 +797,8 @@ pub fn canvas_filename(canvas: CanvasId) -> String {
 }
 
 /// How the vertical program is recorded, in `recording.folder` alongside
-/// the main program. Its sound is the main program's mix
-/// (`recording.program.audio`): both canvases share one audio mix.
+/// the main program. Both canvases use `recording.program.audio`; each
+/// hears scene-following sources only in its own visible scene tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VerticalRecording {
@@ -795,8 +810,7 @@ pub struct VerticalRecording {
     pub filename: String,
     #[serde(default)]
     pub encoder: Encoder,
-    /// Must be empty: the vertical program has the main program's audio
-    /// mix (`recording.program.audio`).
+    /// Must be empty: list audio sources in `recording.program.audio`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio: Vec<String>,
     /// The file's size, if not the vertical canvas's (each side even, from
@@ -882,6 +896,12 @@ pub struct Source {
     /// settings.
     #[serde(default, skip_serializing_if = "SourceEncoder::is_default")]
     pub encoder: SourceEncoder,
+    /// Opt-in per-source temporal frame ring buffer depth in frames (0 = off,
+    /// capped at 600 = 10 s at 60 fps). Keeping 0 allocates no ring slots or
+    /// extra VRAM. Required when a scene item references this source with
+    /// `temporal` (`delay_ms`, `freeze`, or `speed != 1.0`).
+    #[serde(default, skip_serializing_if = "temporal::is_zero_u32")]
+    pub history_frames: u32,
     /// Fields its kind doesn't have, kept for validation to report.
     #[serde(flatten)]
     #[schemars(skip)]
@@ -899,6 +919,7 @@ const SOURCE_FIELDS: &[&str] = &[
     "filters",
     "audio_filters",
     "encoder",
+    "history_frames",
 ];
 
 /// A video source's own ISO file encoding, over `recording.iso.encoder`.
@@ -928,6 +949,11 @@ impl SourceEncoder {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AudioSettings {
+    /// Hear this source only while a visible item of it is on air on the
+    /// output's canvas. Off by default: the source plays in every scene.
+    /// Independent of ISO routing and mute.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_scene: bool,
     /// Downmix stereo to mono in the program and monitoring, before balance:
     /// (left + right) / 2 in both channels. Raw ISO audio stays as captured.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1019,6 +1045,11 @@ pub struct Scene {
     /// override).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
+    /// Per-pair transition overrides: the transition used when switching to
+    /// this scene from the named scene id, in place of `transition` and the
+    /// setup's transition (unless the switch itself names one).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transition_from: BTreeMap<String, Transition>,
     /// Its arrangement on the setup's vertical canvas, in place of `layout`
     /// and `items`. Absent: the main picture fitted inside the vertical
     /// canvas and centred (letterboxed): items placed by `rect` are scaled
@@ -1030,6 +1061,11 @@ pub struct Scene {
     /// `vertical` is on the vertical canvas.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub canvases: BTreeMap<String, SceneLayout>,
+    /// Video filters applied in order to the composited scene, including
+    /// when nested. These keep the canvas size and never affect source ISOs.
+    /// Crop, scaling, size-limited scroll and live source masks are source-only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<Filter>,
 }
 
 impl Scene {
@@ -1086,10 +1122,24 @@ impl Scene {
     /// The video sources its visible items show, and those of the scenes
     /// they show, each once.
     pub fn video_sources<'a>(&'a self, scenes: &'a [Scene]) -> Vec<&'a str> {
+        self.visible_sources(scenes, SceneItem::video_source)
+    }
+
+    /// Visible source placements, including audio-only items. A source
+    /// reached through several groups or nested scenes still appears once.
+    pub fn shown_sources<'a>(&'a self, scenes: &'a [Scene]) -> Vec<&'a str> {
+        self.visible_sources(scenes, |item| item.source.as_deref())
+    }
+
+    fn visible_sources<'a>(
+        &'a self,
+        scenes: &'a [Scene],
+        source_of: fn(&'a SceneItem) -> Option<&'a str>,
+    ) -> Vec<&'a str> {
         let mut out = Vec::new();
         for scene in self.shown_scenes(scenes) {
             visit(&scene.items, false, &mut |item| {
-                if let Some(source) = item.source.as_deref()
+                if let Some(source) = source_of(item)
                     && !out.contains(&source)
                 {
                     out.push(source);
@@ -1127,7 +1177,7 @@ impl Scene {
     pub fn all_sources(&self) -> Vec<&str> {
         fn walk<'a>(items: &'a [SceneItem], out: &mut Vec<&'a str>) {
             for item in items {
-                if let Some(source) = item.source.as_deref()
+                if let Some(source) = item.video_source()
                     && !out.contains(&source)
                 {
                     out.push(source);
@@ -1141,9 +1191,9 @@ impl Scene {
     }
 }
 
-/// Something drawn in a scene: a video source, a scene, content (text or an
-/// image made from settings), or (with none of them) a box that is just
-/// its style, and a group for the items in `children`.
+/// An item in a scene: a source, a scene, content (text or an image made
+/// from settings), or a styled box that groups the items in `children`.
+/// Audio-only items have no visual placement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SceneItem {
@@ -1151,7 +1201,9 @@ pub struct SceneItem {
     /// absent. Unique within its scene.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// The id of the video source it shows; absent for a box or group.
+    /// The id of the source. Audio-only sources have neither `rect` nor
+    /// `layout`; visibility controls their audio when `audio.follow_scene`
+    /// is set on the source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Or the id of a scene it shows (OBS's nested scenes): the scene drawn
@@ -1215,6 +1267,23 @@ pub struct SceneItem {
     /// over an earlier one on the same property.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub animations: Vec<Animation>,
+    /// Animates changes to the item's properties from their current
+    /// on-screen values to the new ones (CSS's `transition`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animate_changes: Option<AnimateChanges>,
+    /// Keyframe animation played when the item appears (added or made
+    /// visible); cannot be set together with `show_transition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter: Option<Animation>,
+    /// Keyframe animation played when the item disappears (removed or
+    /// hidden); leaves layout flow immediately and keeps drawing until it
+    /// ends. Cannot be set together with `hide_transition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Animation>,
+    /// Opt-in temporal playback (`delay_ms`, `freeze`, `speed`) sampled from
+    /// this item's video source ring buffer (`sources[].history_frames`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal: Option<ItemTemporal>,
     /// Locked in the app's canvas editor (OBS's lock): it can be selected
     /// there but not moved or resized. Patches change it as usual; the
     /// engine ignores it.
@@ -1229,6 +1298,13 @@ pub struct SceneItem {
 }
 
 impl SceneItem {
+    /// Only video sources have a placement; audio-only items don't draw.
+    pub fn video_source(&self) -> Option<&str> {
+        self.source
+            .as_deref()
+            .filter(|_| self.rect.is_some() || self.layout.is_some())
+    }
+
     /// What patches and transitions call it: its id, else its source or
     /// scene.
     pub fn key(&self) -> Option<&str> {
@@ -2286,8 +2362,25 @@ impl Setup {
                 contents(&mut item.children, &format!("{at}.children"), f);
             }
         }
+        fn filters(filters: &mut [Filter], at: &str, f: &mut dyn FnMut(String, &mut String)) {
+            for (i, filter) in filters.iter_mut().enumerate() {
+                match &mut filter.kind {
+                    FilterKind::ImageMask(mask) => {
+                        f(format!("{at}.filters[{i}].path"), &mut mask.path)
+                    }
+                    FilterKind::ApplyLut(lut) => {
+                        f(format!("{at}.filters[{i}].path"), &mut lut.path)
+                    }
+                    FilterKind::Shader(shader) => {
+                        f(format!("{at}.filters[{i}].file"), &mut shader.file)
+                    }
+                    _ => {}
+                }
+            }
+        }
         for (i, scene) in self.scenes.iter_mut().enumerate() {
             contents(&mut scene.items, &format!("scenes[{i}].items"), f);
+            filters(&mut scene.filters, &format!("scenes[{i}]"), f);
         }
         for source in &mut self.sources {
             let at = format!("sources[{}]", source.id);
@@ -2315,24 +2408,24 @@ impl Setup {
                 }
                 _ => {}
             }
-            for (i, filter) in source.filters.iter_mut().enumerate() {
-                match &mut filter.kind {
-                    FilterKind::ImageMask(mask) => {
-                        f(format!("{at}.filters[{i}].path"), &mut mask.path)
-                    }
-                    FilterKind::ApplyLut(lut) => {
-                        f(format!("{at}.filters[{i}].path"), &mut lut.path)
-                    }
-                    _ => {}
-                }
-            }
+            filters(&mut source.filters, &at, f);
         }
         if let Some(file) = self.transition.files_mut() {
             f("transition".into(), file);
         }
+        for (name, preset) in &mut self.transition_presets {
+            if let Some(file) = preset.files_mut() {
+                f(format!("transition_presets.{name}"), file);
+            }
+        }
         for (i, scene) in self.scenes.iter_mut().enumerate() {
             if let Some(file) = scene.transition.as_mut().and_then(|t| t.files_mut()) {
                 f(format!("scenes[{i}].transition"), file);
+            }
+            for (from, transition) in &mut scene.transition_from {
+                if let Some(file) = transition.files_mut() {
+                    f(format!("scenes[{i}].transition_from.{from}"), file);
+                }
             }
         }
     }
@@ -2414,6 +2507,7 @@ impl Setup {
                 filters: Vec::new(),
                 audio_filters: Vec::new(),
                 encoder: SourceEncoder::default(),
+                history_frames: 0,
                 unknown: UnknownFields::new(),
             });
         }
@@ -2446,6 +2540,7 @@ impl Setup {
             scenes: Vec::new(),
             keyframes: Vec::new(),
             transition: Transition::default(),
+            transition_presets: BTreeMap::new(),
             audio: AudioSetup::default(),
             recording: Recording {
                 folder: ".".into(),
@@ -2481,7 +2576,7 @@ impl Setup {
     /// a copy; for `Vertical` (None without a vertical canvas) the vertical
     /// canvas as `canvas`, each scene's vertical arrangement (if it has
     /// one) as its `layout` and `items`, the vertical recording as
-    /// `recording.program` (with the main program's audio mix; disabled if
+    /// `recording.program` (with the main program's audio sources; disabled if
     /// there is none) and the vertical stream as `stream`. ISO files, the
     /// replay buffer and the virtual camera are the main canvas's, so ISO
     /// recording is off in it and the other two have their defaults, and it
@@ -2739,6 +2834,7 @@ impl Setup {
         }
 
         let mut source_ids = HashSet::new();
+        let mut total_history_frames: u32 = 0;
         for (i, source) in self.sources.iter().enumerate() {
             issues.check_id(format!("sources[{i}].id"), &source.id, &mut source_ids);
             let audio = &source.audio;
@@ -2834,6 +2930,34 @@ impl Setup {
                     );
                 }
             }
+            if source.history_frames > 0 && !source.kind.has_video() {
+                issues.add(
+                    format!("sources[{i}].history_frames"),
+                    format!(
+                        "only video sources keep frame history, and {:?} is a {} source; set history_frames = 0 or remove it",
+                        source.id,
+                        source.kind.label()
+                    ),
+                );
+            } else if source.history_frames > MAX_HISTORY_FRAMES {
+                issues.add(
+                    format!("sources[{i}].history_frames"),
+                    format!(
+                        "{} exceeds the maximum of {MAX_HISTORY_FRAMES} frames (10 s at 60 fps)",
+                        source.history_frames
+                    ),
+                );
+            } else if source.history_frames > 0 {
+                total_history_frames = total_history_frames.saturating_add(source.history_frames);
+                if total_history_frames > MAX_TOTAL_HISTORY_FRAMES {
+                    issues.add(
+                        format!("sources[{i}].history_frames"),
+                        format!(
+                            "total history_frames across all sources ({total_history_frames}) exceeds the maximum of {MAX_TOTAL_HISTORY_FRAMES} frames"
+                        ),
+                    );
+                }
+            }
             if !source.filters.is_empty() && !source.kind.has_video() {
                 issues.add(
                     format!("sources[{i}].filters"),
@@ -2843,41 +2967,12 @@ impl Setup {
                     ),
                 );
             }
-            let mut keys = HashSet::new();
-            for (j, filter) in source.filters.iter().enumerate() {
-                let path = format!("sources[{i}].filters[{j}]");
-                if let Some(id) = &filter.id
-                    && !is_valid_id(id)
-                {
-                    issues.add(
-                        format!("{path}.id"),
-                        format!("{id:?} must use lowercase letters, digits and dashes"),
-                    );
-                }
-                if !keys.insert(filter.key()) {
-                    issues.add(
-                        format!("{path}.id"),
-                        format!(
-                            "another filter of this source is already called {:?}; give this \
-                             one its own id",
-                            filter.key()
-                        ),
-                    );
-                }
-                filter.kind.check(&path, &mut issues);
-                fields::report(
-                    &mut issues,
-                    &path,
-                    &filter.unknown,
-                    &format!("a {} filter", filter.kind.label()),
-                    filter.kind.fields(),
-                    FILTER_FIELDS,
-                );
-            }
+            issues.check_filters(&format!("sources[{i}]"), &source.filters, false);
         }
         let mut scene_ids = HashSet::new();
         for (i, scene) in self.scenes.iter().enumerate() {
             issues.check_id(format!("scenes[{i}].id"), &scene.id, &mut scene_ids);
+            issues.check_filters(&format!("scenes[{i}]"), &scene.filters, true);
             if let Some(layout) = &scene.layout {
                 layout::check(&format!("scenes[{i}].layout"), layout, true, &mut issues);
             }
@@ -2915,20 +3010,29 @@ impl Setup {
 
         let video = self.source_ids(SourceKind::has_video);
         let audio = self.source_ids(SourceKind::has_audio);
+        let audio_only = self.source_ids(|kind| kind.has_audio() && !kind.has_video());
         for (i, source) in self.sources.iter().enumerate() {
             audio_filter::check_chain(&format!("sources[{i}]"), source, &audio, &mut issues);
         }
         mask::check_mask_refs(self, &video, &mut issues);
 
         animation::check_keyframes(&self.keyframes, &mut issues);
+        let source_history: std::collections::HashMap<&str, u32> = self
+            .sources
+            .iter()
+            .filter(|s| s.kind.has_video())
+            .map(|s| (s.id.as_str(), s.history_frames))
+            .collect();
         let keyframes: Vec<&str> = self.keyframes.iter().map(|k| k.id.as_str()).collect();
         let scenes: Vec<&str> = self.scenes.iter().map(|s| s.id.as_str()).collect();
         for (i, scene) in self.scenes.iter().enumerate() {
             let mut keys = HashSet::new();
             let known = Known {
                 video: &video,
+                audio_only: &audio_only,
                 scenes: &scenes,
                 keyframes: &keyframes,
+                source_history: &source_history,
             };
             issues.check_items(
                 &format!("scenes[{i}].items"),
@@ -2960,7 +3064,18 @@ impl Setup {
                  `isocast devices`",
             );
         }
-        self.transition.check("transition", &mut issues);
+        self.transition
+            .check_with_keyframes("transition", &keyframes, &mut issues);
+        for (name, preset) in &self.transition_presets {
+            if name.trim().is_empty() {
+                issues.add("transition_presets", "give each transition a name");
+            }
+            preset.check_with_keyframes(
+                &format!("transition_presets.{name}"),
+                &keyframes,
+                &mut issues,
+            );
+        }
         if let Some(stream) = &self.stream {
             stream.check(&mut issues);
         }
@@ -2969,7 +3084,21 @@ impl Setup {
         }
         for (i, scene) in self.scenes.iter().enumerate() {
             if let Some(transition) = &scene.transition {
-                transition.check(&format!("scenes[{i}].transition"), &mut issues);
+                transition.check_with_keyframes(
+                    &format!("scenes[{i}].transition"),
+                    &keyframes,
+                    &mut issues,
+                );
+            }
+            for (from, transition) in &scene.transition_from {
+                let tpath = format!("scenes[{i}].transition_from.{from}");
+                if !scenes.contains(&from.as_str()) {
+                    issues.add(
+                        tpath.clone(),
+                        format!("{from:?} is not a scene; valid: {}", scenes.join(", ")),
+                    );
+                }
+                transition.check_with_keyframes(&tpath, &keyframes, &mut issues);
             }
         }
         let rec = &self.recording;
@@ -3249,9 +3378,8 @@ impl Setup {
             if !recording.audio.is_empty() {
                 issues.add(
                     format!("{field}.recording.audio"),
-                    "this canvas's program has the main program's audio mix: both canvases \
-                     share one mix, so leave this empty and list the audio sources in \
-                     recording.program.audio",
+                    "all canvases use the same source list; leave this empty and list the \
+                     audio sources in recording.program.audio",
                 );
             }
             if canvas.is_vertical()
@@ -3456,11 +3584,13 @@ enum VerticalPath {
     Shared,
 }
 
-/// The ids scene items may name: video sources, scenes and keyframe sets.
+/// The ids scene items may name: sources, scenes and keyframe sets.
 struct Known<'a> {
     video: &'a [&'a str],
+    audio_only: &'a [&'a str],
     scenes: &'a [&'a str],
     keyframes: &'a [&'a str],
+    source_history: &'a std::collections::HashMap<&'a str, u32>,
 }
 
 impl Issues {
@@ -3480,6 +3610,44 @@ impl Issues {
         }
         if !seen.insert(id) {
             self.add(path, format!("duplicate id {id:?}"));
+        }
+    }
+
+    fn check_filters(&mut self, at: &str, filters: &[Filter], scene: bool) {
+        let owner = if scene { "scene" } else { "source" };
+        let mut keys = HashSet::new();
+        for (j, filter) in filters.iter().enumerate() {
+            let path = format!("{at}.filters[{j}]");
+            if let Some(id) = &filter.id
+                && !is_valid_id(id)
+            {
+                self.add(
+                    format!("{path}.id"),
+                    format!("{id:?} must use lowercase letters, digits and dashes"),
+                );
+            }
+            if !keys.insert(filter.key()) {
+                self.add(
+                    format!("{path}.id"),
+                    format!(
+                        "another filter of this {owner} is already called {:?}; give this \
+                         one its own id",
+                        filter.key()
+                    ),
+                );
+            }
+            if scene && let Some(reason) = filter.kind.scene_problem() {
+                self.add(format!("{path}.kind"), reason);
+            }
+            filter.kind.check(&path, self);
+            fields::report(
+                self,
+                &path,
+                &filter.unknown,
+                &format!("a {} filter", filter.kind.label()),
+                filter.kind.fields(),
+                FILTER_FIELDS,
+            );
         }
     }
 
@@ -3513,6 +3681,33 @@ impl Issues {
                          its own id"
                     ),
                 );
+            }
+            if let Some(source) = item.source.as_deref()
+                && item.rect.is_none()
+                && item.layout.is_none()
+                && known.audio_only.contains(&source)
+            {
+                if item.scene.is_some()
+                    || item.content.is_some()
+                    || !item.children.is_empty()
+                    || !item.crop.is_none()
+                    || !item.style.is_default()
+                    || !item.fit.is_legacy()
+                    || !item.align.is_center()
+                    || !is_bilinear(&item.scale_filter)
+                    || !item.blend.is_normal()
+                    || item.show_transition.is_some()
+                    || item.hide_transition.is_some()
+                    || !item.animations.is_empty()
+                {
+                    self.add(
+                        format!("{path}.source"),
+                        format!(
+                            "{source:?} is audio-only; give just source, id, visible and locked"
+                        ),
+                    );
+                }
+                continue;
             }
             match (&item.source, &item.scene) {
                 (Some(_), Some(_)) => self.add(
@@ -3599,6 +3794,18 @@ impl Issues {
                         .check(&format!("{path}.{field}.easing"), self);
                 }
             }
+            if item.show_transition.is_some() && item.enter.is_some() {
+                self.add(
+                    format!("{path}.enter"),
+                    "cannot be set together with `show_transition`; remove one of them",
+                );
+            }
+            if item.hide_transition.is_some() && item.exit.is_some() {
+                self.add(
+                    format!("{path}.exit"),
+                    "cannot be set together with `hide_transition`; remove one of them",
+                );
+            }
             self.check_style(&format!("{path}.style"), &item.style);
             animation::check_animations(
                 &format!("{path}.animations"),
@@ -3606,6 +3813,36 @@ impl Issues {
                 known.keyframes,
                 self,
             );
+            if let Some(changes) = &item.animate_changes {
+                animation::check_animate_changes(&format!("{path}.animate_changes"), changes, self);
+            }
+            if let Some(enter) = &item.enter {
+                animation::check_animation(
+                    &format!("{path}.enter"),
+                    enter,
+                    known.keyframes,
+                    true,
+                    self,
+                );
+            }
+            if let Some(exit) = &item.exit {
+                animation::check_animation(
+                    &format!("{path}.exit"),
+                    exit,
+                    known.keyframes,
+                    true,
+                    self,
+                );
+            }
+            if let Some(temporal) = &item.temporal {
+                temporal::check_item_temporal(
+                    &path,
+                    item.source.as_deref(),
+                    temporal,
+                    known.source_history,
+                    self,
+                );
+            }
             self.check_items(&format!("{path}.children"), &item.children, known, keys);
         }
     }
@@ -3903,6 +4140,31 @@ iso = { enabled = false, encoder = { codec = "hevc", quality = 70 } }
     }
 
     #[test]
+    fn audio_only_items_allow_visibility_but_not_visual_properties() {
+        let found = issues(
+            r#"
+            [[scenes]]
+            id = "s"
+            items = [
+                { source = "m", visible = false, locked = true },
+                { source = "m", id = "copy", fit = "stretch" },
+                { source = "m", id = "box", layout = { width = 10 } },
+                { source = "a" },
+            ]
+        "#,
+        );
+        let paths: Vec<_> = found.iter().map(|issue| issue.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "scenes[0].items[1].source",
+                "scenes[0].items[2].source",
+                "scenes[0].items[3].rect"
+            ]
+        );
+    }
+
+    #[test]
     fn scene_items_are_checked_through_the_tree() {
         let found = issues(
             r##"
@@ -4028,6 +4290,44 @@ iso = { enabled = false, encoder = { codec = "hevc", quality = 70 } }
             "##,
         );
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn scene_filters_validate_settings_ids_and_file_paths() {
+        let mut setup = Setup::quick(&["test-pattern".into()]).unwrap();
+        setup.scenes = serde_json::from_value(json!([{"id":"main", "filters":[
+            {"kind":"color_correction", "id":"grade", "opacity":2.0, "brighness":0.2},
+            {"kind":"sharpen", "id":"grade"},
+            {"kind":"scroll", "width":100},
+            {"kind":"source_mask", "mask_scene":"main"},
+            {"kind":"image_mask", "path":"mask.png"},
+            {"kind":"lut", "path":"look.cube"}
+        ]}]))
+        .unwrap();
+        let issues = setup.validate();
+        for path in [
+            "filters[0].opacity",
+            "filters[0].brighness",
+            "filters[1].id",
+            "filters[2].kind",
+            "filters[3].kind",
+        ] {
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue.path == format!("scenes[0].{path}")),
+                "{issues:?}"
+            );
+        }
+        let base = std::path::Path::new("assets");
+        setup.resolve_paths(base);
+        let files = setup.file_paths();
+        for (index, name) in [(4, "mask.png"), (5, "look.cube")] {
+            assert!(files.contains(&(
+                format!("scenes[0].filters[{index}].path"),
+                base.join(name).to_string_lossy().into_owned()
+            )));
+        }
     }
 
     #[test]

@@ -17,6 +17,15 @@ for shm in yes no; do
 done
 
 bin=$(realpath "${CARGO_TARGET_DIR:-target}/release")
+. scripts/native-app-target.sh
+if [[ $app_target != isocast-ui ]]; then
+    # The engine resolves the picker next to /proc/self/exe. Exercise the
+    # installed layout without overwriting Cargo's Slint binary.
+    mkdir "$work/bin"
+    cp --reflink=auto "$bin"/isocast{,d} "$work/bin/"
+    cp --reflink=auto "$bin/$app_target" "$work/bin/isocast-ui"
+    bin="$work/bin"
+fi
 export work bin
 xvfb-run -a -s '-screen 0 800x600x24 -nolisten tcp' bash -euo pipefail <<'X11'
 cat > "$work/fixture.toml" <<EOF

@@ -8,8 +8,9 @@
 //! Keyframes and audio stay. If even those pile up past [`HARD_LIMIT`], the
 //! oldest go.
 //!
-//! Frames only count as dropped once the first connection has started
-//! sending: what the encoder made while it connected was never due to go.
+//! Nothing is due before the first connection's keyframe. After that, a
+//! lost connection discards video until the next connection's keyframe;
+//! those frames count towards the outage, not live drops.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -51,41 +52,48 @@ impl Media {
 }
 
 #[derive(Debug, Default)]
+enum Gate {
+    /// Other destinations can request keyframes on the shared encoder
+    /// while this one has no connection. Ignore those requests.
+    #[default]
+    Disconnected,
+    Waiting,
+    /// A keyframe already in the encoder when we connected can't start us.
+    From(Time),
+    Open,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct SendQueue {
     items: VecDeque<Media>,
     /// Drop video until the next keyframe.
     skip_video: bool,
-    /// A new connection waits for its first keyframe: everything before
-    /// it goes.
-    starting: bool,
-    /// Where a new connection starts: the frame the encoder was asked to
-    /// make its first keyframe. Until the encoder has taken the request,
-    /// nothing is queued, so a keyframe made before the connection (still
-    /// in the encoder when it connected) can't start the stream a frame or
-    /// two before the requested one.
-    start: Option<Time>,
+    gate: Gate,
     /// The newest video queued was a keyframe.
     keyframe_last: bool,
     /// A connection has started sending (its first keyframe was queued).
-    sending: bool,
+    has_started: bool,
     /// Video frames dropped so far.
     pub(crate) dropped_frames: u64,
+    pub(crate) outage_frames: u64,
     pub(crate) audio_dropouts: u64,
     /// The worst congestion since it was last taken.
     peak: f64,
 }
 
 impl SendQueue {
-    pub(crate) fn push(&mut self, item: Media) {
-        if self.starting {
-            let started = self.start.is_some_and(|start| item.ts >= start);
+    pub(crate) fn push(&mut self, item: &Media) {
+        if !matches!(self.gate, Gate::Open) {
+            let started = matches!(self.gate, Gate::From(start) if item.ts >= start);
             match item.kind {
                 Kind::Video { keyframe: true } if started => {
-                    self.starting = false;
-                    self.sending = true;
+                    self.gate = Gate::Open;
+                    self.has_started = true;
                 }
                 Kind::Video { .. } => {
-                    self.dropped(1);
+                    if self.has_started {
+                        self.outage_frames += 1;
+                    }
                     return;
                 }
                 Kind::Audio => {
@@ -102,7 +110,7 @@ impl SendQueue {
             self.skip_video &= !keyframe;
             self.keyframe_last = keyframe;
         }
-        self.items.push_back(item);
+        self.items.push_back(item.clone());
         if self.span() > DROP_AFTER {
             let before = self.items.len();
             self.items.retain(|item| !item.is_inter_frame());
@@ -148,34 +156,47 @@ impl SendQueue {
         std::mem::replace(&mut self.peak, now)
     }
 
-    /// Start again for a new connection: drop what is queued, and begin
-    /// with the keyframe the encoder is asked for (see [`Self::start_at`]).
-    pub(crate) fn restart(&mut self) {
-        self.dropped(self.items.iter().filter(|item| item.is_video()).count() as u64);
-        self.dropped_audio(self.items.iter().filter(|item| !item.is_video()).count() as u64);
+    /// Drop queued media without erasing the final counters on failure.
+    pub(crate) fn clear(&mut self) {
         self.items.clear();
-        self.starting = true;
-        self.start = None;
+        self.gate = Gate::Disconnected;
         self.skip_video = false;
+        self.peak = 0.0;
+    }
+
+    /// A new connection can't use anything from the old one.
+    pub(crate) fn disconnect(&mut self) {
+        let video = self.items.iter().filter(|item| item.is_video()).count();
+        self.outage_frames += video as u64;
+        self.dropped_audio((self.items.len() - video) as u64);
+        self.clear();
+    }
+
+    /// Start the new connection with a fresh keyframe.
+    pub(crate) fn restart(&mut self) {
+        if !self.is_empty() {
+            self.disconnect();
+        }
+        self.gate = Gate::Waiting;
     }
 
     /// The new connection's first keyframe was asked of the frame at `ts`:
     /// it starts at the first keyframe from then on.
     pub(crate) fn start_at(&mut self, ts: Time) {
-        if self.starting {
-            self.start = Some(ts);
+        if matches!(self.gate, Gate::Waiting) {
+            self.gate = Gate::From(ts);
         }
     }
 
     /// Count `frames` video frames as dropped, once sending has started.
     pub(crate) fn dropped(&mut self, frames: u64) {
-        if self.sending {
+        if self.has_started {
             self.dropped_frames += frames;
         }
     }
 
     fn dropped_audio(&mut self, chunks: u64) {
-        if self.sending {
+        if self.has_started {
             self.audio_dropouts += chunks;
         }
     }
@@ -223,10 +244,10 @@ mod tests {
         // audio every 20 ms.
         for ms in (0..=1100).step_by(10) {
             if ms % 30 == 0 {
-                queue.push(video(ms, ms == 0 || ms == 1020));
+                queue.push(&video(ms, ms == 0 || ms == 1020));
             }
             if ms % 20 == 0 {
-                queue.push(audio(ms));
+                queue.push(&audio(ms));
             }
         }
         // Past a second behind, every inter frame went and later ones
@@ -237,9 +258,9 @@ mod tests {
         assert_eq!(left.iter().filter(|(_, k)| *k == "a").count(), 56);
         assert_eq!(queue.dropped_frames, 35);
         // Once caught up, inter frames wait for the next keyframe.
-        queue.push(video(1110, false));
-        queue.push(video(2040, true));
-        queue.push(video(2070, false));
+        queue.push(&video(1110, false));
+        queue.push(&video(2040, true));
+        queue.push(&video(2070, false));
         assert_eq!(kinds(&mut queue), [(2040, "K"), (2070, "P")]);
         assert_eq!(queue.dropped_frames, 36);
     }
@@ -248,29 +269,44 @@ mod tests {
     fn a_new_connection_starts_at_a_keyframe() {
         let mut queue = SendQueue::default();
         // Made while the first connection was being made: not drops.
-        queue.push(video(0, true));
-        queue.push(video(33, false));
+        queue.push(&video(0, true));
+        queue.push(&video(33, false));
         queue.restart();
-        queue.push(audio(40));
-        queue.push(video(66, false));
+        queue.push(&audio(40));
+        queue.push(&video(66, false));
         // A keyframe made before the encoder took the connection's request
         // doesn't start it, nor does one before the requested frame.
-        queue.push(video(80, true));
+        queue.push(&video(80, true));
         queue.start_at(Time::from_nanos(100_000_000));
-        queue.push(video(90, true));
-        queue.push(video(100, true));
-        queue.push(audio(110));
+        queue.push(&video(90, true));
+        queue.push(&video(100, true));
+        queue.push(&audio(110));
         assert_eq!(kinds(&mut queue), [(100, "K"), (110, "a")]);
         assert_eq!(queue.dropped_frames, 0);
+        assert_eq!(queue.outage_frames, 0);
         // A reconnect loses what was queued and what comes before its
-        // keyframe.
-        queue.push(video(133, false));
+        // keyframe. A second destination requesting a keyframe meanwhile
+        // cannot let this one accumulate a backlog.
+        queue.push(&video(133, false));
+        queue.push(&audio(140));
+        queue.disconnect();
+        queue.start_at(Time::from_nanos(150_000_000));
+        queue.push(&video(150, true));
+        queue.push(&audio(155));
+        assert!(queue.is_empty());
+        assert_eq!(queue.outage_frames, 2);
+        assert_eq!(queue.audio_dropouts, 2);
+        queue.disconnect();
         queue.restart();
-        queue.push(video(166, false));
+        queue.push(&video(166, false));
         queue.start_at(Time::from_nanos(200_000_000));
-        queue.push(video(200, true));
+        queue.push(&video(200, true));
         assert_eq!(kinds(&mut queue), [(200, "K")]);
-        assert_eq!(queue.dropped_frames, 2);
+        assert_eq!(queue.outage_frames, 3);
+        assert_eq!(queue.dropped_frames, 0);
+        queue.dropped(2);
+        queue.clear();
+        assert_eq!((queue.dropped_frames, queue.outage_frames), (2, 3));
     }
 
     #[test]
@@ -278,9 +314,9 @@ mod tests {
         let mut queue = SendQueue::default();
         queue.restart();
         queue.start_at(Time::from_nanos(0));
-        queue.push(video(0, true));
+        queue.push(&video(0, true));
         for ms in (0..10_000).step_by(20) {
-            queue.push(audio(ms));
+            queue.push(&audio(ms));
         }
         assert!(queue.span() <= HARD_LIMIT);
         assert_eq!(queue.congestion(), 1.0);

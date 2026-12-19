@@ -148,10 +148,9 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         // Added on review of the method table (2026-10-22), beyond
         // decision 4's list: these change the operating system or show
         // its prompts on the engine's screen, or overwrite any file.
-        Method::VirtualCameraRemove => Some(
-            "it removes a system extension and asks for an administrator password on the engine's \
-             screen",
-        ),
+        Method::VirtualCameraInstall | Method::VirtualCameraRemove => {
+            Some("it changes the virtual camera registration on the engine's computer")
+        }
         Method::RequestPermissions(_) | Method::OpenPermissionSettings { .. } => Some(
             "the operating system's permission prompts and settings appear on the engine's own \
              screen, for someone there to answer",
@@ -308,6 +307,7 @@ mod tests {
             r#"{"method":"machine_cancel"}"#,
             r#"{"method":"folder_roots_set","params":{}}"#,
             r#"{"method":"machine_calibrate"}"#,
+            r#"{"method":"virtual_camera_install"}"#,
             r#"{"method":"virtual_camera_remove"}"#,
             r#"{"method":"request_permissions"}"#,
         ] {
@@ -320,6 +320,9 @@ mod tests {
         }
         for json in [
             r#"{"method":"status"}"#,
+            r#"{"method":"virtual_camera_status"}"#,
+            r#"{"method":"virtual_camera_start"}"#,
+            r#"{"method":"virtual_camera_stop"}"#,
             r#"{"method":"stop"}"#,
             r#"{"method":"bug_report","params":{"preview":true}}"#,
             r#"{"method":"speed_test","params":{}}"#,

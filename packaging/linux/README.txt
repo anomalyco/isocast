@@ -6,19 +6,19 @@ a desktop app laid out like OBS Studio. This is an early Linux build.
 
 Choose a download
 -----------------
-- Ubuntu 24.04: use its .deb for browser sources (WebKitGTK helper included).
-- Debian 12: use the Debian 12 .deb for a system install; for screen and
-  audio capture install PipeWire >= 1.0.5 from bookworm-backports.
+- Ubuntu 24.04 and Debian 12: the .deb includes the browser helper and
+  installs its runtime libraries. Ubuntu's package also installs the
+  AppArmor profile required for WebKit's sandbox on restricted systems.
+  On Debian 12, install PipeWire >= 1.0.5 from bookworm-backports for
+  screen and audio capture.
 - Arch and other glibc distributions, or a per-user install: use this
   Debian 12-built tarball for glibc 2.36 or newer. Match `uname -m`
   (x86_64 or aarch64) and install the runtime libraries listed below.
   Don't install the tarball over a .deb.
-- Browser sources in the tarball are optional: the included helper needs
-  glibc 2.39 or newer, WebKitGTK 6 and GTK 4's gtk4-broadwayd. Install
-  webkitgtk-6.0 and gtk4 on Arch, webkitgtk6.0 and gtk4 on Fedora, or
-  libwebkitgtk-6.0-4 and libgtk-4-bin on Ubuntu 24.04. On older glibc or
-  without WebKitGTK, only browser sources are unavailable; `isocast doctor`
-  reports the reason. The Debian 12 .deb does not include the helper.
+- Browser sources in the tarball need WebKitGTK 6 and GTK 4's gtk4-broadwayd.
+  Install webkitgtk-6.0 and gtk4 on Arch, webkitgtk6.0 and gtk4 on Fedora,
+  or libwebkitgtk-6.0-4 and libgtk-4-bin on Debian/Ubuntu. Without these
+  packages only browser sources are unavailable.
 
 Run it
 ------
