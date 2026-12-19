@@ -132,6 +132,7 @@ SCENARIOS = (
     # The frame oracle (#124), defined below.
     "oracle_record",
     "oracle_scenes",
+    "oracle_temporal_transitions",
     "oracle_takes",
     "oracle_masks",
     "oracle_canvases",
@@ -2910,8 +2911,9 @@ ORACLE_QUADS = {"tl": (0, 0), "tr": (8, 0), "bl": (0, 5), "br": (8, 5)}
 ORACLE_LEVELS = (24, 232)
 ORACLE_TAGS = {"a": 1, "b": 2, "c": 3, "m": 4}
 ORACLE_MARKERS = [600 + 200 * k for k in range(8)]
-ORACLE_SCENARIOS = ("oracle_record", "oracle_scenes", "oracle_takes", "oracle_masks",
-                    "oracle_canvases", "oracle_replay", "oracle_governor")
+ORACLE_SCENARIOS = ("oracle_record", "oracle_scenes", "oracle_temporal_transitions",
+                    "oracle_takes", "oracle_masks", "oracle_canvases", "oracle_replay",
+                    "oracle_governor")
 # The lanes' suite while they work (about 3 minutes on the VM, --hosted).
 QUICK = ("oracle_record", "oracle_scenes", "oracle_takes", "oracle_masks")
 # Measured on main (2026-10-18): a media source restarting on activation
@@ -3608,6 +3610,444 @@ def scenario_oracle_scenes(e, cfg, evidence):
     oracle.verdict()
     evidence.update(switches=[s for s, _ in switches], t0=t0, switch_slots=spans, transitions=seen,
                     steady=[describe(x) for x in steady])
+
+
+def _bright_centroid_x(pixels, w, h, y0_frac, y1_frac, threshold=180):
+    """Mean x coordinate and pixel count of pixels brighter than `threshold`
+    in the horizontal band `[y0_frac, y1_frac]`."""
+    y0, y1 = max(0, int(y0_frac * h)), min(h, int(y1_frac * h))
+    total_x, count = 0, 0
+    for yy in range(y0, y1):
+        row = pixels[yy * w:(yy + 1) * w]
+        for xx, val in enumerate(row):
+            if val > threshold:
+                total_x += xx
+                count += 1
+    return (total_x / count, count) if count else (None, 0)
+
+
+def scenario_oracle_temporal_transitions(e, cfg, evidence):
+    """End-to-end verification of slice 5.2b + temporal transitions on real
+    decoded program frames, ISO media, and `session.json`:
+      (a) `isocast data set` triggering `animate_changes` FLIP layout motion;
+      (b) `enter`/`exit` item animations (ghost stays drawn during exit, gone
+          after) and `plan` rejecting `show_transition`+`enter` / `hide_transition`+`exit`;
+      (c) `transition_from` 4-level precedence (explicit > transition_from >
+          scene.transition > setup.transition) including `keyframes`, verified
+          in `session.json`;
+      (d) `move` with `Easing::Spring` + `stagger_ms` + mid-flight A->B->C
+          interrupt with continuous decoded motion and 0 drops (non-hosted);
+      (e) `freeze_before = true` holding outgoing oracle frame constant while
+          incoming oracle advances live, then releasing cleanly."""
+    w, h, fps = (cfg["canvas"][k] for k in ("width", "height", "fps"))
+    cfg, _count = oracle_base(e.root, cfg, {"a": ("a", False, 1), "b": ("b", False, 1)}, fps)
+    cfg["recording"]["program"]["audio"] = ["a"]
+    cfg["recording"]["iso"].update(enabled=True, sources=["a"], audio=["a"])
+    cfg["transition"] = {"kind": "fade", "duration_ms": 200}
+
+    def box_rect(xf, yf, wf, hf):
+        return {"x": round(xf * w), "y": round(yf * h),
+                "width": round(wf * w), "height": round(hf * h)}
+
+    def move_scene(sid, x_frac):
+        return {
+            "id": sid,
+            "name": sid,
+            "items": [
+                {"id": f"s{i}", "rect": box_rect(x_frac, y_frac, 0.12, 0.20),
+                 "style": {"background": "#ffffff"}}
+                for i, y_frac in enumerate((0.08, 0.40, 0.72))
+            ],
+        }
+
+    cfg["scenes"] = [
+        {
+            "id": "flip",
+            "name": "flip",
+            "layout": {"display": "flex", "direction": "column"},
+            "items": [
+                {
+                    "id": "flip-row",
+                    "layout": {"display": "flex", "direction": "row", "align_items": "center",
+                               "width": w, "height": round(0.45 * h)},
+                    "children": [
+                        {
+                            "id": "spacer",
+                            "content": {"kind": "text", "data": "flip_label",
+                                        "size": max(24, round(0.09 * h)), "color": "#101010"},
+                            "layout": {},
+                        },
+                        {
+                            "id": "mover",
+                            "layout": {"width": round(0.14 * w), "height": round(0.28 * h)},
+                            "style": {"background": "#ffffff"},
+                            "animate_changes": {"duration_ms": 600, "easing": "linear",
+                                                "properties": ["layout"]},
+                        },
+                    ],
+                },
+                {
+                    "id": "ghost-box",
+                    "layout": {"position": "absolute", "left": round(0.10 * w), "top": round(0.55 * h),
+                               "width": round(0.24 * w), "height": round(0.32 * h)},
+                    "style": {"background": "#ffffff"},
+                    "exit": {"keyframes": "fade-out", "duration_ms": 500, "easing": "linear"},
+                    "visible": True,
+                },
+                {
+                    "id": "enter-box",
+                    "layout": {"position": "absolute", "left": round(0.60 * w), "top": round(0.55 * h),
+                               "width": round(0.24 * w), "height": round(0.32 * h)},
+                    "style": {"background": "#ffffff"},
+                    "enter": {"keyframes": "fade-in", "duration_ms": 500, "easing": "linear"},
+                    "visible": False,
+                },
+            ],
+        },
+        {"id": "prec-a", "name": "prec-a",
+         "items": [{"id": "bg-a", "rect": box_rect(0, 0, 1, 1), "style": {"background": "#303030"}}]},
+        {"id": "prec-b", "name": "prec-b",
+         "transition": {"kind": "slide", "direction": "left", "duration_ms": 300},
+         "transition_from": {"prec-a": {"kind": "keyframes", "exit": "slide-out-left",
+                                        "enter": "slide-in-right", "duration_ms": 350}},
+         "items": [{"id": "bg-b", "rect": box_rect(0, 0, 1, 1), "style": {"background": "#909090"}}]},
+        {"id": "prec-c", "name": "prec-c",
+         "items": [{"id": "bg-c", "rect": box_rect(0, 0, 1, 1), "style": {"background": "#e0e0e0"}}]},
+        move_scene("move-a", 0.05),
+        move_scene("move-b", 0.80),
+        move_scene("move-c", 0.36),
+        {"id": "freeze-from", "name": "freeze-from",
+         "items": [item("a", (0.66, 0.12, 0.32, 0.64), (w, h), id="out-a")]},
+        {"id": "freeze-to", "name": "freeze-to",
+         "items": [item("b", (0.02, 0.12, 0.32, 0.64), (w, h), id="in-b")]},
+    ]
+
+    e.apply(cfg)
+
+    # (b1) Verify `plan` rejects show_transition+enter and hide_transition+exit cleanly.
+    bad_enter = copy.deepcopy(cfg)
+    bad_enter["scenes"][0]["items"][2]["show_transition"] = {"kind": "fade", "duration_ms": 200}
+    plan_enter = e.rpc("plan", {"setup": bad_enter})
+    require(any(p["path"].endswith(".enter") and "show_transition" in p["message"]
+                for p in plan_enter.get("problems", [])),
+            f"plan did not reject show_transition+enter: {plan_enter.get('problems')}")
+    bad_exit = copy.deepcopy(cfg)
+    bad_exit["scenes"][0]["items"][1]["hide_transition"] = {"kind": "fade", "duration_ms": 200}
+    plan_exit = e.rpc("plan", {"setup": bad_exit})
+    require(any(p["path"].endswith(".exit") and "hide_transition" in p["message"]
+                for p in plan_exit.get("problems", [])),
+            f"plan did not reject hide_transition+exit: {plan_exit.get('problems')}")
+    evidence["plan_rejections"] = {
+        "show_plus_enter": plan_enter["problems"],
+        "hide_plus_exit": plan_exit["problems"],
+    }
+
+    cli = os.environ.get("ISOCAST_E2E_CLI")
+
+    def set_data_key(key, value):
+        if cli and Path(cli).is_file():
+            out = subprocess.run([cli, "data", "set", key, value], env=e.env,
+                                 capture_output=True, text=True, timeout=15)
+            require(out.returncode == 0, f"isocast data set failed: {out.stderr}")
+        else:
+            e.rpc("data_set", {"values": {key: value}})
+
+    def live_elapsed():
+        live = e.rpc("status").get("live")
+        require(live is not None, "recording stopped unexpectedly")
+        return live["elapsed_seconds"]
+
+    # Prime initial narrow data value before recording begins.
+    set_data_key("flip_label", "I")
+    time.sleep(0.15)
+
+    start = e.rpc("start", {})
+    # Wait until the recording has actually published live frames (covers cold encoder start).
+    until(lambda: (e.rpc("status").get("live") or {}).get("elapsed_seconds", -1) >= 0.5,
+          seconds=15, description="recording live past 0.5 s")
+
+    # (a) Trigger FLIP layout move via `isocast data set`.
+    t_flip_a = live_elapsed()
+    set_data_key("flip_label", "WWWWWWWWWWWWWWWW")
+    t_flip_b = live_elapsed()
+    time.sleep(1.0)
+
+    # (b2) Hide `ghost_box` (500 ms exit) and show `enter_box` (500 ms enter) live.
+    toggled = copy.deepcopy(cfg)
+    toggled["scenes"][0]["items"][1]["visible"] = False
+    toggled["scenes"][0]["items"][2]["visible"] = True
+    t_exit_a = live_elapsed()
+    rev = e.rpc("get")["revision"]
+    e.rpc("apply", {"revision": rev, "setup": toggled, "live": True})
+    t_exit_b = live_elapsed()
+    time.sleep(1.0)
+
+    # (c) Exercise all 4 `transition_from` precedence levels.
+    sw_prec_init = e.rpc("switch_scene", {"scene": "prec-a", "transition": {"kind": "cut"}})
+    time.sleep(0.25)
+    sw_prec_setup = e.rpc("switch_scene", {"scene": "prec-c"})  # setup default: fade 200ms
+    time.sleep(0.35)
+    sw_prec_scene = e.rpc("switch_scene", {"scene": "prec-b"})  # scene.transition: slide left 300ms
+    time.sleep(0.45)
+    sw_prec_reset = e.rpc("switch_scene", {"scene": "prec-a", "transition": {"kind": "cut"}})
+    time.sleep(0.25)
+    sw_prec_from = e.rpc("switch_scene", {"scene": "prec-b"})   # transition_from.prec-a: keyframes 350ms
+    time.sleep(0.50)
+    sw_prec_explicit = e.rpc("switch_scene", {                  # explicit override: fade 250ms
+        "scene": "prec-a",
+        "transition": {"kind": "fade", "duration_ms": 250},
+    })
+    time.sleep(0.40)
+
+    # (d) Spring Move + stagger_ms + mid-flight A -> B -> C interrupt.
+    spring_move = {
+        "kind": "move",
+        "duration_ms": 900,
+        "easing": {"spring": {"stiffness": 140, "damping": 18, "mass": 1}},
+        "stagger_ms": 80,
+    }
+    sw_move_init = e.rpc("switch_scene", {"scene": "move-a", "transition": {"kind": "cut"}})
+    time.sleep(0.35)
+    sw_move_ab = e.rpc("switch_scene", {"scene": "move-b", "transition": spring_move})
+    time.sleep(0.24)
+    sw_move_bc = e.rpc("switch_scene", {"scene": "move-c", "transition": spring_move})
+    time.sleep(1.20)
+
+    # (e) `freeze_before = true` holding outgoing oracle pixels while incoming runs live.
+    sw_freeze_init = e.rpc("switch_scene", {"scene": "freeze-from", "transition": {"kind": "cut"}})
+    time.sleep(0.50)
+    sw_freeze_go = e.rpc("switch_scene", {
+        "scene": "freeze-to",
+        "transition": {
+            "kind": "luma_wipe",
+            "pattern": "horizontal",
+            "softness": 0.0,
+            "duration_ms": 1200,
+            "freeze_before": True,
+        },
+    })
+    time.sleep(1.40)
+    sw_freeze_back = e.rpc("switch_scene", {"scene": "freeze-from", "transition": {"kind": "cut"}})
+    time.sleep(0.45)
+
+    e.rpc("stop")
+    path = Path(start["manifest"])
+    manifest = until(lambda: finished(path), description="temporal transitions take")
+    evidence["files"] = check_take(path, manifest, expected_sources=["program", "a"], evidence=evidence)
+
+    program, pf = manifest_file(path, manifest, "program")
+    iso_a, iso_f = manifest_file(path, manifest, "a")
+    late_sec = pf.get("start_offset_seconds") or 0.0
+    if not loss_limit(evidence):
+        require(pf.get("dropped_frames") == 0 and iso_f.get("dropped_frames") == 0,
+                f"expected 0 dropped frames on program/ISO: program={pf.get('dropped_frames')}, "
+                f"iso={iso_f.get('dropped_frames')}")
+
+    # Verify ISO file actually decodes valid advancing oracle frames.
+    iso_full = [dict(r, name="a") for r in oracle_regions([("a", (0, 0, 1, 1))])]
+    iso_decoded = oracle_decode(iso_a, iso_full, fps)
+    iso_ids = [row["a"][2] for _, _, row in iso_decoded if row["a"][0] == "id" and row["a"][1] == ORACLE_TAGS["a"]]
+    require(len(iso_ids) >= fps and iso_ids[-1] != iso_ids[0],
+            f"ISO file did not decode advancing oracle frames: count={len(iso_ids)}")
+
+    # Verify (c) 4-level transition_from precedence recorded in session.json manifest!
+    def find_scene_event(sw):
+        matches = [s for s in manifest["scenes"]
+                   if s["scene"] == sw["scene"] and abs(s["time_seconds"] - sw["time_seconds"]) < 0.005]
+        require(matches, f"switch {sw} absent from manifest scenes")
+        return matches[0]
+
+    ev_setup = find_scene_event(sw_prec_setup)
+    require(ev_setup.get("transition") and ev_setup["transition"]["kind"] == "fade"
+            and ev_setup["transition"]["duration_ms"] == 200,
+            f"level 4 (setup default) wrong in manifest: {ev_setup}")
+    ev_scene = find_scene_event(sw_prec_scene)
+    require(ev_scene.get("transition") and ev_scene["transition"]["kind"] == "slide"
+            and ev_scene["transition"]["direction"] == "left"
+            and ev_scene["transition"]["duration_ms"] == 300,
+            f"level 3 (scene.transition) wrong in manifest: {ev_scene}")
+    ev_reset = find_scene_event(sw_prec_reset)
+    require(ev_reset.get("transition") is None, f"cut switch recorded transition: {ev_reset}")
+    ev_from = find_scene_event(sw_prec_from)
+    require(ev_from.get("transition") and ev_from["transition"]["kind"] == "keyframes"
+            and ev_from["transition"].get("exit") == "slide-out-left"
+            and ev_from["transition"].get("enter") == "slide-in-right"
+            and ev_from["transition"]["duration_ms"] == 350,
+            f"level 2 (transition_from) wrong in manifest: {ev_from}")
+    ev_explicit = find_scene_event(sw_prec_explicit)
+    require(ev_explicit.get("transition") and ev_explicit["transition"]["kind"] == "fade"
+            and ev_explicit["transition"]["duration_ms"] == 250,
+            f"level 1 (explicit override) wrong in manifest: {ev_explicit}")
+    ev_freeze = find_scene_event(sw_freeze_go)
+    require(ev_freeze.get("transition") and ev_freeze["transition"].get("freeze_before") is True,
+            f"freeze_before flag missing from manifest: {ev_freeze}")
+
+    # Decode program frames once at 960 px wide for pixel & oracle verification.
+    w2, h2, frames = gray_frames(program, side=960)
+    timed = [(pts + late_sec, pixels) for pts, pixels in frames]
+
+    # (a) Verify FLIP layout move on real decoded frames.
+    before_xs = []
+    during_xs = []
+    after_xs = []
+    for t, px in timed:
+        cx, cnt = _bright_centroid_x(px, w2, h2, 0.04, 0.42)
+        if cx is None or cnt < 40:
+            continue
+        if t < t_flip_a - 0.04:
+            before_xs.append(cx)
+        elif t_flip_a <= t <= t_flip_b + 0.75:
+            during_xs.append((t, cx))
+        elif t_flip_b + 0.75 < t < t_exit_a - 0.04:
+            after_xs.append(cx)
+    require(len(before_xs) >= 3 and len(after_xs) >= 3,
+            f"FLIP: missing steady samples before={len(before_xs)} after={len(after_xs)}")
+    x_start = sum(before_xs) / len(before_xs)
+    x_end = sum(after_xs) / len(after_xs)
+    dx = x_end - x_start
+    require(dx >= 0.08 * w2, f"FLIP: data set did not shift mover enough: {x_start:.1f} -> {x_end:.1f} (w={w2})")
+    mid_flip = [cx for _, cx in during_xs if x_start + 0.10 * dx < cx < x_end - 0.10 * dx]
+    require(len(mid_flip) >= 4,
+            f"FLIP: expected >=4 smooth intermediate frames between {x_start:.1f} and {x_end:.1f}, "
+            f"got {len(mid_flip)}: {[round(x, 1) for _, x in during_xs[:15]]}")
+    for i in range(1, len(mid_flip)):
+        require(mid_flip[i] >= mid_flip[i - 1] - 3.0,
+                f"FLIP: non-monotonic jump during move: {mid_flip[i - 1]:.1f} -> {mid_flip[i]:.1f}")
+
+    # (b2) Verify enter/exit item animations on real decoded frames.
+    ghost_rect = (0.10, 0.55, 0.24, 0.32)
+    enter_rect = (0.60, 0.55, 0.24, 0.32)
+    ghost_pre, ghost_mid, ghost_post = [], [], []
+    enter_pre, enter_mid, enter_post = [], [], []
+    for t, px in timed:
+        gl = region_level(px, w2, h2, ghost_rect)
+        el = region_level(px, w2, h2, enter_rect)
+        if t_flip_b + 0.75 < t < t_exit_a - 0.04:
+            ghost_pre.append(gl)
+            enter_pre.append(el)
+        elif t_exit_a <= t <= t_exit_b + 0.65:
+            ghost_mid.append((t, gl))
+            enter_mid.append((t, el))
+        elif t_exit_b + 0.65 < t < sw_prec_init["time_seconds"] - 0.04:
+            ghost_post.append(gl)
+            enter_post.append(el)
+    require(ghost_pre and min(ghost_pre) > 180 and enter_pre and max(enter_pre) < 30,
+            f"enter/exit pre-state wrong: ghost={ghost_pre[:3]} enter={enter_pre[:3]}")
+    require(ghost_post and max(ghost_post) < 25 and enter_post and min(enter_post) > 180,
+            f"enter/exit post-state wrong: ghost={ghost_post[-3:]} enter={enter_post[-3:]}")
+    ghost_fading = [gl for _, gl in ghost_mid if 30 < gl < 185]
+    enter_fading = [el for _, el in enter_mid if 30 < el < 185]
+    require(len(ghost_fading) >= 3,
+            f"exit ghost did not stay drawn while fading out: {[round(g, 1) for _, g in ghost_mid]}")
+    require(len(enter_fading) >= 3,
+            f"enter item did not fade in smoothly: {[round(v, 1) for _, v in enter_mid]}")
+    require(ghost_fading[0] > ghost_fading[-1] + 20,
+            f"exit ghost level did not decrease: {ghost_fading[0]:.1f} -> {ghost_fading[-1]:.1f}")
+    require(enter_fading[-1] > enter_fading[0] + 20,
+            f"enter item level did not increase: {enter_fading[0]:.1f} -> {enter_fading[-1]:.1f}")
+
+    # (d) Verify Spring Move + stagger_ms + mid-flight A -> B -> C interrupt.
+    rows = ((0.06, 0.30), (0.38, 0.62), (0.70, 0.94))
+    t_ab = sw_move_ab["time_seconds"]
+    t_bc = sw_move_bc["time_seconds"]
+    t_move_end = sw_freeze_init["time_seconds"] - 0.05
+    move_pre = []
+    stagger_samples = []
+    interrupt_s0 = []
+    move_settled = []
+    for t, px in timed:
+        if t < sw_move_init["time_seconds"] + 0.05 or t > t_move_end:
+            continue
+        xs = [_bright_centroid_x(px, w2, h2, y0, y1)[0] for y0, y1 in rows]
+        if any(x is None for x in xs):
+            continue
+        if t < t_ab - 0.04:
+            move_pre.append(xs)
+        elif t_ab + 0.04 <= t < t_bc:
+            stagger_samples.append((t, xs))
+        if t_bc - 0.08 <= t <= t_bc + 0.16:
+            interrupt_s0.append((t, xs[0]))
+        if t >= t_bc + 0.95:
+            move_settled.append(xs)
+    require(move_pre and move_settled and stagger_samples,
+            f"move samples missing: pre={len(move_pre)} stagger={len(stagger_samples)} settled={len(move_settled)}")
+    a_center = sum(xs[0] for xs in move_pre) / len(move_pre)
+    stagger_ok = [xs for _, xs in stagger_samples
+                  if xs[0] > xs[1] + 3.0 and xs[1] > xs[2] + 3.0 and xs[0] > a_center + 0.04 * w2]
+    require(stagger_ok,
+            f"stagger_ms cascade not observed before interrupt (a_center={a_center:.1f}): "
+            f"{[(round(t - t_ab, 3), [round(v, 1) for v in xs]) for t, xs in stagger_samples]}")
+    require(len(interrupt_s0) >= 3, f"too few samples across A->B->C interrupt: {interrupt_s0}")
+    max_int_jump = max(abs(interrupt_s0[i][1] - interrupt_s0[i - 1][1])
+                       for i in range(1, len(interrupt_s0)))
+    jump_limit = (0.24 if loss_limit(evidence) else 0.18) * w2
+    require(max_int_jump <= jump_limit,
+            f"A->B->C interrupt jumped {max_int_jump:.1f} px (w={w2}, limit={jump_limit:.1f}): "
+            f"{[(round(t - t_bc, 3), round(x, 1)) for t, x in interrupt_s0]}")
+    want_c = 0.42 * w2  # center of [0.36..0.48]
+    for i in range(3):
+        got_c = sum(xs[i] for xs in move_settled) / len(move_settled)
+        require(abs(got_c - want_c) <= 0.04 * w2,
+                f"move_c item s{i} settled at {got_c:.1f}, expected ~{want_c:.1f} (w={w2})")
+
+    # (e) Verify `freeze_before = true` holds outgoing oracle frame constant while
+    #     incoming oracle advances live, and releases cleanly afterwards.
+    reg_a = oracle_regions([("a", (0.66, 0.12, 0.32, 0.64))])[0]
+    reg_b = oracle_regions([("b", (0.02, 0.12, 0.32, 0.64))])[0]
+    t_fz = sw_freeze_go["time_seconds"]
+    t_fz_back = sw_freeze_back["time_seconds"]
+    a_before, a_mid, b_mid, a_after = [], [], [], []
+    for t, px in timed:
+        if sw_freeze_init["time_seconds"] + 0.06 <= t <= t_fz - 0.04:
+            got = oracle_read(px, w2, h2, reg_a)
+            if got[0] == "id" and got[1] == ORACLE_TAGS["a"]:
+                a_before.append(got[2])
+        elif t_fz + 0.44 <= t <= t_fz + 0.74:
+            ga = oracle_read(px, w2, h2, reg_a)
+            gb = oracle_read(px, w2, h2, reg_b)
+            if ga[0] == "id" and ga[1] == ORACLE_TAGS["a"]:
+                a_mid.append(ga[2])
+            if gb[0] == "id" and gb[1] == ORACLE_TAGS["b"]:
+                b_mid.append(gb[2])
+        elif t >= t_fz_back + 0.08:
+            got = oracle_read(px, w2, h2, reg_a)
+            if got[0] == "id" and got[1] == ORACLE_TAGS["a"]:
+                a_after.append(got[2])
+    require(len(a_before) >= 4 and len(set(a_before)) >= 4 and a_before[-1] > a_before[0],
+            f"freeze_before: outgoing source a was not advancing before wipe: {a_before}")
+    require(len(a_mid) >= 3, f"freeze_before: outgoing source a unreadable during wipe: {a_mid}")
+    require(len(set(a_mid)) == 1,
+            f"freeze_before: outgoing source a kept advancing during freeze_before wipe: {a_mid}")
+    require(a_mid[0] >= a_before[-1],
+            f"freeze_before: frozen frame {a_mid[0]} older than last pre-wipe frame {a_before[-1]}")
+    require(len(b_mid) >= 3 and len(set(b_mid)) >= 3 and b_mid[-1] > b_mid[0],
+            f"freeze_before: incoming source b did not advance live during wipe: {b_mid}")
+    require(len(a_after) >= 3 and len(set(a_after)) >= 3 and a_after[-1] > a_after[0] and a_after[0] > a_mid[0],
+            f"freeze_before: outgoing source a stayed frozen after transition ended: mid={a_mid[0]} after={a_after}")
+
+    evidence.update(
+        flip={"x_start": round(x_start, 1), "x_end": round(x_end, 1), "mid_frames": len(mid_flip)},
+        enter_exit={"ghost_fading_frames": len(ghost_fading), "enter_fading_frames": len(enter_fading)},
+        precedence={
+            "setup_default": ev_setup["transition"],
+            "scene_transition": ev_scene["transition"],
+            "transition_from": ev_from["transition"],
+            "explicit_override": ev_explicit["transition"],
+        },
+        spring_move={
+            "stagger_frames": len(stagger_ok),
+            "max_interrupt_jump_px": round(max_int_jump, 1),
+            "settled_x": [round(sum(xs[i] for xs in move_settled) / len(move_settled), 1) for i in range(3)],
+        },
+        freeze_before={
+            "a_before_range": [a_before[0], a_before[-1]],
+            "a_mid_frozen": a_mid,
+            "b_mid_live": b_mid,
+            "a_after_range": [a_after[0], a_after[-1]],
+        },
+        iso_decoded_frames=len(iso_ids),
+        dropped={"program": pf.get("dropped_frames"), "iso_a": iso_f.get("dropped_frames")},
+    )
 
 
 def scenario_oracle_takes(e, cfg, evidence):

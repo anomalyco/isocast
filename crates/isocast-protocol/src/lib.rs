@@ -623,6 +623,12 @@ impl Fitting<'_> {
         for animation in &mut item.animations {
             (self.on_animation)(animation, fit);
         }
+        if let Some(enter) = &mut item.enter {
+            (self.on_animation)(enter, fit);
+        }
+        if let Some(exit) = &mut item.exit {
+            (self.on_animation)(exit, fit);
+        }
     }
 
     fn shows_letterboxed(&self, item: &SceneItem) -> bool {
@@ -1019,6 +1025,11 @@ pub struct Scene {
     /// override).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
+    /// Per-pair transition overrides: the transition used when switching to
+    /// this scene from the named scene id, in place of `transition` and the
+    /// setup's transition (unless the switch itself names one).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transition_from: BTreeMap<String, Transition>,
     /// Its arrangement on the setup's vertical canvas, in place of `layout`
     /// and `items`. Absent: the main picture fitted inside the vertical
     /// canvas and centred (letterboxed): items placed by `rect` are scaled
@@ -1215,6 +1226,19 @@ pub struct SceneItem {
     /// over an earlier one on the same property.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub animations: Vec<Animation>,
+    /// Animates changes to the item's properties from their current
+    /// on-screen values to the new ones (CSS's `transition`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animate_changes: Option<AnimateChanges>,
+    /// Keyframe animation played when the item appears (added or made
+    /// visible); cannot be set together with `show_transition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter: Option<Animation>,
+    /// Keyframe animation played when the item disappears (removed or
+    /// hidden); leaves layout flow immediately and keeps drawing until it
+    /// ends. Cannot be set together with `hide_transition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Animation>,
     /// Locked in the app's canvas editor (OBS's lock): it can be selected
     /// there but not moved or resized. Patches change it as usual; the
     /// engine ignores it.
@@ -2334,6 +2358,11 @@ impl Setup {
             if let Some(file) = scene.transition.as_mut().and_then(|t| t.files_mut()) {
                 f(format!("scenes[{i}].transition"), file);
             }
+            for (from, transition) in &mut scene.transition_from {
+                if let Some(file) = transition.files_mut() {
+                    f(format!("scenes[{i}].transition_from.{from}"), file);
+                }
+            }
         }
     }
 
@@ -2960,7 +2989,8 @@ impl Setup {
                  `isocast devices`",
             );
         }
-        self.transition.check("transition", &mut issues);
+        self.transition
+            .check_with_keyframes("transition", &keyframes, &mut issues);
         if let Some(stream) = &self.stream {
             stream.check(&mut issues);
         }
@@ -2969,7 +2999,21 @@ impl Setup {
         }
         for (i, scene) in self.scenes.iter().enumerate() {
             if let Some(transition) = &scene.transition {
-                transition.check(&format!("scenes[{i}].transition"), &mut issues);
+                transition.check_with_keyframes(
+                    &format!("scenes[{i}].transition"),
+                    &keyframes,
+                    &mut issues,
+                );
+            }
+            for (from, transition) in &scene.transition_from {
+                let tpath = format!("scenes[{i}].transition_from.{from}");
+                if !scenes.contains(&from.as_str()) {
+                    issues.add(
+                        tpath.clone(),
+                        format!("{from:?} is not a scene; valid: {}", scenes.join(", ")),
+                    );
+                }
+                transition.check_with_keyframes(&tpath, &keyframes, &mut issues);
             }
         }
         let rec = &self.recording;
@@ -3599,6 +3643,18 @@ impl Issues {
                         .check(&format!("{path}.{field}.easing"), self);
                 }
             }
+            if item.show_transition.is_some() && item.enter.is_some() {
+                self.add(
+                    format!("{path}.enter"),
+                    "cannot be set together with `show_transition`; remove one of them",
+                );
+            }
+            if item.hide_transition.is_some() && item.exit.is_some() {
+                self.add(
+                    format!("{path}.exit"),
+                    "cannot be set together with `hide_transition`; remove one of them",
+                );
+            }
             self.check_style(&format!("{path}.style"), &item.style);
             animation::check_animations(
                 &format!("{path}.animations"),
@@ -3606,6 +3662,27 @@ impl Issues {
                 known.keyframes,
                 self,
             );
+            if let Some(changes) = &item.animate_changes {
+                animation::check_animate_changes(&format!("{path}.animate_changes"), changes, self);
+            }
+            if let Some(enter) = &item.enter {
+                animation::check_animation(
+                    &format!("{path}.enter"),
+                    enter,
+                    known.keyframes,
+                    true,
+                    self,
+                );
+            }
+            if let Some(exit) = &item.exit {
+                animation::check_animation(
+                    &format!("{path}.exit"),
+                    exit,
+                    known.keyframes,
+                    true,
+                    self,
+                );
+            }
             self.check_items(&format!("{path}.children"), &item.children, known, keys);
         }
     }

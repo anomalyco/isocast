@@ -603,6 +603,9 @@ fn scenes(canvas: &Canvas, camera: bool, layout: Layout) -> Vec<Scene> {
         show_transition: None,
         hide_transition: None,
         animations: Vec::new(),
+        animate_changes: None,
+        enter: None,
+        exit: None,
         style: Style::default(),
         children: Vec::new(),
     };
@@ -622,6 +625,7 @@ fn scenes(canvas: &Canvas, camera: bool, layout: Layout) -> Vec<Scene> {
         layout: None,
         items,
         transition: None,
+        transition_from: Default::default(),
         vertical: None,
         canvases: Default::default(),
     };

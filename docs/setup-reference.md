@@ -248,13 +248,14 @@ Pixels cut from the edges of a source.
 
 ## Easing
 
-How motion speeds up and slows down: one of four names, or CSS's `cubic-bezier()` and `steps()`.
+How motion speeds up and slows down: one of four names, CSS's `cubic-bezier()` and `steps()`, or a damped harmonic oscillator `spring`.
 
 One of:
 
 - [EasingName](#easingname)
 - [CubicBezierForm](#cubicbezierform)
 - [StepsForm](#stepsform)
+- [SpringForm](#springform)
 
 ## EasingName
 
@@ -294,6 +295,24 @@ One of:
 - `"end"`: At the end of each step: the last jump is at the end.
 - `"both"`: At both ends: n + 1 levels, from 0 to 1, each held as long.
 - `"none"`: At neither: n levels from 0 to 1, the first and last held as long as the others.
+
+## SpringForm
+
+Spring easing: `{ spring = { stiffness = 170, damping = 26, mass = 1 } }`.
+
+| Field | Type | Description |
+|---|---|---|
+| `spring` (required) | [SpringParams](#springparams) | |
+
+## SpringParams
+
+Parameters for a damped harmonic oscillator spring.
+
+| Field | Type | Description |
+|---|---|---|
+| `damping` | number | Damping coefficient (> 0, finite; 26 if absent). Default `26.0`. |
+| `mass` | number | Mass (> 0, finite; 1 if absent). Default `1.0`. |
+| `stiffness` | number | Spring stiffness (> 0, finite; 170 if absent). Default `170.0`. |
 
 ## Radius
 
@@ -389,6 +408,7 @@ The ISO files' encoder: [`Encoder`]'s fields, but `bit_depth` can be left out (i
 | `layout` | [Layout](#layout) (optional) | How its items with a `layout` are laid out: the scene is their root container, the size of the canvas (CSS block layout if absent). Only the fields for children apply. |
 | `name` | string (optional) | |
 | `transition` | [Transition](#transition) (optional) | How the program changes to this scene, in place of the setup's transition, unless a switch names its own (OBS's transition override). |
+| `transition_from` | map of [Transition](#transition) | Per-pair transition overrides: the transition used when switching to this scene from the named scene id, in place of `transition` and the setup's transition (unless the switch itself names one). |
 | `vertical` | [SceneLayout](#scenelayout) (optional) | Its arrangement on the setup's vertical canvas, in place of `layout` and `items`. Absent: the main picture fitted inside the vertical canvas and centred (letterboxed): items placed by `rect` are scaled and centred with it, items placed by `layout` are laid out again on the vertical canvas's size. |
 
 ## SceneLayout
@@ -407,11 +427,14 @@ Something drawn in a scene: a video source, a scene, content (text or an image m
 | Field | Type | Description |
 |---|---|---|
 | `align` | [Align](#align) | Where the picture sits in the rect when it doesn't fill it, and which part shows when it overflows (OBS's alignment in the bounding box). Centred by default. |
+| `animate_changes` | [AnimateChanges](#animatechanges) (optional) | Animates changes to the item's properties from their current on-screen values to the new ones (CSS's `transition`). |
 | `animations` | list of [Animation](#animation) | Keyframe sets it plays (CSS's `animation`), each on its clock: `[{ keyframes = "slide-in", duration_ms = 400 }]`. A later one wins over an earlier one on the same property. |
 | `blend` | [Blend](#blend) | How the item combines with what is drawn below it (OBS's blending modes): `normal` (the default), `additive`, `subtract`, `screen`, `multiply`, `lighten` or `darken`. Its children use their own. |
 | `children` | list of [SceneItem](#sceneitem) | Items drawn on top of this one, back to front, placed relative to its rect and moved, scaled, rotated and faded with it. |
 | `content` | [Content](#content) (optional) | Or text or an image the engine makes from these settings, without a source: `{ kind = "text", text = "Hi", size = 48 }` (the text source's settings; `data = "key"` shows a data key's value) or `{ kind = "image", path = "logo.png" }`. Give it an `id` to patch it. |
 | `crop` | [Crop](#crop) | Pixels cut from each edge of the source before it is scaled. |
+| `enter` | [Animation](#animation) (optional) | Keyframe animation played when the item appears (added or made visible); cannot be set together with `show_transition`. |
+| `exit` | [Animation](#animation) (optional) | Keyframe animation played when the item disappears (removed or hidden); leaves layout flow immediately and keeps drawing until it ends. Cannot be set together with `hide_transition`. |
 | `fit` | [Fit](#fit) | How the picture fills the rect. New API items use `none` (native size times transform scale). Omission in old files retains legacy stretch; explicitly chosen `stretch` is always saved. |
 | `hide_transition` | [ItemTransition](#itemtransition) (optional) | How it disappears when hidden (OBS's hide transition). |
 | `id` | string (optional) | Identifies the item for patches and transitions; its source's id if absent. Unique within its scene. |
@@ -430,6 +453,31 @@ Something drawn in a scene: a video source, a scene, content (text or an image m
 Where a picture sits in its item's rect.
 
 One of: `"center"`, `"top"`, `"bottom"`, `"left"`, `"right"`, `"top_left"`, `"top_right"`, `"bottom_left"`, `"bottom_right"`.
+
+## AnimateChanges
+
+Animates changes to an item's properties from their current on-screen values to the new ones (CSS's `transition`).
+
+| Field | Type | Description |
+|---|---|---|
+| `duration_ms` (required) | integer | How long each change takes, in milliseconds. |
+| `easing` | [Easing](#easing) | How motion speeds up and slows down (`ease_in_out` if absent). |
+| `properties` | list of [AnimatedProperty](#animatedproperty) | Which properties animate when they change; all of them if absent or empty (`layout`, `opacity`, `transform`, `background`, `border`, `radius`, `shadow`, `crop`). |
+
+## AnimatedProperty
+
+A property [`AnimateChanges`] can interpolate when an apply, data or layout change alters it.
+
+One of:
+
+- `"layout"`: The item's resolved rect (FLIP: layout never runs per frame).
+- `"opacity"`: The item's opacity.
+- `"transform"`: The item's `style.transform`.
+- `"background"`: The item's `style.background` colour.
+- `"border"`: The item's `style.border` width and colour.
+- `"radius"`: The item's `style.radius`.
+- `"shadow"`: The item's `style.shadow`.
+- `"crop"`: The item's `crop`.
 
 ## Animation
 
@@ -777,6 +825,7 @@ How the program changes from one scene to the next.
 | Field | Type | Description |
 |---|---|---|
 | `duration_ms` | integer | How long it takes, in milliseconds (300 if absent, at most 10 s). A cut ignores it, and a stinger lasts as long as its video. Default `300`. |
+| `freeze_before` | boolean | Freeze the outgoing scene on the exact tick the transition begins so it holds that still frame (or pose for `move`) while the incoming scene runs live underneath. Ignored on `cut`. |
 
 Plus one of these, chosen by its tag:
 
@@ -787,7 +836,8 @@ Plus one of these, chosen by its tag:
 - `kind = "fade_to_color"`: [FadeToColor](#fadetocolor) The current scene fades to a colour, then the colour fades to the next scene.
 - `kind = "luma_wipe"`: [LumaWipe](#lumawipe) The next scene appears in the order of a greyscale pattern's brightness, dark first.
 - `kind = "stinger"`: [Stinger](#stinger) A video plays over the switch, hiding it (OBS's Stinger).
-- `kind = "move"`: [Move](#move) Items in both scenes (the same id, showing the same thing) move, resize, turn and fade to their new place; the others fade out or in.
+- `kind = "move"`: [Move](#move) Items in both scenes (the same id, showing the same thing) move, resize, turn and fade to their new place; the others play their own enter/exit animation or fade out or in.
+- `kind = "keyframes"`: [KeyframesTransition](#keyframestransition) Keyframe sets played on the outgoing and incoming scenes' canvases.
 
 ## Swipe
 
@@ -870,6 +920,17 @@ One of:
 | Field | Type | Description |
 |---|---|---|
 | `easing` | [Easing](#easing) |  Default `"ease_in_out"`. |
+| `stagger_ms` | integer | Delay between successive items starting their motion, in milliseconds (0 if absent, at most 2000). Items cascade in deterministic draw order, clamped cleanly inside `duration_ms`. |
+
+## KeyframesTransition
+
+Keyframe sets played on the outgoing and incoming scenes' canvases.
+
+| Field | Type | Description |
+|---|---|---|
+| `easing` | [Easing](#easing) | How each stretch between stops speeds up and slows down unless a stop sets its own (`ease_in_out` if absent). |
+| `enter` | string (optional) | Keyframe set id played on the incoming scene's canvas (a setup or built-in keyframe set id). |
+| `exit` | string (optional) | Keyframe set id played on the outgoing scene's canvas (a setup or built-in keyframe set id). |
 
 ## Source
 

@@ -10,9 +10,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use isocast_protocol::api::{ResolvedItem, ResolvedRect, ResolvedScene};
-use isocast_protocol::{ItemTransition, Keyframes, Scene, SceneItem};
+use isocast_protocol::{
+    AnimateChanges, AnimatedProperty, ItemTransition, Keyframes, Scene, SceneItem,
+};
 
-use crate::animate::{Animations, MOVES, Touched};
+use crate::animate::{Animations, CompiledAnim, ItemSnapshot, MOVES, Touched};
 use crate::picture::Picture;
 use crate::render::{
     self, Affine, ClipRecord, LayerClip, LayerShadow, MARGIN, Mode, Placed, Record,
@@ -71,6 +73,13 @@ pub struct CompiledScenes {
     pub content_paths: Vec<(String, u32)>,
     /// Items' keyframe animations.
     pub(crate) animations: Animations,
+    /// Setup keyframe sets (for `keyframes` scene transitions and Move
+    /// enter/exit).
+    pub keyframes: Arc<[Keyframes]>,
+    /// `animate_changes` configs referenced by `Node::animate_changes`.
+    pub(crate) animate_changes: Vec<AnimateChanges>,
+    /// Compiled `enter` and `exit` animations referenced by `Node`.
+    pub(crate) item_anims: Vec<CompiledAnim>,
 }
 
 /// A picture content items show.
@@ -148,6 +157,14 @@ pub struct Node {
     pub moved: bool,
     /// Animations change its records (it is moved, or animates its style).
     pub touched: bool,
+    /// Target values for `animate_changes` and live composition.
+    pub(crate) snapshot: ItemSnapshot,
+    /// Index into `CompiledScenes::animate_changes`, if set.
+    pub animate_changes: Option<u32>,
+    /// Index into `CompiledScenes::item_anims` for `enter`, if set.
+    pub enter: Option<u32>,
+    /// Index into `CompiledScenes::item_anims` for `exit`, if set.
+    pub exit: Option<u32>,
 }
 
 /// One draw: an item's shadow, or the item itself (its picture, or its
@@ -197,6 +214,14 @@ impl CompiledScenes {
             .position(|source| &**source == id)
             .map(|index| index as u32)
     }
+
+    /// Look up a keyframe set by `id` in the setup's sets or built-ins.
+    pub fn keyframe_set(&self, id: &str) -> Option<&Keyframes> {
+        self.keyframes
+            .iter()
+            .find(|set| set.id == id)
+            .or_else(|| isocast_protocol::built_in_keyframes(id))
+    }
 }
 
 /// Compile `scenes` (laid out: every item has a rect) for a program on a
@@ -225,6 +250,9 @@ pub(crate) fn compile(
         contents: Vec::new(),
         content_paths: Vec::new(),
         animations: Animations::default(),
+        keyframes: keyframes.into(),
+        animate_changes: Vec::new(),
+        item_anims: Vec::new(),
     };
     let sets: HashMap<&str, &Keyframes> =
         keyframes.iter().map(|set| (set.id.as_str(), set)).collect();
@@ -496,18 +524,60 @@ impl Walk<'_, '_> {
             let node = self.out.nodes.len();
             let id = self.ids.id(path);
             let bounds = [rect.x as f32, rect.y as f32, width, height];
+            let snapshot = ItemSnapshot::of(item, bounds);
             let animated = self.out.animations.add(item, id, bounds, self.sets);
+            let enter = item
+                .enter
+                .as_ref()
+                .and_then(|anim| CompiledAnim::compile(anim, [width, height], self.sets))
+                .map(|compiled| {
+                    let idx = self.out.item_anims.len() as u32;
+                    self.out.item_anims.push(compiled);
+                    idx
+                });
+            let exit = item
+                .exit
+                .as_ref()
+                .and_then(|anim| CompiledAnim::compile(anim, [width, height], self.sets))
+                .map(|compiled| {
+                    let idx = self.out.item_anims.len() as u32;
+                    self.out.item_anims.push(compiled);
+                    idx
+                });
+            let animate_changes = item.animate_changes.as_ref().map(|cfg| {
+                let idx = self.out.animate_changes.len() as u32;
+                self.out.animate_changes.push(cfg.clone());
+                idx
+            });
             let props = animated.map_or(0, |index| self.out.animations.items[index as usize].props);
             let moved = parent.moved || props & MOVES != 0;
             let mut shadow_margin = placed.shadow_margin();
-            if let Some(index) = animated {
-                // Animated backgrounds and borders need a fill draw, and
-                // animated shadows a shadow draw as big as they get.
-                if self.out.animations.items[index as usize].fills() && placed.background.is_none()
+            let needs_fill = animated
+                .is_some_and(|index| self.out.animations.items[index as usize].fills())
+                || enter.is_some_and(|idx| self.out.item_anims[idx as usize].fills())
+                || exit.is_some_and(|idx| self.out.item_anims[idx as usize].fills())
+                || item.animate_changes.as_ref().is_some_and(|cfg| {
+                    cfg.includes(AnimatedProperty::Background)
+                        || cfg.includes(AnimatedProperty::Border)
+                });
+            if needs_fill && placed.background.is_none() {
+                placed.background = Some([0.0; 4]);
+            }
+            if let Some(index) = animated
+                && let Some(margin) = self.out.animations.shadow_margin(index as usize)
+            {
+                placed.shadow.get_or_insert(LayerShadow {
+                    offset: [0.0; 2],
+                    blur: 0.0,
+                    color: [0.0; 4],
+                });
+                shadow_margin = Some(margin.max(shadow_margin.unwrap_or(0.0)));
+            }
+            let base_values = snapshot.base_values();
+            for anim_idx in [enter, exit].into_iter().flatten() {
+                if let Some(margin) =
+                    self.out.item_anims[anim_idx as usize].shadow_margin(&base_values)
                 {
-                    placed.background = Some([0.0; 4]);
-                }
-                if let Some(margin) = self.out.animations.shadow_margin(index as usize) {
                     placed.shadow.get_or_insert(LayerShadow {
                         offset: [0.0; 2],
                         blur: 0.0,
@@ -515,6 +585,19 @@ impl Walk<'_, '_> {
                     });
                     shadow_margin = Some(margin.max(shadow_margin.unwrap_or(0.0)));
                 }
+            }
+            if item
+                .animate_changes
+                .as_ref()
+                .is_some_and(|cfg| cfg.includes(AnimatedProperty::Shadow))
+                && shadow_margin.is_none()
+            {
+                placed.shadow.get_or_insert(LayerShadow {
+                    offset: [0.0; 2],
+                    blur: 0.0,
+                    color: [0.0; 4],
+                });
+                shadow_margin = Some(2.0);
             }
             self.out.nodes.push(Node {
                 id,
@@ -532,6 +615,10 @@ impl Walk<'_, '_> {
                 animated: animated.map_or(0, |index| index + 1),
                 moved,
                 touched: moved || props != 0,
+                snapshot,
+                animate_changes,
+                enter,
+                exit,
             });
             let first_draw = self.out.draws.len() as u32;
             // An item without a size never draws (it has none until the

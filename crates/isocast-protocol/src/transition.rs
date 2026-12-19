@@ -18,6 +18,11 @@ pub struct Transition {
     /// cut ignores it, and a stinger lasts as long as its video.
     #[serde(default = "default_duration")]
     pub duration_ms: u32,
+    /// Freeze the outgoing scene on the exact tick the transition begins so
+    /// it holds that still frame (or pose for `move`) while the incoming
+    /// scene runs live underneath. Ignored on `cut`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub freeze_before: bool,
     /// Fields its kind doesn't have, kept for validation to report.
     #[serde(flatten)]
     #[schemars(skip)]
@@ -28,6 +33,9 @@ crate::fields::keep_unknown_fields!(Transition, kind, TransitionKind);
 
 /// The longest a transition may take.
 pub const MAX_TRANSITION_MS: u32 = 10_000;
+
+/// The longest per-item stagger on a `move` transition.
+pub const MAX_STAGGER_MS: u32 = 2_000;
 
 fn default_duration() -> u32 {
     300
@@ -49,6 +57,7 @@ impl Transition {
         Self {
             kind: TransitionKind::Fade,
             duration_ms: ms,
+            freeze_before: false,
             unknown: crate::UnknownFields::new(),
         }
     }
@@ -61,7 +70,7 @@ impl Transition {
             &self.unknown,
             &format!("a {} transition", self.kind.label()),
             self.kind.fields(),
-            &["kind", "duration_ms"],
+            &["kind", "duration_ms", "freeze_before"],
         );
     }
 
@@ -73,7 +82,23 @@ impl Transition {
         issues.0
     }
 
+    /// The problems with this transition, also validating keyframe set ids
+    /// against `keyframes` (and built-ins).
+    pub fn issues_with_keyframes(&self, path: &str, keyframes: &[&str]) -> Vec<crate::Issue> {
+        let mut issues = Issues::default();
+        self.check_with_keyframes(path, keyframes, &mut issues);
+        issues.0
+    }
+
     pub(crate) fn check(&self, path: &str, issues: &mut Issues) {
+        self.check_inner(path, None, issues);
+    }
+
+    pub(crate) fn check_with_keyframes(&self, path: &str, keyframes: &[&str], issues: &mut Issues) {
+        self.check_inner(path, Some(keyframes), issues);
+    }
+
+    fn check_inner(&self, path: &str, keyframes: Option<&[&str]>, issues: &mut Issues) {
         self.check_unknown(path, issues);
         let stinger = matches!(self.kind, TransitionKind::Stinger(_));
         if !stinger && self.duration_ms > MAX_TRANSITION_MS {
@@ -85,9 +110,17 @@ impl Transition {
         match &self.kind {
             TransitionKind::Cut | TransitionKind::Fade => {}
             TransitionKind::Swipe(Swipe { easing, .. })
-            | TransitionKind::Slide(Slide { easing, .. })
-            | TransitionKind::Move(Move { easing }) => {
+            | TransitionKind::Slide(Slide { easing, .. }) => {
                 easing.check(&format!("{path}.easing"), issues);
+            }
+            TransitionKind::Move(Move { easing, stagger_ms }) => {
+                easing.check(&format!("{path}.easing"), issues);
+                if *stagger_ms > MAX_STAGGER_MS {
+                    issues.add(
+                        format!("{path}.stagger_ms"),
+                        format!("{stagger_ms} ms is longer than {MAX_STAGGER_MS} ms"),
+                    );
+                }
             }
             TransitionKind::FadeToColor(fade) => {
                 if fade.color.rgba().is_none() {
@@ -132,6 +165,26 @@ impl Transition {
                     );
                 }
             }
+            TransitionKind::Keyframes(kf) => {
+                kf.easing.check(&format!("{path}.easing"), issues);
+                for (field, id) in [("exit", &kf.exit), ("enter", &kf.enter)] {
+                    if let Some(id) = id {
+                        if let Some(known) = keyframes {
+                            crate::animation::check_keyframe_id(
+                                format!("{path}.{field}"),
+                                id,
+                                known,
+                                issues,
+                            );
+                        } else if id.is_empty() {
+                            issues.add(
+                                format!("{path}.{field}"),
+                                "give a keyframe set id, or leave it out",
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -157,15 +210,43 @@ impl Transition {
 
 impl crate::Setup {
     /// Every transition the setup names, with its field path: the setup's,
-    /// then each scene's.
+    /// then each scene's `transition` and `transition_from` entries.
     pub fn transitions(&self) -> Vec<(String, &Transition)> {
-        let scenes = self.scenes.iter().enumerate().filter_map(|(i, scene)| {
-            let transition = scene.transition.as_ref()?;
-            Some((format!("scenes[{i}].transition"), transition))
-        });
-        std::iter::once(("transition".to_string(), &self.transition))
-            .chain(scenes)
-            .collect()
+        let mut out = vec![("transition".to_string(), &self.transition)];
+        for (i, scene) in self.scenes.iter().enumerate() {
+            if let Some(transition) = scene.transition.as_ref() {
+                out.push((format!("scenes[{i}].transition"), transition));
+            }
+            for (from, transition) in &scene.transition_from {
+                out.push((format!("scenes[{i}].transition_from.{from}"), transition));
+            }
+        }
+        out
+    }
+
+    /// Resolve the transition for a switch to `to` (from `from`, if any),
+    /// with optional switch-level override `explicit`.
+    /// Precedence: switch's own > `to.transition_from[from]` > `to.transition` > setup's.
+    pub fn resolve_transition(
+        &self,
+        from: Option<&str>,
+        to: &str,
+        explicit: Option<&Transition>,
+    ) -> Transition {
+        if let Some(transition) = explicit {
+            return transition.clone();
+        }
+        if let Some(scene) = self.scenes.iter().find(|s| s.id == to) {
+            if let Some(from) = from
+                && let Some(transition) = scene.transition_from.get(from)
+            {
+                return transition.clone();
+            }
+            if let Some(transition) = &scene.transition {
+                return transition.clone();
+            }
+        }
+        self.transition.clone()
     }
 }
 
@@ -199,9 +280,13 @@ pub enum TransitionKind {
     #[serde(rename = "stinger")]
     Stinger(Stinger),
     /// Items in both scenes (the same id, showing the same thing) move,
-    /// resize, turn and fade to their new place; the others fade out or in.
+    /// resize, turn and fade to their new place; the others play their own
+    /// enter/exit animation or fade out or in.
     #[serde(rename = "move")]
     Move(Move),
+    /// Keyframe sets played on the outgoing and incoming scenes' canvases.
+    #[serde(rename = "keyframes")]
+    Keyframes(KeyframesTransition),
 }
 
 impl TransitionKind {
@@ -215,6 +300,7 @@ impl TransitionKind {
         "luma_wipe",
         "stinger",
         "move",
+        "keyframes",
     ];
 
     /// Where `value`, a transition of the kind named `name`, is wrong in
@@ -228,6 +314,7 @@ impl TransitionKind {
             "luma_wipe" => from_value::<LumaWipe>(value).err(),
             "stinger" => from_value::<Stinger>(value).err(),
             "move" => from_value::<Move>(value).err(),
+            "keyframes" => from_value::<KeyframesTransition>(value).err(),
             _ => None,
         }
     }
@@ -246,6 +333,7 @@ impl TransitionKind {
                 names::<LumaWipe>(),
                 names::<Stinger>(),
                 names::<Move>(),
+                names::<KeyframesTransition>(),
             ]
         });
         let index = Self::NAMES.iter().position(|name| *name == self.label());
@@ -263,6 +351,7 @@ impl TransitionKind {
             Self::LumaWipe(_) => "luma_wipe",
             Self::Stinger(_) => "stinger",
             Self::Move(_) => "move",
+            Self::Keyframes(_) => "keyframes",
         }
     }
 }
@@ -342,8 +431,8 @@ pub enum Direction {
     Down,
 }
 
-/// How motion speeds up and slows down: one of four names, or CSS's
-/// `cubic-bezier()` and `steps()`.
+/// How motion speeds up and slows down: one of four names, CSS's
+/// `cubic-bezier()` and `steps()`, or a damped harmonic oscillator `spring`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(from = "EasingForm", into = "EasingForm")]
 pub enum Easing {
@@ -362,6 +451,32 @@ pub enum Easing {
     /// CSS's `steps(n, position)`: `n` equal steps, jumping where
     /// `position` says.
     Steps(u32, StepPosition),
+    /// Analytic damped harmonic oscillator (`m·x'' + c·x' + k·(x - target) = 0`):
+    /// `{ spring = { stiffness = 170, damping = 26, mass = 1 } }`.
+    Spring {
+        stiffness: f32,
+        damping: f32,
+        mass: f32,
+    },
+}
+
+/// Default spring stiffness (N/m).
+pub const DEFAULT_SPRING_STIFFNESS: f32 = 170.0;
+/// Default spring damping (N·s/m).
+pub const DEFAULT_SPRING_DAMPING: f32 = 26.0;
+/// Default spring mass (kg).
+pub const DEFAULT_SPRING_MASS: f32 = 1.0;
+
+fn default_spring_stiffness() -> f32 {
+    DEFAULT_SPRING_STIFFNESS
+}
+
+fn default_spring_damping() -> f32 {
+    DEFAULT_SPRING_DAMPING
+}
+
+fn default_spring_mass() -> f32 {
+    DEFAULT_SPRING_MASS
 }
 
 /// Where `steps` jumps (CSS's `jump-start`, `jump-end`, `jump-both` and
@@ -392,12 +507,14 @@ impl StepPosition {
 #[serde(
     untagged,
     expecting = "an easing: \"linear\", \"ease_in\", \"ease_out\", \"ease_in_out\", \
-                 { cubic_bezier = [x1, y1, x2, y2] } or { steps = n, position = \"end\" }"
+                 { cubic_bezier = [x1, y1, x2, y2] }, { steps = n, position = \"end\" } or \
+                 { spring = { stiffness = 170, damping = 26, mass = 1 } }"
 )]
 enum EasingForm {
     Named(EasingName),
     CubicBezier(CubicBezierForm),
     Steps(StepsForm),
+    Spring(SpringForm),
 }
 
 /// How motion speeds up and slows down over a transition.
@@ -435,6 +552,28 @@ struct StepsForm {
     position: StepPosition,
 }
 
+/// Parameters for a damped harmonic oscillator spring.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SpringParams {
+    /// Spring stiffness (> 0, finite; 170 if absent).
+    #[serde(default = "default_spring_stiffness")]
+    stiffness: f32,
+    /// Damping coefficient (> 0, finite; 26 if absent).
+    #[serde(default = "default_spring_damping")]
+    damping: f32,
+    /// Mass (> 0, finite; 1 if absent).
+    #[serde(default = "default_spring_mass")]
+    mass: f32,
+}
+
+/// Spring easing: `{ spring = { stiffness = 170, damping = 26, mass = 1 } }`.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SpringForm {
+    spring: SpringParams,
+}
+
 impl From<EasingForm> for Easing {
     fn from(form: EasingForm) -> Self {
         match form {
@@ -444,6 +583,11 @@ impl From<EasingForm> for Easing {
             EasingForm::Named(EasingName::EaseInOut) => Self::EaseInOut,
             EasingForm::CubicBezier(form) => Self::CubicBezier(form.cubic_bezier),
             EasingForm::Steps(form) => Self::Steps(form.steps, form.position),
+            EasingForm::Spring(form) => Self::Spring {
+                stiffness: form.spring.stiffness,
+                damping: form.spring.damping,
+                mass: form.spring.mass,
+            },
         }
     }
 }
@@ -459,14 +603,179 @@ impl From<Easing> for EasingForm {
                 Self::CubicBezier(CubicBezierForm { cubic_bezier })
             }
             Easing::Steps(steps, position) => Self::Steps(StepsForm { steps, position }),
+            Easing::Spring {
+                stiffness,
+                damping,
+                mass,
+            } => Self::Spring(SpringForm {
+                spring: SpringParams {
+                    stiffness,
+                    damping,
+                    mass,
+                },
+            }),
         }
     }
 }
 
+/// Exact analytic damped harmonic oscillator solution for
+/// `m·x'' + c·x' + k·(x - target) = 0` with initial conditions `(x0, v0)` at
+/// `t = 0`, returning `(value, velocity)` at `t_sec`. Handles underdamped,
+/// critically damped, and overdamped regimes with zero allocations.
+pub fn spring_eval(
+    stiffness: f32,
+    damping: f32,
+    mass: f32,
+    t_sec: f32,
+    x0: f32,
+    v0: f32,
+    target: f32,
+) -> (f32, f32) {
+    if !t_sec.is_finite() || t_sec <= 0.0 {
+        return (x0, v0);
+    }
+    let k = f64::from(stiffness);
+    let c = f64::from(damping);
+    let m = f64::from(mass);
+    if !k.is_finite() || !c.is_finite() || !m.is_finite() || k <= 0.0 || c <= 0.0 || m <= 0.0 {
+        return (target, 0.0);
+    }
+    let t = f64::from(t_sec);
+    let y0 = f64::from(x0) - f64::from(target);
+    let v0 = f64::from(v0);
+    let omega0 = (k / m).sqrt();
+    let zeta = c / (2.0 * (k * m).sqrt());
+    const CRIT_EPS: f64 = 1e-6;
+
+    let (y, dy) = if zeta < 1.0 - CRIT_EPS {
+        // Underdamped: y(t) = e^(-zeta*omega0*t) * (A*cos(wd*t) + B*sin(wd*t))
+        let decay_exp = -zeta * omega0 * t;
+        if decay_exp < -700.0 {
+            (0.0, 0.0)
+        } else {
+            let decay = decay_exp.exp();
+            let wd = omega0 * (1.0 - zeta * zeta).sqrt();
+            let a = y0;
+            let b = (v0 + zeta * omega0 * y0) / wd;
+            let (sin, cos) = (wd * t).sin_cos();
+            let y = decay * (a * cos + b * sin);
+            let dy =
+                decay * ((-zeta * omega0 * a + wd * b) * cos + (-zeta * omega0 * b - wd * a) * sin);
+            (y, dy)
+        }
+    } else if zeta <= 1.0 + CRIT_EPS {
+        // Critically damped: y(t) = e^(-omega0*t) * (A + B*t)
+        let decay_exp = -omega0 * t;
+        if decay_exp < -700.0 {
+            (0.0, 0.0)
+        } else {
+            let decay = decay_exp.exp();
+            let a = y0;
+            let b = v0 + omega0 * y0;
+            let poly = a + b * t;
+            let y = decay * poly;
+            let dy = decay * (b - omega0 * poly);
+            (y, dy)
+        }
+    } else {
+        // Overdamped: y(t) = C1*e^(r1*t) + C2*e^(r2*t), r2 < r1 < 0.
+        // Compute r1 via Vieta's identity (r1 * r2 = k / m) to avoid
+        // catastrophic cancellation when zeta is very large.
+        let s = omega0 * (zeta * zeta - 1.0).sqrt();
+        let r2 = -zeta * omega0 - s;
+        let r1 = (k / m) / r2;
+        let c1 = (v0 - r2 * y0) / (r1 - r2);
+        let c2 = y0 - c1;
+        let e1 = if r1 * t < -700.0 { 0.0 } else { (r1 * t).exp() };
+        let e2 = if r2 * t < -700.0 { 0.0 } else { (r2 * t).exp() };
+        let y = c1 * e1 + c2 * e2;
+        let dy = c1 * r1 * e1 + c2 * r2 * e2;
+        (y, dy)
+    };
+    ((f64::from(target) + y) as f32, dy as f32)
+}
+
+/// Whether a spring state `(x, v)` has settled within `(pos_tol, vel_tol)` of
+/// `target`. Uses the exact energy envelope `sqrt((x - target)^2 + (m/k)*v^2)`
+/// so an underdamped oscillator passing through `target` with high velocity is
+/// never falsely considered settled.
+#[allow(clippy::too_many_arguments)]
+pub fn spring_settled(
+    stiffness: f32,
+    damping: f32,
+    mass: f32,
+    x: f32,
+    v: f32,
+    target: f32,
+    pos_tol: f32,
+    vel_tol: f32,
+) -> bool {
+    let dx = f64::from(x) - f64::from(target);
+    let dv = f64::from(v);
+    let k = f64::from(stiffness);
+    let c = f64::from(damping);
+    let m = f64::from(mass);
+    if !k.is_finite()
+        || !c.is_finite()
+        || !m.is_finite()
+        || k <= 0.0
+        || c <= 0.0
+        || m <= 0.0
+        || !dx.is_finite()
+        || !dv.is_finite()
+    {
+        return true;
+    }
+    let max_excursion = (dx * dx + (m / k) * dv * dv).sqrt();
+    max_excursion <= f64::from(pos_tol) && dv.abs() <= f64::from(vel_tol)
+}
+
+/// Deterministic settling duration in seconds for a unit spring step
+/// (`0 -> 1`, `v0 = 0`) to stay within `1e-3` of `1.0`, capped at
+/// `MAX_TRANSITION_MS / 1000` (10 s).
+pub fn spring_settling_secs(stiffness: f32, damping: f32, mass: f32) -> f32 {
+    const TOL: f64 = 1e-3;
+    const MAX_SECS: f64 = MAX_TRANSITION_MS as f64 / 1000.0;
+    let k = f64::from(stiffness);
+    let c = f64::from(damping);
+    let m = f64::from(mass);
+    if !k.is_finite() || !c.is_finite() || !m.is_finite() || k <= 0.0 || c <= 0.0 || m <= 0.0 {
+        return 0.0;
+    }
+    let omega0 = (k / m).sqrt();
+    let zeta = c / (2.0 * (k * m).sqrt());
+    let secs = if zeta < 1.0 - 1e-6 {
+        // Envelope bound: (1 / sqrt(1 - zeta^2)) * e^(-zeta * omega0 * t) <= TOL
+        let amp = 1.0 / (1.0 - zeta * zeta).sqrt();
+        (amp / TOL).ln() / (zeta * omega0)
+    } else if zeta <= 1.0 + 1e-6 {
+        // (1 + u) * e^(-u) <= TOL -> solve u by Newton iterations from u = 10.
+        let mut u = 10.0f64;
+        for _ in 0..8 {
+            let f = (1.0 + u) * (-u).exp() - TOL;
+            let df = -u * (-u).exp();
+            if df.abs() < 1e-18 {
+                break;
+            }
+            u -= f / df;
+        }
+        u / omega0
+    } else {
+        // Slower root dominates: C1 * e^(r1 * t) <= TOL.
+        // Vieta's identity keeps r1 accurate at arbitrarily large damping.
+        let s = omega0 * (zeta * zeta - 1.0).sqrt();
+        let r2 = -zeta * omega0 - s;
+        let r1 = (k / m) / r2;
+        let c1 = (-r2 / (r1 - r2)).abs().max(1.0);
+        (c1 / TOL).ln() / (-r1)
+    };
+    secs.clamp(1e-3, MAX_SECS) as f32
+}
+
 impl Easing {
     /// How far motion has got when `t` (0 to 1) of the time has passed. The
-    /// four names keep their cubic formulas; a cubic Bézier may overshoot
-    /// 0 and 1.
+    /// four names keep their cubic formulas; a cubic Bézier or underdamped
+    /// spring may overshoot 0 and 1.
     pub fn apply(self, t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0);
         match self {
@@ -477,11 +786,50 @@ impl Easing {
             Self::EaseInOut => 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0,
             Self::CubicBezier([x1, y1, x2, y2]) => cubic_bezier(x1, y1, x2, y2, t),
             Self::Steps(steps, position) => stepped(steps, position, t),
+            Self::Spring {
+                stiffness,
+                damping,
+                mass,
+            } => {
+                if t <= 0.0 {
+                    0.0
+                } else if t >= 1.0 {
+                    1.0
+                } else {
+                    let duration = spring_settling_secs(stiffness, damping, mass);
+                    spring_eval(stiffness, damping, mass, t * duration, 0.0, 0.0, 1.0).0
+                }
+            }
+        }
+    }
+
+    /// Instantaneous rate `d(apply(t))/dt` with respect to normalized time
+    /// `t` in `[0, 1]` (used to carry continuous velocity into retargeted
+    /// springs).
+    pub fn derivative(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => 1.0,
+            Self::EaseIn => 3.0 * t * t,
+            Self::EaseOut => 3.0 * (1.0 - t) * (1.0 - t),
+            Self::EaseInOut if t < 0.5 => 12.0 * t * t,
+            Self::EaseInOut => 12.0 * (1.0 - t) * (1.0 - t),
+            Self::CubicBezier([x1, y1, x2, y2]) => cubic_bezier_slope(x1, y1, x2, y2, t),
+            Self::Steps(_, _) => 0.0,
+            Self::Spring {
+                stiffness,
+                damping,
+                mass,
+            } => {
+                let duration = spring_settling_secs(stiffness, damping, mass);
+                let (_, v) = spring_eval(stiffness, damping, mass, t * duration, 0.0, 0.0, 1.0);
+                v * duration
+            }
         }
     }
 
     /// Report what is wrong with it at `path`: control points' times
-    /// outside 0 to 1, too few steps.
+    /// outside 0 to 1, too few steps, or non-positive/non-finite spring params.
     pub(crate) fn check(&self, path: &str, issues: &mut Issues) {
         match *self {
             Self::CubicBezier(points) => {
@@ -510,6 +858,30 @@ impl Easing {
                             StepPosition::None => "give at least 2 steps with position \"none\"",
                             _ => "give at least 1 step",
                         },
+                    );
+                }
+            }
+            Self::Spring {
+                stiffness,
+                damping,
+                mass,
+            } => {
+                if !stiffness.is_finite() || stiffness <= 0.0 {
+                    issues.add(
+                        format!("{path}.spring.stiffness"),
+                        "stiffness must be a positive finite number",
+                    );
+                }
+                if !damping.is_finite() || damping <= 0.0 {
+                    issues.add(
+                        format!("{path}.spring.damping"),
+                        "damping must be a positive finite number so the spring settles",
+                    );
+                }
+                if !mass.is_finite() || mass <= 0.0 {
+                    issues.add(
+                        format!("{path}.spring.mass"),
+                        "mass must be a positive finite number",
                     );
                 }
             }
@@ -563,6 +935,17 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
         s = (low + high) / 2.0;
     }
     curve_y(s) as f32
+}
+
+/// Slope `dy/dx` of CSS's `cubic-bezier(x1, y1, x2, y2)` at `t` (0 to 1).
+fn cubic_bezier_slope(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    const H: f32 = 1e-3;
+    let a = (t - H).max(0.0);
+    let b = (t + H).min(1.0);
+    if (b - a).abs() < 1e-6 {
+        return 0.0;
+    }
+    (cubic_bezier(x1, y1, x2, y2, b) - cubic_bezier(x1, y1, x2, y2, a)) / (b - a)
 }
 
 /// CSS's `steps(steps, position)` at time `t` (0 to 1).
@@ -727,9 +1110,35 @@ pub enum MatteLayout {
     Stacked,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Move {
     #[serde(default)]
+    pub easing: Easing,
+    /// Delay between successive items starting their motion, in
+    /// milliseconds (0 if absent, at most 2000). Items cascade in
+    /// deterministic draw order, clamped cleanly inside `duration_ms`.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub stagger_ms: u32,
+}
+
+/// Keyframe sets played on the outgoing and incoming scenes' canvases.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct KeyframesTransition {
+    /// Keyframe set id played on the outgoing scene's canvas (a setup or
+    /// built-in keyframe set id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
+    /// Keyframe set id played on the incoming scene's canvas (a setup or
+    /// built-in keyframe set id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter: Option<String>,
+    /// How each stretch between stops speeds up and slows down unless a
+    /// stop sets its own (`ease_in_out` if absent).
+    #[serde(default, skip_serializing_if = "is_ease_in_out")]
     pub easing: Easing,
 }
 
@@ -898,5 +1307,196 @@ mod tests {
         Easing::Steps(1, StepPosition::None).check("f", &mut issues);
         let paths: Vec<&str> = issues.0.iter().map(|issue| issue.path.as_str()).collect();
         assert_eq!(paths, ["e.cubic_bezier", "f.steps"]);
+    }
+    #[test]
+    fn keyframes_transition_validates_setup_and_builtin_ids() {
+        let t: Transition = toml::from_str(
+            r#"kind = "keyframes"
+               exit = "slide-out-left"
+               enter = "custom-in"
+               duration_ms = 600"#,
+        )
+        .unwrap();
+        assert_eq!(t.kind.label(), "keyframes");
+        assert!(t.issues_with_keyframes("t", &["custom-in"]).is_empty());
+        let bad = t.issues_with_keyframes("t", &[]);
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert_eq!(bad[0].path, "t.enter");
+        assert!(bad[0].message.contains("fade-in"), "{bad:?}");
+
+        let bad_exit: Transition = toml::from_str(
+            r#"kind = "keyframes"
+               exit = "no-such"
+               duration_ms = 500"#,
+        )
+        .unwrap();
+        let issues = bad_exit.issues_with_keyframes("t", &["my-set"]);
+        assert_eq!(issues[0].path, "t.exit");
+        assert!(issues[0].message.contains("my-set"), "{issues:?}");
+    }
+    #[test]
+    fn spring_analytic_accuracy_across_all_regimes_and_validation() {
+        // Underdamped: k=100, c=4, m=1 => omega0=10, zeta=0.2, wd=sqrt(96).
+        let (k, c, m) = (100.0, 4.0, 1.0);
+        assert_eq!(spring_eval(k, c, m, 0.0, 0.0, 0.0, 1.0), (0.0, 0.0));
+        let wd = 10.0f64 * (1.0 - 0.04f64).sqrt();
+        let t_peak = (std::f64::consts::PI / wd) as f32;
+        let (x_peak, v_peak) = spring_eval(k, c, m, t_peak, 0.0, 0.0, 1.0);
+        let want_peak = 1.0 + (-2.0 * f64::from(t_peak)).exp() as f32;
+        assert!(
+            (x_peak - want_peak).abs() < 1e-4,
+            "x_peak={x_peak} want={want_peak}"
+        );
+        assert!(
+            x_peak > 1.5,
+            "underdamped spring should overshoot: {x_peak}"
+        );
+        assert!(v_peak.abs() < 1e-3, "peak velocity should be ~0: {v_peak}");
+
+        // Energy settling check: at first zero-crossing x == 1.0, velocity is high
+        // so spring_settled MUST be false!
+        let t_cross = (0.5 * std::f64::consts::PI / wd) as f32;
+        let (x_cross, v_cross) = spring_eval(k, c, m, t_cross, 0.0, 0.0, 1.0);
+        assert!(!spring_settled(k, c, m, x_cross, v_cross, 1.0, 1e-3, 1e-2));
+        // After settling duration, it is settled within tolerance.
+        let settle = spring_settling_secs(k, c, m);
+        let (x_end, v_end) = spring_eval(k, c, m, settle, 0.0, 0.0, 1.0);
+        assert!((x_end - 1.0).abs() <= 2e-3, "x_end={x_end} at {settle}s");
+        assert!(v_end.abs() <= 2e-2, "v_end={v_end} at {settle}s");
+
+        // Critically damped: k=100, c=20, m=1 => x(t) = 1 - (1 + 10t)e^(-10t), v(t) = 100t e^(-10t).
+        let (xc, vc) = spring_eval(100.0, 20.0, 1.0, 0.1, 0.0, 0.0, 1.0);
+        let want_xc = (1.0 - 2.0 * (-1.0f64).exp()) as f32;
+        let want_vc = (10.0 * (-1.0f64).exp()) as f32;
+        assert!((xc - want_xc).abs() < 1e-5, "xc={xc} want={want_xc}");
+        assert!((vc - want_vc).abs() < 1e-4, "vc={vc} want={want_vc}");
+        // Critically damped never overshoots from rest.
+        for i in 0..=100 {
+            let t = i as f32 * 0.01;
+            let (x, _) = spring_eval(100.0, 20.0, 1.0, t, 0.0, 0.0, 1.0);
+            assert!(x <= 1.0 + 1e-6, "critically damped overshot at {t}: {x}");
+        }
+
+        // Overdamped: k=100, c=25, m=1 => r1=-5, r2=-20,
+        // x(t) = 1 - (4/3)e^(-5t) + (1/3)e^(-20t), v(t) = (20/3)(e^(-5t) - e^(-20t)).
+        let (xo, vo) = spring_eval(100.0, 25.0, 1.0, 0.2, 0.0, 0.0, 1.0);
+        let want_xo = (1.0 - (4.0 / 3.0) * (-1.0f64).exp() + (1.0 / 3.0) * (-4.0f64).exp()) as f32;
+        let want_vo = ((20.0 / 3.0) * ((-1.0f64).exp() - (-4.0f64).exp())) as f32;
+        assert!((xo - want_xo).abs() < 1e-5, "xo={xo} want={want_xo}");
+        assert!((vo - want_vo).abs() < 1e-4, "vo={vo} want={want_vo}");
+
+        // Non-zero initial velocity v0 = -50: verify ODE residual m*a + c*v + k*(x - target) ~ 0
+        // and analytic velocity matches central finite difference across all 3 regimes.
+        for (stiffness, damping, mass) in [
+            (180.0, 12.0, 1.0),
+            (180.0, 26.832815, 1.0),
+            (180.0, 40.0, 1.0),
+        ] {
+            let t = 0.15f32;
+            let h = 1e-4f32;
+            let (x_m, v_m) = spring_eval(stiffness, damping, mass, t - h, 10.0, -50.0, 100.0);
+            let (x_0, v_0) = spring_eval(stiffness, damping, mass, t, 10.0, -50.0, 100.0);
+            let (x_p, v_p) = spring_eval(stiffness, damping, mass, t + h, 10.0, -50.0, 100.0);
+            let fd_v = (x_p - x_m) / (2.0 * h);
+            let fd_a = (v_p - v_m) / (2.0 * h);
+            assert!((v_0 - fd_v).abs() < 0.05, "v mismatch: {v_0} vs {fd_v}");
+            let residual = mass * fd_a + damping * v_0 + stiffness * (x_0 - 100.0);
+            assert!(residual.abs() < 1.0, "ODE residual={residual}");
+        }
+
+        // Easing::apply endpoints + serialization round-trip.
+        let spring: Easing = toml::from_str("spring = { stiffness = 170, damping = 26 }").unwrap();
+        assert_eq!(
+            spring,
+            Easing::Spring {
+                stiffness: 170.0,
+                damping: 26.0,
+                mass: 1.0,
+            }
+        );
+        assert_eq!(spring.apply(0.0), 0.0);
+        assert_eq!(spring.apply(1.0), 1.0);
+
+        // Invalid spring parameters rejected with exact field paths.
+        let mut issues = Issues::default();
+        Easing::Spring {
+            stiffness: 0.0,
+            damping: -1.0,
+            mass: f32::NAN,
+        }
+        .check("e", &mut issues);
+        let paths: Vec<&str> = issues.0.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["e.spring.stiffness", "e.spring.damping", "e.spring.mass"]
+        );
+
+        // Non-finite and non-positive spring params never produce NaN or hang unsettled.
+        for (k, c, m) in [
+            (f32::NAN, 26.0, 1.0),
+            (170.0, f32::NAN, 1.0),
+            (170.0, f32::INFINITY, 1.0),
+            (f32::INFINITY, 26.0, 1.0),
+            (170.0, 26.0, f32::NEG_INFINITY),
+            (-10.0, 0.0, -1.0),
+        ] {
+            let (x, v) = spring_eval(k, c, m, 0.25, 0.0, 0.0, 1.0);
+            assert!(x.is_finite() && v.is_finite(), "({k},{c},{m}) -> ({x},{v})");
+            assert!(
+                spring_settled(k, c, m, x, v, 1.0, 1e-3, 1e-2),
+                "invalid spring ({k},{c},{m}) must settle immediately"
+            );
+            assert_eq!(spring_settling_secs(k, c, m), 0.0);
+            let e = Easing::Spring {
+                stiffness: k,
+                damping: c,
+                mass: m,
+            };
+            assert!(e.apply(0.5).is_finite());
+            assert!(e.derivative(0.5).is_finite());
+            let mut bad = Issues::default();
+            e.check("s", &mut bad);
+            assert!(!bad.0.is_empty(), "({k},{c},{m}) must fail validation");
+        }
+
+        // Extreme overdamping stays finite and monotonic without root cancellation.
+        let (x_ext, v_ext) = spring_eval(1.0, 1e6, 1.0, 1.0, 0.0, 0.0, 100.0);
+        assert!(x_ext.is_finite() && v_ext.is_finite() && (0.0..=100.0).contains(&x_ext));
+        assert!(spring_settling_secs(1.0, 1e6, 1.0).is_finite());
+    }
+
+    #[test]
+    fn move_stagger_and_freeze_before_round_trip_and_validate() {
+        let tr: Transition = toml::from_str(
+            r#"kind = "move"
+               duration_ms = 600
+               stagger_ms = 50
+               freeze_before = true"#,
+        )
+        .unwrap();
+        assert!(tr.freeze_before);
+        assert!(tr.issues("t").is_empty(), "{:?}", tr.issues("t"));
+        let json = serde_json::to_string(&tr).unwrap();
+        assert!(json.contains("\"freeze_before\":true"), "{json}");
+        assert!(json.contains("\"stagger_ms\":50"), "{json}");
+
+        // Default transition omits freeze_before.
+        let fade = Transition::fade(300);
+        assert!(
+            !serde_json::to_string(&fade)
+                .unwrap()
+                .contains("freeze_before")
+        );
+
+        // Stagger above 2000 ms is rejected with field path.
+        let bad: Transition = toml::from_str(
+            r#"kind = "move"
+               duration_ms = 600
+               stagger_ms = 2500"#,
+        )
+        .unwrap();
+        let issues = bad.issues("t");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].path, "t.stagger_ms");
     }
 }

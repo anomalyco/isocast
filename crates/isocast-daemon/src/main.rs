@@ -3192,16 +3192,11 @@ impl Daemon {
         swap: bool,
     ) -> Result<Switched, RpcError> {
         let setup = independent_canvas(&state, canvas, "switch scenes on")?;
-        // The switch's own transition, else the scene's, else the setup's.
-        let transition = transition.unwrap_or_else(|| {
-            setup
-                .scenes
-                .iter()
-                .find(|s| s.id == scene)
-                .and_then(|scene| scene.transition.clone())
-                .unwrap_or_else(|| setup.transition.clone())
-        });
-        let issues = transition.issues("transition");
+        // What was on air, for `transition_from` and a take's swap.
+        let was = canvas_scene(&state, canvas);
+        let transition = setup.resolve_transition(was.as_deref(), &scene, transition.as_ref());
+        let keyframes: Vec<&str> = setup.keyframes.iter().map(|k| k.id.as_str()).collect();
+        let issues = transition.issues_with_keyframes("transition", &keyframes);
         if !issues.is_empty() {
             let issues: Vec<String> = issues
                 .iter()
@@ -3209,14 +3204,12 @@ impl Daemon {
                 .collect();
             return Err(failed(anyhow::anyhow!("{}", issues.join("; "))));
         }
-        // What was on air, for a take's swap.
         let mut transition = transition;
         if let Some(control) = state.control() {
             control
                 .prepare(&mut transition)
                 .map_err(|err| failed(anyhow::anyhow!("{err}")))?;
         }
-        let was = canvas_scene(&state, canvas);
         let placed = match &state.engine {
             Some(engine) => engine
                 .switch_canvas_scene(canvas, now(), scene.clone(), transition.clone())
@@ -3399,17 +3392,16 @@ impl Daemon {
         transition: Option<Transition>,
         swap: bool,
     ) -> Result<Switched, RpcError> {
-        // The switch's own transition, else the scene's, else the setup's.
         let setup = state.setup.as_ref();
-        let transition = transition.unwrap_or_else(|| {
-            setup.map_or_else(Transition::default, |setup| {
-                let scene = setup.scenes.iter().find(|s| s.id == scene);
-                scene
-                    .and_then(|scene| scene.transition.clone())
-                    .unwrap_or_else(|| setup.transition.clone())
-            })
-        });
-        let issues = transition.issues("transition");
+        let from = state.scene.as_deref();
+        let transition = match setup {
+            Some(setup) => setup.resolve_transition(from, &scene, transition.as_ref()),
+            None => transition.unwrap_or_default(),
+        };
+        let keyframes: Vec<&str> = setup
+            .map(|setup| setup.keyframes.iter().map(|k| k.id.as_str()).collect())
+            .unwrap_or_default();
+        let issues = transition.issues_with_keyframes("transition", &keyframes);
         if !issues.is_empty() {
             let issues: Vec<String> = issues
                 .iter()

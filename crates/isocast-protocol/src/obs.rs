@@ -1848,6 +1848,7 @@ impl<'a, 'v> Importer<'a, 'v> {
                 layout: None,
                 items: Vec::new(),
                 transition: None,
+                transition_from: Default::default(),
                 vertical: None,
                 canvases: Default::default(),
             });
@@ -3312,6 +3313,9 @@ impl<'a, 'v> Importer<'a, 'v> {
                 show_transition: self.item_transition(&label, item, "show_transition"),
                 hide_transition: self.item_transition(&label, item, "hide_transition"),
                 animations: Vec::new(),
+                animate_changes: None,
+                enter: None,
+                exit: None,
                 locked: flag(item, "locked").unwrap_or(false),
                 // Bounds are already worked into the rect and crop.
                 fit: Fit::Stretch,
