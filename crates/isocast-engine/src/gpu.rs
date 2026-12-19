@@ -899,7 +899,7 @@ impl<F: Clone + Send + 'static> PendingFrame<F> {
 
 /// Run a wgpu future to completion; on native back ends they are ready at
 /// once.
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
     let mut context = TaskContext::from_waker(Waker::noop());
     loop {

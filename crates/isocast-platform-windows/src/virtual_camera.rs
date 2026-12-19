@@ -1,4 +1,4 @@
-//! A latest-picture publisher, not a registered Windows camera. Each local
+//! The optional DirectShow component and its latest-picture publisher. Each local
 //! reader owns at most one in-flight CPU picture. Neither pipe I/O nor a
 //! downstream DXGI lease runs on the program/recording path.
 use std::io::{self, Write};
@@ -21,6 +21,76 @@ const READERS: usize = 4;
 const IDLE: Duration = Duration::from_millis(200);
 const WRITE_LIMIT: Duration = Duration::from_millis(500);
 
+/// The native half shares registration with the DLL. Only Install and
+/// Remove write anything; neither loads a DLL or starts a process.
+#[repr(i32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ComponentAction {
+    Inspect,
+    Start,
+    Install,
+    Remove,
+}
+
+pub struct Component {
+    pub unavailable: Option<&'static str>,
+    pub installable: bool,
+    pub removable: bool,
+}
+
+unsafe extern "C" {
+    fn isocast_camera_component(action: i32, removable: *mut bool) -> i32;
+}
+
+pub fn component(action: ComponentAction) -> Component {
+    use isocast_protocol::api::{default_socket_path, socket_path};
+    let mut removable = false;
+    // A DirectShow host runs in the interactive user's session and discovers
+    // the default engine. An isolated engine must never change that user's camera.
+    let result = if socket_path() != default_socket_path() {
+        9
+    } else if !matches!(session_id(std::process::id()), Ok(1..)) {
+        10
+    } else {
+        // SAFETY: native/virtual_camera.cpp takes a fixed action and writes
+        // one bool during the call. No paths or handles cross this boundary.
+        unsafe { isocast_camera_component(action as i32, &mut removable) }
+    };
+    Component {
+        unavailable: match result {
+            0 => None,
+            1 => Some(
+                "Isocast Camera is not installed. Install it on the Windows engine for DirectShow apps.",
+            ),
+            2 => {
+                Some("Isocast Camera registration is incomplete. Repair it on the Windows engine.")
+            }
+            3 => Some(
+                "This build lacks the signed 32-bit and 64-bit Isocast Camera components required for DirectShow.",
+            ),
+            4 => Some(
+                "Windows could not verify that both camera DLLs and the engine are signed by the same publisher. Reinstall the signed camera package.",
+            ),
+            5 => Some(
+                "Another installation owns the Isocast Camera registration. Remove the camera from that installation first.",
+            ),
+            6 => Some("Windows could not read the Isocast Camera registration for this user."),
+            7 => Some(
+                "Isocast Camera requires x64 Windows and matching 32-bit and 64-bit DirectShow components.",
+            ),
+            8 => Some(
+                "Windows could not update both camera registrations. Close camera apps and retry the operation.",
+            ),
+            9 => Some(
+                "DirectShow apps use the default Isocast engine. Switch to that engine to use the camera.",
+            ),
+            _ => Some("Run Isocast in the same Windows desktop session as the camera app."),
+        },
+        installable: matches!(result, 0..=2),
+        removable,
+    }
+}
+
 #[derive(Clone)]
 struct Picture {
     sequence: u64,
@@ -42,8 +112,15 @@ struct Publisher {
     platform: crate::WindowsPlatform,
     converter: Option<Converter>,
     staging: Option<((u32, u32), ID3D11Texture2D)>,
-    destination: String,
     listener: Option<JoinHandle<Result<()>>>,
+}
+
+/// The local diagnostic reader needs the logical endpoint. It includes the
+/// user's profile path and must never be part of a broadcast or normal reply.
+pub fn publisher_endpoint() -> Result<(std::path::PathBuf, u32)> {
+    let session = session_id(std::process::id())?;
+    let path = isocast_vcam_wire::destination(&isocast_protocol::api::socket_path(), session);
+    Ok((path, session))
 }
 
 pub(crate) fn open(
@@ -61,8 +138,7 @@ pub(crate) fn open(
         PixelFormat::Bgra8,
         8,
     )?;
-    let session = session_id(std::process::id())?;
-    let path = isocast_vcam_wire::destination(&isocast_protocol::api::socket_path(), session);
+    let (path, session) = publisher_endpoint()?;
     let listener =
         LocalListener::bind(&path).context("virtual_camera: bind owner-only publisher pipe")?;
     let feed = Arc::new(Feed {
@@ -79,7 +155,6 @@ pub(crate) fn open(
         platform: platform.clone(),
         converter: Some(converter),
         staging: None,
-        destination: path.display().to_string(),
         feed,
         listener: Some(worker),
     }))
@@ -257,10 +332,10 @@ impl CameraSink<Frame> for Publisher {
         self.publish(None)
     }
     fn transport(&self) -> &'static str {
-        "windows-pipe-nv12"
+        "windows-directshow"
     }
     fn destination(&self) -> Option<&str> {
-        Some(&self.destination)
+        Some("Isocast Camera (DirectShow)")
     }
     fn close(&mut self) -> Result<()> {
         self.feed.stopped.store(true, Ordering::Release);

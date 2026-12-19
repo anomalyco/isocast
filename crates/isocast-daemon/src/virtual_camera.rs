@@ -1,5 +1,7 @@
 use super::*;
 use isocast_engine::record::{OnCameraChange, VirtualCamera};
+#[cfg(windows)]
+use isocast_platform_windows::virtual_camera::{ComponentAction, component};
 use isocast_protocol::virtual_camera::{
     VirtualCameraRemoval, VirtualCameraState, VirtualCameraStatus,
 };
@@ -8,6 +10,29 @@ fn refused(message: String) -> RpcError {
     RpcError {
         code: RpcError::WRONG_STATE,
         message,
+    }
+}
+
+// Serialize the readiness check through worker admission with maintenance.
+// Neither the shared state lock nor the frame worker waits for Windows trust.
+#[cfg(windows)]
+fn windows_camera_gate() -> Result<parking_lot::MutexGuard<'static, ()>, RpcError> {
+    static GATE: Mutex<()> = Mutex::new(());
+    GATE.try_lock()
+        .ok_or_else(|| refused("A virtual camera operation is already in progress.".into()))
+}
+
+#[cfg(all(windows, feature = "vcam-diagnostics"))]
+fn describe_probe(status: &mut VirtualCameraStatus, local_start: bool) {
+    status.transport = "windows-pipe-nv12".into();
+    status.destination = None;
+    // Only the local diagnostic Start reply feeds the qualification reader.
+    // Status, reports and events never carry the user's logical socket path.
+    if local_start
+        && status.state == VirtualCameraState::Running
+        && let Ok((path, _)) = isocast_platform_windows::virtual_camera::publisher_endpoint()
+    {
+        status.destination = Some(path.display().to_string());
     }
 }
 
@@ -80,7 +105,14 @@ impl CameraOutput {
 
 fn unavailable() -> Option<String> {
     #[cfg(windows)]
-    return Some("Virtual camera not available on Windows yet".into());
+    {
+        if cfg!(feature = "vcam-diagnostics") {
+            return Some("This diagnostic engine only publishes a local test pipe. Use the signed DirectShow camera package.".into());
+        }
+        component(ComponentAction::Start)
+            .unavailable
+            .map(str::to_owned)
+    }
     #[cfg(target_os = "linux")]
     return isocast_platform_linux::virtual_camera_unavailable();
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -94,13 +126,35 @@ fn live_gpu_client_names_a_stopping_virtual_camera() {
     assert_eq!(state.live_gpu_client(), Some("stop the virtual camera"));
 }
 
-/// Discovery may access sysfs; never call under the daemon state lock.
+/// Discovery may access sysfs, the registry and signed files. Never call
+/// under the daemon state lock or from the frame worker.
 pub(super) fn availability(status: &mut VirtualCameraStatus) {
+    #[cfg(all(windows, feature = "vcam-diagnostics"))]
+    describe_probe(status, false);
     if matches!(
         status.state,
         VirtualCameraState::Stopped | VirtualCameraState::Failed
     ) {
-        status.unavailable_reason = unavailable();
+        #[cfg(all(windows, not(feature = "vcam-diagnostics")))]
+        {
+            let camera = component(ComponentAction::Inspect);
+            status.transport = if camera.unavailable.is_none() {
+                "windows-directshow"
+            } else if camera.installable {
+                "unavailable"
+            } else {
+                "unsupported"
+            }
+            .into();
+            status.destination = None;
+            status.unavailable_reason = camera.unavailable.map(str::to_owned);
+            status.installable = camera.installable;
+            status.removable = camera.removable;
+        }
+        #[cfg(any(not(windows), feature = "vcam-diagnostics"))]
+        {
+            status.unavailable_reason = unavailable();
+        }
         status.governor_fps = None;
     }
 }
@@ -121,10 +175,11 @@ fn removable() -> bool {
 }
 
 impl Daemon {
-    /// Announce the camera's state; every status says whether it is
-    /// removable (the engine worker's own statuses don't know).
+    /// Broadcast worker changes without probing the Windows component.
     fn publish_camera(&self, mut camera: VirtualCameraStatus) {
-        camera.removable = removable();
+        camera.removable |= removable();
+        #[cfg(all(windows, feature = "vcam-diagnostics"))]
+        describe_probe(&mut camera, false);
         self.publish(Event::VirtualCamera { camera });
     }
 
@@ -137,9 +192,9 @@ impl Daemon {
     }
 
     pub(super) fn virtual_camera_start(self: &Arc<Self>) -> Result<VirtualCameraStatus, RpcError> {
-        // Windows has a publisher, not a registered camera. Keep readiness
-        // (including the UI) unchanged. Only local diagnostic builds may
-        // start the publisher to exercise it with the pipe reader.
+        #[cfg(windows)]
+        let _component = windows_camera_gate()?;
+        // Only a local diagnostic build may exercise the publisher alone.
         let publisher_probe = cfg!(all(windows, feature = "vcam-diagnostics"))
             && crate::callers::current().is_local();
         if !publisher_probe && let Some(reason) = unavailable() {
@@ -157,6 +212,8 @@ impl Daemon {
         let tag = |result: Result<VirtualCameraStatus, RpcError>| {
             result.map(|mut status| {
                 status.removable = removable();
+                #[cfg(all(windows, feature = "vcam-diagnostics"))]
+                describe_probe(&mut status, publisher_probe);
                 status
             })
         };
@@ -296,15 +353,81 @@ impl Daemon {
         }
     }
 
+    pub(super) fn virtual_camera_install(&self) -> Result<VirtualCameraStatus, RpcError> {
+        #[cfg(windows)]
+        {
+            self.change_windows_camera(ComponentAction::Install)
+        }
+        #[cfg(not(windows))]
+        Err(refused(
+            "virtual_camera_install is for the Windows DirectShow camera.".into(),
+        ))
+    }
+
+    #[cfg(windows)]
+    fn change_windows_camera(
+        &self,
+        action: ComponentAction,
+    ) -> Result<VirtualCameraStatus, RpcError> {
+        let _component = windows_camera_gate()?;
+        let _gate = self.starting.read_recursive();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(refused("The engine is shutting down.".into()));
+        }
+        if cfg!(feature = "vcam-diagnostics") {
+            return Err(refused(
+                "A diagnostic engine cannot change camera registration.".into(),
+            ));
+        }
+        {
+            let state = self.state.read();
+            if state.camera.active() || state.camera.running.as_ref().is_some_and(|c| !c.finished())
+            {
+                return Err(refused(
+                    "Stop the virtual camera before changing its registration.".into(),
+                ));
+            }
+        }
+        let result = component(action);
+        if result.unavailable.is_none() {
+            let retired = {
+                let mut state = self.state.lock();
+                state.camera.last = VirtualCameraStatus::default();
+                state.camera.running.take()
+            };
+            drop(retired);
+        }
+        // Re-read both views even on failure: a partial install needs repair.
+        let status = self.virtual_camera_status();
+        self.publish_camera(status.clone());
+        if let Some(reason) = result.unavailable {
+            return Err(refused(reason.into()));
+        }
+        if action == ComponentAction::Install
+            && let Some(reason) = &status.unavailable_reason
+        {
+            return Err(refused(reason.clone()));
+        }
+        Ok(status)
+    }
+
     /// Take the camera extension out of macOS (#69), so deleting Isocast
     /// leaves nothing behind: stop the camera, then ask macOS to deactivate
     /// it, which asks for an administrator password. Blocks until macOS
     /// answers (the app calls it on its own connection).
     pub(super) fn virtual_camera_remove(&self) -> Result<VirtualCameraRemoval, RpcError> {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            self.change_windows_camera(ComponentAction::Remove)?;
+            Ok(VirtualCameraRemoval {
+                restart_needed: false,
+                message: "Isocast Camera is no longer registered for this Windows user.".into(),
+            })
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             Err(refused(
-                "virtual_camera: only macOS has a camera extension to remove".into(),
+                "This engine does not manage virtual camera installation.".into(),
             ))
         }
         #[cfg(target_os = "macos")]
@@ -607,7 +730,7 @@ impl Daemon {
         let mut status = camera
             .as_ref()
             .map_or_else(|| self.virtual_camera_status(), |camera| camera.stop());
-        status.removable = removable();
+        status.removable |= removable();
         let retired = {
             let mut state = self.state.lock();
             if generation != state.camera.generation {
@@ -622,6 +745,10 @@ impl Daemon {
             }
         };
         drop(retired); // The last Arc (and its Drop) is never released under state.
+        #[cfg(windows)]
+        if camera.is_some() {
+            availability(&mut status);
+        }
         status
     }
 }

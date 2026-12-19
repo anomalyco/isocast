@@ -6,8 +6,7 @@
 BODY_FILE is the pull request's description; CHANGED_FILES_FILE has one
 changed path per line. Exits 1 with a message for each rule broken:
 
-- a change to the app's interface (crates/isocast-ui/** or
-  crates/isocast-app/ui/**) needs at least one image in the description;
+- a change to the app's interface needs at least one image in the description;
 - the template's "How it was verified" section can't be empty.
 
 Run by .github/workflows/pr-checks.yml; tested by pr_checks_test.py.
@@ -16,7 +15,7 @@ Run by .github/workflows/pr-checks.yml; tested by pr_checks_test.py.
 import re
 import sys
 
-UI_PATHS = ("crates/isocast-ui/", "crates/isocast-ui-interface/", "crates/isocast-app/ui/")
+UI_PATHS = ("crates/isocast-rune/", "crates/isocast-ui/", "crates/isocast-ui-interface/", "crates/isocast-app/ui/")
 VERIFIED_HEADING = "how it was verified"
 
 IMAGE_PATTERNS = (
@@ -70,9 +69,8 @@ def problems(body, files):
     found = []
     if touches_ui(files) and not has_image(body):
         found.append(
-            "This pull request changes the app's interface "
-            "(crates/isocast-ui or crates/isocast-app/ui) but its description has no screenshot. "
-            "Add before/after images (scripts/ui-screenshots.sh makes them), then edit the description."
+            "This pull request changes the app's interface but its description has no screenshot. "
+            "Add before/after images to the description. See CONTRIBUTING.md, “Screenshots for UI changes”."
         )
     verified = section(body, VERIFIED_HEADING)
     if verified is None:

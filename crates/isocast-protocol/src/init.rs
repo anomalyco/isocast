@@ -445,6 +445,7 @@ pub fn init(devices: &Devices, options: &InitOptions) -> Result<Initialized, Str
         keyframes: Vec::new(),
         // OBS's default transition.
         transition: Transition::fade(300),
+        transition_presets: Default::default(),
         audio: AudioSetup::default(),
         // Streaming is set up when wanted (a service and its key).
         stream: None,
@@ -491,6 +492,7 @@ fn source(id: &str, name: &str, kind: SourceKind) -> Source {
         filters: Vec::new(),
         audio_filters: Vec::new(),
         encoder: SourceEncoder::default(),
+        history_frames: 0,
         unknown: UnknownFields::new(),
     }
 }
@@ -603,6 +605,10 @@ fn scenes(canvas: &Canvas, camera: bool, layout: Layout) -> Vec<Scene> {
         show_transition: None,
         hide_transition: None,
         animations: Vec::new(),
+        animate_changes: None,
+        enter: None,
+        exit: None,
+        temporal: None,
         style: Style::default(),
         children: Vec::new(),
     };
@@ -622,8 +628,10 @@ fn scenes(canvas: &Canvas, camera: bool, layout: Layout) -> Vec<Scene> {
         layout: None,
         items,
         transition: None,
+        transition_from: Default::default(),
         vertical: None,
         canvases: Default::default(),
+        filters: Vec::new(),
     };
     let screen = scene("screen", "Screen", vec![item("screen", full, Fit::Contain)]);
     if !camera {

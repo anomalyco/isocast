@@ -12,11 +12,12 @@ use openh264::encoder::{
 };
 use openh264::formats::YUVSource;
 
-use crate::frames::Frame;
+use crate::frames::{EncoderInput, Frame};
 
 pub struct Encoder {
     native: openh264::encoder::Encoder,
     spec: LiveVideoSpec,
+    input: EncoderInput,
     pixels: I420,
     parameters: ParameterSets,
     ready: Option<EncodedVideo>,
@@ -169,6 +170,7 @@ impl Encoder {
         Ok(Self {
             native,
             spec: *spec,
+            input: EncoderInput::new(spec.width, spec.height),
             pixels,
             parameters,
             ready: None,
@@ -187,17 +189,17 @@ impl VideoEncoder for Encoder {
     type Frame = Frame;
 
     fn encode(&mut self, frame: &Frame, pts: Time, keyframe: bool) -> Result<()> {
-        if frame.width() != self.spec.width || frame.height() != self.spec.height {
-            bail!("video.frame: dimensions must match the encoder's configured size");
-        }
         if pts.as_nanos() < 0 || self.last.is_some_and(|last| pts <= last) {
             bail!("video.pts: timestamps must be nonnegative and strictly increasing");
         }
-        if self.ready.is_some() {
+        if self.ready.is_some()
+            || !self.input.convert(frame, pts, |bgra, stride| {
+                self.pixels.read_bgra(bgra, stride)
+            })?
+        {
             self.dropped += 1;
             return Ok(());
         }
-        self.pixels.read_bgra(&frame.read_bgra()?)?;
         if keyframe || self.last.is_none() {
             self.native.force_intra_frame();
         }
@@ -356,9 +358,9 @@ impl I420 {
         }
     }
 
-    pub(crate) fn read_bgra(&mut self, bgra: &[u8]) -> Result<()> {
-        if bgra.len() != self.width * self.height * 4 {
-            bail!("video.frame: expected tightly packed BGRA pixels");
+    pub(crate) fn read_bgra(&mut self, bgra: &[u8], stride: usize) -> Result<()> {
+        if stride < self.width * 4 || bgra.len() != stride * self.height {
+            bail!("video.frame: invalid BGRA stride or length");
         }
         // Limited-range Rec.709; average each 2x2 chroma footprint. The
         // wrapper's convenience RGB conversion uses a different matrix.
@@ -367,11 +369,12 @@ impl I420 {
                 let (mut r_sum, mut g_sum, mut b_sum) = (0, 0, 0);
                 for dy in 0..2 {
                     for dx in 0..2 {
-                        let offset = (row + dy) * self.width + col + dx;
-                        let b = i32::from(bgra[offset * 4]);
-                        let g = i32::from(bgra[offset * 4 + 1]);
-                        let r = i32::from(bgra[offset * 4 + 2]);
-                        self.y[offset] = (16 + ((47 * r + 157 * g + 16 * b + 128) >> 8)) as u8;
+                        let src = (row + dy) * stride + (col + dx) * 4;
+                        let b = i32::from(bgra[src]);
+                        let g = i32::from(bgra[src + 1]);
+                        let r = i32::from(bgra[src + 2]);
+                        let dst = (row + dy) * self.width + col + dx;
+                        self.y[dst] = (16 + ((47 * r + 157 * g + 16 * b + 128) >> 8)) as u8;
                         r_sum += r;
                         g_sum += g;
                         b_sum += b;
@@ -424,6 +427,40 @@ impl YUVSource for I420 {
 mod tests {
     use super::*;
     use isocast_engine::FramePool as _;
+
+    #[test]
+    fn recording_scales_benchmark_frames_before_rec709_conversion() {
+        // The same 3/4 scale as 1440p -> 1080p, with padded GPU readback.
+        let mut pool = crate::frames::FramePool::new(128, 72).unwrap();
+        let frame = pool
+            .draw(&mut |pixels, stride| {
+                for (y, row) in pixels.chunks_exact_mut(stride).enumerate() {
+                    let row = row.as_chunks_mut::<4>().0;
+                    row.fill([255, 0, 0, 255]);
+                    if y < 24 {
+                        row[..32].fill([0, 0, 255, 255]);
+                    }
+                }
+            })
+            .unwrap()
+            .unwrap();
+        let mut encoder = Encoder::recording(96, 54, 60, 80).unwrap();
+        let pts = Time::from_nanos(0);
+        encoder.encode(&frame, pts, false).unwrap();
+        let packet = encoder.receive().unwrap().unwrap();
+        assert!(packet.keyframe);
+        assert_eq!(packet.pts, pts);
+        let pixels = &encoder.pixels;
+        let yuv = |x: usize, y: usize| {
+            let uv = (y / 2) * 48 + x / 2;
+            [pixels.y[y * 96 + x], pixels.u[uv], pixels.v[uv]]
+        };
+        // The red 32x24 corner must end at 24x18, with blue beyond it.
+        assert_eq!(yuv(22, 16), [63, 102, 240]);
+        for (x, y) in [(24, 16), (22, 18), (94, 52)] {
+            assert_eq!(yuv(x, y), [32, 241, 118]);
+        }
+    }
 
     #[test]
     fn bounded_admission_keeps_pts_and_first_idr_decodes() {
@@ -597,14 +634,15 @@ mod tests {
     #[test]
     fn rec709_black_white_and_neutral_chroma() {
         let mut pixels = I420::new(2, 2);
-        pixels.read_bgra(&[0; 16]).unwrap();
+        pixels.read_bgra(&[0; 16], 8).unwrap();
         assert_eq!(pixels.y, [16; 4]);
         assert_eq!(pixels.u, [128]);
         assert_eq!(pixels.v, [128]);
-        pixels.read_bgra(&[255; 16]).unwrap();
+        pixels.read_bgra(&[255; 16], 8).unwrap();
         assert_eq!(pixels.y, [235; 4]);
         assert_eq!(pixels.u, [128]);
         assert_eq!(pixels.v, [128]);
-        assert!(pixels.read_bgra(&[0; 15]).is_err());
+        assert!(pixels.read_bgra(&[0; 15], 8).is_err());
+        assert!(pixels.read_bgra(&[0; 14], 7).is_err());
     }
 }

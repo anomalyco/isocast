@@ -99,6 +99,8 @@ pub struct Collection {
     pub keyframes: Vec<Keyframes>,
     #[serde(default, skip_serializing_if = "Transition::is_cut")]
     pub transition: Transition,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transition_presets: BTreeMap<String, Transition>,
     /// Which of the collection's sources the recordings take.
     #[serde(default, skip_serializing_if = "CollectionRecording::is_empty")]
     pub recording: CollectionRecording,
@@ -363,6 +365,7 @@ impl Setup {
             scenes,
             keyframes,
             transition,
+            transition_presets,
             recording:
                 CollectionRecording {
                     program:
@@ -460,6 +463,7 @@ impl Setup {
             scenes,
             keyframes,
             transition,
+            transition_presets,
             audio,
             recording: Recording {
                 folder,
@@ -506,6 +510,7 @@ impl Setup {
             scenes,
             keyframes,
             transition,
+            transition_presets,
             audio,
             recording:
                 Recording {
@@ -587,6 +592,7 @@ impl Setup {
             scenes,
             keyframes,
             transition,
+            transition_presets,
             recording: CollectionRecording {
                 program: CollectionProgram {
                     audio: program_audio,
@@ -708,12 +714,15 @@ impl Collection {
                 layout: None,
                 items: Vec::new(),
                 transition: None,
+                transition_from: Default::default(),
                 vertical: None,
                 canvases: Default::default(),
+                filters: Vec::new(),
             }],
             keyframes: Vec::new(),
             // OBS's default transition.
             transition: Transition::fade(300),
+            transition_presets: BTreeMap::new(),
             recording: CollectionRecording::default(),
             vertical: None,
             canvases: Default::default(),
@@ -1053,6 +1062,8 @@ mod tests {
     #[test]
     fn a_setup_splits_into_parts_and_back_unchanged() {
         let mut full = example();
+        full.transition_presets
+            .insert("Slow fade".into(), Transition::fade(1200));
         // Every profile field set away from its default.
         full.audio.monitoring_device = "Studio Display".into();
         full.recording.program.width = Some(1920);

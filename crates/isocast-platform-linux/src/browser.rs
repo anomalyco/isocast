@@ -264,26 +264,21 @@ fn helper_path() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Why there is no helper beside isocastd, and the way to get one. It is
-/// built only where GTK is 4.10 or newer (WebKitGTK 6's Rust bindings need
-/// it): the Debian 12 package (GTK 4.8) ships without it.
+/// A missing helper is distinct from missing WebKit or GTK libraries.
 fn missing_helper(path: &Path) -> isocast_engine::DoctorWarning {
     isocast_engine::DoctorWarning {
         detail: format!(
-            "browser sources aren't available: this Isocast has no browser helper ({} is \
-             missing), which needs GTK 4.10 or newer (Ubuntu 24.04 or newer; Debian 12 has 4.8)",
+            "browser sources need the isocast-browser helper ({} is missing)",
             path.display()
         ),
-        fix: "use Isocast on Ubuntu 24.04 or newer (its .deb or the tarball), or another system \
-              with GTK 4.10+ and WebKitGTK 6"
+        fix: "reinstall Isocast, or set ISOCAST_BROWSER_HELPER to the path of isocast-browser"
             .into(),
     }
 }
 
 /// For `doctor`: what the installed helper says about its sandbox (run
 /// with `--sandbox-status`, under the AppArmor label it gets at exec), or
-/// why it can't run at all, or that there is no helper (the Debian 12
-/// package, or a build without it). `None` when pages run sandboxed.
+/// why it can't run or is missing. `None` when pages run sandboxed.
 pub fn doctor_warning() -> Option<isocast_engine::DoctorWarning> {
     let path = match std::env::var_os("ISOCAST_BROWSER_HELPER") {
         Some(path) => PathBuf::from(path),
@@ -348,13 +343,8 @@ fn sandbox_warning(
     let line = stdout.trim();
     let reason = line.strip_prefix("sandbox off: ")?;
     Some(isocast_engine::DoctorWarning {
-        detail: format!(
-            "pages run without WebKit's sandbox ({reason}); they still run in their own \
-             processes, outside isocastd"
-        ),
-        fix: "install Isocast's .deb, which adds an AppArmor profile that lets isocast-browser \
-              keep the sandbox"
-            .into(),
+        detail: format!("browser sources require WebKit's sandbox ({reason})"),
+        fix: "install Isocast's Ubuntu .deb with its AppArmor profile for isocast-browser".into(),
     })
 }
 

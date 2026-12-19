@@ -1356,6 +1356,12 @@ impl Controls {
         if recording && streaming && health != "ok" {
             line = format!("{connection} · {line}");
         }
+        if let Some(x) = stream.filter(|x| streaming && x.outage_frames > 0) {
+            line.push_str(&format!(
+                " · {} frames lost to outages",
+                count(x.outage_frames)
+            ));
+        }
         // The vertical canvas's own state (#96): its streams, or that it
         // stopped.
         let (vertical, vertical_bad) = vertical_words(&s);
@@ -2012,11 +2018,18 @@ fn destination_rows(streams: &[StreamStatus]) -> Vec<ToastRow> {
         .iter()
         .filter(|x| x.enabled || x.state != StreamState::Offline)
         .map(|x| {
-            let dropped = if x.dropped_frames > 0 {
+            let mut dropped = if x.dropped_frames > 0 {
                 format!(" · {} dropped", count(x.dropped_frames))
             } else {
                 String::new()
             };
+            if x.outage_frames > 0 || x.outage_seconds > 0.0 {
+                dropped.push_str(&format!(
+                    " · {} lost in {:.1} s offline",
+                    count(x.outage_frames),
+                    x.outage_seconds
+                ));
+            }
             let (value, tone) = match x.state {
                 StreamState::Live => (
                     format!("Live · {}{dropped}", kbps(x.total_kbps)),
@@ -2092,6 +2105,17 @@ fn stream_rows(stream: &StreamStatus) -> Vec<ToastRow> {
             if stream.reconnects > 0 { "warn" } else { "" },
         ),
     ];
+    if stream.outage_frames > 0 || stream.outage_seconds > 0.0 {
+        rows.push(row(
+            "Outages",
+            format!(
+                "{} frames lost · {:.1} s reconnecting",
+                count(stream.outage_frames),
+                stream.outage_seconds
+            ),
+            "",
+        ));
+    }
     if let Some(error) = &stream.last_error {
         rows.push(row("Last error", error.clone(), "bad"));
     }
@@ -3181,13 +3205,13 @@ fn toggle_stream(app: &Rc<App>) {
         });
         let missing = if s.setup.as_ref().is_some_and(|x| x.stream.is_none()) {
             Some("Choose where to stream first.")
+        } else if s.stream.as_ref().is_some_and(|x| x.key_problem.is_some()) {
+            Some("The saved stream key can’t be read. Settings › Stream says how to fix it.")
         } else if s.stream.as_ref().is_some_and(|x| !x.key_set) {
             Some(crate::engine::pick(
                 "Add your stream key first. It’s kept in the Keychain, never in the setup.",
                 "Add your stream key first. It’s kept in the Credential Manager, never in the setup.",
             ))
-        } else if s.stream.as_ref().is_some_and(|x| x.key_problem.is_some()) {
-            Some("The saved stream key can’t be read. Settings › Stream says how to fix it.")
         } else {
             None
         };
@@ -3590,6 +3614,14 @@ mod tests {
     fn health_follows_drops_and_backlog() {
         let mut stream = sample_stream("live").unwrap();
         assert_eq!(health(&stream), "ok");
+        stream.outage_frames = 5000;
+        stream.outage_seconds = 166.7;
+        assert_eq!(health(&stream), "ok");
+        let summary =
+            crate::session::summarize(&[sample_stream("short").unwrap(), stream.clone()]).unwrap();
+        assert_eq!(summary.dropped_frames, stream.dropped_frames);
+        assert_eq!(summary.outage_frames, 5000);
+        assert_eq!(summary.outage_seconds, 166.7);
         stream.congestion = 0.6;
         assert_eq!(health(&stream), "warn");
         stream.dropped_frames = 5000;

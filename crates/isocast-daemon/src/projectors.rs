@@ -89,15 +89,18 @@ fn displays() -> Vec<Display> {
     super::devices().map(|d| d.displays).unwrap_or_default()
 }
 
-/// A full-screen placement on a display that isn't connected (when the
-/// displays could be listed): it must not cover another one instead.
+/// A named full-screen placement needs a positive match. An empty or
+/// unavailable inventory at startup must leave it waiting too.
 fn display_missing(placement: &Placement, displays: &[Display]) -> bool {
     placement.fullscreen
-        && !displays.is_empty()
         && placement
             .display
             .as_ref()
-            .is_some_and(|id| !displays.iter().any(|d| &d.id == id))
+            .is_some_and(|id| !displays.iter().any(|d| same_display(&d.id, id)))
+}
+
+fn same_display(a: &str, b: &str) -> bool {
+    a == b || (cfg!(any(windows, target_os = "macos")) && a.eq_ignore_ascii_case(b))
 }
 
 /// A window placement on a display that isn't connected (when the
@@ -108,18 +111,35 @@ fn window_display_missing(placement: &Placement, displays: &[Display]) -> bool {
         && placement
             .display
             .as_ref()
-            .is_some_and(|id| !displays.iter().any(|d| &d.id == id))
+            .is_some_and(|id| !displays.iter().any(|d| same_display(&d.id, id)))
 }
 
 /// The display `query` names: `main`, an id or a name (exact, then
 /// ignoring case). An error lists them.
 fn find_display<'a>(displays: &'a [Display], query: &str) -> Result<&'a Display, RpcError> {
-    let found = match query {
-        "main" => displays.iter().find(|d| d.main),
-        _ => displays
-            .iter()
-            .find(|d| d.id == query || d.name == query)
-            .or_else(|| displays.iter().find(|d| d.name.eq_ignore_ascii_case(query))),
+    let found = if query == "main" {
+        displays.iter().find(|d| d.main)
+    } else if let Some(d) = displays.iter().find(|d| same_display(&d.id, query)) {
+        Some(d)
+    } else {
+        // Two identical panels often share a friendly name. Picking the
+        // first would silently route the picture to the wrong monitor.
+        let exact = displays.iter().any(|d| d.name == query);
+        let mut names = displays.iter().filter(|d| {
+            !query.is_empty()
+                && if exact {
+                    d.name == query
+                } else {
+                    d.name.eq_ignore_ascii_case(query)
+                }
+        });
+        let first = names.next();
+        if names.next().is_some() {
+            return Err(invalid(format!(
+                "display: {query:?} matches multiple displays; use a display id from projector_list"
+            )));
+        }
+        first
     };
     found.ok_or_else(|| {
         let names: Vec<String> = displays
@@ -254,7 +274,7 @@ impl Daemon {
                         .placement
                         .display
                         .as_deref()
-                        .and_then(|id| displays.iter().find(|d| d.id == id))
+                        .and_then(|id| displays.iter().find(|d| same_display(&d.id, id)))
                         .map(|d| d.name.clone())
                         .unwrap_or_default(),
                 );
@@ -456,16 +476,16 @@ impl Daemon {
                 "frame: width and height must be more than 0 (points)",
             ));
         }
-        // Resolved before taking the lock: listing displays asks macOS.
+        // Resolve explicit and remembered targets against one inventory,
+        // before taking the lock: listing displays asks macOS.
+        let attached = displays();
         let display = match params.display.as_deref() {
-            Some(query) => Some(find_display(&displays(), query)?.id.clone()),
+            Some(query) => Some(find_display(&attached, query)?.id.clone()),
             None if params.fullscreen == Some(true) => {
-                displays().iter().find(|d| d.main).map(|d| d.id.clone())
+                attached.iter().find(|d| d.main).map(|d| d.id.clone())
             }
             None => None,
         };
-        // To check a remembered display.
-        let attached = displays();
         let mut projector = Projector {
             id: String::new(),
             view: params.view,
@@ -493,7 +513,13 @@ impl Daemon {
             let mut saved = self.projectors.saved.lock();
             // Opened again by hand: no longer waiting for its display.
             saved.waiting.retain(|p| !p.same_view(&projector));
-            let remembered = saved.placements.get(&key(&projector)).cloned();
+            // An open/move can precede the app's first placement report.
+            let remembered = saved
+                .open
+                .iter()
+                .find(|p| p.same_view(&projector))
+                .map(|p| p.placement.clone())
+                .or_else(|| saved.placements.get(&key(&projector)).cloned());
             projector.placement = match (params.fullscreen, display) {
                 (Some(true), display) => Placement {
                     fullscreen: true,
@@ -522,8 +548,7 @@ impl Daemon {
                     // Its display isn't connected: a window, rather than
                     // covering another display.
                     if display_missing(&placement, &attached) {
-                        placement.fullscreen = false;
-                        placement.display = None;
+                        placement = Placement::default();
                     }
                     placement
                 }
@@ -647,7 +672,7 @@ impl Daemon {
         Ok(self.projector_list())
     }
 
-    pub(super) fn projector_place(&self, params: PlaceParams) -> Result<Projector, RpcError> {
+    pub(super) fn projector_place(&self, mut params: PlaceParams) -> Result<Projector, RpcError> {
         if let Some(frame) = params.placement.frame
             && !(frame.width > 0.0 && frame.height > 0.0)
         {
@@ -669,6 +694,14 @@ impl Daemon {
                     }
                 )));
             };
+            // A transient native report without a monitor must not turn
+            // a pinned full-screen projector into an unpinned one.
+            if open.placement.fullscreen
+                && params.placement.fullscreen
+                && params.placement.display.is_none()
+            {
+                params.placement.display.clone_from(&open.placement.display);
+            }
             let changed = open.placement != params.placement || open.shown != params.shown;
             open.placement = params.placement;
             open.shown = params.shown;
@@ -700,7 +733,10 @@ impl Daemon {
             .filter(|p| {
                 p.owner.is_none()
                     && p.placement.fullscreen
-                    && p.placement.display.as_deref() == Some(id)
+                    && p.placement
+                        .display
+                        .as_deref()
+                        .is_some_and(|target| same_display(target, id))
             })
             .map(|p| p.id.clone())
             .collect();

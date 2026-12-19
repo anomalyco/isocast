@@ -51,7 +51,7 @@ PATH_RULES = [
     (r"\.github/.*", {"all"}, "workflows and their scripts"),
     (r"(Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?|clippy\.toml|rustfmt\.toml|\.cargo/.*|vendor/.*)",
      {"all"}, "the build itself"),
-    (r"crates/isocast-(ui|ui-interface)/.*", {"ui"}, "the app"),
+    (r"crates/isocast-(rune|ui|ui-interface)/.*", {"ui"}, "the app"),
     (r"crates/isocast-app/.*", {"ui", "mac"}, "the retired web app"),
     (r"crates/isocast-engine/src/(record|stream|replay)/.*", {"shared"}, "engine (not drawing)"),
     (rf"crates/isocast-engine/src/({ENGINE_NOT_RENDER})\.rs", {"shared"}, "engine (not drawing)"),
@@ -118,8 +118,7 @@ JOB_RULES = {
                      "portable crates on Windows and Linux, release asset checks"),
         "linux": ({"all", "render", "shared", "linux", "e2e"}, "headless Linux daemon"),
         "linux_capture": ({"all", "render", "shared", "linux", "e2e"}, "Linux capture paths"),
-        # The only job that compiles isocast-ui (and its dependencies' Linux
-        # paths) on Linux: shared and render changes need it too.
+        # The Linux desktop also builds the shared and rendering crates.
         "linux_app": ({"all", "ui", "render", "shared", "linux"}, "Linux app and tarball"),
         "linux_distro": ({"all", "ui", "render", "shared", "linux"}, "Arch and Fedora source builds and smoke tests"),
         # Built from the same code as the app and tarball (Ubuntu's from the

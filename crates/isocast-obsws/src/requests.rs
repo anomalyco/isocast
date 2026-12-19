@@ -7,7 +7,9 @@ use isocast_protocol::api::{
 };
 use isocast_protocol::change::Change;
 use isocast_protocol::devices::Display;
-use isocast_protocol::library::{Library, LibrarySwitchParams};
+use isocast_protocol::library::{
+    Library, LibraryCreateParams, LibraryKind, LibrarySwitchParams, LibraryTarget,
+};
 use isocast_protocol::projector::{OpenParams, ProjectorView, Projectors};
 use isocast_protocol::replay::ReplayState;
 use isocast_protocol::stream::{StreamState, StreamStatus};
@@ -27,14 +29,20 @@ pub const SUPPORTED: &[&str] = &[
     "GetVersion",
     "GetStats",
     "BroadcastCustomEvent",
+    "GetHotkeyList",
     "Sleep",
     // Config
     "GetSceneCollectionList",
     "SetCurrentSceneCollection",
+    "CreateSceneCollection",
     "GetProfileList",
     "SetCurrentProfile",
+    "CreateProfile",
+    "RemoveProfile",
     "GetVideoSettings",
+    "SetVideoSettings",
     "GetRecordDirectory",
+    "SetRecordDirectory",
     // Canvases (#84)
     "GetCanvasList",
     "CallVendorRequest",
@@ -45,13 +53,19 @@ pub const SUPPORTED: &[&str] = &[
     "SetCurrentProgramScene",
     "GetCurrentPreviewScene",
     "SetCurrentPreviewScene",
+    "CreateScene",
+    "RemoveScene",
     "SetSceneName",
     "GetSceneSceneTransitionOverride",
+    "SetSceneSceneTransitionOverride",
     // Inputs
     "GetInputList",
     "GetInputKindList",
     "GetSpecialInputs",
+    "CreateInput",
+    "RemoveInput",
     "SetInputName",
+    "GetInputDefaultSettings",
     "GetInputSettings",
     "SetInputSettings",
     "GetInputMute",
@@ -65,23 +79,35 @@ pub const SUPPORTED: &[&str] = &[
     "SetInputAudioSyncOffset",
     "GetInputAudioMonitorType",
     "SetInputAudioMonitorType",
+    "GetInputPropertiesListPropertyItems",
+    "PressInputPropertiesButton",
     // Transitions
     "GetTransitionKindList",
     "GetSceneTransitionList",
     "GetCurrentSceneTransition",
     "SetCurrentSceneTransition",
     "SetCurrentSceneTransitionDuration",
+    "SetCurrentSceneTransitionSettings",
     "TriggerStudioModeTransition",
     // Scene items
     "GetSceneItemList",
+    "GetGroupSceneItemList",
     "GetSceneItemId",
     "GetSceneItemSource",
+    "CreateSceneItem",
+    "RemoveSceneItem",
+    "DuplicateSceneItem",
     "GetSceneItemTransform",
+    "SetSceneItemTransform",
     "GetSceneItemEnabled",
     "SetSceneItemEnabled",
     "GetSceneItemLocked",
     "SetSceneItemLocked",
     "GetSceneItemIndex",
+    "SetSceneItemIndex",
+    "GetSceneItemBlendMode",
+    "SetSceneItemBlendMode",
+    "GetSceneItemBlendMethod",
     // Sources
     "GetSourceActive",
     "GetSourceScreenshot",
@@ -91,7 +117,9 @@ pub const SUPPORTED: &[&str] = &[
     "GetSourceFilterDefaultSettings",
     "CreateSourceFilter",
     "RemoveSourceFilter",
+    "SetSourceFilterName",
     "GetSourceFilter",
+    "SetSourceFilterIndex",
     "SetSourceFilterSettings",
     "SetSourceFilterEnabled",
     // Outputs
@@ -325,6 +353,8 @@ fn missing(key: &str) -> Fail {
     )
 }
 
+mod scenes;
+
 fn scene<'w>(world: &'w World, data: &Data) -> Result<&'w Scene, Fail> {
     let name = data.str("sceneName")?;
     let id = data.str("sceneUuid")?;
@@ -343,6 +373,8 @@ fn scene<'w>(world: &'w World, data: &Data) -> Result<&'w Scene, Fail> {
         )
     })
 }
+
+mod inputs;
 
 fn input<'w>(world: &'w World, data: &Data) -> Result<&'w Source, Fail> {
     let name = data.str("inputName")?;
@@ -366,6 +398,7 @@ fn input<'w>(world: &'w World, data: &Data) -> Result<&'w Source, Fail> {
 /// The source a filter request names (`sourceName` or `sourceUuid`):
 /// only sources with a picture have filters in Isocast.
 fn filter_source<'w>(world: &'w World, data: &Data) -> Result<&'w Source, Fail> {
+    inputs::canvas(world, data)?;
     let name = data.str("sourceName")?;
     let id = data.str("sourceUuid")?;
     if name.is_none() && id.is_none() {
@@ -466,16 +499,24 @@ fn filter_defaults(kind: &str) -> Result<Value, Fail> {
             ),
         ));
     }
-    match serde_json::from_value::<FilterKind>(json!({ "kind": kind })) {
+    // A required path isn't a default, but the other fields still have defaults.
+    let mut seed = json!({ "kind": kind });
+    if matches!(kind, "image_mask" | "lut") {
+        seed["path"] = json!("");
+    }
+    match serde_json::from_value::<FilterKind>(seed) {
         Ok(defaults) => {
             let mut value = short_numbers(&defaults);
             if let Some(value) = value.as_object_mut() {
                 value.remove("kind");
+                value.remove("path");
             }
             Ok(value)
         }
-        // A setting it needs (like an image's path) has no default.
-        Err(_) => Ok(json!({})),
+        Err(err) => Err(Fail::new(
+            code::REQUEST_PROCESSING_FAILED,
+            format!("Defaults for `{kind}`: {err}"),
+        )),
     }
 }
 
@@ -495,19 +536,6 @@ fn audio_input<'w>(world: &'w World, data: &Data) -> Result<&'w Source, Fail> {
     Ok(source)
 }
 
-fn item<'w>(world: &World, scene: &'w Scene, data: &Data) -> Result<(usize, &'w SceneItem), Fail> {
-    let id = data.need_number("sceneItemId", 0.0, f64::from(i32::MAX))? as i64;
-    world.find_item(scene, id).ok_or_else(|| {
-        Fail::new(
-            code::RESOURCE_NOT_FOUND,
-            format!(
-                "No scene items were found in scene `{}` with the id `{id}`.",
-                world.scene_name(&scene.id)
-            ),
-        )
-    })
-}
-
 fn names(all: impl Iterator<Item = String>) -> String {
     let all: Vec<String> = all.map(|n| format!("`{n}`")).collect();
     if all.is_empty() {
@@ -520,40 +548,6 @@ fn names(all: impl Iterator<Item = String>) -> String {
 /// Patch one field of a source's `audio`.
 fn audio_patch(id: &str, field: &str, value: Value) -> Value {
     json!({ "sources": [{ "id": id, "audio": { field: value } }] })
-}
-
-/// Patch fields of the top-level item at `index` of `scene`: just that
-/// item when every item of the scene can be told apart by its key (lists
-/// of keyed objects merge item by item), else the whole list.
-fn item_patch(world: &World, scene_id: &str, index: usize, fields: Value) -> Result<Value, Fail> {
-    let scene = world
-        .scene(scene_id)
-        .ok_or_else(|| Fail::new(code::RESOURCE_NOT_FOUND, "the scene went away"))?;
-    let keyed = scene.items.iter().all(|item| item.key().is_some());
-    let items = if keyed {
-        let item = &scene.items[index];
-        let mut patch = Map::new();
-        if let Some(id) = &item.id {
-            patch.insert("id".into(), json!(id));
-        } else if let Some(source) = &item.source {
-            patch.insert("source".into(), json!(source));
-        } else if let Some(nested) = &item.scene {
-            patch.insert("scene".into(), json!(nested));
-        }
-        patch.extend(fields.as_object().cloned().unwrap_or_default());
-        vec![Value::Object(patch)]
-    } else {
-        let mut all: Vec<Value> = scene
-            .items
-            .iter()
-            .map(|item| serde_json::to_value(item).unwrap_or_default())
-            .collect();
-        if let (Some(target), Some(fields)) = (all[index].as_object_mut(), fields.as_object()) {
-            target.extend(fields.clone());
-        }
-        all
-    };
-    Ok(json!({ "scenes": [{ "id": scene_id, "items": items }] }))
 }
 
 fn recording(status: &Status) -> bool {
@@ -593,34 +587,372 @@ fn mul_to_db(mul: f64) -> f64 {
     }
 }
 
-/// OBS's name and kind for the setup's transition.
-pub fn transition_name(transition: &isocast_protocol::Transition) -> (&'static str, &'static str) {
-    let kind = serde_json::to_value(transition)
-        .ok()
-        .and_then(|v| v.get("kind").and_then(Value::as_str).map(String::from))
-        .unwrap_or_else(|| "cut".into());
-    if transition.is_cut() {
-        return ("Cut", "cut_transition");
+/// A library create writes the entry before switching to it. Refuse active
+/// outputs first, so a refused switch doesn't leave an unwanted entry.
+fn require_idle_outputs(status: &Status) -> Result<(), Fail> {
+    if recording(status)
+        || status.virtual_camera.as_ref().is_some_and(|camera| {
+            matches!(
+                camera.state,
+                VirtualCameraState::Starting
+                    | VirtualCameraState::Running
+                    | VirtualCameraState::Stopping
+            )
+        })
+        || replay_active(status)
+        || streams(status).iter().any(StreamStatus::is_active)
+        || status.canvases.iter().any(|canvas| {
+            canvas.streams.iter().any(StreamStatus::is_active)
+                || canvas
+                    .replay
+                    .as_ref()
+                    .is_some_and(|r| r.state == ReplayState::Running)
+        })
+    {
+        return Err(Fail::new(
+            code::OUTPUT_RUNNING,
+            "Stop recording, streaming, replay buffers and the virtual camera first.",
+        ));
     }
-    match kind.as_str() {
-        "fade" => ("Fade", "fade_transition"),
-        "swipe" => ("Swipe", "swipe_transition"),
-        "slide" => ("Slide", "slide_transition"),
-        "fade_to_color" => ("Fade to Color", "fade_to_color_transition"),
-        "luma_wipe" => ("Luma Wipe", "wipe_transition"),
-        "stinger" => ("Stinger", "obs_stinger_transition"),
-        _ => ("Cut", "cut_transition"),
+    Ok(())
+}
+
+fn create_library_entry(ctx: &Ctx, kind: LibraryKind, name: &str) -> Answer {
+    let name = name.trim();
+    let library: Library = ctx.call(Method::Library)?;
+    let entries = match kind {
+        LibraryKind::Collection => &library.collections,
+        LibraryKind::Profile => &library.profiles,
+    };
+    // The library normally disambiguates a duplicate by adding " (2)".
+    // The client only knows the name it asked to create.
+    if entries
+        .iter()
+        .any(|entry| entry.name.eq_ignore_ascii_case(name))
+    {
+        return Err(Fail::new(
+            601,
+            format!("A {} named `{name}` already exists.", kind.label()),
+        ));
+    }
+    if library.collection.is_none() || library.profile.is_none() {
+        return Err(no_setup());
+    }
+    require_idle_outputs(&ctx.status()?)?;
+    ctx.act(Method::LibraryCreate(Box::new(LibraryCreateParams {
+        kind,
+        name: name.into(),
+        id: None,
+        copy_of: None,
+        switch: true,
+    })))?;
+    Ok(Value::Null)
+}
+
+/// OBS names profiles by display name. In particular, never delete a
+/// different profile whose internal id happens to match the given name.
+fn remove_profile(ctx: &Ctx, name: &str) -> Answer {
+    let library: Library = ctx.call(Method::Library)?;
+    let mut matching = library.profiles.iter().filter(|p| p.name == name);
+    let target = matching.next().ok_or_else(|| {
+        Fail::new(
+            code::RESOURCE_NOT_FOUND,
+            format!("No profile was found by the name `{name}`."),
+        )
+    })?;
+    if matching.next().is_some() {
+        return Err(Fail::new(
+            code::INVALID_RESOURCE_STATE,
+            format!("More than one profile is named `{name}`."),
+        ));
+    }
+    if target.current {
+        let other = library
+            .profiles
+            .iter()
+            .find(|p| !p.current && p.problem.is_none())
+            .ok_or_else(|| Fail::new(603, "There is no other usable profile to switch to."))?;
+        require_idle_outputs(&ctx.status()?)?;
+        ctx.act(Method::LibrarySwitch(LibrarySwitchParams {
+            collection: None,
+            profile: Some(other.id.clone()),
+        }))?;
+    }
+    // The engine checks again under its lock that this isn't the active profile.
+    ctx.act(Method::LibraryDelete(LibraryTarget {
+        kind: LibraryKind::Profile,
+        id: target.id.clone(),
+    }))?;
+    Ok(Value::Null)
+}
+
+fn video_settings(canvas: &isocast_protocol::Canvas, output: (u32, u32)) -> Value {
+    json!({
+        "fpsNumerator": canvas.fps, "fpsDenominator": 1,
+        "baseWidth": canvas.width, "baseHeight": canvas.height,
+        "outputWidth": output.0, "outputHeight": output.1,
+    })
+}
+
+/// Each v5 video setting is a pair. Isocast records a scaled program
+/// separately from the canvas; stream destinations keep their own sizes.
+fn video_patch(setup: &isocast_protocol::Setup, data: &Data) -> Answer {
+    let pair = |a: &str, b: &str, max: u32| -> Result<Option<(u32, u32)>, Fail> {
+        let field = |key: &str| data.number(key, 1.0, f64::from(max));
+        match (field(a)?, field(b)?) {
+            (None, None) => Ok(None),
+            (Some(_), None) => Err(missing(b)),
+            (None, Some(_)) => Err(missing(a)),
+            (Some(x), Some(y)) if x.fract() != 0.0 || y.fract() != 0.0 => Err(Fail::new(
+                code::INVALID_REQUEST_FIELD,
+                format!("`{a}` and `{b}` must be whole numbers."),
+            )),
+            (Some(x), Some(y)) => Ok(Some((x as u32, y as u32))),
+        }
+    };
+    let fps = pair("fpsNumerator", "fpsDenominator", u32::MAX)?;
+    let base = pair("baseWidth", "baseHeight", 4096)?;
+    let output = pair("outputWidth", "outputHeight", 4096)?;
+    if fps.is_none() && base.is_none() && output.is_none() {
+        return Err(Fail::new(
+            code::MISSING_REQUEST_FIELD,
+            "Give a frame rate, base size or output size.",
+        ));
+    }
+    let mut patch = json!({});
+    if let Some((n, d)) = fps {
+        if !n.is_multiple_of(d) || !(1..=240).contains(&(n / d)) {
+            return Err(Fail::new(
+                code::REQUEST_FIELD_OUT_OF_RANGE,
+                "fpsNumerator / fpsDenominator must give a whole frame rate from 1 to 240.",
+            ));
+        }
+        patch["canvas"]["fps"] = json!(n / d);
+    }
+    for (kind, size) in [("base", base), ("output", output)] {
+        if let Some((w, h)) = size
+            && (w < 16 || h < 16 || !w.is_multiple_of(2) || !h.is_multiple_of(2))
+        {
+            return Err(Fail::new(
+                code::REQUEST_FIELD_OUT_OF_RANGE,
+                format!("The {kind} width and height must be even and at least 16 pixels."),
+            ));
+        }
+    }
+    if let Some((w, h)) = base {
+        patch["canvas"]["width"] = json!(w);
+        patch["canvas"]["height"] = json!(h);
+    }
+    if base.is_some() || output.is_some() {
+        let canvas = base.unwrap_or((setup.canvas.width, setup.canvas.height));
+        // An omitted output pair keeps the current output resolution, even
+        // if it previously followed the base size.
+        let size = output.unwrap_or_else(|| setup.recording.program.size(&setup.canvas));
+        if size.0 > canvas.0 || size.1 > canvas.1 {
+            return Err(Fail::new(
+                code::REQUEST_FIELD_OUT_OF_RANGE,
+                "outputWidth and outputHeight cannot exceed the base size; give the smaller output size too.",
+            ));
+        }
+        patch["recording"]["program"] = if size == canvas {
+            json!({ "width": null, "height": null })
+        } else {
+            json!({ "width": size.0, "height": size.1 })
+        };
+    }
+    Ok(patch)
+}
+
+/// One selectable transition per built-in kind. A stinger needs a video
+/// selected in the setup. Only these non-file settings cross the bridge.
+struct TransitionSpec {
+    label: &'static str,
+    name: &'static str,
+    kind: &'static str,
+    settings: &'static [&'static str],
+}
+
+const TRANSITIONS: &[TransitionSpec] = &[
+    TransitionSpec {
+        label: "cut",
+        name: "Cut",
+        kind: "cut_transition",
+        settings: &[],
+    },
+    TransitionSpec {
+        label: "fade",
+        name: "Fade",
+        kind: "fade_transition",
+        settings: &[],
+    },
+    TransitionSpec {
+        label: "swipe",
+        name: "Swipe",
+        kind: "swipe_transition",
+        settings: &["direction", "swipe_in", "easing"],
+    },
+    TransitionSpec {
+        label: "slide",
+        name: "Slide",
+        kind: "slide_transition",
+        settings: &["direction", "easing"],
+    },
+    TransitionSpec {
+        label: "fade_to_color",
+        name: "Fade to Color",
+        kind: "fade_to_color_transition",
+        settings: &["color", "switch_point"],
+    },
+    TransitionSpec {
+        label: "luma_wipe",
+        name: "Luma Wipe",
+        kind: "wipe_transition",
+        settings: &["pattern", "softness", "invert"],
+    },
+    TransitionSpec {
+        label: "stinger",
+        name: "Stinger",
+        kind: "obs_stinger_transition",
+        settings: &["cut_point_ms", "matte"],
+    },
+    TransitionSpec {
+        label: "move",
+        name: "Move",
+        kind: "move_transition",
+        settings: &["easing"],
+    },
+];
+
+impl TransitionSpec {
+    fn fixed(&self) -> bool {
+        matches!(self.label, "cut" | "stinger")
+    }
+
+    fn entry(&self, name: &str) -> Value {
+        json!({
+            "transitionName": name,
+            "transitionUuid": uuid("transition", name),
+            "transitionKind": self.kind,
+            "transitionFixed": self.fixed(),
+            "transitionConfigurable": !self.settings.is_empty(),
+        })
     }
 }
 
-fn transition_entry(name: &str, kind: &str) -> Value {
-    json!({
-        "transitionName": name,
-        "transitionUuid": uuid("transition", name),
-        "transitionKind": kind,
-        "transitionFixed": kind == "cut_transition",
-        "transitionConfigurable": false,
-    })
+fn current_transition(t: &isocast_protocol::Transition) -> &'static TransitionSpec {
+    let label = if t.is_cut() { "cut" } else { t.kind.label() };
+    TRANSITIONS
+        .iter()
+        .find(|spec| spec.label == label)
+        .expect("every transition kind has a v5 name")
+}
+
+/// Imported transition names refer to validated settings already in the
+/// collection. Never accept a file path from the control surface.
+pub fn preset_name<'a>(
+    setup: &'a isocast_protocol::Setup,
+    t: &isocast_protocol::Transition,
+) -> &'a str {
+    // A scene can override the length without changing its preset.
+    // Prefer an exact match; never guess between two equally good names.
+    let mut matching = setup
+        .transition_presets
+        .iter()
+        .filter(|(_, preset)| preset.kind == t.kind);
+    if let Some((name, _)) = matching.clone().find(|(_, preset)| *preset == t) {
+        return name;
+    }
+    match (matching.next(), matching.next()) {
+        (Some((name, _)), None) => name,
+        _ => current_transition(t).name,
+    }
+}
+
+fn transition_settings(t: &isocast_protocol::Transition) -> Value {
+    let fields = current_transition(t).settings;
+    if fields.is_empty() {
+        return Value::Null;
+    }
+    let mut settings = short_numbers(t);
+    if let Some(obj) = settings.as_object_mut() {
+        obj.retain(|k, _| fields.contains(&k.as_str()));
+    }
+    settings
+}
+
+fn transition_settings_patch(
+    t: &isocast_protocol::Transition,
+    settings: &Map<String, Value>,
+    overlay: bool,
+) -> Answer {
+    let spec = current_transition(t);
+    if spec.settings.is_empty() {
+        return Err(Fail::new(
+            code::RESOURCE_NOT_CONFIGURABLE,
+            format!("{} has no configurable settings.", spec.name),
+        ));
+    }
+    if let Some(key) = settings
+        .keys()
+        .find(|key| !spec.settings.contains(&key.as_str()))
+    {
+        return Err(Fail::new(
+            code::INVALID_REQUEST_FIELD,
+            format!(
+                "transitionSettings.{key}: {} accepts {}.",
+                spec.name,
+                spec.settings.join(", ")
+            ),
+        ));
+    }
+    let mut patch = settings.clone();
+    // Apply is a recursive merge patch. Replace a supplied easing as a
+    // unit (steps and cubic_bezier are alternatives); a full reset also
+    // removes omitted nested settings. Leave a configured file in place.
+    let old = transition_settings(t);
+    for &key in spec.settings {
+        if !overlay {
+            patch.entry(key).or_insert(Value::Null);
+        }
+        if (!overlay || key == "easing")
+            && let Some(Value::Object(new)) = patch.get_mut(key)
+            && let Some(previous) = old[key].as_object()
+        {
+            for field in previous.keys() {
+                new.entry(field.clone()).or_insert(Value::Null);
+            }
+        }
+    }
+    Ok(json!({ "transition": patch }))
+}
+
+/// Sleep is valid only in serial batches. Use the field matching that
+/// batch's clock and let a disabled server interrupt even a long wait.
+pub fn sleep(ctx: &Ctx, data: &Value, execution: Option<i64>) -> Answer {
+    use std::time::{Duration, Instant};
+    let d = Data(data);
+    let seconds = match execution {
+        Some(0) => d.need_number("sleepMillis", 0.0, 50_000.0)? / 1000.0,
+        Some(1) => {
+            let frames = d.need_number("sleepFrames", 0.0, 10_000.0)?;
+            let fps = ctx.live()?.setup.ok_or_else(no_setup)?.canvas.fps;
+            frames / f64::from(fps.max(1))
+        }
+        _ => {
+            return Err(Fail::new(
+                code::UNSUPPORTED_REQUEST_BATCH_EXECUTION_TYPE,
+                "Sleep only works in a serial request batch.",
+            ));
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if ctx.shared.stop.load(Ordering::SeqCst) {
+            return Err(Fail::new(code::CANNOT_ACT, "The server is stopping."));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+    Ok(Value::Null)
 }
 
 /// Answer one request: its responseData (`Null` for none) or why it
@@ -640,22 +972,21 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
         })),
         "GetStats" => {
             let status = ctx.status()?;
-            let world = World::new(ctx.live()?, Some(&status));
+            let engine = status.engine.as_ref();
             let files = status
                 .live
                 .as_ref()
                 .map(|l| l.files.as_slice())
                 .unwrap_or_default();
-            let program = files.iter().find(|f| f.source == isocast_protocol::PROGRAM);
             let skipped: u64 = files.iter().map(|f| f.dropped_frames).sum();
             Ok(json!({
                 "cpuUsage": status.cpu_percent.unwrap_or(0.0),
                 "memoryUsage": 0.0,
                 "availableDiskSpace": status.recording_free_bytes.map_or(0.0, |b| b as f64 / 1048576.0),
-                "activeFps": world.setup.as_ref().map_or(0, |s| s.canvas.fps),
+                "activeFps": engine.map_or(0.0, |e| e.fps),
                 "averageFrameRenderTime": 0.0,
-                "renderSkippedFrames": 0,
-                "renderTotalFrames": program.map_or(0, |f| f.frames),
+                "renderSkippedFrames": engine.map_or(0, |e| e.missed_frames),
+                "renderTotalFrames": engine.map_or(0, |e| e.program_frames),
                 "outputSkippedFrames": skipped,
                 "outputTotalFrames": files.iter().map(|f| f.frames).sum::<u64>(),
                 "webSocketSessionIncomingMessages": ctx.stats.incoming.load(Ordering::Relaxed),
@@ -673,21 +1004,10 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             crate::session::broadcast(ctx.shared, event.clone());
             Ok(Value::Null)
         }
-        "Sleep" => {
-            let millis = d.number("sleepMillis", 0.0, 50000.0)?;
-            let frames = d.number("sleepFrames", 0.0, 10000.0)?;
-            let ms = match (millis, frames) {
-                (Some(ms), _) => ms,
-                (None, Some(frames)) => {
-                    let fps = World::new(ctx.live()?, None)
-                        .setup
-                        .map_or(60, |s| s.canvas.fps.max(1));
-                    frames * 1000.0 / f64::from(fps)
-                }
-                (None, None) => return Err(missing("sleepMillis")),
-            };
-            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
-            Ok(Value::Null)
+        "GetHotkeyList" => {
+            // Only the registered binding names, never key sequences or action arguments.
+            let keys: isocast_protocol::hotkeys::Hotkeys = ctx.call(Method::HotkeysGet)?;
+            Ok(json!({ "hotkeys": keys.bindings.into_keys().collect::<Vec<_>>() }))
         }
 
         // Config
@@ -705,7 +1025,8 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             let entry = library
                 .collections
                 .iter()
-                .find(|c| c.name == name || c.id == name)
+                .find(|c| c.name == name)
+                .or_else(|| library.collections.iter().find(|c| c.id == name))
                 .ok_or_else(|| {
                     Fail::new(
                         code::RESOURCE_NOT_FOUND,
@@ -721,6 +1042,11 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             }))?;
             Ok(Value::Null)
         }
+        "CreateSceneCollection" => create_library_entry(
+            ctx,
+            LibraryKind::Collection,
+            d.need_str("sceneCollectionName")?,
+        ),
         "GetProfileList" => {
             let library: Library = ctx.call(Method::Library)?;
             let current = library.profiles.iter().find(|c| c.current);
@@ -735,7 +1061,8 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             let entry = library
                 .profiles
                 .iter()
-                .find(|c| c.name == name || c.id == name)
+                .find(|c| c.name == name)
+                .or_else(|| library.profiles.iter().find(|c| c.id == name))
                 .ok_or_else(|| {
                     Fail::new(
                         code::RESOURCE_NOT_FOUND,
@@ -751,17 +1078,24 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             }))?;
             Ok(Value::Null)
         }
+        "CreateProfile" => {
+            create_library_entry(ctx, LibraryKind::Profile, d.need_str("profileName")?)
+        }
+        "RemoveProfile" => remove_profile(ctx, d.need_str("profileName")?),
         "GetVideoSettings" => {
-            let world = World::new(ctx.live()?, None);
-            let setup = world.setup.as_ref().ok_or_else(no_setup)?;
-            Ok(json!({
-                "fpsNumerator": setup.canvas.fps,
-                "fpsDenominator": 1,
-                "baseWidth": setup.canvas.width,
-                "baseHeight": setup.canvas.height,
-                "outputWidth": setup.canvas.width,
-                "outputHeight": setup.canvas.height,
-            }))
+            let setup = ctx.live()?.setup.ok_or_else(no_setup)?;
+            Ok(video_settings(
+                &setup.canvas,
+                setup.recording.program.size(&setup.canvas),
+            ))
+        }
+        "SetVideoSettings" => {
+            require_idle_outputs(&ctx.status()?)?;
+            ctx.patch(
+                |world| video_patch(world.setup.as_ref().ok_or_else(no_setup)?, &d),
+                false,
+            )?;
+            Ok(Value::Null)
         }
         // Every canvas (#84): main, `vertical` and `[[canvases]]`, its id
         // as the canvas's UUID.
@@ -777,6 +1111,14 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
                         Some(extra) => extra.label().to_string(),
                         None => "Main".to_string(),
                     };
+                    let output = match setup.extra_canvas(id) {
+                        None => setup.recording.program.size(&canvas),
+                        Some(extra) => extra
+                            .recording
+                            .as_ref()
+                            .and_then(|rec| rec.width.zip(rec.height))
+                            .unwrap_or((canvas.width, canvas.height)),
+                    };
                     Some(json!({
                         "canvasName": name,
                         "canvasUuid": id.as_str(),
@@ -784,11 +1126,7 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
                             "MAIN": id.is_main(), "ACTIVATE": true, "MIX_AUDIO": id.is_main(),
                             "SCENE_REF": !id.is_main(), "EPHEMERAL": false,
                         },
-                        "canvasVideoSettings": {
-                            "fpsNumerator": canvas.fps, "fpsDenominator": 1,
-                            "baseWidth": canvas.width, "baseHeight": canvas.height,
-                            "outputWidth": canvas.width, "outputHeight": canvas.height,
-                        },
+                        "canvasVideoSettings": video_settings(&canvas, output),
                     }))
                 })
                 .collect();
@@ -800,12 +1138,32 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             let setup = world.setup.as_ref().ok_or_else(no_setup)?;
             Ok(json!({ "recordDirectory": setup.recording.folder }))
         }
+        "SetRecordDirectory" => {
+            let folder = d.need_str("recordDirectory")?;
+            if recording(&ctx.status()?) {
+                return Err(output_state(true));
+            }
+            // Apply checks this network caller's recording folder against
+            // the engine's writable roots. No file operation in the bridge.
+            ctx.patch(|_| Ok(json!({ "recording": { "folder": folder } })), false)?;
+            Ok(Value::Null)
+        }
 
         // Scenes
         "GetSceneList" => {
             let world = ctx.world()?;
-            let (program_name, program_uuid) = world.scene_ref(world.program.as_deref());
-            let (preview_name, preview_uuid) = world.scene_ref(world.preview.as_deref());
+            let canvas = scenes::canvas(&d)?;
+            let main = canvas.is_main();
+            if !main && !world.setup.as_ref().is_some_and(|s| s.has_canvas(canvas)) {
+                return Err(Fail::new(
+                    code::RESOURCE_NOT_FOUND,
+                    format!("No canvas `{canvas}`."),
+                ));
+            }
+            let (program_name, program_uuid) =
+                world.scene_ref(world.program.as_deref().filter(|_| main));
+            let (preview_name, preview_uuid) =
+                world.scene_ref(world.preview.as_deref().filter(|_| main));
             Ok(json!({
                 "currentProgramSceneName": program_name,
                 "currentProgramSceneUuid": program_uuid,
@@ -814,7 +1172,7 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
                 "scenes": world.scene_list(),
             }))
         }
-        "GetGroupList" => Ok(json!({ "groups": [] })),
+        "GetGroupList" => scenes::handle(ctx, request_type, &d),
         "GetCurrentProgramScene" => {
             let world = ctx.world()?;
             let Some(program) = world.program.as_deref() else {
@@ -868,37 +1226,11 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             })?;
             Ok(Value::Null)
         }
-        "SetSceneName" => {
-            let new = d.need_str("newSceneName")?.to_string();
-            let world = World::new(ctx.live()?, None);
-            let target = scene(&world, &d)?.id.clone();
-            if world
-                .scenes()
-                .iter()
-                .any(|s| s.id != target && world.scene_name(&s.id) == new)
-            {
-                return Err(Fail::new(
-                    601,
-                    format!("A scene already exists by the name `{new}`."),
-                ));
-            }
-            ctx.patch(
-                |_| Ok(json!({ "scenes": [{ "id": target, "name": new }] })),
-                false,
-            )?;
-            Ok(Value::Null)
-        }
-        "GetSceneSceneTransitionOverride" => {
-            let world = World::new(ctx.live()?, None);
-            let scene = scene(&world, &d)?;
-            Ok(match &scene.transition {
-                Some(t) => json!({
-                    "transitionName": transition_name(t).0,
-                    "transitionDuration": t.duration_ms,
-                }),
-                None => json!({ "transitionName": null, "transitionDuration": null }),
-            })
-        }
+        "CreateScene"
+        | "RemoveScene"
+        | "SetSceneName"
+        | "GetSceneSceneTransitionOverride"
+        | "SetSceneSceneTransitionOverride" => scenes::handle(ctx, request_type, &d),
 
         // Inputs
         "GetInputList" => {
@@ -916,6 +1248,7 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             let unversioned = d.bool("unversioned")?.unwrap_or(false);
             let kinds: Vec<&str> = world::INPUT_KINDS
                 .iter()
+                .filter(|kind| inputs::source_kind(kind).is_some())
                 .map(|k| {
                     if unversioned {
                         world::unversioned(k)
@@ -943,6 +1276,8 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
                 "mic1": mics.first(), "mic2": mics.get(1), "mic3": mics.get(2), "mic4": mics.get(3),
             }))
         }
+        "CreateInput" => inputs::edit(ctx, |world| inputs::create(world, &d)),
+        "RemoveInput" => inputs::edit(ctx, |world| inputs::remove(world, &d)),
         "SetInputName" => {
             let new = d.need_str("newInputName")?.to_string();
             let world = World::new(ctx.live()?, None);
@@ -963,12 +1298,22 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             )?;
             Ok(Value::Null)
         }
+        "GetInputDefaultSettings" => {
+            let defaults = inputs::defaults(d.need_str("inputKind")?)?;
+            Ok(json!({ "defaultInputSettings": defaults }))
+        }
         "GetInputSettings" => {
             let world = World::new(ctx.live()?, None);
             let source = input(&world, &d)?;
+            let kind = world::input_kind(source);
+            let defaults = inputs::defaults(kind)?;
+            let mut settings = settings_of(source);
+            if let Some(fields) = settings.as_object_mut() {
+                fields.retain(|key, value| defaults.get(key) != Some(value));
+            }
             Ok(json!({
-                "inputSettings": settings_of(source),
-                "inputKind": world::input_kind(source),
+                "inputSettings": settings,
+                "inputKind": kind,
             }))
         }
         "SetInputSettings" => {
@@ -1128,104 +1473,122 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             ctx.patch(|_| Ok(audio_patch(&id, "monitor", json!(monitor))), false)?;
             Ok(Value::Null)
         }
+        "GetInputPropertiesListPropertyItems" => inputs::properties(ctx, &d),
+        "PressInputPropertiesButton" => {
+            let world = World::new(ctx.live()?, None);
+            let source = input(&world, &d)?;
+            let property = d.need_str("propertyName")?;
+            if source.kind.label() != "browser" || property != "refreshnocache" {
+                return Err(Fail::new(
+                    code::RESOURCE_NOT_CONFIGURABLE,
+                    "propertyName: only browser inputs have a `refreshnocache` button in Isocast.",
+                ));
+            }
+            ctx.act(Method::RefreshBrowser {
+                source: source.id.clone(),
+            })?;
+            Ok(Value::Null)
+        }
 
         // Transitions
         "GetTransitionKindList" => Ok(json!({
-            "transitionKinds": ["cut_transition", "fade_transition", "swipe_transition",
-                "slide_transition", "fade_to_color_transition", "wipe_transition",
-                "obs_stinger_transition"],
+            "transitionKinds": TRANSITIONS.iter().map(|spec| spec.kind).collect::<Vec<_>>(),
         })),
         "GetSceneTransitionList" => {
-            let world = World::new(ctx.live()?, None);
-            let setup = world.setup.as_ref().ok_or_else(no_setup)?;
-            let (name, kind) = transition_name(&setup.transition);
-            let mut list = vec![
-                transition_entry("Cut", "cut_transition"),
-                transition_entry("Fade", "fade_transition"),
-            ];
-            if name != "Cut" && name != "Fade" {
-                list.push(transition_entry(name, kind));
-            }
+            let setup = ctx.live()?.setup.ok_or_else(no_setup)?;
+            let current = current_transition(&setup.transition);
+            let name = preset_name(&setup, &setup.transition);
+            let list: Vec<Value> = TRANSITIONS
+                .iter()
+                .filter(|spec| spec.label != "stinger" || spec.name == name)
+                .filter(|spec| !setup.transition_presets.contains_key(spec.name))
+                .map(|spec| spec.entry(spec.name))
+                .chain(
+                    setup
+                        .transition_presets
+                        .iter()
+                        .map(|(name, t)| current_transition(t).entry(name)),
+                )
+                .collect();
             Ok(json!({
                 "currentSceneTransitionName": name,
                 "currentSceneTransitionUuid": uuid("transition", name),
-                "currentSceneTransitionKind": kind,
+                "currentSceneTransitionKind": current.kind,
                 "transitions": list,
             }))
         }
         "GetCurrentSceneTransition" => {
-            let world = World::new(ctx.live()?, None);
-            let setup = world.setup.as_ref().ok_or_else(no_setup)?;
-            let (name, kind) = transition_name(&setup.transition);
-            let fixed = kind == "cut_transition";
-            Ok(json!({
-                "transitionName": name,
-                "transitionUuid": uuid("transition", name),
-                "transitionKind": kind,
-                "transitionFixed": fixed,
-                "transitionDuration": if fixed { Value::Null } else { json!(setup.transition.duration_ms) },
-                "transitionConfigurable": false,
-                "transitionSettings": null,
-            }))
+            let setup = ctx.live()?.setup.ok_or_else(no_setup)?;
+            let t = &setup.transition;
+            let spec = current_transition(t);
+            let mut entry = spec.entry(preset_name(&setup, t));
+            entry["transitionDuration"] = json!((!spec.fixed()).then_some(t.duration_ms));
+            entry["transitionSettings"] = transition_settings(t);
+            Ok(entry)
         }
         "SetCurrentSceneTransition" => {
-            let wanted = d.need_str("transitionName")?.to_string();
+            let wanted = d.need_str("transitionName")?;
+            inputs::edit(ctx, |world| {
+                let setup = world.setup.as_mut().ok_or_else(no_setup)?;
+                if preset_name(setup, &setup.transition) == wanted {
+                    return Ok(Value::Null);
+                }
+                if let Some(saved) = setup.transition_presets.get(wanted) {
+                    setup.transition = saved.clone();
+                } else {
+                    let next = TRANSITIONS.iter()
+                        .find(|spec| spec.name == wanted && spec.label != "stinger")
+                        .ok_or_else(|| Fail::new(
+                            code::RESOURCE_NOT_FOUND,
+                            format!("No transition was found by the name `{wanted}`; see GetSceneTransitionList."),
+                        ))?;
+                    // A typed replacement also clears nested fields of the old kind.
+                    let t = &setup.transition;
+                    setup.transition = serde_json::from_value(json!({
+                        "kind": next.label,
+                        "duration_ms": if current_transition(t).fixed() { 300 } else { t.duration_ms },
+                    })).map_err(|e| Fail::new(code::REQUEST_PROCESSING_FAILED, e.to_string()))?;
+                }
+                Ok(Value::Null)
+            })
+        }
+        "SetCurrentSceneTransitionDuration" => {
+            let ms = d.need_number(
+                "transitionDuration",
+                50.0,
+                f64::from(isocast_protocol::MAX_TRANSITION_MS),
+            )?;
             ctx.patch(
                 |world| {
-                    let setup = world.setup.as_ref().ok_or_else(no_setup)?;
-                    let current = transition_name(&setup.transition).0;
-                    let old = serde_json::to_value(&setup.transition).unwrap_or_default();
-                    let new = match wanted.as_str() {
-                        name if name == current => return Ok(json!({})),
-                        "Cut" => json!({ "kind": "cut" }),
-                        "Fade" => json!({
-                            "kind": "fade",
-                            "duration_ms": if setup.transition.duration_ms == 0 { 300 } else { setup.transition.duration_ms },
-                        }),
-                        other => {
-                            return Err(Fail::new(
-                                code::RESOURCE_NOT_FOUND,
-                                format!(
-                                    "No transition was found by the name `{other}`. \
-                                     Transitions: `Cut`, `Fade`{}.",
-                                    if current != "Cut" && current != "Fade" {
-                                        format!(", `{current}`")
-                                    } else {
-                                        String::new()
-                                    }
-                                ),
-                            ));
-                        }
-                    };
-                    // Fields of the old kind go.
-                    let mut patch = Map::new();
-                    for key in old.as_object().into_iter().flatten().map(|(k, _)| k) {
-                        patch.insert(key.clone(), Value::Null);
+                    let t = &world.setup.as_ref().ok_or_else(no_setup)?.transition;
+                    let spec = current_transition(t);
+                    if spec.fixed() {
+                        return Err(Fail::new(
+                            code::RESOURCE_NOT_CONFIGURABLE,
+                            format!("{} has a fixed duration.", spec.name),
+                        ));
                     }
-                    patch.extend(new.as_object().cloned().unwrap_or_default());
-                    Ok(json!({ "transition": patch }))
+                    Ok(json!({ "transition": { "duration_ms": ms.round() as u32 } }))
                 },
                 false,
             )?;
             Ok(Value::Null)
         }
-        "SetCurrentSceneTransitionDuration" => {
-            let ms = d.need_number("transitionDuration", 50.0, 20000.0)?;
-            let max = f64::from(isocast_protocol::MAX_TRANSITION_MS);
-            if ms > max {
-                return Err(Fail::new(
-                    code::REQUEST_FIELD_OUT_OF_RANGE,
-                    format!("transitionDuration: Isocast's transitions take at most {max} ms"),
-                ));
-            }
+        "SetCurrentSceneTransitionSettings" => {
+            let settings = d
+                .get("transitionSettings")
+                .ok_or_else(|| missing("transitionSettings"))?;
+            let settings = settings.as_object().ok_or_else(|| {
+                Fail::new(
+                    code::INVALID_REQUEST_FIELD_TYPE,
+                    "The field value of `transitionSettings` must be an object.",
+                )
+            })?;
+            let overlay = d.bool("overlay")?.unwrap_or(true);
             ctx.patch(
                 |world| {
-                    let setup = world.setup.as_ref().ok_or_else(no_setup)?;
-                    let kind = serde_json::to_value(&setup.transition)
-                        .ok()
-                        .and_then(|v| v.get("kind").cloned())
-                        .unwrap_or(json!("cut"));
-                    Ok(json!({ "transition": { "kind": kind, "duration_ms": ms.round() as u32 } }))
+                    let t = &world.setup.as_ref().ok_or_else(no_setup)?.transition;
+                    transition_settings_patch(t, settings, overlay)
                 },
                 false,
             )?;
@@ -1247,105 +1610,24 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
         }
 
         // Scene items
-        "GetSceneItemList" => {
-            let world = World::new(ctx.live()?, None);
-            let scene = scene(&world, &d)?;
-            Ok(json!({ "sceneItems": world.item_list(scene) }))
-        }
-        "GetSceneItemId" => {
-            let world = World::new(ctx.live()?, None);
-            let scene = scene(&world, &d)?;
-            let name = d.need_str("sourceName")?;
-            let offset = d
-                .number("searchOffset", -1.0, f64::from(i32::MAX))?
-                .unwrap_or(0.0) as i64;
-            let matches: Vec<(usize, &SceneItem)> = scene
-                .items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| {
-                    world.item_source(item).0 == name
-                        || item.source.as_deref() == Some(name)
-                        || item.scene.as_deref() == Some(name)
-                        || item.id.as_deref() == Some(name)
-                })
-                .collect();
-            let found = if offset < 0 {
-                matches.last()
-            } else {
-                matches.get(offset as usize)
-            };
-            let (index, item) = found.ok_or_else(|| {
-                Fail::new(
-                    code::RESOURCE_NOT_FOUND,
-                    format!(
-                        "No scene items were found in the specified scene by that name or offset: `{name}`."
-                    ),
-                )
-            })?;
-            Ok(json!({ "sceneItemId": world::item_id(&scene.id, item, *index) }))
-        }
-        "GetSceneItemSource" => {
-            let world = World::new(ctx.live()?, None);
-            let scene = scene(&world, &d)?;
-            let (_, item) = item(&world, scene, &d)?;
-            let (name, id, _, _) = world.item_source(item);
-            Ok(json!({ "sourceName": name, "sourceUuid": id }))
-        }
-        "GetSceneItemTransform" => {
-            let world = World::new(ctx.live()?, None);
-            let scene = scene(&world, &d)?;
-            let (_, item) = item(&world, scene, &d)?;
-            Ok(json!({ "sceneItemTransform": world::transform(item) }))
-        }
-        "GetSceneItemEnabled" => {
-            let world = World::new(ctx.live()?, None);
-            let scene = scene(&world, &d)?;
-            let (_, item) = item(&world, scene, &d)?;
-            Ok(json!({ "sceneItemEnabled": item.visible }))
-        }
-        "GetSceneItemLocked" => {
-            let world = World::new(ctx.live()?, None);
-            let scene = scene(&world, &d)?;
-            let (_, item) = item(&world, scene, &d)?;
-            Ok(json!({ "sceneItemLocked": item.locked }))
-        }
-        "GetSceneItemIndex" => {
-            let world = World::new(ctx.live()?, None);
-            let scene = scene(&world, &d)?;
-            let (index, _) = item(&world, scene, &d)?;
-            Ok(json!({ "sceneItemIndex": index }))
-        }
-        "SetSceneItemEnabled" | "SetSceneItemLocked" => {
-            let (field, key) = if request_type == "SetSceneItemEnabled" {
-                ("visible", "sceneItemEnabled")
-            } else {
-                ("locked", "sceneItemLocked")
-            };
-            let value = d.need_bool(key)?;
-            let world = World::new(ctx.live()?, None);
-            let scene_id = scene(&world, &d)?.id.clone();
-            let item_id = d.need_number("sceneItemId", 0.0, f64::from(i32::MAX))? as i64;
-            ctx.patch(
-                |world| {
-                    let scene = world.scene(&scene_id).ok_or_else(|| {
-                        Fail::new(code::RESOURCE_NOT_FOUND, "the scene went away")
-                    })?;
-                    let (index, _) = world.find_item(scene, item_id).ok_or_else(|| {
-                        Fail::new(
-                            code::RESOURCE_NOT_FOUND,
-                            format!(
-                                "No scene items were found in scene `{}` with the id `{item_id}`.",
-                                world.scene_name(&scene_id)
-                            ),
-                        )
-                    })?;
-                    item_patch(world, &scene_id, index, json!({ field: value }))
-                },
-                false,
-            )?;
-            Ok(Value::Null)
-        }
+        "GetSceneItemList"
+        | "GetGroupSceneItemList"
+        | "GetSceneItemId"
+        | "GetSceneItemSource"
+        | "CreateSceneItem"
+        | "RemoveSceneItem"
+        | "DuplicateSceneItem"
+        | "GetSceneItemTransform"
+        | "SetSceneItemTransform"
+        | "GetSceneItemEnabled"
+        | "SetSceneItemEnabled"
+        | "GetSceneItemLocked"
+        | "SetSceneItemLocked"
+        | "GetSceneItemIndex"
+        | "SetSceneItemIndex"
+        | "GetSceneItemBlendMode"
+        | "SetSceneItemBlendMode"
+        | "GetSceneItemBlendMethod" => scenes::handle(ctx, request_type, &d),
 
         // Sources
         "GetSourceActive" => {
@@ -1401,42 +1683,11 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             let (index, filter) = find_filter(source, d.need_str("filterName")?)?;
             Ok(filter_entry(filter, index))
         }
-        "CreateSourceFilter" => {
-            let name = d.need_str("filterName")?.to_string();
-            let kind = d.need_str("filterKind")?.to_string();
-            let mut settings = match d.get("filterSettings") {
-                None => Map::new(),
-                Some(Value::Object(settings)) => settings.clone(),
-                Some(_) => {
-                    return Err(Fail::new(
-                        code::INVALID_REQUEST_FIELD_TYPE,
-                        "The field value of `filterSettings` must be an object.",
-                    ));
-                }
-            };
-            filter_defaults(&kind)?;
-            let world = World::new(ctx.live()?, None);
-            let source = filter_source(&world, &d)?;
-            if source.filters.iter().any(|f| f.key() == name) {
-                return Err(Fail::new(
-                    601,
-                    format!("A filter already exists by the name `{name}`."),
-                ));
-            }
-            settings.insert("id".into(), json!(name));
-            settings.insert("kind".into(), json!(kind));
-            let patch = json!({ "sources": [{ "id": source.id, "filters": [settings] }] });
-            ctx.patch(|_| Ok(patch.clone()), false)?;
-            Ok(Value::Null)
-        }
-        "RemoveSourceFilter" => {
-            let world = World::new(ctx.live()?, None);
-            let source = filter_source(&world, &d)?;
-            let (_, filter) = find_filter(source, d.need_str("filterName")?)?;
-            let patch = json!({ "sources": [{ "id": source.id,
-                "filters": [filter_patch(filter, json!({ "remove": true }))] }] });
-            ctx.patch(|_| Ok(patch.clone()), false)?;
-            Ok(Value::Null)
+        "CreateSourceFilter"
+        | "RemoveSourceFilter"
+        | "SetSourceFilterName"
+        | "SetSourceFilterIndex" => {
+            inputs::edit(ctx, |world| inputs::change_filter(world, &d, request_type))
         }
         "SetSourceFilterEnabled" => {
             let enabled = d.need_bool("filterEnabled")?;
@@ -2209,31 +2460,18 @@ pub fn settings_of(source: &Source) -> Value {
 const KNOWN: &[&str] = &[
     "GetPersistentData",
     "SetPersistentData",
-    "CreateSceneCollection",
-    "CreateProfile",
-    "RemoveProfile",
     "GetProfileParameter",
     "SetProfileParameter",
-    "SetVideoSettings",
     "GetStreamServiceSettings",
     "SetStreamServiceSettings",
-    "SetRecordDirectory",
-    "SetSourceFilterName",
-    "SetSourceFilterIndex",
-    "GetHotkeyList",
     "TriggerHotkeyByName",
     "TriggerHotkeyByKeySequence",
-    "CreateInput",
-    "RemoveInput",
-    "GetInputDefaultSettings",
     "GetInputAudioTracks",
     "SetInputAudioTracks",
     "GetInputDeinterlaceMode",
     "SetInputDeinterlaceMode",
     "GetInputDeinterlaceFieldOrder",
     "SetInputDeinterlaceFieldOrder",
-    "GetInputPropertiesListPropertyItems",
-    "PressInputPropertiesButton",
     "GetMediaInputStatus",
     "SetMediaInputCursor",
     "OffsetMediaInputCursor",
@@ -2245,20 +2483,9 @@ const KNOWN: &[&str] = &[
     "StopOutput",
     "GetOutputSettings",
     "SetOutputSettings",
-    "GetGroupSceneItemList",
-    "CreateSceneItem",
-    "RemoveSceneItem",
-    "DuplicateSceneItem",
-    "SetSceneItemTransform",
-    "SetSceneItemIndex",
-    "GetSceneItemBlendMode",
-    "SetSceneItemBlendMode",
-    "CreateScene",
-    "RemoveScene",
-    "SetSceneSceneTransitionOverride",
+    "SetSceneItemBlendMethod",
     "SaveSourceScreenshot",
     "SendStreamCaption",
-    "SetCurrentSceneTransitionSettings",
     "GetCurrentSceneTransitionCursor",
     "SetTBarPosition",
     "OpenInputPropertiesDialog",
@@ -2276,6 +2503,270 @@ mod tests {
         assert!((db_to_mul(-6.0) - 0.501).abs() < 0.001);
         assert!((mul_to_db(0.5) + 6.02).abs() < 0.01);
         assert_eq!(mul_to_db(0.0), -100.0);
+    }
+
+    #[test]
+    fn video_pairs_preserve_the_other_settings_and_never_round_fps() {
+        use isocast_protocol::Setup;
+        use isocast_protocol::library::{Collection, Profile};
+        let setup = Setup::from_parts(
+            Collection::blank("Scenes", 1920, 1080),
+            Profile::starter("Main"),
+        );
+        let patch = video_patch(
+            &setup,
+            &Data(&json!({
+                "fpsNumerator": 60000, "fpsDenominator": 2000,
+                "baseWidth": 3840, "baseHeight": 2160,
+            })),
+        )
+        .unwrap();
+        let changed: Setup =
+            serde_json::from_value(isocast_protocol::change::merge_patch(&json!(setup), &patch))
+                .unwrap();
+        assert_eq!(
+            video_settings(
+                &changed.canvas,
+                changed.recording.program.size(&changed.canvas)
+            ),
+            json!({
+                "fpsNumerator": 30, "fpsDenominator": 1,
+                "baseWidth": 3840, "baseHeight": 2160,
+                "outputWidth": 1920, "outputHeight": 1080,
+            })
+        );
+        for (data, expected) in [
+            (json!({"outputWidth": 1280}), code::MISSING_REQUEST_FIELD),
+            (
+                json!({"fpsNumerator": 60000, "fpsDenominator": 1001}),
+                code::REQUEST_FIELD_OUT_OF_RANGE,
+            ),
+            (
+                json!({"baseWidth": 1281, "baseHeight": 720}),
+                code::REQUEST_FIELD_OUT_OF_RANGE,
+            ),
+            (
+                json!({"outputWidth": 3840, "outputHeight": 2160}),
+                code::REQUEST_FIELD_OUT_OF_RANGE,
+            ),
+        ] {
+            assert_eq!(
+                video_patch(&setup, &Data(&data)).unwrap_err().code,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn transition_settings_reset_only_public_fields() {
+        use isocast_protocol::Transition;
+        let wipe: Transition = serde_json::from_value(json!({
+            "kind": "luma_wipe", "duration_ms": 700, "image": "pattern.png",
+            "pattern": "circle", "softness": 0.5, "invert": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            transition_settings(&wipe),
+            json!({"pattern":"circle", "softness":0.5, "invert":true})
+        );
+        let settings = json!({"invert":false});
+        for (overlay, expected) in [(true, "circle"), (false, "horizontal")] {
+            let patch =
+                transition_settings_patch(&wipe, settings.as_object().unwrap(), overlay).unwrap();
+            let next: Transition = serde_json::from_value(isocast_protocol::change::merge_patch(
+                &json!(wipe),
+                &patch["transition"],
+            ))
+            .unwrap();
+            assert_eq!(next.duration_ms, 700);
+            assert_eq!(next.file(), Some("pattern.png"));
+            assert_eq!(transition_settings(&next)["pattern"], expected);
+            assert_eq!(transition_settings(&next)["invert"], false);
+        }
+        let stinger: Transition =
+            serde_json::from_value(json!({"kind":"stinger", "file":"clip.mov"})).unwrap();
+        assert!(current_transition(&stinger).fixed());
+        assert_eq!(transition_settings(&stinger), json!({}));
+        for (t, key) in [
+            (&stinger, "file"),
+            (&wipe, "image"),
+            (&wipe, "kind"),
+            (&wipe, "duration_ms"),
+        ] {
+            let forbidden = Map::from_iter([(key.to_string(), json!("other"))]);
+            assert_eq!(
+                transition_settings_patch(t, &forbidden, true)
+                    .unwrap_err()
+                    .code,
+                code::INVALID_REQUEST_FIELD
+            );
+        }
+    }
+
+    #[test]
+    fn input_and_scene_item_share_a_lifetime_across_placements_and_routes() {
+        let mut setup = isocast_protocol::Setup::quick(&["test-pattern".into()]).unwrap();
+        setup.scenes.push(
+            serde_json::from_value(json!({
+                "id":"stage", "items":[{"rect":{"x":0,"y":0,"width":100,"height":100}}]
+            }))
+            .unwrap(),
+        );
+        let mut world = World {
+            revision: 12,
+            setup: Some(setup.clone()),
+            program: None,
+            preview: None,
+        };
+        let data = json!({
+            "sceneUuid":uuid("scene", "stage"), "inputKind":"ffmpeg_source",
+            "inputName":"Clip", "inputSettings":{"files":["clip.mp4"]}, "sceneItemEnabled":false
+        });
+        let created = inputs::create(&mut world, &Data(&data)).unwrap();
+        assert_eq!(
+            inputs::create(&mut world, &Data(&data)).unwrap_err().code,
+            601
+        );
+        let input = json!({"inputUuid":created["inputUuid"]});
+        let id = super::input(&world, &Data(&input)).unwrap().id.clone();
+        let item = &world.item_list(&world.scenes()[0])[1];
+        assert_eq!(item["sceneItemId"], created["sceneItemId"]);
+        assert_eq!(item["sceneItemEnabled"], false);
+        let live = world.setup.as_mut().unwrap();
+        assert_eq!(live.recording.program.audio, std::slice::from_ref(&id));
+        let mut nested = live.scenes[0].items[1].clone();
+        nested.id = Some("second".into());
+        live.scenes[0].items[0].children.push(nested);
+        live.recording.iso.sources.push(id.clone());
+        live.recording.iso.source_audio.insert(id.clone(), vec![id]);
+        inputs::remove(&mut world, &Data(&input)).unwrap();
+        assert_eq!(world.setup, Some(setup));
+    }
+
+    #[test]
+    fn filter_order_and_settings_survive_renaming_an_implicit_key() {
+        let setup = isocast_protocol::Setup::quick(&["test-pattern".into()]).unwrap();
+        let mut world = World {
+            revision: 1,
+            setup: Some(setup),
+            program: None,
+            preview: None,
+        };
+        let mut data = json!({
+            "sourceUuid":uuid("input", "test-pattern"), "filterName":"sharpen", "filterKind":"sharpen"
+        });
+        inputs::change_filter(&mut world, &Data(&data), "CreateSourceFilter").unwrap();
+        data["filterKind"] = json!("color_correction");
+        data["filterName"] = json!("color_correction");
+        data["filterSettings"] = json!({"opacity":0.5});
+        inputs::change_filter(&mut world, &Data(&data), "CreateSourceFilter").unwrap();
+        data["newFilterName"] = json!("sharpen");
+        assert_eq!(
+            inputs::change_filter(&mut world, &Data(&data), "SetSourceFilterName")
+                .unwrap_err()
+                .code,
+            601
+        );
+        data["newFilterName"] = json!("grade");
+        inputs::change_filter(&mut world, &Data(&data), "SetSourceFilterName").unwrap();
+        data["filterName"] = json!("grade");
+        data["filterIndex"] = json!(2);
+        assert_eq!(
+            inputs::change_filter(&mut world, &Data(&data), "SetSourceFilterIndex")
+                .unwrap_err()
+                .code,
+            code::REQUEST_FIELD_OUT_OF_RANGE
+        );
+        data["filterIndex"] = json!(0);
+        inputs::change_filter(&mut world, &Data(&data), "SetSourceFilterIndex").unwrap();
+        let filters = &world.sources()[0].filters;
+        assert_eq!(filters[0].key(), "grade");
+        assert_eq!(
+            filter_entry(&filters[0], 0)["filterSettings"]["opacity"],
+            0.5
+        );
+        assert_eq!(filters[1].key(), "sharpen");
+    }
+
+    #[test]
+    fn scene_item_edits_keep_ids_settings_and_revision() {
+        let mut world = World {
+            revision: 12,
+            setup: Some(isocast_protocol::Setup::quick(&["test-pattern".into()]).unwrap()),
+            program: None,
+            preview: None,
+        };
+        let mut call = |kind: &str, data: Value| -> Result<_, Fail> {
+            let (reply, apply) = scenes::plan(&world, kind, &Data(&data), None, None)?;
+            if let Some(params) = apply {
+                assert_eq!(params.revision, world.revision);
+                let Change::Setup(setup) = params.change else {
+                    panic!("expected a typed setup")
+                };
+                assert!(setup.validate().is_empty());
+                world.setup = Some(*setup);
+                world.revision += 1;
+            }
+            Ok((reply, world.revision))
+        };
+        let (scene, _) = call("CreateScene", json!({"sceneName":"Test"})).unwrap();
+        let id = &scene["sceneUuid"];
+        assert_eq!(
+            call(
+                "CreateSceneItem",
+                json!({"sceneUuid": id, "sourceUuid": id, "sceneItemEnabled": false})
+            )
+            .unwrap_err()
+            .code,
+            code::INVALID_REQUEST_FIELD
+        );
+        let (first, _) = call(
+            "CreateSceneItem",
+            json!({
+                "sceneUuid": id, "sourceName":"test-pattern", "sceneItemEnabled":false
+            }),
+        )
+        .unwrap();
+        let a = &first["sceneItemId"];
+        call("SetSceneItemTransform", json!({
+            "sceneUuid":id, "sceneItemId":a, "sceneItemTransform":{
+                "positionX":24, "rotation":90, "scaleX":-0.5, "scaleY":0.5,
+                "boundsType":"OBS_BOUNDS_STRETCH", "boundsWidth":320, "boundsHeight":180, "cropLeft":10
+            }
+        })).unwrap();
+        call(
+            "SetSceneItemBlendMode",
+            json!({
+                "sceneUuid":id, "sceneItemId":a, "sceneItemBlendMode":"OBS_BLEND_SCREEN"
+            }),
+        )
+        .unwrap();
+        let (second, _) = call(
+            "DuplicateSceneItem",
+            json!({"sceneUuid":id, "sceneItemId":a}),
+        )
+        .unwrap();
+        let b = &second["sceneItemId"];
+        assert_ne!(a, b);
+        let move_to = |n| json!({"sceneUuid":id, "sceneItemId":b, "sceneItemIndex":n});
+        let (_, revision) = call("SetSceneItemIndex", move_to(0)).unwrap();
+        assert_eq!(call("SetSceneItemIndex", move_to(0)).unwrap().1, revision);
+        assert_eq!(call("SetSceneItemIndex", move_to(2)).unwrap_err().code, 402);
+        let (list, _) = call("GetSceneItemList", scene).unwrap();
+        let items = &list["sceneItems"];
+        assert_eq!(&items[0]["sceneItemId"], b);
+        assert_eq!(&items[1]["sceneItemId"], a);
+        assert_eq!(items[0]["sceneItemEnabled"], false);
+        assert_eq!(items[0]["sceneItemBlendMode"], "OBS_BLEND_SCREEN");
+        assert_eq!(
+            items[0]["sceneItemTransform"],
+            items[1]["sceneItemTransform"]
+        );
+        let t = &items[0]["sceneItemTransform"];
+        assert!((t["positionX"].as_f64().unwrap() - 24.).abs() < 1e-5);
+        assert_eq!(t["scaleX"], -0.5);
+        assert_eq!(t["rotation"], 90.);
+        assert_eq!(t["cropLeft"], 10);
     }
 
     #[test]

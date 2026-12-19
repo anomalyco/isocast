@@ -133,6 +133,7 @@ jobs:
       id-token: write
       contents: write
     env:
+      ISOCAST_APP_TARGET: isocast-rune
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -365,8 +366,196 @@ jobs:
           print('Temporary keychain, API key and certificate removed')
           PY
 
-  attach-linux:
-    needs: [preflight, release, linux-packages]
+  # Build and verify the release-profile unsigned Windows x64 installer
+  # without secrets or write permissions. Optional virtual camera DLLs stay
+  # omitted until Authenticode signing (#121) is configured.
+  windows-package:
+    needs: preflight
+    if: needs.preflight.outputs.proceed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      ISOCAST_APP_TARGET: isocast-rune
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      TAG: ${{ needs.preflight.outputs.tag }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      - name: Check release source, version and clean updater environment
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ needs.preflight.outputs.commit }}"
+          python - <<'PY'
+          import os, sys, tomllib
+          with open('Cargo.toml', 'rb') as file:
+              version = tomllib.load(file)['workspace']['package']['version']
+          if version != os.environ['VERSION']:
+              sys.exit('tag/input version does not match workspace.package.version')
+          forbidden = [k for k in ('ISOCAST_WINDOWS_UPDATE_TEST', 'ISOCAST_WINDOWS_UPDATE_KEY',
+                                   'ISOCAST_WINDOWS_APPCAST_URL', 'ISOCAST_WINDOWS_BUILD_VERSION')
+                       if os.environ.get(k)]
+          if forbidden:
+              sys.exit(f'production Windows release must not set test updater overrides: {forbidden}')
+          PY
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version --verbose
+          cargo --version
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: release-windows-x64
+
+      - name: Build release engine, CLI, capture and browser helpers
+        run: cargo build --release --locked -j 2 -p isocast-daemon -p isocast-cli -p isocast-platform-windows -p isocast-browser --bins
+
+      # Separate single-job build so the desktop app has the 16 GB runner to itself.
+      - name: Build release desktop app
+        run: cargo build --release --locked -j 1 -p "$ISOCAST_APP_TARGET" --bins
+
+      - name: Cache the pinned DXC archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/package-tools/dxc_2025_02_20.zip
+          key: windows-dxc-${{ hashFiles('scripts/windows/dxc_2025_02_20.zip.sha256') }}
+
+      - name: Package unsigned release installer
+        # Includes the pinned, security-patched WinSparkle source build.
+        # Optional DirectShow/MF virtual camera DLLs remain omitted until #121.
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory | Where-Object Name -Match '^\d+\.\d+\.\d+$' | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          $crt = Get-ChildItem "$($redist.FullName)\x64" -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+          if (-not $crt) { throw 'x64 app-local Visual C++ CRT not found' }
+          ./scripts/windows/package.ps1 -BinDir target/release -OutputDir "$env:RUNNER_TEMP/windows-package" -ToolsDir "$env:RUNNER_TEMP/package-tools" -CrtDir $crt.FullName -Version $env:VERSION
+
+      - name: Verify production updater identity, omitted vcam DLLs and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $pkgDir = "$env:RUNNER_TEMP/windows-package"
+          $meta = Get-Content -Raw -LiteralPath "$pkgDir/payload/package.json" | ConvertFrom-Json
+          $keyLines = @(Get-Content 'scripts/sparkle/public-ed-key.txt' | Where-Object { $_.Trim() -and -not $_.TrimStart().StartsWith('#') })
+          if ($keyLines.Count -ne 1) { throw "Expected one public key in scripts/sparkle/public-ed-key.txt, found $($keyLines.Count)" }
+          $expectedKey = $keyLines[0].Trim()
+          if ($meta.version -ne $env:VERSION) { throw "Package version $($meta.version) != $($env:VERSION)" }
+          if ($meta.app_target -ne $env:ISOCAST_APP_TARGET) { throw "Unexpected app_target: $($meta.app_target) != $($env:ISOCAST_APP_TARGET)" }
+          if ($meta.architecture -ne 'x64') { throw "Unexpected architecture: $($meta.architecture)" }
+          if ($meta.signed -ne $false) { throw 'Expected unsigned release metadata until Authenticode (#121) is wired' }
+          if ($meta.updater.test_only -ne $false) { throw 'Production release installer must not be marked test_only' }
+          if ($meta.updater.version -ne $env:VERSION -or $meta.updater.build_version -ne $env:VERSION) {
+            throw "Updater version mismatch: version=$($meta.updater.version) build=$($meta.updater.build_version)"
+          }
+          if ($meta.updater.public_key -ne $expectedKey) { throw 'Embedded update public key does not match scripts/sparkle/public-ed-key.txt' }
+          if ($meta.updater.feed_url -ne 'https://github.com/anomalyco/isocast/releases/latest/download/appcast-windows.xml') {
+            throw "Unexpected production update feed URL: $($meta.updater.feed_url)"
+          }
+          $vcamDlls = @(Get-ChildItem -LiteralPath "$pkgDir/payload" -Filter 'isocast-camera-*.dll')
+          if ($vcamDlls.Count -ne 0) { throw "Unsigned release must omit virtual camera DLLs: $($vcamDlls.Name -join ', ')" }
+          $name = "Isocast-$($env:VERSION)-windows-x64-setup.exe"
+          $setup = Join-Path $pkgDir $name
+          $shaFile = "$setup.sha256"
+          if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "Missing installer: $setup" }
+          if (-not (Test-Path -LiteralPath $shaFile -PathType Leaf)) { throw "Missing checksum: $shaFile" }
+          $actual = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $recorded = (Get-Content -Raw -LiteralPath $shaFile).Trim()
+          if ($recorded -ne "$actual  $name") { throw "Checksum mismatch: $recorded != $actual  $name" }
+          Write-Host "Verified unsigned release installer $name ($((Get-Item -LiteralPath $setup).Length) bytes, sha256=$actual)"
+
+      - name: Install and uninstall without deleting user files
+        id: lifecycle
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = "$env:RUNNER_TEMP/windows-package/Isocast-$($env:VERSION)-windows-x64-setup.exe"
+          $install = "$env:LOCALAPPDATA\Programs\Isocast"
+          $process = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Install failed: $($process.ExitCode)" }
+          foreach ($dll in 'dxcompiler.dll', 'dxil.dll') {
+            if (-not (Test-Path -LiteralPath (Join-Path $install $dll) -PathType Leaf)) {
+              throw "Installer did not place $dll beside isocastd.exe"
+            }
+          }
+          if (@(Get-ChildItem -LiteralPath $install -Filter 'isocast-camera-*.dll').Count -ne 0) {
+            throw 'Unsigned installer placed virtual camera DLLs in install directory'
+          }
+          & "$install\isocast.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw 'Installed CLI did not load' }
+          $env:ISOCAST_CALIBRATION = 'off'
+          $daemon = Start-Process "$install\isocastd.exe" -PassThru -NoNewWindow -RedirectStandardOutput "$env:RUNNER_TEMP/installed-isocastd.out" -RedirectStandardError "$env:RUNNER_TEMP/installed-isocastd.err"
+          $null = $daemon.Handle
+          $deadline = (Get-Date).AddSeconds(60)
+          do {
+            Start-Sleep -Milliseconds 250
+            $status = & "$install\isocast.exe" status --json | ConvertFrom-Json
+          } until ($status.daemon.pid -eq $daemon.Id -or $daemon.HasExited -or (Get-Date) -gt $deadline)
+          if ($status.daemon.pid -ne $daemon.Id) { throw 'The installed daemon did not start' }
+          & "$install\isocast.exe" get --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Installed CLI could not reach its daemon' }
+          New-Item -ItemType Directory -Force "$install\recordings", "$env:LOCALAPPDATA\Isocast" | Out-Null
+          'keep recording' | Set-Content "$install\recordings\keep.mp4"
+          'keep settings' | Set-Content "$env:LOCALAPPDATA\Isocast\packaging-sentinel"
+          $log = "$env:RUNNER_TEMP\isocast-uninstall.log"
+          $process = Start-Process "$install\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/LOG="{0}"' -f $log) -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Uninstall failed: $($process.ExitCode)" }
+          if (-not $daemon.WaitForExit(5000)) { throw 'Uninstall did not stop the installed daemon' }
+          $daemon.Dispose()
+          if (Test-Path "$install\isocast.exe") { throw 'Executable remains after uninstall' }
+          if ((Get-Content "$install\recordings\keep.mp4") -ne 'keep recording') { throw 'Recording removed or changed' }
+          if ((Get-Content "$env:LOCALAPPDATA\Isocast\packaging-sentinel") -ne 'keep settings') { throw 'Settings removed or changed' }
+
+      - name: Keep uninstall diagnostics
+        if: failure() && steps.lifecycle.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-release-uninstall-log
+          path: |
+            ${{ runner.temp }}/isocast-uninstall.log
+            ${{ runner.temp }}/installed-isocastd.err
+          retention-days: 7
+
+      - name: Stage release installer and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "$env:RUNNER_TEMP/windows-release-assets"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          $name = "Isocast-$($env:VERSION)-windows-x64-setup.exe"
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP/windows-package/$name" -Destination $stage
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP/windows-package/$name.sha256" -Destination $stage
+
+      - name: Upload unsigned Windows release installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: isocast-windows-x64
+          path: ${{ runner.temp }}/windows-release-assets
+          if-no-files-found: error
+          retention-days: 7
+
+  attach-packages:
+    needs: [preflight, release, linux-packages, windows-package]
+    if: >-
+      always() && !cancelled() &&
+      needs.preflight.outputs.proceed == 'true' &&
+      needs.release.result == 'success' &&
+      (needs.linux-packages.result == 'success' || needs.windows-package.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
@@ -378,12 +567,33 @@ jobs:
           ref: ${{ needs.preflight.outputs.commit }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.linux-packages.result == 'success'
         with:
           pattern: 'isocast-{deb-*,linux-*}'
           path: ${{ runner.temp }}/isocast-linux-packages
       - name: Attach Linux packages to the existing unpublished draft
+        if: needs.linux-packages.result == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.preflight.outputs.version }}
           ISOCAST_LINUX_ARTIFACTS: ${{ runner.temp }}/isocast-linux-packages
         run: python3 scripts/release-finalize.py --attach-linux "$VERSION" --output "$RUNNER_TEMP/staged"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.windows-package.result == 'success'
+        with:
+          name: isocast-windows-x64
+          path: ${{ runner.temp }}/isocast-windows-x64
+      - name: Attach unsigned Windows installer to the existing unpublished draft
+        if: needs.windows-package.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          ISOCAST_WINDOWS_ARTIFACTS: ${{ runner.temp }}/isocast-windows-x64
+        run: |
+          python3 scripts/release-finalize.py --attach-windows "$VERSION" --output "$RUNNER_TEMP/staged"
+          {
+            echo "## Unsigned Windows installer attached"
+            echo ""
+            echo "Attached \`Isocast-${VERSION}-windows-x64-setup.exe\` and its \`.sha256\` checksum to the unpublished draft."
+            echo "This installer is unsigned (Windows SmartScreen: **More info -> Run anyway**) and omits optional virtual camera DLLs until Authenticode signing (#121) is added."
+          } >> "$GITHUB_STEP_SUMMARY"

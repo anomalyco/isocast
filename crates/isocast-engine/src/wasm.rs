@@ -19,8 +19,8 @@
 //! wakes 1,000 times a second. Each call's wall time is still measured and
 //! reported (`engine.audio_filters`).
 //!
-//! Nothing here runs (no wasmtime engine, no threads) unless a setup uses
-//! a plugin's audio filter.
+//! Native effects share the kind registry and reports, but run through
+//! [`vst2`]'s bounded workers and never enter the WebAssembly runtime.
 
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -39,6 +39,8 @@ use wasmtime::component::{
 use wasmtime::{Config, Engine, Store, StoreContextMut, StoreLimits, StoreLimitsBuilder, Trap};
 
 use crate::SAMPLE_RATE;
+
+pub mod vst2;
 
 /// The work one call may do, in fuel (about one wasm instruction each),
 /// against the design's 3 ms deadline per 10 ms block: an endless loop
@@ -64,8 +66,10 @@ const TYPES: &str = "isocast:plugin/types@1.0.0";
 pub struct AudioFilterPlugin {
     /// `<plugin id>/<kind id>`.
     pub kind: String,
-    /// The component (`.wasm`) in the plugin's folder.
+    /// The component (`.wasm`) or approved effect in the plugin's folder.
     pub component: PathBuf,
+    /// A separately approved, isolated VST2 effect, never a Wasm input.
+    pub vst2_sha256: Option<String>,
     /// Where its compiled machine code is kept (`.cwasm`), in a folder only
     /// isocastd writes.
     pub cache: PathBuf,
@@ -106,13 +110,18 @@ fn installed() -> &'static Installed {
 /// changed are made again; those of a plugin that went are bypassed.
 pub fn set_installed(plugins: Vec<AudioFilterPlugin>) {
     let installed = installed();
-    let mut kinds = installed.kinds.write();
-    let mut next = HashMap::new();
-    for plugin in plugins {
-        let entry = Entry {
+    // A filesystem lookup must never hold the registry lock while
+    // a mixer is picking up new filter settings.
+    let entries: Vec<_> = plugins
+        .into_iter()
+        .map(|plugin| Entry {
             stamp: stamp(&plugin.component),
             plugin,
-        };
+        })
+        .collect();
+    let mut kinds = installed.kinds.write();
+    let mut next = HashMap::new();
+    for entry in entries {
         let entry = match kinds.get(&entry.plugin.kind) {
             Some(old) if **old == entry => old.clone(),
             _ => Arc::new(entry),
@@ -156,6 +165,9 @@ fn stamp(path: &Path) -> u64 {
 /// check it against the `audio-filter` world: what isocastd does at
 /// `plugin add`, so a component that can't run is refused there.
 pub fn prepare(plugin: &AudioFilterPlugin) -> Result<(), String> {
+    if plugin.vst2_sha256.is_some() {
+        return Err("a native effect must run in isocast-vst2".into());
+    }
     let runtime = runtime()?;
     let loaded = runtime.load(plugin, stamp(&plugin.component))?;
     // A trial instance checks the exports' types and that it starts.
@@ -747,6 +759,7 @@ struct FilterStats {
 
 struct StatsInner {
     state: PluginFilterState,
+    fuel_budget: u64,
     reason: Option<String>,
     calls: u64,
     /// Wall time and fuel of the last [`WINDOW`] calls (a ring).
@@ -765,6 +778,7 @@ impl FilterStats {
             runs_in,
             inner: Mutex::new(StatsInner {
                 state: PluginFilterState::Running,
+                fuel_budget: FUEL_PER_CALL,
                 reason: None,
                 calls: 0,
                 ns: Vec::new(),
@@ -830,7 +844,7 @@ impl FilterStats {
             calls: inner.calls,
             call_us: percentiles(&inner.ns, 0.001),
             fuel: percentiles(&inner.fuel, 1.0),
-            fuel_budget: FUEL_PER_CALL,
+            fuel_budget: inner.fuel_budget,
             failures: inner.failures,
             last_failure: inner.last_failure.clone(),
         }
@@ -856,6 +870,7 @@ pub(crate) struct PluginFilter {
 
 enum State {
     Ready(Box<Instance>),
+    Vst2(Box<vst2::Filter>),
     /// A fresh instance is being made after a failure.
     Making(Receiver<Result<(Instance, u32), Failure>>),
     Off,
@@ -891,6 +906,7 @@ impl PluginFilter {
     fn start(&mut self) {
         self.entry = lookup(&self.kind);
         self.state = State::Off;
+        self.latency = 0;
         let Some(entry) = self.entry.clone() else {
             self.off(format!(
                 "the plugin {:?} isn't installed",
@@ -902,6 +918,25 @@ impl PluginFilter {
             self.off(format!("its plugin {reason}"));
             return;
         }
+        if entry.plugin.vst2_sha256.is_some() {
+            self.stats.inner.lock().fuel_budget = 0;
+            let filter = if self.stats.runs_in != "mix" || !(1..=2).contains(&self.channels) {
+                Err("VST2 effects only run on mono or stereo sources in the program mix")
+            } else if !self.given.is_empty() {
+                Err("VST2 effects do not accept setup parameters")
+            } else {
+                vst2::Filter::open(entry, self.stats.clone(), self.reports.clone())
+            };
+            match filter {
+                Ok(filter) => {
+                    self.latency = vst2::LATENCY;
+                    self.state = State::Vst2(filter);
+                }
+                Err(why) => self.stats.state(PluginFilterState::Off, Some(why.into())),
+            }
+            return;
+        }
+        self.stats.inner.lock().fuel_budget = FUEL_PER_CALL;
         self.params = wit_params(&entry.plugin, &self.given);
         let loaded = match runtime().and_then(|runtime| runtime.load(&entry.plugin, entry.stamp)) {
             Ok(loaded) => loaded,
@@ -1009,7 +1044,9 @@ impl PluginFilter {
             (None, None) => false,
             _ => true,
         };
-        if reinstalled || (kind.params != self.given && matches!(self.state, State::Off)) {
+        if reinstalled
+            || (kind.params != self.given && matches!(self.state, State::Off | State::Vst2(_)))
+        {
             self.given = kind.params.clone();
             self.failures.clear();
             self.start();
@@ -1040,6 +1077,10 @@ impl PluginFilter {
         self.latency
     }
 
+    pub(crate) fn needs_lookahead(&self) -> bool {
+        matches!(&self.state, State::Vst2(effect) if effect.is_new())
+    }
+
     /// Whether it hears a sidechain source.
     fn takes_sidechain(&self) -> bool {
         self.entry
@@ -1061,6 +1102,10 @@ impl PluginFilter {
     /// sound for the same frames as stereo samples, if it has one. A block
     /// it fails on, or while it has no instance, passes through as it is.
     pub(crate) fn process(&mut self, samples: &mut [f32], key: Option<&[f32]>) {
+        if let State::Vst2(filter) = &mut self.state {
+            filter.process(samples, self.channels);
+            return;
+        }
         if let State::Making(rx) = &self.state {
             match rx.try_recv() {
                 Ok(Ok((instance, _))) => self.ready(instance),
@@ -1110,6 +1155,9 @@ impl PluginFilter {
 
     /// Forget the sound so far (the source starts afresh after a gap).
     pub(crate) fn reset(&mut self) {
+        if let State::Vst2(filter) = &mut self.state {
+            filter.reset();
+        }
         if let State::Ready(instance) = &mut self.state
             && let Err(what) = instance.reset()
         {
@@ -1121,6 +1169,35 @@ impl PluginFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_effect_uses_only_on_time_replies_and_preserves_dry_timing() {
+        use vst2::FRAMES;
+        let (mut effect, requests, replies) = vst2::Filter::connect(Arc::new(true.into()));
+        let mut first = vec![0.25; FRAMES];
+        effect.process(&mut first[..37], 1);
+        effect.process(&mut first[37..], 1);
+        let mut wet = requests.try_recv().unwrap();
+        assert_eq!(wet.samples, [0.25; FRAMES * 2]);
+        wet.samples.fill(0.5);
+        replies.try_send(wet).unwrap();
+        let mut second = vec![0.75; FRAMES];
+        effect.process(&mut second, 1);
+        let late = requests.try_recv().unwrap();
+        let mut output = vec![0.125; FRAMES * 2];
+        effect.process(&mut output, 1);
+        assert_eq!(output[..FRAMES], [0.5; FRAMES]);
+        assert_eq!(output[FRAMES..], [0.75; FRAMES]);
+        replies.try_send(late).unwrap();
+        drop(replies);
+        drop(requests);
+        let mut dry = vec![0.625; FRAMES * 2];
+        effect.process(&mut dry, 1);
+        assert_eq!(dry, vec![0.125; FRAMES * 2]);
+        effect.reset();
+        effect.process(&mut dry, 1);
+        assert_eq!(dry, vec![0.0; FRAMES * 2]);
+    }
 
     #[test]
     fn colors_and_params_become_component_values() {
@@ -1141,6 +1218,7 @@ mod tests {
         let plugin = AudioFilterPlugin {
             kind: "p/k".into(),
             component: PathBuf::new(),
+            vst2_sha256: None,
             cache: PathBuf::new(),
             sidechain: false,
             params: BTreeMap::from([
@@ -1196,6 +1274,7 @@ mod tests {
                     .map(|spec| AudioFilterPlugin {
                         kind: format!("gain/{}", spec.id),
                         component: folder.join(&spec.component),
+                        vst2_sha256: None,
                         cache: dir.join(format!("{}.cwasm", spec.id)),
                         sidechain: spec.sidechain,
                         params: spec.params.clone(),

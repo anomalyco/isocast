@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -160,6 +161,11 @@ impl Connection {
         };
         let began = Instant::now();
         let transport = open(server, until)?;
+        // Publish writes are small. A stalled handshake mustn't get a
+        // fresh live-media write timeout on top of the connect budget.
+        transport
+            .tcp()
+            .set_write_timeout(Some(until.next_wait()?))?;
         isocast_diagnostics::debug!("rtmp: connected in {:?}", began.elapsed());
         let mut connection = Self {
             transport,
@@ -175,6 +181,11 @@ impl Connection {
         connection.handshake(until).context("RTMP handshake")?;
         connection.send_control(SET_CHUNK_SIZE, &(CHUNK_SIZE as u32).to_be_bytes())?;
         connection.start(server, key, until)?;
+        until.next_wait()?;
+        connection
+            .transport
+            .tcp()
+            .set_write_timeout(Some(WRITE_TIMEOUT))?;
         isocast_diagnostics::debug!("rtmp: publishing after {:?}", began.elapsed());
         connection
             .transport
@@ -317,13 +328,13 @@ impl Connection {
     /// here.
     fn next_message(&mut self, until: Until) -> Result<Message> {
         loop {
+            let wait = until.next_wait()?;
             if let Some(message) = self.reader.next()? {
                 if let Some(message) = self.handle(message)? {
                     return Ok(message);
                 }
                 continue;
             }
-            let wait = until.next_wait()?;
             self.transport.tcp().set_read_timeout(Some(wait))?;
             self.fill()?;
         }
@@ -521,10 +532,11 @@ impl Connection {
     }
 }
 
-/// Open TCP (and TLS for RTMPS) to the server before `until`.
-fn open(server: &ServerUrl, until: Until) -> Result<Transport> {
+/// Open TCP (and TLS for RTMPS) on the connect worker.
+fn open_now(server: &ServerUrl, until: Until) -> Result<Transport> {
     let host = server.host.as_str();
-    let tcp = connect(server, until)?;
+    let tcp = connect_now(host, server.port, until)?;
+    until.next_wait()?;
     tcp.set_nodelay(true)?;
     tcp.set_write_timeout(Some(WRITE_TIMEOUT))?;
     if !server.secure {
@@ -561,30 +573,48 @@ fn open(server: &ServerUrl, until: Until) -> Result<Transport> {
     }
 }
 
-/// Look up the server and open TCP to it before `until`. Both run on a
-/// thread of their own, so a stop doesn't wait for an unanswered connect
-/// (which is left to time out alone).
-fn connect(server: &ServerUrl, until: Until) -> Result<TcpStream> {
-    let (host, port, deadline) = (server.host.clone(), server.port, until.deadline);
+/// DNS, a local-network permission prompt and native TLS can all block
+/// past a socket timeout. Only the sender can publish; a late worker has
+/// neither a receiver nor the stream key.
+fn open(server: &ServerUrl, until: Until) -> Result<Transport> {
+    let target = server.clone();
+    let deadline = until.deadline;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = cancelled.clone();
     let (tx, rx) = mpsc::channel();
     let failed = tx.clone();
     isocast_diagnostics::spawn(
         "stream connect",
         move || {
-            let _ = tx.send(connect_now(&host, port, deadline));
+            let _ = tx.send(open_now(
+                &target,
+                Until {
+                    deadline,
+                    stop: &stop,
+                },
+            ));
         },
         move |why| {
             let _ = failed.send(Err(anyhow!(why)));
         },
     )?;
+    let result = wait_for_open(server, until, rx);
+    cancelled.store(true, Ordering::SeqCst);
+    result
+}
+
+fn wait_for_open(
+    server: &ServerUrl,
+    until: Until,
+    rx: mpsc::Receiver<Result<Transport>>,
+) -> Result<Transport> {
+    let port = server.port;
     loop {
         if until.stop.load(Ordering::SeqCst) {
             bail!("the stream was stopped while connecting");
         }
-        // The connect itself can outlast its deadline (macOS holds it while
-        // its Local Network prompt waits for an answer, #65; a lookup has
-        // no deadline of its own): give up on it here, as for a stop.
-        if Instant::now() >= deadline + CONNECT_GRACE {
+        let remaining = until.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             let hint = if maybe_local(&server.host) {
                 LOCAL_NETWORK_HINT
             } else {
@@ -595,7 +625,7 @@ fn connect(server: &ServerUrl, until: Until) -> Result<TcpStream> {
                 server.host
             );
         }
-        match rx.recv_timeout(READ_SLICE) {
+        match rx.recv_timeout(remaining.min(READ_SLICE)) {
             Ok(result) => return result,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -607,7 +637,8 @@ fn connect(server: &ServerUrl, until: Until) -> Result<TcpStream> {
 
 /// Look up `host` (IPv4 and IPv6) and try each address in turn, the
 /// families alternating, until one connects (#57).
-fn connect_now(host: &str, port: u16, deadline: Instant) -> Result<TcpStream> {
+fn connect_now(host: &str, port: u16, until: Until) -> Result<TcpStream> {
+    until.next_wait()?;
     let found: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|err| {
@@ -622,12 +653,13 @@ fn connect_now(host: &str, port: u16, deadline: Instant) -> Result<TcpStream> {
     let addresses = alternate_families(found);
     let mut failures: Vec<(SocketAddr, io::Error)> = Vec::new();
     for (i, address) in addresses.iter().enumerate() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let remaining = until.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || until.stop.load(Ordering::SeqCst) {
             break;
         }
-        // An address that never answers mustn't use up the time the
-        // others have; the last one gets all that's left.
+        // Leave a slice for reporting the addresses' errors (including
+        // any earlier Local Network denial) before the sender times out.
+        let remaining = remaining - READ_SLICE.min(remaining / 2);
         let wait = if i + 1 < addresses.len() {
             remaining.min(ATTEMPT_TIMEOUT)
         } else {
@@ -638,15 +670,17 @@ fn connect_now(host: &str, port: u16, deadline: Instant) -> Result<TcpStream> {
             Err(err) => failures.push((*address, err)),
         }
     }
-    let tried = addresses
+    let tried = failures
         .iter()
-        .map(|a| a.ip().to_string())
+        .map(|(a, _)| a.ip().to_string())
         .collect::<Vec<_>>()
         .join(", ");
     // macOS's Local Network privacy refuses a local address with
     // EHOSTUNREACH, without a prompt if the app can't ask: whichever
     // address it was, not just the last one tried (#65).
-    let hint = if failures.iter().any(|(a, err)| blocked_locally(a, err)) {
+    let hint = if failures.iter().any(|(a, err)| blocked_locally(a, err))
+        || (failures.is_empty() && maybe_local(host))
+    {
         LOCAL_NETWORK_HINT
     } else {
         ""
@@ -671,9 +705,6 @@ fn connect_now(host: &str, port: u16, deadline: Instant) -> Result<TcpStream> {
         }
     })
 }
-
-/// How long past its deadline a connect's answer is still waited for.
-const CONNECT_GRACE: Duration = Duration::from_secs(1);
 
 /// The longest one address may take to connect while others remain.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1003,6 +1034,28 @@ fn random_bytes(n: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stalled_open_honours_the_deadline_and_stop() {
+        let server = ServerUrl::parse("rtmp://relay.local/live").unwrap();
+        let stop = AtomicBool::new(false);
+        let until = Until {
+            deadline: Instant::now(),
+            stop: &stop,
+        };
+        let (_tx, rx) = mpsc::channel();
+        let error = wait_for_open(&server, until, rx).err().unwrap().to_string();
+        assert!(error.contains("relay.local port 1935 in time"));
+        assert_eq!(error.contains("Local Network"), cfg!(target_os = "macos"));
+        stop.store(true, Ordering::SeqCst);
+        let (_tx, rx) = mpsc::channel();
+        let until = Until {
+            deadline: Instant::now() + Duration::from_secs(10),
+            stop: &stop,
+        };
+        let error = wait_for_open(&server, until, rx).err().unwrap().to_string();
+        assert!(error.contains("stopped while connecting"));
+    }
 
     #[test]
     fn addresses_alternate_families_and_name_local_network_trouble() {

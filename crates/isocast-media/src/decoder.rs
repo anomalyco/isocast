@@ -26,7 +26,8 @@ const STALL: Duration = Duration::from_secs(10);
 /// How long a file without a known length gets, playing, to report one
 /// before it is refused.
 const DURATION_WAIT: Duration = Duration::from_secs(1);
-/// How long reading a Matroska file through for its length may take.
+/// Includes starting the demuxer. Together with PREROLL this must fit
+/// inside the parent's 7.5 s file-open deadline.
 const SCAN: Duration = Duration::from_secs(2);
 /// At most this many threads convert one file's pictures.
 const CONVERT_THREADS: u32 = 4;
@@ -143,15 +144,13 @@ fn has_decoder(caps: &gst::CapsRef) -> bool {
         .any(|factory| factory.can_sink_any_caps(caps))
 }
 
-/// What a decoding pipeline is for: describing the file, or reading one
-/// part of it.
+/// What a file pipeline is for.
 #[derive(Clone, Copy, PartialEq)]
 enum Want {
     Info,
     Part(MediaPart),
-    /// Demux only (every stream left encoded), to read through a file
-    /// fast for its real length.
-    Scan,
+    /// Demux Matroska to EOS, leaving every stream encoded, by this deadline.
+    Scan(Instant),
 }
 
 /// What the file showed while its pipeline prerolled.
@@ -168,6 +167,15 @@ struct Opened {
     missing: Vec<Missing>,
     /// The length changed while prerolling: it was provisional.
     duration_changed: bool,
+}
+
+impl Opened {
+    fn duration(&self) -> Option<Duration> {
+        self.pipeline
+            .query_duration::<gst::ClockTime>()
+            .filter(|d| *d > gst::ClockTime::ZERO)
+            .map(|d| Duration::from_nanos(d.nseconds()))
+    }
 }
 
 impl Drop for Opened {
@@ -241,9 +249,14 @@ fn discard() -> Result<gst::Element> {
     Ok(sink)
 }
 
-/// Open `path` with decodebin and wait until its streams are known (and,
-/// for a part, its first sample is ready).
+/// Preroll decodebin for the file's streams or a part's first sample.
+/// A duration scan instead goes straight to the demuxer and waits for EOS.
 fn open(path: &Path, want: Want) -> Result<Opened> {
+    let (state, deadline) = match want {
+        Want::Scan(until) => (gst::State::Playing, until),
+        _ => (gst::State::Paused, Instant::now() + PREROLL),
+    };
+    let scanning = matches!(want, Want::Scan(_));
     init()?;
     let shown = path.display().to_string();
     if !path.exists() {
@@ -252,29 +265,21 @@ fn open(path: &Path, want: Want) -> Result<Opened> {
     let pipeline = gst::Pipeline::new();
     let source = make("filesrc")?;
     source.set_property("location", path.to_string_lossy().as_ref());
-    let decode = make("decodebin")?;
+    let decode = make(if scanning {
+        "matroskademux"
+    } else {
+        "decodebin"
+    })?;
     pipeline.add_many([&source, &decode])?;
     source.link(&decode)?;
 
-    match want {
-        // Left encoded: reading the sound never decodes the picture.
-        Want::Part(part) => {
-            decode.connect("autoplug-continue", false, move |values| {
-                let caps = values.get(2).and_then(|v| v.get::<gst::Caps>().ok());
-                let expose = caps.is_some_and(|caps| other_part(&caps, part));
-                Some((!expose).to_value())
-            });
-        }
-        Want::Scan => {
-            decode.connect("autoplug-continue", false, |values| {
-                let caps = values.get(2).and_then(|v| v.get::<gst::Caps>().ok());
-                let expose = caps.is_some_and(|caps| {
-                    other_part(&caps, MediaPart::Video) || other_part(&caps, MediaPart::Audio)
-                });
-                Some((!expose).to_value())
-            });
-        }
-        Want::Info => {}
+    // Left encoded: reading the sound never decodes the picture.
+    if let Want::Part(part) = want {
+        decode.connect("autoplug-continue", false, move |values| {
+            let caps = values.get(2).and_then(|v| v.get::<gst::Caps>().ok());
+            let expose = caps.is_some_and(|caps| other_part(&caps, part));
+            Some((!expose).to_value())
+        });
     }
     let found = Arc::new(Mutex::new(Found::default()));
     let failed = Arc::new(Mutex::new(None::<String>));
@@ -285,15 +290,18 @@ fn open(path: &Path, want: Want) -> Result<Opened> {
             let Some(pipeline) = pipeline.upgrade() else {
                 return;
             };
-            let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-            let Some(structure) = caps.structure(0) else {
-                return;
-            };
-            let name = structure.name().as_str();
             // Never panic in a GStreamer callback: unwinding across its C
             // frames aborts the engine.
-            let mut found = found.lock().unwrap_or_else(|p| p.into_inner());
             let linked = (|| -> Result<()> {
+                if scanning {
+                    return link_chain(&pipeline, pad, vec![discard()?]);
+                }
+                let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+                let Some(structure) = caps.structure(0) else {
+                    return Ok(());
+                };
+                let name = structure.name().as_str();
+                let mut found = found.lock().unwrap_or_else(|p| p.into_inner());
                 if name == "video/x-raw" && found.video.is_none() {
                     let info = gstreamer_video::VideoInfo::from_caps(&caps)?;
                     found.video = Some((info.width(), info.height()));
@@ -367,36 +375,34 @@ fn open(path: &Path, want: Want) -> Result<Opened> {
         duration_changed: false,
     };
     let mut error = None;
-    if opened.pipeline.set_state(gst::State::Paused).is_err() {
+    if Instant::now() < deadline && opened.pipeline.set_state(state).is_err() {
         error = Some("the pipeline would not start".to_string());
     }
-    let deadline = Instant::now() + PREROLL;
     while error.is_none() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            error = Some(format!("no picture or sound within {PREROLL:?}"));
+            error = Some(if scanning {
+                "timed out scanning the whole file".to_string()
+            } else {
+                format!("no picture or sound within {PREROLL:?}")
+            });
             break;
         }
-        let Some(message) = bus.timed_pop_filtered(
-            gst::ClockTime::from_nseconds(left.as_nanos() as u64),
-            &[
-                gst::MessageType::AsyncDone,
-                gst::MessageType::Error,
-                gst::MessageType::Element,
-                gst::MessageType::DurationChanged,
-            ],
-        ) else {
+        let Some(message) = bus.timed_pop(gst::ClockTime::from_nseconds(left.as_nanos() as u64))
+        else {
             continue;
         };
         match message.view() {
-            gst::MessageView::AsyncDone(_) => break,
+            gst::MessageView::AsyncDone(_) if !scanning => break,
+            gst::MessageView::Eos(_) if scanning => break,
             gst::MessageView::DurationChanged(_) => opened.duration_changed = true,
             gst::MessageView::Error(err) => error = Some(err.error().to_string()),
-            _ => {
+            gst::MessageView::Element(_) => {
                 if let Some(missing) = Missing::from_message(&message) {
                     opened.missing.push(missing);
                 }
             }
+            _ => {}
         }
     }
     if let Some(err) = failed.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -434,43 +440,26 @@ fn open(path: &Path, want: Want) -> Result<Opened> {
 
 pub fn media_info(path: &Path) -> Result<MediaInfo> {
     let opened = open(path, Want::Info)?;
-    let length = || {
-        opened
-            .pipeline
-            .query_duration::<gst::ClockTime>()
-            .filter(|d| *d > gst::ClockTime::ZERO)
-            .map(|d| Duration::from_nanos(d.nseconds()))
-    };
-    // Parsers of streams without an index (plain MP3, ADTS AAC) estimate
-    // the length from the bitrate once data flows: ask again playing.
-    // Without a length the engine would start every loop at the same
-    // instant and spin.
-    let mut duration = length();
-    if duration.is_none() && opened.pipeline.set_state(gst::State::Playing).is_ok() {
-        let deadline = Instant::now() + DURATION_WAIT;
-        while duration.is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-            duration = length();
+    let duration = if contains(&opened.pipeline, "matroskademux") {
+        matroska_duration(path, &opened, SCAN)?
+    } else {
+        // Parsers of streams without an index (plain MP3, ADTS AAC) estimate
+        // the length from the bitrate once data flows: ask again playing.
+        let mut duration = opened.duration();
+        if duration.is_none() && opened.pipeline.set_state(gst::State::Playing).is_ok() {
+            let deadline = Instant::now() + DURATION_WAIT;
+            while duration.is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                duration = opened.duration();
+            }
         }
-    }
-    // A Matroska/WebM file recorded live (written to a pipe) stores no
-    // length: its demuxer reports what it has read so far (121 ms of a
-    // 1 s file), and only sometimes says the length changed. Read such
-    // files through, demuxing only, for the real length. Only Matroska:
-    // other parsers (plain MP3, ADTS AAC) announce changed estimates too,
-    // and a second pipeline would cost each of their opens up to 2 s.
-    let matroska = contains(&opened.pipeline, "matroskademux");
-    let unstored = matroska && matroska_lacks_duration(path);
-    if matroska && (opened.duration_changed || unstored) {
-        let _ = opened.pipeline.set_state(gst::State::Null);
-        duration = scan_length(path, duration, unstored, SCAN)?;
-    }
-    let duration = duration.with_context(|| {
-        format!(
-            "{}: duration unknown; media sources need a seekable file with a known length",
-            path.display()
-        )
-    })?;
+        duration.with_context(|| {
+            format!(
+                "{}: duration unknown; media sources need a seekable file with a known length",
+                path.display()
+            )
+        })?
+    };
     Ok(MediaInfo {
         video: opened.found.video,
         audio: opened.found.audio,
@@ -478,15 +467,39 @@ pub fn media_info(path: &Path) -> Result<MediaInfo> {
     })
 }
 
-/// Whether a Matroska file's segment information has no Duration element,
-/// as when it was written to a pipe. Reads the header only; `false` when
-/// the information isn't found near the start.
-fn matroska_lacks_duration(path: &Path) -> bool {
+/// Without a stored length, matroskademux can report just the part read
+/// so far (121 ms of a 1 s WebM), even without a DURATION_CHANGED message.
+/// Only a confirmed length may survive a failed scan. Both playlist parts
+/// and stingers need the same end time, never a preroll estimate.
+fn matroska_duration(path: &Path, opened: &Opened, bound: Duration) -> Result<Duration> {
+    let stored = opened.duration().filter(|_| matroska_has_duration(path));
+    if let Some(length) = stored
+        && !opened.duration_changed
+    {
+        return Ok(length);
+    }
+    let deadline = Instant::now() + bound;
+    let _ = opened.pipeline.set_state(gst::State::Null);
+    let scanned = open(path, Want::Scan(deadline))
+        .and_then(|scan| scan.duration().context("duration unknown at end of file"));
+    match (scanned, stored) {
+        (Ok(length), _) => Ok(length.max(stored.unwrap_or_default())),
+        (Err(_), Some(length)) => Ok(length),
+        (Err(err), None) => Err(err).with_context(|| format!(
+            "{}: no reliable stored duration; remux it to store the length, e.g. `ffmpeg -i IN -c copy OUT.mkv`",
+            path.display()
+        )),
+    }
+}
+
+/// Only a positive, finite Duration in Segment Info confirms a stored
+/// length. Missing or inconclusive headers both need a scan.
+fn matroska_has_duration(path: &Path) -> bool {
     use std::io::Read;
     let mut head = Vec::new();
     let read =
         std::fs::File::open(path).and_then(|file| file.take(256 * 1024).read_to_end(&mut head));
-    read.is_ok() && ebml_info_lacks_duration(&head) == Some(true)
+    read.is_ok() && ebml_info_has_duration(&head) == Some(true)
 }
 
 /// An EBML variable-length number at `at`: (value, length). Element IDs
@@ -508,22 +521,24 @@ fn vint(data: &[u8], at: usize, keep_marker: bool) -> Option<(u64, usize)> {
     Some((value, len))
 }
 
-/// In the start of a Matroska file, whether the Segment's Info element
-/// lacks a Duration; `None` if Info isn't there (or the start isn't
-/// Matroska). Elements are walked, never searched for: a SeekHead holds
-/// Info's ID as data.
-fn ebml_info_lacks_duration(data: &[u8]) -> Option<bool> {
+/// Walk the elements, never search for IDs: a SeekHead holds Info's ID
+/// as data. None if Info isn't in the bounded prefix or cannot be parsed.
+fn ebml_info_has_duration(data: &[u8]) -> Option<bool> {
     const EBML: u64 = 0x1A45_DFA3;
     const SEGMENT: u64 = 0x1853_8067;
     const INFO: u64 = 0x1549_A966;
     const DURATION: u64 = 0x4489;
-    // (id, body start, body end), the end clamped to what was read.
+    // Keep the declared end: a truncated 8-byte float isn't a 4-byte one.
     let element = |at: usize| -> Option<(u64, usize, usize)> {
         let (id, id_len) = vint(data, at, true)?;
         let (size, size_len) = vint(data, at + id_len, false)?;
         let body = at + id_len + size_len;
-        let end = body.saturating_add(usize::try_from(size).unwrap_or(usize::MAX));
-        Some((id, body, end.min(data.len())))
+        let end = if id == SEGMENT && size == (1 << (7 * size_len)) - 1 {
+            data.len() // Unknown-size Segment (live recording).
+        } else {
+            body.saturating_add(usize::try_from(size).unwrap_or(usize::MAX))
+        };
+        Some((id, body, end))
     };
     let (id, _, header_end) = element(0)?;
     if id != EBML {
@@ -538,13 +553,22 @@ fn ebml_info_lacks_duration(data: &[u8]) -> Option<bool> {
         if id == INFO {
             let mut child = body;
             while child < end {
-                let (id, _, next) = element(child)?;
+                let (id, start, next) = element(child)?;
+                if next > end || next > segment_end {
+                    return None;
+                }
                 if id == DURATION {
-                    return Some(false);
+                    let bytes = data.get(start..next)?;
+                    let ticks = match bytes.len() {
+                        4 => f64::from(f32::from_be_bytes(bytes.try_into().ok()?)),
+                        8 => f64::from_be_bytes(bytes.try_into().ok()?),
+                        _ => return Some(false),
+                    };
+                    return Some(ticks.is_finite() && ticks > 0.0);
                 }
                 child = next;
             }
-            return Some(true);
+            return Some(false);
         }
         at = end;
     }
@@ -557,70 +581,6 @@ fn contains(pipeline: &gst::Pipeline, factory: &str) -> bool {
         .iterate_recurse()
         .into_iter()
         .any(|element| element.is_ok_and(|e| e.factory().is_some_and(|f| f.name() == factory)))
-}
-
-/// The real length of a file whose length so far (`stored`) may be
-/// provisional: read through it at demuxing speed, within `bound`. A file
-/// too long to read through in time keeps `stored`, unless it stores no
-/// length at all (`unstored`, a live Matroska recording, whose `stored` is
-/// only what was read): that is refused, with how to fix the file. (Other
-/// formats estimate from the bitrate, and keep their estimate.)
-fn scan_length(
-    path: &Path,
-    stored: Option<Duration>,
-    unstored: bool,
-    bound: Duration,
-) -> Result<Option<Duration>> {
-    let opened = open(path, Want::Scan)?;
-    let length = || {
-        opened
-            .pipeline
-            .query_duration::<gst::ClockTime>()
-            .filter(|d| *d > gst::ClockTime::ZERO)
-            .map(|d| Duration::from_nanos(d.nseconds()))
-    };
-    let bus = opened
-        .pipeline
-        .bus()
-        .context("GStreamer pipeline without a bus")?;
-    opened
-        .pipeline
-        .set_state(gst::State::Playing)
-        .with_context(|| format!("could not read {}", path.display()))?;
-    let deadline = Instant::now() + bound;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        let Some(message) = bus.timed_pop_filtered(
-            gst::ClockTime::from_nseconds(left.as_nanos() as u64),
-            &[gst::MessageType::Eos, gst::MessageType::Error],
-        ) else {
-            continue;
-        };
-        match message.view() {
-            gst::MessageView::Eos(_) => return Ok(length().max(stored)),
-            // The decoding pipeline read it; keep what it said, unless
-            // that is only the length read so far.
-            _ if !unstored => return Ok(stored),
-            gst::MessageView::Error(err) => bail!(
-                "{}: its length isn't stored in the file (a live recording?) and reading it \
-                 through failed: {}; remux it to store the length, e.g. `ffmpeg -i IN -c copy OUT.mkv`",
-                path.display(),
-                err.error()
-            ),
-            _ => break,
-        }
-    }
-    if !unstored {
-        return Ok(stored);
-    }
-    bail!(
-        "{}: its length isn't stored in the file (a live recording?) and it couldn't be \
-         read through within {bound:?}; remux it to store the length, e.g. `ffmpeg -i IN -c copy OUT.mkv`",
-        path.display()
-    )
 }
 
 pub fn open_media(path: &Path, part: MediaPart) -> Result<Reader> {

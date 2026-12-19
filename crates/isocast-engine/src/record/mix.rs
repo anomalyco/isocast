@@ -3,23 +3,133 @@
 //! monitored only, and those only heard as sidechains), plus level meters.
 
 use parking_lot::Mutex;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::Duration;
 
-use isocast_protocol::{AudioSettings, PanLaw};
+use isocast_protocol::{AudioSettings, PanLaw, Setup};
 
 use super::engine::Routes;
 use super::{AUDIO_CHUNK, AUDIO_JITTER, Packet, SessionControl, Shared};
 use crate::audio_filter::{AudioChain, LiveAudioFilters};
+use crate::transition::stinger_id;
 use crate::{Platform, SAMPLE_RATE, Time};
 
 /// Live jitter budget, retained even when all input has already arrived.
 /// Only a stopping recording or an ending mixer can drain complete blocks
 /// early; missing input still gets this allowance while draining.
 pub(super) const MIX_DELAY: Duration = Duration::from_millis(200);
+
+/// The transition is part of the program, never a source or a sidechain.
+/// Keep its timed PCM across mixer restarts and the live mix's jitter delay:
+/// by the time we mix a block the next switch may already have happened.
+#[derive(Default)]
+pub(crate) struct StingerAudio {
+    playing: Option<(String, Time, Time)>,
+    chunks: VecDeque<(Time, Vec<f32>)>,
+}
+
+impl StingerAudio {
+    /// Stop the old play at the exact switch sample, including any audio
+    /// the decoder already queued ahead of the switch.
+    pub(super) fn switch(&mut self, at: Time, next: Option<(&str, Duration)>) {
+        while self.chunks.back().is_some_and(|(pts, _)| *pts >= at) {
+            self.chunks.pop_back();
+        }
+        if let Some((pts, samples)) = self.chunks.back_mut() {
+            samples.truncate(at.ticks_since(*pts, SAMPLE_RATE).max(0) as usize * 2);
+        }
+        self.playing = next.map(|(file, length)| (stinger_id(file), at, at + length));
+    }
+
+    pub(crate) fn since(&self, id: &str) -> Option<Time> {
+        let (playing, began, _) = self.playing.as_ref()?;
+        (playing == id).then_some(*began)
+    }
+
+    /// Only the cued play may write, even if a read from an old play
+    /// finished late. Clip the last packet to the transition's duration.
+    pub(crate) fn push(&mut self, id: &str, began: Time, mut pts: Time, samples: &[f32]) -> bool {
+        let Some((playing, start, end)) = &self.playing else {
+            return false;
+        };
+        if playing != id || *start != began || pts < began || pts >= *end {
+            return false;
+        }
+        // As with source inputs, don't turn rounded container timestamps
+        // (e.g. WebM milliseconds) into tiny gaps or repeated samples.
+        if let Some((at, previous)) = self.chunks.back()
+            && *at >= began
+        {
+            let next = at.add_ticks((previous.len() / 2) as u64, SAMPLE_RATE);
+            if pts.ticks_since(next, SAMPLE_RATE).abs() <= AUDIO_JITTER {
+                pts = next;
+            }
+        }
+        let count = (end.ticks_since(pts, SAMPLE_RATE).max(0) as usize * 2).min(samples.len());
+        // A media reader can deliver slightly overlapping packet stamps.
+        // Never add the same sample twice.
+        let skip = self.chunks.back().map_or(0, |(at, previous)| {
+            (previous.len() as i64 / 2 - pts.ticks_since(*at, SAMPLE_RATE)).max(0) as usize * 2
+        });
+        if skip < count {
+            // Chunks are at most 10 ms. Bound the queue even if the mixer stalls.
+            if self.chunks.len() == super::MIX_QUEUE_DEPTH {
+                self.chunks.pop_front();
+            }
+            self.chunks.push_back((
+                pts.add_ticks((skip / 2) as u64, SAMPLE_RATE),
+                samples[skip..count].to_vec(),
+            ));
+        }
+        count == samples.len()
+    }
+
+    fn ready(&self, from: Time, until: Time) -> bool {
+        let Some((_, began, end)) = self.playing else {
+            return true;
+        };
+        until <= began
+            || from >= end
+            || self.chunks.back().is_some_and(|(pts, samples)| {
+                until.min(end).ticks_since(*pts, SAMPLE_RATE) <= samples.len() as i64 / 2
+            })
+    }
+
+    /// The monitor and following canvases may read the same PCM in any
+    /// order. Retain a bounded tail for slower mixers after main reads it.
+    fn mix(&mut self, pts: Time, out: &mut [f32], consume: bool) {
+        let mut finished = 0;
+        for (at, samples) in &self.chunks {
+            let offset = at.ticks_since(pts, SAMPLE_RATE) * 2;
+            if offset >= out.len() as i64 {
+                break;
+            }
+            let skip = (-offset).max(0) as usize;
+            if skip < samples.len() {
+                for (dst, src) in out[offset.max(0) as usize..]
+                    .iter_mut()
+                    .zip(&samples[skip..])
+                {
+                    *dst += src;
+                }
+            }
+            if offset + samples.len() as i64 <= -2 * i64::from(SAMPLE_RATE) {
+                finished += 1;
+            }
+        }
+        if consume {
+            self.chunks.drain(..finished);
+            if self.playing.as_ref().is_some_and(|(_, _, end)| {
+                end.ticks_since(pts, SAMPLE_RATE) <= out.len() as i64 / 2
+            }) {
+                self.playing = None;
+            }
+        }
+    }
+}
 
 /// Monitoring must not inherit the recording jitter budget: late input is
 /// omitted from the monitor rather than holding every audible source back.
@@ -115,12 +225,161 @@ fn decibels(level: f64) -> f64 {
     }
 }
 
+/// Compile membership on setup publication, never by walking a scene on
+/// the audio thread. The clock may be another canvas's (follow_main).
+struct SceneAudio {
+    clock: Arc<SessionControl>,
+    scoped: HashSet<String>,
+    first: Option<String>,
+    shown: HashMap<String, HashSet<String>>,
+}
+
+impl SceneAudio {
+    fn new(setup: &Setup, clock: Arc<SessionControl>) -> Option<Self> {
+        let scoped: HashSet<_> = setup
+            .sources
+            .iter()
+            .filter(|s| s.audio.follow_scene)
+            .map(|s| s.id.clone())
+            .collect();
+        if scoped.is_empty() {
+            return None;
+        }
+        let shown = setup
+            .scenes
+            .iter()
+            .map(|scene| {
+                let sources = scene
+                    .shown_sources(&setup.scenes)
+                    .into_iter()
+                    .filter(|id| scoped.contains(*id))
+                    .map(str::to_owned)
+                    .collect();
+                (scene.id.clone(), sources)
+            })
+            .collect();
+        Some(Self {
+            clock,
+            scoped,
+            first: setup.scenes.first().map(|scene| scene.id.clone()),
+            shown,
+        })
+    }
+
+    /// Resolve at the block's timestamp, not at delivery (200 ms later).
+    /// Both sides of a transition are on air, but a shared source is
+    /// still a single mixer input.
+    fn audible(&self, at: Time) -> impl Fn(&str) -> bool + '_ {
+        let air = self.clock.on_air(at);
+        let scene = air.as_ref().map(|a| &*a.scene).or(self.first.as_deref());
+        let current = scene.and_then(|id| self.shown.get(id));
+        let previous = air
+            .as_ref()
+            .and_then(|a| a.from.as_ref())
+            .and_then(|from| self.shown.get(&*from.scene));
+        move |id| {
+            !self.scoped.contains(id)
+                || current.is_some_and(|s| s.contains(id))
+                || previous.is_some_and(|s| s.contains(id))
+        }
+    }
+}
+
+struct MixPlan<F> {
+    from: Time,
+    scenes: Option<SceneAudio>,
+    stinger: Arc<Mutex<StingerAudio>>,
+    outputs: Vec<Arc<Routes<F>>>,
+}
+
+/// Each canvas owns stable routes even if a live edit means it can no
+/// longer share the main mix. Keep recent plans through the jitter window
+/// so a visibility edit can't unmute already captured, off-air samples.
+pub(super) struct ProgramAudio<F> {
+    pub(super) routes: Arc<Routes<F>>,
+    plans: Mutex<VecDeque<Arc<MixPlan<F>>>>,
+}
+
+impl<F> Default for ProgramAudio<F> {
+    fn default() -> Self {
+        let routes = Arc::new(Routes::default());
+        // The first publication replaces this placeholder.
+        let plan = MixPlan {
+            from: Time::MAX,
+            scenes: None,
+            stinger: Arc::default(),
+            outputs: vec![routes.clone()],
+        };
+        Self {
+            routes,
+            plans: Mutex::new(VecDeque::from([Arc::new(plan)])),
+        }
+    }
+}
+
+impl<F: Clone> ProgramAudio<F> {
+    pub(super) fn publish(
+        &self,
+        setup: &Setup,
+        clock: Arc<SessionControl>,
+        mut shared: Vec<Arc<Routes<F>>>,
+        at: Time,
+    ) {
+        shared.push(self.routes.clone());
+        let plan = Arc::new(MixPlan {
+            from: at,
+            stinger: clock.stinger_audio.clone(),
+            scenes: SceneAudio::new(setup, clock),
+            outputs: shared,
+        });
+        let mut plans = self.plans.lock();
+        if plans.back().is_some_and(|last| last.from >= at) {
+            plans.pop_back();
+        }
+        plans.push_back(plan);
+        while plans.len() > 1 && plans[1].from < at - MIX_DELAY - Duration::from_millis(20) {
+            plans.pop_front();
+        }
+    }
+
+    fn at(&self, pts: Time) -> Arc<MixPlan<F>> {
+        let plans = self.plans.lock();
+        plans
+            .iter()
+            .rev()
+            .find(|plan| plan.from <= pts)
+            .unwrap_or(&plans[0])
+            .clone()
+    }
+
+    pub(super) fn audible(&self, id: &str, pts: Time) -> bool {
+        self.at(pts)
+            .scenes
+            .as_ref()
+            .is_none_or(|scenes| scenes.audible(pts)(id))
+    }
+
+    pub(super) fn source_gap(&self, id: &str, until: Time, duration: Duration) {
+        let plan = self.at(until - duration);
+        if plan
+            .scenes
+            .as_ref()
+            .is_none_or(|scenes| scenes.audible(until - duration)(id))
+        {
+            for routes in &plan.outputs {
+                routes.source_gap(until, duration);
+            }
+        }
+    }
+}
+
 /// One source feeding the mix: its audio as stereo frames from sample
 /// `start` of the session timeline.
 struct Input {
     id: String,
     channels: usize,
     settings: AudioSettings,
+    off_air: bool,
     frames: VecDeque<[f32; 2]>,
     start: i64,
     /// Its audio filters, run on its frames just before they are mixed.
@@ -138,6 +397,7 @@ impl Input {
             id,
             channels: channels as usize,
             settings,
+            off_air: false,
             frames: VecDeque::new(),
             start: 0,
             chain: AudioChain::new((channels as usize).clamp(1, 2)),
@@ -160,7 +420,7 @@ impl Input {
     /// Its `count` frames from `at` as stereo samples, as a sidechain
     /// hears it (silence where it has none): `None` while it is muted.
     fn sound(&self, at: i64, count: usize) -> Option<Vec<f32>> {
-        if self.settings.muted {
+        if self.off_air || self.settings.muted {
             return None;
         }
         let mut sound = Vec::with_capacity(count * 2);
@@ -175,7 +435,7 @@ impl Input {
     /// fed that much further ahead, so what comes out lands where it was
     /// captured. A muted input is skipped and starts afresh when unmuted.
     fn filter<'k>(&mut self, at: i64, count: usize, key: &dyn Fn(&str) -> Option<&'k [f32]>) {
-        if self.chain.is_empty() || self.settings.muted {
+        if self.chain.is_empty() || self.off_air || self.settings.muted {
             self.fed = None;
             return;
         }
@@ -252,7 +512,9 @@ impl Input {
 fn monitor_waits_for(inputs: &[Input]) -> Vec<bool> {
     let mut waits: Vec<bool> = inputs
         .iter()
-        .map(|input| !input.settings.muted && input.mixed && input.settings.in_program())
+        .map(|input| {
+            !input.off_air && !input.settings.muted && input.mixed && input.settings.in_program()
+        })
         .collect();
     let mut changed = true;
     while changed {
@@ -263,7 +525,7 @@ fn monitor_waits_for(inputs: &[Input]) -> Vec<bool> {
             }
             for id in input.chain.sidechains() {
                 for (j, key) in inputs.iter().enumerate() {
-                    if key.id == id && !key.settings.muted && !waits[j] {
+                    if key.id == id && !key.off_air && !key.settings.muted && !waits[j] {
                         waits[j] = true;
                         changed = true;
                     }
@@ -276,6 +538,7 @@ fn monitor_waits_for(inputs: &[Input]) -> Vec<bool> {
 
 pub(super) struct Mixer<F> {
     inputs: Vec<Input>,
+    program: Arc<ProgramAudio<F>>,
     /// How balance pans the inputs.
     law: PanLaw,
     /// Audio from the inputs, `track` being the input's index.
@@ -293,8 +556,10 @@ impl<F: Clone> Mixer<F> {
         law: PanLaw,
         packets: Receiver<Packet<F>>,
         meter: Arc<StereoMeter>,
+        program: Arc<ProgramAudio<F>>,
     ) -> Self {
         Self {
+            program,
             inputs: inputs
                 .into_iter()
                 .map(|(id, channels, settings)| Input::new(id, channels, settings, true))
@@ -332,22 +597,31 @@ impl<F: Clone> Mixer<F> {
         for input in &mut self.inputs {
             let latency = input.chain.latency();
             input.chain.set_place(live.place(&input.id, "mix"));
-            input.chain.update(&live.of(&input.id));
-            if input.chain.latency() != latency {
+            let prime = input.chain.update(&live.of(&input.id));
+            if prime || input.chain.latency() != latency {
                 input.fed = None;
             }
         }
     }
 
-    /// Mix from session sample `from` until the session ends, sending each
-    /// block to `outputs`.
+    fn gate(&mut self, pts: Time) -> Arc<MixPlan<F>> {
+        let plan = self.program.at(pts);
+        {
+            let audible = plan.scenes.as_ref().map(|scenes| scenes.audible(pts));
+            for input in &mut self.inputs {
+                input.off_air = audible.as_ref().is_some_and(|heard| !heard(&input.id));
+            }
+        }
+        plan
+    }
+
+    /// Mix from session sample `from` until the session ends.
     pub(super) fn run<P: Platform>(
         &mut self,
         platform: &P,
         shared: &Shared,
         from: i64,
         control: Option<&SessionControl>,
-        outputs: &Routes<F>,
     ) {
         let epoch = shared.epoch;
         // The next session sample to mix.
@@ -355,10 +629,11 @@ impl<F: Clone> Mixer<F> {
         // Stop may compute at most MIX_DELAY of audio ahead of live delivery.
         // Only recordings get that tail early; a concurrent stream must not
         // receive a burst when another output stops. Keep the same PTS/order.
-        let mut pending: VecDeque<(Time, Time, Arc<[f32]>)> = VecDeque::new();
-        let deliver_pending = |pending: &mut VecDeque<(Time, Time, Arc<[f32]>)>, now| {
+        type Pending<F> = VecDeque<(Time, Time, Arc<[f32]>, Arc<Routes<F>>)>;
+        let mut pending = Pending::new();
+        let deliver_pending = |pending: &mut Pending<F>, now| {
             while pending.front().is_some_and(|(due, ..)| *due <= now) {
-                let (_, pts, samples) = pending.pop_front().expect("checked");
+                let (_, pts, samples, outputs) = pending.pop_front().expect("checked");
                 outputs.audio_live(&samples, pts);
             }
         };
@@ -372,7 +647,7 @@ impl<F: Clone> Mixer<F> {
             if !pending.is_empty() {
                 deliver_pending(&mut pending, platform.now());
             }
-            if out >= last && (pending.is_empty() || outputs.is_empty()) {
+            if out >= last && pending.iter().all(|(_, _, _, outputs)| outputs.is_empty()) {
                 break;
             }
             match self.packets.recv_timeout(Duration::from_millis(5)) {
@@ -406,6 +681,8 @@ impl<F: Clone> Mixer<F> {
                 let count = block.min(last - out) as usize;
                 let until = out + count as i64;
                 let due = epoch.add_ticks(until as u64, SAMPLE_RATE);
+                let pts = epoch.add_ticks(out as u64, SAMPLE_RATE);
+                let plan = self.program.at(pts);
                 let now = platform.now();
                 // Flush older live blocks before publishing any newer one,
                 // including after a scheduler stall while receiving input.
@@ -426,21 +703,30 @@ impl<F: Clone> Mixer<F> {
                         && self.inputs.iter().all(|input| {
                             input.start + input.frames.len() as i64
                                 >= until + input.chain.latency() as i64
-                        });
+                        })
+                        && plan.stinger.lock().ready(pts, due);
                     if !ready {
                         break;
                     }
                 }
-                let samples = self.mix(out, count);
+                self.gate(pts);
+                let mut samples = self.mix(out, count);
+                plan.stinger.lock().mix(pts, &mut samples, true);
                 self.meter.add(&samples);
                 let samples: Arc<[f32]> = samples.into();
-                let pts = epoch.add_ticks(out as u64, SAMPLE_RATE);
-                if now < due + MIX_DELAY {
-                    if outputs.audio_recordings(&samples, pts) {
-                        pending.push_back((due + MIX_DELAY, pts, samples));
+                for outputs in &plan.outputs {
+                    if now < due + MIX_DELAY {
+                        if outputs.audio_recordings(&samples, pts) {
+                            pending.push_back((
+                                due + MIX_DELAY,
+                                pts,
+                                samples.clone(),
+                                outputs.clone(),
+                            ));
+                        }
+                    } else {
+                        outputs.audio(&samples, pts);
                     }
-                } else {
-                    outputs.audio(&samples, pts);
                 }
                 out += count as i64;
             }
@@ -512,7 +798,9 @@ impl<F: Clone> Mixer<F> {
         output: &SyncSender<Packet<F>>,
     ) -> bool {
         let block = AUDIO_CHUNK as i64;
-        let waits = monitor_waits_for(&self.inputs);
+        let first = *out;
+        self.gate(epoch.add_ticks(first as u64, SAMPLE_RATE));
+        let mut waits = monitor_waits_for(&self.inputs);
         let lookahead = self
             .inputs
             .iter()
@@ -538,6 +826,10 @@ impl<F: Clone> Mixer<F> {
             if now < due {
                 return true;
             }
+            if *out != first {
+                self.gate(epoch.add_ticks(*out as u64, SAMPLE_RATE));
+                waits = monitor_waits_for(&self.inputs);
+            }
             if self.inputs.iter().zip(&waits).any(|(input, waits)| {
                 let needed = until + input.chain.latency() as i64;
                 *waits
@@ -546,11 +838,17 @@ impl<F: Clone> Mixer<F> {
             }) {
                 return true;
             }
-            let samples = self.mix(*out, block as usize);
+            let pts = epoch.add_ticks(*out as u64, SAMPLE_RATE);
+            let plan = self.program.at(pts);
+            if now < due + MONITOR_DELAY && !plan.stinger.lock().ready(pts, due) {
+                return true;
+            }
+            let mut samples = self.mix(*out, block as usize);
+            plan.stinger.lock().mix(pts, &mut samples, false);
             let packet = Packet::Audio {
                 track: 0,
                 samples: samples.into(),
-                pts: epoch.add_ticks(*out as u64, SAMPLE_RATE),
+                pts,
             };
             *out = until;
             match output.try_send(packet) {
@@ -568,7 +866,7 @@ impl<F: Clone> Mixer<F> {
         for input in &mut self.inputs {
             // Sources monitored only, or only heard as sidechains, are not
             // mixed.
-            let gains = match input.mixed && input.settings.in_program() {
+            let gains = match input.mixed && !input.off_air && input.settings.in_program() {
                 true => input.settings.gains(self.law),
                 false => [0.0; 2],
             };
@@ -642,7 +940,13 @@ mod tests {
 
     fn mixer(inputs: Vec<(String, u32, AudioSettings)>) -> Mixer<()> {
         let (_, rx) = sync_channel(1);
-        Mixer::new(inputs, PanLaw::default(), rx, Arc::default())
+        Mixer::new(
+            inputs,
+            PanLaw::default(),
+            rx,
+            Arc::default(),
+            Arc::default(),
+        )
     }
 
     #[test]
@@ -767,6 +1071,63 @@ mod tests {
         EPOCH + Duration::from_millis(ms)
     }
 
+    #[test]
+    fn stinger_retriggers_and_cuts_on_the_switch_sample_before_the_delayed_mix() {
+        let control = SessionControl::default();
+        let mut sting: isocast_protocol::Transition =
+            serde_json::from_str(r#"{"kind":"stinger","file":"sting.mov"}"#).unwrap();
+        let loaded = |audio| [("sting.mov".into(), (Duration::from_millis(12), audio))].into();
+        control.set_stingers(loaded(true), EPOCH);
+        control.prepare(&mut sting).unwrap();
+        let id = stinger_id("sting.mov");
+        let switch = |ms, transition| {
+            control
+                .switch_scene(at_ms(ms), "scene".into(), transition)
+                .unwrap();
+        };
+        switch(0, Default::default());
+        switch(2, sting.clone());
+        control.set_stingers(loaded(true), at_ms(3));
+        // A one millisecond audio lead-in, then a packet across the retrigger.
+        let sound = &control.stinger_audio;
+        assert!(sound.lock().push(&id, at_ms(2), at_ms(3), &[0.25; 960]));
+        switch(7, sting.clone());
+        assert!(!sound.lock().push(&id, at_ms(2), at_ms(13), &[1.0; 960]));
+        assert!(sound.lock().push(&id, at_ms(7), at_ms(7), &[0.5; 960]));
+        // Last chunk extends beyond the video's 12 ms duration.
+        assert!(!sound.lock().push(&id, at_ms(7), at_ms(17), &[0.5; 960]));
+        let mut monitor = vec![0.125; 20 * 96];
+        let mut program = monitor.clone();
+        sound.lock().mix(EPOCH, &mut monitor, false);
+        sound.lock().mix(EPOCH, &mut program, true);
+        assert_eq!(monitor, program);
+        for (ms, samples) in program.as_chunks::<96>().0.iter().enumerate() {
+            let level = match ms {
+                3..7 => 0.375,
+                7..19 => 0.625,
+                _ => 0.125,
+            };
+            assert_eq!(samples, &[level; 96]);
+        }
+        assert_eq!(sound.lock().since(&id), None);
+
+        switch(20, sting.clone());
+        assert!(sound.lock().push(&id, at_ms(20), at_ms(20), &[0.5; 960]));
+        switch(21, Default::default());
+        let mut out = [0.0; 960];
+        sound.lock().mix(at_ms(20), &mut out, true);
+        assert_eq!(out[..96], [0.5; 96]);
+        assert_eq!(out[96..], [0.0; 864]);
+
+        switch(30, sting.clone());
+        control.set_stingers(Default::default(), at_ms(31));
+        assert_eq!(sound.lock().since(&id), None);
+        control.set_stingers(loaded(false), at_ms(32));
+        switch(33, sting);
+        assert_eq!(sound.lock().since(&id), None);
+        assert!(sound.lock().ready(at_ms(33), at_ms(43)));
+    }
+
     /// The monitor's blocks sent so far, as (pts, samples).
     fn sent(rx: &Receiver<Packet<()>>) -> Vec<(Time, Vec<f32>)> {
         rx.try_iter()
@@ -782,6 +1143,65 @@ mod tests {
                 _ => panic!("the monitor sends only audio"),
             })
             .collect()
+    }
+
+    #[test]
+    fn scene_audio_uses_block_time_for_switches_transitions_and_edits() {
+        use isocast_protocol::Transition;
+        let mut setup = Setup::from_json(
+            r#"{
+            "version": 1, "name": "t", "canvas": {"width": 64, "height": 64, "fps": 30},
+            "sources": [
+                {"id": "global", "kind": "tone"},
+                {"id": "voice", "kind": "tone", "audio": {"follow_scene": true}},
+                {"id": "music", "kind": "tone", "audio": {"follow_scene": true}}
+            ],
+            "scenes": [
+                {"id": "one", "items": [{"source": "voice"}, {"source": "voice", "id": "copy"}]},
+                {"id": "two", "items": [{"source": "voice"}, {"source": "music"}]},
+                {"id": "blank"}
+            ],
+            "recording": {"folder": ".", "program": {"encoder": {"codec": "hevc"},
+                "audio": ["global", "voice", "music"]}}
+        }"#,
+        )
+        .unwrap();
+        let mut mixer = mixer(
+            setup
+                .sources
+                .iter()
+                .map(|s| (s.id.clone(), 1, s.audio))
+                .collect(),
+        );
+        for (input, value) in mixer.inputs.iter_mut().zip([0.125, 0.25, 0.5]) {
+            input.push(&[value; 5 * 480], 0);
+        }
+        let clock = Arc::new(SessionControl::default());
+        clock
+            .switch_scene(EPOCH, "one".into(), Transition::default())
+            .unwrap();
+        clock
+            .switch_scene(at_ms(10), "two".into(), Transition::fade(10))
+            .unwrap();
+        clock
+            .switch_scene(at_ms(30), "blank".into(), Transition::fade(10))
+            .unwrap();
+        mixer
+            .program
+            .publish(&setup, clock.clone(), Vec::new(), EPOCH);
+        setup.scenes[1].items[0].visible = false;
+        mixer.program.publish(&setup, clock, Vec::new(), at_ms(20));
+        let (tx, rx) = sync_channel(5);
+        let mut out = 0;
+        assert!(mixer.monitor_due(at_ms(50), EPOCH, &mut out, &tx));
+        // Two placements and both sides of a fade still mix voice once.
+        // The edit applies at 20 ms. Music remains until the fade out
+        // finishes, then the blank scene keeps just the global audio.
+        let blocks = sent(&rx);
+        assert_eq!(blocks.len(), 5);
+        for ((_, samples), expected) in blocks.iter().zip([0.375, 0.875, 0.625, 0.625, 0.125]) {
+            assert!(samples.iter().all(|s| *s == expected));
+        }
     }
 
     #[test]
@@ -1058,6 +1478,7 @@ mod tests {
                 PanLaw::default(),
                 rx,
                 meter,
+                Arc::default(),
             );
             mixer.add_key("voice".into(), 2, AudioSettings::default());
             mixer.set_filters(live.clone());

@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
-use webkit6::prelude::*;
+
+mod webkit;
+use webkit::WebView;
 
 /// The script that routes a page's sound to `isocastAudio` (shared with
 /// the macOS browser source).
@@ -498,9 +500,8 @@ fn usable_folder(path: &std::path::Path) -> bool {
 
 /// WebKit's sandbox needs unprivileged user namespaces, which Ubuntu 24.04
 /// restricts to programs with an AppArmor profile. Installed with the .deb,
-/// this helper runs under its own (packaging/deb/apparmor/isocast-browser)
-/// and keeps the sandbox; elsewhere on such a system (the tarball) the page
-/// runs without it, in this helper's separate processes.
+/// this helper runs under its own (packaging/deb/apparmor/isocast-browser).
+/// Without it, refuse the page rather than bypassing WebKit's sandbox.
 fn sandbox_note() -> Option<&'static str> {
     let restricted =
         std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
@@ -508,16 +509,14 @@ fn sandbox_note() -> Option<&'static str> {
     let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
         .or_else(|_| std::fs::read_to_string("/proc/self/attr/current"))
         .unwrap_or_default();
-    sandbox_off(restricted, &label).then_some(
+    sandbox_blocked(restricted, &label).then_some(
         "this system restricts unprivileged user namespaces \
          (kernel.apparmor_restrict_unprivileged_userns=1) and isocast-browser has no AppArmor \
          profile allowing them",
     )
 }
 
-/// Whether to run pages without WebKit's sandbox: user namespaces are
-/// restricted and this process's AppArmor label isn't its own profile.
-fn sandbox_off(restricted: bool, label: &str) -> bool {
+fn sandbox_blocked(restricted: bool, label: &str) -> bool {
     restricted && label.split_whitespace().next() != Some(APPARMOR_PROFILE)
 }
 
@@ -525,6 +524,9 @@ fn sandbox_off(restricted: bool, label: &str) -> bool {
 const APPARMOR_PROFILE: &str = "isocast-browser";
 
 pub fn main() -> i32 {
+    // SAFETY: before starting the writer or initializing GTK and WebKit.
+    // Never inherit a request to run untrusted pages without a sandbox.
+    unsafe { std::env::remove_var("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS") };
     // For isocastd's doctor: this helper's sandbox decision, as it runs.
     if std::env::args().nth(1).as_deref() == Some("--sandbox-status") {
         match sandbox_note() {
@@ -542,8 +544,10 @@ pub fn main() -> i32 {
         }
     };
     if let Some(note) = sandbox_note() {
-        eprintln!("warning: WebKit's sandbox is off: {note}; the page still runs outside isocastd");
-        unsafe { std::env::set_var("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "1") };
+        out.fail(&format!(
+            "WebKit's sandbox is required: {note}; install Isocast's Ubuntu .deb with its AppArmor profile"
+        ));
+        return 3;
     }
     // Software rendering throughout: no GPU is assumed or touched.
     unsafe {
@@ -568,49 +572,12 @@ pub fn main() -> i32 {
 
 fn run(args: Args, out: Out) -> i32 {
     let out = Rc::new(out);
-    // Pages play media and run Web Audio without a click, as in OBS: the
-    // autoplay policy decides that in WebKitGTK (the "user gesture"
-    // setting alone isn't enough), and without it Web Audio stays
-    // "interrupted", so no page sound reaches the source either.
-    let policies = webkit6::WebsitePolicies::builder()
-        .autoplay(webkit6::AutoplayPolicy::Allow)
-        .build();
-    let view = webkit6::WebView::builder()
-        .website_policies(&policies)
-        .build();
-    view.set_background_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.0));
+    let view = WebView::new(&args.css);
     view.set_size_request(args.width as i32, args.height as i32);
-    if let Some(settings) = webkit6::prelude::WebViewExt::settings(&view) {
-        settings.set_hardware_acceleration_policy(webkit6::HardwareAccelerationPolicy::Never);
-        // Media plays without a click, and a local page may load the
-        // files next to it, as in OBS.
-        settings.set_media_playback_requires_user_gesture(false);
-        settings.set_allow_file_access_from_file_urls(true);
-    }
-    let content = view
-        .user_content_manager()
-        .expect("a WebView has a content manager");
-    if !args.css.trim().is_empty() {
-        content.add_style_sheet(&webkit6::UserStyleSheet::new(
-            &args.css,
-            webkit6::UserContentInjectedFrames::TopFrame,
-            webkit6::UserStyleLevel::User,
-            &[],
-            &[],
-        ));
-    }
     if args.audio {
-        content.add_script(&webkit6::UserScript::new(
-            AUDIO_SCRIPT,
-            webkit6::UserContentInjectedFrames::TopFrame,
-            webkit6::UserScriptInjectionTime::Start,
-            &[],
-            &[],
-        ));
-        content.register_script_message_handler(AUDIO_HANDLER, None);
-        let out = out.clone();
-        content.connect_script_message_received(Some(AUDIO_HANDLER), move |_, value| {
-            if let Some(decoded) = decode_audio(&value.to_str()) {
+        let audio_out = out.clone();
+        let registered = view.capture_audio(AUDIO_HANDLER, AUDIO_SCRIPT, move |message| {
+            if let Some(decoded) = decode_audio(message) {
                 let record = match decoded.timing {
                     Some((resumed, end_us)) if !decoded.bytes.is_empty() => {
                         let mut record = Out::record(b"AUDT", 13 + decoded.bytes.len());
@@ -627,9 +594,13 @@ fn run(args: Args, out: Out) -> i32 {
                         record
                     }
                 };
-                out.send_wait(record);
+                audio_out.send_wait(record);
             }
         });
+        if !registered {
+            out.fail("WebKit could not register the page audio handler");
+            return 3;
+        }
     }
     let window = gtk4::Window::new();
     window.set_default_size(args.width as i32, args.height as i32);
@@ -642,29 +613,24 @@ fn run(args: Args, out: Out) -> i32 {
         main: main.clone(),
         code: Cell::new(0),
     });
+    let now = Instant::now();
     let pacer = Rc::new(Pacer {
-        start: Instant::now(),
+        start: Cell::new(now),
         fps: args.fps,
         tick: Cell::new(0),
+        scheduled: Cell::new(false),
         busy: Cell::new(false),
         cleared: Cell::new(false),
         frame: RefCell::new(Vec::new()),
         warned: Cell::new(false),
-        load_started: Cell::new(Instant::now()),
-        last_beat: Cell::new(Instant::now()),
+        load_started: Cell::new(now),
+        last_beat: Cell::new(now),
     });
     // WebKit's web process ending leaves a dead view that would never
     // draw again: say why and exit, and isocastd restarts the page.
     {
         let (exit, out) = (exit.clone(), out.clone());
-        view.connect_web_process_terminated(move |_, reason| {
-            let why = match reason {
-                webkit6::WebProcessTerminationReason::Crashed => "crashed",
-                webkit6::WebProcessTerminationReason::ExceededMemoryLimit => {
-                    "exceeded WebKit's memory limit"
-                }
-                _ => "was terminated",
-            };
+        view.on_termination(move |why| {
             exit.fail(&out, &format!("the page's web process {why}"), 4);
         });
     }
@@ -674,11 +640,7 @@ fn run(args: Args, out: Out) -> i32 {
     // link), which are "loading" too.
     {
         let pacer = pacer.clone();
-        view.connect_load_changed(move |_, event| {
-            if event == webkit6::LoadEvent::Started {
-                pacer.load_started.set(Instant::now());
-            }
-        });
+        view.on_load_started(move || pacer.load_started.set(Instant::now()));
     }
     let load = {
         let (view, url) = (view.clone(), args.url.clone());
@@ -702,18 +664,53 @@ fn run(args: Args, out: Out) -> i32 {
         })
         .expect("the input thread starts");
     {
-        let (view, loaded, main) = (view.clone(), loaded.clone(), main.clone());
+        let (view, loaded, main, pacer, out, exit) = (
+            view.clone(),
+            loaded.clone(),
+            main.clone(),
+            pacer.clone(),
+            out.clone(),
+            exit.clone(),
+        );
+        let (w, h) = (args.width, args.height);
         glib::timeout_add_local(Duration::from_millis(20), move || {
             while let Ok(command) = commands.try_recv() {
                 match command.trim() {
                     "reload" if loaded.get() => view.reload_bypass_cache(),
                     "unload" => {
-                        loaded.set(false);
-                        view.load_html("", None);
+                        if loaded.replace(false) {
+                            pacer.cleared.set(false);
+                            view.clear();
+                        }
+                        clear_once(&pacer.cleared, || {
+                            out.send(frame_record(w, h, &vec![0; (w * h * 4) as usize]))
+                        });
+                        if !pacer.cleared.get() {
+                            schedule(
+                                pacer.clone(),
+                                view.clone(),
+                                loaded.clone(),
+                                out.clone(),
+                                exit.clone(),
+                                w,
+                                h,
+                            );
+                        }
                     }
                     "load" if !loaded.get() => {
                         loaded.set(true);
+                        pacer.cleared.set(false);
+                        pacer.reset(Instant::now());
                         load();
+                        schedule(
+                            pacer.clone(),
+                            view.clone(),
+                            loaded.clone(),
+                            out.clone(),
+                            exit.clone(),
+                            w,
+                            h,
+                        );
                     }
                     "quit" => {
                         main.quit();
@@ -742,9 +739,11 @@ fn run(args: Args, out: Out) -> i32 {
 }
 
 struct Pacer {
-    start: Instant,
+    start: Cell<Instant>,
     fps: u32,
     tick: Cell<u64>,
+    /// Whether a snapshot timeout is currently armed on the GLib main loop.
+    scheduled: Cell<bool>,
     busy: Cell<bool>,
     /// An empty picture has been sent since the page was unloaded.
     cleared: Cell<bool>,
@@ -758,44 +757,57 @@ struct Pacer {
 }
 
 impl Pacer {
+    fn reset(&self, now: Instant) {
+        self.start.set(now);
+        self.tick.set(0);
+        self.load_started.set(now);
+        self.last_beat.set(now);
+    }
+
     fn next_delay(&self) -> Duration {
         let n = self.tick.get() + 1;
         self.tick.set(n);
-        let due = self.start + Duration::from_nanos(n * 1_000_000_000 / u64::from(self.fps));
+        let due = self.start.get() + Duration::from_nanos(n * 1_000_000_000 / u64::from(self.fps));
         due.saturating_duration_since(Instant::now())
     }
 }
 
 fn schedule(
     pacer: Rc<Pacer>,
-    view: webkit6::WebView,
+    view: WebView,
     loaded: Rc<Cell<bool>>,
     out: Rc<Out>,
     exit: Rc<Exit>,
     w: u32,
     h: u32,
 ) {
+    if pacer.scheduled.replace(true) {
+        return;
+    }
     let delay = pacer.next_delay();
     glib::timeout_add_local_once(delay, move || {
-        tick(&pacer, &view, &loaded, &out, &exit, w, h);
-        schedule(pacer, view, loaded, out, exit, w, h);
+        pacer.scheduled.set(false);
+        if tick(&pacer, &view, &loaded, &out, &exit, w, h) {
+            schedule(pacer, view, loaded, out, exit, w, h);
+        }
     });
 }
 
 fn tick(
     pacer: &Rc<Pacer>,
-    view: &webkit6::WebView,
-    loaded: &Cell<bool>,
+    view: &WebView,
+    loaded: &Rc<Cell<bool>>,
     out: &Rc<Out>,
     exit: &Exit,
     w: u32,
     h: u32,
-) {
+) -> bool {
     if !loaded.get() {
         clear_once(&pacer.cleared, || {
             out.send(frame_record(w, h, &vec![0; (w * h * 4) as usize]))
         });
-        return;
+        // Pause the snapshot timer once the empty frame has been queued.
+        return !pacer.cleared.get();
     }
     pacer.cleared.set(false);
     // Nothing until the page has loaded (as on macOS): the first picture a
@@ -815,46 +827,45 @@ fn tick(
             pacer.last_beat.set(Instant::now());
             out.send(Out::record(b"REDY", 0));
         }
-        return;
+        return true;
     }
     if pacer.busy.replace(true) {
-        return;
+        return true;
     }
     // Video reference point: `Instant::now()` when `view.snapshot` is requested
     // minus half of WebKit's 60 Hz display paint interval, carried to `isocastd`
     // in `FRMT`'s `age_us` along with snapshot + texture download time.
     let captured = Instant::now();
     let half_interval_us = 500_000 / u64::from(pacer.fps.max(60));
-    let (pacer, out) = (pacer.clone(), out.clone());
-    view.snapshot(
-        webkit6::SnapshotRegion::Visible,
-        webkit6::SnapshotOptions::TRANSPARENT_BACKGROUND,
-        None::<&gio::Cancellable>,
-        move |result| {
-            pacer.busy.set(false);
-            match result {
-                Ok(texture) => {
-                    let mut scratch = pacer.frame.borrow_mut();
-                    let record = picture(
-                        &texture,
-                        w,
-                        h,
-                        captured,
-                        half_interval_us,
-                        out.buffer(),
-                        &mut scratch,
-                    );
-                    // A full queue drops the picture: isocastd is behind.
-                    out.send(record);
-                }
-                Err(err) => {
-                    if !pacer.warned.replace(true) {
-                        eprintln!("snapshot failed: {err}");
-                    }
+    let (pacer, loaded, out) = (pacer.clone(), loaded.clone(), out.clone());
+    view.snapshot(move |result| {
+        pacer.busy.set(false);
+        if !loaded.get() {
+            return;
+        }
+        match result {
+            Ok(texture) => {
+                let mut scratch = pacer.frame.borrow_mut();
+                let record = picture(
+                    &texture,
+                    w,
+                    h,
+                    captured,
+                    half_interval_us,
+                    out.buffer(),
+                    &mut scratch,
+                );
+                // A full queue drops the picture: isocastd is behind.
+                out.send(record);
+            }
+            Err(err) => {
+                if !pacer.warned.replace(true) {
+                    eprintln!("snapshot failed: {err}");
                 }
             }
-        },
-    );
+        }
+    });
+    true
 }
 
 /// Send one empty picture once the page is unloaded, so the source shows
@@ -984,11 +995,11 @@ mod tests {
 
     #[test]
     fn the_sandbox_stays_on_under_the_apparmor_profile() {
-        assert!(!sandbox_off(false, "unconfined\n"));
-        assert!(sandbox_off(true, "unconfined\n"));
-        assert!(sandbox_off(true, ""));
-        assert!(sandbox_off(true, "isocast-browser-other (enforce)\n"));
-        assert!(!sandbox_off(true, "isocast-browser (unconfined)\n"));
+        assert!(!sandbox_blocked(false, "unconfined\n"));
+        assert!(sandbox_blocked(true, "unconfined\n"));
+        assert!(sandbox_blocked(true, ""));
+        assert!(sandbox_blocked(true, "isocast-browser-other (enforce)\n"));
+        assert!(!sandbox_blocked(true, "isocast-browser (unconfined)\n"));
     }
 
     #[test]

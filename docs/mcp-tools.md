@@ -10,7 +10,7 @@ a client, for example:
 claude mcp add isocast -- isocast mcp
 ```
 
-105 tools. Arguments marked required must be given; ids, not names,
+106 tools. Arguments marked required must be given; ids, not names,
 address sources, scenes and clips. Errors name the field and list the
 valid options.
 
@@ -29,7 +29,7 @@ Install a plugin from a local folder with an isocast-plugin.toml (path: absolute
 | Argument | Type | Description |
 |---|---|---|
 | `force` | boolean | Install it even if the same or a newer version is installed. |
-| `grant` | Permissions | The permissions granted, which must be exactly what the manifest asks for. Without it nothing is installed, and the error lists what the plugin asks for. An upgrade that asks for no more than was granted before needs none. |
+| `grant` | Permissions | The permissions granted, which must be exactly what the manifest asks for. Without it nothing is installed, and the error lists what the plugin asks for. An upgrade that asks for no more than was granted before needs none, except when installing or replacing a native VST2 effect, which always requires an explicit grant. |
 | `link` | boolean | Keep a link to the folder instead of copying it (for developing a plugin): it is read again each time the plugin starts. |
 | `path` (required) | string | The plugin's folder (with its isocast-plugin.toml), as an absolute path. |
 
@@ -284,7 +284,7 @@ The JSON Schema of a setup document (what get_setup returns and plan_change, app
 
 ## get_status
 
-Whether Isocast is idle or recording, with live frame and drop counters, the files being written, the scene on air, the last session's report, the stream (state, bitrates, dropped frames, congestion, reconnects, whether a key is set), the live engine's frame rate (engine.fps of canvas.fps), each live source's size and frame rate (engine.sources: fps opened at, received_fps measured), isocastd's CPU use (cpu_percent, of all cores), the recording disk's free space (recording_free_bytes) and how fast the program file fills it at most (program_bytes_per_second), and which isocastd answered (daemon: version, build, commit, executable, pid; an engine left running from before an app update reports the old build).
+Whether Isocast is idle or recording, with live frame and drop counters, the files being written, the scene on air, the last session's report, the stream (state, bitrates, dropped frames, outage_frames, outage_seconds, congestion, reconnects, whether a key is set), the live engine's frame rate (engine.fps of canvas.fps), each live source's size and frame rate (engine.sources: fps opened at, received_fps measured), isocastd's CPU use (cpu_percent, of all cores), the recording disk's free space (recording_free_bytes) and how fast the program file fills it at most (program_bytes_per_second), and which isocastd answered (daemon: version, build, commit, executable, pid; an engine left running from before an app update reports the old build).
 
 ## gpu_adapter
 
@@ -745,7 +745,7 @@ Stop the replay buffer, discarding what it holds (save_replay first to keep it);
 
 ## stop_stream
 
-Stop streaming (to every destination, or `only` those ids; the others keep going). Returns the final status of the first stopped, plus every destination's: frames sent and dropped, reconnects and the last error. Stops one canvas's streams: canvas "main" (the default) or "vertical".
+Stop streaming (to every destination, or `only` those ids; the others keep going). Returns the final status of the first stopped, plus every destination's: frames sent and dropped, outage_frames, outage_seconds, reconnects and the last error. Stops one canvas's streams: canvas "main" (the default) or "vertical".
 
 | Argument | Type | Description |
 |---|---|---|
@@ -846,17 +846,21 @@ Benchmark the hardware encoders on a setup's video files (the live setup if none
 | `folder` | string (optional) | Check this folder instead of the setup's recording.folder. |
 | `setup` | object (optional) | The setup to check; the live setup if absent (the shape get_setup returns; get_setup_schema has its JSON Schema). |
 
+## virtual_camera_install
+
+Install or repair the signed Isocast Camera for this Windows user (DirectShow, local only). Ask the user first. The camera must be stopped and stays off.
+
 ## virtual_camera_remove
 
 Remove Isocast Virtual Camera from macOS (the release app's camera extension), for deleting Isocast cleanly: stops the camera, then macOS asks the user for an administrator password; waits for it (up to about 4 minutes). Ask the user first. A later virtual_camera_start installs it again.
 
 ## virtual_camera_start
 
-Start Isocast Virtual Camera. Takes no arguments: configure virtual_camera.target/scene/source/width/height through plan_change and apply_change first (target "vertical" needs the vertical canvas on). Requires a macOS camera extension or a writable Linux v4l2loopback device. Recording and streaming stay independent.
+Start Isocast Virtual Camera. Takes no arguments: configure virtual_camera.target/scene/source/width/height through plan_change and apply_change first (target "vertical" needs the vertical canvas on). Requires an installed Windows DirectShow camera, a macOS camera extension or a writable Linux v4l2loopback device. Recording and streaming stay independent.
 
 ## virtual_camera_status
 
-Read virtual camera state, output format, sent/dropped frame counts, enqueue latency and last error. diagnostic-iosurface means a development probe, not an installed camera.
+Read virtual camera state, availability, installation options, format, frame counts, enqueue latency and last error. diagnostic-iosurface and windows-pipe-nv12 are development probes, not installed cameras.
 
 ## virtual_camera_stop
 

@@ -1,14 +1,15 @@
 #!/bin/sh
 # Package a Linux build: dist/isocast-linux-<arch>.tar.gz holding isocast,
-# isocastd and isocast-ui (from BIN_DIR, default target/release), the Ubuntu-built
-# browser source helper, the desktop entry, icons, install.sh and
+# isocastd, isocast-ui and both source helpers (from BIN_DIR, default
+# target/release), the desktop entry, icons, install.sh and
 # README.txt (packaging/linux). No OpenH264: install.sh downloads Cisco's
 # binary on the user's computer.
 #
-#   scripts/package-linux.sh [BIN_DIR [BROWSER_HELPER]]
+#   scripts/package-linux.sh [BIN_DIR]
+#   ISOCAST_APP_TARGET=isocast-rune scripts/package-linux.sh target/release
 set -eu
+. scripts/native-app-target.sh
 bin=${1:-target/release}
-helper=${2:-$bin/isocast-browser}
 for tool in nm strings strip; do
   command -v "$tool" >/dev/null || { echo "package-linux: $tool is needed (binutils)" >&2; exit 1; }
 done
@@ -17,9 +18,9 @@ name=isocast-linux-$arch
 out=dist/$name
 rm -rf "$out" "dist/$name.tar.gz"
 mkdir -p "$out"
-for exe in isocast isocastd isocast-ui isocast-media isocast-browser; do
+for exe in isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2; do
   src=$bin/$exe
-  if [ "$exe" = isocast-browser ]; then src=$helper; fi
+  if [ "$exe" = isocast-ui ]; then src=$bin/$app_target; fi
   test -x "$src" || { echo "package-linux: no $src" >&2; exit 1; }
   # No OpenH264 compiled in: Cisco's licence covers only its own binary,
   # which install.sh downloads (crates/isocast-openh264 loads it).
@@ -43,8 +44,7 @@ done
 cp -R packaging/linux/icons "$out/"
 cp packaging/linux/dev.isocast.Isocast.desktop \
   packaging/linux/install.sh packaging/linux/README.txt packaging/linux/CISCO_H264_LICENSE.txt "$out/"
-cp LICENSE-MIT LICENSE-APACHE "$out/" 2>/dev/null || true
-test -f THIRD_PARTY_NOTICES && cp THIRD_PARTY_NOTICES "$out/"
+cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES "$out/"
 chmod 755 "$out/install.sh"
 if find "$out" -iname '*openh264*' | grep -q .; then
   echo "package-linux: the package must not contain OpenH264" >&2

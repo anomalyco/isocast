@@ -1,17 +1,17 @@
 #!/bin/sh
 # Build the Debian package of a Linux build: dist/isocast_<version>-1~<distro>_<arch>.deb
-# with isocast, isocastd and isocast-ui in /usr/bin (from BIN_DIR), the
+# with the CLI, engine, desktop and source helpers in /usr/bin (from BIN_DIR), the
 # per-user isocast-openh264-install command (packaging/linux/install.sh),
 # the desktop entry and icon in /usr/share, and the docs, notices and
-# Cisco's licence in /usr/share/doc/isocast. No OpenH264, and no
-# maintainer scripts: nothing runs as root, nothing is downloaded, and
-# removing or purging leaves every user's data alone.
+# Cisco's licence in /usr/share/doc/isocast. No OpenH264. Only Ubuntu
+# installs maintainer scripts, to manage the browser's AppArmor profile.
 #
 #   scripts/package-deb.sh BIN_DIR DISTRO     DISTRO: ubuntu24.04 or debian12
 #
 # Runs on the distribution it packages for (dpkg-shlibdeps reads its
 # libraries to compute Depends).
 set -eu
+. scripts/native-app-target.sh
 bin=${1:?usage: scripts/package-deb.sh BIN_DIR DISTRO}
 distro=${2:?usage: scripts/package-deb.sh BIN_DIR DISTRO}
 case $distro in
@@ -33,43 +33,28 @@ rm -rf "$work" "dist/$name.deb"
 mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/doc/isocast" \
   "$root/usr/share/applications" "$root/usr/share/icons"
 
-# The browser source helper ships beside isocastd in the Ubuntu 24.04
-# package only, with its AppArmor profile and the maintainer scripts that
-# load and unload it. It needs GTK 4.10 or newer and Debian 12 has 4.8:
-# there isocastd says browser sources need GTK 4.10+ (doctor).
-exes="isocast isocastd isocast-ui isocast-media"
-helper=
-case $distro in
-ubuntu24.04)
-  test -e "$bin/isocast-browser" || { echo "package-deb: no $bin/isocast-browser (the Ubuntu 24.04 package ships the browser helper)" >&2; exit 1; }
-  helper=isocast-browser
-  exes="$exes isocast-browser"
-  ;;
-debian12)
-  if [ -e "$bin/isocast-browser" ]; then
-    echo "package-deb: $bin/isocast-browser is built, but the Debian 12 package ships without it (GTK 4.8; it needs 4.10)" >&2
-    exit 1
-  fi
-  ;;
-esac
+# Both helpers must come from the same distribution build as isocastd.
+exes="isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2"
 for exe in $exes; do
-  test -x "$bin/$exe" || { echo "package-deb: no $bin/$exe" >&2; exit 1; }
+  src=$bin/$exe
+  if [ "$exe" = isocast-ui ]; then src=$bin/$app_target; fi
+  test -x "$src" || { echo "package-deb: no $src" >&2; exit 1; }
   # Before stripping: OpenH264's entry points defined in a binary mean it
   # was compiled in. (The tarball's binaries arrive stripped, checked the
   # same way by package-linux.sh; nm finds nothing in them here.)
-  symbols=$(nm "$bin/$exe" 2>/dev/null || true)
+  symbols=$(nm "$src" 2>/dev/null || true)
   if printf '%s\n' "$symbols" | grep -E -q ' [TtWw] _?(WelsCreateSVCEncoder|WelsCreateDecoder)$'; then
-    echo "package-deb: $bin/$exe has OpenH264 compiled in; build without openh264's source feature" >&2
+    echo "package-deb: $src has OpenH264 compiled in; build without openh264's source feature" >&2
     exit 1
   fi
-  install -m 755 "$bin/$exe" "$root/usr/bin/$exe"
+  install -m 755 "$src" "$root/usr/bin/$exe"
   strip --strip-unneeded "$root/usr/bin/$exe"
   # No OpenH264 in the package (Cisco's licence covers only its own
   # binary, which each user downloads): OpenH264's own log strings are in
   # a binary only if it was compiled in.
   text=$(strings "$root/usr/bin/$exe")
   if printf '%s\n' "$text" | grep -E -q 'openh264 codec version|CWelsDecoder::'; then
-    echo "package-deb: $bin/$exe contains OpenH264 code" >&2
+    echo "package-deb: $src contains OpenH264 code" >&2
     exit 1
   fi
 done
@@ -96,7 +81,7 @@ isocast ($debversion) unstable; urgency=medium
  -- $maintainer  $date
 CHANGELOG
 chmod 644 "$doc"/*
-if [ -n "$helper" ]; then
+if [ "$distro" = ubuntu24.04 ]; then
   # WebKit's sandbox needs unprivileged user namespaces, which Ubuntu
   # restricts to programs with a profile allowing them; the profile
   # attaches to /usr/bin/isocast-browser.
@@ -117,7 +102,9 @@ fi
 # curl/bzip2/certificates for isocast-openh264-install.
 mkdir -p "$work/debian"
 printf 'Source: isocast\n\nPackage: isocast\nArchitecture: any\n' >"$work/debian/control"
-shlibs=$(cd "$work" && dpkg-shlibdeps -O $(for exe in $exes; do printf ' root/usr/bin/%s' "$exe"; done) |
+set --
+for exe in $exes; do set -- "$@" "root/usr/bin/$exe"; done
+shlibs=$(cd "$work" && dpkg-shlibdeps -O "$@" |
   sed -n 's/^shlibs:Depends=//p')
 test -n "$shlibs" || { echo "package-deb: dpkg-shlibdeps found no dependencies" >&2; exit 1; }
 # Per-buffer audio timestamps need PipeWire >= 1.0.5, but startup doesn't.
@@ -138,14 +125,17 @@ for exe in isocastd isocast-media; do
   esac
 done
 runtime="libvulkan1, mesa-vulkan-drivers | vulkan-icd, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxrandr2, libxi6, curl, bzip2, ca-certificates"
-if [ -n "$helper" ]; then
-  # gtk4-broadwayd, the helper's private display server.
-  runtime="$runtime, libgtk-4-bin"
-  case $shlibs in
-  *libwebkitgtk-6.0-4*) ;;
-  *) echo "package-deb: isocast-browser is packaged but Depends lacks libwebkitgtk-6.0-4: $shlibs" >&2; exit 1 ;;
-  esac
-fi
+# gtk4-broadwayd is a separate executable, invisible to dpkg-shlibdeps.
+runtime="$runtime, libgtk-4-bin"
+needed=$(readelf -d "$root/usr/bin/isocast-browser")
+case $needed in
+*libwebkitgtk-6.0.so.4*) ;;
+*) echo 'package-deb: browser helper missing WebKitGTK 6 dependency' >&2; exit 1 ;;
+esac
+case $shlibs in
+*libwebkitgtk-6.0-4*) ;;
+*) echo "package-deb: isocast-browser is packaged but Depends lacks libwebkitgtk-6.0-4: $shlibs" >&2; exit 1 ;;
+esac
 size=$(du -sk --exclude=DEBIAN "$root" | cut -f1)
 cat >"$root/DEBIAN/control" <<CONTROL
 Package: isocast

@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 root = Path(sys.argv[1])
+limit = (2, 36)
 helper = root / 'isocast-browser'
 checked_helper = False
 count = 0
@@ -25,7 +26,6 @@ for path in sorted(root.rglob('*')):
                 re.findall(r'Name: GLIBC_(\d+(?:\.\d+)+)\b', output)]
     highest = max(versions, default=())
     print(f'{path}: GLIBC_{".".join(map(str, highest))}' if highest else f'{path}: no numeric GLIBC requirements')
-    limit = (2, 36)
     if path == helper:
         if path.is_symlink():
             sys.exit(f'{helper} must be the actual optional helper, not a symlink')
@@ -34,7 +34,6 @@ for path in sorted(root.rglob('*')):
         if not re.search(r'\(NEEDED\).*\[libwebkitgtk-6\.0\.so\.4\]', needed):
             sys.exit(f'{helper} does not link WebKitGTK 6')
         checked_helper = True
-        limit = (2, 39)
     if highest > limit:
         print(f'{path} exceeds glibc {limit[0]}.{limit[1]}', file=sys.stderr)
         failed = True

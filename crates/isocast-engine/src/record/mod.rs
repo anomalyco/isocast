@@ -55,6 +55,7 @@ pub(crate) use engine::{ProgramTapSource, canvas_off};
 pub use engine::{compositor_canvas, compositor_worker};
 pub use frame_stream::{FeedRate, FrameFeed};
 pub use iso_frames::ProgramScaler;
+pub(crate) use mix::StingerAudio;
 pub use opus_stream::{OpusFeed, OpusPacket};
 pub use shared_frames::{DEFAULT_SLOTS, SharedControl, SharedEvent, SharedFeed};
 
@@ -184,8 +185,9 @@ pub struct SessionControl {
     filters: SourceFilters,
     /// Each source's audio filters, which can change while recording.
     audio_filters: Arc<LiveAudioFilters>,
-    /// How long each stinger video the session loaded plays, by file.
-    stingers: Mutex<HashMap<String, Duration>>,
+    /// How long each loaded stinger plays and whether it has sound, by file.
+    stingers: Mutex<HashMap<String, (Duration, bool)>>,
+    stinger_audio: Arc<Mutex<mix::StingerAudio>>,
     /// Stinger videos the setup gained that are still being loaded, by
     /// file: a switch to one waits a moment for it.
     loading_stingers: Mutex<Vec<String>>,
@@ -229,6 +231,8 @@ pub(crate) fn wait_for_frame<F: Clone>(slot: &FrameSlot<F>) -> Option<(F, Time)>
 pub(crate) enum NoPicture {
     /// The recording was asked to stop.
     Stopped,
+    /// The capture failed; a cached picture no longer means it is running.
+    SourceStopped(String),
     /// Nothing arrived within the bound.
     TimedOut,
 }
@@ -238,8 +242,8 @@ const STOP_CHECK: Duration = Duration::from_millis(50);
 
 /// The newest frame of `slot` and its time, waiting up to `limit` for one
 /// (a camera that just started can take a moment: a debug build decodes a
-/// 1080p MJPEG picture in about 330 ms) and giving up at once when `stop`
-/// is set.
+/// 1080p MJPEG picture in about 330 ms). Stop waiting if the recording
+/// is cancelled or the capture reports a failure.
 pub(crate) fn wait_for_first_picture<F: Clone>(
     slot: &FrameSlot<F>,
     limit: Duration,
@@ -249,6 +253,9 @@ pub(crate) fn wait_for_first_picture<F: Clone>(
     loop {
         if stop.load(Ordering::SeqCst) {
             return Err(NoPicture::Stopped);
+        }
+        if let Some(reason) = slot.stopped() {
+            return Err(NoPicture::SourceStopped(reason));
         }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if let Some(newest) = slot.wait_any(left.min(STOP_CHECK)) {
@@ -570,6 +577,23 @@ impl SessionControl {
         transition: Transition,
     ) -> Result<Option<(u32, f64)>, (u32, f64)> {
         let mut state = self.state.lock();
+        // Only the main control owns loaded stingers. A following canvas
+        // reads its cue once per mix. It must not retrigger the sound, nor an
+        // independent canvas interrupt the main program's transition.
+        let stingers = self.stingers.lock();
+        let sound = if let TransitionKind::Stinger(stinger) = &transition.kind
+            && !state.scenes.is_empty()
+            && stingers.get(&stinger.file).is_some_and(|(_, audio)| *audio)
+        {
+            Some((
+                stinger.file.as_str(),
+                Duration::from_millis(transition.duration_ms.into()),
+            ))
+        } else {
+            None
+        };
+        self.stinger_audio.lock().switch(at, sound);
+        drop(stingers);
         state.scenes.push((at, scene.into(), transition));
         state.changed = true;
         state.check_end(at)?;
@@ -596,7 +620,7 @@ impl SessionControl {
         let waiting_since = std::time::Instant::now();
         loop {
             let stingers = self.stingers.lock();
-            if let Some(length) = stingers.get(&stinger.file) {
+            if let Some((length, _)) = stingers.get(&stinger.file) {
                 transition.duration_ms = length.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
                 return Ok(());
             }
@@ -622,7 +646,8 @@ impl SessionControl {
             let loaded: Vec<&str> = stingers.keys().map(String::as_str).collect();
             return Err(format!(
                 "transition.file: {:?} isn't loaded; a stinger's video must be in the live \
-                 setup's transitions (transition or scenes[].transition), which loads it; \
+                 setup's transitions (transition, scenes[].transition or scenes[].transition_from), \
+                 which loads it; \
                  loaded: {}",
                 stinger.file,
                 if loaded.is_empty() {
@@ -632,6 +657,23 @@ impl SessionControl {
                 }
             ));
         }
+    }
+
+    /// Replace the cues atomically with respect to a switch. A setup edit
+    /// keeps a play in progress unless it removes that file's sound.
+    fn set_stingers(&self, loaded: HashMap<String, (Duration, bool)>, at: Time) {
+        let mut previous = self.stingers.lock();
+        for file in previous
+            .keys()
+            .filter(|file| !matches!(loaded.get(*file), Some((_, true))))
+        {
+            let mut sound = self.stinger_audio.lock();
+            if sound.since(&crate::transition::stinger_id(file)).is_some() {
+                sound.switch(at, None);
+                break;
+            }
+        }
+        *previous = loaded;
     }
 
     /// Note the stinger videos `files` as being loaded (see
@@ -946,8 +988,8 @@ struct FilePlan {
     source: String,
     /// The source's kind, for the manifest.
     kind: &'static str,
-    /// When the file's timeline starts (its first frame), published by its
-    /// writer; `i64::MIN` until then.
+    /// First frame on the saved timeline (pauses already removed), published
+    /// by the writer; `i64::MIN` until then.
     start: AtomicI64,
     /// Live counters, published by the file's writer: frames written, and
     /// the time of the newest frame the writer has handled (written or not).
@@ -991,9 +1033,7 @@ impl FilePlan {
         if committed < 0 || start == i64::MIN {
             return None;
         }
-        let offset = cuts
-            .map(Time::from_nanos(start))
-            .saturating_since(cuts.map(epoch));
+        let offset = Time::from_nanos(start).saturating_since(cuts.map(epoch));
         Some(offset.as_secs_f64() + committed as f64 / 1e9)
     }
 }
@@ -1032,6 +1072,8 @@ pub enum Packet<F> {
 struct Formats {
     video: BTreeMap<String, (u32, u32, u32)>,
     audio: BTreeMap<String, u32>,
+    /// A transition can be the only thing heard on the program track.
+    stinger_audio: bool,
     /// Metadata readers of the cameras open when the session started, read
     /// only when a manifest is written. A device opened later (a changed
     /// source) isn't one of them, so its counters never mix in.
@@ -1183,7 +1225,7 @@ fn plan_take(setup: &Setup, formats: &Formats, folder: &Path, number: u32) -> Re
     let iso = &setup.recording.iso;
     let program = &setup.recording.program;
     // The program has one track: the stereo mix of its audio sources.
-    let program_audio: Vec<String> = if program.audio.is_empty() {
+    let program_audio: Vec<String> = if program.audio.is_empty() && !formats.stinger_audio {
         Vec::new()
     } else {
         vec![PROGRAM.to_string()]
@@ -1561,32 +1603,28 @@ fn live_status(
         files: plans
             .iter()
             .map(|plan| {
-                let start = plan.start.load(Ordering::SeqCst);
                 // The newest frame first: the count is at least up to it.
                 let newest = Time::from_nanos(plan.newest.load(Ordering::Acquire));
                 let frames = plan.frames.load(Ordering::Relaxed);
+                let start = plan.start.load(Ordering::SeqCst);
+                let start = (start != i64::MIN).then_some(Time::from_nanos(start));
                 let epoch = plan.epoch.load(Ordering::SeqCst);
                 let fps = plan.spec.video.fps;
-                let due = if start == i64::MIN {
-                    // A program owes its frames from the take's start even
-                    // before its first one arrives (#150).
-                    if is_program(plan) && epoch != i64::MIN {
-                        overdue
-                            .ticks_since(cuts.map(Time::from_nanos(epoch)), fps)
-                            .max(0) as u64
-                    } else {
-                        0
-                    }
+                // Until a picture arrives, count only whole overdue program
+                // slots, just as the manifest will for the actual start (#150).
+                let head = if epoch == i64::MIN {
+                    0
                 } else {
-                    let start = Time::from_nanos(start);
-                    let seen = newest.ticks_since(start, fps) + 1;
-                    let head = if epoch == i64::MIN {
-                        0
-                    } else {
-                        head_dropped(plan, cuts.map(Time::from_nanos(epoch)), start)
-                    };
-                    seen.max(overdue.ticks_since(start, fps)).max(0) as u64 + head
+                    head_dropped(
+                        plan,
+                        cuts.map(Time::from_nanos(epoch)),
+                        start.unwrap_or(overdue),
+                    )
                 };
+                let due = start.map_or(0, |start| {
+                    let seen = newest.ticks_since(start, fps) + 1;
+                    seen.max(overdue.ticks_since(start, fps)).max(0) as u64
+                });
                 let committed = plan.committed.load(Ordering::Relaxed);
                 LiveFile {
                     source: plan.source.clone(),
@@ -1603,7 +1641,7 @@ fn live_status(
                         _ => None,
                     },
                     frames,
-                    dropped_frames: due.saturating_sub(frames),
+                    dropped_frames: head + due.saturating_sub(frames),
                     audio_dropouts: plan.audio_dropouts.load(Ordering::Relaxed),
                     committed_seconds: (committed >= 0).then(|| committed as f64 / 1e9),
                 }
@@ -2810,6 +2848,27 @@ mod tests {
     }
 
     #[test]
+    fn first_picture_reports_a_stopped_capture_without_waiting() {
+        let slot = slot();
+        let stop = AtomicBool::new(false);
+        let wait = || wait_for_first_picture(&slot, FIRST_FRAME_TIMEOUT, &stop);
+        slot.stop("camera disconnected".into());
+        let started = Instant::now();
+        let got = wait();
+        assert_eq!(
+            got,
+            Err(NoPicture::SourceStopped("camera disconnected".into()))
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // A late callback cannot revive the failed capture.
+        slot.push(3, Time::from_nanos(5));
+        assert_eq!(wait(), got);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(wait(), Err(NoPicture::Stopped));
+    }
+
+    #[test]
     fn first_picture_already_there() {
         let slot = slot();
         slot.push(3, Time::from_nanos(5));
@@ -2820,6 +2879,70 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "a waiting picture must return at once"
         );
+    }
+
+    #[test]
+    fn manifest_timeline_records_resolved_transition_across_all_precedence_levels() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+transition = { kind = "fade", duration_ms = 200 }
+[canvas]
+width = 1920
+height = 1080
+fps = 60
+[[scenes]]
+id = "a"
+items = []
+[[scenes]]
+id = "b"
+transition = { kind = "slide", direction = "left", duration_ms = 400 }
+transition_from = { a = { kind = "keyframes", exit = "slide-out-left", enter = "slide-in-right", duration_ms = 600 } }
+items = []
+[[scenes]]
+id = "c"
+items = []
+[recording]
+folder = "."
+[recording.program]
+enabled = false
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+        let t0 = Time::from_nanos(1_000_000_000);
+        let control = SessionControl::default();
+        control.begin_take(t0);
+        // Initial scene "a".
+        let _ = control.switch_scene(t0, "a".into(), Transition::default());
+        // Switch 1 (a -> c): setup default (fade 200ms).
+        let tr1 = setup.resolve_transition(Some("a"), "c", None);
+        let _ = control.switch_scene(t0 + Duration::from_secs(1), "c".into(), tr1.clone());
+        // Switch 2 (c -> b): scene.transition (slide 400ms).
+        let tr2 = setup.resolve_transition(Some("c"), "b", None);
+        let _ = control.switch_scene(t0 + Duration::from_secs(2), "b".into(), tr2.clone());
+        // Switch 3 (b -> a -> b via a): first cut to a, then a -> b uses transition_from.a (keyframes 600ms).
+        let _ = control.switch_scene(
+            t0 + Duration::from_secs(3),
+            "a".into(),
+            Transition::default(),
+        );
+        let tr3 = setup.resolve_transition(Some("a"), "b", None);
+        let _ = control.switch_scene(t0 + Duration::from_secs(4), "b".into(), tr3.clone());
+        // Switch 4 (b -> a with explicit override): explicit wins over everything.
+        let explicit = Transition::fade(950);
+        let tr4 = setup.resolve_transition(Some("b"), "a", Some(&explicit));
+        let _ = control.switch_scene(t0 + Duration::from_secs(5), "a".into(), tr4.clone());
+
+        let (_, scenes) = control.timeline(t0, t0 + Duration::from_secs(10));
+        assert_eq!(scenes.len(), 6);
+        assert_eq!(scenes[0].transition, None);
+        assert_eq!(scenes[1].transition, Some(tr1));
+        assert_eq!(scenes[2].transition, Some(tr2));
+        assert_eq!(scenes[3].transition, None);
+        assert_eq!(scenes[4].transition, Some(tr3));
+        assert_eq!(scenes[5].transition, Some(tr4));
     }
 }
 

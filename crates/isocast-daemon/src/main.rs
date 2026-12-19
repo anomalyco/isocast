@@ -1915,7 +1915,10 @@ impl Daemon {
             Method::Get(params) => self.get(params.unwrap_or_default()).and_then(to_json),
             Method::Plan(change) => {
                 let state = self.state.read();
-                plan(&state, *change, &self.plugins).and_then(to_json)
+                let old = state.setup.clone();
+                let mut check_shader =
+                    |field: &str, path: &str| self.check_shader_file(field, path, old.as_ref());
+                plan(&state, *change, &self.plugins, Some(&mut check_shader)).and_then(to_json)
             }
             Method::Apply(params) => self.apply(*params).and_then(to_json),
             Method::Split => self
@@ -2053,6 +2056,7 @@ impl Daemon {
             Method::VirtualCameraStart => self.virtual_camera_start().and_then(to_json),
             Method::VirtualCameraStop => to_json(self.virtual_camera_stop()),
             Method::VirtualCameraStatus => to_json(self.virtual_camera_status()),
+            Method::VirtualCameraInstall => self.virtual_camera_install().and_then(to_json),
             Method::VirtualCameraRemove => self.virtual_camera_remove().and_then(to_json),
             Method::ReplayStart(params) => self
                 .replay_start(params.unwrap_or_default().canvas)
@@ -2408,11 +2412,19 @@ impl Daemon {
         } else {
             let (revision, old, planned) = {
                 let state = self.state.read();
-                let planned = plan(&state, params.change.clone(), &self.plugins)?;
+                // Skip shader disk reads until `check_setup` approves all paths
+                // (including symlinks) against the allowed folder roots.
+                let planned = plan(&state, params.change.clone(), &self.plugins, None)?;
                 (state.revision, state.setup.clone(), planned)
             };
             if let Some(new) = &planned.setup {
                 self.check_setup(new, old.as_ref())?;
+                // Pre-warm the bounded WGSL validation cache outside `state.lock()`
+                // so the locked `plan` below hits the cache instead of running
+                // `naga` synchronously while holding the state lock.
+                let mut check_shader =
+                    |field: &str, path: &str| self.check_shader_file(field, path, old.as_ref());
+                let _ = isocast_engine::shader::validate_setup_shaders_with(new, &mut check_shader);
             }
             Some(revision)
         };
@@ -2427,7 +2439,15 @@ impl Daemon {
                 ),
             });
         }
-        let mut plan = plan(&state, params.change, &self.plugins)?;
+        let old_for_shaders = state.setup.clone();
+        let mut check_shader =
+            |field: &str, path: &str| self.check_shader_file(field, path, old_for_shaders.as_ref());
+        let mut plan = plan(
+            &state,
+            params.change,
+            &self.plugins,
+            Some(&mut check_shader),
+        )?;
         if params.revision != state.revision {
             return Err(RpcError {
                 code: RpcError::WRONG_STATE,
@@ -3192,16 +3212,11 @@ impl Daemon {
         swap: bool,
     ) -> Result<Switched, RpcError> {
         let setup = independent_canvas(&state, canvas, "switch scenes on")?;
-        // The switch's own transition, else the scene's, else the setup's.
-        let transition = transition.unwrap_or_else(|| {
-            setup
-                .scenes
-                .iter()
-                .find(|s| s.id == scene)
-                .and_then(|scene| scene.transition.clone())
-                .unwrap_or_else(|| setup.transition.clone())
-        });
-        let issues = transition.issues("transition");
+        // What was on air, for `transition_from` and a take's swap.
+        let was = canvas_scene(&state, canvas);
+        let transition = setup.resolve_transition(was.as_deref(), &scene, transition.as_ref());
+        let keyframes: Vec<&str> = setup.keyframes.iter().map(|k| k.id.as_str()).collect();
+        let issues = transition.issues_with_keyframes("transition", &keyframes);
         if !issues.is_empty() {
             let issues: Vec<String> = issues
                 .iter()
@@ -3209,14 +3224,12 @@ impl Daemon {
                 .collect();
             return Err(failed(anyhow::anyhow!("{}", issues.join("; "))));
         }
-        // What was on air, for a take's swap.
         let mut transition = transition;
         if let Some(control) = state.control() {
             control
                 .prepare(&mut transition)
                 .map_err(|err| failed(anyhow::anyhow!("{err}")))?;
         }
-        let was = canvas_scene(&state, canvas);
         let placed = match &state.engine {
             Some(engine) => engine
                 .switch_canvas_scene(canvas, now(), scene.clone(), transition.clone())
@@ -3399,17 +3412,16 @@ impl Daemon {
         transition: Option<Transition>,
         swap: bool,
     ) -> Result<Switched, RpcError> {
-        // The switch's own transition, else the scene's, else the setup's.
         let setup = state.setup.as_ref();
-        let transition = transition.unwrap_or_else(|| {
-            setup.map_or_else(Transition::default, |setup| {
-                let scene = setup.scenes.iter().find(|s| s.id == scene);
-                scene
-                    .and_then(|scene| scene.transition.clone())
-                    .unwrap_or_else(|| setup.transition.clone())
-            })
-        });
-        let issues = transition.issues("transition");
+        let from = state.scene.as_deref();
+        let transition = match setup {
+            Some(setup) => setup.resolve_transition(from, &scene, transition.as_ref()),
+            None => transition.unwrap_or_default(),
+        };
+        let keyframes: Vec<&str> = setup
+            .map(|setup| setup.keyframes.iter().map(|k| k.id.as_str()).collect())
+            .unwrap_or_default();
+        let issues = transition.issues_with_keyframes("transition", &keyframes);
         if !issues.is_empty() {
             let issues: Vec<String> = issues
                 .iter()
@@ -5388,6 +5400,13 @@ fn canvas_scene(state: &State, canvas: CanvasId) -> Option<String> {
 
 use streams::stream_status;
 
+const KEY_RECHECK: Duration = Duration::from_secs(10);
+// A non-interactive Keychain read can fail for either reason. A failed
+// read alone is not evidence that the item needs to be deleted.
+const KEYCHAIN_UNAVAILABLE: &str = "The engine can’t read the saved stream key. Unlock the login \
+    keychain on the engine’s Mac and try again. If another build saved the key, save it again \
+    in Settings › Stream.";
+
 /// When `key_problem` last asked about an account, and what it found.
 type KeyCheck = (std::time::Instant, Option<String>);
 
@@ -5401,17 +5420,12 @@ fn key_problem(account: &str) -> Option<String> {
     let mut checked = KEY_CHECKED.lock();
     let checked = checked.get_or_insert_with(HashMap::new);
     if let Some((at, problem)) = checked.get(account)
-        && at.elapsed() < Duration::from_secs(10)
+        && at.elapsed() < KEY_RECHECK
     {
         return problem.clone();
     }
     let problem = match secret(key_service(), account) {
-        Err(err) if format!("{err:#}").contains("another build") => Some(format!(
-            "The saved key was stored by a differently signed copy of this Isocast, and macOS \
-             lets only that copy use or replace it. Open Keychain Access, delete the “{}” item, \
-             then paste the key and press Save Key.",
-            key_service()
-        )),
+        Err(_) if cfg!(target_os = "macos") => Some(KEYCHAIN_UNAVAILABLE.to_owned()),
         _ => None,
     };
     checked.insert(
@@ -5436,7 +5450,14 @@ fn key_label(service: StreamService, account: &str) -> String {
 
 /// What a change would do to the live setup (with its uses of plugins'
 /// kinds checked against the installed plugins).
-fn plan(state: &State, change: Change, plugins: &plugins::Registry) -> Result<Plan, RpcError> {
+type ShaderFileGuard<'a> = &'a mut dyn FnMut(&str, &str) -> Result<(), String>;
+
+fn plan(
+    state: &State,
+    change: Change,
+    plugins: &plugins::Registry,
+    shader_guard: Option<ShaderFileGuard<'_>>,
+) -> Result<Plan, RpcError> {
     let new_items = matches!(&change, Change::Patch(_));
     let mut notes: Vec<String> = Vec::new();
     let current = match &state.setup {
@@ -5608,6 +5629,11 @@ fn plan(state: &State, change: Change, plugins: &plugins::Registry) -> Result<Pl
             issue
         }));
         notes.extend(plugin_notes);
+        if let Some(guard) = shader_guard {
+            problems.extend(isocast_engine::shader::validate_setup_shaders_with(
+                setup, guard,
+            ));
+        }
     }
     if state.session.is_some() {
         notes.push(
@@ -5773,49 +5799,78 @@ fn app_identifier() -> Option<String> {
 /// (`destination_key`), the speed test (and `optimize` through it), and
 /// stream statuses (`has_stream_key`).
 fn stream_key(_held: &State, account: &str) -> Result<Option<String>> {
-    match secret(key_service(), account)? {
-        Some(key) => Ok(Some(key)),
-        None => Ok(migrate_legacy_key(account)),
+    match secret(key_service(), account) {
+        Ok(None) => migrate_legacy_key(account),
+        Err(_) if cfg!(target_os = "macos") => bail!(KEYCHAIN_UNAVAILABLE),
+        result => result,
     }
 }
 
 /// Whether a key for `account` is stored for this build (moving a readable
 /// legacy one here first); under the state lock, as [`stream_key`].
 fn has_stream_key(_held: &State, account: &str) -> Result<bool> {
-    Ok(has_secret(key_service(), account)? || migrate_legacy_key(account).is_some())
+    Ok(has_secret(key_service(), account)? || migrate_legacy_key(account)?.is_some())
 }
 
-/// Accounts whose legacy item this build can't read: ignored, not asked
-/// about again until the daemon restarts.
-static LEGACY_IGNORED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// A temporarily inaccessible item can be retried. One we tried to retire
+/// must stay ignored so it can never replace a cleared or newer key.
+enum LegacySkip {
+    UnreadableUntil(std::time::Instant),
+    Retired,
+}
+
+impl LegacySkip {
+    fn active(&self, now: std::time::Instant) -> bool {
+        match self {
+            Self::UnreadableUntil(until) => now < *until,
+            Self::Retired => true,
+        }
+    }
+}
+
+static LEGACY_IGNORED: Mutex<BTreeMap<String, LegacySkip>> = Mutex::new(BTreeMap::new());
 
 /// Move the legacy item for `account` to this build's service when it can
 /// be read without a prompt, and remove it, so a key cleared later doesn't
 /// come back. One another build saved is ignored: the user saves the key
 /// again, under this build's own service.
-fn migrate_legacy_key(account: &str) -> Option<String> {
+fn migrate_legacy_key(account: &str) -> Result<Option<String>> {
     // Linux has always used the build's own service.
-    if cfg!(target_os = "linux") {
-        return None;
+    if cfg!(target_os = "linux") || key_service() == LEGACY_KEY_SERVICE {
+        return Ok(None);
     }
     let mut ignored = LEGACY_IGNORED.lock();
-    if ignored.iter().any(|a| a == account)
-        || key_service() == LEGACY_KEY_SERVICE
-        || !has_secret(LEGACY_KEY_SERVICE, account).unwrap_or(false)
+    match ignored
+        .get(account)
+        .filter(|skip| skip.active(std::time::Instant::now()))
     {
-        return None;
+        Some(LegacySkip::Retired) => return Ok(None),
+        Some(LegacySkip::UnreadableUntil(_)) => bail!(KEYCHAIN_UNAVAILABLE),
+        None => {}
+    }
+    match has_secret(LEGACY_KEY_SERVICE, account) {
+        Ok(true) => {}
+        Err(_) if cfg!(target_os = "macos") => bail!(KEYCHAIN_UNAVAILABLE),
+        _ => return Ok(None),
     }
     let key = match secret(LEGACY_KEY_SERVICE, account) {
         Ok(Some(key)) => key,
-        Ok(None) => return None,
+        Ok(None) => return Ok(None),
         Err(err) => {
+            if cfg!(target_os = "macos") {
+                ignored.insert(
+                    account.to_string(),
+                    LegacySkip::UnreadableUntil(std::time::Instant::now() + KEY_RECHECK),
+                );
+                bail!(KEYCHAIN_UNAVAILABLE);
+            }
             isocast_diagnostics::diagnostic!(
                 "warn";
                 "isocastd: ignoring the stream key for {account} under the old Keychain service \
                  {LEGACY_KEY_SERVICE}: {err:#}"
             );
-            ignored.push(account.to_string());
-            return None;
+            ignored.insert(account.to_string(), LegacySkip::Retired);
+            return Ok(None);
         }
     };
     if let Err(err) = set_secret(key_service(), account, &key) {
@@ -5826,7 +5881,7 @@ fn migrate_legacy_key(account: &str) -> Option<String> {
             key_service()
         );
         // Still usable this time; moving is tried again next time.
-        return Some(key);
+        return Ok(Some(key));
     }
     isocast_diagnostics::diagnostic!(
         "isocastd: moved the stream key for {account} from the Keychain service \
@@ -5835,7 +5890,7 @@ fn migrate_legacy_key(account: &str) -> Option<String> {
     );
     drop(ignored);
     retire_legacy_key(account);
-    Some(key)
+    Ok(Some(key))
 }
 
 /// Remove the legacy item for `account` if this build may (it saved it);
@@ -5850,10 +5905,11 @@ fn retire_legacy_key(account: &str) {
             "isocastd: left the old Keychain item {LEGACY_KEY_SERVICE} for {account} alone: \
              {err:#}"
         );
-        let mut ignored = LEGACY_IGNORED.lock();
-        if !ignored.iter().any(|a| a == account) {
-            ignored.push(account.to_string());
-        }
+        LEGACY_IGNORED
+            .lock()
+            .insert(account.to_string(), LegacySkip::Retired);
+    } else {
+        LEGACY_IGNORED.lock().remove(account);
     }
 }
 
@@ -6491,6 +6547,15 @@ fn to_json(value: impl serde::Serialize) -> Result<serde_json::Value, RpcError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_temporary_legacy_read_failure_expires() {
+        let now = std::time::Instant::now();
+        let locked = LegacySkip::UnreadableUntil(now + KEY_RECHECK);
+        assert!(locked.active(now));
+        assert!(!locked.active(now + KEY_RECHECK));
+        assert!(LegacySkip::Retired.active(now + KEY_RECHECK));
+    }
 
     #[test]
     fn live_gpu_client_names_even_starting_streams_and_recent_previews() {

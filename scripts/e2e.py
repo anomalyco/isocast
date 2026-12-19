@@ -132,6 +132,8 @@ SCENARIOS = (
     # The frame oracle (#124), defined below.
     "oracle_record",
     "oracle_scenes",
+    "oracle_temporal_transitions",
+    "oracle_wgsl_temporal",
     "oracle_takes",
     "oracle_masks",
     "oracle_canvases",
@@ -884,7 +886,7 @@ BROWSER_PULSE_PERIOD = 26 / 27  # 28 + 8/9 frames at 30 fps: 9 pulses sample all
 
 
 def browser_sync_check(path, fps=30, period=BROWSER_PULSE_PERIOD, lost=None, check_median=True, near=None):
-    """Browser Take 3 A/V oracle (asynchronous ~60 Hz rAF + WebAudio captured at
+    """Browser A/V oracle (asynchronous ~60 Hz rAF + WebAudio captured at
     `fps`). Unlike engine-internal `test_pattern` + `tone` (shared clock), an
     asynchronous page's rAF paint can land in either adjacent `fps` slot, giving
     an inherent quantization span up to `1/fps + 2 ms` when the capture pacer is
@@ -918,7 +920,7 @@ def browser_sync_check(path, fps=30, period=BROWSER_PULSE_PERIOD, lost=None, che
 
 def browser_pulse_check(name, flashes, beeps, end, fps, period=BROWSER_PULSE_PERIOD, lost=None,
                         check_median=True, near=None):
-    """Check browser flash/beep pulses (Take 3 only):
+    """Check browser flash/beep pulses:
     - per-pulse bound `near`: defaults to `1/fps + 2 ms` (hardware and
       `windows-browser`), or `1/fps + 1/60 + 2 ms` (`52 ms` at 30 fps) on hosted
       Linux (two free-running 30 Hz timers + 60 Hz rAF);
@@ -1136,17 +1138,18 @@ def check_take(path, manifest, duration=None, sync=False, expected_sources=None,
     return rows
 
 
-def generated_clip(root, fps=FPS):
-    """Three seconds of numbered frames plus synchronous flashes/beeps, no font dependency."""
+def generated_clip(root, fps=FPS, *, seconds=3, pulse_frames=None):
+    """Numbered frames with synchronous flashes/beeps, no font dependency."""
+    pulse_frames = pulse_frames or fps
     digits = ("111101101101111", "010110010010111", "111001111100111", "111001111001111",
               "101101111001001", "111100111001111", "111100111101111", "111001001001001",
               "111101111101111", "111101111001111")
-    width, height, count = 320, 180, 3 * fps
+    width, height, count = 320, 180, seconds * fps
     raw = root / "counter.rgb"
     with open(raw, "wb") as out:
         for frame in range(count):
             pixels = bytearray(bytes((20, 45, 90)) * width * height)
-            pixels[135 * width * 3:] = bytes([255 if frame % fps < fps // 10 else 0]) * (45 * width * 3)
+            pixels[135 * width * 3:] = bytes([255 if frame % pulse_frames < fps // 10 else 0]) * (45 * width * 3)
             for j, digit in enumerate(f"{frame:03}"):
                 for y in range(5):
                     for x in range(3):
@@ -1159,7 +1162,8 @@ def generated_clip(root, fps=FPS):
     with wave.open(str(sound), "wb") as out:
         out.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
         samples = array.array("h", (int(12000 * math.sin(2 * math.pi * 1000 * i / RATE))
-                                   if i % RATE < RATE // 10 else 0 for i in range(3 * RATE)))
+                                   if (i * fps) % (RATE * pulse_frames) < RATE * fps // 10 else 0
+                                   for i in range(seconds * RATE)))
         if sys.byteorder != "little":
             samples.byteswap()
         out.writeframes(samples.tobytes())
@@ -2910,8 +2914,9 @@ ORACLE_QUADS = {"tl": (0, 0), "tr": (8, 0), "bl": (0, 5), "br": (8, 5)}
 ORACLE_LEVELS = (24, 232)
 ORACLE_TAGS = {"a": 1, "b": 2, "c": 3, "m": 4}
 ORACLE_MARKERS = [600 + 200 * k for k in range(8)]
-ORACLE_SCENARIOS = ("oracle_record", "oracle_scenes", "oracle_takes", "oracle_masks",
-                    "oracle_canvases", "oracle_replay", "oracle_governor")
+ORACLE_SCENARIOS = ("oracle_record", "oracle_scenes", "oracle_temporal_transitions",
+                    "oracle_wgsl_temporal", "oracle_takes", "oracle_masks", "oracle_canvases",
+                    "oracle_replay", "oracle_governor")
 # The lanes' suite while they work (about 3 minutes on the VM, --hosted).
 QUICK = ("oracle_record", "oracle_scenes", "oracle_takes", "oracle_masks")
 # Measured on main (2026-10-18): a media source restarting on activation
@@ -3609,6 +3614,887 @@ def scenario_oracle_scenes(e, cfg, evidence):
     evidence.update(switches=[s for s, _ in switches], t0=t0, switch_slots=spans, transitions=seen,
                     steady=[describe(x) for x in steady])
 
+
+def _bright_centroid_x(pixels, w, h, y0_frac, y1_frac, threshold=180):
+    """Mean x coordinate and pixel count of pixels brighter than `threshold`
+    in the horizontal band `[y0_frac, y1_frac]`."""
+    y0, y1 = max(0, int(y0_frac * h)), min(h, int(y1_frac * h))
+    total_x, count = 0, 0
+    for yy in range(y0, y1):
+        row = pixels[yy * w:(yy + 1) * w]
+        for xx, val in enumerate(row):
+            if val > threshold:
+                total_x += xx
+                count += 1
+    return (total_x / count, count) if count else (None, 0)
+
+
+def scenario_oracle_temporal_transitions(e, cfg, evidence):
+    """End-to-end verification of slice 5.2b + temporal transitions on real
+    decoded program frames, ISO media, and `session.json`:
+      (a) `isocast data set` triggering `animate_changes` FLIP layout motion;
+      (b) `enter`/`exit` item animations (ghost stays drawn during exit, gone
+          after) and `plan` rejecting `show_transition`+`enter` / `hide_transition`+`exit`;
+      (c) `transition_from` 4-level precedence (explicit > transition_from >
+          scene.transition > setup.transition) including `keyframes`, verified
+          in `session.json`;
+      (d) `move` with `Easing::Spring` + `stagger_ms` + mid-flight A->B->C
+          interrupt with continuous decoded motion and 0 drops (non-hosted);
+      (e) `freeze_before = true` holding outgoing oracle frame constant while
+          incoming oracle advances live, then releasing cleanly."""
+    w, h, fps = (cfg["canvas"][k] for k in ("width", "height", "fps"))
+    cfg, _count = oracle_base(e.root, cfg, {"a": ("a", False, 1), "b": ("b", False, 1)}, fps)
+    cfg["recording"]["program"]["audio"] = ["a"]
+    cfg["recording"]["iso"].update(enabled=True, sources=["a"], audio=["a"])
+    cfg["transition"] = {"kind": "fade", "duration_ms": 200}
+
+    def box_rect(xf, yf, wf, hf):
+        return {"x": round(xf * w), "y": round(yf * h),
+                "width": round(wf * w), "height": round(hf * h)}
+
+    def move_scene(sid, x_frac):
+        return {
+            "id": sid,
+            "name": sid,
+            "items": [
+                {"id": f"s{i}", "rect": box_rect(x_frac, y_frac, 0.12, 0.20),
+                 "style": {"background": "#ffffff"}}
+                for i, y_frac in enumerate((0.08, 0.40, 0.72))
+            ],
+        }
+
+    cfg["scenes"] = [
+        {
+            "id": "flip",
+            "name": "flip",
+            "layout": {"display": "flex", "direction": "column"},
+            "items": [
+                {
+                    "id": "flip-row",
+                    "layout": {"display": "flex", "direction": "row", "align_items": "center",
+                               "width": w, "height": round(0.45 * h)},
+                    "children": [
+                        {
+                            "id": "spacer",
+                            "content": {"kind": "text", "data": "flip_label",
+                                        "size": max(24, round(0.09 * h)), "color": "#101010"},
+                            "layout": {},
+                        },
+                        {
+                            "id": "mover",
+                            "layout": {"width": round(0.14 * w), "height": round(0.28 * h)},
+                            "style": {"background": "#ffffff"},
+                            "animate_changes": {"duration_ms": 600, "easing": "linear",
+                                                "properties": ["layout"]},
+                        },
+                    ],
+                },
+                {
+                    "id": "ghost-box",
+                    "layout": {"position": "absolute", "left": round(0.10 * w), "top": round(0.55 * h),
+                               "width": round(0.24 * w), "height": round(0.32 * h)},
+                    "style": {"background": "#ffffff"},
+                    "exit": {"keyframes": "fade-out", "duration_ms": 500, "easing": "linear"},
+                    "visible": True,
+                },
+                {
+                    "id": "enter-box",
+                    "layout": {"position": "absolute", "left": round(0.60 * w), "top": round(0.55 * h),
+                               "width": round(0.24 * w), "height": round(0.32 * h)},
+                    "style": {"background": "#ffffff"},
+                    "enter": {"keyframes": "fade-in", "duration_ms": 500, "easing": "linear"},
+                    "visible": False,
+                },
+            ],
+        },
+        {"id": "prec-a", "name": "prec-a",
+         "items": [{"id": "bg-a", "rect": box_rect(0, 0, 1, 1), "style": {"background": "#303030"}}]},
+        {"id": "prec-b", "name": "prec-b",
+         "transition": {"kind": "slide", "direction": "left", "duration_ms": 300},
+         "transition_from": {"prec-a": {"kind": "keyframes", "exit": "slide-out-left",
+                                        "enter": "slide-in-right", "duration_ms": 350}},
+         "items": [{"id": "bg-b", "rect": box_rect(0, 0, 1, 1), "style": {"background": "#909090"}}]},
+        {"id": "prec-c", "name": "prec-c",
+         "items": [{"id": "bg-c", "rect": box_rect(0, 0, 1, 1), "style": {"background": "#e0e0e0"}}]},
+        move_scene("move-a", 0.05),
+        move_scene("move-b", 0.80),
+        move_scene("move-c", 0.36),
+        {"id": "freeze-from", "name": "freeze-from",
+         "items": [item("a", (0.66, 0.12, 0.32, 0.64), (w, h), id="out-a")]},
+        {"id": "freeze-to", "name": "freeze-to",
+         "items": [item("b", (0.02, 0.12, 0.32, 0.64), (w, h), id="in-b")]},
+    ]
+
+    e.apply(cfg)
+
+    # (b1) Verify `plan` rejects show_transition+enter and hide_transition+exit cleanly.
+    bad_enter = copy.deepcopy(cfg)
+    bad_enter["scenes"][0]["items"][2]["show_transition"] = {"kind": "fade", "duration_ms": 200}
+    plan_enter = e.rpc("plan", {"setup": bad_enter})
+    require(any(p["path"].endswith(".enter") and "show_transition" in p["message"]
+                for p in plan_enter.get("problems", [])),
+            f"plan did not reject show_transition+enter: {plan_enter.get('problems')}")
+    bad_exit = copy.deepcopy(cfg)
+    bad_exit["scenes"][0]["items"][1]["hide_transition"] = {"kind": "fade", "duration_ms": 200}
+    plan_exit = e.rpc("plan", {"setup": bad_exit})
+    require(any(p["path"].endswith(".exit") and "hide_transition" in p["message"]
+                for p in plan_exit.get("problems", [])),
+            f"plan did not reject hide_transition+exit: {plan_exit.get('problems')}")
+    evidence["plan_rejections"] = {
+        "show_plus_enter": plan_enter["problems"],
+        "hide_plus_exit": plan_exit["problems"],
+    }
+
+    cli = os.environ.get("ISOCAST_E2E_CLI")
+
+    def set_data_key(key, value):
+        if cli and Path(cli).is_file():
+            out = subprocess.run([cli, "data", "set", key, value], env=e.env,
+                                 capture_output=True, text=True, timeout=15)
+            require(out.returncode == 0, f"isocast data set failed: {out.stderr}")
+        else:
+            e.rpc("data_set", {"values": {key: value}})
+
+    def live_elapsed():
+        live = e.rpc("status").get("live")
+        require(live is not None, "recording stopped unexpectedly")
+        return live["elapsed_seconds"]
+
+    # Prime initial narrow data value before recording begins.
+    set_data_key("flip_label", "I")
+    time.sleep(0.15)
+
+    start = e.rpc("start", {})
+    # Wait until the recording has actually published live frames (covers cold encoder start).
+    until(lambda: (e.rpc("status").get("live") or {}).get("elapsed_seconds", -1) >= 0.5,
+          seconds=15, description="recording live past 0.5 s")
+
+    # (a) Trigger FLIP layout move via `isocast data set`.
+    t_flip_a = live_elapsed()
+    set_data_key("flip_label", "WWWWWWWWWWWWWWWW")
+    t_flip_b = live_elapsed()
+    time.sleep(1.0)
+
+    # (b2) Hide `ghost_box` (500 ms exit) and show `enter_box` (500 ms enter) live.
+    toggled = copy.deepcopy(cfg)
+    toggled["scenes"][0]["items"][1]["visible"] = False
+    toggled["scenes"][0]["items"][2]["visible"] = True
+    t_exit_a = live_elapsed()
+    rev = e.rpc("get")["revision"]
+    e.rpc("apply", {"revision": rev, "setup": toggled, "live": True})
+    t_exit_b = live_elapsed()
+    time.sleep(1.0)
+
+    # (c) Exercise all 4 `transition_from` precedence levels.
+    sw_prec_init = e.rpc("switch_scene", {"scene": "prec-a", "transition": {"kind": "cut"}})
+    time.sleep(0.25)
+    sw_prec_setup = e.rpc("switch_scene", {"scene": "prec-c"})  # setup default: fade 200ms
+    time.sleep(0.35)
+    sw_prec_scene = e.rpc("switch_scene", {"scene": "prec-b"})  # scene.transition: slide left 300ms
+    time.sleep(0.45)
+    sw_prec_reset = e.rpc("switch_scene", {"scene": "prec-a", "transition": {"kind": "cut"}})
+    time.sleep(0.25)
+    sw_prec_from = e.rpc("switch_scene", {"scene": "prec-b"})   # transition_from.prec-a: keyframes 350ms
+    time.sleep(0.50)
+    sw_prec_explicit = e.rpc("switch_scene", {                  # explicit override: fade 250ms
+        "scene": "prec-a",
+        "transition": {"kind": "fade", "duration_ms": 250},
+    })
+    time.sleep(0.40)
+
+    # (d) Spring Move + stagger_ms + mid-flight A -> B -> C interrupt.
+    spring_move = {
+        "kind": "move",
+        "duration_ms": 900,
+        "easing": {"spring": {"stiffness": 140, "damping": 18, "mass": 1}},
+        "stagger_ms": 80,
+    }
+    sw_move_init = e.rpc("switch_scene", {"scene": "move-a", "transition": {"kind": "cut"}})
+    time.sleep(0.35)
+    sw_move_ab = e.rpc("switch_scene", {"scene": "move-b", "transition": spring_move})
+    time.sleep(0.24)
+    sw_move_bc = e.rpc("switch_scene", {"scene": "move-c", "transition": spring_move})
+    time.sleep(1.20)
+
+    # (e) `freeze_before = true` holding outgoing oracle pixels while incoming runs live.
+    sw_freeze_init = e.rpc("switch_scene", {"scene": "freeze-from", "transition": {"kind": "cut"}})
+    time.sleep(0.50)
+    sw_freeze_go = e.rpc("switch_scene", {
+        "scene": "freeze-to",
+        "transition": {
+            "kind": "luma_wipe",
+            "pattern": "horizontal",
+            "softness": 0.0,
+            "duration_ms": 1200,
+            "freeze_before": True,
+        },
+    })
+    time.sleep(1.40)
+    sw_freeze_back = e.rpc("switch_scene", {"scene": "freeze-from", "transition": {"kind": "cut"}})
+    time.sleep(0.45)
+
+    e.rpc("stop")
+    path = Path(start["manifest"])
+    manifest = until(lambda: finished(path), description="temporal transitions take")
+    evidence["files"] = check_take(path, manifest, expected_sources=["program", "a"], evidence=evidence)
+
+    program, pf = manifest_file(path, manifest, "program")
+    iso_a, iso_f = manifest_file(path, manifest, "a")
+    late_sec = pf.get("start_offset_seconds") or 0.0
+    if not loss_limit(evidence):
+        require(pf.get("dropped_frames") == 0 and iso_f.get("dropped_frames") == 0,
+                f"expected 0 dropped frames on program/ISO: program={pf.get('dropped_frames')}, "
+                f"iso={iso_f.get('dropped_frames')}")
+
+    # Verify ISO file actually decodes valid advancing oracle frames.
+    iso_full = [dict(r, name="a") for r in oracle_regions([("a", (0, 0, 1, 1))])]
+    iso_decoded = oracle_decode(iso_a, iso_full, fps)
+    iso_ids = [row["a"][2] for _, _, row in iso_decoded if row["a"][0] == "id" and row["a"][1] == ORACLE_TAGS["a"]]
+    require(len(iso_ids) >= fps and iso_ids[-1] != iso_ids[0],
+            f"ISO file did not decode advancing oracle frames: count={len(iso_ids)}")
+
+    # Verify (c) 4-level transition_from precedence recorded in session.json manifest!
+    def find_scene_event(sw):
+        matches = [s for s in manifest["scenes"]
+                   if s["scene"] == sw["scene"] and abs(s["time_seconds"] - sw["time_seconds"]) < 0.005]
+        require(matches, f"switch {sw} absent from manifest scenes")
+        return matches[0]
+
+    ev_setup = find_scene_event(sw_prec_setup)
+    require(ev_setup.get("transition") and ev_setup["transition"]["kind"] == "fade"
+            and ev_setup["transition"]["duration_ms"] == 200,
+            f"level 4 (setup default) wrong in manifest: {ev_setup}")
+    ev_scene = find_scene_event(sw_prec_scene)
+    require(ev_scene.get("transition") and ev_scene["transition"]["kind"] == "slide"
+            and ev_scene["transition"]["direction"] == "left"
+            and ev_scene["transition"]["duration_ms"] == 300,
+            f"level 3 (scene.transition) wrong in manifest: {ev_scene}")
+    ev_reset = find_scene_event(sw_prec_reset)
+    require(ev_reset.get("transition") is None, f"cut switch recorded transition: {ev_reset}")
+    ev_from = find_scene_event(sw_prec_from)
+    require(ev_from.get("transition") and ev_from["transition"]["kind"] == "keyframes"
+            and ev_from["transition"].get("exit") == "slide-out-left"
+            and ev_from["transition"].get("enter") == "slide-in-right"
+            and ev_from["transition"]["duration_ms"] == 350,
+            f"level 2 (transition_from) wrong in manifest: {ev_from}")
+    ev_explicit = find_scene_event(sw_prec_explicit)
+    require(ev_explicit.get("transition") and ev_explicit["transition"]["kind"] == "fade"
+            and ev_explicit["transition"]["duration_ms"] == 250,
+            f"level 1 (explicit override) wrong in manifest: {ev_explicit}")
+    ev_freeze = find_scene_event(sw_freeze_go)
+    require(ev_freeze.get("transition") and ev_freeze["transition"].get("freeze_before") is True,
+            f"freeze_before flag missing from manifest: {ev_freeze}")
+
+    # Decode program frames once at 960 px wide for pixel & oracle verification.
+    w2, h2, frames = gray_frames(program, side=960)
+    timed = [(pts + late_sec, pixels) for pts, pixels in frames]
+
+    # (a) Verify FLIP layout move on real decoded frames.
+    before_xs = []
+    during_xs = []
+    after_xs = []
+    for t, px in timed:
+        cx, cnt = _bright_centroid_x(px, w2, h2, 0.04, 0.42)
+        if cx is None or cnt < 40:
+            continue
+        if t < t_flip_a - 0.04:
+            before_xs.append(cx)
+        elif t_flip_a <= t <= t_flip_b + 0.75:
+            during_xs.append((t, cx))
+        elif t_flip_b + 0.75 < t < t_exit_a - 0.04:
+            after_xs.append(cx)
+    require(len(before_xs) >= 3 and len(after_xs) >= 3,
+            f"FLIP: missing steady samples before={len(before_xs)} after={len(after_xs)}")
+    x_start = sum(before_xs) / len(before_xs)
+    x_end = sum(after_xs) / len(after_xs)
+    dx = x_end - x_start
+    require(dx >= 0.08 * w2, f"FLIP: data set did not shift mover enough: {x_start:.1f} -> {x_end:.1f} (w={w2})")
+    mid_flip = [cx for _, cx in during_xs if x_start + 0.10 * dx < cx < x_end - 0.10 * dx]
+    require(len(mid_flip) >= 4,
+            f"FLIP: expected >=4 smooth intermediate frames between {x_start:.1f} and {x_end:.1f}, "
+            f"got {len(mid_flip)}: {[round(x, 1) for _, x in during_xs[:15]]}")
+    for i in range(1, len(mid_flip)):
+        require(mid_flip[i] >= mid_flip[i - 1] - 3.0,
+                f"FLIP: non-monotonic jump during move: {mid_flip[i - 1]:.1f} -> {mid_flip[i]:.1f}")
+
+    # (b2) Verify enter/exit item animations on real decoded frames.
+    ghost_rect = (0.10, 0.55, 0.24, 0.32)
+    enter_rect = (0.60, 0.55, 0.24, 0.32)
+    ghost_pre, ghost_mid, ghost_post = [], [], []
+    enter_pre, enter_mid, enter_post = [], [], []
+    for t, px in timed:
+        gl = region_level(px, w2, h2, ghost_rect)
+        el = region_level(px, w2, h2, enter_rect)
+        if t_flip_b + 0.75 < t < t_exit_a - 0.04:
+            ghost_pre.append(gl)
+            enter_pre.append(el)
+        elif t_exit_a <= t <= t_exit_b + 0.65:
+            ghost_mid.append((t, gl))
+            enter_mid.append((t, el))
+        elif t_exit_b + 0.65 < t < sw_prec_init["time_seconds"] - 0.04:
+            ghost_post.append(gl)
+            enter_post.append(el)
+    require(ghost_pre and min(ghost_pre) > 180 and enter_pre and max(enter_pre) < 30,
+            f"enter/exit pre-state wrong: ghost={ghost_pre[:3]} enter={enter_pre[:3]}")
+    require(ghost_post and max(ghost_post) < 25 and enter_post and min(enter_post) > 180,
+            f"enter/exit post-state wrong: ghost={ghost_post[-3:]} enter={enter_post[-3:]}")
+    ghost_fading = [gl for _, gl in ghost_mid if 30 < gl < 185]
+    enter_fading = [el for _, el in enter_mid if 30 < el < 185]
+    require(len(ghost_fading) >= 3,
+            f"exit ghost did not stay drawn while fading out: {[round(g, 1) for _, g in ghost_mid]}")
+    require(len(enter_fading) >= 3,
+            f"enter item did not fade in smoothly: {[round(v, 1) for _, v in enter_mid]}")
+    require(ghost_fading[0] > ghost_fading[-1] + 20,
+            f"exit ghost level did not decrease: {ghost_fading[0]:.1f} -> {ghost_fading[-1]:.1f}")
+    require(enter_fading[-1] > enter_fading[0] + 20,
+            f"enter item level did not increase: {enter_fading[0]:.1f} -> {enter_fading[-1]:.1f}")
+
+    # (d) Verify Spring Move + stagger_ms + mid-flight A -> B -> C interrupt.
+    rows = ((0.06, 0.30), (0.38, 0.62), (0.70, 0.94))
+    t_ab = sw_move_ab["time_seconds"]
+    t_bc = sw_move_bc["time_seconds"]
+    t_move_end = sw_freeze_init["time_seconds"] - 0.05
+    move_pre = []
+    stagger_samples = []
+    interrupt_s0 = []
+    move_settled = []
+    for t, px in timed:
+        if t < sw_move_init["time_seconds"] + 0.05 or t > t_move_end:
+            continue
+        xs = [_bright_centroid_x(px, w2, h2, y0, y1)[0] for y0, y1 in rows]
+        if any(x is None for x in xs):
+            continue
+        if t < t_ab - 0.04:
+            move_pre.append(xs)
+        elif t_ab + 0.04 <= t < t_bc:
+            stagger_samples.append((t, xs))
+        if t_bc - 0.08 <= t <= t_bc + 0.16:
+            interrupt_s0.append((t, xs[0]))
+        if t >= t_bc + 0.95:
+            move_settled.append(xs)
+    require(move_pre and move_settled and stagger_samples,
+            f"move samples missing: pre={len(move_pre)} stagger={len(stagger_samples)} settled={len(move_settled)}")
+    a_center = sum(xs[0] for xs in move_pre) / len(move_pre)
+    stagger_ok = [xs for _, xs in stagger_samples
+                  if xs[0] > xs[1] + 3.0 and xs[1] > xs[2] + 3.0 and xs[0] > a_center + 0.04 * w2]
+    require(stagger_ok,
+            f"stagger_ms cascade not observed before interrupt (a_center={a_center:.1f}): "
+            f"{[(round(t - t_ab, 3), [round(v, 1) for v in xs]) for t, xs in stagger_samples]}")
+    require(len(interrupt_s0) >= 3, f"too few samples across A->B->C interrupt: {interrupt_s0}")
+    max_int_jump = max(abs(interrupt_s0[i][1] - interrupt_s0[i - 1][1])
+                       for i in range(1, len(interrupt_s0)))
+    jump_limit = (0.24 if loss_limit(evidence) else 0.18) * w2
+    require(max_int_jump <= jump_limit,
+            f"A->B->C interrupt jumped {max_int_jump:.1f} px (w={w2}, limit={jump_limit:.1f}): "
+            f"{[(round(t - t_bc, 3), round(x, 1)) for t, x in interrupt_s0]}")
+    want_c = 0.42 * w2  # center of [0.36..0.48]
+    for i in range(3):
+        got_c = sum(xs[i] for xs in move_settled) / len(move_settled)
+        require(abs(got_c - want_c) <= 0.04 * w2,
+                f"move_c item s{i} settled at {got_c:.1f}, expected ~{want_c:.1f} (w={w2})")
+
+    # (e) Verify `freeze_before = true` holds outgoing oracle frame constant while
+    #     incoming oracle advances live, and releases cleanly afterwards.
+    reg_a = oracle_regions([("a", (0.66, 0.12, 0.32, 0.64))])[0]
+    reg_b = oracle_regions([("b", (0.02, 0.12, 0.32, 0.64))])[0]
+    t_fz = sw_freeze_go["time_seconds"]
+    t_fz_back = sw_freeze_back["time_seconds"]
+    a_before, a_mid, b_mid, a_after = [], [], [], []
+    for t, px in timed:
+        if sw_freeze_init["time_seconds"] + 0.06 <= t <= t_fz - 0.04:
+            got = oracle_read(px, w2, h2, reg_a)
+            if got[0] == "id" and got[1] == ORACLE_TAGS["a"]:
+                a_before.append(got[2])
+        elif t_fz + 0.44 <= t <= t_fz + 0.74:
+            ga = oracle_read(px, w2, h2, reg_a)
+            gb = oracle_read(px, w2, h2, reg_b)
+            if ga[0] == "id" and ga[1] == ORACLE_TAGS["a"]:
+                a_mid.append(ga[2])
+            if gb[0] == "id" and gb[1] == ORACLE_TAGS["b"]:
+                b_mid.append(gb[2])
+        elif t >= t_fz_back + 0.08:
+            got = oracle_read(px, w2, h2, reg_a)
+            if got[0] == "id" and got[1] == ORACLE_TAGS["a"]:
+                a_after.append(got[2])
+    require(len(a_before) >= 4 and len(set(a_before)) >= 4 and a_before[-1] > a_before[0],
+            f"freeze_before: outgoing source a was not advancing before wipe: {a_before}")
+    require(len(a_mid) >= 3, f"freeze_before: outgoing source a unreadable during wipe: {a_mid}")
+    require(len(set(a_mid)) == 1,
+            f"freeze_before: outgoing source a kept advancing during freeze_before wipe: {a_mid}")
+    require(a_mid[0] >= a_before[-1],
+            f"freeze_before: frozen frame {a_mid[0]} older than last pre-wipe frame {a_before[-1]}")
+    require(len(b_mid) >= 3 and len(set(b_mid)) >= 3 and b_mid[-1] > b_mid[0],
+            f"freeze_before: incoming source b did not advance live during wipe: {b_mid}")
+    require(len(a_after) >= 3 and len(set(a_after)) >= 3 and a_after[-1] > a_after[0] and a_after[0] > a_mid[0],
+            f"freeze_before: outgoing source a stayed frozen after transition ended: mid={a_mid[0]} after={a_after}")
+
+    evidence.update(
+        flip={"x_start": round(x_start, 1), "x_end": round(x_end, 1), "mid_frames": len(mid_flip)},
+        enter_exit={"ghost_fading_frames": len(ghost_fading), "enter_fading_frames": len(enter_fading)},
+        precedence={
+            "setup_default": ev_setup["transition"],
+            "scene_transition": ev_scene["transition"],
+            "transition_from": ev_from["transition"],
+            "explicit_override": ev_explicit["transition"],
+        },
+        spring_move={
+            "stagger_frames": len(stagger_ok),
+            "max_interrupt_jump_px": round(max_int_jump, 1),
+            "settled_x": [round(sum(xs[i] for xs in move_settled) / len(move_settled), 1) for i in range(3)],
+        },
+        freeze_before={
+            "a_before_range": [a_before[0], a_before[-1]],
+            "a_mid_frozen": a_mid,
+            "b_mid_live": b_mid,
+            "a_after_range": [a_after[0], a_after[-1]],
+        },
+        iso_decoded_frames=len(iso_ids),
+        dropped={"program": pf.get("dropped_frames"), "iso_a": iso_f.get("dropped_frames")},
+    )
+
+
+def scenario_oracle_wgsl_temporal(e, cfg, evidence):
+    """End-to-end verification of WGSL Shader ABI 1 + opt-in temporal frame ring
+    buffer on real decoded program frames, real ISO media, and `session.json`:
+      (a) opt-in `history_frames = 180` on a time-varying oracle source: scene
+          with left = live 1.0x, right = delay_ms=500 + speed=0.5 -> right tile
+          shows an earlier frame and advances slower than left while ISO stays
+          untouched with 0 dropped frames (non-hosted);
+      (b) `freeze = true` holds the frozen pixel region constant across multiple
+          recorded ticks while the live side keeps changing;
+      (c) custom WGSL invert source filter inverts decoded RGB pixels relative
+          to an unfiltered control (within codec tolerance);
+      (d) real scene transitions using all 4 bundled example shaders
+          (`whip_smear.wgsl`, `freeze_peel.wgsl`, `echo_zoom.wgsl`,
+          `ripple.wgsl`) -> non-blank textured frames and 0 dropped ISO frames;
+      (e) invalid WGSL (syntax error, unknown param, `../` traversal) rejected
+          cleanly by `plan` mid-recording without interrupting the active take;
+      (f) nested infinite-loop WGSL shader terminates cleanly via the 4,096
+          per-invocation loop guard while recording finishes with 0 ISO drops."""
+    w, h, fps = (cfg["canvas"][k] for k in ("width", "height", "fps"))
+    cfg, _count = oracle_base(e.root, cfg, {"a": ("a", False, 1), "b": ("b", False, 1)}, fps)
+    # Opt in source `a` to a 180-frame temporal ring buffer; keep `b` at default 0.
+    cfg["sources"][0]["history_frames"] = 180
+    cfg["recording"]["program"]["audio"] = ["a"]
+    cfg["recording"]["iso"].update(enabled=True, sources=["a"], audio=["a"])
+    cfg["transition"] = {"kind": "cut"}
+
+    # Generate a 32x32 solid RGB swatch (40, 100, 210) -> inverted (215, 155, 45).
+    # Keeping the swatch 32x32 keeps the guarded 4,096-iteration infinite-loop
+    # filter fast even on paravirtual/software hosted GPUs.
+    shaders_dir = e.root / "shaders"
+    shaders_dir.mkdir(parents=True, exist_ok=True)
+    swatch_png = shaders_dir / "swatch.png"
+    ffmpeg("-f", "lavfi", "-i", "color=c=0x2864d2:s=32x32:d=1",
+           "-frames:v", "1", "-y", swatch_png)
+
+    invert_wgsl = shaders_dir / "invert.wgsl"
+    invert_wgsl.write_text(
+        "fn effect(uv: vec2<f32>) -> vec4<f32> {\n"
+        "    let c = sample_input(uv);\n"
+        "    return vec4<f32>(1.0 - c.r, 1.0 - c.g, 1.0 - c.b, c.a);\n"
+        "}\n"
+    )
+
+    inf_wgsl = shaders_dir / "nested_infinite.wgsl"
+    inf_wgsl.write_text(
+        "fn effect(uv: vec2<f32>) -> vec4<f32> {\n"
+        "    var n: u32 = 0u;\n"
+        "    loop {\n"
+        "        loop {\n"
+        "            n = n + 1u;\n"
+        "        }\n"
+        "    }\n"
+        "    let r = f32(n) / 4096.0;\n"
+        "    return vec4<f32>(r, 0.0, 1.0 - r, 1.0);\n"
+        "}\n"
+    )
+
+    bad_syntax_wgsl = shaders_dir / "bad_syntax.wgsl"
+    bad_syntax_wgsl.write_text(
+        "fn effect(uv: vec2<f32>) -> vec4<f32> {\n"
+        "    return unknown_symbol_here;\n"
+        "}\n"
+    )
+
+    example_dir = REPO / "examples" / "shaders"
+    bundled = {
+        "whip_smear": example_dir / "whip_smear.wgsl",
+        "freeze_peel": example_dir / "freeze_peel.wgsl",
+        "echo_zoom": example_dir / "echo_zoom.wgsl",
+        "ripple": example_dir / "ripple.wgsl",
+    }
+    for name, path in bundled.items():
+        require(path.is_file(), f"bundled example shader missing: {path}")
+
+    cfg["sources"].extend([
+        {"id": "swatch-ref", "kind": "image", "path": str(swatch_png)},
+        {
+            "id": "swatch-inv",
+            "kind": "image",
+            "path": str(swatch_png),
+            "filters": [{"kind": "shader", "file": str(invert_wgsl)}],
+        },
+        {
+            "id": "swatch-inf",
+            "kind": "image",
+            "path": str(swatch_png),
+            "filters": [{"kind": "shader", "file": str(inf_wgsl)}],
+        },
+    ])
+
+    left_rect = (0.02, 0.14, 0.46, 0.72)
+    right_rect = (0.52, 0.14, 0.46, 0.72)
+    full_rect = (0.0, 0.0, 1.0, 1.0)
+
+    cfg["scenes"] = [
+        {
+            "id": "warmup",
+            "name": "warmup",
+            "items": [item("a", full_rect, (w, h), id="warm-a")],
+        },
+        {
+            "id": "temporal-split",
+            "name": "temporal-split",
+            "items": [
+                item("a", left_rect, (w, h), id="live-a"),
+                item("a", right_rect, (w, h), id="slomo-a",
+                     temporal={"delay_ms": 500, "speed": 0.5}),
+            ],
+        },
+        {
+            "id": "temporal-freeze",
+            "name": "temporal-freeze",
+            "items": [
+                item("a", left_rect, (w, h), id="live-fz"),
+                item("a", right_rect, (w, h), id="frozen-a",
+                     temporal={"freeze": True}),
+            ],
+        },
+        {
+            "id": "shader-invert",
+            "name": "shader-invert",
+            "items": [
+                item("swatch-ref", left_rect, (w, h), id="inv-ref"),
+                item("swatch-inv", right_rect, (w, h), id="inv-out"),
+            ],
+        },
+        {
+            "id": "trans-a",
+            "name": "trans-a",
+            "items": [item("a", full_rect, (w, h), id="ta")],
+        },
+        {
+            "id": "tr-whip",
+            "name": "tr-whip",
+            "transition": {
+                "kind": "shader",
+                "file": str(bundled["whip_smear"]),
+                "duration_ms": 450,
+            },
+            "items": [item("b", full_rect, (w, h), id="tb-whip")],
+        },
+        {
+            "id": "tr-peel",
+            "name": "tr-peel",
+            "transition": {
+                "kind": "shader",
+                "file": str(bundled["freeze_peel"]),
+                "duration_ms": 450,
+                "freeze_before": True,
+            },
+            "items": [item("a", full_rect, (w, h), id="ta-peel")],
+        },
+        {
+            "id": "tr-echo",
+            "name": "tr-echo",
+            "transition": {
+                "kind": "shader",
+                "file": str(bundled["echo_zoom"]),
+                "duration_ms": 450,
+                "feedback": True,
+            },
+            "items": [item("b", full_rect, (w, h), id="tb-echo")],
+        },
+        {
+            "id": "tr-ripple",
+            "name": "tr-ripple",
+            "transition": {
+                "kind": "shader",
+                "file": str(bundled["ripple"]),
+                "duration_ms": 450,
+            },
+            "items": [item("a", full_rect, (w, h), id="ta-ripple")],
+        },
+        {
+            "id": "shader-inf",
+            "name": "shader-inf",
+            "items": [item("swatch-inf", full_rect, (w, h), id="inf-out")],
+        },
+    ]
+
+    e.apply(cfg)
+    # Give background shader prewarm a brief moment before recording begins so
+    # all 4 bundled shaders + invert + infinite-loop filter compile off the hot path.
+    time.sleep(0.35)
+
+    start = e.rpc("start", {})
+    # Warm up source `a`'s ring buffer past 0.9 s so > 500 ms of history exists
+    # before activating the delayed slow-mo split scene.
+    until(lambda: (e.rpc("status").get("live") or {}).get("elapsed_seconds", -1) >= 0.95,
+          seconds=15, description="recording live past 0.95 s warmup")
+
+    # (a) Delayed + 0.5x slow-mo split alongside live 1.0x.
+    sw_split = e.rpc("switch_scene", {"scene": "temporal-split", "transition": {"kind": "cut"}})
+    time.sleep(1.50)
+
+    # (b) Freeze = true holding the frozen tile constant while live advances.
+    sw_freeze = e.rpc("switch_scene", {"scene": "temporal-freeze", "transition": {"kind": "cut"}})
+    time.sleep(1.00)
+
+    # (c) Custom WGSL invert source filter side-by-side with unfiltered control.
+    sw_invert = e.rpc("switch_scene", {"scene": "shader-invert", "transition": {"kind": "cut"}})
+    time.sleep(0.65)
+
+    # (e) Invalid WGSL rejected cleanly by `plan` mid-recording without
+    #     interrupting the active take!
+    bad_syntax_cfg = copy.deepcopy(cfg)
+    bad_syntax_cfg["sources"][3]["filters"] = [{"kind": "shader", "file": str(bad_syntax_wgsl)}]
+    plan_syntax = e.rpc("plan", {"setup": bad_syntax_cfg})
+    require(
+        any("unknown_symbol_here" in p["message"] for p in plan_syntax.get("problems", [])),
+        f"plan did not reject WGSL syntax error: {plan_syntax.get('problems')}",
+    )
+
+    bad_param_cfg = copy.deepcopy(cfg)
+    bad_param_cfg["transition"] = {
+        "kind": "shader",
+        "file": str(bundled["echo_zoom"]),
+        "duration_ms": 400,
+        "params": {"bogus_param": 1.0},
+    }
+    plan_param = e.rpc("plan", {"setup": bad_param_cfg})
+    require(
+        any(p["path"] == "transition.params.bogus_param" and "decay" in p["message"]
+            for p in plan_param.get("problems", [])),
+        f"plan did not reject unknown shader param: {plan_param.get('problems')}",
+    )
+
+    bad_trav_cfg = copy.deepcopy(cfg)
+    bad_trav_cfg["transition"] = {
+        "kind": "shader",
+        "file": "../escape.wgsl",
+        "duration_ms": 400,
+    }
+    plan_trav = e.rpc("plan", {"setup": bad_trav_cfg})
+    require(
+        any(p["path"] == "transition.file" and ".." in p["message"]
+            for p in plan_trav.get("problems", [])),
+        f"plan did not reject shader path traversal: {plan_trav.get('problems')}",
+    )
+
+    require(e.rpc("status").get("live") is not None,
+            "recording was interrupted after rejected WGSL plan calls")
+
+    # (d) Real transitions using all 4 bundled example WGSL shaders.
+    sw_trans_init = e.rpc("switch_scene", {"scene": "trans-a", "transition": {"kind": "cut"}})
+    time.sleep(0.30)
+    sw_whip = e.rpc("switch_scene", {"scene": "tr-whip"})
+    time.sleep(0.60)
+    sw_peel = e.rpc("switch_scene", {"scene": "tr-peel"})
+    time.sleep(0.60)
+    sw_echo = e.rpc("switch_scene", {"scene": "tr-echo"})
+    time.sleep(0.60)
+    sw_ripple = e.rpc("switch_scene", {"scene": "tr-ripple"})
+    time.sleep(0.60)
+
+    # (f) Nested infinite-loop WGSL shader must terminate via the loop guard.
+    sw_inf = e.rpc("switch_scene", {"scene": "shader-inf", "transition": {"kind": "cut"}})
+    time.sleep(0.65)
+
+    e.rpc("stop")
+    path = Path(start["manifest"])
+    manifest = until(lambda: finished(path), description="wgsl temporal take")
+    evidence["files"] = check_take(path, manifest, expected_sources=["program", "a"], evidence=evidence)
+
+    program, pf = manifest_file(path, manifest, "program")
+    iso_a, iso_f = manifest_file(path, manifest, "a")
+    late_sec = pf.get("start_offset_seconds") or 0.0
+    if not loss_limit(evidence):
+        require(pf.get("dropped_frames") == 0 and iso_f.get("dropped_frames") == 0,
+                f"expected 0 dropped frames on program/ISO: program={pf.get('dropped_frames')}, "
+                f"iso={iso_f.get('dropped_frames')}")
+
+    # Verify ISO file decodes advancing oracle frames untouched by compositor filters/temporal.
+    iso_full = [dict(r, name="a") for r in oracle_regions([("a", full_rect)])]
+    iso_decoded = oracle_decode(iso_a, iso_full, fps)
+    iso_ids = [row["a"][2] for _, _, row in iso_decoded
+               if row["a"][0] == "id" and row["a"][1] == ORACLE_TAGS["a"]]
+    require(len(iso_ids) >= fps and iso_ids[-1] > iso_ids[0],
+            f"ISO file did not decode advancing oracle frames: count={len(iso_ids)}")
+
+    # Decode program frames once at 960 px wide for oracle + transition checks.
+    w2, h2, frames = gray_frames(program, side=960)
+    timed = [(pts + late_sec, pixels) for pts, pixels in frames]
+
+    # (a) Verify left = live 1.0x vs right = delay_ms=500, speed=0.5.
+    reg_left = oracle_regions([("a", left_rect)])[0]
+    reg_right = oracle_regions([("a", right_rect)])[0]
+    t_split_start = sw_split["time_seconds"] + 0.12
+    t_split_end = sw_freeze["time_seconds"] - 0.08
+    split_pairs = []
+    for t, px in timed:
+        if not (t_split_start <= t <= t_split_end):
+            continue
+        gl = oracle_read(px, w2, h2, reg_left)
+        gr = oracle_read(px, w2, h2, reg_right)
+        if (gl[0] == "id" and gl[1] == ORACLE_TAGS["a"]
+                and gr[0] == "id" and gr[1] == ORACLE_TAGS["a"]):
+            split_pairs.append((t, gl[2], gr[2]))
+    require(len(split_pairs) >= 10,
+            f"temporal_split: too few decoded paired frames: {len(split_pairs)}")
+    lags = [live_id - slomo_id for _, live_id, slomo_id in split_pairs]
+    require(min(lags) >= max(4, round(0.25 * fps)),
+            f"temporal_split: right tile did not trail live tile enough: min_lag={min(lags)}, pairs={split_pairs[:8]}")
+    live_span = split_pairs[-1][1] - split_pairs[0][1]
+    slomo_span = split_pairs[-1][2] - split_pairs[0][2]
+    require(live_span >= max(10, round(0.6 * fps)),
+            f"temporal_split: live side did not advance enough: span={live_span}")
+    require(slomo_span >= 3,
+            f"temporal_split: 0.5x tile did not advance: span={slomo_span}, pairs={split_pairs[:8]}")
+    speed_ratio = slomo_span / live_span
+    require(0.25 <= speed_ratio <= 0.75,
+            f"temporal_split: expected ~0.5x advance ratio, got {speed_ratio:.3f} "
+            f"(slomo_span={slomo_span}, live_span={live_span})")
+
+    # (b) Verify `freeze = true` holds right tile constant while live advances.
+    t_fz_start = sw_freeze["time_seconds"] + 0.12
+    t_fz_end = sw_invert["time_seconds"] - 0.08
+    fz_live, fz_held = [], []
+    for t, px in timed:
+        if not (t_fz_start <= t <= t_fz_end):
+            continue
+        gl = oracle_read(px, w2, h2, reg_left)
+        gr = oracle_read(px, w2, h2, reg_right)
+        if gl[0] == "id" and gl[1] == ORACLE_TAGS["a"]:
+            fz_live.append(gl[2])
+        if gr[0] == "id" and gr[1] == ORACLE_TAGS["a"]:
+            fz_held.append(gr[2])
+    require(len(fz_live) >= 6 and len(set(fz_live)) >= 6 and fz_live[-1] > fz_live[0],
+            f"temporal_freeze: live side did not keep advancing: {fz_live}")
+    require(len(fz_held) >= 6,
+            f"temporal_freeze: frozen side unreadable: {fz_held}")
+    require(len(set(fz_held)) == 1,
+            f"temporal_freeze: frozen side changed across ticks: {fz_held}")
+
+    # Helper to decode a single RGB24 frame at timeline time `t_timeline`.
+    def rgb_mean_region(t_timeline, rect):
+        t_file = max(0.0, t_timeline - late_sec)
+        rw, rh = 320, 180
+        raw = ffmpeg("-ss", f"{t_file:.3f}", "-i", program, "-frames:v", "1",
+                     "-vf", f"scale={rw}:{rh}:flags=area,format=rgb24",
+                     "-f", "rawvideo", "-").stdout
+        require(len(raw) == rw * rh * 3,
+                f"failed to decode rgb24 frame at t={t_timeline:.3f} (got {len(raw)} bytes)")
+        rx, ry, rwf, rhf = rect
+        x0, x1 = int((rx + rwf * 0.2) * rw), int((rx + rwf * 0.8) * rw)
+        y0, y1 = int((ry + rhf * 0.2) * rh), int((ry + rhf * 0.8) * rh)
+        totals = [0, 0, 0]
+        count = 0
+        for yy in range(y0, y1):
+            row_off = yy * rw * 3
+            for xx in range(x0, x1):
+                off = row_off + xx * 3
+                totals[0] += raw[off]
+                totals[1] += raw[off + 1]
+                totals[2] += raw[off + 2]
+                count += 1
+        require(count > 0, f"empty rgb sample region {rect}")
+        return [t / count for t in totals]
+
+    # (c) Verify custom WGSL invert source filter inverts R/G/B vs unfiltered control.
+    t_inv_mid = (sw_invert["time_seconds"] + sw_trans_init["time_seconds"]) * 0.5
+    ref_rgb = rgb_mean_region(t_inv_mid, left_rect)
+    inv_rgb = rgb_mean_region(t_inv_mid, right_rect)
+    expected_ref = (40.0, 100.0, 210.0)
+    expected_inv = (215.0, 155.0, 45.0)
+    for ch, name in enumerate(("R", "G", "B")):
+        require(abs(ref_rgb[ch] - expected_ref[ch]) <= 25.0,
+                f"invert control {name} mismatch: got {ref_rgb}, want ~{expected_ref}")
+        require(abs(inv_rgb[ch] - expected_inv[ch]) <= 25.0,
+                f"invert filtered {name} mismatch: got {inv_rgb}, want ~{expected_inv}")
+        require(abs((ref_rgb[ch] + inv_rgb[ch]) - 255.0) <= 28.0,
+                f"invert {name} sum not ~255: ref={ref_rgb}, inv={inv_rgb}")
+
+    # (d) Verify all 4 bundled example WGSL transitions produced non-blank frames
+    #     and were recorded cleanly in `session.json`.
+    def check_shader_transition(sw, label, expected_name):
+        matches = [s for s in manifest["scenes"]
+                   if s["scene"] == sw["scene"] and abs(s["time_seconds"] - sw["time_seconds"]) < 0.01]
+        require(matches, f"{label}: switch {sw} absent from manifest scenes")
+        tr = matches[0].get("transition") or {}
+        require(tr.get("kind") == "shader" and tr.get("file", "").endswith(f"{expected_name}.wgsl"),
+                f"{label}: manifest transition wrong: {tr}")
+        t0 = sw["time_seconds"] + 0.08
+        t1 = sw["time_seconds"] + 0.38
+        mid_stats = []
+        for t, px in timed:
+            if not (t0 <= t <= t1):
+                continue
+            # Sample coarse grid across frame to verify non-blank textured content.
+            step = max(1, len(px) // 2000)
+            sample = px[::step]
+            mean = sum(sample) / len(sample)
+            spread = max(sample) - min(sample)
+            mid_stats.append((mean, spread))
+        require(len(mid_stats) >= 3,
+                f"{label}: too few decoded frames in transition window: {len(mid_stats)}")
+        require(all(m > 30.0 and sp > 40 for m, sp in mid_stats),
+                f"{label}: blank/flat frame detected during shader transition: {mid_stats}")
+        return {"frames": len(mid_stats), "mean_luma": round(mid_stats[len(mid_stats) // 2][0], 1)}
+
+    trans_evidence = {
+        "whip_smear": check_shader_transition(sw_whip, "whip_smear", "whip_smear"),
+        "freeze_peel": check_shader_transition(sw_peel, "freeze_peel", "freeze_peel"),
+        "echo_zoom": check_shader_transition(sw_echo, "echo_zoom", "echo_zoom"),
+        "ripple": check_shader_transition(sw_ripple, "ripple", "ripple"),
+    }
+
+    # (f) Verify guarded nested infinite-loop shader ran to 4,096 budget (red output)
+    #     and terminated cleanly without hanging or dropping ISO frames.
+    t_inf_mid = sw_inf["time_seconds"] + 0.35
+    inf_rgb = rgb_mean_region(t_inf_mid, (0.2, 0.2, 0.6, 0.6))
+    require(inf_rgb[0] >= 180.0 and inf_rgb[1] <= 50.0 and inf_rgb[2] <= 50.0,
+            f"nested infinite-loop shader did not output guarded red [~255,0,0]: got {inf_rgb}")
+
+    evidence.update(
+        temporal_split={
+            "pairs": len(split_pairs),
+            "min_lag_frames": min(lags),
+            "max_lag_frames": max(lags),
+            "live_span": live_span,
+            "slomo_span": slomo_span,
+            "speed_ratio": round(speed_ratio, 3),
+        },
+        temporal_freeze={
+            "live_range": [fz_live[0], fz_live[-1]],
+            "frozen_frame": fz_held[0],
+            "frozen_samples": len(fz_held),
+        },
+        wgsl_invert={
+            "ref_rgb": [round(v, 1) for v in ref_rgb],
+            "inv_rgb": [round(v, 1) for v in inv_rgb],
+        },
+        bundled_transitions=trans_evidence,
+        plan_rejections={
+            "syntax": len(plan_syntax.get("problems", [])),
+            "unknown_param": len(plan_param.get("problems", [])),
+            "traversal": len(plan_trav.get("problems", [])),
+        },
+        guarded_infinite_loop_rgb=[round(v, 1) for v in inf_rgb],
+        iso_decoded_frames=len(iso_ids),
+        dropped={"program": pf.get("dropped_frames"), "iso_a": iso_f.get("dropped_frames")},
+    )
 
 def scenario_oracle_takes(e, cfg, evidence):
     """A split and a pause: the split's second take starts with the frame
@@ -6755,48 +7641,65 @@ function tone() {
                     "-pix_fmt", "gray", "-f", "rawvideo", "-").stdout
         return bool(px) and px[0] > 128
 
-    until(av_ready, 60 if WINDOWS else 30, "browser A/V pulse page painting", interval=0.2)
-    time.sleep(1.0)
-    av_started = e.rpc("start", {"seconds": 9}, timeout=60 if WINDOWS else 30)
-    av_path = Path(av_started["manifest"])
-    av_manifest = until(lambda: finished(av_started["manifest"]), 45, "browser A/V pulse finalization")
-    until(lambda: e.rpc("status")["state"] == "idle", description="idle recorder")
-    evidence["av_sync"] = {"mode": "hold_accounted" if hold_accounted else "strict"}
-    for source in ("web", "program"):
-        file, entry = manifest_file(av_path, av_manifest, source)
-        require(entry["audio_dropouts"] == 0, f"{source}: browser A/V pulse take had audio dropouts")
-        if not hosted_av:
-            require(entry["dropped_frames"] == 0,
-                    f"{source}: browser A/V pulse take dropped {entry['dropped_frames']} frame(s)")
-        lost = None
-        if hold_accounted:
-            frames_info = json.loads(command([
-                "ffprobe", "-v", "error", "-select_streams", "v:0",
-                "-show_frames", "-show_entries", "frame=best_effort_timestamp_time",
-                "-of", "json", file
-            ], timeout=90).stdout)["frames"]
-            times = [float(f["best_effort_timestamp_time"]) for f in frames_info]
-            bars = ffmpeg(
-                "-i", file, "-map", "0:v:0", "-an",
-                "-vf", "crop=iw:ih/4:0:0,scale=16:1:flags=area",
-                "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-", timeout=90
-            ).stdout
-            lost = set()
-            prev_seq = None
-            for idx, t in enumerate(times):
-                row = bars[idx * 16:(idx + 1) * 16]
-                seq = sum((1 << (15 - b)) for b in range(16) if row[b] > 128) if len(row) == 16 else 0
-                if seq == 0 or seq == prev_seq:
-                    lost.add(round(t * 30))
-                elif prev_seq is not None and ((seq - prev_seq) & 0xffff) >= 3 and idx > 0:
-                    # A >= 3 rAF jump in one 30 fps slot means slot idx - 1 got
-                    # only an early pre-pulse rAF while >= 2 newer rAF paints
-                    # were held uncomposited by software WARP/WebKit.
-                    lost.add(round(times[idx - 1] * 30))
-                prev_seq = seq
-        evidence["av_sync"][source] = browser_sync_check(
-            file, 30, BROWSER_PULSE_PERIOD, lost=lost, check_median=check_median, near=pulse_near
-        )
+    def pulse_take(name):
+        until(av_ready, 60 if WINDOWS else 30, "browser A/V pulse page painting", interval=0.2)
+        time.sleep(1.0)
+        av_started = e.rpc("start", {"seconds": 9}, timeout=60 if WINDOWS else 30)
+        av_path = Path(av_started["manifest"])
+        av_manifest = until(lambda: finished(av_started["manifest"]), 45, "browser A/V pulse finalization")
+        until(lambda: e.rpc("status")["state"] == "idle", description="idle recorder")
+        evidence[name] = {"mode": "hold_accounted" if hold_accounted else "strict"}
+        for source in ("web", "program"):
+            file, entry = manifest_file(av_path, av_manifest, source)
+            require(entry["audio_dropouts"] == 0, f"{source}: browser A/V pulse take had audio dropouts")
+            if not hosted_av:
+                require(entry["dropped_frames"] == 0,
+                        f"{source}: browser A/V pulse take dropped {entry['dropped_frames']} frame(s)")
+            lost = None
+            if hold_accounted:
+                frames_info = json.loads(command([
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_frames", "-show_entries", "frame=best_effort_timestamp_time",
+                    "-of", "json", file
+                ], timeout=90).stdout)["frames"]
+                times = [float(f["best_effort_timestamp_time"]) for f in frames_info]
+                bars = ffmpeg(
+                    "-i", file, "-map", "0:v:0", "-an",
+                    "-vf", "crop=iw:ih/4:0:0,scale=16:1:flags=area",
+                    "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-", timeout=90
+                ).stdout
+                lost = set()
+                prev_seq = None
+                for idx, t in enumerate(times):
+                    row = bars[idx * 16:(idx + 1) * 16]
+                    seq = sum((1 << (15 - b)) for b in range(16) if row[b] > 128) if len(row) == 16 else 0
+                    if seq == 0 or seq == prev_seq:
+                        lost.add(round(t * 30))
+                    elif prev_seq is not None and ((seq - prev_seq) & 0xffff) >= 3 and idx > 0:
+                        # A >= 3 rAF jump in one 30 fps slot means slot idx - 1 got
+                        # only an early pre-pulse rAF while >= 2 newer rAF paints
+                        # were held uncomposited by software WARP/WebKit.
+                        lost.add(round(times[idx - 1] * 30))
+                    prev_seq = seq
+            evidence[name][source] = browser_sync_check(
+                file, 30, BROWSER_PULSE_PERIOD, lost=lost, check_median=check_median, near=pulse_near
+            )
+
+    pulse_take("av_sync")
+    if sys.platform == "darwin":
+        # WebKit feeds media elements through a different tap from the
+        # oscillator. Exercise both the video delivery and its audio delay.
+        # 52 frames at 54 Hz have exactly the same period as Take 3.
+        clip = generated_clip(e.root, fps=54, seconds=18, pulse_frames=52)
+        av_page.write_text(f"""<body style="margin:0;background:black">
+<video id="v" style="width:100vw;height:100vh" playsinline src="{clip.name}"></video>
+<div id="ready" style="position:absolute;inset:25% 0 50%"></div>
+<script>
+v.addEventListener("playing", () => ready.style.background = "white");
+v.play();
+</script></body>""")
+        e.rpc("refresh_browser", {"source": "web"})
+        pulse_take("media_av_sync")
 
 
 def scenario_linux_browser(e, cfg, evidence):

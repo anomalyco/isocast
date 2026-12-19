@@ -1,5 +1,5 @@
 Name:           isocast
-Version:        0.0.10
+Version:        0.0.11
 Release:        1%{?dist}
 Summary:        Screen and camera recorder with per-source recording
 License:        MIT OR Apache-2.0
@@ -28,6 +28,7 @@ from fedora-cisco-openh264; Fedora's noopenh264 stub cannot encode.
 %autosetup
 
 %build
+: "${ISOCAST_APP_TARGET:=isocast-rune}"
 # The generated Slint module is large. Fedora's default -Ccodegen-units=1
 # and full type debug info exhaust hosted builders; keep line tables and
 # leave the rest of Fedora's hardening and package-note flags intact.
@@ -35,10 +36,14 @@ export RUSTFLAGS="${RUSTFLAGS:-} -Ccodegen-units=16 -Cdebuginfo=line-tables-only
 # skia-bindings passes --target when building Skia from source. Select Clang
 # for that build without overriding RPM's CC/CXX for other native crates.
 export CLANGCC=clang CLANGCXX=clang++
-cargo build --locked --release -p isocast-media -p isocast-cli -p isocast-daemon -p isocast-ui -p isocast-browser
+. scripts/native-app-target.sh
+cargo build --locked --release -p isocast-media -p isocast-cli -p isocast-daemon -p "$app_target" -p isocast-browser
 
 %install
-install -Dm755 -t %{buildroot}%{_bindir} "${CARGO_TARGET_DIR:-target}"/release/isocast{,d,-ui,-browser,-media}
+: "${ISOCAST_APP_TARGET:=isocast-rune}"
+. scripts/native-app-target.sh
+install -Dm755 -t %{buildroot}%{_bindir} "${CARGO_TARGET_DIR:-target}"/release/isocast{,d,-browser,-media,-vst2}
+install -Dm755 "${CARGO_TARGET_DIR:-target}/release/$app_target" %{buildroot}%{_bindir}/isocast-ui
 install -Dm644 -t %{buildroot}%{_datadir}/applications packaging/linux/dev.isocast.Isocast.desktop
 mkdir -p %{buildroot}%{_datadir}/icons
 cp -r packaging/linux/icons/hicolor %{buildroot}%{_datadir}/icons/
@@ -51,5 +56,6 @@ cp -r packaging/linux/icons/hicolor %{buildroot}%{_datadir}/icons/
 %{_bindir}/isocast-ui
 %{_bindir}/isocast-browser
 %{_bindir}/isocast-media
+%{_bindir}/isocast-vst2
 %{_datadir}/applications/dev.isocast.Isocast.desktop
 %{_datadir}/icons/hicolor/*/apps/dev.isocast.Isocast.*

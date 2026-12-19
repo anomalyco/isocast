@@ -117,6 +117,66 @@ thread_local! {
     static PAGES: RefCell<HashMap<u64, Page>> = RefCell::new(HashMap::new());
 }
 
+/// Parks the macOS browser snapshot pacer thread on a condvar while the page
+/// is unloaded instead of waking at `fps` to dispatch no-op main-queue ticks.
+struct PacerGate {
+    state: parking_lot::Mutex<PacerState>,
+    changed: parking_lot::Condvar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PacerState {
+    parked: bool,
+    stopped: bool,
+}
+
+impl PacerGate {
+    fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(PacerState {
+                parked: false,
+                stopped: false,
+            }),
+            changed: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn park(&self) {
+        self.state.lock().parked = true;
+    }
+
+    fn unpark(&self) {
+        let mut state = self.state.lock();
+        if state.parked {
+            state.parked = false;
+            self.changed.notify_all();
+        }
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock();
+        state.stopped = true;
+        self.changed.notify_all();
+    }
+
+    fn is_parked(&self) -> bool {
+        self.state.lock().parked
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.state.lock().stopped
+    }
+
+    /// Block while parked; returns `false` once stopped, `true` when active.
+    fn wait_active(&self) -> bool {
+        let mut state = self.state.lock();
+        while state.parked && !state.stopped {
+            self.changed.wait(&mut state);
+        }
+        !state.stopped
+    }
+}
+
 /// A page on the main thread: its window, view and snapshot state.
 struct Page {
     window: Retained<NSWindow>,
@@ -128,7 +188,11 @@ struct Page {
     loaded: Rc<Cell<bool>>,
     /// An empty frame has been sent since the page was unloaded.
     cleared: Rc<Cell<bool>>,
+    /// Incremented on every load/unload transition so stale in-flight
+    /// snapshots cannot overwrite the empty frame sent on unload.
+    generation: Rc<Cell<u64>>,
     closed: Arc<AtomicBool>,
+    pacer: Arc<PacerGate>,
 }
 
 impl Page {
@@ -156,16 +220,23 @@ impl Page {
         }
     }
 
-    /// Unload the page, leaving an empty frame, or load it again.
+    /// Unload the page, leaving an empty frame and parking the snapshot pacer,
+    /// or load it again and unpark the pacer immediately.
     fn set_loaded(&self, loaded: bool) {
         if self.loaded.replace(loaded) == loaded {
             return;
         }
+        self.generation.set(self.generation.get().wrapping_add(1));
         if loaded {
+            self.cleared.set(false);
             self.load();
+            self.pacer.unpark();
         } else {
             self.cleared.set(false);
             unsafe { self.web.loadHTMLString_baseURL(&NSString::new(), None) };
+            if self.snapshotter.clear_if_needed() {
+                self.pacer.park();
+            }
         }
     }
 }
@@ -173,6 +244,7 @@ impl Page {
 impl Drop for Page {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.pacer.stop();
         if let Some(audio) = self.audio.take() {
             audio.flush(crate::host_time());
         }
@@ -215,11 +287,13 @@ impl BrowserControl for PageControl {
 pub struct BrowserCapture {
     id: u64,
     closed: Arc<AtomicBool>,
+    pacer: Arc<PacerGate>,
 }
 
 impl Drop for BrowserCapture {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.pacer.stop();
         let id = self.id;
         on_main_thread(SETUP_TIMEOUT, move || {
             PAGES.with(|pages| pages.borrow_mut().remove(&id));
@@ -243,7 +317,9 @@ pub fn capture_browser(
     let css = page.css.to_string();
     let sink = Arc::new(sink);
     let closed = Arc::new(AtomicBool::new(false));
+    let pacer = Arc::new(PacerGate::new());
     let page_closed = closed.clone();
+    let page_pacer = pacer.clone();
     // The pool moves to the main thread, where frames are drawn.
     let pool = Mutex::new(Some(pool));
     on_main_thread(SETUP_TIMEOUT, move || -> Result<()> {
@@ -260,12 +336,14 @@ pub fn capture_browser(
             sink,
             audio,
             page_closed,
+            page_pacer,
         )?;
         PAGES.with(|pages| pages.borrow_mut().insert(id, page));
         Ok(())
     })
     .context("the main thread did not answer; browser sources need the daemon")??;
     let pacer_closed = closed.clone();
+    let pacer_gate = pacer.clone();
     let tick_fps = fps.max(1);
     let timeline_epoch = page.epoch.clone();
     std::thread::Builder::new()
@@ -273,11 +351,17 @@ pub fn capture_browser(
         .spawn(move || {
             let mut schedule = SnapshotSchedule::new(host_time(), tick_fps);
             loop {
+                if !pacer_gate.wait_active() {
+                    break;
+                }
                 let grid = timeline_epoch.as_ref().and_then(|cell| cell.get().copied());
                 let deadline = schedule.next_deadline(host_time(), grid);
                 crate::pacing::sleep_until(deadline);
-                if pacer_closed.load(Ordering::SeqCst) {
+                if pacer_closed.load(Ordering::SeqCst) || pacer_gate.is_stopped() {
                     break;
+                }
+                if pacer_gate.is_parked() {
+                    continue;
                 }
                 let tick_closed = pacer_closed.clone();
                 dispatch2::DispatchQueue::main().exec_async(move || {
@@ -296,7 +380,7 @@ pub fn capture_browser(
         })
         .context("starting browser snapshot pacer")?;
     Ok((
-        BrowserCapture { id, closed },
+        BrowserCapture { id, closed, pacer },
         CaptureFormat { width, height, fps },
         Arc::new(PageControl { id }),
     ))
@@ -386,6 +470,7 @@ fn open_page(
     sink: Arc<VideoSink<PixelBuffer>>,
     audio: Option<AudioSink>,
     closed: Arc<AtomicBool>,
+    pacer: Arc<PacerGate>,
 ) -> Result<Page> {
     let config = unsafe { WKWebViewConfiguration::new(mtm) };
     // Media plays without a click, as in OBS.
@@ -488,6 +573,7 @@ fn open_page(
     // is requested minus half of the snapshot polling interval (`1 / (2 * fps)`).
     let loaded = Rc::new(Cell::new(true));
     let cleared = Rc::new(Cell::new(false));
+    let generation = Rc::new(Cell::new(0u64));
     let snapshotter = Rc::new(Snapshotter {
         web: web.clone(),
         window: window.clone(),
@@ -496,7 +582,9 @@ fn open_page(
         half_interval: Duration::from_nanos(500_000_000 / u64::from(fps.max(1))),
         loaded: loaded.clone(),
         cleared: cleared.clone(),
+        generation: generation.clone(),
         closed: closed.clone(),
+        pacer: pacer.clone(),
         busy: Cell::new(false),
         reported: Cell::new(false),
         last_frame: Cell::new(None),
@@ -511,7 +599,9 @@ fn open_page(
         audio: page_audio,
         loaded,
         cleared,
+        generation,
         closed,
+        pacer,
     };
     page.load();
     Ok(page)
@@ -525,7 +615,9 @@ struct Snapshotter {
     half_interval: Duration,
     loaded: Rc<Cell<bool>>,
     cleared: Rc<Cell<bool>>,
+    generation: Rc<Cell<u64>>,
     closed: Arc<AtomicBool>,
+    pacer: Arc<PacerGate>,
     busy: Cell<bool>,
     reported: Cell<bool>,
     last_frame: Cell<Option<Time>>,
@@ -543,16 +635,28 @@ impl Snapshotter {
         stamped
     }
 
+    /// Emit one transparent empty frame after unload so the compositor clears
+    /// the last picture. Returns `true` once cleared (or already cleared).
+    fn clear_if_needed(&self) -> bool {
+        if self.cleared.get() {
+            return true;
+        }
+        let empty = self.pool.borrow_mut().draw(&mut |pixels, _| pixels.fill(0));
+        if let Ok(Some(frame)) = empty {
+            self.cleared.set(true);
+            (self.sink.frame)(frame, self.next_stamp(host_time()));
+            return true;
+        }
+        false
+    }
+
     fn tick(self: &Rc<Self>, mtm: MainThreadMarker) {
         if self.closed.load(Ordering::SeqCst) || self.busy.get() {
             return;
         }
         if !self.loaded.get() {
-            if !self.cleared.replace(true) {
-                let empty = self.pool.borrow_mut().draw(&mut |pixels, _| pixels.fill(0));
-                if let Ok(Some(frame)) = empty {
-                    (self.sink.frame)(frame, self.next_stamp(host_time()));
-                }
+            if self.clear_if_needed() {
+                self.pacer.park();
             }
             return;
         }
@@ -567,10 +671,14 @@ impl Snapshotter {
         let points = f64::from(self.width) / self.window.backingScaleFactor();
         unsafe { config.setSnapshotWidth(Some(&NSNumber::new_f64(points))) };
         let captured = self.next_stamp(host_time() - self.half_interval);
+        let generation = self.generation.get();
         let state = self.clone();
         let done = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
             state.busy.set(false);
-            if state.closed.load(Ordering::SeqCst) {
+            if state.closed.load(Ordering::SeqCst)
+                || !state.loaded.get()
+                || state.generation.get() != generation
+            {
                 return;
             }
             let drawn = match unsafe { image.as_ref() } {
@@ -1240,5 +1348,66 @@ $.NSFileHandle.fileHandleWithStandardOutput.writeData($(out).dataUsingEncoding($
         let after_stall = sched.next_deadline(stalled_now, Some(grid));
         assert!(after_stall > stalled_now);
         assert!(after_stall <= stalled_now + Duration::from_secs(1) / 30);
+    }
+
+    #[test]
+    fn pacer_gate_parks_without_spinning_and_wakes_on_unpark_or_stop() {
+        let gate = Arc::new(PacerGate::new());
+        let ticks = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        // Park before starting the worker so it blocks inside wait_active().
+        gate.park();
+        let worker = {
+            let (gate, ticks) = (gate.clone(), ticks.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(());
+                while gate.wait_active() {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                    // Re-park after each wake so the test verifies one wake per unpark.
+                    gate.park();
+                }
+            })
+        };
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        // While parked, the thread must not spin or advance ticks.
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            0,
+            "parked pacer must not wake"
+        );
+
+        // Unpark wakes the thread immediately.
+        let started = std::time::Instant::now();
+        gate.unpark();
+        while ticks.load(Ordering::SeqCst) < 1 {
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "pacer did not wake on unpark"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "unpark wake took {:?}",
+            started.elapsed()
+        );
+
+        // After re-parking, ticks stay at 1 with zero spinning.
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(ticks.load(Ordering::SeqCst), 1);
+
+        // Stop wakes a parked thread immediately so drop never hangs.
+        let stopping = std::time::Instant::now();
+        gate.stop();
+        worker.join().unwrap();
+        assert!(
+            stopping.elapsed() < Duration::from_millis(200),
+            "stop wake took {:?}",
+            stopping.elapsed()
+        );
+        assert_eq!(ticks.load(Ordering::SeqCst), 1);
     }
 }

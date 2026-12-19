@@ -1102,6 +1102,7 @@ impl Daemon {
         let mut unsupported = Vec::new();
         let mut notes = Vec::new();
         let mut iso = None;
+        let mut hotkeys = None;
         // A stream key OBS keeps in plain text, moved only when asked.
         let mut stream_key = None;
         // Moving a stored secret into a destination is the machine's own
@@ -1164,6 +1165,7 @@ impl Daemon {
                 ));
             }
             iso = Some(profile_part.recording.iso);
+            hotkeys = Some(profile_part.hotkeys);
             documents.push(Document::Collection(part));
             unsupported.extend(imported.unsupported);
             notes.extend(imported.notes);
@@ -1193,6 +1195,11 @@ impl Daemon {
             // Source Record's files come with the collection.
             if let Some(iso) = iso.filter(|iso| iso.enabled) {
                 part.recording.iso = iso;
+            }
+            // Scene and source bindings live in the profile, and conflicts
+            // were checked against its global shortcuts during collection import.
+            if let Some(combined) = hotkeys {
+                part.hotkeys = combined;
             }
             documents.push(Document::Profile(part));
             unsupported.extend(imported.unsupported);

@@ -23,7 +23,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::data::DataStore;
 use crate::picture::{self, Picture};
-use crate::record::expand_home;
+use crate::record::{StingerAudio, expand_home};
 use crate::synthetic::{TestPattern, Tone};
 use crate::text;
 use crate::{
@@ -37,9 +37,28 @@ pub(crate) const AUDIO_CHUNK: u64 = SAMPLE_RATE as u64 / 100;
 /// Audio chunks a source may queue before its reader takes them.
 const AUDIO_QUEUE: usize = 1000;
 
+/// How long a browser source with `shutdown_when_hidden` stays loaded after
+/// every consumer stops showing it, so quick scene flips don't stutter.
+const BROWSER_IDLE_GRACE: Duration = Duration::from_secs(3);
+
+/// A non-program consumer that keeps sources active (for example, so a browser
+/// source with `shutdown_when_hidden` stays loaded while shown there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ActiveConsumer {
+    /// Studio mode preview on a canvas (`Main`, `Vertical`, or an extra canvas).
+    Preview(isocast_protocol::CanvasId),
+    /// Multiview tiles and scene projectors (`scene:ID`, `vertical-scene:ID`, …)
+    /// drawn by a canvas's [`crate::record::scene_feeds::SceneFeeds`].
+    SceneFeeds(isocast_protocol::CanvasId),
+    /// Virtual camera composing a scene directly (non-monitor backend).
+    VirtualCameraScene,
+    /// Active ISO recording targets (video, audio, and their masks).
+    IsoRecording,
+}
+
 /// The session's timeline: when it starts (generators line their frames
 /// and beeps up with it; frames before it don't count as captured), and
-/// which sources the program has on air, since when.
+/// which sources the program and other active consumers show.
 #[derive(Default)]
 pub(crate) struct Timeline {
     pub(crate) clocks: Arc<crate::pacing::Clocks>,
@@ -52,6 +71,15 @@ pub(crate) struct Timeline {
     canvas_bits: Mutex<Vec<isocast_protocol::CanvasId>>,
     /// The program has said what it shows at least once.
     published: AtomicBool,
+    /// Sources currently needed by non-program consumers.
+    consumers: Mutex<HashMap<ActiveConsumer, HashSet<String>>>,
+    /// Direct source monitors (source projectors, source previews, virtual
+    /// camera `target = source`), kept active until each deadline.
+    leased_sources: Mutex<HashMap<String, Instant>>,
+    /// Incremented whenever on-air or active-consumer membership changes, to
+    /// wake browser watchers immediately without polling lag.
+    air_seq: Mutex<u64>,
+    air_changed: Condvar,
 }
 
 impl Timeline {
@@ -65,6 +93,27 @@ impl Timeline {
 
     pub(crate) fn epoch(&self) -> Arc<OnceLock<Time>> {
         self.start.clone()
+    }
+
+    fn notify_air(&self) {
+        let mut seq = self.air_seq.lock();
+        *seq = seq.wrapping_add(1);
+        drop(seq);
+        self.air_changed.notify_all();
+    }
+
+    fn air_seq(&self) -> u64 {
+        *self.air_seq.lock()
+    }
+
+    fn wait_air_change(&self, seq: u64, timeout: Duration, stop: &AtomicBool) {
+        if timeout.is_zero() || stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut guard = self.air_seq.lock();
+        if *guard == seq && !stop.load(Ordering::SeqCst) {
+            self.air_changed.wait_for(&mut guard, timeout);
+        }
     }
 
     /// Wait for the timeline to start, unless `stop` is set first.
@@ -93,40 +142,130 @@ impl Timeline {
         sources: impl IntoIterator<Item = &'a str>,
         at: Time,
     ) {
-        let mut on_air = self.on_air.lock();
-        let Some(on_air) = on_air.as_mut() else {
-            return;
-        };
-        let now: HashSet<&str> = sources.into_iter().collect();
-        let bit = {
-            let mut bits = self.canvas_bits.lock();
-            if bits.is_empty() {
-                bits.extend([
-                    isocast_protocol::CanvasId::Main,
-                    isocast_protocol::CanvasId::Vertical,
-                ]);
-            }
-            let index = match bits.iter().position(|c| *c == canvas) {
-                Some(index) => index,
-                None => {
-                    bits.push(canvas);
-                    bits.len() - 1
-                }
+        {
+            let mut on_air = self.on_air.lock();
+            let Some(on_air) = on_air.as_mut() else {
+                return;
             };
-            // An engine has at most 17 canvases in its life; past 64 they
-            // share the last bit, which only keeps a source on air longer.
-            1u64 << index.min(63)
-        };
-        on_air.retain(|id, (_, shown)| {
-            if !now.contains(id.as_str()) {
-                *shown &= !bit;
+            let now: HashSet<&str> = sources.into_iter().collect();
+            let bit = {
+                let mut bits = self.canvas_bits.lock();
+                if bits.is_empty() {
+                    bits.extend([
+                        isocast_protocol::CanvasId::Main,
+                        isocast_protocol::CanvasId::Vertical,
+                    ]);
+                }
+                let index = match bits.iter().position(|c| *c == canvas) {
+                    Some(index) => index,
+                    None => {
+                        bits.push(canvas);
+                        bits.len() - 1
+                    }
+                };
+                // An engine has at most 17 canvases in its life; past 64 they
+                // share the last bit, which only keeps a source on air longer.
+                1u64 << index.min(63)
+            };
+            on_air.retain(|id, (_, shown)| {
+                if !now.contains(id.as_str()) {
+                    *shown &= !bit;
+                }
+                *shown != 0
+            });
+            for id in now {
+                on_air.entry(id.to_string()).or_insert((at, 0)).1 |= bit;
             }
-            *shown != 0
-        });
-        for id in now {
-            on_air.entry(id.to_string()).or_insert((at, 0)).1 |= bit;
+            self.published.store(true, Ordering::SeqCst);
         }
-        self.published.store(true, Ordering::SeqCst);
+        self.notify_air();
+    }
+
+    /// Replace the sources kept active by non-program consumer `consumer`.
+    pub(crate) fn set_consumer<'a>(
+        &self,
+        consumer: ActiveConsumer,
+        sources: impl IntoIterator<Item = &'a str>,
+    ) {
+        let next: HashSet<String> = sources.into_iter().map(str::to_owned).collect();
+        let changed = {
+            let mut consumers = self.consumers.lock();
+            if next.is_empty() {
+                consumers.remove(&consumer).is_some()
+            } else if consumers.get(&consumer) == Some(&next) {
+                false
+            } else {
+                consumers.insert(consumer, next);
+                true
+            }
+        };
+        if changed {
+            self.notify_air();
+        }
+    }
+
+    /// Clear all sources kept active by `consumer`.
+    pub(crate) fn clear_consumer(&self, consumer: ActiveConsumer) {
+        let changed = self.consumers.lock().remove(&consumer).is_some();
+        if changed {
+            self.notify_air();
+        }
+    }
+
+    /// Fast path for refreshing an already-live direct-source lease without
+    /// heap allocation or condvar wakeups. Returns `true` when `id` already had
+    /// an unexpired lease.
+    pub(crate) fn refresh_source_lease(&self, id: &str, now: Instant, until: Instant) -> bool {
+        let mut leases = self.leased_sources.lock();
+        if let Some(existing) = leases.get_mut(id)
+            && *existing > now
+        {
+            *existing = (*existing).max(until);
+            return true;
+        }
+        false
+    }
+
+    /// Keep direct source `id` active until `until`.
+    pub(crate) fn want_source_until(&self, id: &str, now: Instant, until: Instant) {
+        let woke = {
+            let mut leases = self.leased_sources.lock();
+            leases.retain(|_, expiry| *expiry > now);
+            let was_active = leases.get(id).is_some_and(|&expiry| expiry > now);
+            leases
+                .entry(id.to_owned())
+                .and_modify(|expiry| *expiry = (*expiry).max(until))
+                .or_insert(until);
+            !was_active
+        };
+        if woke {
+            self.notify_air();
+        }
+    }
+
+    /// Whether `id` is currently needed by any active consumer: any program
+    /// canvas (`on_air`), any non-program consumer (`Preview`, `SceneFeeds`,
+    /// `VirtualCameraScene`, `IsoRecording`), or an unexpired direct-source
+    /// lease. When program tracking is off, every source counts as active.
+    pub(crate) fn is_source_active_at(&self, id: &str, now: Instant) -> bool {
+        {
+            let on_air = self.on_air.lock();
+            match on_air.as_ref() {
+                None => return true,
+                Some(sources) if sources.contains_key(id) => return true,
+                Some(_) => {}
+            }
+        }
+        {
+            let consumers = self.consumers.lock();
+            if consumers.values().any(|sources| sources.contains(id)) {
+                return true;
+            }
+        }
+        self.leased_sources
+            .lock()
+            .get(id)
+            .is_some_and(|&until| now < until)
     }
 
     /// Whether what's on air is known yet: with a program, once it has
@@ -976,7 +1115,7 @@ fn open_native<P: Platform>(
             }
         },
         SourceKind::Tone(tone) => Ok(tone_generator(platform, id, tone, timeline)),
-        SourceKind::Media(settings) => media(platform, id, settings, setup, timeline, true),
+        SourceKind::Media(settings) => media(platform, id, settings, setup, timeline, None),
         SourceKind::Browser(browser) => {
             let file = browser.file.as_deref().map(expand_home);
             let location = match (&browser.url, &file) {
@@ -1112,14 +1251,35 @@ fn screen<P: Platform>(
     Ok(captured_video(slot, capture, format, None))
 }
 
-/// Unload a browser source's page while the program doesn't show it
-/// (`shutdown`) and reload it when shown again (`refresh`), until `stop`.
+/// Unload a browser source's page while no active consumer shows or records it
+/// (`shutdown`, after [`BROWSER_IDLE_GRACE`]) and reload it when a program
+/// canvas shows it again (`refresh`), until `stop`.
 fn follow_air(
     id: &str,
     timeline: &Timeline,
     control: &dyn BrowserControl,
     shutdown: bool,
     refresh: bool,
+    stop: &AtomicBool,
+) {
+    follow_air_with_grace(
+        id,
+        timeline,
+        control,
+        shutdown,
+        refresh,
+        BROWSER_IDLE_GRACE,
+        stop,
+    );
+}
+
+fn follow_air_with_grace(
+    id: &str,
+    timeline: &Timeline,
+    control: &dyn BrowserControl,
+    shutdown: bool,
+    refresh: bool,
+    grace: Duration,
     stop: &AtomicBool,
 ) {
     if timeline.wait(stop).is_none() {
@@ -1133,28 +1293,45 @@ fn follow_air(
     }
     // The page loaded when the source opened.
     let mut loaded = true;
-    let mut last = None;
+    let mut last_on_air = None;
     let mut first = true;
+    let mut inactive_since: Option<Instant> = None;
     while !stop.load(Ordering::SeqCst) {
+        let seq = timeline.air_seq();
+        let now = Instant::now();
+        let active = timeline.is_source_active_at(id, now);
         let since = timeline.on_air_since(id);
-        if first || since != last {
-            match since {
-                None if shutdown && loaded => {
-                    control.set_loaded(false);
-                    loaded = false;
-                }
-                None => {}
-                Some(_) if shutdown && !loaded => {
-                    control.set_loaded(true);
-                    loaded = true;
-                }
-                Some(_) if refresh && !first => control.refresh(),
-                Some(_) => {}
+        let mut just_loaded = false;
+        if active {
+            inactive_since = None;
+            if shutdown && !loaded {
+                control.set_loaded(true);
+                loaded = true;
+                just_loaded = true;
             }
-            last = since;
-            first = false;
+        } else if shutdown && loaded {
+            let started = *inactive_since.get_or_insert(now);
+            if now.saturating_duration_since(started) >= grace {
+                control.set_loaded(false);
+                loaded = false;
+            }
         }
-        thread::sleep(Duration::from_millis(20));
+        if refresh && !first && !just_loaded && since.is_some() && since != last_on_air {
+            control.refresh();
+        }
+        last_on_air = since;
+        first = false;
+        let wait = if shutdown
+            && loaded
+            && let Some(started) = inactive_since
+        {
+            grace
+                .saturating_sub(now.saturating_duration_since(started))
+                .min(Duration::from_millis(20))
+        } else {
+            Duration::from_millis(20)
+        };
+        timeline.wait_air_change(seq, wait, stop);
     }
 }
 
@@ -1757,21 +1934,30 @@ fn text_data<P: Platform>(
 /// Video and audio files played on the timeline: each file starts where
 /// the one before ended (at the playback speed), the playlist repeating if
 /// it loops. Video and audio are read by separate generators on the same
-/// schedule, so they stay in step. Without `with_audio`, only the video.
+/// schedule, so they stay in step. A stinger sends sound straight to
+/// the program's transition track, never to a source audio feed.
 fn media<P: Platform>(
     platform: &P,
     id: &str,
     settings: &MediaSource,
     setup: &Setup,
     timeline: &Arc<Timeline>,
-    with_audio: bool,
+    stinger: Option<(MediaInfo, Arc<Mutex<StingerAudio>>)>,
 ) -> Result<Opened<P>> {
     let files: Vec<std::path::PathBuf> = settings.files.iter().map(|f| expand_home(f)).collect();
     // Every file is checked now, so a missing one fails before recording.
-    let infos: Vec<MediaInfo> = files
-        .iter()
-        .map(|file| platform.media_info(file))
-        .collect::<Result<_>>()?;
+    // Reuse the stinger probe that supplies the switch duration and
+    // decides whether the program writer needs an audio track.
+    let (infos, stinger) = match stinger {
+        Some((info, sound)) => (vec![info], Some(sound)),
+        None => (
+            files
+                .iter()
+                .map(|file| platform.media_info(file))
+                .collect::<Result<_>>()?,
+            None,
+        ),
+    };
     let speed = f64::from(settings.speed);
     let has_video = infos.iter().any(|info| info.video.is_some());
     // Sound alone is on air while a scene on air has an item for it, as in
@@ -1787,6 +1973,7 @@ fn media<P: Platform>(
         speed,
         repeat: settings.repeat,
         restart: settings.restart_on_activate && (has_video || in_a_scene),
+        stinger,
     };
     let mut generators = Vec::new();
 
@@ -1916,7 +2103,57 @@ fn media<P: Platform>(
         }
     };
 
-    let audio = if with_audio && infos.iter().any(|info| info.audio) {
+    let audio = if !infos.iter().any(|info| info.audio) {
+        None
+    } else if let Some(sound) = playlist.stinger.clone() {
+        let mut clock = timeline
+            .clocks
+            .start(format!("source:{id}:audio"), Duration::from_millis(10));
+        let platform = platform.clone();
+        let timeline = timeline.clone();
+        generators.push(Generator::spawn(move |stop| {
+            playlist.run(
+                &platform,
+                &timeline,
+                MediaPart::Audio,
+                stop,
+                &|err| {
+                    isocast_diagnostics::diagnostic!("warn"; "could not play {} audio: {err:#}", playlist.id);
+                },
+                |reader, began, on| {
+                    while !stop.load(Ordering::SeqCst) && on() {
+                        let Some((samples, at)) = reader.next_audio()? else {
+                            break;
+                        };
+                        if at >= playlist.files[0].1.duration {
+                            break;
+                        }
+                        // A reader can return a large PCM buffer. Queue it in
+                        // short blocks, a little ahead of presentation, so a
+                        // switch can cancel even a long silent lead-in.
+                        for (i, chunk) in samples.chunks(2 * AUDIO_CHUNK as usize).enumerate() {
+                            let pts = (began + at).add_ticks(i as u64 * AUDIO_CHUNK, SAMPLE_RATE);
+                            loop {
+                                if stop.load(Ordering::SeqCst) || !on() {
+                                    return Ok(false);
+                                }
+                                let now = platform.now();
+                                if pts <= now + Duration::from_millis(40) {
+                                    break;
+                                }
+                                clock.sleep_until(&platform, now + Duration::from_millis(10));
+                            }
+                            if !sound.lock().push(&playlist.id, began, pts, chunk) {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    Ok(true)
+                },
+            );
+        }));
+        None
+    } else {
         let mut clock = timeline
             .clocks
             .start(format!("source:{id}:audio"), Duration::from_millis(10));
@@ -1970,8 +2207,6 @@ fn media<P: Platform>(
             chunks,
             channels: 2,
         })
-    } else {
-        None
     };
 
     Ok(Opened {
@@ -1983,16 +2218,21 @@ fn media<P: Platform>(
     })
 }
 
-/// Open a stinger's video `file`, as source `id`: a media source that
-/// plays from its start each time `id` comes on air (when a stinger
-/// begins), video only. Returns it and how long the video lasts.
+pub(crate) struct Stinger<P: Platform> {
+    pub(crate) opened: Opened<P>,
+    pub(crate) duration: Duration,
+    pub(crate) audio: bool,
+}
+
+/// Cue the picture and optional sound of a non-looping transition.
 pub(crate) fn stinger<P: Platform>(
     platform: &P,
     setup: &Setup,
     id: &str,
     file: &str,
     timeline: &Arc<Timeline>,
-) -> Result<(Opened<P>, Duration)> {
+    sound: &Arc<Mutex<StingerAudio>>,
+) -> Result<Stinger<P>> {
     let kind = SourceKind::Media(MediaSource {
         files: vec![file.to_string()],
         repeat: false,
@@ -2013,11 +2253,12 @@ pub(crate) fn stinger<P: Platform>(
         permission,
         device: false,
     };
+    let sound = sound.clone();
     bounded_open(
         format!("stinger {id:?} {file:?}"),
         help,
         timeout,
-        move || stinger_native(&platform, &setup, &id, &file, &timeline),
+        move || stinger_native(&platform, &setup, &id, &file, &timeline, sound),
     )
 }
 
@@ -2027,7 +2268,8 @@ fn stinger_native<P: Platform>(
     id: &str,
     file: &str,
     timeline: &Arc<Timeline>,
-) -> Result<(Opened<P>, Duration)> {
+    sound: Arc<Mutex<StingerAudio>>,
+) -> Result<Stinger<P>> {
     let info = platform.media_info(&expand_home(file))?;
     if info.video.is_none() {
         bail!("{file} has no video");
@@ -2038,8 +2280,19 @@ fn stinger_native<P: Platform>(
         speed: 1.0,
         restart_on_activate: true,
     };
-    let opened = media(platform, id, &settings, setup, timeline, false)?;
-    Ok((opened, info.duration))
+    let opened = media(
+        platform,
+        id,
+        &settings,
+        setup,
+        timeline,
+        Some((info, sound)),
+    )?;
+    Ok(Stinger {
+        opened,
+        duration: info.duration,
+        audio: info.audio,
+    })
 }
 
 /// A media source's files and how they play.
@@ -2052,6 +2305,7 @@ struct Playlist {
     repeat: bool,
     /// Play from the start each time it comes on air, and only then.
     restart: bool,
+    stinger: Option<Arc<Mutex<StingerAudio>>>,
 }
 
 impl Playlist {
@@ -2083,19 +2337,29 @@ impl Playlist {
         }
         let mut played = None;
         let mut cued = None;
+        let activation = || {
+            // Stinger pictures are cued a frame early (and shared across
+            // canvases). Sound starts at the switch itself, just as the
+            // compositor maps the first picture to the switch time.
+            if part == MediaPart::Audio
+                && let Some(sound) = &self.stinger
+            {
+                return sound.lock().since(&self.id);
+            }
+            timeline.on_air_since(&self.id)
+        };
         while !stop.load(Ordering::SeqCst) {
             if cued.is_none() {
                 cued = self.cue(platform, part);
             }
-            // Both parts see the same moment, so they restart in step.
-            let since = timeline.on_air_since(&self.id);
+            let since = activation();
             if since.is_none() || since == played {
                 thread::sleep(Duration::from_millis(5));
                 continue;
             }
             played = since;
             let since = since.expect("checked");
-            let on = || timeline.on_air_since(&self.id) == Some(since);
+            let on = || activation() == Some(since);
             let played = self.play(platform, since, part, stop, cued.take(), |reader, base| {
                 read(reader, base, &on)
             });
@@ -2242,5 +2506,217 @@ fn sleep_until<P: Platform>(
             return true;
         }
         clock.sleep_until(platform, at.min(now + Duration::from_millis(20)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isocast_protocol::CanvasId;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Action {
+        Loaded(bool),
+        Refresh,
+    }
+
+    #[derive(Default)]
+    struct SpyBrowser {
+        actions: Mutex<Vec<Action>>,
+        changed: Condvar,
+    }
+
+    impl SpyBrowser {
+        fn actions(&self) -> Vec<Action> {
+            self.actions.lock().clone()
+        }
+
+        fn wait_for_len(&self, want: usize, timeout: Duration) -> Vec<Action> {
+            let deadline = Instant::now() + timeout;
+            let mut guard = self.actions.lock();
+            while guard.len() < want {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                self.changed.wait_for(&mut guard, left);
+            }
+            guard.clone()
+        }
+    }
+
+    impl BrowserControl for SpyBrowser {
+        fn refresh(&self) {
+            self.actions.lock().push(Action::Refresh);
+            self.changed.notify_all();
+        }
+
+        fn set_loaded(&self, loaded: bool) {
+            self.actions.lock().push(Action::Loaded(loaded));
+            self.changed.notify_all();
+        }
+    }
+
+    fn started_timeline() -> Arc<Timeline> {
+        let timeline = Arc::new(Timeline::default());
+        timeline.set_start(Time::from_nanos(0));
+        timeline.track_on_air();
+        timeline.set_on_air(CanvasId::Main, ["other"], Time::from_nanos(1));
+        timeline
+    }
+
+    #[test]
+    fn browser_stays_active_when_shown_only_in_non_program_consumers() {
+        let timeline = started_timeline();
+        let spy = Arc::new(SpyBrowser::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let grace = Duration::from_millis(40);
+
+        // Shown ONLY in preview (never on main program).
+        timeline.set_consumer(ActiveConsumer::Preview(CanvasId::Main), ["web"]);
+        let handle = {
+            let (timeline, spy, stop) = (timeline.clone(), spy.clone(), stop.clone());
+            thread::spawn(move || {
+                follow_air_with_grace("web", &timeline, &*spy, true, false, grace, &stop);
+            })
+        };
+
+        thread::sleep(Duration::from_millis(90));
+        assert!(
+            spy.actions().is_empty(),
+            "preview must keep browser active: {:?}",
+            spy.actions()
+        );
+
+        // Hand off from preview -> vertical canvas program.
+        timeline.set_on_air(CanvasId::Vertical, ["web"], Time::from_nanos(2));
+        timeline.clear_consumer(ActiveConsumer::Preview(CanvasId::Main));
+        thread::sleep(Duration::from_millis(90));
+        assert!(
+            spy.actions().is_empty(),
+            "vertical canvas must keep browser active: {:?}",
+            spy.actions()
+        );
+
+        // Hand off from vertical -> multiview / scene projector (SceneFeeds).
+        timeline.set_consumer(ActiveConsumer::SceneFeeds(CanvasId::Main), ["web"]);
+        timeline.set_on_air(CanvasId::Vertical, std::iter::empty(), Time::from_nanos(3));
+        thread::sleep(Duration::from_millis(90));
+        assert!(
+            spy.actions().is_empty(),
+            "scene feeds must keep browser active: {:?}",
+            spy.actions()
+        );
+
+        // Hand off from scene feeds -> direct source projector lease.
+        let now = Instant::now();
+        timeline.want_source_until("web", now, now + Duration::from_secs(2));
+        timeline.clear_consumer(ActiveConsumer::SceneFeeds(CanvasId::Main));
+        thread::sleep(Duration::from_millis(90));
+        assert!(
+            spy.actions().is_empty(),
+            "direct source projector lease must keep browser active: {:?}",
+            spy.actions()
+        );
+
+        // Hand off -> active ISO-only recording target (not in any scene).
+        timeline.set_consumer(ActiveConsumer::IsoRecording, ["web"]);
+        let expired = Instant::now();
+        timeline.leased_sources.lock().clear();
+        assert!(timeline.is_source_active_at("web", expired));
+        thread::sleep(Duration::from_millis(90));
+        assert!(
+            spy.actions().is_empty(),
+            "ISO recording must keep browser active: {:?}",
+            spy.actions()
+        );
+
+        // Hand off -> virtual camera scene target.
+        timeline.set_consumer(ActiveConsumer::VirtualCameraScene, ["web"]);
+        timeline.clear_consumer(ActiveConsumer::IsoRecording);
+        thread::sleep(Duration::from_millis(90));
+        assert!(
+            spy.actions().is_empty(),
+            "virtual camera scene must keep browser active: {:?}",
+            spy.actions()
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn browser_unloads_after_grace_and_wakes_immediately_when_shown_again() {
+        let timeline = started_timeline();
+        let spy = Arc::new(SpyBrowser::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        // Keep a wide margin between the brief flip and grace so shared CI VM
+        // scheduling stalls (easily >80 ms) cannot turn a short flip into an unload.
+        let grace = Duration::from_millis(400);
+
+        timeline.set_on_air(CanvasId::Main, ["web"], Time::from_nanos(10));
+        let handle = {
+            let (timeline, spy, stop) = (timeline.clone(), spy.clone(), stop.clone());
+            thread::spawn(move || {
+                follow_air_with_grace("web", &timeline, &*spy, true, false, grace, &stop);
+            })
+        };
+
+        // Brief scene flip shorter than grace must not unload.
+        timeline.set_on_air(CanvasId::Main, ["other"], Time::from_nanos(20));
+        thread::sleep(Duration::from_millis(25));
+        timeline.set_on_air(CanvasId::Main, ["web"], Time::from_nanos(30));
+        thread::sleep(Duration::from_millis(450));
+        assert!(
+            spy.actions().is_empty(),
+            "brief flip within grace must not unload: {:?}",
+            spy.actions()
+        );
+
+        // Inactive across ALL consumers longer than grace -> transitions to hidden.
+        timeline.set_on_air(CanvasId::Main, ["other"], Time::from_nanos(40));
+        let actions = spy.wait_for_len(1, Duration::from_secs(2));
+        assert_eq!(actions, vec![Action::Loaded(false)]);
+
+        // Becoming active again (e.g. via preview) wakes immediately.
+        let wake_started = Instant::now();
+        timeline.set_consumer(ActiveConsumer::Preview(CanvasId::Main), ["web"]);
+        let actions = spy.wait_for_len(2, Duration::from_secs(2));
+        let wake_latency = wake_started.elapsed();
+        assert_eq!(actions, vec![Action::Loaded(false), Action::Loaded(true)]);
+        assert!(
+            wake_latency < Duration::from_millis(500),
+            "expected immediate wake, took {wake_latency:?}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn browser_without_shutdown_preserves_loaded_state_while_hidden() {
+        let timeline = started_timeline();
+        let spy = Arc::new(SpyBrowser::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let grace = Duration::from_millis(30);
+
+        let handle = {
+            let (timeline, spy, stop) = (timeline.clone(), spy.clone(), stop.clone());
+            thread::spawn(move || {
+                follow_air_with_grace("web", &timeline, &*spy, false, true, grace, &stop);
+            })
+        };
+
+        // Hidden for well beyond grace: must never call set_loaded(false).
+        thread::sleep(Duration::from_millis(100));
+        assert!(spy.actions().is_empty());
+
+        // Returning to program with refresh_when_shown triggers refresh only.
+        timeline.set_on_air(CanvasId::Main, ["web"], Time::from_nanos(50));
+        let actions = spy.wait_for_len(1, Duration::from_secs(1));
+        assert_eq!(actions, vec![Action::Refresh]);
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
     }
 }

@@ -194,7 +194,7 @@ impl Layouter {
             let index = self.nodes.len();
             // Its place, filled in once its children are made.
             self.nodes.push(TaffyNode::new(0));
-            let leaf = match (&item.source, &item.scene, &item.content) {
+            let leaf = match (item.video_source(), &item.scene, &item.content) {
                 (Some(source), ..) => Some(Leaf::Picture(Picture {
                     natural: sizes.source(source).map(|(w, h)| (w as f32, h as f32)),
                 })),
@@ -349,7 +349,7 @@ pub fn follow_source_sizes(
                 && before.is_none()
                 && item.fit.is_legacy()
                 && item.layout.is_none()
-                && (item.source.is_some() || item.scene.is_some())
+                && (item.video_source().is_some() || item.scene.is_some())
             {
                 item.fit = Fit::None;
             }
@@ -590,7 +590,7 @@ fn item_style(item: &SceneItem, picture: Option<Picture>, children: bool) -> Sty
             }
         }
     }
-    if !item.visible {
+    if !item.visible || (item.rect.is_none() && item.layout.is_none()) {
         style.display = taffy::Display::None;
     }
     style

@@ -244,7 +244,7 @@ def ci_state(runs, plan=None):
 def area_from_paths(paths):
     found = set()
     for p in paths:
-        if p.startswith(("crates/isocast-ui", "crates/isocast-app")):
+        if p.startswith(("crates/isocast-rune/", "crates/isocast-ui", "crates/isocast-app")):
             found.add("ui")
         elif p.startswith(("crates/isocast-plugin", "examples/plugins")):
             found.add("plugins")

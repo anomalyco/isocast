@@ -127,8 +127,9 @@ impl AudioChain {
 
     /// Take a new list of filters. Filters that stay (same key and kind)
     /// keep their state, so changing a setting doesn't click; a filter
-    /// switched back on starts afresh.
-    pub(crate) fn update(&mut self, filters: &[AudioFilter]) {
+    /// switched back on starts afresh. A new isolated effect needs its
+    /// delay line primed even if it replaces one with the same latency.
+    pub(crate) fn update(&mut self, filters: &[AudioFilter]) -> bool {
         let mut old = std::mem::take(&mut self.links);
         for (index, filter) in filters.iter().enumerate() {
             let (key, kind) = (filter.key(), filter.kind.label());
@@ -137,13 +138,14 @@ impl AudioChain {
                 .position(|link| link.key == key && link.kind == kind)
                 .map(|i| old.remove(i));
             let processor = match kept {
+                // An off plugin must release its worker, even when the
+                // filter stays in the chain.
+                _ if !filter.enabled && matches!(filter.kind, AudioFilterKind::Plugin(_)) => {
+                    Processor::Gain(1.0)
+                }
                 Some(mut link) if link.enabled || !filter.enabled => {
                     link.processor.set(&filter.kind);
                     link.processor
-                }
-                // A plugin's filter that is off makes no instance until on.
-                _ if !filter.enabled && matches!(filter.kind, AudioFilterKind::Plugin(_)) => {
-                    Processor::Gain(1.0)
                 }
                 _ => Processor::new(&filter.kind, self.channels, &self.place, index),
             };
@@ -154,6 +156,9 @@ impl AudioChain {
                 processor,
             });
         }
+        self.enabled().any(
+            |link| matches!(&link.processor, Processor::Plugin(plugin) if plugin.needs_lookahead()),
+        )
     }
 
     /// The sound starts afresh after a gap: plugin filters forget what
@@ -247,7 +252,7 @@ enum Processor {
     Dynamics(Dynamics),
     Limiter(Limiter),
     Equalizer(Equalizer),
-    /// A plugin's filter: a WebAssembly component's instance.
+    /// A plugin's filter: a WebAssembly component or isolated effect.
     Plugin(Box<PluginFilter>),
 }
 

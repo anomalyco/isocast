@@ -12,7 +12,7 @@
 
 ## Screenshots
 
-<!-- Required for any change to the app's interface (crates/isocast-ui, crates/isocast-app/ui): before and after, from scripts/ui-screenshots.sh. Drag the PNGs in here. CI fails a UI pull request without an image. -->
+<!-- Required for any change to the app's interface, including Rune: drag before and after PNGs here. See CONTRIBUTING.md, "Screenshots for UI changes". CI fails a UI pull request without an image. -->
 
 ## Checklist
 
