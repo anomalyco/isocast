@@ -298,6 +298,10 @@ fi
 case "$branch" in ci/?*) ;; *) echo "ci: refusing to push $branch" >&2; exit 1 ;; esac
 expected="$(git ls-remote --heads "$remote" "refs/heads/$branch" |
     awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }')"
+# Git timestamps have one-second resolution. A retry with identical inputs
+# must move the ref, or GitHub won't start replacement checks.
+attempt="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+trailers="$trailers"$'\n'"Isocast-Attempt: $attempt"
 snapshot="$(GIT_AUTHOR_NAME="$(g config user.name)" GIT_AUTHOR_EMAIL="$(g config user.email)" \
     GIT_COMMITTER_NAME="$(g config user.name)" GIT_COMMITTER_EMAIL="$(g config user.email)" \
     pg commit-tree "$tree" -p "$public_main" -m "CI candidate ($lane): $label" -m "$trailers")"

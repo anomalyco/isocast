@@ -16,10 +16,9 @@ Settings → Saved replies, or copy them from here.
 ## UI change without screenshots
 
 > Thanks! This changes the app's interface, so it needs before and after
-> screenshots in the description. `scripts/ui-screenshots.sh before/` on
-> main and `scripts/ui-screenshots.sh after/` on your branch make a
-> consistent set in about a minute. Drag the relevant ones in, and the
-> check re-runs when you edit the description.
+> screenshots in the description. See CONTRIBUTING.md, “Screenshots for UI
+> changes”, for the Rune and Slint commands. Drag the relevant images in
+> and the check re-runs when you edit the description.
 
 ## No evidence of verification
 

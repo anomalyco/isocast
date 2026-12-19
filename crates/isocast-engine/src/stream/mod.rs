@@ -256,8 +256,6 @@ struct Shared {
     tap_audio_dropped: AtomicU64,
     /// The encoder's acknowledged video bitrate, once the stream has left it.
     video_kbps: AtomicU32,
-    /// Frames the video encoder dropped.
-    encoder_dropped: AtomicU64,
     /// Video frames and bytes (protocol included) sent, over every
     /// connection.
     frames_sent: AtomicU64,
@@ -275,7 +273,7 @@ impl Shared {
     fn fail(&self, message: String) {
         self.stop.store(true, Ordering::SeqCst);
         // Only stream-private state is discarded; recording routes are separate.
-        *self.queue.lock() = SendQueue::default();
+        self.queue.lock().clear();
         *self.ended.lock() = Some(Ended::Failed(message.clone()));
         if let Some(socket) = self.socket.lock().as_ref() {
             let _ = socket.shutdown(std::net::Shutdown::Both);
@@ -328,10 +326,8 @@ impl Shared {
     fn set_state(&self, state: StreamState, error: Option<String>) {
         let status = {
             let mut status = self.status.lock();
-            if status.state == StreamState::Failed
-                && state == StreamState::Offline
-                && error.is_none()
-            {
+            // A late connect or stop must not undo a terminal failure.
+            if status.state == StreamState::Failed {
                 return;
             }
             if status.state == state && error.is_none() {
@@ -339,13 +335,17 @@ impl Shared {
             }
             // Counted up to the change (elapsed time stops once it ends).
             self.snapshot(&mut status);
-            status.state = state;
-            status.since = Some(now());
-            if error.is_some() {
-                status.last_error = error;
+            if status.state != state {
+                if status.state == StreamState::Reconnecting && state == StreamState::Live {
+                    status.reconnects += 1;
+                }
+                status.since = Some(now());
+                status.state = state;
             }
+            status.last_error = error;
             if state != StreamState::Live {
                 status.bitrate_warning = None;
+                status.congestion = 0.0;
                 status.video_kbps = 0.0;
                 status.audio_kbps = 0.0;
                 status.total_kbps = 0.0;
@@ -358,20 +358,26 @@ impl Shared {
     /// Bring the counters in `status` up to date.
     fn snapshot(&self, status: &mut StreamStatus) {
         let queue = self.queue.lock();
-        let dropped = queue.dropped_frames;
+        status.dropped_frames = queue.dropped_frames;
+        status.outage_frames = queue.outage_frames;
         let queue_audio = queue.audio_dropouts;
         drop(queue);
         status.audio_dropouts = queue_audio + self.tap_audio_dropped();
-        // Frames that never reached the encoder (its queue from the program
-        // was full, or the program missed them) are counted from the gaps
-        // between the frames it got, in `dropped`.
-        status.dropped_frames = dropped + self.encoder_dropped.load(Ordering::Relaxed);
         status.frames_sent = self.frames_sent.load(Ordering::Relaxed);
         status.bytes_sent = self.bytes_sent.load(Ordering::Relaxed);
         status.target_video_kbps = self.video_kbps();
-        if status.is_active() {
-            status.elapsed_seconds = self.started.elapsed().as_secs_f64();
-        }
+        update_elapsed(status, self.started.elapsed().as_secs_f64());
+    }
+}
+
+/// State changes commit a snapshot, while status polls update a copy. Only
+/// charge time since that snapshot, even across repeated failed attempts.
+fn update_elapsed(status: &mut StreamStatus, seconds: f64) {
+    if status.state == StreamState::Reconnecting {
+        status.outage_seconds += seconds - status.elapsed_seconds;
+    }
+    if status.is_active() {
+        status.elapsed_seconds = seconds;
     }
 }
 
@@ -504,7 +510,6 @@ pub fn start_canvas<P: Platform>(
         subscription: Mutex::new(None),
         tap_audio_dropped: AtomicU64::new(0),
         video_kbps: AtomicU32::new(settings.video_bitrate_kbps),
-        encoder_dropped: AtomicU64::new(0),
         frames_sent: AtomicU64::new(0),
         bytes_sent: AtomicU64::new(0),
         ended: Mutex::new(None),
@@ -559,7 +564,7 @@ impl Sink for Shared {
     }
 
     fn encoder_dropped(&self, frames: u64) {
-        self.encoder_dropped.fetch_add(frames, Ordering::Relaxed);
+        self.queue.lock().dropped(frames);
     }
 
     fn keyframe_requested(&self, at: Time) {
@@ -572,7 +577,7 @@ impl Sink for Shared {
         }
         let mut queue = self.queue.lock();
         for media in ready {
-            queue.push(media.clone());
+            queue.push(media);
         }
         drop(queue);
         self.queued.notify_all();
@@ -731,8 +736,8 @@ fn send(shared: &Shared, spec: &StreamSpec, server: &ServerUrl, key: &str) {
             .with_context(|| format!("could not stream to {server}"));
         let error = match result {
             Ok(mut connection) => {
-                if was_live {
-                    shared.status.lock().reconnects += 1;
+                if shared.stopping() || program_ended(shared) {
+                    break Ok(());
                 }
                 was_live = true;
                 shared.queue.lock().restart();
@@ -779,6 +784,7 @@ fn send(shared: &Shared, spec: &StreamSpec, server: &ServerUrl, key: &str) {
         if !was_live {
             break Err(error);
         }
+        shared.queue.lock().disconnect();
         if !reconnect.enabled || reconnect.max_retries == 0 {
             break Err(format!(
                 "{error}; not reconnecting (stream.reconnect is off)"
@@ -801,8 +807,6 @@ fn send(shared: &Shared, spec: &StreamSpec, server: &ServerUrl, key: &str) {
         shared.set_state(StreamState::Reconnecting, Some(error));
         let resume = Instant::now() + Duration::from_secs(reconnect.delay_seconds.into());
         while Instant::now() < resume && !shared.stopping() && !program_ended(shared) {
-            // Keep the queue from holding stale media meanwhile.
-            shared.queue.lock().restart();
             thread::sleep(Duration::from_millis(50));
         }
         if program_ended(shared) {
@@ -878,19 +882,29 @@ fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec
             let timestamp = (ms / 1_000_000) as u32;
             match media.kind {
                 Kind::Video { keyframe } => {
+                    // This frame has left the queue, but a failed header
+                    // or payload write means it never made it on air.
+                    let lost = |_: &anyhow::Error| {
+                        if !shared.stopping() {
+                            shared.queue.lock().outage_frames += 1;
+                        }
+                    };
                     if keyframe
                         && let Some(config) = &media.config
                         && sent_config
                             .as_ref()
                             .is_none_or(|old| !Arc::ptr_eq(old, config))
                     {
-                        connection.send_video(timestamp, &flv::avc_sequence_header(config))?;
+                        connection
+                            .send_video(timestamp, &flv::avc_sequence_header(config))
+                            .inspect_err(lost)?;
                         sent_config = Some(config.clone());
                     }
                     // Nothing decodes before the configuration.
                     if sent_config.is_some() {
                         connection
-                            .send_video(timestamp, &flv::avc_frame(keyframe, 0, &media.data))?;
+                            .send_video(timestamp, &flv::avc_frame(keyframe, 0, &media.data))
+                            .inspect_err(lost)?;
                         rate.video += media.data.len() as u64;
                         shared.frames_sent.fetch_add(1, Ordering::Relaxed);
                     }
@@ -952,6 +966,9 @@ impl Rate {
         let congestion = shared.queue.lock().take_peak();
         let target = shared.video_kbps();
         let mut status = shared.status.lock();
+        if status.state != StreamState::Live {
+            return;
+        }
         // Overshoot is measured against what the encoder was told.
         status.target_video_kbps = target;
         status.video_kbps = kbps(self.video);
@@ -1005,6 +1022,29 @@ mod tests {
             data: Vec::new(),
             config: None,
         }
+    }
+
+    #[test]
+    fn outage_time_accumulates_across_attempts_and_freezes_on_stop() {
+        let mut status: StreamStatus = serde_json::from_value(serde_json::json!({
+            "state": "connecting", "service": "twitch", "server": "", "key_set": true
+        }))
+        .unwrap();
+        update_elapsed(&mut status, 2.0);
+        status.state = StreamState::Live;
+        update_elapsed(&mut status, 10.0);
+        status.state = StreamState::Reconnecting;
+        update_elapsed(&mut status, 12.0);
+        update_elapsed(&mut status, 15.0);
+        assert_eq!(status.outage_seconds, 5.0);
+        status.state = StreamState::Live;
+        update_elapsed(&mut status, 30.0);
+        status.state = StreamState::Reconnecting;
+        update_elapsed(&mut status, 31.5);
+        status.state = StreamState::Offline;
+        update_elapsed(&mut status, 80.0);
+        assert_eq!(status.elapsed_seconds, 31.5);
+        assert_eq!(status.outage_seconds, 6.5);
     }
 
     #[test]

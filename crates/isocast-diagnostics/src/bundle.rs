@@ -1076,6 +1076,49 @@ pub fn default_out() -> PathBuf {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn report_previews_share_unchanged_logs_and_release_them_when_idle() {
+        use crate::preview;
+        use isocast_protocol::diagnostics::ReportFileParams;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let save = |issue: &str| {
+            preview::save(BTreeMap::from([
+                ("ISSUE.md".into(), issue.into()),
+                ("logs/a.jsonl".into(), "a✓b".into()),
+            ]))
+            .unwrap()
+        };
+        let first = save("one");
+        let log = Arc::downgrade(&preview::snapshot(&first).unwrap()["logs/a.jsonl"]);
+        let second = save("two");
+        assert_eq!(log.strong_count(), 2);
+        assert_eq!(preview::contents(&first).unwrap()["ISSUE.md"], "one");
+        assert_eq!(preview::contents(&second).unwrap()["ISSUE.md"], "two");
+
+        let third = save("new");
+        assert!(
+            preview::contents(&first)
+                .unwrap_err()
+                .starts_with("params.preview_id:")
+        );
+        let page = preview::read(&ReportFileParams {
+            preview_id: second,
+            file: "logs/a.jsonl".into(),
+            offset: 1,
+            limit: Some(3),
+        })
+        .unwrap();
+        assert_eq!(page.content, "✓");
+        assert_eq!(page.next_offset, Some(4));
+
+        preview::expire(Instant::now() + Duration::from_secs(300));
+        assert!(log.upgrade().is_none());
+        assert!(preview::contents(&third).is_err());
+    }
+
+    #[test]
     fn locked_launch_names_match_only_our_processes() {
         let file = std::path::Path::new("20261101T035454.655409600Z-6700-isocast-ui.run");
         assert_eq!(

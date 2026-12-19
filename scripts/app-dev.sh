@@ -4,9 +4,7 @@
 # of isocastd, which keeps its own signed bundle (scripts/sign-dev.sh); the
 # app itself needs no camera or screen permissions.
 #
-# Since N.3 the app is the Slint one (isocast-ui). The retired web app
-# (isocast-app) still builds with ISOCAST_APP_TARGET=isocast-app until Ryan
-# has used the Slint app for the alpha week.
+# Set ISOCAST_APP_TARGET=isocast-rune to build the Rune desktop client.
 #
 # Usage: scripts/app-dev.sh [--release]
 # The bundle goes to $ISOCAST_APP, or ~/Applications/Isocast.app. Signs with
@@ -15,17 +13,17 @@
 # optimized app (pair it with `scripts/sign-dev.sh target/release/isocastd`).
 set -eu
 
-app_target="${ISOCAST_APP_TARGET:-isocast-ui}" # N.3: the Slint app; isocast-app is the web app.
+app_target="${ISOCAST_APP_TARGET:-isocast-ui}"
 
 cd "$(dirname "$0")/.."
 target="${CARGO_TARGET_DIR:-target}"
 app="${ISOCAST_APP:-$HOME/Applications/Isocast.app}"
 case "$app_target" in
-isocast-ui) plist=crates/isocast-ui/Info.plist executable=isocast-ui ;;
+isocast-ui|isocast-rune) plist=crates/isocast-ui/Info.plist executable=isocast-ui ;;
 # Not "Isocast" for the web app's binary on disk: on a case-insensitive
 # disk it would overwrite the CLI's `isocast`; inside the bundle it is.
 isocast-app) plist=crates/isocast-app/bundle/Info.plist executable=Isocast ;;
-*) echo "ISOCAST_APP_TARGET: choose isocast-ui or isocast-app, not $app_target" >&2; exit 2 ;;
+*) echo "ISOCAST_APP_TARGET: choose isocast-rune, isocast-ui or isocast-app, not $app_target" >&2; exit 2 ;;
 esac
 case "$app" in
 *.app) ;;

@@ -358,21 +358,19 @@ impl Session<'_> {
             // One read of the setup covers every setup_changed queued (a
             // canvas drag sends many a second): it reads the newest
             // setup, so the later ones would find nothing new (#74).
-            // A read that failed is tried again with the next one queued,
-            // or at the next pump.
+            // Leave a failed read for the next pump, not every notification
+            // in this one. A dropped watch gets its own resync below.
             let mut compared = false;
             for event in queued {
                 if matches!(event, Event::SetupChanged { .. }) {
                     if compared {
                         continue;
                     }
-                    out.extend(tracker.translate(&ctx, event));
-                    compared = !tracker.setup_stale();
-                    continue;
+                    compared = true;
                 }
                 out.extend(tracker.translate(&ctx, event));
             }
-            if !compared {
+            if !compared && !lost && tracker.setup_stale() {
                 out.extend(tracker.retry_setup(&ctx));
             }
         }
@@ -537,9 +535,10 @@ impl Session<'_> {
                     }
                 }
                 self.subscriptions = subscriptions(data)?.unwrap_or(sub::ALL);
-                self.identified = true;
-                self.tracker = Some(self.start_tracker()?);
+                // Queue changes made while the initial snapshot is read.
                 self.watch();
+                self.tracker = Some(self.start_tracker()?);
+                self.identified = true;
                 let (tx, rx) = mpsc::channel();
                 self.shared.custom.lock().push(tx);
                 self.custom = Some(rx);
@@ -580,20 +579,7 @@ impl Session<'_> {
                         "Your `requestType` is not a string.",
                     ));
                 };
-                // Sleep only works in a batch; OBS answers 206 elsewhere
-                // (and a sleep here would stall the session's events).
-                let mut result = if kind == "Sleep" {
-                    json!({
-                        "requestType": kind,
-                        "requestStatus": {
-                            "result": false,
-                            "code": code::UNSUPPORTED_REQUEST_BATCH_EXECUTION_TYPE,
-                            "comment": "Sleep only works in a request batch.",
-                        },
-                    })
-                } else {
-                    self.request(kind, data.get("requestData"))
-                };
+                let mut result = self.request(kind, data.get("requestData"), None);
                 result["requestId"] = id.clone();
                 Ok(vec![(op::REQUEST_RESPONSE, result)])
             }
@@ -654,22 +640,15 @@ impl Session<'_> {
                 // order, so in order is a valid one.
                 let mut results = Vec::new();
                 for request in requests {
+                    if self.shared.stop.load(Ordering::SeqCst) {
+                        return Err(closing(1001, "Isocast's obs-websocket server is stopping"));
+                    }
                     let kind = request
                         .get("requestType")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let mut data = request.get("requestData").cloned().unwrap_or(Value::Null);
-                    // Sleep in a frame batch counts frames; elsewhere ms.
-                    if kind == "Sleep" && execution != 1 {
-                        if let Some(obj) = data.as_object_mut() {
-                            obj.remove("sleepFrames");
-                        }
-                    } else if kind == "Sleep"
-                        && let Some(obj) = data.as_object_mut()
-                    {
-                        obj.remove("sleepMillis");
-                    }
-                    let mut result = self.request(kind, Some(&data));
+                    let mut result =
+                        self.request(kind, request.get("requestData"), Some(execution));
                     if let Some(id) = request.get("requestId") {
                         result["requestId"] = id.clone();
                     }
@@ -700,10 +679,14 @@ impl Session<'_> {
     }
 
     /// Run one request: its RequestResponse fields (without the id).
-    fn request(&mut self, kind: &str, data: Option<&Value>) -> Value {
+    fn request(&self, kind: &str, data: Option<&Value>, execution: Option<i64>) -> Value {
         let empty = json!({});
         let data = data.filter(|d| d.is_object()).unwrap_or(&empty);
-        let answer = requests::handle(&self.ctx(), kind, data);
+        let answer = if kind == "Sleep" {
+            requests::sleep(&self.ctx(), data, execution)
+        } else {
+            requests::handle(&self.ctx(), kind, data)
+        };
         let mut out = json!({ "requestType": kind });
         match answer {
             Ok(response) => {

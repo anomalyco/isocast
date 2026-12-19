@@ -71,6 +71,8 @@ mod quit;
 mod session;
 mod toasts;
 mod update;
+#[cfg(any(target_os = "macos", windows))]
+mod update_host;
 mod usage;
 mod video;
 mod window;

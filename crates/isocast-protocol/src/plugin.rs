@@ -28,8 +28,8 @@ pub const API_VERSIONS: &[u32] = &[1];
 /// Unix socket paths are short.
 pub const MAX_ID: usize = 40;
 
-/// Methods a plugin can't be granted: with them it could get more than it
-/// was granted itself ([`ungrantable_reason`]).
+/// Methods reserved for the user or able to bypass a plugin's own grant
+/// ([`ungrantable_reason`]).
 pub const UNGRANTABLE: &[&str] = &[
     "remote_enable",
     "remote_disable",
@@ -38,6 +38,7 @@ pub const UNGRANTABLE: &[&str] = &[
     "remote_revoke",
     "plugin_add",
     "plugin_set_enabled",
+    "virtual_camera_install",
     "websocket_enable",
     "websocket_disable",
 ];
@@ -49,6 +50,9 @@ pub fn ungrantable_reason(method: &str) -> Option<&'static str> {
         | "remote_revoke" => Some("remote trust and listener settings belong to the local user"),
         "plugin_add" | "plugin_set_enabled" => {
             Some("it could install or enable plugins with more than it was granted itself")
+        }
+        "virtual_camera_install" => {
+            Some("registering a camera in other apps is a local user action")
         }
         // The obs-websocket server answers its clients with every method,
         // outside any plugin's grant (#103).
@@ -97,7 +101,7 @@ pub struct Manifest {
     /// Scene transitions (WGSL shaders).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transitions: Vec<ShaderSpec>,
-    /// Audio filters (WebAssembly components).
+    /// Audio filters (WebAssembly, or one explicitly granted native effect).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_filters: Vec<AudioFilterSpec>,
     /// Sources (WebAssembly components).
@@ -140,6 +144,10 @@ pub struct Permissions {
     /// exists). Without it a process plugin can't read recordings at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recordings: Option<RecordingsAccess>,
+    /// SHA-256 of a single native VST2 effect (effect.so). The engine
+    /// operator must independently approve this digest on the local host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vst2_sha256: Option<String>,
 }
 
 /// Access to the recordings folders, granted with `permissions.recordings`.
@@ -166,7 +174,9 @@ impl RecordingsAccess {
 
 impl Permissions {
     pub fn is_empty(&self) -> bool {
-        self.lists().iter().all(|(_, list)| list.is_empty()) && self.recordings.is_none()
+        self.lists().iter().all(|(_, list)| list.is_empty())
+            && self.recordings.is_none()
+            && self.vst2_sha256.is_none()
     }
 
     /// Each list by its field name.
@@ -195,6 +205,7 @@ impl Permissions {
             methods: tidy(&self.methods),
             files: tidy(&self.files),
             recordings: self.recordings,
+            vst2_sha256: self.vst2_sha256.clone(),
         }
     }
 
@@ -221,6 +232,10 @@ impl Permissions {
             recordings: self
                 .recordings
                 .filter(|asked| granted.recordings < Some(*asked)),
+            vst2_sha256: self
+                .vst2_sha256
+                .clone()
+                .filter(|_| self.vst2_sha256 != granted.vst2_sha256),
         }
         .normalized()
     }
@@ -244,6 +259,11 @@ impl Permissions {
                     .into(),
             ),
             None => {}
+        }
+        if let Some(digest) = &self.vst2_sha256 {
+            lines.push(format!(
+                "native VST2 code: effect.so (SHA-256 {digest}), in the isolated Linux helper"
+            ));
         }
         if lines.is_empty() {
             vec!["nothing (no methods, network, data, files or recordings)".into()]
@@ -363,12 +383,12 @@ pub struct ShaderSpec {
     pub params: BTreeMap<String, Param>,
 }
 
-/// An audio filter written as a WebAssembly component.
+/// An audio filter provided by an installed plugin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AudioFilterSpec {
     pub id: String,
-    /// The .wasm component, inside the plugin's folder.
+    /// The .wasm component, or effect.so with permissions.vst2_sha256.
     pub component: String,
     /// It takes a second source's audio as a sidechain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -592,6 +612,11 @@ pub fn check_kinds(
                      sound passes through)",
                     used.kind
                 ));
+            } else if filter.enabled && found.manifest.permissions.vst2_sha256.is_some() {
+                notes.push(format!(
+                    "{path}: {:?} uses the isolated VST2 helper in the program mix only; filtered ISO recordings bypass it",
+                    used.kind
+                ));
             }
         }
     }
@@ -688,6 +713,30 @@ impl Manifest {
             );
         }
         check_permissions(&self.permissions, &mut add);
+        if let Some(digest) = &self.permissions.vst2_sha256 {
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                add(
+                    "permissions.vst2_sha256".into(),
+                    "give the SHA-256 of effect.so as 64 lowercase hex digits".into(),
+                );
+            }
+            if self.process.is_some()
+                || self.kinds().len() != 1
+                || !matches!(self.audio_filters.as_slice(), [spec] if spec.component == "effect.so" && !spec.sidechain && spec.params.is_empty())
+                || self.permissions.recordings.is_some()
+                || self
+                    .permissions
+                    .lists()
+                    .iter()
+                    .any(|(_, list)| !list.is_empty())
+            {
+                add("permissions.vst2_sha256".into(), "a VST2 plugin must provide only one [[audio_filters]] with component = \"effect.so\", no params, sidechain, process or other permissions".into());
+            }
+        }
         let files = |section: &str, file: &str, add: &mut dyn FnMut(String, String)| {
             if let Some(message) = file_problem(file, folder) {
                 add(section.into(), message);
@@ -1122,7 +1171,8 @@ pub struct PluginAddParams {
     /// The permissions granted, which must be exactly what the manifest
     /// asks for. Without it nothing is installed, and the error lists what
     /// the plugin asks for. An upgrade that asks for no more than was
-    /// granted before needs none.
+    /// granted before needs none, except when installing or replacing a
+    /// native VST2 effect, which always requires an explicit grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Permissions>,
     /// Install it even if the same or a newer version is installed.
@@ -1382,7 +1432,7 @@ autostart = true
         let text = FULL
             .replace(
                 "methods = []",
-                "methods = [\"get\", \"shutdwn\", \"plugin_add\"]",
+                "methods = [\"get\", \"shutdwn\", \"plugin_add\", \"virtual_camera_install\"]",
             )
             .replace("min = 1, max = 50", "min = 1, max = 5")
             .replace(
@@ -1402,6 +1452,12 @@ autostart = true
                 .iter()
                 .any(|m| m
                     .starts_with("permissions.methods[2]: a plugin can't be granted `plugin_add`")),
+            "{found:?}"
+        );
+        assert!(
+            found.iter().any(|m| m.starts_with(
+                "permissions.methods[3]: a plugin can't be granted `virtual_camera_install`"
+            )),
             "{found:?}"
         );
         assert!(
@@ -1456,6 +1512,41 @@ autostart = true
                 found.iter().any(|m| m.starts_with("process.command[0]: ")),
                 "{found:?}"
             );
+        }
+    }
+
+    #[test]
+    fn native_grants_pin_one_effect_and_cannot_be_reused_for_other_code() {
+        let manifest = format!(
+            r#"
+id = "room"
+name = "Room"
+version = "1.0.0"
+api = 1
+[permissions]
+vst2_sha256 = "{}"
+[[audio_filters]]
+id = "fx"
+component = "effect.so"
+"#,
+            "ab".repeat(32)
+        );
+        let granted = Manifest::parse(&manifest, None).unwrap().permissions;
+        assert!(!granted.is_empty());
+        assert!(granted.beyond(&granted).is_empty());
+        let changed = Permissions {
+            vst2_sha256: Some("cd".repeat(32)),
+            ..Default::default()
+        };
+        assert!(!changed.beyond(&granted).is_empty());
+        for bad in [
+            manifest.replace("effect.so", "/tmp/effect.so"),
+            manifest.replace(&"ab".repeat(32), "yes"),
+            format!("{manifest}\nsidechain = true"),
+            format!("{manifest}\nparams.path = {{ type = \"file\" }}"),
+            format!("{manifest}\n[process]\ncommand = [\"other\"]"),
+        ] {
+            assert!(Manifest::parse(&bad, None).is_err(), "{bad}");
         }
     }
 

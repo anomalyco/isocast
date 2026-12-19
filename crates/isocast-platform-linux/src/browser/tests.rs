@@ -709,6 +709,7 @@ fn doctor_explains_a_helper_without_its_sandbox_or_libraries() {
     };
     assert_eq!(sandbox_warning(output(0, "sandbox on\n", "")), None);
     let off = sandbox_warning(output(0, "sandbox off: namespaces are restricted\n", "")).unwrap();
+    assert!(off.detail.contains("require WebKit's sandbox"), "{off:?}");
     assert!(off.detail.contains("namespaces are restricted"), "{off:?}");
     assert!(off.fix.contains(".deb"), "{off:?}");
     let missing = sandbox_warning(output(
@@ -782,13 +783,16 @@ time.sleep(3600)
 }
 
 #[test]
-fn without_a_helper_browser_sources_say_they_need_gtk_4_10() {
+fn missing_helper_reports_the_expected_path_and_how_to_supply_it() {
     let warning = missing_helper(Path::new("/usr/bin/isocast-browser"));
     assert!(
         warning.detail.contains("/usr/bin/isocast-browser"),
         "{warning:?}"
     );
-    assert!(warning.detail.contains("GTK 4.10"), "{warning:?}");
-    assert!(warning.detail.contains("Debian 12"), "{warning:?}");
-    assert!(warning.fix.contains("Ubuntu 24.04"), "{warning:?}");
+    assert!(warning.detail.contains("is missing"), "{warning:?}");
+    assert!(warning.fix.contains("reinstall Isocast"), "{warning:?}");
+    assert!(
+        warning.fix.contains("ISOCAST_BROWSER_HELPER"),
+        "{warning:?}"
+    );
 }

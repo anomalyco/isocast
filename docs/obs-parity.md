@@ -7,7 +7,12 @@ public OBS knowledge base, not its source code) to Isocast and the plan
 task that brings it. Game Capture is Windows-only in OBS and has no Mac
 counterpart.
 
-Isocast runs on Apple silicon Macs only (aarch64-apple-darwin).
+The source table describes macOS on Apple silicon. Linux and Windows use
+their own capture backends. Browser sources use WebKit on macOS, WebView2
+on Windows and sandboxed WebKitGTK 6 on Linux. Virtual camera output
+requires the macOS extension, a writable v4l2loopback device on Linux,
+or the optional signed DirectShow component on Windows. The Windows
+publisher alone does not register a camera.
 
 ## Sources
 
@@ -43,12 +48,12 @@ Isocast runs on Apple silicon Macs only (aarch64-apple-darwin).
 | Aitum Stream Suite / OBS 31 extra canvases | `[[canvases]]` (up to 8) | done (G.12); OBS's own canvases aren't imported |
 | obs-websocket GetCanvasList; Vertical Canvas vendor requests | mapped in the plugin's shapes; per-canvas recording, pause, chapters and virtual camera answer `success: false` (one recording takes every canvas) | done (G.12) |
 
-## Effect filters (video), task 4.9 (`filters` on a source)
+## Effect filters (video), task 4.9
 
-Run on the GPU in each source's own filter chain, in order, before the
-scene draws it. ISO files keep the unfiltered picture unless
-`recording.iso.filtered` is set (done, 4.9f); the program and snapshots
-are filtered.
+Source `filters` run in order on the GPU before the scene draws the source.
+Scene `filters` apply to the composited picture, including when the scene
+appears in a parent. ISO files keep the unfiltered source picture unless
+`recording.iso.filtered` is set. Scene effects never become source filters.
 
 | OBS filter | Isocast filter `kind` |
 |---|---|
@@ -76,9 +81,10 @@ written from the plugin's public description, not its code. Importing an
 OBS collection maps Advanced Masks filters' alpha shape, source and
 gradient masks; positions are read against the masked source's size
 saved with the filter. Its menus are numbered as its interface lists
-them (the collections seen agree); polygon and star sizes, the gradient's
-width, source-mask thresholds and Scene View Transformation aren't read
-(a note says so). obs-websocket's filter requests (`GetSourceFilterList`,
+them. The importer keeps the star's point count and outer radius, gradient
+width and rotation, and supported source-mask multipliers and scaling.
+Check the import notes for polygon geometry, star inner radius, source-mask
+compression and manual placement. obs-websocket's filter requests (`GetSourceFilterList`,
 `GetSourceFilter`, `SetSourceFilterSettings`, `SetSourceFilterEnabled`,
 `CreateSourceFilter`, `RemoveSourceFilter`, `GetSourceFilterKindList`,
 `GetSourceFilterDefaultSettings`) use Isocast's own kinds and settings.
@@ -101,7 +107,7 @@ before the mix (done, 4.10a), and in ISO files only with
 | 3-Band Equalizer | `equalizer` (done, 4.10a) |
 | Invert Polarity | `invert_polarity` (done, 4.10a) |
 | Video Delay (Async) / sync offset | `audio.offset_ms` (done, 3.4) |
-| VST 2.x Plugin | Audio Unit plugins (the Mac equivalent), Later |
+| VST 2.x Plugin | Experimental Linux x86-64 and arm64 helper for approved stereo effects with no internal latency. OBS paths and preset state are never imported. |
 
 ## Transitions, task 4.11
 
@@ -113,7 +119,7 @@ before the mix (done, 4.10a), and in ISO files only with
 | Slide | `slide`  (done, 4.11a) |
 | Fade to Color | `fade_to_color`  (done, 4.11a) |
 | Luma Wipe | `luma_wipe`  (done, 4.11a) |
-| Stinger (incl. track matte) | `stinger` (done, 4.11b; side-by-side or stacked matte; no stinger audio yet) |
+| Stinger (incl. track matte) | `stinger` with side-by-side or stacked matte; sound follows the picture in recordings, streams and replays, never in raw ISOs |
 | Move (items matched between scenes) | `move`  (done, 4.11a) |
 | Per-scene transition override | `scenes[].transition`  (done, 4.11a) |
 
@@ -139,13 +145,21 @@ before the mix (done, 4.10a), and in ISO files only with
 | Meters | live status levels (3.4) |
 | Balance | `audio.balance` (−1 left … 1 right) and `[audio] pan_law` (`sine`, `square`, `linear`) (done, 4.13a) |
 | Audio monitoring | `audio.monitor` (`off`, `monitor_only`, `monitor_and_output`) and `[audio] monitoring_device` (done, 4.13b) |
-| Tracks | the program mix plus per-source ISO tracks (3.4) |
+| Tracks | A program mix per canvas and independent per-source ISO tracks |
+| Scene audio | Audio from visible items follows the scene, including nested scenes and groups. Global audio devices stay on. |
 
 ## Importing OBS scene collections (4.14)
 
 `isocast setup import-obs` (MCP `import_obs_collection`) converts a
 collection using the mappings on this page and lists anything without an
-Isocast equivalent with the reason.
+Isocast equivalent with the reason. The importer resolves supported profile
+and collection shortcuts against the new scene and source IDs. It retains
+named transitions in `transition_presets` and per-scene timing overrides.
+
+Use `GetVersion` to discover the requests this engine implements through
+obs-websocket. Input, scene, item and filter edits use the same setup
+validation as the CLI. Some requests and OBS-specific settings do not map
+to Isocast.
 
 ## Adding a source kind
 

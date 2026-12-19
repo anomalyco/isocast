@@ -33,7 +33,7 @@ mod platform;
 mod playback;
 mod route;
 mod system;
-mod virtual_camera;
+pub mod virtual_camera;
 mod writer;
 
 pub use aac::{AacFinish, AacPacket, AacStats, MfAacEncoder};

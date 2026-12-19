@@ -265,7 +265,17 @@ impl Session {
 
     /// The newest confirmed setup.
     pub fn confirmed_setup(&self) -> Option<Rc<Setup>> {
-        self.history.back().map(|(_, setup)| setup.clone())
+        self.setup_at(self.revision)
+    }
+
+    /// A frame in flight can predate both the latest edit and its acknowledgement.
+    /// Only draw handles using geometry from the setup that produced that frame.
+    pub fn setup_at(&self, revision: u64) -> Option<Rc<Setup>> {
+        self.history
+            .iter()
+            .rev()
+            .find(|(rev, _)| *rev == revision)
+            .map(|(_, setup)| setup.clone())
     }
 
     /// The scene whose items are edited: the one in preview in Studio
@@ -657,12 +667,17 @@ pub fn summarize(streams: &[StreamStatus]) -> Option<StreamStatus> {
             out.total_kbps = counted.iter().map(|s| s.total_kbps).sum();
             out.frames_sent = counted.iter().map(|s| s.frames_sent).sum();
             out.dropped_frames = counted.iter().map(|s| s.dropped_frames).sum();
+            out.outage_frames = counted.iter().map(|s| s.outage_frames).sum();
+            out.outage_seconds = counted.iter().map(|s| s.outage_seconds).sum();
             out.audio_dropouts = counted.iter().map(|s| s.audio_dropouts).sum();
             out.reconnects = counted.iter().map(|s| s.reconnects).sum();
             out.bytes_sent = counted.iter().map(|s| s.bytes_sent).sum();
             out.congestion = counted.iter().map(|s| s.congestion).fold(0.0, f64::max);
             out.key_set = all.iter().filter(|s| s.enabled).all(|s| s.key_set);
-            out.key_problem = all.iter().find_map(|s| s.key_problem.clone());
+            out.key_problem = all
+                .iter()
+                .filter(|s| s.enabled)
+                .find_map(|s| s.key_problem.clone());
             out.bitrate_warning = counted.iter().find_map(|s| s.bitrate_warning.clone());
             out.last_error = all
                 .iter()

@@ -6,11 +6,10 @@
 #
 #   packaging/deb/test-installed.sh SETUP_TOML DEB
 #
-# The Ubuntu 24.04 package has the browser helper: its AppArmor profile is
+# Both packages ship the browser helper. Ubuntu's AppArmor profile is
 # a conffile, AppArmor (where it runs) has it loaded after install and
 # after reinstalling the .deb over itself (the upgrade path of the
-# maintainer scripts), and it is unloaded and gone after purge. The Debian
-# 12 package has none (GTK 4.8; it needs 4.10), and doctor says so.
+# maintainer scripts), and it is unloaded and gone after purge.
 set -eu
 setup=${1:?usage: packaging/deb/test-installed.sh SETUP_TOML DEB}
 deb=${2:?usage: packaging/deb/test-installed.sh SETUP_TOML DEB}
@@ -23,16 +22,15 @@ apparmor() {
     $sudo test -r /sys/kernel/security/apparmor/profiles
 }
 loaded() { $sudo cat /sys/kernel/security/apparmor/profiles | grep -q '^isocast-browser '; }
-helper=
-[ -x /usr/bin/isocast-browser ] && helper=1
+profile=
 case $(dpkg-query -W -f='${Version}' isocast) in
-*~ubuntu*) [ -n "$helper" ] || { echo "the Ubuntu package has no /usr/bin/isocast-browser" >&2; exit 1; } ;;
-*~debian12) [ -z "$helper" ] || { echo "the Debian 12 package has isocast-browser (it needs GTK 4.10)" >&2; exit 1; } ;;
+*~ubuntu*) profile=1 ;;
+*~debian12) test ! -e /etc/apparmor.d/isocast-browser ;;
 esac
 
 step "installed files"
 dpkg -L isocast | grep -E '^/usr/(bin|share/(applications|icons|doc))/' | grep -v '/$' | sort
-for exe in isocast-media isocast isocastd isocast-ui isocast-openh264-install; do
+for exe in isocast-media isocast-vst2 isocast isocastd isocast-ui isocast-openh264-install; do
   command -v "$exe" >/dev/null || { echo "missing $exe on PATH" >&2; exit 1; }
 done
 # Only the per-user command's name may mention it (Cisco's licence is
@@ -42,13 +40,22 @@ if dpkg -L isocast | grep -i openh264 | grep -v -x /usr/bin/isocast-openh264-ins
   exit 1
 fi
 
-if [ -n "$helper" ]; then
+step "browser helper and private display"
+test -x /usr/bin/isocast-browser
+dpkg -L isocast | grep -Fx /usr/bin/isocast-browser
+command -v gtk4-broadwayd
+gtk4-broadwayd --help | grep -F -- --unixsocket
+# Resolve even lazy symbols against the distribution's installed libraries.
+sandbox=$(LD_BIND_NOW=1 /usr/bin/isocast-browser --sandbox-status)
+echo "$sandbox"
+if [ -n "$profile" ]; then
   step "browser helper's AppArmor profile"
   test -f /etc/apparmor.d/isocast-browser
   dpkg-query -W -f='${Conffiles}' isocast | grep -q /etc/apparmor.d/isocast-browser ||
     { echo "the profile isn't a conffile" >&2; exit 1; }
   if apparmor; then
     loaded || { echo "AppArmor hasn't loaded isocast-browser" >&2; exit 1; }
+    test "$sandbox" = "sandbox on"
     echo "AppArmor: isocast-browser loaded"
   else
     echo "AppArmor isn't running here: the profile is installed, not loaded"
@@ -58,7 +65,7 @@ fi
 step "upgrade path: the package installed over itself"
 $sudo dpkg -i "$deb" >/dev/null
 dpkg-query -W -f='${Status}\n' isocast
-if [ -n "$helper" ] && apparmor; then
+if [ -n "$profile" ] && apparmor; then
   loaded || { echo "AppArmor lost isocast-browser on reinstall" >&2; exit 1; }
   echo "AppArmor: isocast-browser still loaded"
 fi
@@ -69,39 +76,48 @@ doctor=$(isocast doctor 2>&1 || true)
 printf '%s\n' "$doctor"
 printf '%s\n' "$doctor" | grep -q 'codec: OpenH264' || { echo "doctor didn't report the missing OpenH264" >&2; exit 1; }
 printf '%s\n' "$doctor" | grep -q 'isocast-openh264-install' || { echo "doctor didn't name isocast-openh264-install" >&2; exit 1; }
-if [ -z "$helper" ]; then
-  printf '%s\n' "$doctor" | grep -q 'GTK 4.10' || { echo "doctor didn't say browser sources need GTK 4.10" >&2; exit 1; }
-fi
 
-step "isocast-openh264-install"
-isocast-openh264-install
-doctor=$(isocast doctor 2>&1 || true)
-printf '%s\n' "$doctor" | grep -F "Cisco's OpenH264 2.6.0 (" || { echo "doctor didn't select the installed Cisco binary" >&2; exit 1; }
-
-step "apply the test setup"
-isocast apply --revision 0 "$setup"
-
-step "app snapshot (offscreen, no display server)"
-# The app's own runtime libraries (Vulkan, Skia, fonts) from the
-# package's Depends alone.
-# Offscreen runs refuse the user's own engine (their states could start
-# recordings there): an isolated engine of its own, as the linux-app job.
-rm -rf /tmp/isocast-snapshot /tmp/isocast-ui.png
-mkdir -p /tmp/isocast-snapshot
+step "first run and per-user OpenH264 installation"
+# Offscreen runs refuse the regular engine. Start with a blank setup:
+# only an installed .deb puts the approved installer beside /usr/bin/isocastd.
 (
-  export ISOCAST_SOCKET=/tmp/isocast-snapshot/engine.sock ISOCAST_SETUP=/tmp/isocast-snapshot/setup.toml ISOCAST_CALIBRATION=off
+  work=$(mktemp -d)
+  export ISOCAST_SOCKET="$work/engine.sock" ISOCAST_SETUP="$work/setup.toml" ISOCAST_CALIBRATION=off
+  trap 'isocast engine shutdown >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+  if [ "${ISOCAST_APP_TARGET:-isocast-rune}" = isocast-rune ]; then
+    isocast-ui --tree "$work/before.json" --size 1280x800 --scale 1 --wait-ms 3000
+    grep -F 'Welcome to Isocast' "$work/before.json"
+    grep -F 'OpenH264 Video Codec provided by Cisco Systems, Inc.' "$work/before.json"
+    grep -F 'Download OpenH264' "$work/before.json"
+  fi
+
+  isocast-openh264-install
+  if [ "${ISOCAST_APP_TARGET:-isocast-rune}" = isocast-rune ]; then
+    isocast-ui --tree "$work/after.json" --size 1280x800 --scale 1 --wait-ms 3000
+    grep -F 'Welcome to Isocast' "$work/after.json"
+    if grep -Fq 'Download OpenH264' "$work/after.json"; then
+      echo "the wizard still offers a codec that is already installed" >&2
+      exit 1
+    fi
+  fi
+
+  step "app snapshot (offscreen, no display server)"
   isocast apply --revision 0 "$setup" >/dev/null
-  isocast-ui --snapshot /tmp/isocast-ui.png --size 640x400
-  isocast engine shutdown >/dev/null 2>&1 || true
-)
-python3 - <<'PY'
-import struct
-data = open("/tmp/isocast-ui.png", "rb").read()
+  isocast-ui --snapshot "$work/ui.png" --size 640x400 --scale 1
+  python3 - "$work/ui.png" <<'PY'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
 assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
 width, height = struct.unpack(">II", data[16:24])
 print(f"snapshot: {width}x{height}, {len(data)} bytes")
 assert (width, height) == (640, 400), (width, height)
 PY
+)
+doctor=$(isocast doctor 2>&1 || true)
+printf '%s\n' "$doctor" | grep -F "Cisco's OpenH264 2.6.0 (" || { echo "doctor didn't select the installed Cisco binary" >&2; exit 1; }
+
+step "apply the test setup"
+isocast apply --revision 0 "$setup"
 
 step "record 5 s of test sources"
 isocast start --seconds 5 --json >/tmp/isocast-start.json
@@ -138,7 +154,8 @@ fi
 test -f "$manifest" || { echo "purge removed the recording" >&2; exit 1; }
 test -d "${XDG_DATA_HOME:-$HOME/.local/share}/isocast" || { echo "purge removed the settings" >&2; exit 1; }
 ls "$HOME"/.local/lib/isocast/libopenh264-*.so >/dev/null || { echo "purge removed the user's OpenH264" >&2; exit 1; }
-if [ -n "$helper" ]; then
+test ! -e /usr/bin/isocast-browser || { echo "purge left isocast-browser" >&2; exit 1; }
+if [ -n "$profile" ]; then
   test ! -e /etc/apparmor.d/isocast-browser || { echo "purge left /etc/apparmor.d/isocast-browser" >&2; exit 1; }
   if apparmor && loaded; then
     echo "purge left isocast-browser loaded in AppArmor" >&2

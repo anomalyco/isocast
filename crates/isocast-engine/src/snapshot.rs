@@ -132,7 +132,12 @@ impl<P: Platform> Graphics<P> {
             scenes.into(),
             canvas,
             &mut ids,
-            Some((&scene.id, Affine::scale(scale), (width, height))),
+            // Filter a full canvas before scaling the final picture.
+            (!scene.filters.iter().any(|f| f.enabled)).then_some((
+                &scene.id,
+                Affine::scale(scale),
+                (width, height),
+            )),
             &setup.keyframes,
             &mut |item| contents.picture(item, data),
         ));
@@ -148,6 +153,7 @@ impl<P: Platform> Graphics<P> {
         // masks; scenes that mask are drawn from the pictures before them.
         self.filters.use_masks(false);
         self.filters.use_masks(true);
+        self.filters.adopt_scenes(&compiled.scenes, None);
         let ids: Vec<&str> = imported.iter().map(|(id, _)| *id).collect();
         let masking: Vec<&str> = ids
             .iter()
@@ -172,7 +178,14 @@ impl<P: Platform> Graphics<P> {
                 list.animate(at, start, start, start);
                 let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
                 list.upload(&mut encoder);
-                let canvas = list.encode_canvas(&self.gpu, &self.renderer, &mut encoder, at);
+                let canvas = list.encode_canvas(
+                    &self.gpu,
+                    &self.renderer,
+                    &mut encoder,
+                    at,
+                    &mut self.filters,
+                    now,
+                );
                 self.gpu.queue.submit([encoder.finish()]);
                 let key = MaskKey::Scene(scene.to_string());
                 self.filters.set_mask(
@@ -213,7 +226,8 @@ impl<P: Platform> Graphics<P> {
             &mut encoder,
             index,
             &view,
-            wgpu::Color::BLACK,
+            &mut self.filters,
+            now,
         );
         let png = read_png(&self.gpu, encoder, &target)?;
         Ok((png, width, height))

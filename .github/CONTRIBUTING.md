@@ -41,10 +41,9 @@ Every pull request fills in the template's **How it was verified** section
 with the commands you ran and what they printed. CI fails a pull request
 when that section is empty.
 
-- **UI changes** (`crates/isocast-ui`, `crates/isocast-app/ui`) need before
-  and after screenshots in the description. CI fails a UI pull request that
-  has no image. `scripts/ui-screenshots.sh` makes a consistent set in
-  about a minute (see below).
+- **UI changes** (Rune, Slint or the web app's UI) need before and after
+  screenshots in the description. CI fails a UI pull request that has no
+  image. See [Screenshots for UI changes](#screenshots-for-ui-changes).
 - **Recording and streaming changes** need the real `isocast` commands you
   ran and the `ffprobe` output of the files: codec, size, frame rate,
   duration, and audio and video in step.
@@ -104,6 +103,15 @@ scripts/third-party-notices.sh
 
 ## Screenshots for UI changes
 
+For Rune, build each revision as above and capture the same view on both.
+For example, change the output name to `after.png` on your branch:
+
+```sh
+ISOCAST_APP_TARGET=isocast-rune scripts/snapshot.sh --snapshot before.png --size 1440x900 --scale 2 --state studio
+```
+
+For Slint:
+
 ```sh
 scripts/ui-screenshots.sh before/    # on main
 scripts/ui-screenshots.sh after/     # on your branch
@@ -118,7 +126,7 @@ PNGs you need into the pull request.
 
 ## Visual checks
 
-Pull requests that touch the interface also get an automatic visual check.
+Pull requests that touch the Slint interface also get an automatic visual check.
 `.github/workflows/visual.yml` builds your branch and its merge base,
 draws every standard view at 1440x900 (2x), 1920x1080 (1x) and 900x600
 (2x) with `scripts/visual-shots.sh`, and compares them pixel by pixel. A

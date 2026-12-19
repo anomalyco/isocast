@@ -46,6 +46,32 @@ use isocast_protocol::plugin::{
 use isocast_protocol::{Issue, Setup};
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod vst2;
+
+// Independent of the grant in install.toml. Neither a local API caller
+// nor an imported setup can populate the daemon operator's allowlist.
+static APPROVED_VST2: OnceLock<Vec<String>> = OnceLock::new();
+
+fn check_native(manifest: &Manifest, linked: bool) -> Result<(), String> {
+    let Some(hash) = &manifest.permissions.vst2_sha256 else {
+        return Ok(());
+    };
+    if linked {
+        return Err("native VST2 effects must be installed as copies; omit --link".into());
+    }
+    if !APPROVED_VST2
+        .get()
+        .is_some_and(|approved| approved.contains(hash))
+    {
+        return Err("permissions.vst2_sha256: a VST2 effect also needs local approval. On Linux x86-64 or arm64, verify effect.so and start isocastd with its digest in ISOCAST_VST2_SHA256 (comma-separated SHA-256 list)".into());
+    }
+    Ok(())
+}
+
 /// How long reading a plugin's manifest may take: a folder macOS protects
 /// (Documents, Downloads, Desktop) waits for a permission prompt.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -554,10 +580,15 @@ fn not_permitted(message: impl Into<String>) -> RpcError {
 
 impl Registry {
     /// Load the installed plugins and start the processes that start on
-    /// their own. Nothing happens (no folder, no threads) without plugins.
+    /// their own. Only an explicit VST2 allowlist starts audio workers.
     pub fn start(&self, hooks: Hooks) {
         let shared = &self.0;
         let _ = shared.hooks.set(hooks);
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        vst2::start();
         let Ok(dirs) = std::fs::read_dir(&shared.folder) else {
             return;
         };
@@ -754,6 +785,7 @@ impl Registry {
             }
         };
         let granted = check_grant(&manifest, params.grant.as_ref(), old.as_ref().map(|o| &o.0))?;
+        check_native(&manifest, params.link).map_err(not_permitted)?;
         if let Some(process) = &manifest.process {
             find_program(&process.command[0], &source)
                 .map_err(|message| failed(format!("{MANIFEST}: process.command[0]: {message}")))?;
@@ -762,7 +794,7 @@ impl Registry {
         // Its WebAssembly components are compiled and checked against their
         // world first: one that can't run refuses the plugin, leaving any
         // installed version as it was.
-        if manifest.compatible() {
+        if manifest.compatible() && granted.vst2_sha256.is_none() {
             for (i, spec) in manifest.audio_filters.iter().enumerate() {
                 if let Err(err) = wasm::prepare(&audio_filter(&id, &dir, &source, spec, None)) {
                     // A plugin that wasn't installed leaves nothing behind.
@@ -792,6 +824,18 @@ impl Registry {
                 ))
             })?)
         };
+        // Check the actual copy, before stopping or replacing an older
+        // installation. This reads bytes only; no native code runs here.
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if let (Some(staged), Some(digest)) = (&staged, &granted.vst2_sha256)
+            && let Err(err) = vst2::image::read(&dir.join(staged).join("effect.so"), digest)
+        {
+            remove_tree(&dir, staged);
+            return Err(failed(format!("{MANIFEST}: effect.so: {err}")));
+        }
         // Its process stops while its files change.
         let running = shared.entries.lock().get_mut(&id).map(|entry| {
             entry.scope.revoke();
@@ -847,7 +891,12 @@ impl Registry {
                 }
                 list
             });
-        if manifest.compatible() && !manifest.audio_filters.is_empty() {
+        if manifest.compatible() && granted.vst2_sha256.is_some() {
+            notes.push(format!(
+                "Use {{ kind = \"{id}/{}\" }} in audio_filters. The sibling isocast-vst2 helper checks the digest on load. Program mix only; stereo, zero-latency effects at default settings. Missing or failed helpers pass dry audio.",
+                manifest.audio_filters[0].id
+            ));
+        } else if manifest.compatible() && !manifest.audio_filters.is_empty() {
             // Machine code for the installed copy (the same as the one just
             // checked unless copying changed its time).
             let folder = match params.link {
@@ -1086,14 +1135,17 @@ impl Shared {
             .flat_map(|entry| {
                 let folder = entry.plugin_folder();
                 let bypassed = entry.bypassed();
-                let specs = match &entry.manifest {
-                    Ok(manifest) => &manifest.audio_filters[..],
-                    Err(_) => &[],
+                let Ok(manifest) = &entry.manifest else {
+                    return Vec::new();
                 };
-                specs
+                manifest
+                    .audio_filters
                     .iter()
                     .map(|spec| {
-                        audio_filter(&entry.id, &entry.dir, &folder, spec, bypassed.clone())
+                        let mut filter =
+                            audio_filter(&entry.id, &entry.dir, &folder, spec, bypassed.clone());
+                        filter.vst2_sha256 = manifest.permissions.vst2_sha256.clone();
+                        filter
                     })
                     .collect::<Vec<_>>()
             })
@@ -1472,6 +1524,7 @@ fn audio_filter(
     AudioFilterPlugin {
         kind: format!("{id}/{}", spec.id),
         component: folder.join(&spec.component),
+        vst2_sha256: None,
         cache: dir.join("compiled").join(format!("{}.cwasm", spec.id)),
         sidechain: spec.sidechain,
         params: spec.params.clone(),
@@ -1791,6 +1844,15 @@ fn check_grant(
             }
             Err(not_permitted(message))
         }
+        (None, _)
+            if asked.vst2_sha256.is_some()
+                || old.is_some_and(|record| record.granted.vst2_sha256.is_some()) =>
+        {
+            Err(not_permitted(format!(
+                "{id} needs explicit approval on every install:{}\nGrant it locally with `isocast plugin add PATH --allow`",
+                listed(&asked)
+            )))
+        }
         (None, Some(old)) if asked.beyond(&old.granted).is_empty() => Ok(asked),
         (None, Some(old)) => Err(not_permitted(format!(
             "{id} {} asks for more than {} was granted, so nothing was changed:{}\nGrant them with \
@@ -1832,6 +1894,11 @@ fn load_manifest(id: &str, dir: &Path, record: &Record) -> Result<Manifest, Stri
             manifest.id
         ));
     }
+    // A native-only grant may never turn into an ordinary process
+    // plugin, even one asking for an empty permissions table.
+    if manifest.permissions.vst2_sha256 != record.granted.vst2_sha256 {
+        return Err("its VST2 grant changed; add it again to approve it".into());
+    }
     let more = manifest.permissions.beyond(&record.granted);
     if !more.is_empty() {
         return Err(format!(
@@ -1839,6 +1906,7 @@ fn load_manifest(id: &str, dir: &Path, record: &Record) -> Result<Manifest, Stri
             more.describe().join("; ")
         ));
     }
+    check_native(&manifest, record.linked)?;
     Ok(manifest)
 }
 
@@ -2197,6 +2265,32 @@ mod tests {
         );
         assert_eq!(installation(Path::new("/usr/bin/python3")).len(), 2);
         assert!(installation(Path::new("/Users/me/bin/tool")).is_empty());
+    }
+
+    #[test]
+    fn native_effect_reinstalls_cannot_inherit_a_grant() {
+        let mut manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "id":"room", "name":"Room", "version":"1.0.0", "api":1,
+            "permissions": { "vst2_sha256": "ab".repeat(32) },
+            "audio_filters": [{ "id":"fx", "component":"effect.so" }]
+        }))
+        .unwrap();
+        let old = Record {
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            source: PathBuf::new(),
+            linked: false,
+            enabled: true,
+            disabled_reason: None,
+            granted: manifest.permissions.clone(),
+        };
+        assert!(check_grant(&manifest, None, Some(&old)).is_err());
+        assert!(check_grant(&manifest, Some(&old.granted), Some(&old)).is_ok());
+        assert!(check_native(&manifest, true).is_err());
+        manifest.permissions.vst2_sha256 = Some("cd".repeat(32));
+        assert!(check_grant(&manifest, Some(&old.granted), Some(&old)).is_err());
+        manifest.permissions.vst2_sha256 = None;
+        assert!(check_grant(&manifest, None, Some(&old)).is_err());
     }
 
     #[test]

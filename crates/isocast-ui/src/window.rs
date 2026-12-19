@@ -491,8 +491,9 @@ fn setup_when_ready(weak: slint::Weak<AppWindow>, shell: Rc<App>, setup: Setup) 
         // Updates replace this machine's app and engine: only a window on
         // this machine's engine runs them (decision 21); a remote window
         // never stops or restarts the local engine.
-        if crate::engine::is_local() {
-            crate::update::start(&shell);
+        #[cfg(any(target_os = "macos", windows))]
+        if crate::engine::is_local() && !shell.mode.offscreen {
+            crate::update_host::start();
         }
         // Another computer's engine's video decodes into surfaces the
         // layers show as they show local frames (pictures that come as

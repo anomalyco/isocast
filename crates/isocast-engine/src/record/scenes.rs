@@ -19,14 +19,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use isocast_protocol::{Filter, FilterKind, MaskRef, Setup};
+use isocast_protocol::{Filter, MaskRef, Setup, TransitionKind};
 
 use super::Slots;
 use crate::compiled::{CompiledScenes, LaidOut, NodeId, NodeIds, compile};
 use crate::content::{Contents, Sizer};
 use crate::critical::Critical;
 use crate::data::{DataStore, Listening};
-use crate::filter::output_size;
+use crate::filter::{self, SceneAssets, output_size};
 use crate::layout::{Layouter, settings_size};
 use crate::source::FrameSlot;
 
@@ -55,11 +55,14 @@ pub(super) struct ProgramScenes<F> {
     /// item is where it was.
     pub generation: u64,
     pub compiled: Arc<CompiledScenes>,
+    pub scene_assets: Arc<SceneAssets>,
     /// Each compiled source's frames, by source index (`None` while it
     /// isn't running).
     pub slots: Vec<Option<Arc<FrameSlot<F>>>>,
     /// Each compiled source's filters, by source index.
     pub filters: Vec<Arc<[Filter]>>,
+    /// Each compiled source's opt-in temporal ring buffer depth (0 = off).
+    pub history_frames: Vec<u32>,
     /// Whether a source's filters change its picture over time even when
     /// its frame doesn't (scrolling, a render delay, animated masks).
     pub moving: Vec<bool>,
@@ -70,6 +73,9 @@ pub(super) struct ProgramScenes<F> {
     pub masking: Vec<bool>,
     /// Every slot the program reads, stinger videos too, by id.
     pub all: Slots<F>,
+    /// WGSL transition shader files named anywhere in the setup, to pre-compile
+    /// off the hot path at adopt time.
+    pub shader_transitions: Vec<String>,
 }
 
 /// What a source mask reads: a compiled source, or a scene's canvas (by
@@ -299,6 +305,7 @@ struct Resolver<F> {
     layouter: Layouter,
     /// Content items' pictures, and what goes into them.
     contents: Contents,
+    scene_assets: Arc<SceneAssets>,
     /// The pictures' sizes the compositor reported since the last change,
     /// by source id: what layout uses before anything else.
     reported: HashMap<Arc<str>, (u32, u32)>,
@@ -320,6 +327,7 @@ fn run<F: Clone>(
         ids: NodeIds::default(),
         layouter: Layouter::default(),
         contents: Contents::default(),
+        scene_assets: Arc::default(),
         reported: HashMap::new(),
         current: None,
         geometry: Vec::new(),
@@ -371,6 +379,11 @@ fn run<F: Clone>(
             // Sources may have reopened, or their filters changed: their
             // sizes are worked out afresh (and reported again if wrong).
             resolver.reported.clear();
+            resolver.scene_assets = Arc::new(SceneAssets::read(
+                &next.setup.scenes,
+                &resolver.scene_assets,
+                on_warning.as_ref(),
+            ));
             resolver.current = Some(next);
         }
         for (id, size) in sizes {
@@ -511,15 +524,7 @@ fn resolve<F: Clone>(
         .collect();
     let moving = filters
         .iter()
-        .map(|filters| {
-            filters.iter().any(|filter| match &filter.kind {
-                FilterKind::Scroll(_) | FilterKind::RenderDelay(_) => true,
-                FilterKind::ShapeMask(mask) => !mask.animations.is_empty(),
-                FilterKind::GradientMask(mask) => !mask.animations.is_empty(),
-                FilterKind::SourceMask(mask) => !mask.animations.is_empty(),
-                _ => false,
-            })
-        })
+        .map(|filters| filter::moving(filters))
         .collect();
     let masks: Vec<Vec<MaskUse>> = compiled
         .sources
@@ -543,16 +548,31 @@ fn resolve<F: Clone>(
             masking[*index as usize] = true;
         }
     }
+    let history_frames: Vec<u32> = compiled
+        .sources
+        .iter()
+        .map(|id| setup.source(id).map_or(0, |source| source.history_frames))
+        .collect();
     ProgramScenes {
         version,
         revision: input.revision,
         generation: resolver.generation,
         slots: compiled.sources.iter().map(|id| slot(id)).collect(),
+        scene_assets: resolver.scene_assets.clone(),
         filters,
+        history_frames,
         moving,
         masks,
         masking,
         all: input.slots,
+        shader_transitions: setup
+            .transitions()
+            .into_iter()
+            .filter_map(|(_, t)| match &t.kind {
+                TransitionKind::Shader(shader) => Some(shader.file.clone()),
+                _ => None,
+            })
+            .collect(),
         compiled: Arc::new(compiled),
     }
 }

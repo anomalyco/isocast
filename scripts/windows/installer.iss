@@ -170,6 +170,46 @@ begin
     SuppressibleMsgBox('Close Isocast and stop all recording, streaming, replay, camera and export work before uninstalling. The engine must accept an idle shutdown. Recordings and settings are kept.', mbError, MB_OK, IDOK);
 end;
 
+{ Registration is opt-in in Isocast. On confirmed uninstall, remove only
+  this copy's per-user DirectShow class and category entry in each view.
+  Never execute an installed DLL or recurse into the device category. }
+procedure RemoveCamera(View: Integer; const DllName: String);
+var
+  Id, ClassKey, InstanceKey, Server, Owner, Target, DllPath: String;
+begin
+  Id := '{56E72DF7-95EF-42FD-95B6-4491B625826B}';
+  ClassKey := 'Software\Classes\CLSID\' + Id;
+  InstanceKey := 'Software\Classes\CLSID\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\Instance\' + Id;
+  DllPath := ExpandConstant('{app}\') + DllName;
+  if RegValueExists(View, InstanceKey, 'IsocastServer') and
+     (not RegQueryStringValue(View, InstanceKey, 'IsocastServer', Owner) or
+      (CompareText(Owner, DllPath) <> 0)) then Exit;
+  if RegValueExists(View, ClassKey + '\InprocServer32', '') and
+     (not RegQueryStringValue(View, ClassKey + '\InprocServer32', '', Server) or
+      (CompareText(Server, DllPath) <> 0)) then Exit;
+  if (Owner = '') and (Server = '') then Exit;
+  if RegValueExists(View, InstanceKey, 'CLSID') and
+     (not RegQueryStringValue(View, InstanceKey, 'CLSID', Target) or
+      (CompareText(Target, Id) <> 0)) then Exit;
+  RegDeleteValue(View, InstanceKey, 'CLSID');
+  RegDeleteValue(View, InstanceKey, 'FriendlyName');
+  RegDeleteValue(View, InstanceKey, 'IsocastServer');
+  RegDeleteKeyIfEmpty(View, InstanceKey);
+  RegDeleteValue(View, ClassKey + '\InprocServer32', '');
+  RegDeleteValue(View, ClassKey + '\InprocServer32', 'ThreadingModel');
+  RegDeleteKeyIfEmpty(View, ClassKey + '\InprocServer32');
+  RegDeleteValue(View, ClassKey, '');
+  RegDeleteKeyIfEmpty(View, ClassKey);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then begin
+    RemoveCamera(HKCU64, 'isocast-camera-x64.dll');
+    RemoveCamera(HKCU32, 'isocast-camera-x86.dll');
+  end;
+end;
+
 function InitializeSetup(): Boolean;
 var
   Previous: String;

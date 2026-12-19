@@ -5,8 +5,8 @@
 //! the canvas, frame rate and recording settings in a profile's
 //! `basic.ini`. [`import`] turns a collection into a setup: its sources
 //! (with ids made from their names), scenes and their items (groups become
-//! children, scenes inside scenes nested scene items), filters and the
-//! transition, wherever Isocast has an equivalent, and lists what it left
+//! children, scenes inside scenes nested scene items), filters and
+//! transitions, wherever Isocast has an equivalent, and lists what it left
 //! out. The settings' meanings come from OBS's public documentation and the
 //! files themselves.
 //!
@@ -25,6 +25,8 @@ use serde_json::Value;
 use crate::devices::Devices;
 use crate::stream::{AUDIO_BITRATES, StreamService, StreamSettings};
 use crate::*;
+
+mod shortcuts;
 
 /// What [`import`] made of a scene collection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -66,13 +68,11 @@ pub struct Counts {
     pub obs_sources: usize,
     pub sources: usize,
     pub scenes: usize,
-    /// Items in OBS scenes and groups, and how many became items. Items of
-    /// audio-only sources have no place in Isocast scenes (the mixer has
-    /// them), so they aren't counted as items.
+    /// Items in OBS scenes and groups, and how many became items.
     pub obs_items: usize,
     pub items: usize,
-    /// Filters on OBS sources, and how many became filters or recording
-    /// settings (Source Record).
+    /// Filters on OBS sources, scenes and groups, and how many became
+    /// filters or recording settings (Source Record).
     pub obs_filters: usize,
     pub filters: usize,
 }
@@ -108,8 +108,8 @@ pub struct Profile {
     pub reconnect: Option<(bool, u32, u32)>,
     /// The monitoring device's name, unless it is the system default.
     pub monitoring: Option<String>,
-    /// Hotkeys with keys bound: the action and its keys, like
-    /// `("OBSBasic.StartRecording", "F16")`.
+    /// Action and OBS binding JSON, kept separate until we can check for
+    /// conflicts with the scene collection. An action can have several keys.
     pub hotkeys: Vec<(String, String)>,
     /// Aitum Multistream's extra outputs for this profile
     /// (`plugin_config/aitum-multistream/config.json`), without keys.
@@ -298,13 +298,20 @@ impl Profile {
     /// Read a profile's `basic.ini`.
     pub fn parse(text: &str) -> Profile {
         let mut values: HashMap<(String, String), String> = HashMap::new();
+        let mut hotkeys = Vec::new();
         let mut section = String::new();
         for line in text.lines() {
             let line = line.trim().trim_start_matches('\u{feff}');
             if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 section = name.to_string();
             } else if let Some((key, value)) = line.split_once('=') {
-                values.insert((section.clone(), key.trim().into()), value.trim().into());
+                if section == "Hotkeys" {
+                    if !line.starts_with([';', '#']) {
+                        hotkeys.push((key.trim().into(), value.trim().into()));
+                    }
+                } else {
+                    values.insert((section.clone(), key.trim().into()), value.trim().into());
+                }
             }
         }
         let get = |section: &str, key: &str| {
@@ -376,12 +383,6 @@ impl Profile {
         let monitoring = get("Audio", "MonitoringDeviceName")
             .filter(|_| get("Audio", "MonitoringDeviceId").as_deref() != Some("default"))
             .filter(|name| !name.eq_ignore_ascii_case("default"));
-        let mut hotkeys: Vec<(String, String)> = values
-            .iter()
-            .filter(|((section, _), _)| section == "Hotkeys")
-            .filter_map(|((_, action), value)| Some((action.clone(), hotkey_keys(value)?)))
-            .collect();
-        hotkeys.sort();
         let (stream_video_kbps, stream_audio_kbps) = if advanced {
             (None, kbps("AdvOut", "Track1Bitrate"))
         } else {
@@ -410,28 +411,6 @@ impl Profile {
             hotkeys,
         }
     }
-}
-
-/// The keys bound to an OBS hotkey (`{"bindings":[{"key":"OBS_KEY_F16"}]}`),
-/// like `shift+command+F16`; none if nothing is bound.
-fn hotkey_keys(value: &str) -> Option<String> {
-    let json: Value = serde_json::from_str(value).ok()?;
-    let keys: Vec<String> = json
-        .get("bindings")?
-        .as_array()?
-        .iter()
-        .filter_map(|binding| {
-            let key = text(binding, "key")?;
-            let key = key.strip_prefix("OBS_KEY_").unwrap_or(key);
-            let mut parts: Vec<&str> = ["shift", "control", "alt", "command"]
-                .into_iter()
-                .filter(|modifier| flag(binding, modifier) == Some(true))
-                .collect();
-            parts.push(key);
-            Some(parts.join("+"))
-        })
-        .collect();
-    (!keys.is_empty()).then(|| keys.join(" or "))
 }
 
 /// What an import couldn't bring over, and assumptions worth checking.
@@ -848,7 +827,7 @@ pub struct ImportedProfile {
 /// Read an OBS profile (`profile`: its name, folder or basic.ini path)
 /// into an Isocast profile: frame rate, recording, the program file's size
 /// (OBS's Output (Scaled) Resolution), stream (without its key), reconnect
-/// and monitoring; hotkeys are listed as not imported.
+/// monitoring and supported global hotkeys.
 pub fn import_profile(profile: &str, home: Option<&str>) -> Result<ImportedProfile, String> {
     let home_path = home.map(PathBuf::from);
     let obs = home_path.as_deref().map(obs_folder);
@@ -921,23 +900,13 @@ fn profile_from(
             ),
         );
     }
-    for (action, keys) in &obs.hotkeys {
-        findings.unsupported(
-            format!("profile hotkey {action}"),
-            "hotkey",
-            format!(
-                "bound to {keys}; Isocast's keys are fixed for now (Settings → Hotkeys lists \
-                 them)"
-            ),
-        );
-    }
     let name = if obs.name.is_empty() {
         dir_name(path).to_string()
     } else {
         obs.name.clone()
     };
     let profile = crate::library::Profile {
-        hotkeys: Default::default(),
+        hotkeys: shortcuts::profile(obs, &mut findings),
         developer: Default::default(),
         governor: Default::default(),
         version: SETUP_VERSION,
@@ -1349,7 +1318,7 @@ pub fn import_file(
     profile: Option<&str>,
     options: Options<'_>,
 ) -> Result<Imported, String> {
-    let (mut imported, findings) = import_collection_file(collection, profile, options)?;
+    let (mut imported, findings) = read_collection_file(collection, profile, options, true)?;
     imported.unsupported.extend(findings.unsupported);
     imported.notes.extend(findings.notes);
     Ok(imported)
@@ -1362,6 +1331,17 @@ pub fn import_collection_file(
     collection: &str,
     profile: Option<&str>,
     options: Options<'_>,
+) -> Result<(Imported, Findings), String> {
+    // A library collection alone has no hotkeys. In particular, never
+    // install keys from a profile guessed just to infer the canvas size.
+    read_collection_file(collection, profile, options, profile.is_some())
+}
+
+fn read_collection_file(
+    collection: &str,
+    profile: Option<&str>,
+    options: Options<'_>,
+    include_hotkeys: bool,
 ) -> Result<(Imported, Findings), String> {
     let home = options.home.map(PathBuf::from);
     let obs = home.as_deref().map(obs_folder);
@@ -1388,6 +1368,7 @@ pub fn import_collection_file(
             profile: found.as_ref().map(|(_, p)| p),
             ..options
         },
+        include_hotkeys,
     )?;
     imported.collection = Some(path.display().to_string());
     imported.profile = found.map(|(path, _)| path.display().to_string());
@@ -1569,14 +1550,18 @@ fn resolution(collection: &Value) -> Option<(u32, u32)> {
 /// Turn a scene collection into a setup, listing what it couldn't bring
 /// over.
 pub fn import(collection: &Value, options: &Options<'_>) -> Result<Imported, String> {
-    let (mut imported, findings) = import_parts(collection, options)?;
+    let (mut imported, findings) = import_parts(collection, options, true)?;
     imported.unsupported.extend(findings.unsupported);
     imported.notes.extend(findings.notes);
     Ok(imported)
 }
 
 /// [`import`], keeping apart what is found about the profile's settings.
-fn import_parts(collection: &Value, options: &Options<'_>) -> Result<(Imported, Findings), String> {
+fn import_parts(
+    collection: &Value,
+    options: &Options<'_>,
+    include_hotkeys: bool,
+) -> Result<(Imported, Findings), String> {
     let Some(sources) = collection.get("sources").and_then(Value::as_array) else {
         return Err(
             "not an OBS scene collection: expected a JSON object with a \"sources\" list".into(),
@@ -1584,7 +1569,7 @@ fn import_parts(collection: &Value, options: &Options<'_>) -> Result<(Imported, 
     };
     let mut importer = Importer::new(collection, sources, options);
     importer.run();
-    Ok(importer.finish())
+    Ok(importer.finish(include_hotkeys))
 }
 
 /// The top-level keys of OBS's global audio devices (Settings → Audio).
@@ -1642,6 +1627,35 @@ fn unversioned(kind: &str) -> &str {
     }
 }
 
+/// Convert each configured transition once. Names identify presets; a
+/// kind id only identifies one when the collection has a single match.
+struct ObsTransitions<'v> {
+    duration_ms: u32,
+    configured: Vec<(Obs<'v>, Result<Transition, String>)>,
+}
+
+impl ObsTransitions<'_> {
+    fn find(&self, reference: &str) -> Result<Option<usize>, String> {
+        if let Some(i) = self
+            .configured
+            .iter()
+            .position(|(t, _)| t.name == reference || t.uuid() == Some(reference))
+        {
+            return Ok(Some(i));
+        }
+        let mut matches = self
+            .configured
+            .iter()
+            .enumerate()
+            .filter(|(_, (t, _))| t.base_kind() == unversioned(reference));
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err("more than one transition has that id".into());
+        }
+        Ok(first.map(|(i, _)| i))
+    }
+}
+
 /// What an OBS source became.
 #[derive(Clone)]
 enum Target {
@@ -1686,6 +1700,9 @@ struct Importer<'a, 'v> {
     to: (u32, u32),
     fps: u32,
     objects: Vec<Obs<'v>>,
+    /// Indexes of devices from Settings → Audio, including ones also
+    /// listed among the collection's sources.
+    global_audio: HashSet<usize>,
     by_uuid: HashMap<&'v str, usize>,
     by_name: HashMap<&'v str, usize>,
     targets: Vec<Target>,
@@ -1701,7 +1718,6 @@ struct Importer<'a, 'v> {
     /// What is found about the profile's settings, kept apart.
     profile: Findings,
     counts: Counts,
-    audio_items: usize,
 }
 
 impl<'a, 'v> Importer<'a, 'v> {
@@ -1710,13 +1726,25 @@ impl<'a, 'v> Importer<'a, 'v> {
         if let Some(groups) = collection.get("groups").and_then(Value::as_array) {
             objects.extend(groups.iter().map(Obs::new));
         }
+        let mut global_audio = HashSet::new();
         for key in GLOBAL_AUDIO {
             if let Some(device) = collection.get(*key).filter(|d| d.is_object()) {
                 let device = Obs::new(device);
-                let listed = |uuid| objects.iter().any(|o| o.uuid() == Some(uuid));
-                if !device.uuid().is_some_and(listed) {
+                // Older collections identify sources by name instead.
+                let listed = objects
+                    .iter()
+                    .position(|o| match (device.uuid(), o.uuid()) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => {
+                            !device.name.is_empty()
+                                && device.name == o.name
+                                && device.base_kind() == o.base_kind()
+                        }
+                    });
+                global_audio.insert(listed.unwrap_or_else(|| {
                     objects.push(device);
-                }
+                    objects.len() - 1
+                }));
             }
         }
         let mut by_uuid = HashMap::new();
@@ -1775,6 +1803,7 @@ impl<'a, 'v> Importer<'a, 'v> {
             fps,
             targets: vec![Target::Skipped; objects.len()],
             objects,
+            global_audio,
             by_uuid,
             by_name,
             sizes: HashMap::new(),
@@ -1787,7 +1816,6 @@ impl<'a, 'v> Importer<'a, 'v> {
             notes,
             profile: profile_findings,
             counts: Counts::default(),
-            audio_items: 0,
         }
     }
 
@@ -1812,11 +1840,8 @@ impl<'a, 'v> Importer<'a, 'v> {
         // Source Record filters name their audio sources by OBS name, so
         // they are read once every source has its id.
         for i in 0..self.objects.len() {
-            if matches!(self.targets[i], Target::Source { .. }) {
-                self.add_filters(i);
-            }
+            self.add_filters(i);
         }
-        self.add_scenes();
     }
 
     /// Give every scene an id, in OBS's scene order.
@@ -1848,8 +1873,10 @@ impl<'a, 'v> Importer<'a, 'v> {
                 layout: None,
                 items: Vec::new(),
                 transition: None,
+                transition_from: Default::default(),
                 vertical: None,
                 canvases: Default::default(),
+                filters: Vec::new(),
             });
         }
     }
@@ -1868,7 +1895,7 @@ impl<'a, 'v> Importer<'a, 'v> {
         taken.extend(crate::RESERVED_SOURCE_IDS.iter().map(|id| id.to_string()));
         let id = unique_id(obs.name, "source", &mut taken);
         let audio = if kind.has_audio() {
-            self.audio_settings(obs)
+            self.audio_settings(obs, !self.global_audio.contains(&i))
         } else {
             AudioSettings::default()
         };
@@ -1899,13 +1926,14 @@ impl<'a, 'v> Importer<'a, 'v> {
             filters: Vec::new(),
             audio_filters: Vec::new(),
             encoder: SourceEncoder::default(),
+            history_frames: 0,
             unknown: UnknownFields::new(),
         });
         self.counts.sources += 1;
     }
 
     /// Volume, mute and sync offset, and what can't come over yet.
-    fn audio_settings(&mut self, obs: Obs<'v>) -> AudioSettings {
+    fn audio_settings(&mut self, obs: Obs<'v>, follow_scene: bool) -> AudioSettings {
         let volume = number(obs.json, "volume").unwrap_or(1.0);
         let mut gain_db = if volume > 0.0 {
             20.0 * volume.log10()
@@ -1949,11 +1977,15 @@ impl<'a, 'v> Importer<'a, 'v> {
             (monitor, _) => monitor,
         };
         AudioSettings {
+            follow_scene,
             // OBS_SOURCE_FLAG_FORCE_MONO (Advanced Audio Properties' Mono).
             mono: int(obs.json, "flags").unwrap_or(0) & 2 != 0,
             iso: None,
             gain_db: (gain_db * 10.0).round() / 10.0,
-            muted: obs.json.get("muted") == Some(&Value::Bool(true)),
+            // Isocast push-to-talk temporarily unmutes, then restores this
+            // state. Keep the microphone closed even if the key can't migrate.
+            muted: flag(obs.json, "muted") == Some(true)
+                || flag(obs.json, "push-to-talk") == Some(true),
             offset_ms,
             balance,
             monitor,
@@ -2508,29 +2540,56 @@ impl<'a, 'v> Importer<'a, 'v> {
 
     fn add_filters(&mut self, i: usize) {
         let obs = self.objects[i];
-        let Target::Source { id, video, .. } = self.targets[i].clone() else {
+        let Some(entries) = obs.json.get("filters").and_then(Value::as_array) else {
             return;
         };
+        let (id, video, label) = match self.targets[i].clone() {
+            Target::Source { id, video, .. } => (id, video, obs.label()),
+            Target::Scene(id) => (id, true, format!("scene {:?}", obs.name)),
+            Target::Group => {
+                for filter in entries.iter().map(Obs::new) {
+                    self.counts.obs_filters += 1;
+                    self.unsupported(
+                        format!("group {:?} filter {:?}", obs.name, filter.name),
+                        filter.kind,
+                        "groups become items with children, without a separate picture to filter",
+                    );
+                }
+                return;
+            }
+            Target::Skipped => return,
+        };
+        let scene = matches!(self.targets[i], Target::Scene(_));
         let mut filters = Vec::new();
         let mut audio_filters = Vec::new();
         let mut keys = HashSet::new();
         let mut audio_keys = HashSet::new();
-        for json in obs
-            .json
-            .get("filters")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for json in entries {
             let filter = Obs::new(json);
             self.counts.obs_filters += 1;
-            let where_ = format!("{} filter {:?}", obs.label(), filter.name);
+            let where_ = format!("{label} filter {:?}", filter.name);
             let enabled = json.get("enabled") != Some(&Value::Bool(false));
             if filter.base_kind() == "source_record_filter" {
-                self.source_record(&where_, &id, video, enabled, filter);
+                if scene {
+                    self.unsupported(
+                        where_,
+                        filter.kind,
+                        "only individual sources can be recorded as ISOs",
+                    );
+                } else {
+                    self.source_record(&where_, &id, video, enabled, filter);
+                }
                 continue;
             }
             if audio_filter(filter.base_kind()).is_some() {
+                if scene {
+                    self.unsupported(
+                        where_,
+                        filter.kind,
+                        "audio filters apply to sources, not a scene mix",
+                    );
+                    continue;
+                }
                 match self.audio_filter_kind(&where_, filter) {
                     Ok(kind) => {
                         let key = unique_id(filter.name, kind.label(), &mut audio_keys);
@@ -2556,6 +2615,10 @@ impl<'a, 'v> Importer<'a, 'v> {
             }
             match self.filter_kind(&where_, filter) {
                 Ok(kind) => {
+                    if scene && let Some(reason) = kind.scene_problem() {
+                        self.unsupported(where_, filter.kind, reason);
+                        continue;
+                    }
                     let key = unique_id(filter.name, kind.label(), &mut keys);
                     filters.push(Filter {
                         id: (key != kind.label()).then_some(key),
@@ -2568,7 +2631,11 @@ impl<'a, 'v> Importer<'a, 'v> {
                 Err(reason) => self.unsupported(where_, filter.kind, reason),
             }
         }
-        if let Some(source) = self.sources.iter_mut().find(|s| s.id == id) {
+        if scene {
+            if let Some(scene) = self.scenes.iter_mut().find(|s| s.id == id) {
+                scene.filters = filters;
+            }
+        } else if let Some(source) = self.sources.iter_mut().find(|s| s.id == id) {
             source.filters = filters;
             // Isocast only runs audio filters on sources with sound.
             if source.kind.has_audio() {
@@ -2662,7 +2729,7 @@ impl<'a, 'v> Importer<'a, 'v> {
                 "equalizer"
             }
             "vst_filter" => {
-                return Err("VST plugins aren't supported (Audio Units come later)".into());
+                return Err("VST2 paths and saved state aren't imported. On Linux, add an approved local effect from `isocast plugin list` to this source's audio_filters".into());
             }
             _ => return Err("there is no matching audio filter".into()),
         };
@@ -2886,7 +2953,7 @@ impl<'a, 'v> Importer<'a, 'v> {
     /// order its interface lists them in, which the collections we have
     /// seen agree with. What doesn't map is said in a note.
     fn advanced_mask(&mut self, where_: &str, s: &Value) -> Result<FilterKind, String> {
-        let float = |key: &str| number(s, key).map(|v| v as f32);
+        let float = |key: &str| number(s, key).map(|v| v as f32).filter(|v| v.is_finite());
         if int(s, "mask_effect").unwrap_or(1) == 2 {
             return Err(
                 "it is an adjustment mask (colour changes through a mask), which Isocast \
@@ -2894,30 +2961,38 @@ impl<'a, 'v> Importer<'a, 'v> {
                     .into(),
             );
         }
-        // Its positions are in the masked source's pixels, whose size it
-        // keeps with them; else the canvas's.
+        let mask_type = int(s, "mask_type").unwrap_or(1);
+        // The saved coordinates predate any change of canvas on import.
         let (w, h) = match (float("mask_source_width"), float("mask_source_height")) {
-            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w, h),
+            (Some(w), Some(h)) if w >= 1.0 && h >= 1.0 => (w, h),
             _ => {
-                self.notes.push(format!(
-                    "{where_}: the masked picture's size isn't saved with the mask; its \
-                     position and size are read against the canvas"
-                ));
-                (self.to.0 as f32, self.to.1 as f32)
+                if matches!(mask_type, 1 | 4) {
+                    self.notes.push(format!(
+                        "{where_}: the masked picture's size isn't saved with the mask; its \
+                         position and size are read against the collection's canvas"
+                    ));
+                }
+                (self.from.0 as f32, self.from.1 as f32)
             }
         };
-        if flag(s, "shape_relative") == Some(true) {
+        if mask_type == 1 && flag(s, "shape_relative") == Some(true) {
             self.notes.push(format!(
                 "{where_}: its Scene View Transformation (positions in the scene) isn't \
                  imported; the mask is placed on the source's own picture"
             ));
         }
-        match int(s, "mask_type").unwrap_or(1) {
+        match mask_type {
             1 => {}
             2 => {
                 let channel = match int(s, "mask_source_mask_properties_list").unwrap_or(1) {
                     1 => MaskChannel::Alpha,
-                    2 | 3 => MaskChannel::Luminance,
+                    2 => MaskChannel::Luminance,
+                    3 => {
+                        self.notes.push(format!(
+                            "{where_}: its greyscale mask uses luminance in Isocast"
+                        ));
+                        MaskChannel::Luminance
+                    }
                     _ => {
                         self.notes.push(format!(
                             "{where_}: its custom channel mix became the mask's luminance"
@@ -2925,12 +3000,6 @@ impl<'a, 'v> Importer<'a, 'v> {
                         MaskChannel::Luminance
                     }
                 };
-                if int(s, "mask_source_compression_list").unwrap_or(1) != 1 {
-                    self.notes.push(format!(
-                        "{where_}: its threshold or range compression isn't imported; set the \
-                         mask's threshold and softness"
-                    ));
-                }
                 let Some(name) = text(s, "mask_source").filter(|n| !n.is_empty()) else {
                     return Err("no mask source chosen".into());
                 };
@@ -2947,20 +3016,75 @@ impl<'a, 'v> Importer<'a, 'v> {
                             ));
                         }
                     };
-                return Ok(FilterKind::SourceMask(SourceMask {
+                let mut mask = SourceMask {
                     mask_source,
                     mask_scene,
                     channel,
                     ..SourceMask::default()
-                }));
+                };
+                if int(s, "mask_source_compression_list").unwrap_or(1) != 1 {
+                    self.notes.push(format!(
+                        "{where_}: its threshold or range compression isn't imported; set the \
+                         mask's threshold and softness"
+                    ));
+                } else if let Some(multiplier) = float("mask_source_filter_multiplier") {
+                    // Without compression, clamp(value * multiplier) is a
+                    // ramp from zero to 1 / multiplier. It must fit in 0..1.
+                    if multiplier >= 1.0 {
+                        mask.softness = 1.0 / multiplier;
+                        mask.threshold = mask.softness / 2.0;
+                    } else {
+                        self.notes.push(format!(
+                            "{where_}: its mask multiplier can't be reproduced by threshold \
+                             and softness; using the channel unchanged"
+                        ));
+                    }
+                }
+                // Stretch to Fit collections can retain a percentage from
+                // Manual. Only use it when manual scaling is selected.
+                let scaling = int(s, "mask_source_scaling_type").unwrap_or(1);
+                match (scaling, float("mask_source_mask_pct")) {
+                    (1, _) => {}
+                    (2, Some(pct)) if (1.0..=10_000.0).contains(&pct) => {
+                        mask.fit = MaskFit::None;
+                        mask.scale = pct / 100.0;
+                        self.notes.push(format!(
+                            "{where_}: the manual mask is centred at {pct}% of its own size; \
+                             check its size and position"
+                        ));
+                    }
+                    _ => self.notes.push(format!(
+                        "{where_}: its manual mask placement isn't imported; the mask is \
+                         stretched to fit"
+                    )),
+                }
+                return Ok(FilterKind::SourceMask(mask));
             }
             4 => {
-                let position = float("mask_gradient_position").unwrap_or(w / 2.0);
-                let width = float("mask_gradient_width").unwrap_or(w / 2.0).max(1.0);
+                // Position is measured along the rotated axis, with half
+                // the picture width at the centre. Isocast's unit length
+                // spans the picture's projection onto that same axis.
+                let angle = float("mask_gradient_rotation").unwrap_or(0.0);
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let offset = float("mask_gradient_position").unwrap_or(w / 2.0) - w / 2.0;
+                let width = float("mask_gradient_width").unwrap_or_else(|| {
+                    self.notes.push(format!(
+                        "{where_}: its gradient width isn't saved; using 500 pixels"
+                    ));
+                    500.0
+                });
+                let length = width / (w * cos.abs() + h * sin.abs());
+                if !(0.001..=10.0).contains(&length) {
+                    self.notes.push(format!(
+                        "{where_}: the gradient width is outside Isocast's range; using the \
+                         nearest length"
+                    ));
+                }
                 return Ok(FilterKind::GradientMask(GradientMask {
-                    x: position / w,
-                    angle: float("mask_gradient_rotation").unwrap_or(0.0),
-                    length: width / w,
+                    x: 0.5 + cos * offset / w,
+                    y: 0.5 + sin * offset / h,
+                    angle,
+                    length: length.clamp(0.001, 10.0),
                     // From hidden to shown along it.
                     stops: vec![
                         GradientStop {
@@ -2972,14 +3096,16 @@ impl<'a, 'v> Importer<'a, 'v> {
                             opacity: 1.0,
                         },
                     ],
-                    invert: flag(s, "mask_gradient_invert").unwrap_or(false),
+                    invert: flag(s, "gradient_invert")
+                        .or_else(|| flag(s, "mask_gradient_invert"))
+                        .unwrap_or(false),
                     ..GradientMask::default()
                 }));
             }
             3 => {
                 return Err(
-                    "its image masks map to Isocast's image_mask filter; add one with \
-                            the image file"
+                    "its image file couldn't be identified; add an image_mask filter with \
+                     the mask image"
                         .into(),
                 );
             }
@@ -3004,6 +3130,14 @@ impl<'a, 'v> Importer<'a, 'v> {
                 );
             }
         };
+        let mut mask = ShapeMask {
+            shape,
+            x: float("shape_center_x").unwrap_or(w / 2.0) / w,
+            y: float("shape_center_y").unwrap_or(h / 2.0) / h,
+            rotation: float("shape_rotation").unwrap_or(0.0),
+            invert: flag(s, "shape_invert").unwrap_or(false),
+            ..ShapeMask::default()
+        };
         let (bw, bh) = match shape {
             MaskShape::Rectangle => (
                 float("rectangle_width").unwrap_or(w * 0.8),
@@ -3021,15 +3155,61 @@ impl<'a, 'v> Importer<'a, 'v> {
                 let size = float("heart_size").unwrap_or(w.min(h) * 0.8);
                 (size, size)
             }
-            MaskShape::Polygon | MaskShape::Star => {
+            MaskShape::Polygon => {
                 self.notes.push(format!(
-                    "{where_}: its polygon or star size, sides and points aren't read; Isocast's \
-                     defaults are used"
+                    "{where_}: its polygon size and sides aren't read; Isocast's defaults are used"
                 ));
                 (w * 0.8, h * 0.8)
             }
+            MaskShape::Star => {
+                if let Some(n) = int(s, "shape_star_num_points") {
+                    mask.points = n.clamp(3, 32) as u32;
+                    if !(3..=32).contains(&n) {
+                        self.notes.push(format!(
+                            "{where_}: Isocast stars have 3 to 32 points; using {} instead of {n}",
+                            mask.points
+                        ));
+                    }
+                }
+                if s.get("shape_star_inner_radius").is_some() {
+                    self.notes.push(format!(
+                        "{where_}: its star's inner radius isn't imported; check the depth \
+                         of the notches"
+                    ));
+                }
+                let r = float("shape_star_outer_radius").unwrap_or_else(|| {
+                    self.notes.push(format!(
+                        "{where_}: its star radius isn't saved; using 400 pixels"
+                    ));
+                    400.0
+                });
+                // A point faces up. With an odd count the bottom two
+                // points stop short of the diameter. Isocast centres the
+                // bounding box, so rotate its offset about the star centre.
+                let bottom = if mask.points.is_multiple_of(2) {
+                    1.0
+                } else {
+                    (std::f32::consts::PI / mask.points as f32).cos()
+                };
+                // Bound the radius before shifting the centre to match
+                // the largest box a shape mask accepts.
+                let limit = (5.0 * w).min(10.0 * h / (1.0 + bottom));
+                if !(0.0..=limit).contains(&r) {
+                    self.notes.push(format!(
+                        "{where_}: the star radius is outside Isocast's range; using the nearest size"
+                    ));
+                }
+                let r = r.clamp(0.0, limit);
+                let shift = r * (1.0 - bottom) / 2.0;
+                let (sin, cos) = mask.rotation.to_radians().sin_cos();
+                mask.x += sin * shift / w;
+                mask.y -= cos * shift / h;
+                (2.0 * r, r * (1.0 + bottom))
+            }
         };
-        let radius = match (shape, int(s, "rectangle_corner_type").unwrap_or(1)) {
+        mask.width = (bw / w).clamp(0.0, 10.0);
+        mask.height = (bh / h).clamp(0.0, 10.0);
+        mask.radius = match (shape, int(s, "rectangle_corner_type").unwrap_or(1)) {
             (MaskShape::Rectangle, 2) => Radius::Each([
                 float("rectangle_corner_radius_tl").unwrap_or(0.0),
                 float("rectangle_corner_radius_tr").unwrap_or(0.0),
@@ -3042,7 +3222,7 @@ impl<'a, 'v> Importer<'a, 'v> {
             (MaskShape::Star, _) => Radius::All(float("star_corner_radius").unwrap_or(0.0)),
             _ => Radius::All(0.0),
         };
-        let feather = match int(s, "shape_feather_type").unwrap_or(1) {
+        mask.feather = match int(s, "shape_feather_type").unwrap_or(1) {
             1 => 0.0,
             kind => {
                 if kind != 3 {
@@ -3055,18 +3235,7 @@ impl<'a, 'v> Importer<'a, 'v> {
                     .clamp(0.0, 1000.0)
             }
         };
-        Ok(FilterKind::ShapeMask(ShapeMask {
-            shape,
-            x: float("shape_center_x").unwrap_or(w / 2.0) / w,
-            y: float("shape_center_y").unwrap_or(h / 2.0) / h,
-            width: (bw / w).clamp(0.0, 10.0),
-            height: (bh / h).clamp(0.0, 10.0),
-            rotation: float("shape_rotation").unwrap_or(0.0),
-            radius,
-            feather,
-            invert: flag(s, "shape_invert").unwrap_or(false),
-            ..ShapeMask::default()
-        }))
+        Ok(FilterKind::ShapeMask(mask))
     }
 
     /// The Source Record plugin's filter: the source is recorded to its own
@@ -3149,7 +3318,7 @@ impl<'a, 'v> Importer<'a, 'v> {
         }
     }
 
-    fn add_scenes(&mut self) {
+    fn add_scenes(&mut self, transitions: &ObsTransitions<'_>) {
         let (from, to) = (self.from, self.to);
         let k = f64::from(to.1) / f64::from(from.1);
         let canvas = Space {
@@ -3158,7 +3327,6 @@ impl<'a, 'v> Importer<'a, 'v> {
             ox: f64::from(to.0) / 2.0 - k * f64::from(from.0) / 2.0,
             oy: f64::from(to.1) / 2.0 - k * f64::from(from.1) / 2.0,
         };
-        let mut audio_in_scenes = false;
         for i in 0..self.objects.len() {
             let Target::Scene(id) = self.targets[i].clone() else {
                 continue;
@@ -3172,39 +3340,14 @@ impl<'a, 'v> Importer<'a, 'v> {
                     "a custom scene size isn't available; it is drawn at the canvas size",
                 );
             }
-            let filters = obs.json.get("filters").and_then(Value::as_array);
-            for filter in filters.into_iter().flatten().map(Obs::new) {
-                self.counts.obs_filters += 1;
-                self.unsupported(
-                    format!("{label} filter {:?}", filter.name),
-                    filter.kind,
-                    "filters on scenes aren't available; Isocast filters sources",
-                );
-            }
             let private = obs.json.get("private_settings").unwrap_or(&Value::Null);
-            if let Some(transition) = text(private, "transition").filter(|t| !t.is_empty()) {
-                self.unsupported(
-                    label.clone(),
-                    "scene",
-                    format!("its own transition ({transition:?}) isn't available yet"),
-                );
-            }
+            let transition = self.scene_transition(&label, private, transitions);
             let mut keys = HashSet::new();
-            let before = self.audio_items;
             let items = self.items(obs.name, obs.settings, canvas, &mut keys, 0);
-            audio_in_scenes |= self.audio_items > before;
             if let Some(scene) = self.scenes.iter_mut().find(|s| s.id == id) {
                 scene.items = items;
+                scene.transition = transition;
             }
-        }
-        if audio_in_scenes {
-            // These items aren't in the item count, so say where they went.
-            self.notes.push(format!(
-                "{} audio item(s) in OBS scenes became program audio rather than items: in \
-                 Isocast audio sources are in the program mix all the time (OBS mixes them while \
-                 their scene is on air)",
-                self.audio_items
-            ));
         }
     }
 
@@ -3236,8 +3379,37 @@ impl<'a, 'v> Importer<'a, 'v> {
                 continue;
             };
             let (source, nested, size) = match self.targets[index].clone() {
-                Target::Source { video: false, .. } => {
-                    self.audio_items += 1;
+                Target::Source {
+                    id,
+                    video: false,
+                    audio: true,
+                } => {
+                    let key = unique_id(&id, "source", keys);
+                    out.push(SceneItem {
+                        id: (key != id).then_some(key),
+                        source: Some(id),
+                        scene: None,
+                        content: None,
+                        rect: None,
+                        layout: None,
+                        crop: Crop::default(),
+                        visible: flag(item, "visible").unwrap_or(true),
+                        locked: flag(item, "locked").unwrap_or(false),
+                        show_transition: None,
+                        hide_transition: None,
+                        animations: Vec::new(),
+                        animate_changes: None,
+                        enter: None,
+                        exit: None,
+                        temporal: None,
+                        fit: Fit::default(),
+                        align: Align::Center,
+                        scale_filter: ScaleFilter::Bilinear,
+                        blend: Blend::Normal,
+                        style: Style::default(),
+                        children: Vec::new(),
+                    });
+                    self.counts.items += 1;
                     continue;
                 }
                 Target::Skipped => continue,
@@ -3312,6 +3484,10 @@ impl<'a, 'v> Importer<'a, 'v> {
                 show_transition: self.item_transition(&label, item, "show_transition"),
                 hide_transition: self.item_transition(&label, item, "hide_transition"),
                 animations: Vec::new(),
+                animate_changes: None,
+                enter: None,
+                exit: None,
+                temporal: None,
                 locked: flag(item, "locked").unwrap_or(false),
                 // Bounds are already worked into the rect and crop.
                 fit: Fit::Stretch,
@@ -3572,91 +3748,171 @@ impl<'a, 'v> Importer<'a, 'v> {
         }
     }
 
-    /// The setup's transition: OBS's current one, where Isocast has it.
-    fn transition(&mut self) -> Transition {
-        let configured: Vec<Obs<'v>> = self
+    fn transition_ms(&mut self, label: &str, value: Option<&Value>, default: u32) -> u32 {
+        let Some(value) = value else { return default };
+        let Some(raw) = value.as_f64().filter(|ms| *ms >= 0.0) else {
+            self.notes.push(format!(
+                "{label} has an invalid duration; using {default} ms"
+            ));
+            return default;
+        };
+        let ms = (raw.round() as u32).min(MAX_TRANSITION_MS);
+        if raw > f64::from(MAX_TRANSITION_MS) {
+            self.notes
+                .push(format!("{label} lasts {raw} ms in OBS; using {ms} ms"));
+        }
+        ms
+    }
+
+    fn transitions(&mut self) -> ObsTransitions<'v> {
+        let duration_ms = self.transition_ms(
+            "the transition",
+            self.collection.get("transition_duration"),
+            300,
+        );
+        let mut configured = Vec::new();
+        let mut names = HashSet::new();
+        for t in self
             .collection
             .get("transitions")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .map(Obs::new)
-            .collect();
-        let current = text(self.collection, "current_transition").unwrap_or("Fade");
-        let duration = int(self.collection, "transition_duration").unwrap_or(300);
-        let mut ms = duration.clamp(0, 10_000) as u32;
-        if duration > 10_000 {
-            self.notes.push(format!(
-                "the transition lasts {duration} ms in OBS; Isocast's longest is 10 s"
-            ));
-        }
-        for t in &configured {
-            if t.name != current {
-                self.unsupported(
-                    format!("transition {:?}", t.name),
-                    t.kind,
-                    "only OBS's current transition is imported; switches can still name any \
-                     transition kind",
-                );
+        {
+            let label = format!("transition {:?}", t.name);
+            if t.name.trim().is_empty() || !names.insert(t.name) {
+                self.unsupported(label, t.kind, "a preset needs a unique, nonempty name");
+                continue;
             }
+            let duration = t
+                .json
+                .get("duration")
+                .or_else(|| t.json.get("transition_duration"));
+            let ms = self.transition_ms(&label, duration, duration_ms);
+            configured.push((t, self.read_transition(t.kind, t.settings, ms)));
         }
-        let found = configured.iter().find(|t| t.name == current).copied();
-        let kind = match found {
-            Some(t) => t.base_kind(),
-            None if current == "Cut" => "cut_transition",
-            None => "fade_transition",
-        };
-        let settings = found.map_or(&Value::Null, |t| t.settings);
-        match kind {
-            "cut_transition" => Transition::default(),
-            "fade_transition" => Transition::fade(ms),
-            other => match self.transition_kind(other, settings) {
-                Ok(spec) => {
-                    let mut spec = spec;
-                    spec["duration_ms"] = Value::from(ms.max(1));
-                    match serde_json::from_value::<Transition>(spec) {
-                        Ok(transition) => transition,
-                        Err(err) => {
-                            self.unsupported(
-                                format!("transition {current:?}"),
-                                other,
-                                format!("its settings didn't convert ({err}); a fade instead"),
-                            );
-                            Transition::fade(ms.max(1))
-                        }
-                    }
-                }
-                Err(why) => {
-                    ms = ms.max(1);
-                    self.unsupported(
-                        format!("transition {current:?}"),
-                        other,
-                        format!("{why}; a {ms} ms fade instead"),
-                    );
-                    Transition::fade(ms)
-                }
-            },
+        ObsTransitions {
+            duration_ms,
+            configured,
         }
     }
 
-    /// An Isocast transition (as setup data, without its duration) for an
-    /// OBS transition of `kind` with `settings`, or why there is none.
-    fn transition_kind(&mut self, kind: &str, settings: &Value) -> Result<Value, String> {
-        let direction = || match text(settings, "direction").unwrap_or("left") {
-            "right" => "right",
-            "up" => "up",
-            "down" => "down",
-            _ => "left",
+    fn scene_transition(
+        &mut self,
+        label: &str,
+        private: &Value,
+        transitions: &ObsTransitions<'_>,
+    ) -> Option<Transition> {
+        let saved = &private["transition"];
+        let id = text(private, "transition_id")
+            .or_else(|| text(saved, "id"))
+            .filter(|id| !id.is_empty());
+        let reference = saved
+            .as_str()
+            .or_else(|| text(saved, "name"))
+            .filter(|name| !name.is_empty())
+            .or(id)?;
+        let settings = private
+            .get("transition_settings")
+            .unwrap_or(&saved["settings"]);
+        let result = if let Some(kind) = id
+            && settings.is_object()
+        {
+            self.read_transition(kind, settings, transitions.duration_ms)
+        } else {
+            transitions.find(reference).and_then(|index| match index {
+                Some(i) => transitions.configured[i].1.clone(),
+                None => {
+                    self.read_transition(id.unwrap_or(reference), settings, transitions.duration_ms)
+                }
+            })
         };
-        Ok(match kind {
+        match result {
+            Ok(mut transition) => {
+                if !matches!(transition.kind, TransitionKind::Cut) {
+                    let duration = private
+                        .get("transition_duration")
+                        .or_else(|| saved.get("duration"));
+                    transition.duration_ms = self.transition_ms(
+                        &format!("{label}'s transition"),
+                        duration,
+                        transition.duration_ms,
+                    );
+                }
+                Some(transition)
+            }
+            Err(reason) => {
+                self.unsupported(
+                    label,
+                    "scene",
+                    format!(
+                        "transition {reference:?}: {reason}; using the collection's transition"
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    /// Keep the current preset too, so it can be selected again later.
+    fn select_transition(
+        &mut self,
+        transitions: ObsTransitions<'_>,
+    ) -> (Transition, BTreeMap<String, Transition>) {
+        let current = text(self.collection, "current_transition").unwrap_or("Fade");
+        let selected = transitions.find(current);
+        let ms = transitions.duration_ms;
+        let mut presets = BTreeMap::new();
+        let (kind, active) = match &selected {
+            Ok(Some(i)) => {
+                let (t, result) = &transitions.configured[*i];
+                (t.kind, result.clone())
+            }
+            Ok(None) => (current, self.read_transition(current, &Value::Null, ms)),
+            Err(why) => ("transition", Err(why.clone())),
+        };
+        for (i, (t, result)) in transitions.configured.into_iter().enumerate() {
+            match result {
+                Ok(transition) => {
+                    presets.insert(t.name.to_string(), transition);
+                }
+                Err(why) if selected != Ok(Some(i)) => {
+                    self.unsupported(format!("transition {:?}", t.name), t.kind, why)
+                }
+                Err(_) => {}
+            }
+        }
+        let transition = active.unwrap_or_else(|why| {
+            let ms = ms.max(1);
+            self.unsupported(
+                format!("transition {current:?}"),
+                kind,
+                format!("{why}; a {ms} ms fade instead"),
+            );
+            Transition::fade(ms)
+        });
+        (transition, presets)
+    }
+
+    fn read_transition(
+        &mut self,
+        kind: &str,
+        settings: &Value,
+        ms: u32,
+    ) -> Result<Transition, String> {
+        let direction = text(settings, "direction").unwrap_or("left");
+        let mut spec = match unversioned(kind) {
+            "Cut" | "cut" | "cut_transition" => return Ok(Transition::default()),
+            "Fade" | "fade" | "fade_transition" => return Ok(Transition::fade(ms)),
             "swipe_transition" => serde_json::json!({
                 "kind": "swipe",
-                "direction": direction(),
+                "direction": direction,
                 "swipe_in": flag(settings, "swipe_in").unwrap_or(false),
             }),
             "slide_transition" => serde_json::json!({
                 "kind": "slide",
-                "direction": direction(),
+                "direction": direction,
             }),
             "fade_to_color_transition" => {
                 let color = obs_color(int(settings, "color").unwrap_or(0xFF00_0000), false);
@@ -3674,6 +3930,7 @@ impl<'a, 'v> Importer<'a, 'v> {
                     .next()
                     .unwrap_or(image)
                     .to_ascii_lowercase();
+                let mut custom_image = None;
                 let pattern = match name.trim_end_matches(".png") {
                     n if n.starts_with("linear-v") => "vertical",
                     n if n.starts_with("linear-t") || n.starts_with("linear-b") => "diagonal",
@@ -3687,6 +3944,10 @@ impl<'a, 'v> Importer<'a, 'v> {
                     n if n.starts_with("diamond") => "diamond",
                     n if n.starts_with("clock") || n.starts_with("radial") => "clock",
                     n if n.starts_with("checker") => "checkerboard",
+                    _ if image.contains(['/', '\\']) => {
+                        custom_image = Some(self.path(image));
+                        "horizontal"
+                    }
                     _ => {
                         self.notes.push(format!(
                             "luma wipe image {image:?} has no built-in match; a horizontal wipe"
@@ -3697,26 +3958,19 @@ impl<'a, 'v> Importer<'a, 'v> {
                 serde_json::json!({
                     "kind": "luma_wipe",
                     "pattern": pattern,
+                    "image": custom_image,
                     "softness": number(settings, "luma_softness").unwrap_or(0.03),
                     "invert": flag(settings, "luma_invert").unwrap_or(false),
                 })
             }
             "obs_stinger_transition" => {
                 let path = text(settings, "path")
-                    .filter(|p| !p.is_empty())
+                    .filter(|p| !p.trim().is_empty())
                     .ok_or("a stinger with no video file")?;
                 let mut spec = serde_json::json!({ "kind": "stinger", "file": self.path(path) });
                 // OBS's transition point is in milliseconds unless it counts
                 // frames (tp_type 1).
                 let point = number(settings, "transition_point").unwrap_or(0.0);
-                match int(settings, "tp_type").unwrap_or(0) {
-                    0 if point > 0.0 => spec["cut_point_ms"] = Value::from(point.round() as u32),
-                    0 => {}
-                    _ => self.notes.push(format!(
-                        "stinger {path:?}: its cut point counts frames; it cuts at the video's \
-                         middle instead"
-                    )),
-                }
                 if flag(settings, "track_matte_enabled").unwrap_or(false) {
                     let layout = match int(settings, "track_matte_layout").unwrap_or(0) {
                         0 => "side_by_side",
@@ -3724,12 +3978,26 @@ impl<'a, 'v> Importer<'a, 'v> {
                         _ => return Err("a track matte in a separate file isn't supported".into()),
                     };
                     spec["matte"] = serde_json::json!({ "layout": layout });
+                } else if int(settings, "tp_type").unwrap_or(0) != 0 {
+                    self.notes.push(format!(
+                        "stinger {path:?}: its cut point counts frames; it cuts at the video's \
+                         middle instead"
+                    ));
+                } else if point > 0.0 {
+                    spec["cut_point_ms"] = Value::from(point.round() as u32);
                 }
                 spec
             }
             "move_transition" => serde_json::json!({ "kind": "move" }),
             _ => return Err("there is no matching transition".into()),
-        })
+        };
+        spec["duration_ms"] = Value::from(ms.max(1));
+        let transition: Transition = serde_json::from_value(spec)
+            .map_err(|err| format!("its settings didn't convert ({err})"))?;
+        if let Some(issue) = transition.issues("transition").first() {
+            return Err(format!("{}: {}", issue.path, issue.message));
+        }
+        Ok(transition)
     }
 
     fn recording(&mut self) -> Recording {
@@ -3829,8 +4097,19 @@ impl<'a, 'v> Importer<'a, 'v> {
         (stream, audio)
     }
 
-    fn finish(mut self) -> (Imported, Findings) {
-        let transition = self.transition();
+    fn finish(mut self, include_hotkeys: bool) -> (Imported, Findings) {
+        let transitions = self.transitions();
+        self.add_scenes(&transitions);
+        let hotkeys = shortcuts::collection(&mut self, include_hotkeys);
+        let (transition, transition_presets) = self.select_transition(transitions);
+        if matches!(transition.kind, TransitionKind::Move(_))
+            && self
+                .scenes
+                .iter()
+                .any(|scene| scene.filters.iter().any(|f| f.enabled))
+        {
+            self.notes.push("Move transitions to or from a filtered scene use a fade to preserve the scene's effects".into());
+        }
         let recording = self.recording();
         let (stream, audio) = self.stream_and_audio();
         let (vertical, canvases) = match self.options.profile {
@@ -3885,12 +4164,13 @@ impl<'a, 'v> Importer<'a, 'v> {
             scenes: self.scenes,
             keyframes: Vec::new(),
             transition,
+            transition_presets,
             audio,
             recording,
             stream,
             vertical,
             canvases,
-            hotkeys: Default::default(),
+            hotkeys,
         };
         self.counts.scenes = setup.scenes.len();
         let imported = Imported {
@@ -4323,6 +4603,56 @@ mod tests {
     }
 
     #[test]
+    fn scene_audio_keeps_global_devices_and_nested_visibility() {
+        let mic = json!({"name": "Mic", "uuid": "m", "id": "coreaudio_input_capture"});
+        let desktop = json!({"name": "Desktop", "id": "coreaudio_output_capture"});
+        let mut saved = collection(json!([
+            mic.clone(), desktop.clone(),
+            {"name": "Music", "uuid": "a", "id": "sck_audio_capture",
+             "settings": {"type": 1, "application": "com.apple.Music"}},
+            {"name": "Clip", "id": "ffmpeg_source", "settings": {"local_file": "/m/clip.mov"}},
+            scene("Main", json!([
+                {"name": "Group", "visible": false},
+                {"name": "Music", "group_item_backup": true},
+                {"name": "Clip", "visible": false}
+            ])),
+            scene("Nested", json!([
+                {"source_uuid": "a", "locked": true},
+                {"name": "Music", "visible": false},
+                {"name": "Clip"}
+            ]))
+        ]));
+        saved["AuxAudioDevice1"] = mic;
+        saved["DesktopAudioDevice1"] = desktop;
+        saved["groups"] = json!([{"name": "Group", "id": "group",
+            "settings": {"items": [{"name": "Nested"}]}}]);
+        let imported = run(saved);
+        assert!(imported.problems.is_empty(), "{:?}", imported.problems);
+        let mut setup = Setup::from_toml(&imported.setup.to_toml().unwrap()).unwrap();
+        assert_eq!(
+            setup.recording.program.audio,
+            ["mic", "desktop", "music", "clip"]
+        );
+        assert!(!setup.source("mic").unwrap().audio.follow_scene);
+        assert!(!setup.source("desktop").unwrap().audio.follow_scene);
+        assert!(setup.source("music").unwrap().audio.follow_scene);
+        assert!(setup.source("clip").unwrap().audio.follow_scene);
+        let scenes = &mut setup.scenes;
+        assert_eq!(scenes[0].items.len(), 2);
+        assert!(scenes[0].shown_sources(scenes).is_empty());
+        assert!(scenes[1].items[0].locked);
+        assert_eq!(scenes[1].items[1].key(), Some("music-2"));
+        assert_eq!(scenes[1].all_sources(), ["clip"]);
+        scenes[0].items[0].visible = true;
+        assert_eq!(scenes[0].shown_sources(scenes), ["music", "clip"]);
+        assert_eq!(scenes[0].video_sources(scenes), ["clip"]);
+        scenes[1].items[0].visible = false;
+        assert_eq!(scenes[0].shown_sources(scenes), ["clip"]);
+        scenes[0].items[0].children[0].visible = false;
+        assert!(scenes[0].shown_sources(scenes).is_empty());
+    }
+
+    #[test]
     fn groups_become_items_with_children() {
         let group = json!({ "name": "Cards", "uuid": "g", "id": "group",
             "settings": { "cx": 400, "cy": 200, "items": [
@@ -4371,6 +4701,64 @@ mod tests {
         assert_eq!(rect(&scenes[1].items[0]), [200, 100, 400, 200]);
         assert_eq!(imported.setup.canvas.width, 3840);
         assert!(imported.problems.is_empty(), "{:?}", imported.problems);
+    }
+
+    #[test]
+    fn scene_filters_keep_order_and_belong_to_the_composite_only() {
+        let mut inner = scene("Inner", json!([{ "name": "A" }]));
+        inner["filters"] = json!([
+            { "name": "Grade", "id": "color_filter", "versioned_id": "color_filter_v2",
+              "settings": { "opacity": 0.5 } },
+            { "name": "Audio", "id": "gain_filter" },
+            { "name": "Grade", "id": "sharpness_filter", "enabled": false },
+            { "name": "Key", "id": "color_key_filter" },
+            { "name": "Record", "id": "source_record_filter" },
+            { "name": "Resize", "id": "crop_filter", "settings": { "left": 12 } },
+            { "name": "Unknown", "id": "shader_filter" }
+        ]);
+        let outer = scene("Outer", json!([{ "name": "Inner" }, { "name": "A" }]));
+        let imported = run(collection(json!([outer, image("A", "a"), inner])));
+        assert!(imported.problems.is_empty(), "{:?}", imported.problems);
+        assert_eq!(
+            (imported.counts.obs_filters, imported.counts.filters),
+            (7, 3)
+        );
+        assert_eq!(
+            imported
+                .unsupported
+                .iter()
+                .map(|u| u.kind.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "gain_filter",
+                "source_record_filter",
+                "crop_filter",
+                "shader_filter"
+            ]
+        );
+        assert!(
+            imported
+                .unsupported
+                .iter()
+                .all(|u| u.obs.starts_with("scene \"Inner\" filter "))
+        );
+        let setup = imported.setup;
+        assert!(setup.sources[0].filters.is_empty());
+        assert!(!setup.recording.iso.enabled);
+        assert!(setup.scenes[0].filters.is_empty());
+        assert_eq!(setup.scenes[0].items[0].scene.as_deref(), Some("inner"));
+        let chain = &setup.scenes[1].filters;
+        assert_eq!(
+            chain.iter().map(Filter::key).collect::<Vec<_>>(),
+            ["grade", "grade-2", "key"]
+        );
+        assert!(matches!(&chain[0].kind, FilterKind::ColorCorrection(c) if c.opacity == 0.5));
+        assert!(!chain[1].enabled);
+        assert!(matches!(chain[2].kind, FilterKind::ColorKey(_)));
+        assert_eq!(
+            Setup::from_toml(&setup.to_toml().unwrap()).unwrap().scenes,
+            setup.scenes
+        );
     }
 
     #[test]
@@ -4488,6 +4876,25 @@ mod tests {
     }
 
     #[test]
+    fn vst_import_never_installs_or_activates_code_or_saved_state() {
+        let imported = run(collection(json!([{
+            "name": "Mic", "id": "coreaudio_input_capture", "settings": {},
+            "filters": [
+                {"name": "room/fx", "id": "vst_filter", "enabled": true,
+                 "settings": {"plugin_path": "/tmp/effect.so", "chunk_data": "untrusted"}},
+                {"name": "Gain", "id": "gain_filter", "settings": {"db": 3}}
+            ]
+        }])));
+        assert_eq!(imported.unsupported[0].kind, "vst_filter");
+        let filters = &imported.setup.sources[0].audio_filters;
+        assert_eq!(filters.len(), 1);
+        assert_eq!(
+            filters[0].kind,
+            AudioFilterKind::Gain(Gain { gain_db: 3.0 })
+        );
+    }
+
+    #[test]
     fn advanced_masks_filters_become_mask_filters() {
         // As the plugin's collections store them (defaults left out).
         let filters = json!([
@@ -4505,7 +4912,9 @@ mod tests {
                             "shape_rotation": 24.0, "shape_invert": true } },
             { "name": "Cutout", "id": "advanced_masks_filter",
               "settings": { "mask_type": 2, "mask_source": "Logo",
-                            "mask_source_mask_properties_list": 1 } },
+                            "mask_source_mask_properties_list": 1,
+                            "mask_source_scaling_type": 1, "mask_source_mask_pct": 99,
+                            "mask_source_mask_width": 3840, "mask_source_mask_height": 2160 } },
             { "name": "Formula", "id": "advanced_masks_filter",
               "settings": { "shape_type": 7 } },
             { "name": "Grade", "id": "advanced_masks_filter",
@@ -4538,9 +4947,85 @@ mod tests {
         let logo = &imported.setup.sources[1].id;
         assert_eq!(cutout.mask_source.as_ref(), Some(logo));
         assert_eq!(cutout.channel, MaskChannel::Alpha);
+        assert_eq!((cutout.fit, cutout.scale), (MaskFit::Stretch, 1.0));
         assert_eq!(filters.len(), 3);
         assert_eq!(imported.unsupported.len(), 2, "{:?}", imported.unsupported);
         assert!(imported.problems.is_empty(), "{:?}", imported.problems);
+    }
+
+    #[test]
+    fn advanced_masks_keep_their_pixel_geometry_when_resizing_the_canvas() {
+        let mut cam = image("Cam", "cam");
+        cam["filters"] = json!([
+            { "name": "Star", "id": "advanced_masks_filter",
+              "settings": { "shape_type": 5, "shape_center_x": 960, "shape_center_y": 540,
+                            "shape_star_num_points": 7, "shape_star_outer_radius": 270,
+                            "shape_star_inner_radius": 50, "star_corner_radius": 5 } },
+            { "name": "Fade", "id": "advanced_masks_filter",
+              "settings": { "mask_type": 4, "mask_source_width": 640, "mask_source_height": 888,
+                            "mask_gradient_width": 96, "mask_gradient_position": 542,
+                            "mask_gradient_rotation": 90, "gradient_invert": true } },
+            { "name": "Wipe", "id": "advanced_masks_filter",
+              "settings": { "mask_type": 2, "mask_source": "Logo",
+                            "mask_source_mask_properties_list": 2, "mask_source_filter_multiplier": 4,
+                            "mask_source_scaling_type": 2, "mask_source_mask_pct": 75 } },
+        ]);
+        let imported = run_with(
+            collection(json!([cam, image("Logo", "logo")])),
+            Some((960, 540)),
+            None,
+        );
+        assert!(imported.problems.is_empty(), "{:?}", imported.problems);
+        assert!(
+            imported.unsupported.is_empty(),
+            "{:?}",
+            imported.unsupported
+        );
+        let filters = &imported.setup.sources[0].filters;
+        let FilterKind::ShapeMask(star) = &filters[0].kind else {
+            panic!("{filters:?}")
+        };
+        assert_eq!((star.shape, star.points), (MaskShape::Star, 7));
+        assert_eq!(star.radius, Radius::All(5.0));
+        // The top point is 270 px above the centre on the original 1080p canvas.
+        assert_eq!((star.x, star.width), (0.5, 540.0 / 1920.0));
+        assert!((star.y - star.height / 2.0 - 0.25).abs() < 1e-6);
+        assert!(imported.notes.iter().any(|n| n.contains("inner radius")));
+        let FilterKind::GradientMask(fade) = &filters[1].kind else {
+            panic!("{filters:?}")
+        };
+        assert!(fade.invert);
+        assert!((fade.x - 0.5).abs() < 1e-6 && (fade.y - 0.75).abs() < 1e-6);
+        assert!((fade.length * 888.0 - 96.0).abs() < 0.001);
+        let FilterKind::SourceMask(wipe) = &filters[2].kind else {
+            panic!("{filters:?}")
+        };
+        assert_eq!(wipe.channel, MaskChannel::Luminance);
+        assert_eq!((wipe.fit, wipe.scale), (MaskFit::None, 0.75));
+        assert_eq!((wipe.threshold, wipe.softness), (0.125, 0.25));
+    }
+
+    #[test]
+    fn advanced_masks_report_unmapped_settings() {
+        let mut cam = image("Cam", "cam");
+        cam["filters"] = json!([
+            { "name": "Polygon", "id": "advanced_masks_filter", "settings": { "shape_type": 4 } },
+            { "name": "Compressed", "id": "advanced_masks_filter",
+              "settings": { "mask_type": 2, "mask_source": "Logo",
+                            "mask_source_compression_list": 2, "mask_source_filter_multiplier": 4 } },
+            { "name": "Image", "id": "advanced_masks_filter",
+              "settings": { "mask_type": 3, "mask_source": "Logo" } },
+        ]);
+        let imported = run(collection(json!([cam, image("Logo", "logo")])));
+        assert!(imported.problems.is_empty(), "{:?}", imported.problems);
+        assert!(imported.notes.iter().any(|n| n.contains("polygon size")));
+        assert!(imported.notes.iter().any(|n| n.contains("compression")));
+        let FilterKind::SourceMask(mask) = &imported.setup.sources[0].filters[1].kind else {
+            panic!()
+        };
+        assert_eq!((mask.threshold, mask.softness), (0.5, 1.0));
+        assert_eq!(imported.unsupported.len(), 1);
+        assert!(imported.unsupported[0].reason.contains("image_mask"));
     }
 
     #[test]
@@ -4798,6 +5283,89 @@ mod tests {
     }
 
     #[test]
+    fn named_transitions_survive_selection_and_scene_overrides() {
+        let mut json = collection(json!([
+            { "name": "Left", "id": "scene",
+              "private_settings": { "transition": "Push", "transition_duration": 840 } },
+            { "name": "Right", "id": "scene", "private_settings": { "transition_id": "swipe_transition" } },
+            { "name": "Cut", "id": "scene", "private_settings": { "transition": "Cut" } },
+            { "name": "Fade", "id": "scene",
+              "private_settings": { "transition": "fade_transition", "transition_duration": 12000 } },
+            { "name": "Normal", "id": "scene", "private_settings": { "transition": "" } },
+        ]));
+        json["transition_duration"] = json!(460);
+        json["current_transition"] = json!("Push");
+        json["transitions"] = json!([
+            { "name": "Push", "id": "slide_transition", "settings": { "direction": "up" } },
+            { "name": "Reveal", "id": "swipe_transition", "versioned_id": "swipe_transition_v2",
+              "settings": { "direction": "right", "swipe_in": true } },
+            { "name": "Logo", "id": "obs_stinger_transition", "settings": {
+                "path": "/Users/me/intro.webm", "track_matte_enabled": true, "transition_point": 300 } },
+            { "name": "Stars", "id": "wipe_transition", "settings": { "luma_image": "/img/stars.png" } },
+        ]);
+        let Imported {
+            setup,
+            unsupported,
+            problems,
+            notes,
+            ..
+        } = run(json);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert!(problems.is_empty(), "{problems:?}");
+        let presets = &setup.transition_presets;
+        assert_eq!(setup.transition, presets["Push"]);
+        assert_eq!(setup.transition.duration_ms, 460);
+        let mut push = setup.transition.clone();
+        push.duration_ms = 840;
+        let scenes = &setup.scenes;
+        assert_eq!(scenes[0].transition, Some(push));
+        assert_eq!(scenes[1].transition.as_ref(), Some(&presets["Reveal"]));
+        let reveal = serde_json::to_value(&presets["Reveal"]).unwrap();
+        assert_eq!(reveal["direction"], "right");
+        assert_eq!(reveal["swipe_in"], true);
+        assert_eq!(presets["Logo"].file(), Some("~/intro.webm"));
+        assert_eq!(presets["Stars"].file(), Some("/img/stars.png"));
+        assert_eq!(scenes[2].transition, Some(Transition::default()));
+        assert_eq!(
+            scenes[3].transition,
+            Some(Transition::fade(MAX_TRANSITION_MS))
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("12000") && n.contains("Fade"))
+        );
+        assert_eq!(scenes[4].transition, None);
+    }
+
+    #[test]
+    fn unusable_transitions_warn_without_breaking_the_collection() {
+        let mut json = collection(json!([
+            { "name": "Broken", "id": "scene", "private_settings": { "transition": "Over" } },
+            { "name": "Ambiguous", "id": "scene", "private_settings": { "transition": "slide_transition" } },
+        ]));
+        json["transitions"] = json!([
+            { "name": "Over", "id": "fade_to_color_transition", "settings": { "switch_point": 150 } },
+            { "name": "A", "id": "slide_transition", "settings": { "direction": "up" } },
+            { "name": "B", "id": "slide_transition", "settings": { "direction": "down" } },
+        ]);
+        let Imported {
+            setup,
+            unsupported,
+            problems,
+            ..
+        } = run(json);
+        assert_eq!(setup.transition_presets.len(), 2);
+        assert!(setup.scenes.iter().all(|scene| scene.transition.is_none()));
+        assert!(problems.is_empty());
+        assert_eq!(unsupported.len(), 3);
+        assert!(unsupported[0].obs.contains("Broken"));
+        assert!(unsupported[0].reason.contains("switch_point"));
+        assert!(unsupported[1].obs.contains("Ambiguous"));
+        assert!(unsupported[1].reason.contains("more than one"));
+    }
+
+    #[test]
     fn source_record_filters_become_iso_files() {
         let record = |enabled: bool| {
             json!({ "name": "Source Record", "id": "source_record_filter", "enabled": enabled,
@@ -4827,6 +5395,160 @@ mod tests {
             imported.unsupported
         );
         assert_eq!(imported.counts.filters, 2);
+    }
+
+    #[test]
+    fn profile_hotkeys_keep_alternatives_and_paired_toggles() {
+        let obs = Profile::parse(
+            r#"[Hotkeys]
+OBSBasic.StartRecording={"bindings":[{"key":"OBS_KEY_F13"},{"control":true,"command":true,"alt":true,"key":"OBS_KEY_R"}]}
+OBSBasic.StopRecording={"bindings":[{"key":"OBS_KEY_F13"}]}
+OBSBasic.PauseRecording={"bindings":[{"key":"OBS_KEY_F14"}]}
+OBSBasic.UnpauseRecording={"bindings":[{"key":"OBS_KEY_F14"}]}
+OBSBasic.Transition={"bindings":[{"control":true,"alt":true,"key":"OBS_KEY_RETURN"}]}
+ReplayBuffer={"ReplayBuffer.Save":[{"key":"OBS_KEY_NUM3"}]}
+OBSBasic.StartStreaming={"bindings":[]}
+"#,
+        );
+        let (profile, findings) = profile_from(&obs, Path::new("Show/basic.ini"), None);
+        assert!(findings.unsupported.iter().all(|u| u.kind != "hotkey"));
+        let (keys, warnings) = profile.hotkeys.usable();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let by_key: BTreeMap<_, _> = keys
+            .values()
+            .map(|b| (b.keys.as_str(), b.action.as_str()))
+            .collect();
+        assert_eq!(
+            by_key,
+            BTreeMap::from([
+                ("f13", "recording.toggle"),
+                ("ctrl+alt+cmd+r", "recording.start"),
+                ("f14", "recording.pause_toggle"),
+                ("ctrl+alt+return", "transition.take"),
+                ("numpad_3", "replay.save"),
+            ])
+        );
+    }
+
+    #[test]
+    fn collection_hotkeys_use_the_imported_ids_and_check_profile_conflicts() {
+        let profile = Profile::parse(
+            r#"[Hotkeys]
+OBSBasic.StopStreaming={"bindings":[{"key":"OBS_KEY_F16"},{"key":"OBS_KEY_F17"}]}"#,
+        );
+        let mut live = scene(
+            "Live!",
+            json!([
+                {"name":"Logo?", "source_uuid":"two"},
+                {"name":"Logo!", "source_uuid":"one"},
+                {"name":"Logo!", "source_uuid":"one"}
+            ]),
+        );
+        live["hotkeys"] = json!({
+            "OBSBasic.SelectScene":[{"key":"OBS_KEY_F13"}],
+            "libobs.show_scene_item.Logo?":[{"key":"OBS_KEY_F14"}],
+            "libobs.hide_scene_item.Logo?":[{"key":"OBS_KEY_F14"}],
+            "libobs.hide_scene_item.Logo!":[{"key":"OBS_KEY_F18"}]
+        });
+        let mut json = collection(json!([
+            image("Logo!", "one"),
+            image("Logo?", "two"),
+            live,
+            scene("Live?", json!([]))
+        ]));
+        json["scene_order"] = json!([{"name":"Live?"},{"name":"Live!"}]);
+        json["AuxAudioDevice1"] = json!({
+            "name":"program", "id":"wasapi_input_capture", "push-to-talk":true,
+            "hotkeys":{
+                "libobs.push-to-talk":[{"key":"OBS_KEY_F15"}],
+                "libobs.mute":[{"key":"OBS_KEY_F16"}]
+            }
+        });
+        let options = Options {
+            profile: Some(&profile),
+            canvas: None,
+            fps: None,
+            devices: None,
+            content_size: &|_| None,
+            home: None,
+        };
+        let imported = import(&json, &options).unwrap();
+        let setup = Setup::from_toml(&imported.setup.to_toml().unwrap()).unwrap();
+        assert!(setup.source("program-2").unwrap().audio.muted);
+        let (_, profile) = setup.into_parts("Show");
+        let (keys, warnings) = profile.hotkeys.usable();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let by_key: BTreeMap<_, _> = keys.values().map(|b| (b.keys.as_str(), b)).collect();
+        assert_eq!(by_key.len(), 4);
+        assert_eq!(by_key["f13"].action, "scene.switch");
+        assert_eq!(by_key["f13"].args, json!({"scene":"live-2"}));
+        assert_eq!(by_key["f14"].action, "item.toggle");
+        assert_eq!(
+            by_key["f14"].args,
+            json!({"scene":"live-2","item":"logo-2"})
+        );
+        assert_eq!(by_key["f15"].action, "audio.push_to_talk");
+        assert_eq!(by_key["f15"].args, json!({"source":"program-2"}));
+        assert_eq!(by_key["f17"].action, "streaming.stop");
+        assert_eq!(
+            imported
+                .unsupported
+                .iter()
+                .filter(|u| u.reason.contains("f16: conflicting"))
+                .count(),
+            2
+        );
+        assert!(
+            imported
+                .unsupported
+                .iter()
+                .any(|u| u.reason.contains("ambiguous item"))
+        );
+
+        let (alone, _) = import_parts(&json, &options, false).unwrap();
+        assert!(alone.setup.hotkeys.is_absent());
+        assert!(
+            alone
+                .unsupported
+                .iter()
+                .any(|u| u.reason.contains("import the OBS profile"))
+        );
+    }
+
+    #[test]
+    fn unsafe_or_unmapped_hotkeys_never_clear_or_install_bindings() {
+        let obs = Profile::parse(
+            r#"[Hotkeys]
+OBSBasic.StartRecording={"bindings":[{"key":"OBS_KEY_R","command":true},{"key":"OBS_KEY_F15","alt":"yes"},{"key":"OBS_KEY_MOUSE4"}]}
+OBSBasic.StopRecording=broken
+program.screenshot={"bindings":[{"key":"OBS_KEY_F16"}]}
+OBSBasic.StartStreaming={"bindings":[{"key":"OBS_KEY_F16"}]}
+OBSBasic.Transition={"bindings":[{"key":"OBS_KEY_F17","command":"do not run"}]}
+"#,
+        );
+        let (profile, findings) = profile_from(&obs, Path::new("Show/basic.ini"), None);
+        assert!(profile.hotkeys.is_absent());
+        let skipped: Vec<_> = findings
+            .unsupported
+            .iter()
+            .filter(|u| u.kind == "hotkey")
+            .collect();
+        assert_eq!(skipped.len(), 7);
+        for reason in [
+            "reserved",
+            "alt must be a boolean",
+            "unknown key",
+            "invalid binding JSON",
+            "no equivalent",
+            "conflicting bindings",
+            "command must be a boolean",
+        ] {
+            assert!(
+                skipped.iter().any(|u| u.reason.contains(reason)),
+                "{skipped:?}"
+            );
+        }
+        assert!(run(collection(json!([]))).setup.hotkeys.is_absent());
     }
 
     #[test]

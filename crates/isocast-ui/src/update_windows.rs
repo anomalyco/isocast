@@ -10,7 +10,6 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -23,8 +22,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-use crate::app::App;
-use crate::{ToastKind, daemon};
+use crate::{daemon, update_host as host};
 
 const FEED: &str =
     "https://github.com/anomalyco/isocast/releases/latest/download/appcast-windows.xml";
@@ -210,10 +208,7 @@ fn api() -> Result<&'static Api> {
     Ok(API.get().expect("the updater API was installed"))
 }
 
-pub fn start(app: &Rc<App>) {
-    if app.mode.offscreen {
-        return;
-    }
+pub fn start() {
     let result = (|| -> Result<()> {
         let config = configuration()?;
         let api = api()?;
@@ -294,11 +289,7 @@ pub fn feed_url() -> Option<String> {
 
 fn explain(error: String) {
     isocast_diagnostics::diagnostic!("warn"; "updates: {error}");
-    let _ = slint::invoke_from_event_loop(move || {
-        crate::window::with_app(|app| {
-            app.toast(ToastKind::Warning, "Update waiting", error);
-        });
-    });
+    host::warning("Update waiting", error);
 }
 
 extern "C" fn aborted() {
@@ -332,9 +323,7 @@ extern "C" fn can_shutdown() -> i32 {
 }
 
 extern "C" fn shutdown() {
-    let _ = slint::invoke_from_event_loop(|| {
-        let _ = slint::quit_event_loop();
-    });
+    host::quit();
 }
 
 fn locked_installer(path: &Path) -> Result<File> {

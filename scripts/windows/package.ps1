@@ -9,13 +9,18 @@ param(
     [string]$Version,
     [string]$CertificateThumbprint,
     [string]$SignToolPath,
-    [string]$TimestampUrl
+    [string]$TimestampUrl,
+    [string]$CameraX64,
+    [string]$CameraX86
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
 $sign = [bool]$CertificateThumbprint
 if ($sign -ne [bool]$SignToolPath -or $sign -ne [bool]$TimestampUrl) { throw 'Signing requires CertificateThumbprint, SignToolPath and TimestampUrl together' }
+if (($CameraX64 -or $CameraX86) -and (-not $CameraX64 -or -not $CameraX86 -or -not $sign)) {
+    throw 'The optional DirectShow camera requires CameraX64, CameraX86 and production Authenticode signing together'
+}
 if ($sign) {
     if ($CertificateThumbprint -notmatch '^[0-9a-fA-F]{40}$') { throw 'CertificateThumbprint must be the 40-digit SHA-1 certificate identifier' }
     if ($TimestampUrl -notmatch '^https://[^\s"@]+$') { throw 'TimestampUrl must be HTTPS without credentials' }
@@ -29,10 +34,20 @@ function Assert-Signature([string]$Path) {
 }
 $BinDir = (Resolve-Path $BinDir).Path
 $CrtDir = (Resolve-Path $CrtDir).Path
+$appTarget = $env:ISOCAST_APP_TARGET
+if (-not $appTarget) { $appTarget = 'isocast-ui' }
+if ($appTarget -cnotin @('isocast-ui', 'isocast-rune')) { throw 'ISOCAST_APP_TARGET: choose isocast-ui or isocast-rune' }
+# Payload name -> Cargo binary. Both clients use the same installer shortcut.
 # isocastd starts the WGC/camera helper isocast-capture.exe and the browser
 # source helper isocast-browser.exe from its own folder.
-$executables = @('isocast.exe', 'isocastd.exe', 'isocast-ui.exe', 'isocast-capture.exe', 'isocast-browser.exe')
-foreach ($name in $executables) {
+$executables = [ordered]@{
+    'isocast.exe' = 'isocast.exe'
+    'isocastd.exe' = 'isocastd.exe'
+    'isocast-ui.exe' = "$appTarget.exe"
+    'isocast-capture.exe' = 'isocast-capture.exe'
+    'isocast-browser.exe' = 'isocast-browser.exe'
+}
+foreach ($name in $executables.Values) {
     if (-not (Test-Path -LiteralPath "$BinDir\$name" -PathType Leaf)) { throw "Missing executable: $BinDir\$name" }
 }
 if (-not (Test-Path "$CrtDir\vcruntime140.dll")) { throw 'CrtDir must be the x64 Microsoft Visual C++ redistributable CRT directory' }
@@ -55,7 +70,9 @@ if (-not (Test-Path "$compilerDir\ISCC.exe")) {
     $process = Start-Process $installer -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', ('/DIR="{0}"' -f $compilerDir)) -Wait -PassThru
     if ($process.ExitCode -ne 0) { throw "Inno Setup compiler installation failed: $($process.ExitCode)" }
 }
-foreach ($name in $executables) { Copy-Item "$BinDir\$name" $payload }
+foreach ($name in $executables.Keys) {
+    Copy-Item -LiteralPath "$BinDir\$($executables[$name])" -Destination "$payload\$name"
+}
 # App-local CRT avoids the machine-wide redistributable's admin prompt.
 Copy-Item "$CrtDir\*.dll" $payload
 & "$PSScriptRoot\stage-dxc.ps1" -Destination $payload -ToolsDir $ToolsDir
@@ -66,7 +83,7 @@ Copy-Item "$sparkle\COPYING" "$payload\LICENSE-WinSparkle"
 Copy-Item "$sparkle\COPYING.expat" "$payload\LICENSE-WinSparkle-expat"
 Copy-Item "$sparkle\isocast-build.json" "$payload\WinSparkle-build.json"
 # Read trust/build metadata from the actual packaged executable, not a writable
-# config file. This path initializes neither Slint nor the updater/network.
+# config file. This path initializes neither the GUI nor the updater/network.
 # isocast-ui.exe is a GUI program (no console window), so PowerShell's `&`
 # would neither wait for it nor set its exit code: start it explicitly.
 $infoFile = "$OutputDir\update-info.json"
@@ -78,8 +95,33 @@ if ($Version -and $Version -ne $info.build_version) { throw 'Version must match 
 $Version = $info.build_version
 if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw 'App build version must be X.Y.Z or X.Y.Z.N' }
 if ($sign -and $info.test_only) { throw 'A test-key/feed build cannot enter the production signing path' }
+$signTargets = @($executables.Keys)
+if ($CameraX64) {
+    # Only stage the pair. Registration is an explicit per-user camera
+    # action, never part of setup, an update, or starting a recording.
+    function Stage-Camera([string]$Source, [string]$Name, [string]$Machine) {
+        $dest = Join-Path $payload $Name
+        Copy-Item -LiteralPath $Source -Destination $dest
+        # Both filters run inside other applications, which cannot depend on
+        # the app-local CRT. Build each MSVC target with +crt-static.
+        $image = & dumpbin.exe /nologo /headers /exports /dependents $dest | Out-String
+        if ($LASTEXITCODE -ne 0 -or $image -notmatch "(?im)^\s*$Machine\s+machine\b" -or
+            $image -notmatch '(?im)^\s*DLL\s*$') { throw "Wrong DirectShow DLL architecture: $Name" }
+        foreach ($export in 'DllGetClassObject','DllCanUnloadNow','DllRegisterServer','DllUnregisterServer') {
+            if ($image -notmatch "(?im)^\s*\d+\s+[0-9a-f]+\s+[0-9a-f]+\s+$export(?:\s|$)") {
+                throw "Missing DirectShow export $export in $Name"
+            }
+        }
+        if ($image -match '(?im)^\s*(vcruntime|msvcp|concrt)\d+[^\\\r\n]*\.dll\s*$') {
+            throw "DirectShow DLL needs a non-system C++ runtime: $Name"
+        }
+    }
+    Stage-Camera $CameraX64 'isocast-camera-x64.dll' '8664'
+    Stage-Camera $CameraX86 'isocast-camera-x86.dll' '14C'
+    $signTargets += @('isocast-camera-x64.dll', 'isocast-camera-x86.dll')
+}
 if ($sign) {
-    foreach ($name in $executables) {
+    foreach ($name in $signTargets) {
         & $SignToolPath sign /fd SHA256 /td SHA256 /tr $TimestampUrl /sha1 $CertificateThumbprint "$payload\$name"
         if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed: $name" }
         Assert-Signature "$payload\$name"
@@ -93,6 +135,7 @@ $files = @(Get-ChildItem $payload -File | Sort-Object Name | ForEach-Object {
 })
 $metadata = [ordered]@{
     version=$Version
+    app_target=$appTarget
     architecture='x64'
     signed=$sign
     certificate_thumbprint=$CertificateThumbprint

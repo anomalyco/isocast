@@ -864,11 +864,17 @@ pub struct StreamStatus {
     pub target_audio_kbps: u32,
     #[serde(default)]
     pub frames_sent: u64,
-    /// Video frames that were never sent: dropped because the connection
-    /// couldn't keep up, while reconnecting, or because the encoder fell
-    /// behind. The program and recordings don't lose them.
+    /// Video frames lost to missed program ticks, encoder drops or live
+    /// send-queue congestion. Excludes frames discarded during an outage.
     #[serde(default)]
     pub dropped_frames: u64,
+    /// Encoded video discarded on disconnect or while waiting for the
+    /// next connection's first keyframe. Excludes initial startup.
+    #[serde(default)]
+    pub outage_frames: u64,
+    /// Total time spent reconnecting, including any current outage.
+    #[serde(default)]
+    pub outage_seconds: f64,
     /// Program mix chunks lost before encoding plus encoded AAC packets
     /// discarded during congestion/reconnects. These are stream-only losses.
     #[serde(default)]
@@ -886,13 +892,11 @@ pub struct StreamStatus {
     pub reconnects: u32,
     #[serde(default)]
     pub bytes_sent: u64,
-    /// The most recent error, kept after a reconnect succeeds (see
-    /// `reconnects`).
+    /// Why the stream failed, stopped or is reconnecting. Cleared when
+    /// the server accepts the stream again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// Why the stored key can't be used, though `key_set` (it was stored by
-    /// another build of Isocast, which this one may not read without
-    /// asking): store it again.
+    /// Why the engine can't currently read the saved key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_problem: Option<String>,
 }
@@ -936,6 +940,8 @@ impl StreamStatus {
             target_audio_kbps: settings.audio_bitrate_kbps,
             frames_sent: 0,
             dropped_frames: 0,
+            outage_frames: 0,
+            outage_seconds: 0.0,
             audio_dropouts: 0,
             bitrate_warning: None,
             congestion: 0.0,

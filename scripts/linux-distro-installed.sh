@@ -13,11 +13,12 @@ fedora)
 esac
 
 # Check the installed payload before adding the smoke harness's tools.
-for exe in /usr/bin/isocast{,d,-ui,-browser,-media}; do
+for exe in /usr/bin/isocast{,d,-ui,-browser,-media,-vst2}; do
   test -x "$exe"
   libs=$(ldd "$exe")
   if grep -F 'not found' <<< "$libs"; then exit 1; fi
 done
+/usr/bin/isocast-ui --version | grep -F '(Rune)'
 grep -Fx 'Exec=isocast-ui' /usr/share/applications/dev.isocast.Isocast.desktop
 test -s /usr/share/icons/hicolor/scalable/apps/dev.isocast.Isocast.svg
 command -v gtk4-broadwayd

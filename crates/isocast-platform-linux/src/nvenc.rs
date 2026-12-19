@@ -16,7 +16,7 @@ use isocast_engine::{EncodedVideo, LiveVideoSpec, ParameterSets, Time, VideoEnco
 use isocast_protocol::api::H264Profile;
 
 use crate::encoder::avcc;
-use crate::frames::Frame;
+use crate::frames::{EncoderInput, Frame};
 
 const MAX_PACKET: usize = 16 * 1024 * 1024;
 const ERROR_CAPACITY: usize = 512;
@@ -109,6 +109,7 @@ fn error_message(error: &[c_char; ERROR_CAPACITY]) -> String {
 pub struct Encoder {
     native: Native,
     spec: LiveVideoSpec,
+    input: EncoderInput,
     bitstream: Vec<u8>,
     parameters: ParameterSets,
     ready: Option<EncodedVideo>,
@@ -214,6 +215,7 @@ impl Encoder {
         Ok(Self {
             native,
             spec: *spec,
+            input: EncoderInput::new(spec.width, spec.height),
             bitstream: vec![0; MAX_PACKET],
             parameters,
             ready: None,
@@ -235,27 +237,25 @@ impl VideoEncoder for Encoder {
 
     fn encode(&mut self, frame: &Frame, pts: Time, keyframe: bool) -> Result<()> {
         ensure!(
-            frame.width() == self.spec.width && frame.height() == self.spec.height,
-            "video.frame: dimensions must match the encoder's configured size"
-        );
-        ensure!(
             pts.as_nanos() >= 0 && self.last.is_none_or(|last| pts > last),
             "video.pts: timestamps must be nonnegative and strictly increasing"
         );
-        if self.ready.is_some() {
+        if self.ready.is_some()
+            || !self.input.convert(frame, pts, |bgra, stride| {
+                let (staging, pitch) = self.native.staging()?;
+                bgra_to_nv12(
+                    bgra,
+                    stride,
+                    staging,
+                    pitch,
+                    self.spec.width as usize,
+                    self.spec.height as usize,
+                )
+            })?
+        {
             self.dropped += 1;
             return Ok(());
         }
-        let (staging, pitch) = self.native.staging()?;
-        let width = self.spec.width as usize;
-        bgra_to_nv12(
-            &frame.read_bgra()?,
-            width * 4,
-            staging,
-            pitch,
-            width,
-            self.spec.height as usize,
-        )?;
         let mut length = 0;
         let mut output_pts = 0;
         let mut idr = 0;
@@ -680,7 +680,7 @@ mod tests {
                         packed.extend_from_slice(&row[..width * 4]);
                     }
                     let mut reference = I420::new(width, height);
-                    reference.read_bgra(&packed).unwrap();
+                    reference.read_bgra(&packed, width * 4).unwrap();
                     let mut expected = Vec::new();
                     reference.write_nv12(&mut expected);
                     let mut dst = vec![0xad; pitch * height * 3 / 2];
@@ -715,7 +715,7 @@ mod tests {
                     bgra_to_nv12(black_box(&src), width * 4, &mut dst, pitch, width, height)
                         .unwrap();
                 } else {
-                    i420.read_bgra(black_box(&src)).unwrap();
+                    i420.read_bgra(black_box(&src), width * 4).unwrap();
                     i420.write_nv12(&mut packed);
                     for (row, input) in dst.chunks_exact_mut(pitch).zip(packed.chunks_exact(width))
                     {
@@ -767,9 +767,12 @@ mod tests {
         .collect();
         let workers: Vec<_> = encoders
             .into_iter()
-            .map(|mut encoder| {
+            // One live encoder gets a larger canvas. All three must
+            // decode at the configured stream size.
+            .zip([1, 1, 2])
+            .map(|(mut encoder, scale)| {
                 std::thread::spawn(move || {
-                    let mut pool = crate::frames::FramePool::new(320, 180).unwrap();
+                    let mut pool = crate::frames::FramePool::new(320 * scale, 180 * scale).unwrap();
                     let frame = pool
                         .draw(&mut |pixels, _| pixels.fill(255))
                         .unwrap()

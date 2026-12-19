@@ -194,7 +194,17 @@ pub(crate) fn canvas_statuses(state: &State, canvas: CanvasId) -> Vec<StreamStat
             // service, server and key are the setup's: what a new stream
             // would use (#59).
             let account = &destination.key_account;
-            let key_set = from_env || has_stream_key(state, account).unwrap_or(false);
+            let (key_set, problem) = if from_env {
+                (true, None)
+            } else {
+                match has_stream_key(state, account) {
+                    Ok(true) => (true, key_problem(account)),
+                    Err(_) if cfg!(target_os = "macos") => {
+                        (false, Some(crate::KEYCHAIN_UNAVAILABLE.to_owned()))
+                    }
+                    _ => (false, None),
+                }
+            };
             let mut offline = StreamStatus::offline_destination(&destination, key_set);
             offline.canvas = canvas;
             let mut status = match known {
@@ -208,9 +218,7 @@ pub(crate) fn canvas_statuses(state: &State, canvas: CanvasId) -> Vec<StreamStat
                 },
                 None => offline,
             };
-            if key_set && !from_env {
-                status.key_problem = key_problem(account);
-            }
+            status.key_problem = problem;
             out.push(status);
         }
     }

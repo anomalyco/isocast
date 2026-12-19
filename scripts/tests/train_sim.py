@@ -462,11 +462,18 @@ elif mode in ("two", "orphan"):
     )
     print(f"PASS: {mode}: concurrent invocations preserved one candidate and one publication")
 elif mode == "cancelled":
+    # Force both pushes into the same Git timestamp, even on a slow runner.
+    env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = "2026-01-01T00:00:00Z"
     (root / "cancel-candidate").touch()
     out = go(["1", "8"], "cancelled", 1)
     assert "no final CI verdict" in out and git("rev-parse", "main") == main
     old = journal()["candidate"]
     (root / "cancel-candidate").unlink()
     go(["1", "8"], "replace", 0)
-    assert old != journal()["candidate"] and (root / "events").read_text().count("workspace ") == 1
+    new = journal()["candidate"]
+    assert old != new, (old, new)
+    assert git("rev-parse", old + "^{tree}", cwd=root / "origin") == git(
+        "rev-parse", new + "^{tree}", cwd=root / "origin"
+    )
+    assert (root / "events").read_text().count("workspace ") == 1
     print("PASS: cancelled candidate did not land; fresh green candidate did")

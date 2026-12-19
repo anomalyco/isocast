@@ -260,9 +260,9 @@ pub struct VirtualCameraStatus {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// cmio-iosurface, or diagnostic-iosurface (explicit development probe).
+    /// The output backend, e.g. cmio-iosurface, windows-directshow or v4l2loopback.
     pub transport: String,
-    /// Name and node of the opened camera (Linux), not a guessed device name.
+    /// Name of the output device (and its node on Linux).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
     pub frames_sent: u64,
@@ -279,8 +279,10 @@ pub struct VirtualCameraStatus {
     pub governor_fps: Option<u32>,
     /// Host-clock picture timestamp to sink enqueue, not camera-client latency.
     pub enqueue_latency_us: crate::api::Percentiles,
-    /// This engine carries the camera extension (the release app), so
-    /// `virtual_camera_remove` can take it out of macOS.
+    /// The engine can register or repair the signed Windows camera locally.
+    #[serde(default)]
+    pub installable: bool,
+    /// The engine can remove this camera locally.
     #[serde(default)]
     pub removable: bool,
 }

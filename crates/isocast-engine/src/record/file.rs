@@ -1490,11 +1490,11 @@ mod tests {
         use std::sync::mpsc::sync_channel;
         let epoch = at(960);
         let web = Arc::<Routes<()>>::default();
-        let program = Arc::<Routes<()>>::default();
+        let program = Arc::<super::super::mix::ProgramAudio<()>>::default();
         let (tx, _rx) = sync_channel(1);
         web.add_mix_input(tx, 0, true, "web", Arc::default(), program.clone());
         let mut files = Vec::new();
-        for (kind, route) in [("browser", &web), ("program", &program)] {
+        for (kind, route) in [("browser", &web), ("program", &program.routes)] {
             let mut plan = plan(kind, epoch);
             let p = Arc::get_mut(&mut plan).unwrap();
             p.audio.push(kind.into());
@@ -1632,6 +1632,43 @@ mod tests {
             super::super::head_dropped(&program, engine, engine.add_ticks(4, 30)),
             4
         );
+    }
+
+    #[test]
+    fn a_late_start_after_a_pause_keeps_live_and_saved_timing_in_sync() {
+        use super::super::{STALL_AFTER, live_status};
+        use std::time::Duration;
+
+        let shared = Shared {
+            epoch: Time::from_nanos(1_271_969_827_375),
+            end: AtomicI64::new(i64::MAX),
+        };
+        let at = |seconds| shared.epoch.add_ticks(seconds, 1);
+        // Split after a two-second pause. The first picture is 4½ slots
+        // into this take, as on a 30 fps canvas with a 60 fps main grid.
+        let epoch = at(4);
+        let first = epoch + Duration::from_millis(150);
+        let end = first.add_ticks(30, 30);
+        for (kind, expected) in [(isocast_protocol::PROGRAM, 4), ("camera", 0)] {
+            let clock = Arc::new(RecordingClock::new(shared.epoch, [30].into_iter()));
+            clock.change(true, at(1), None).unwrap();
+            clock.change(false, at(3), None).unwrap();
+            let plans = [plan(kind, epoch)];
+            let mut file = OpenFile::new(Count::default(), plans[0].clone(), clock.clone());
+            let drops =
+                |now| live_status(&plans, vec![], &shared, now, &clock).files[0].dropped_frames;
+            assert_eq!(drops(first + STALL_AFTER), expected);
+            for i in 0..30 {
+                file.video(Some(&()), first.add_ticks(i, 30), end).unwrap();
+            }
+            assert_eq!(drops(end), expected);
+            // One second committed from the file's start, not the take's.
+            plans[0].committed.store(1_000_000_000, Ordering::Relaxed);
+            assert_eq!(plans[0].recoverable(epoch, &clock.state.read()), Some(1.15));
+            let report = file.finish(end, Ok(())).unwrap();
+            assert_eq!(report.start_offset_seconds, 0.15);
+            assert_eq!(report.dropped_frames, expected);
+        }
     }
 
     #[test]

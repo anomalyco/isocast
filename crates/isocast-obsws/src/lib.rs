@@ -99,6 +99,12 @@ impl Server {
     /// Listen on `config.addr` and serve clients until dropped. Fails if
     /// the address can't be bound (the port is taken).
     pub fn start(config: Config, engine: Arc<dyn Engine>) -> io::Result<Self> {
+        if !config.addr.ip().is_loopback() && config.password.as_deref().is_none_or(str::is_empty) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "obs-websocket without a password requires a loopback address",
+            ));
+        }
         let listener = TcpListener::bind(config.addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;

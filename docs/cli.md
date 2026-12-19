@@ -138,6 +138,7 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
   - [`isocast vcam start`](#isocast-vcam-start)
   - [`isocast vcam stop`](#isocast-vcam-stop)
   - [`isocast vcam status`](#isocast-vcam-status)
+  - [`isocast vcam install`](#isocast-vcam-install)
   - [`isocast vcam remove`](#isocast-vcam-remove)
 - [`isocast api`](#isocast-api)
   - [`isocast api spec`](#isocast-api-spec)
@@ -212,7 +213,7 @@ Commands:
   roots        The folders other computers can use (remote control and obs-websocket clients): see and, on this machine, choose them
   files        Browse the engine's disk (names, sizes and dates only), as the app's engine file pickers do: on another computer, only inside the folders other computers can use
   projector    Projectors: the program, the preview, a scene, a source or a multiview grid, full screen on a display or in a window (the app shows them)
-  vcam         Feed a picture to Isocast Virtual Camera (extension approval required once)
+  vcam         Configure and control Isocast Virtual Camera
   api          The engine API itself: its methods, params and results
   debug        Developer mode, for testing a build locally: verbose logs of every API call and component, and frame timing traces while recording
   watch        Print events from isocastd as they happen, until Ctrl-C
@@ -1726,7 +1727,7 @@ Usage: isocast stream [OPTIONS] <COMMAND>
 Commands:
   start        Go live: stream the program (the canvas and the program mix) to the live setup's [stream] destinations (every enabled one), starting the live engine if needed. Recordings start and stop without touching it. Returns once each is live or failed, or says why not
   stop         Stop streaming (to every destination of the canvas, or --only those); the other canvas's streams keep going
-  status       Show each destination's state, bitrates, dropped frames, congestion and reconnects, and whether its stream key is set
+  status       Show each destination's state, bitrates, dropped frames, outages, congestion and reconnects, and whether its stream key is set
   destination  Add, remove or change the places the program streams to
   key          Keep or remove the stream key (in the Keychain, never in a setup)
   speed-test   Measure the upload speed to the service's ingest (a short publish of filler: Twitch's bandwidth test mode, or a custom server, which shows it for a few seconds if it relays to a live service) and recommend a stream bitrate. YouTube, Facebook and Kick have no test mode, so they get a safe bitrate instead, with the reason
@@ -1770,7 +1771,7 @@ Options:
 ## isocast stream status
 
 ```text
-Show each destination's state, bitrates, dropped frames, congestion and reconnects, and whether its stream key is set
+Show each destination's state, bitrates, dropped frames, outages, congestion and reconnects, and whether its stream key is set
 
 Usage: isocast stream status [OPTIONS]
 
@@ -2395,16 +2396,17 @@ Options:
 ## isocast vcam
 
 ```text
-Feed a picture to Isocast Virtual Camera (extension approval required once)
+Configure and control Isocast Virtual Camera
 
 Usage: isocast vcam [OPTIONS] <COMMAND>
 
 Commands:
-  start   Start the live setup's virtual_camera selection. Never installs anything
-  stop    Stop feeding the camera, restoring the Isocast waiting card
-  status  Output state, format, counters, enqueue latency and last error
-  remove  Remove the camera from macOS before deleting Isocast (release app): stops it, then macOS asks for an administrator password
-  help    Print this message or the help of the given subcommand(s)
+  start    Start the live setup's virtual_camera selection
+  stop     Stop feeding the camera, restoring the Isocast waiting card
+  status   Output state, format, counters, enqueue latency and last error
+  install  Install or repair the signed DirectShow camera for this Windows user [alias: repair]
+  remove   Remove this user's Windows camera registration or the macOS extension
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
       --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
@@ -2414,7 +2416,7 @@ Options:
 ## isocast vcam start
 
 ```text
-Start the live setup's virtual_camera selection. Never installs anything
+Start the live setup's virtual_camera selection
 
 Usage: isocast vcam start [OPTIONS]
 
@@ -2450,10 +2452,23 @@ Options:
   -h, --help             Print help
 ```
 
+## isocast vcam install
+
+```text
+Install or repair the signed DirectShow camera for this Windows user
+
+Usage: isocast vcam install [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print camera registration and readiness as JSON
+  -h, --help             Print help
+```
+
 ## isocast vcam remove
 
 ```text
-Remove the camera from macOS before deleting Isocast (release app): stops it, then macOS asks for an administrator password
+Remove this user's Windows camera registration or the macOS extension
 
 Usage: isocast vcam remove [OPTIONS]
 

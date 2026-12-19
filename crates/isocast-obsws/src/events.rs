@@ -12,7 +12,7 @@ use isocast_protocol::stream::StreamState;
 use isocast_protocol::virtual_camera::VirtualCameraState;
 use serde_json::{Value, json};
 
-use crate::requests::{Ctx, db_to_mul, monitor_type, settings_of, stream_state, transition_name};
+use crate::requests::{Ctx, db_to_mul, monitor_type, preset_name, settings_of, stream_state};
 use crate::world::{self, World, uuid};
 
 /// obs-websocket's EventSubscription bits.
@@ -671,8 +671,8 @@ fn diff(old: &World, new: &World) -> Vec<ObsEvent> {
 
     // The transition.
     if let (Some(a), Some(b)) = (&old.setup, &new.setup) {
-        let (old_name, _) = transition_name(&a.transition);
-        let (new_name, _) = transition_name(&b.transition);
+        let old_name = preset_name(a, &a.transition);
+        let new_name = preset_name(b, &b.transition);
         if old_name != new_name {
             out.push(ev(
                 sub::TRANSITIONS,

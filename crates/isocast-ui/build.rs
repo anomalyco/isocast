@@ -1,4 +1,7 @@
 fn main() {
+    // Both desktop clients use this build script and the same native assets.
+    let assets = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .join("../isocast-ui");
     // The interface itself (ui/*.slint) is compiled by isocast-ui-interface,
     // a library of its own, so the one huge generated module builds once
     // per profile instead of once for the app and again for its tests.
@@ -7,8 +10,7 @@ fn main() {
     // ("Isocast" in the menu bar's app menu and the Dock) when it runs
     // outside a bundle, as `cargo run` does.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        let plist =
-            std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("Info.plist");
+        let plist = assets.join("Info.plist");
         println!("cargo:rerun-if-changed={}", plist.display());
         println!(
             "cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}",
@@ -22,8 +24,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {
-        let ico = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())
-            .join("windows/isocast.ico");
+        let ico = assets.join("windows/isocast.ico");
         println!("cargo:rerun-if-changed={}", ico.display());
         let res = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("isocast.res");
         std::fs::write(

@@ -331,19 +331,16 @@ pub enum Method {
     /// registered chords. Matching global/focused presses within 100 ms fire
     /// once; registration alone is not evidence of native delivery.
     HotkeysInput(crate::hotkeys::InputParams),
-    /// Feed the configured picture to the installed macOS camera extension.
-    /// Returns [`crate::virtual_camera::VirtualCameraStatus`]. Does not install it.
+    /// Feed the configured picture to the virtual camera. On Windows this
+    /// requires an installed DirectShow camera and never changes registration.
     VirtualCameraStart,
     /// Stop feeding the camera; applications see its Isocast waiting card.
     VirtualCameraStop,
     /// Camera state, output format, counters and any failure.
     VirtualCameraStatus,
-    /// Remove Isocast Virtual Camera from macOS (deactivate the release
-    /// app's camera extension) so Isocast can be deleted cleanly: stops the
-    /// camera first; macOS asks for an administrator password, and the call
-    /// waits for it (up to about 4 minutes). Returns
-    /// [`crate::virtual_camera::VirtualCameraRemoval`]. Refused by a
-    /// development engine (scripts/vcam-uninstall.sh removes its camera).
+    /// Remove the current user's DirectShow registration on Windows, or
+    /// deactivate the release camera extension on macOS (stops the camera
+    /// and waits up to about 4 minutes for administrator approval). Local only.
     VirtualCameraRemove,
     /// Stop recording if needed, then exit the daemon.
     Shutdown,
@@ -536,6 +533,9 @@ pub enum Method {
     /// Returns [`ScreenPicked`]. Only on this machine; refused where
     /// `devices` lists screens and windows instead (macOS, Windows).
     ScreenPick(ScreenPickParams),
+    /// Install or repair the signed DirectShow camera for the current
+    /// Windows user. Local only. The camera must be stopped and stays off.
+    VirtualCameraInstall,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

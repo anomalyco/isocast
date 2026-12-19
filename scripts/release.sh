@@ -65,7 +65,7 @@ Developer ID builds embed the virtual camera extension and need its two Develope
 provisioning profiles: ISOCAST_ENGINE_PROFILE (dev.isocast.isocastd, System Extension
 capability) and ISOCAST_CAMERA_PROFILE (dev.isocast.isocastd.camera); defaults
 ~/.config/isocast-release-secrets/isocast-{engine,camera}.provisionprofile.
-ISOCAST_APP_TARGET selects isocast-ui (default) or isocast-app (retired web app).
+ISOCAST_APP_TARGET selects isocast-ui (default), isocast-rune or isocast-app (retired web app).
 Notarization uses the login keychain profile isocast-notary. Waits report progress
 every 20s; submission ids are saved for safe resume. Never publishes or pushes git.
 CI: ISOCAST_SIGN_KEYCHAIN/ISOCAST_SIGN_IDENTITY select the temporary signing key;
@@ -94,7 +94,11 @@ while [ $# -gt 0 ]; do
         *) die "unknown option: $1 (see --help)" ;;
     esac
 done
-case "$app_target" in isocast-app|isocast-ui) ;; *) die 'ISOCAST_APP_TARGET: choose isocast-app or isocast-ui' ;; esac
+case "$app_target" in
+    isocast-ui|isocast-rune) app_executable=isocast-ui ;;
+    isocast-app) app_executable=isocast-app ;;
+    *) die 'ISOCAST_APP_TARGET: choose isocast-ui, isocast-rune or isocast-app' ;;
+esac
 [ "$ad_hoc" = 0 ] || { [ "$draft:$notarize:$runtime" = 0:0:0 ] || die 'finalization refuses ad-hoc artifacts'; }
 [ "$(uname -s)/$(uname -m)" = Darwin/arm64 ] || die 'build on an Apple-silicon Mac'
 if [ -n "$update_test" ]; then
@@ -229,7 +233,7 @@ run env CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_V
     nice -n 10 cargo build --locked --release --target aarch64-apple-darwin \
     -p "$app_target" -p isocast-daemon -p isocast-cli
 binary_dir="$target/aarch64-apple-darwin/release"
-run cp "$binary_dir/$app_target" "$app/Contents/MacOS/$app_target"
+run cp "$binary_dir/$app_target" "$app/Contents/MacOS/$app_executable"
 run cp "$binary_dir/isocast" "$app/Contents/MacOS/isocast"
 run cp "$binary_dir/isocastd" "$engine/Contents/MacOS/$engine_executable"
 # The CMIO camera extension (camera-extension/), embedded in the engine helper
@@ -274,7 +278,7 @@ for source,dest,identifier,name,binary in [
 ext=Path(engine,"Contents/Library/SystemExtensions/dev.isocast.isocastd.camera.systemextension/Contents/Info.plist")
 p=plistlib.loads(ext.read_bytes())
 p.update(CFBundleShortVersionString=version,CFBundleVersion=build_version)
-ext.write_bytes(plistlib.dumps(p))' "$app" "$engine" "$version" "$app_target" "$build_version" "$bundle_id" "$feed_url" "$sparkle_key" \
+ext.write_bytes(plistlib.dumps(p))' "$app" "$engine" "$version" "$app_executable" "$build_version" "$bundle_id" "$feed_url" "$sparkle_key" \
     "$engine_executable" "${update_test:+${ISOCAST_UPDATE_TEST_ENV:-}}"
 run xcrun actool "$root/crates/isocast-app/bundle/Isocast.icon" --compile "$app/Contents/Resources" \
     --platform macosx --minimum-deployment-target 14.0 --app-icon Isocast \
@@ -356,12 +360,13 @@ run bash -c 'cd "$1" && shasum -a 256 "$2" > "$2.sha256" && shasum -a 256 -c "$2
 mode=developer-id
 if [ "$ad_hoc" = 1 ]; then mode=ad-hoc; fi
 if [ -n "$update_test" ]; then mode=update-test; fi
-run python3 -c 'import hashlib,json,subprocess,sys
+run python3 -c 'import hashlib,json,plistlib,subprocess,sys
 from pathlib import Path
 w=Path(sys.argv[1]); app=w/"Isocast.app"; target=sys.argv[4]
+executable=plistlib.loads((app/"Contents/Info.plist").read_bytes())["CFBundleExecutable"]
 engine="Contents/Helpers/Isocast Engine.app/Contents"
 camera=f"{engine}/Library/SystemExtensions/dev.isocast.isocastd.camera.systemextension/Contents"
-paths=[f"Contents/MacOS/{target}","Contents/MacOS/isocast","Contents/Info.plist",
+paths=[f"Contents/MacOS/{executable}","Contents/MacOS/isocast","Contents/Info.plist",
        f"{engine}/MacOS/{sys.argv[9]}",f"{engine}/Info.plist",
        f"{camera}/MacOS/IsocastCamera",f"{camera}/Info.plist"]
 if sys.argv[3]!="ad-hoc": paths+=[f"{engine}/embedded.provisionprofile",f"{camera}/embedded.provisionprofile"]

@@ -47,8 +47,9 @@ else
 fi
 
 # 2. Refuse secrets and AI attribution.
+apple_password='(^|[^a-z-])[a-z]{4}-[a-z]{4}-[a-z]{4}-[a-z]{4}([^a-z-]|$)'
 patterns=(
-    '(^|[^a-z-])[a-z]{4}-[a-z]{4}-[a-z]{4}-[a-z]{4}([^a-z-]|$)'  # Apple app-specific passwords (not slugs)
+    "$apple_password"
     'AKIA[0-9A-Z]{16}'                           # AWS access keys
     'gh[pousr]_[A-Za-z0-9]{30,}'                 # GitHub tokens
     'github_pat_[A-Za-z0-9_]{30,}'
@@ -67,6 +68,23 @@ for p in "${patterns[@]}"; do
     # Report filenames, never the matching credential itself.
     grep -R -I -l -E --exclude=Cargo.lock --exclude=publish-snapshot.sh \
         -e "$p" "$staging" >"$work/hits" 2>&1 || rc=$?
+    if [ "$rc" = 0 ] && [ "$p" = "$apple_password" ]; then
+        # One public Rune crate has the shape of an Apple app-specific password.
+        # Recheck its notices without that name, including the rest of the line.
+        while IFS= read -r path; do
+            case "$path" in
+                "$staging/THIRD_PARTY_NOTICES"|"$staging/scripts/third-party-notices.sh")
+                    sed 's/rune-tiny-skia-path/[crate]/g' "$path" >"$work/notices"
+                    check=0
+                    grep -E -e "$p" "$work/notices" >/dev/null || check=$?
+                    [ "$check" = 1 ] && continue
+                    ;;
+            esac
+            printf '%s\n' "$path"
+        done <"$work/hits" >"$work/confirmed"
+        [ -s "$work/confirmed" ] || continue
+        mv "$work/confirmed" "$work/hits"
+    fi
     if [ "$rc" = 0 ]; then
         echo "publish: refused, a file matches /$p/:" >&2
         head -5 "$work/hits" >&2

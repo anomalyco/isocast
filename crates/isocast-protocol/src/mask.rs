@@ -714,6 +714,7 @@ impl crate::Setup {
 pub(crate) fn check_mask_refs(setup: &crate::Setup, video: &[&str], issues: &mut Issues) {
     let scenes: Vec<&str> = setup.scenes.iter().map(|s| s.id.as_str()).collect();
     for (i, source) in setup.sources.iter().enumerate() {
+        let mut chain = None;
         for (j, filter) in source.filters.iter().enumerate() {
             let crate::FilterKind::SourceMask(mask) = &filter.kind else {
                 continue;
@@ -738,89 +739,63 @@ pub(crate) fn check_mask_refs(setup: &crate::Setup, video: &[&str], issues: &mut
                         list(scenes.iter().copied())
                     ),
                 ),
-                Some(_)
-                    if filter.enabled && !needs_itself(setup, &source.id) && {
-                        let deep = depth(setup, &source.id, &mut Default::default());
-                        deep > MAX_MASK_DEPTH
-                    } =>
-                {
-                    issues.add(
-                        format!(
-                            "{path}.{}",
-                            if mask.mask_scene.is_some() {
-                                "mask_scene"
-                            } else {
-                                "mask_source"
-                            }
-                        ),
-                        format!(
+                Some(reference) if filter.enabled => {
+                    let deep = chain.get_or_insert_with(|| {
+                        depth(setup, &source.id, &mut Vec::new(), &mut Default::default())
+                    });
+                    let reason = match *deep {
+                        Some(n) if n <= MAX_MASK_DEPTH => continue,
+                        Some(_) => format!(
                             "masks reach more than {MAX_MASK_DEPTH} deep from {:?} (a mask's \
                              source masked in turn, and so on); mask with fewer steps",
                             source.id
                         ),
-                    )
+                        None => format!(
+                            "the mask shows {:?} itself (through its own picture or another mask), \
+                             which would need the picture before it is drawn; mask with something \
+                             that doesn't show it",
+                            source.id
+                        ),
+                    };
+                    let field = match reference {
+                        MaskRef::Source(_) => "mask_source",
+                        MaskRef::Scene(_) => "mask_scene",
+                    };
+                    issues.add(format!("{path}.{field}"), reason);
                 }
-                Some(_) if filter.enabled && needs_itself(setup, &source.id) => issues.add(
-                    format!(
-                        "{path}.{}",
-                        if mask.mask_scene.is_some() {
-                            "mask_scene"
-                        } else {
-                            "mask_source"
-                        }
-                    ),
-                    format!(
-                        "the mask shows {:?} itself (through its own picture or another mask), \
-                         which would need the picture before it is drawn; mask with something \
-                         that doesn't show it",
-                        source.id
-                    ),
-                ),
                 _ => {}
             }
         }
     }
 }
 
-/// How many masks deep source `id`'s masks reach (0 with none). Each
-/// source is worked out once; a cycle (reported apart) counts as ending.
+/// How many masks deep `id` reaches, or None if the starting source needs
+/// itself. Stop at the first step beyond the limit, even on invalid input.
 fn depth<'a>(
     setup: &'a crate::Setup,
     id: &'a str,
-    known: &mut std::collections::HashMap<&'a str, Option<u32>>,
-) -> u32 {
-    match known.get(id) {
-        Some(Some(depth)) => return *depth,
-        // On the path being worked out: a cycle.
-        Some(None) => return 0,
-        None => {}
+    path: &mut Vec<&'a str>,
+    known: &mut std::collections::HashMap<&'a str, u32>,
+) -> Option<u32> {
+    if path.first() == Some(&id) {
+        return None;
     }
-    known.insert(id, None);
-    let deepest = setup
-        .mask_deps(id)
-        .into_iter()
-        .map(|next| depth(setup, next, known) + 1)
-        .max()
-        .unwrap_or(0);
-    known.insert(id, Some(deepest));
-    deepest
-}
-
-/// Whether source `id`'s masks need its own picture.
-fn needs_itself(setup: &crate::Setup, id: &str) -> bool {
-    let mut seen: Vec<&str> = Vec::new();
-    let mut todo = setup.mask_deps(id);
-    while let Some(next) = todo.pop() {
-        if next == id {
-            return true;
-        }
-        if seen.contains(&next) {
-            continue;
-        }
-        seen.push(next);
-        todo.extend(setup.mask_deps(next));
+    // The caller already counts the step to `id`. A cycle further down
+    // the chain is reported against the sources in that cycle.
+    if path.len() > MAX_MASK_DEPTH as usize || path.contains(&id) {
+        return Some(0);
     }
-    false
+    if let Some(&deep) = known.get(id) {
+        return Some(deep);
+    }
+    path.push(id);
+    let mut deepest = 0;
+    for next in setup.mask_deps(id) {
+        deepest = deepest.max(depth(setup, next, path, known)? + 1);
+    }
+    path.pop();
+    known.insert(id, deepest);
+    Some(deepest)
 }
 
 fn list<'a>(ids: impl Iterator<Item = &'a str>) -> String {
@@ -912,6 +887,17 @@ filters = [
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].0, "sources.cam.filters[0].mask_source");
         assert!(found[0].1.contains("more than 16 deep"), "{found:?}");
+        // A loop past the limit is already invalid before following
+        // the last link back to cam.
+        let looped =
+            sources.clone() + "filters = [{ kind = \"source_mask\", mask_source = \"cam\" }]\n";
+        let found = problems(&looped, "");
+        assert_eq!(found.len(), 18, "{found:?}");
+        assert!(
+            found
+                .iter()
+                .all(|(_, reason)| reason.contains("more than 16 deep"))
+        );
         // One step less is fine.
         let fewer = sources.replace(
             "filters = [{ kind = \"source_mask\", mask_source = \"m17\" }]\n",
