@@ -1915,7 +1915,10 @@ impl Daemon {
             Method::Get(params) => self.get(params.unwrap_or_default()).and_then(to_json),
             Method::Plan(change) => {
                 let state = self.state.read();
-                plan(&state, *change, &self.plugins).and_then(to_json)
+                let old = state.setup.clone();
+                let mut check_shader =
+                    |field: &str, path: &str| self.check_shader_file(field, path, old.as_ref());
+                plan(&state, *change, &self.plugins, Some(&mut check_shader)).and_then(to_json)
             }
             Method::Apply(params) => self.apply(*params).and_then(to_json),
             Method::Split => self
@@ -2408,11 +2411,19 @@ impl Daemon {
         } else {
             let (revision, old, planned) = {
                 let state = self.state.read();
-                let planned = plan(&state, params.change.clone(), &self.plugins)?;
+                // Skip shader disk reads until `check_setup` approves all paths
+                // (including symlinks) against the allowed folder roots.
+                let planned = plan(&state, params.change.clone(), &self.plugins, None)?;
                 (state.revision, state.setup.clone(), planned)
             };
             if let Some(new) = &planned.setup {
                 self.check_setup(new, old.as_ref())?;
+                // Pre-warm the bounded WGSL validation cache outside `state.lock()`
+                // so the locked `plan` below hits the cache instead of running
+                // `naga` synchronously while holding the state lock.
+                let mut check_shader =
+                    |field: &str, path: &str| self.check_shader_file(field, path, old.as_ref());
+                let _ = isocast_engine::shader::validate_setup_shaders_with(new, &mut check_shader);
             }
             Some(revision)
         };
@@ -2427,7 +2438,15 @@ impl Daemon {
                 ),
             });
         }
-        let mut plan = plan(&state, params.change, &self.plugins)?;
+        let old_for_shaders = state.setup.clone();
+        let mut check_shader =
+            |field: &str, path: &str| self.check_shader_file(field, path, old_for_shaders.as_ref());
+        let mut plan = plan(
+            &state,
+            params.change,
+            &self.plugins,
+            Some(&mut check_shader),
+        )?;
         if params.revision != state.revision {
             return Err(RpcError {
                 code: RpcError::WRONG_STATE,
@@ -3192,16 +3211,11 @@ impl Daemon {
         swap: bool,
     ) -> Result<Switched, RpcError> {
         let setup = independent_canvas(&state, canvas, "switch scenes on")?;
-        // The switch's own transition, else the scene's, else the setup's.
-        let transition = transition.unwrap_or_else(|| {
-            setup
-                .scenes
-                .iter()
-                .find(|s| s.id == scene)
-                .and_then(|scene| scene.transition.clone())
-                .unwrap_or_else(|| setup.transition.clone())
-        });
-        let issues = transition.issues("transition");
+        // What was on air, for `transition_from` and a take's swap.
+        let was = canvas_scene(&state, canvas);
+        let transition = setup.resolve_transition(was.as_deref(), &scene, transition.as_ref());
+        let keyframes: Vec<&str> = setup.keyframes.iter().map(|k| k.id.as_str()).collect();
+        let issues = transition.issues_with_keyframes("transition", &keyframes);
         if !issues.is_empty() {
             let issues: Vec<String> = issues
                 .iter()
@@ -3209,14 +3223,12 @@ impl Daemon {
                 .collect();
             return Err(failed(anyhow::anyhow!("{}", issues.join("; "))));
         }
-        // What was on air, for a take's swap.
         let mut transition = transition;
         if let Some(control) = state.control() {
             control
                 .prepare(&mut transition)
                 .map_err(|err| failed(anyhow::anyhow!("{err}")))?;
         }
-        let was = canvas_scene(&state, canvas);
         let placed = match &state.engine {
             Some(engine) => engine
                 .switch_canvas_scene(canvas, now(), scene.clone(), transition.clone())
@@ -3399,17 +3411,16 @@ impl Daemon {
         transition: Option<Transition>,
         swap: bool,
     ) -> Result<Switched, RpcError> {
-        // The switch's own transition, else the scene's, else the setup's.
         let setup = state.setup.as_ref();
-        let transition = transition.unwrap_or_else(|| {
-            setup.map_or_else(Transition::default, |setup| {
-                let scene = setup.scenes.iter().find(|s| s.id == scene);
-                scene
-                    .and_then(|scene| scene.transition.clone())
-                    .unwrap_or_else(|| setup.transition.clone())
-            })
-        });
-        let issues = transition.issues("transition");
+        let from = state.scene.as_deref();
+        let transition = match setup {
+            Some(setup) => setup.resolve_transition(from, &scene, transition.as_ref()),
+            None => transition.unwrap_or_default(),
+        };
+        let keyframes: Vec<&str> = setup
+            .map(|setup| setup.keyframes.iter().map(|k| k.id.as_str()).collect())
+            .unwrap_or_default();
+        let issues = transition.issues_with_keyframes("transition", &keyframes);
         if !issues.is_empty() {
             let issues: Vec<String> = issues
                 .iter()
@@ -5436,7 +5447,14 @@ fn key_label(service: StreamService, account: &str) -> String {
 
 /// What a change would do to the live setup (with its uses of plugins'
 /// kinds checked against the installed plugins).
-fn plan(state: &State, change: Change, plugins: &plugins::Registry) -> Result<Plan, RpcError> {
+type ShaderFileGuard<'a> = &'a mut dyn FnMut(&str, &str) -> Result<(), String>;
+
+fn plan(
+    state: &State,
+    change: Change,
+    plugins: &plugins::Registry,
+    shader_guard: Option<ShaderFileGuard<'_>>,
+) -> Result<Plan, RpcError> {
     let new_items = matches!(&change, Change::Patch(_));
     let mut notes: Vec<String> = Vec::new();
     let current = match &state.setup {
@@ -5608,6 +5626,11 @@ fn plan(state: &State, change: Change, plugins: &plugins::Registry) -> Result<Pl
             issue
         }));
         notes.extend(plugin_notes);
+        if let Some(guard) = shader_guard {
+            problems.extend(isocast_engine::shader::validate_setup_shaders_with(
+                setup, guard,
+            ));
+        }
     }
     if state.session.is_some() {
         notes.push(

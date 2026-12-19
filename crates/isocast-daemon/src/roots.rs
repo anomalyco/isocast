@@ -739,6 +739,29 @@ impl Daemon {
         Ok(())
     }
 
+    /// For a network caller, verify a shader file path referenced during `plan`
+    /// is allowed by the current folder roots (resolving symlinks) before
+    /// reading it from disk. Local callers and paths already present in `old`
+    /// pass.
+    pub(crate) fn check_shader_file(
+        &self,
+        field: &str,
+        path: &str,
+        old: Option<&Setup>,
+    ) -> Result<(), String> {
+        if callers::current().is_local() {
+            return Ok(());
+        }
+        if old.is_some_and(|old| {
+            old.file_paths()
+                .iter()
+                .any(|(_, existing)| existing == path)
+        }) {
+            return Ok(());
+        }
+        self.check_path_in(&self.roots(), field, path, Access::Read)
+            .map_err(|err| err.message)
+    }
     /// The paths a network caller's request names, checked before it runs
     /// and replaced by their resolved form (so the consumer opens what was
     /// checked); defaults the engine would pick are filled in and checked
@@ -970,6 +993,95 @@ mod tests {
             (Path::new("/A/é"), 1),
             true
         ));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shader_files_follow_folder_root_and_symlink_escape_rules() {
+        let tmp = std::env::temp_dir().join(format!("isocast-shader-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let allowed = tmp.join("allowed");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let good_shader = allowed.join("ok.wgsl");
+        let secret_shader = outside.join("secret.wgsl");
+        std::fs::write(
+            &good_shader,
+            "fn effect(uv: vec2<f32>) -> vec4<f32> { return sample_input(uv); }",
+        )
+        .unwrap();
+        std::fs::write(
+            &secret_shader,
+            "fn effect(uv: vec2<f32>) -> vec4<f32> { return sample_input(uv); }",
+        )
+        .unwrap();
+
+        let (root_path, root_existing) = resolve_parts(&allowed).unwrap();
+        let root = Root {
+            path: root_path,
+            existing: root_existing,
+            shown: allowed.clone(),
+            read_only: false,
+            why: "chosen",
+        };
+        let is_allowed = |p: &Path| {
+            let Ok((resolved, existing)) = resolve_parts(p) else {
+                return false;
+            };
+            let parent: PathBuf = resolved.components().take(existing).collect();
+            within(
+                (&resolved, existing),
+                (&root.path, root.existing),
+                caseless(&parent),
+            )
+        };
+
+        assert!(is_allowed(&good_shader));
+        assert!(!is_allowed(&secret_shader));
+
+        #[cfg(unix)]
+        {
+            let escape_link = allowed.join("escape.wgsl");
+            std::os::unix::fs::symlink(&secret_shader, &escape_link).unwrap();
+            assert!(
+                !is_allowed(&escape_link),
+                "symlink inside allowed root pointing outside must be rejected"
+            );
+            // Verify both shader filter and shader transition appear in Setup::file_paths()
+            // so `check_setup` enforces folder-root symlink checks identically to stinger/luma_wipe/image.
+            let setup = Setup::from_toml(&format!(
+                r##"
+version = 1
+name = "t"
+canvas = {{ width = 1280, height = 720, fps = 30 }}
+sources = [{{ id = "cam", kind = "test_pattern", filters = [{{ kind = "shader", file = {:?} }}] }}]
+transition = {{ kind = "shader", file = {:?}, duration_ms = 300 }}
+
+[[scenes]]
+id = "s"
+items = [{{ source = "cam", rect = {{ x = 0, y = 0, width = 1280, height = 720 }} }}]
+
+[recording]
+folder = "."
+program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
+"##,
+                escape_link.to_string_lossy(),
+                escape_link.to_string_lossy(),
+            ))
+            .unwrap();
+            let paths = setup.file_paths();
+            assert!(
+                paths
+                    .iter()
+                    .any(|(f, _)| f == "sources[cam].filters[0].file")
+            );
+            assert!(paths.iter().any(|(f, _)| f == "transition"));
+            for (_, p) in &paths {
+                assert!(!is_allowed(Path::new(p)));
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

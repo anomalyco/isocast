@@ -24,12 +24,13 @@ use crate::filter::{Filters, MaskKey};
 use crate::gpu::{FrameImporter, Gpu, GpuFrame, InFlight, PendingFrame};
 use crate::render::{Affine, Layer, Rect, Renderer};
 use crate::scene::ItemLook;
+use crate::temporal::{GpuRingFrame, TemporalItemState, TemporalRings};
 use crate::transition::{self, Overlay, Transitions, stinger_id};
 use crate::ycbcr::ToYCbCr;
 use crate::{EncoderFrameFormat, FramePool, Platform, Time};
 
 /// What a frame is drawn for: the program, or studio mode's preview.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Feed {
     Program = 0,
     Preview = 1,
@@ -128,6 +129,26 @@ pub(super) struct Compositor<P: Platform> {
     mask_scenes: Vec<u32>,
     in_flight: InFlight,
     protected_inputs: bool,
+    /// Last frames for video sources kept alive only by exiting items.
+    ghost_frames: HashMap<Arc<str>, SourceFrame<P::Frame>>,
+    /// Stateful, interruptible tracker for `move` transitions.
+    move_tracker: transition::MoveTracker,
+    /// Tracks whether the outgoing scene canvas was frozen on tick 0.
+    freeze_gate: transition::FreezeGate,
+    /// Frozen outgoing layer frames for `move` with `freeze_before = true`,
+    /// indexed by outgoing layer slot so keyless items never collide.
+    frozen_move: Option<FrozenMove>,
+    /// Opt-in per-source GPU frame ring buffers (empty unless `history_frames > 0`).
+    temporal_rings: TemporalRings,
+    /// Per-(feed, item) temporal playback cursors and frozen frames.
+    temporal_items: HashMap<(Feed, NodeId), TemporalItemState<GpuRingFrame>>,
+}
+
+/// Frozen outgoing layer frames captured on tick 0 of a `move` transition
+/// with `freeze_before = true`.
+struct FrozenMove {
+    began: Time,
+    frames: Vec<(transition::Identity, Option<GpuFrame>)>,
 }
 
 /// A source's newest frame, as drawn.
@@ -179,6 +200,7 @@ struct OnAirKey {
     scene: Option<usize>,
     from: Option<usize>,
     stinger: Option<Time>,
+    exits: u64,
     known: bool,
 }
 
@@ -356,6 +378,12 @@ impl<P: Platform> Compositor<P> {
             mask_scenes: Vec::new(),
             in_flight: InFlight::default(),
             protected_inputs: false,
+            ghost_frames: HashMap::new(),
+            move_tracker: transition::MoveTracker::default(),
+            freeze_gate: transition::FreezeGate::default(),
+            frozen_move: None,
+            temporal_rings: TemporalRings::new(),
+            temporal_items: HashMap::new(),
         })
     }
 
@@ -432,9 +460,19 @@ impl<P: Platform> Compositor<P> {
         // filters' picture is made again from it).
         let mut frames: Vec<Option<SourceFrame<P::Frame>>> =
             compiled.sources.iter().map(|_| None).collect();
+        let exit_sources = self
+            .list
+            .as_ref()
+            .map(DrawList::exit_sources)
+            .unwrap_or_default();
         if let Some(old) = &self.inputs {
             for (index, id) in old.compiled.sources.iter().enumerate() {
                 let Some(new) = compiled.source_index(id).map(|new| new as usize) else {
+                    if exit_sources.iter().any(|s| s == id)
+                        && let Some(frame) = self.frames[index].take()
+                    {
+                        self.ghost_frames.insert(id.clone(), frame);
+                    }
                     continue;
                 };
                 let same = match (&old.slots[index], &scenes.slots[new]) {
@@ -447,6 +485,8 @@ impl<P: Platform> Compositor<P> {
                 }
             }
         }
+        self.ghost_frames
+            .retain(|id, _| exit_sources.iter().any(|s| s == id));
         self.frames = frames;
         self.told = vec![None; compiled.sources.len()];
         // Mask pictures no source reads any more are let go.
@@ -454,6 +494,75 @@ impl<P: Platform> Compositor<P> {
             .map(|used| mask_key(&compiled, *used))
             .collect();
         self.filters.retain_masks(|key| masks.contains(key));
+        // Keep temporal ring buffers only for running, opted-in sources whose
+        // capture slot and depth still match, bounded globally by
+        // `TOTAL_RING_BUDGET`. Stopped sources (`slots[i].is_none()`), removed
+        // sources, or sources whose `history_frames` dropped to 0 release their
+        // rings and VRAM immediately.
+        let mut requested_rings: Vec<(Arc<str>, u32)> = Vec::new();
+        let mut slot_unchanged: HashMap<Arc<str>, bool> = HashMap::new();
+        for (new_idx, (id, &depth)) in compiled
+            .sources
+            .iter()
+            .zip(&scenes.history_frames)
+            .enumerate()
+        {
+            if depth == 0 || scenes.slots[new_idx].is_none() {
+                continue;
+            }
+            let same_slot = self.inputs.as_ref().is_some_and(|old| {
+                old.compiled
+                    .source_index(id)
+                    .map(|i| i as usize)
+                    .is_some_and(
+                        |old_idx| match (&old.slots[old_idx], &scenes.slots[new_idx]) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                            _ => false,
+                        },
+                    )
+            });
+            slot_unchanged.insert(id.clone(), same_slot);
+            requested_rings.push((id.clone(), depth));
+        }
+        self.temporal_rings
+            .sync_sources(&requested_rings, &slot_unchanged);
+        self.temporal_items.retain(|(_, node_id), _| {
+            compiled.temporal.iter().any(|t| {
+                t.node_id == *node_id
+                    && self
+                        .temporal_rings
+                        .contains_key(&compiled.sources[t.source as usize])
+            })
+        });
+        // Release WGSL filter feedback textures and cached shader entries
+        // (including failed ones) for removed sources or dropped shader files.
+        self.filters.retain_shader_state(
+            |source_id| {
+                compiled.source_index(source_id).is_some_and(|idx| {
+                    scenes.filters[idx as usize].iter().any(|f| {
+                        f.enabled && matches!(f.kind, isocast_protocol::FilterKind::Shader(_))
+                    })
+                })
+            },
+            |file| {
+                scenes.filters.iter().any(|filters| {
+                    filters.iter().any(|f| {
+                        f.enabled
+                            && matches!(&f.kind, isocast_protocol::FilterKind::Shader(s) if s.file == file)
+                    })
+                })
+            },
+        );
+        self.transitions
+            .retain_shaders(|file| scenes.shader_transitions.iter().any(|f| f == file));
+        // Pre-compile configured WGSL filter and transition shaders off the
+        // compositor hot path so switches and edits never stall.
+        for filters in &scenes.filters {
+            self.filters.prewarm_shaders(&self.gpu, filters);
+        }
+        for file in &scenes.shader_transitions {
+            self.transitions.prewarm_shader(&self.gpu, file);
+        }
         self.inputs = Some(scenes);
         true
     }
@@ -645,12 +754,18 @@ impl<P: Platform> Compositor<P> {
                 shown.seen.clear();
             }
         }
-        let moving = self.update_frames(tick, limit)?;
+        let moving = self.update_frames(feed, scene, from, tick, limit)?;
         let animating = self.update_looks(limit);
-        if changing.is_none()
-            && let Some(scene) = scene
-        {
-            self.animate(feed, scene, tick);
+        if changing.is_none() {
+            if feed == Feed::Program {
+                self.move_tracker.clear();
+                self.freeze_gate.clear();
+                self.frozen_move = None;
+                self.transitions.clear_feedback();
+            }
+            if let Some(scene) = scene {
+                self.animate(feed, scene, tick);
+            }
         }
         let (version, generation) = match (&self.inputs, &self.list) {
             (Some(inputs), Some(list)) => (inputs.version, list.generation()),
@@ -695,6 +810,7 @@ impl<P: Platform> Compositor<P> {
             .frames
             .iter()
             .flatten()
+            .chain(self.ghost_frames.values())
             .map(|frame| frame._frame.clone())
             .collect();
         // Keep showing the last completed picture while input capacity is
@@ -817,6 +933,12 @@ impl<P: Platform> Compositor<P> {
                 need(&mut self.needed, masks, compiled, source, 0);
             }
         }
+        // Items playing an `exit` animation still need their sources if present.
+        for id in list.exit_sources() {
+            if let Some(source) = compiled.source_index(&id) {
+                need(&mut self.needed, masks, compiled, source, 0);
+            }
+        }
     }
 
     /// Take the newest frame of each source in `needed` captured no later
@@ -825,7 +947,14 @@ impl<P: Platform> Compositor<P> {
     /// `seen`. Filters, and scenes drawn as masks, are drawn for `tick`,
     /// the frame's presentation time (`limit` only picks frames). Returns
     /// whether a source's filters move by themselves.
-    fn update_frames(&mut self, tick: Time, limit: Time) -> Result<bool> {
+    fn update_frames(
+        &mut self,
+        feed: Feed,
+        scene: Option<usize>,
+        from: Option<usize>,
+        tick: Time,
+        limit: Time,
+    ) -> Result<bool> {
         self.seen.clear();
         let (Some(inputs), Some(list)) = (self.inputs.clone(), self.list.as_mut()) else {
             return Ok(false);
@@ -879,6 +1008,7 @@ impl<P: Platform> Compositor<P> {
                         self.remade[index] = true;
                         let key = MaskKey::Source(id.to_string());
                         self.filters.retain_masks(|k| k != &key);
+                        self.temporal_rings.clear_source(&compiled.sources[index]);
                     }
                 }
                 Some((frame, at)) if self.frames[index].as_ref().is_none_or(|f| f.at != at) => {
@@ -972,6 +1102,17 @@ impl<P: Platform> Compositor<P> {
                 source,
                 current.map(|frame| (&frame.picture, frame.group.clone())),
             );
+            if inputs.history_frames[index] > 0
+                && let Some(frame) = current
+            {
+                self.temporal_rings.push_frame(
+                    &compiled.sources[index],
+                    &self.gpu,
+                    &self.renderer,
+                    &frame.picture,
+                    frame.at,
+                );
+            }
             if let Some(frame) = current {
                 self.seen.push((source, frame.at));
                 // Layout took the picture to be another size: tell the
@@ -985,6 +1126,114 @@ impl<P: Platform> Compositor<P> {
                     self.resized.push((compiled.sources[index].clone(), size));
                 }
             }
+        }
+        // Sample only per-item temporal draws belonging to scenes currently on
+        // air (or transitioning from, including nested scenes). Inactive scenes'
+        // temporal cursors/frozen snapshots are cleared so switching to a scene
+        // anchors `freeze` / `speed` at switch time instead of startup.
+        let mut active_scenes: Vec<usize> = Vec::new();
+        for sc in [scene, from].into_iter().flatten() {
+            if !active_scenes.contains(&sc) {
+                active_scenes.push(sc);
+            }
+            for &nested in &compiled.list[sc].nested {
+                let nested = nested as usize;
+                if !active_scenes.contains(&nested) {
+                    active_scenes.push(nested);
+                }
+            }
+        }
+        for (ti, item) in compiled.temporal.iter().enumerate() {
+            let key = (feed, item.node_id);
+            if !active_scenes.contains(&(item.scene as usize)) {
+                self.temporal_items.remove(&key);
+                continue;
+            }
+            let source_id = &compiled.sources[item.source as usize];
+            let had_state = self.temporal_items.contains_key(&key);
+            let sampled = self
+                .temporal_rings
+                .get(source_id)
+                .filter(|gpu_ring| !gpu_ring.ring().is_empty())
+                .and_then(|gpu_ring| {
+                    let state = self
+                        .temporal_items
+                        .entry(key)
+                        .or_insert_with(|| TemporalItemState::new(tick, item.settings));
+                    state.try_sample(gpu_ring.ring(), item.settings, tick, |slot| {
+                        match slot.deep_copy(&self.gpu, &self.renderer) {
+                            Ok(copy) => Some(copy),
+                            Err(err) => {
+                                isocast_diagnostics::diagnostic!(
+                                    "warn";
+                                    "isocastd: temporal freeze copy skipped for source {source_id:?}: {err}"
+                                );
+                                None
+                            }
+                        }
+                    })
+                });
+            let captured_first = !had_state && sampled.is_some();
+            list.set_temporal_picture(
+                ti as u32,
+                sampled.map(|(_, slot)| (&slot.frame, slot.group.clone())),
+            );
+            if !item.settings.freeze || captured_first {
+                moving = true;
+            }
+        }
+        // Keep sources of removed exiting items updated from `inputs.all` (or
+        // their last retained frame if the source itself left the setup).
+        let exit_sources = list.exit_sources();
+        self.ghost_frames.retain(|id, _| {
+            compiled.source_index(id).is_none() && exit_sources.iter().any(|s| s == id)
+        });
+        for id in exit_sources {
+            if compiled.source_index(&id).is_some() {
+                continue;
+            }
+            if let Some((_, slot)) = inputs
+                .all
+                .iter()
+                .find(|(slot_id, _)| slot_id.as_str() == &*id)
+                && let Some((frame, at)) = slot.peek_until_timed(limit)
+                && self
+                    .ghost_frames
+                    .get(&id)
+                    .is_none_or(|existing| existing.at != at)
+            {
+                let usage = if self.protected_inputs {
+                    crate::FrameUse::Composition
+                } else {
+                    crate::FrameUse::Auxiliary
+                };
+                if let Some(frame) = P::retain_frame(&frame, usage) {
+                    let (imported, cached) = match self.importer.import_cached(&frame)? {
+                        Some(imported) => (imported, true),
+                        None => (self.importer.import(&frame)?, false),
+                    };
+                    let picture = imported.clone();
+                    let grp = group(list, &self.gpu, &self.renderer, &imported, &picture, cached);
+                    self.ghost_frames.insert(
+                        id.clone(),
+                        SourceFrame {
+                            _frame: frame,
+                            auxiliary: usage == crate::FrameUse::Auxiliary,
+                            at,
+                            imported,
+                            picture,
+                            group: grp,
+                            cached,
+                            stale: false,
+                        },
+                    );
+                }
+            }
+            let current = self.ghost_frames.get(&id);
+            list.set_ghost_picture(
+                id,
+                current.map(|frame| (&frame.picture, frame.group.clone())),
+            );
         }
         Ok(moving)
     }
@@ -1136,6 +1385,7 @@ impl<P: Platform> Compositor<P> {
             scene,
             from,
             stinger: self.stinger.as_ref().map(|playing| playing.began),
+            exits: self.list.as_ref().map_or(0, DrawList::exit_generation),
             known: true,
         };
         if key == self.on_air {
@@ -1163,6 +1413,11 @@ impl<P: Platform> Compositor<P> {
                     out.push(id.clone());
                 }
             }
+            for id in list.exit_sources() {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
         }
         if let Some(playing) = &self.stinger {
             out.push(playing.id.as_str().into());
@@ -1185,14 +1440,37 @@ impl<P: Platform> Compositor<P> {
     ) -> Result<wgpu::SubmissionIndex> {
         let progress = changing.progress.clamp(0.0, 1.0);
         let kind = &changing.transition.kind;
-        if let TransitionKind::Move(settings) = kind
-            && let Some(submission) =
-                self.draw_move(feed, from, scene, settings.easing.apply(progress), tick)
-        {
-            return Ok(submission);
+        if let TransitionKind::Move(settings) = kind {
+            let spec = transition::MoveSpec {
+                began: changing.began,
+                duration_ms: changing.transition.duration_ms,
+                easing: settings.easing,
+                stagger_ms: settings.stagger_ms,
+                freeze_before: changing.transition.freeze_before,
+            };
+            if let Some(submission) = self.draw_move(feed, from, scene, spec, tick) {
+                self.freeze_gate.clear();
+                return Ok(submission);
+            }
+            self.move_tracker.clear();
+            self.frozen_move = None;
+        } else {
+            self.move_tracker.clear();
+            self.frozen_move = None;
         }
         let [(before, before_view), (after, after_view)] = self.scratch().clone();
-        for (scene, view) in [(from, &before_view), (scene, &after_view)] {
+        let render_before = self.freeze_gate.should_render_before(
+            feed as u8,
+            changing.began,
+            changing.transition.freeze_before,
+        );
+        for (idx, (scene, view)) in [(from, &before_view), (scene, &after_view)]
+            .into_iter()
+            .enumerate()
+        {
+            if idx == 0 && !render_before {
+                continue;
+            }
             // Each scene animates on its own clock; their records are
             // written before each is drawn.
             if let Some(scene) = scene {
@@ -1202,6 +1480,44 @@ impl<P: Platform> Compositor<P> {
             self.encode_scene(&mut encoder, scene, view);
             self.gpu.queue.submit([encoder.finish()]);
         }
+        if let TransitionKind::Keyframes(kf) = kind {
+            let compiled = self.list.as_ref().map(|l| l.compiled().clone());
+            let exit_set = kf.exit.as_deref().and_then(|id| {
+                compiled
+                    .as_deref()
+                    .and_then(|c| c.keyframe_set(id))
+                    .or_else(|| isocast_protocol::built_in_keyframes(id))
+            });
+            let enter_set = kf.enter.as_deref().and_then(|id| {
+                compiled
+                    .as_deref()
+                    .and_then(|c| c.keyframe_set(id))
+                    .or_else(|| isocast_protocol::built_in_keyframes(id))
+            });
+            let before_frame = GpuFrame {
+                width: self.canvas.0,
+                height: self.canvas.1,
+                pixels: crate::gpu::GpuPixels::Premultiplied(before),
+            };
+            let after_frame = GpuFrame {
+                width: self.canvas.0,
+                height: self.canvas.1,
+                pixels: crate::gpu::GpuPixels::Premultiplied(after),
+            };
+            let layers = transition::keyframe_transition_layers(
+                Some(&before_frame),
+                Some(&after_frame),
+                exit_set,
+                enter_set,
+                kf.easing,
+                changing.transition.duration_ms,
+                progress,
+                self.canvas,
+            );
+            return Ok(self
+                .renderer
+                .render(&self.gpu, &self.picture, &layers, self.canvas));
+        }
         let overlays;
         let overlay = match kind {
             TransitionKind::Stinger(stinger) => {
@@ -1210,7 +1526,7 @@ impl<P: Platform> Compositor<P> {
             }
             _ => None,
         };
-        Ok(self.transitions.draw(
+        Ok(self.transitions.draw_at(
             &self.gpu,
             &self.picture,
             &before,
@@ -1219,6 +1535,9 @@ impl<P: Platform> Compositor<P> {
             progress,
             overlay,
             self.canvas,
+            changing.began,
+            tick,
+            false,
         ))
     }
 
@@ -1338,7 +1657,7 @@ impl<P: Platform> Compositor<P> {
         feed: Feed,
         from: Option<usize>,
         to: Option<usize>,
-        t: f32,
+        spec: transition::MoveSpec,
         tick: Time,
     ) -> Option<wgpu::SubmissionIndex> {
         let (from, to) = (from?, to?);
@@ -1380,19 +1699,116 @@ impl<P: Platform> Compositor<P> {
             .iter()
             .filter_map(|(path, index)| Some((path.clone(), list.content_frame(*index as usize)?)))
             .collect();
-        let identified = |scene: usize, nested| {
-            let scene = &compiled.scenes[scene];
+        let identified = |scene_idx: usize, nested, is_exit: bool| {
+            let scene = &compiled.scenes[scene_idx];
             let layers = crate::scene::layers(scene, &frames, nested, &contents, Affine::IDENTITY);
             let identities = transition::identities(scene);
-            (identities.len() == layers.len())
-                .then(|| identities.into_iter().zip(layers).collect::<Vec<_>>())
+            if identities.len() != layers.len() {
+                return None;
+            }
+            let list_scene = &compiled.list[scene_idx];
+            let first = list_scene.nodes.start;
+            let nodes = &compiled.nodes[list_scene.nodes.clone()];
+            let mut shown = vec![false; nodes.len()];
+            let mut anims = Vec::with_capacity(layers.len());
+            for (offset, node) in nodes.iter().enumerate() {
+                let parent = node.parent.is_none_or(|p| shown[p - first]);
+                shown[offset] = parent && node.visible;
+                if !shown[offset] {
+                    continue;
+                }
+                let anim_idx = if is_exit { node.exit } else { node.enter };
+                anims.push(anim_idx.map(|i| compiled.item_anims[i as usize].clone()));
+            }
+            if anims.len() != layers.len() {
+                return None;
+            }
+            Some(
+                identities
+                    .into_iter()
+                    .zip(layers)
+                    .zip(anims)
+                    .map(|((identity, layer), anim)| transition::MoveEntry {
+                        identity,
+                        layer,
+                        anim,
+                    })
+                    .collect::<Vec<_>>(),
+            )
         };
-        let mut before = identified(from, &nested[0])?;
-        let mut after = identified(to, &nested[1])?;
+        let mut before = identified(from, &nested[0], true)?;
+        let mut after = identified(to, &nested[1], false)?;
         // Animated items move as their animations have them.
-        list.animate_layers(from, before.iter_mut().map(|(_, layer)| layer));
-        list.animate_layers(to, after.iter_mut().map(|(_, layer)| layer));
-        let layers = transition::moved(before, after, t);
+        list.animate_layers(from, before.iter_mut().map(|entry| &mut entry.layer));
+        list.animate_layers(to, after.iter_mut().map(|entry| &mut entry.layer));
+        // When `freeze_before` is set, capture each outgoing layer's frame
+        // into an owned texture on tick 0 so outgoing video stays frozen while
+        // incoming layers run live.
+        if spec.freeze_before {
+            let need_capture = self
+                .frozen_move
+                .as_ref()
+                .is_none_or(|frozen| frozen.began != spec.began);
+            if need_capture {
+                let mut frames = Vec::with_capacity(before.len());
+                for entry in &before {
+                    let captured = if let Some(frame) = entry.layer.frame
+                        && frame.width > 0
+                        && frame.height > 0
+                    {
+                        let tex = crate::scene::canvas_texture(
+                            &self.gpu,
+                            self.renderer.format(),
+                            (frame.width, frame.height),
+                        );
+                        let copy = Layer::full(frame, frame.width, frame.height);
+                        self.renderer.render_on(
+                            &self.gpu,
+                            &tex,
+                            &[copy],
+                            (frame.width, frame.height),
+                            wgpu::Color::TRANSPARENT,
+                        );
+                        Some(GpuFrame {
+                            width: frame.width,
+                            height: frame.height,
+                            pixels: crate::gpu::GpuPixels::Premultiplied(tex),
+                        })
+                    } else {
+                        None
+                    };
+                    frames.push((entry.identity.clone(), captured));
+                }
+                self.frozen_move = Some(FrozenMove {
+                    began: spec.began,
+                    frames,
+                });
+            }
+            if let Some(frozen) = &self.frozen_move {
+                for (idx, entry) in before.iter_mut().enumerate() {
+                    let matched = frozen
+                        .frames
+                        .get(idx)
+                        .filter(|(id, _)| id == &entry.identity)
+                        .and_then(|(_, frame)| frame.as_ref())
+                        .or_else(|| {
+                            entry.identity.has_key().then(|| {
+                                frozen
+                                    .frames
+                                    .iter()
+                                    .find(|(id, _)| id == &entry.identity)
+                                    .and_then(|(_, frame)| frame.as_ref())
+                            })?
+                        });
+                    if let Some(frame) = matched {
+                        entry.layer.frame = Some(frame);
+                    }
+                }
+            }
+        } else {
+            self.frozen_move = None;
+        }
+        let layers = self.move_tracker.evaluate(spec, tick, before, after);
         Some(
             self.renderer
                 .render(&self.gpu, &self.picture, &layers, self.canvas),

@@ -7,6 +7,8 @@
 //! `filter_kinds!` at the bottom; then its pass in the engine's `filter`
 //! module.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -568,6 +570,111 @@ impl Check for RenderDelay {
     }
 }
 
+/// Custom WGSL fragment shader effect (Shader ABI 1).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ShaderFilter {
+    /// Path to the `.wgsl` shader file: absolute, `~/...`, or relative to
+    /// the setup file.
+    pub file: String,
+    /// Named parameters matching `struct Params` in the shader (missing fields
+    /// default to zero; `#rrggbb` / `#rrggbbaa` strings fill `vec4<f32>`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, serde_json::Value>,
+    /// Keep the previous output frame in `prev` (`sample_prev(uv)`) for
+    /// temporal feedback effects. Only allocates a feedback texture when
+    /// enabled or referenced by the shader.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub feedback: bool,
+}
+
+impl Check for ShaderFilter {
+    fn check(&self, path: &str, issues: &mut Issues) {
+        check_shader_file(path, &self.file, issues);
+    }
+}
+
+/// True when `file` names a Windows UNC network share (`\\server\share`,
+/// `\\?\UNC\...`) or Windows device namespace (`\\.\...`), while still
+/// allowing canonicalized local drive paths (`\\?\C:\...`).
+pub(crate) fn is_unc_or_device_path(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    if lower.starts_with(r"\\.\")
+        || lower.starts_with("//./")
+        || lower.starts_with(r"\\?\unc\")
+        || lower.starts_with("//?/unc/")
+    {
+        return true;
+    }
+    if let Some(rest) = file.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_local_drive = bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(1) == Some(&b':')
+            && matches!(bytes.get(2), Some(b'\\' | b'/'));
+        return !is_local_drive;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if matches!(
+            std::path::Path::new(file).components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(
+                    prefix.kind(),
+                    Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+                )
+        ) {
+            return true;
+        }
+    }
+    file.starts_with(r"\\")
+}
+
+/// True when `file` contains any parent directory traversal segment (`..`),
+/// including Windows backslash separators and drive-relative paths like
+/// `C:..\evil.wgsl`.
+pub(crate) fn has_parent_traversal(file: &str) -> bool {
+    if std::path::Path::new(file)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return true;
+    }
+    let stripped = match file.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &file[2..],
+        _ => file,
+    };
+    stripped.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// Reject empty, NUL-containing, UNC/device, parent-traversing, or non-`.wgsl` shader paths.
+pub(crate) fn check_shader_file(path: &str, file: &str, issues: &mut Issues) {
+    if file.trim().is_empty() {
+        issues.add(format!("{path}.file"), "give the shader's .wgsl file");
+        return;
+    }
+    if file.contains('\0') {
+        issues.add(format!("{path}.file"), "path must not contain NUL bytes");
+        return;
+    }
+    if is_unc_or_device_path(file) {
+        issues.add(
+            format!("{path}.file"),
+            format!("{file:?} must be a local file path, not a network share or device path"),
+        );
+        return;
+    }
+    if has_parent_traversal(file) {
+        issues.add(
+            format!("{path}.file"),
+            format!("{file:?} contains parent directory traversal ('..'), which is not allowed"),
+        );
+        return;
+    }
+    if !file.to_ascii_lowercase().ends_with(".wgsl") {
+        issues.add(format!("{path}.file"), "must be a .wgsl shader file");
+    }
+}
+
 /// Report `field` of the filter at `path` unless it is from `min` to `max`.
 pub(crate) fn within(issues: &mut Issues, path: &str, field: &str, value: f32, min: f32, max: f32) {
     if !(min..=max).contains(&value) {
@@ -703,4 +810,5 @@ filter_kinds! {
     "shape_mask" => ShapeMask(ShapeMask),
     "gradient_mask" => GradientMask(GradientMask),
     "source_mask" => SourceMask(SourceMask),
+    "shader" => Shader(ShaderFilter),
 }

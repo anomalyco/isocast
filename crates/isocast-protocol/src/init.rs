@@ -491,6 +491,7 @@ fn source(id: &str, name: &str, kind: SourceKind) -> Source {
         filters: Vec::new(),
         audio_filters: Vec::new(),
         encoder: SourceEncoder::default(),
+        history_frames: 0,
         unknown: UnknownFields::new(),
     }
 }
@@ -603,6 +604,10 @@ fn scenes(canvas: &Canvas, camera: bool, layout: Layout) -> Vec<Scene> {
         show_transition: None,
         hide_transition: None,
         animations: Vec::new(),
+        animate_changes: None,
+        enter: None,
+        exit: None,
+        temporal: None,
         style: Style::default(),
         children: Vec::new(),
     };
@@ -622,6 +627,7 @@ fn scenes(canvas: &Canvas, camera: bool, layout: Layout) -> Vec<Scene> {
         layout: None,
         items,
         transition: None,
+        transition_from: Default::default(),
         vertical: None,
         canvases: Default::default(),
     };

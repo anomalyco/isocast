@@ -622,7 +622,8 @@ impl SessionControl {
             let loaded: Vec<&str> = stingers.keys().map(String::as_str).collect();
             return Err(format!(
                 "transition.file: {:?} isn't loaded; a stinger's video must be in the live \
-                 setup's transitions (transition or scenes[].transition), which loads it; \
+                 setup's transitions (transition, scenes[].transition or scenes[].transition_from), \
+                 which loads it; \
                  loaded: {}",
                 stinger.file,
                 if loaded.is_empty() {
@@ -2820,6 +2821,70 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "a waiting picture must return at once"
         );
+    }
+
+    #[test]
+    fn manifest_timeline_records_resolved_transition_across_all_precedence_levels() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+transition = { kind = "fade", duration_ms = 200 }
+[canvas]
+width = 1920
+height = 1080
+fps = 60
+[[scenes]]
+id = "a"
+items = []
+[[scenes]]
+id = "b"
+transition = { kind = "slide", direction = "left", duration_ms = 400 }
+transition_from = { a = { kind = "keyframes", exit = "slide-out-left", enter = "slide-in-right", duration_ms = 600 } }
+items = []
+[[scenes]]
+id = "c"
+items = []
+[recording]
+folder = "."
+[recording.program]
+enabled = false
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+        let t0 = Time::from_nanos(1_000_000_000);
+        let control = SessionControl::default();
+        control.begin_take(t0);
+        // Initial scene "a".
+        let _ = control.switch_scene(t0, "a".into(), Transition::default());
+        // Switch 1 (a -> c): setup default (fade 200ms).
+        let tr1 = setup.resolve_transition(Some("a"), "c", None);
+        let _ = control.switch_scene(t0 + Duration::from_secs(1), "c".into(), tr1.clone());
+        // Switch 2 (c -> b): scene.transition (slide 400ms).
+        let tr2 = setup.resolve_transition(Some("c"), "b", None);
+        let _ = control.switch_scene(t0 + Duration::from_secs(2), "b".into(), tr2.clone());
+        // Switch 3 (b -> a -> b via a): first cut to a, then a -> b uses transition_from.a (keyframes 600ms).
+        let _ = control.switch_scene(
+            t0 + Duration::from_secs(3),
+            "a".into(),
+            Transition::default(),
+        );
+        let tr3 = setup.resolve_transition(Some("a"), "b", None);
+        let _ = control.switch_scene(t0 + Duration::from_secs(4), "b".into(), tr3.clone());
+        // Switch 4 (b -> a with explicit override): explicit wins over everything.
+        let explicit = Transition::fade(950);
+        let tr4 = setup.resolve_transition(Some("b"), "a", Some(&explicit));
+        let _ = control.switch_scene(t0 + Duration::from_secs(5), "a".into(), tr4.clone());
+
+        let (_, scenes) = control.timeline(t0, t0 + Duration::from_secs(10));
+        assert_eq!(scenes.len(), 6);
+        assert_eq!(scenes[0].transition, None);
+        assert_eq!(scenes[1].transition, Some(tr1));
+        assert_eq!(scenes[2].transition, Some(tr2));
+        assert_eq!(scenes[3].transition, None);
+        assert_eq!(scenes[4].transition, Some(tr3));
+        assert_eq!(scenes[5].transition, Some(tr4));
     }
 }
 

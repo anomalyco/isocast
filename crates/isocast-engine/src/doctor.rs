@@ -548,6 +548,7 @@ fn guarded_files(setup: &Setup, home: &str) -> Vec<String> {
             match &filter.kind {
                 FilterKind::ImageMask(mask) => files.push(&mask.path),
                 FilterKind::ApplyLut(lut) => files.push(&lut.path),
+                FilterKind::Shader(shader) => files.push(&shader.file),
                 _ => {}
             }
         }
@@ -556,6 +557,7 @@ fn guarded_files(setup: &Setup, home: &str) -> Vec<String> {
         match &transition.kind {
             TransitionKind::LumaWipe(wipe) => files.extend(wipe.image.as_deref()),
             TransitionKind::Stinger(stinger) => files.push(&stinger.file),
+            TransitionKind::Shader(shader) => files.push(&shader.file),
             _ => {}
         }
     }

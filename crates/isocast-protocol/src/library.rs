@@ -708,6 +708,7 @@ impl Collection {
                 layout: None,
                 items: Vec::new(),
                 transition: None,
+                transition_from: Default::default(),
                 vertical: None,
                 canvases: Default::default(),
             }],

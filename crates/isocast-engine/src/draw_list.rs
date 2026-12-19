@@ -9,7 +9,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::Time;
-use crate::animate::{Clocks, Values};
+use crate::animate::{
+    AnimatedItem, Clocks, ExitingDraw, ExitingSample, ItemSnapshot, MotionState, Values,
+    apply_style_props,
+};
 use crate::compiled::{CompiledScenes, NodeId, Sample};
 use crate::gpu::{Gpu, GpuFrame};
 use crate::picture::Picture;
@@ -47,6 +50,10 @@ pub(crate) struct DrawList {
     pictures: Vec<Option<(Texels, wgpu::BindGroup)>>,
     /// The draws that show each source, by source index.
     by_source: Vec<Vec<usize>>,
+    /// Per-item temporal pictures (by index in `CompiledScenes::temporal`).
+    temporal_pictures: Vec<Option<(Texels, wgpu::BindGroup)>>,
+    /// The draws that show each temporal entry, by temporal index.
+    by_temporal: Vec<Vec<usize>>,
     /// Canvases of scenes shown inside others, by scene index, made on
     /// first use.
     canvases: Vec<Option<Canvas>>,
@@ -92,6 +99,15 @@ pub(crate) struct DrawList {
     /// again once the GPU has copied them: no buffer is made per frame
     /// however many records animations rewrite.
     staging: wgpu::util::StagingBelt,
+    /// Per-item `animate_changes`, `enter` and `exit` state.
+    motion: MotionState,
+    /// Content textures kept alive while exiting items still draw them.
+    exit_content_textures: HashMap<u64, Arc<ContentTexture>>,
+    /// Live source pictures for exiting items whose sources left `compiled`.
+    ghost_pictures: HashMap<Arc<str>, (Texels, wgpu::BindGroup)>,
+    /// Per-node show/hide `ItemLook` opacity and visibility.
+    node_look_opacity: Vec<f32>,
+    node_look_shown: Vec<bool>,
 }
 
 /// Whether an item (by node id) is shown, and since when.
@@ -157,6 +173,8 @@ impl DrawList {
             state: Vec::new(),
             pictures: Vec::new(),
             by_source: Vec::new(),
+            temporal_pictures: Vec::new(),
+            by_temporal: Vec::new(),
             canvases: Vec::new(),
             drawn: Vec::new(),
             pass: 0,
@@ -175,6 +193,11 @@ impl DrawList {
             adoptions: 0,
             animated: 0,
             staging: wgpu::util::StagingBelt::new(gpu.device.clone(), STAGING_CHUNK),
+            motion: MotionState::default(),
+            exit_content_textures: HashMap::new(),
+            ghost_pictures: HashMap::new(),
+            node_look_opacity: Vec::new(),
+            node_look_shown: Vec::new(),
         };
         list.adopt(gpu, renderer, compiled, at);
         list
@@ -253,7 +276,10 @@ impl DrawList {
         compiled: Arc<CompiledScenes>,
         at: Time,
     ) {
+        let had_old = self.adoptions > 0;
         let old = std::mem::replace(&mut self.compiled, compiled.clone());
+        let old_content_textures = self.content_textures.clone();
+        self.motion.adopt(had_old.then_some(&*old), &compiled, at);
         let mut canvases: Vec<Option<Canvas>> = compiled.list.iter().map(|_| None).collect();
         for (index, scene) in old.list.iter().enumerate() {
             if let Some(canvas) = self.canvases.get_mut(index).and_then(Option::take)
@@ -266,6 +292,14 @@ impl DrawList {
         self.canvases = canvases;
         self.drawn = vec![0; compiled.list.len()];
         self.records = compiled.records.clone();
+        let mut next_record = self.records.len();
+        for exit in &mut self.motion.exits {
+            for draw in &mut exit.draws {
+                draw.record_index = next_record;
+                next_record += 1;
+            }
+        }
+        self.records.resize(next_record, [[0.0; 4]; 17]);
         if self.buffer.capacity < self.records.len()
             || self.buffer.clip_capacity < compiled.clips.len()
         {
@@ -303,7 +337,11 @@ impl DrawList {
             .collect();
         self.pictures = vec![None; compiled.sources.len()];
         self.by_source = vec![Vec::new(); compiled.sources.len()];
+        self.temporal_pictures = vec![None; compiled.temporal.len()];
+        self.by_temporal = vec![Vec::new(); compiled.temporal.len()];
         self.nodes = vec![(1.0, true); compiled.nodes.len()];
+        self.node_look_opacity = vec![1.0; compiled.nodes.len()];
+        self.node_look_shown = vec![false; compiled.nodes.len()];
         self.looking = false;
         // Writes to the queue wait for a submission, and textures let go of
         // wait for the device to be polled: a program that isn't drawn
@@ -313,6 +351,23 @@ impl DrawList {
             gpu.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
             let _ = gpu.device.poll(wgpu::PollType::Poll);
         }
+        // Keep content textures referenced by active exiting items alive.
+        let exit_keys = self.motion.exit_content_keys();
+        let mut retained = HashMap::with_capacity(exit_keys.len());
+        for key in exit_keys {
+            if let Some(tex) = self
+                .content_textures
+                .get(&key)
+                .or_else(|| old_content_textures.get(&key))
+                .or_else(|| self.exit_content_textures.get(&key))
+            {
+                retained.insert(key, tex.clone());
+            }
+        }
+        self.exit_content_textures = retained;
+        let exit_sources = self.motion.exit_sources();
+        self.ghost_pictures
+            .retain(|id, _| exit_sources.iter().any(|s| s == id));
         let canvas = Texels {
             width: compiled.canvas.0,
             height: compiled.canvas.1,
@@ -322,6 +377,9 @@ impl DrawList {
             match draw.sample {
                 Sample::Source(source) if !draw.shadow => {
                     self.by_source[source as usize].push(index);
+                }
+                Sample::Temporal(temporal) if !draw.shadow => {
+                    self.by_temporal[temporal as usize].push(index);
                 }
                 // Canvases are canvas-sized, so their records are known now.
                 Sample::Scene(_) if !draw.shadow => {
@@ -377,23 +435,146 @@ impl DrawList {
         }
     }
 
-    /// Evaluate the animations of scene `scene` (an index) and of the
-    /// scenes it shows at `at`, the scene having come on air at `on_air`
-    /// and the engine's clock having started at `epoch`, and rewrite the
-    /// records (and clips) they change. Returns whether any changed. With
-    /// nothing animated this is an empty loop.
+    /// Video source ids currently kept alive by exiting items.
+    pub(crate) fn exit_sources(&self) -> Vec<Arc<str>> {
+        self.motion.exit_sources()
+    }
+
+    /// Generation counter for active exiting items (changes when an exit
+    /// starts or finishes).
+    pub(crate) fn exit_generation(&self) -> u64 {
+        self.motion.exit_generation
+    }
+
+    /// Set the live picture for a source referenced by an exiting item.
+    pub(crate) fn set_ghost_picture(
+        &mut self,
+        source: Arc<str>,
+        picture: Option<(&GpuFrame, wgpu::BindGroup)>,
+    ) {
+        match picture {
+            Some((frame, group)) => {
+                self.ghost_pictures.insert(source, (frame.texels(), group));
+            }
+            None => {
+                self.ghost_pictures.remove(&source);
+            }
+        }
+    }
+
+    /// Evaluate the animations (`animations`, `animate_changes`, `enter`, and
+    /// `exit`) of scene `scene` (an index) and of the scenes it shows at `at`,
+    /// the scene having come on air at `on_air` and the engine's clock having
+    /// started at `epoch`, and rewrite the records (and clips) they change.
+    /// Returns whether any changed. With nothing animated this is an empty loop.
     pub(crate) fn animate(&mut self, scene: usize, at: Time, on_air: Time, epoch: Time) -> bool {
         let generation = self.generation;
         let compiled = self.compiled.clone();
         let nested = &compiled.list[scene].nested;
         for index in std::iter::once(scene).chain(nested.iter().map(|&n| n as usize)) {
             let list = &compiled.list[index];
-            if list.touched.is_empty() {
+            let has_motion = self.motion.has_work(&compiled, index);
+            if list.touched.is_empty() && !has_motion {
                 continue;
             }
-            let animations = &compiled.animations;
-            for item in list.animated.clone() {
-                let animated = &animations.items[item];
+            let scene_dynamic = self.motion.scene_dirty.get(index).copied().unwrap_or(false);
+            if scene_dynamic {
+                self.animate_scene_dynamic(&compiled, index, at, on_air, epoch);
+            } else if !list.touched.is_empty() {
+                let animations = &compiled.animations;
+                for item in list.animated.clone() {
+                    let animated = &animations.items[item];
+                    let shown = animated
+                        .shown
+                        .and_then(|id| self.shown[id as usize].since)
+                        .unwrap_or(at);
+                    let clocks = Clocks {
+                        on_air,
+                        shown,
+                        epoch,
+                    };
+                    animations.evaluate(item, at, &clocks, &mut self.values[item]);
+                    self.animated += animated.tracks;
+                }
+                for touched in &animations.touched[list.touched.clone()] {
+                    let node = touched.node as usize;
+                    let moved = match touched.moved {
+                        true => {
+                            let (outer, fade) = match touched.parent {
+                                0 => (touched.outer, 1.0),
+                                parent => self.moved[parent as usize - 1],
+                            };
+                            let (place, own) = match touched.item.checked_sub(1) {
+                                Some(item) => {
+                                    let animated = &animations.items[item as usize];
+                                    let values = &self.values[item as usize];
+                                    let place = match animated.moves() {
+                                        true => animated.place(values),
+                                        false => touched.place,
+                                    };
+                                    (place, animated.opacity(values))
+                                }
+                                None => (touched.place, 1.0),
+                            };
+                            let moved = (outer.after(place), fade * own);
+                            self.moved[node] = moved;
+                            self.motion.world[node] = moved.0;
+                            moved
+                        }
+                        // Only its style animates: where it is stays as compiled.
+                        false => self.moved[node],
+                    };
+                    for draw in touched.draws.clone() {
+                        match touched.styled {
+                            true => self.rewrite(draw as usize),
+                            false => self.reposition(draw as usize, moved),
+                        }
+                    }
+                    if touched.clip > 0 {
+                        self.rewrite_clip(node);
+                    }
+                }
+            }
+            if !self.motion.exits.is_empty() {
+                self.animate_scene_exits(&compiled, index, at);
+            }
+        }
+        self.generation != generation
+    }
+
+    /// Evaluate a scene that has active `animate_changes` or `enter`
+    /// animations (combining them with any `item.animations` and `apply_looks`).
+    fn animate_scene_dynamic(
+        &mut self,
+        compiled: &CompiledScenes,
+        scene_idx: usize,
+        at: Time,
+        on_air: Time,
+        epoch: Time,
+    ) {
+        let list = &compiled.list[scene_idx];
+        let animations = &compiled.animations;
+        let mut any_still_active = false;
+        for ni in list.nodes.clone() {
+            let node = &compiled.nodes[ni];
+            let mut snap = node.snapshot;
+            if let Some(change) = self.motion.changes.get_mut(&node.id) {
+                self.animated += change.active_tracks();
+                let (live, active) = change.evaluate(&node.snapshot, at);
+                snap = live;
+                if active {
+                    any_still_active = true;
+                } else {
+                    self.motion.changes.remove(&node.id);
+                }
+            }
+            self.motion.live_snap[ni] = snap;
+
+            let mut values = snap.base_values();
+            let mut kf_props = 0u16;
+            if let Some(item_idx) = node.animated.checked_sub(1) {
+                let item_idx = item_idx as usize;
+                let animated = &animations.items[item_idx];
                 let shown = animated
                     .shown
                     .and_then(|id| self.shown[id as usize].since)
@@ -403,48 +584,275 @@ impl DrawList {
                     shown,
                     epoch,
                 };
-                animations.evaluate(item, at, &clocks, &mut self.values[item]);
+                AnimatedItem::evaluate_with_base(
+                    animations,
+                    item_idx,
+                    &values,
+                    at,
+                    &clocks,
+                    &mut self.values[item_idx],
+                );
+                values = self.values[item_idx];
+                kf_props |= animated.props;
                 self.animated += animated.tracks;
             }
-            for touched in &animations.touched[list.touched.clone()] {
-                let node = touched.node as usize;
-                let moved = match touched.moved {
-                    true => {
-                        let (outer, fade) = match touched.parent {
-                            0 => (touched.outer, 1.0),
-                            parent => self.moved[parent as usize - 1],
-                        };
-                        let (place, own) = match touched.item.checked_sub(1) {
-                            Some(item) => {
-                                let animated = &animations.items[item as usize];
-                                let values = &self.values[item as usize];
-                                let place = match animated.moves() {
-                                    true => animated.place(values),
-                                    false => touched.place,
-                                };
-                                (place, animated.opacity(values))
-                            }
-                            None => (touched.place, 1.0),
-                        };
-                        let moved = (outer.after(place), fade * own);
-                        self.moved[node] = moved;
-                        moved
-                    }
-                    // Only its style animates: where it is stays as compiled.
-                    false => self.moved[node],
-                };
-                for draw in touched.draws.clone() {
-                    match touched.styled {
-                        true => self.rewrite(draw as usize),
-                        false => self.reposition(draw as usize, moved),
-                    }
-                }
-                if touched.clip > 0 {
-                    self.rewrite_clip(node);
+            if let Some(enter) = self.motion.enters.get(&node.id) {
+                let elapsed = at.as_nanos().saturating_sub(enter.began.as_nanos()).max(0);
+                if enter.anim.is_finished(elapsed) {
+                    self.motion.enters.remove(&node.id);
+                } else {
+                    any_still_active = true;
+                    self.animated += enter.anim.track_count();
+                    enter.anim.evaluate_elapsed(elapsed, &mut values);
+                    kf_props |= enter.anim.props();
                 }
             }
+            let place = snap.place_with_keyframes(values[0], values[1], values[2], values[3]);
+            let parent_world = node
+                .parent
+                .map_or(Affine::IDENTITY, |p| self.motion.world[p]);
+            let world = parent_world.after(place);
+            self.motion.world[ni] = world;
+            let kf_opacity = values[4].clamp(0.0, 1.0);
+            let parent_opacity = node.parent.map_or(1.0, |p| self.motion.opacity[p]);
+            let look_opacity = self.node_look_opacity.get(ni).copied().unwrap_or(1.0);
+            let eff_opacity =
+                (parent_opacity * snap.opacity * kf_opacity * look_opacity).clamp(0.0, 1.0);
+            self.motion.opacity[ni] = eff_opacity;
+            self.moved[ni] = (world, kf_opacity);
+            let node_shown = self.motion.shown.get(ni).copied().unwrap_or(node.visible)
+                || self.node_look_shown.get(ni).copied().unwrap_or(false);
+
+            for draw in node.draws.clone() {
+                self.rewrite_dynamic(
+                    draw as usize,
+                    &snap,
+                    world,
+                    eff_opacity,
+                    kf_props,
+                    &values,
+                    node_shown,
+                );
+            }
+            if node.clip > 0 {
+                self.rewrite_clip_dynamic(ni, world, &snap, kf_props, &values);
+            }
         }
-        self.generation != generation
+        if let Some(flag) = self.motion.scene_dirty.get_mut(scene_idx) {
+            *flag = any_still_active;
+        }
+    }
+
+    /// Evaluate and write records for active exiting items belonging to
+    /// `scene_idx`. Removes finished exits and bumps generation.
+    fn animate_scene_exits(&mut self, compiled: &CompiledScenes, scene_idx: usize, at: Time) {
+        let scene = &compiled.list[scene_idx];
+        let scene_id = scene.id.clone();
+        let canvas_texels = Texels {
+            width: compiled.canvas.0,
+            height: compiled.canvas.1,
+            kind: TexelKind::Premultiplied,
+        };
+        let mut i = 0;
+        let mut removed = false;
+        while i < self.motion.exits.len() {
+            if self.motion.exits[i].scene_id != scene_id {
+                i += 1;
+                continue;
+            }
+            let parent_world = self.motion.exits[i]
+                .parent_id
+                .and_then(|pid| {
+                    scene.nodes.clone().find(|&ni| {
+                        compiled.nodes[ni].id == pid
+                            && self.motion.shown.get(ni).copied().unwrap_or(false)
+                    })
+                })
+                .map_or(self.motion.exits[i].outer, |pi| self.motion.world[pi]);
+            let Some(kf_values) = self.motion.exits[i].evaluate(at, parent_world) else {
+                self.motion.exits.remove(i);
+                removed = true;
+                continue;
+            };
+            self.animated += self.motion.exits[i].anim.track_count();
+            let root_world = self.motion.exits[i].current_world;
+            let root_opacity = self.motion.exits[i].current_opacity;
+            let exit_anim = self.motion.exits[i].anim.clone();
+            let draw_count = self.motion.exits[i].draws.len();
+            for d in 0..draw_count {
+                let (record_idx, placed, sample, shadow, base_margin, target, is_root) = {
+                    let gd = &self.motion.exits[i].draws[d];
+                    (
+                        gd.record_index,
+                        gd.placed,
+                        gd.sample.clone(),
+                        gd.shadow,
+                        gd.margin,
+                        gd.target,
+                        gd.is_root,
+                    )
+                };
+                let mut placed = placed;
+                let rel_t = self.motion.exits[i].draws[d].rel_transform;
+                let rel_o = self.motion.exits[i].draws[d].rel_opacity;
+                placed.transform = root_world.after(rel_t);
+                placed.opacity = (root_opacity * rel_o).clamp(0.0, 1.0);
+                if is_root {
+                    exit_anim.style(&kf_values, &mut placed);
+                }
+                let texels = if shadow {
+                    None
+                } else {
+                    match &sample {
+                        ExitingSample::Nothing => None,
+                        ExitingSample::Source(id) => {
+                            self.ghost_pictures.get(id).map(|(t, _)| *t).or_else(|| {
+                                compiled.source_index(id).and_then(|s| {
+                                    self.pictures[s as usize].as_ref().map(|(t, _)| *t)
+                                })
+                            })
+                        }
+                        ExitingSample::Scene(id) => {
+                            compiled.scene_index(Some(id)).map(|_| canvas_texels)
+                        }
+                        ExitingSample::Content(key) => self
+                            .exit_content_textures
+                            .get(key)
+                            .or_else(|| self.content_textures.get(key))
+                            .map(|t| t.texels),
+                    }
+                };
+                let mode = match (shadow, texels) {
+                    (true, _) => Mode::Shadow,
+                    (false, Some(_)) => Mode::Picture,
+                    (false, None) => Mode::Fill,
+                };
+                let margin = if shadow {
+                    placed.shadow_margin().unwrap_or(0.0).max(base_margin)
+                } else {
+                    base_margin
+                };
+                let record = render::record(&placed, texels, mode, target, margin);
+                let shown = !faded(placed.opacity)
+                    && placed.size[0] > 0.0
+                    && placed.size[1] > 0.0
+                    && (shadow || texels.is_some() || placed.fills())
+                    && !(texels.is_some() && record.is_none());
+                let prev_shown = self.motion.exits[i].draws[d].shown;
+                self.motion.exits[i].draws[d].shown = shown;
+                if shown != prev_shown {
+                    self.generation += 1;
+                }
+                if let Some(record) = record
+                    && record_idx < self.records.len()
+                    && self.records[record_idx] != record
+                {
+                    self.records[record_idx] = record;
+                    self.dirty = Some(match self.dirty {
+                        Some((from, to)) => (from.min(record_idx), to.max(record_idx + 1)),
+                        None => (record_idx, record_idx + 1),
+                    });
+                    self.generation += 1;
+                }
+            }
+            i += 1;
+        }
+        if removed {
+            self.motion.exit_generation += 1;
+            self.generation += 1;
+            let exit_keys = self.motion.exit_content_keys();
+            self.exit_content_textures
+                .retain(|k, _| exit_keys.contains(k));
+            let exit_sources = self.motion.exit_sources();
+            self.ghost_pictures
+                .retain(|id, _| exit_sources.iter().any(|s| s == id));
+        }
+    }
+
+    /// Write draw `index`'s record using live `animate_changes` + keyframe values.
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite_dynamic(
+        &mut self,
+        index: usize,
+        snap: &ItemSnapshot,
+        world: Affine,
+        eff_opacity: f32,
+        kf_props: u16,
+        kf_values: &Values,
+        node_shown: bool,
+    ) {
+        let draw = &self.compiled.draws[index];
+        let state = self.state[index];
+        let mut placed = draw.placed;
+        snap.apply_to_placed(&mut placed);
+        placed.transform = world;
+        placed.opacity = eff_opacity;
+        placed.shift = state.shift;
+        if kf_props != 0 {
+            apply_style_props(kf_props, kf_values, &mut placed);
+        }
+        let mode = match (draw.shadow, state.texels) {
+            (true, _) => Mode::Shadow,
+            (false, Some(_)) => Mode::Picture,
+            (false, None) => Mode::Fill,
+        };
+        let margin = if draw.shadow {
+            placed.shadow_margin().unwrap_or(0.0).max(draw.margin)
+        } else {
+            draw.margin
+        };
+        let record = render::record(&placed, state.texels, mode, draw.target, margin);
+        self.state[index].empty = record.is_none();
+        let shown =
+            node_shown && !faded(placed.opacity) && placed.size[0] > 0.0 && placed.size[1] > 0.0;
+        if self.state[index].shown != shown {
+            self.state[index].shown = shown;
+            self.generation += 1;
+        }
+        let record = record.unwrap_or_else(|| {
+            render::record(&placed, None, Mode::Fill, draw.target, margin)
+                .expect("fills always draw")
+        });
+        if self.records[index] == record {
+            return;
+        }
+        self.records[index] = record;
+        self.dirty = Some(match self.dirty {
+            Some((from, to)) => (from.min(index), to.max(index + 1)),
+            None => (index, index + 1),
+        });
+        self.generation += 1;
+    }
+
+    fn rewrite_clip_dynamic(
+        &mut self,
+        index: usize,
+        world: Affine,
+        snap: &ItemSnapshot,
+        kf_props: u16,
+        kf_values: &Values,
+    ) {
+        let node = &self.compiled.nodes[index];
+        let clip = node.clip as usize - 1;
+        let old = self.clips[clip];
+        let mut radius = snap.radius.map(|r| r.max(0.0));
+        if kf_props & (1 << 7) != 0 {
+            radius = std::array::from_fn(|i| kf_values[14 + i].max(0.0));
+        }
+        let own = LayerClip {
+            transform: world,
+            size: [snap.layout[2].max(0.0), snap.layout[3].max(0.0)],
+            radius,
+        };
+        let record = render::clip_record(&own, old[2][2] as u32);
+        if record != old {
+            self.clips[clip] = record;
+            self.clips_dirty = Some(match self.clips_dirty {
+                Some((from, to)) => (from.min(clip), to.max(clip + 1)),
+                None => (clip, clip + 1),
+            });
+            self.generation += 1;
+        }
     }
 
     /// Write the clip node `index` makes as animations have moved it.
@@ -487,7 +895,10 @@ impl DrawList {
     {
         let compiled = &self.compiled;
         let list = &compiled.list[scene];
-        if list.touched.is_empty() {
+        let has_dynamic = self.motion.scene_dirty.get(scene).copied().unwrap_or(false)
+            || !self.motion.changes.is_empty()
+            || !self.motion.enters.is_empty();
+        if list.touched.is_empty() && !has_dynamic {
             return;
         }
         let first = list.nodes.start;
@@ -503,10 +914,35 @@ impl DrawList {
             let Some(layer) = layers.next() else {
                 return;
             };
+            let ni = first + offset;
+            if has_dynamic {
+                let snap = self.motion.live_snap[ni];
+                layer.transform = self.motion.world[ni];
+                layer.opacity = self.motion.opacity[ni];
+                let mut placed = layer.placed();
+                snap.apply_to_placed(&mut placed);
+                if let Some(item) = node.animated.checked_sub(1) {
+                    let item = item as usize;
+                    compiled.animations.items[item].style(&self.values[item], &mut placed);
+                }
+                layer.size = placed.size;
+                layer.background = placed.background;
+                layer.border = placed.border;
+                layer.radius = placed.radius;
+                layer.shadow = placed.shadow;
+                let [left, top, right, bottom] = placed.crop.map(|v| v.round().max(0.0) as u32);
+                layer.crop = isocast_protocol::Crop {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                continue;
+            }
             if !node.touched {
                 continue;
             }
-            let (transform, opacity) = self.moved[first + offset];
+            let (transform, opacity) = self.moved[ni];
             layer.transform = transform;
             layer.opacity *= opacity;
             if let Some(item) = node.animated.checked_sub(1) {
@@ -564,7 +1000,50 @@ impl DrawList {
                 }
             }
         }
+        // Update any temporal draws referencing this source that don't yet have
+        // their own buffered frame (e.g. single-instant snapshots).
+        for ti in 0..self.compiled.temporal.len() {
+            if self.compiled.temporal[ti].source as usize == source
+                && self.temporal_pictures[ti].is_none()
+            {
+                for i in 0..self.by_temporal[ti].len() {
+                    let index = self.by_temporal[ti][i];
+                    if self.state[index].texels != Some(texels) {
+                        self.state[index].texels = Some(texels);
+                        self.rewrite(index);
+                    }
+                }
+            }
+        }
         self.pictures[source] = Some((texels, group));
+    }
+
+    /// Show `picture` for per-item temporal draw `temporal` (an index in
+    /// `CompiledScenes::temporal`), or fall back to its live source if `None`.
+    pub(crate) fn set_temporal_picture(
+        &mut self,
+        temporal: u32,
+        picture: Option<(&GpuFrame, wgpu::BindGroup)>,
+    ) {
+        let temporal = temporal as usize;
+        let Some((frame, group)) = picture else {
+            self.temporal_pictures[temporal] = None;
+            return;
+        };
+        let texels = frame.texels();
+        if self.temporal_pictures[temporal]
+            .as_ref()
+            .is_none_or(|(was, _)| *was != texels)
+        {
+            for i in 0..self.by_temporal[temporal].len() {
+                let index = self.by_temporal[temporal][i];
+                if self.state[index].texels != Some(texels) {
+                    self.state[index].texels = Some(texels);
+                    self.rewrite(index);
+                }
+            }
+        }
+        self.temporal_pictures[temporal] = Some((texels, group));
     }
 
     /// The bind group that samples `frame`, whose textures stay the same
@@ -617,6 +1096,8 @@ impl DrawList {
         let look = |id: NodeId| looks.iter().find(|(node, _)| *node == id).map(|(_, l)| *l);
         for (index, node) in compiled.nodes.iter().enumerate() {
             let look = look(node.id);
+            self.node_look_opacity[index] = look.map_or(1.0, |look| look.opacity);
+            self.node_look_shown[index] = look.is_some();
             let (opacity, shown) = node.parent.map_or((1.0, true), |parent| self.nodes[parent]);
             // As `crate::scene::layers_with` multiplies them.
             let opacity = opacity * node.opacity * look.map_or(1.0, |look| look.opacity);
@@ -859,7 +1340,9 @@ impl DrawList {
             ..Default::default()
         });
         let range = compiled.list[scene].draws.clone();
-        if range.is_empty() {
+        let scene_id = &compiled.list[scene].id;
+        let has_exits = self.motion.exits.iter().any(|e| &e.scene_id == scene_id);
+        if range.is_empty() && !has_exits {
             return 0;
         }
         pass.set_bind_group(0, &self.buffer.group, &[]);
@@ -867,12 +1350,41 @@ impl DrawList {
         let mut pipeline = None;
         let mut bound: Option<&wgpu::BindGroup> = None;
         let mut count = 0;
+        let mut drawn_exits = if has_exits {
+            vec![false; self.motion.exits.len()]
+        } else {
+            Vec::new()
+        };
+        let mut last_node = None;
         for index in range {
+            let draw = &compiled.draws[index];
+            if has_exits && last_node != Some(draw.node) {
+                last_node = Some(draw.node);
+                let node_id = compiled.nodes[draw.node].id;
+                for (ei, exit) in self.motion.exits.iter().enumerate() {
+                    if !drawn_exits[ei]
+                        && &exit.scene_id == scene_id
+                        && exit.next_sibling_id == Some(node_id)
+                    {
+                        drawn_exits[ei] = true;
+                        for gd in &exit.draws {
+                            self.emit_ghost_draw(
+                                &mut pass,
+                                renderer,
+                                blank,
+                                gd,
+                                &mut pipeline,
+                                &mut bound,
+                                &mut count,
+                            );
+                        }
+                    }
+                }
+            }
             let state = &self.state[index];
             if !state.shown {
                 continue;
             }
-            let draw = &compiled.draws[index];
             let (mode, group) = if draw.shadow {
                 (Mode::Shadow, blank)
             } else {
@@ -887,6 +1399,13 @@ impl DrawList {
                     Sample::Content(content) => self.contents[content as usize]
                         .as_ref()
                         .map(|texture| &texture.group),
+                    Sample::Temporal(temporal) => self.temporal_pictures[temporal as usize]
+                        .as_ref()
+                        .map(|(_, group)| group)
+                        .or_else(|| {
+                            let source = compiled.temporal[temporal as usize].source as usize;
+                            self.pictures[source].as_ref().map(|(_, group)| group)
+                        }),
                     Sample::Nothing => None,
                 };
                 match picture {
@@ -910,7 +1429,83 @@ impl DrawList {
             pass.draw(0..4, record..record + 1);
             count += 1;
         }
+        if has_exits {
+            for (ei, exit) in self.motion.exits.iter().enumerate() {
+                if !drawn_exits[ei] && &exit.scene_id == scene_id {
+                    for gd in &exit.draws {
+                        self.emit_ghost_draw(
+                            &mut pass,
+                            renderer,
+                            blank,
+                            gd,
+                            &mut pipeline,
+                            &mut bound,
+                            &mut count,
+                        );
+                    }
+                }
+            }
+        }
         count
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_ghost_draw<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        renderer: &'a Renderer,
+        blank: &'a wgpu::BindGroup,
+        gd: &ExitingDraw,
+        pipeline: &mut Option<(Mode, isocast_protocol::Blend)>,
+        bound: &mut Option<&'a wgpu::BindGroup>,
+        count: &mut u32,
+    ) {
+        if !gd.shown {
+            return;
+        }
+        let compiled = &self.compiled;
+        let (mode, group) = if gd.shadow {
+            (Mode::Shadow, blank)
+        } else {
+            let picture = match &gd.sample {
+                ExitingSample::Source(id) => {
+                    self.ghost_pictures.get(id).map(|(_, g)| g).or_else(|| {
+                        compiled
+                            .source_index(id)
+                            .and_then(|s| self.pictures[s as usize].as_ref().map(|(_, g)| g))
+                    })
+                }
+                ExitingSample::Scene(id) => compiled.scene_index(Some(id)).and_then(|nested| {
+                    self.canvases[nested]
+                        .as_ref()
+                        .filter(|_| self.drawn[nested] == self.pass)
+                        .map(|canvas| &canvas.group)
+                }),
+                ExitingSample::Content(key) => self
+                    .exit_content_textures
+                    .get(key)
+                    .or_else(|| self.content_textures.get(key))
+                    .map(|t| &t.group),
+                ExitingSample::Nothing => None,
+            };
+            match picture {
+                Some(group) => (Mode::Picture, group),
+                None if gd.placed.fills() => (Mode::Fill, blank),
+                None => return,
+            }
+        };
+        let blend = gd.placed.blend;
+        if *pipeline != Some((mode, blend)) {
+            pass.set_pipeline(renderer.pipeline(mode, blend));
+            *pipeline = Some((mode, blend));
+        }
+        if bound.is_none_or(|b| b != group) {
+            pass.set_bind_group(1, group, &[]);
+            *bound = Some(group);
+        }
+        let record = gd.record_index as u32;
+        pass.draw(0..4, record..record + 1);
+        *count += 1;
     }
 
     /// The draws encoded since this was last called.

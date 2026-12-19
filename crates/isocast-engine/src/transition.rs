@@ -9,11 +9,17 @@
 
 use std::collections::HashMap;
 
-use isocast_protocol::{Direction, LumaPattern, Scene, SceneItem, Swipe, TransitionKind};
+use isocast_protocol::{
+    Align, Blend, Crop, Direction, Easing, Fit, Keyframes, LumaPattern, ScaleFilter, Scene,
+    SceneItem, Swipe, TransitionKind,
+};
 use wgpu::util::DeviceExt;
 
-use crate::gpu::Gpu;
+use crate::animate::CompiledAnim;
+use crate::gpu::{Gpu, GpuFrame};
 use crate::render::{Affine, Layer, LayerClip, LayerShadow};
+use crate::scene::canvas_texture;
+use crate::shader::{ShaderCache, ShaderGlobals, ShaderKind};
 
 /// How many vec4 parameters a pass gets.
 const PARAMS: usize = 4;
@@ -185,6 +191,7 @@ pub(crate) fn stinger_id(file: &str) -> String {
 /// The transition passes for targets of one format, and the luma wipe
 /// pictures they read.
 pub struct Transitions {
+    format: wgpu::TextureFormat,
     layout: wgpu::BindGroupLayout,
     pipelines: HashMap<&'static str, wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
@@ -193,6 +200,21 @@ pub struct Transitions {
     pictures: HashMap<String, Option<wgpu::Texture>>,
     /// Bound when a pass reads no picture.
     blank: wgpu::Texture,
+    /// Off-hot-path WGSL transition pipeline cache (Shader ABI 1).
+    shaders: ShaderCache,
+    /// Ping-pong textures for feedback WGSL transitions (`prev`, initialized
+    /// to `before` on frame 0). Allocated only while a feedback shader runs.
+    feedback: Option<TransitionFeedback>,
+    /// Frame counter for non-feedback WGSL transitions.
+    shader_run: Option<(crate::Time, u32)>,
+}
+
+struct TransitionFeedback {
+    began: crate::Time,
+    size: (u32, u32),
+    frame: u32,
+    prev: wgpu::Texture,
+    out: wgpu::Texture,
 }
 
 impl Transitions {
@@ -284,12 +306,39 @@ impl Transitions {
             ..Default::default()
         });
         Self {
+            format,
             layout,
             pipelines,
             sampler,
             pictures: HashMap::new(),
             blank: crate::filter::upload_image(gpu, 1, 1, &[0; 4]),
+            shaders: ShaderCache::new(gpu, format),
+            feedback: None,
+            shader_run: None,
         }
+    }
+
+    /// Pre-compile a WGSL transition shader on a background thread at apply
+    /// time so switching scenes never waits on compilation.
+    pub fn prewarm_shader(&self, gpu: &Gpu, file: &str) {
+        self.shaders.prewarm(gpu, ShaderKind::Transition, file);
+    }
+
+    /// Evict cached WGSL transition shader entries (including failed ones)
+    /// no longer referenced by the active setup.
+    pub fn retain_shaders(&self, keep_file: impl Fn(&str) -> bool) {
+        self.shaders.retain(|_, file| keep_file(file));
+    }
+
+    /// Drop any active temporal feedback textures when no transition is running.
+    pub fn clear_feedback(&mut self) {
+        self.feedback = None;
+        self.shader_run = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_feedback(&self) -> bool {
+        self.feedback.is_some()
     }
 
     /// Draw `kind` `progress` (0 to 1) of the way from the canvas `before`
@@ -308,13 +357,55 @@ impl Transitions {
         overlay: Option<Overlay<'_>>,
         canvas: (u32, u32),
     ) -> wgpu::SubmissionIndex {
+        let zero = crate::Time::from_nanos(0);
+        self.draw_at(
+            gpu, target, before, after, kind, progress, overlay, canvas, zero, zero, false,
+        )
+    }
+
+    /// Draw `kind` with transition start `began` and current `tick` (used by
+    /// Shader ABI 1 transitions for `globals.time`, `globals.frame`, and
+    /// frame-0 initialization of `prev` to `before`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_at(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        before: &wgpu::Texture,
+        after: &wgpu::Texture,
+        kind: &TransitionKind,
+        progress: f32,
+        overlay: Option<Overlay<'_>>,
+        canvas: (u32, u32),
+        began: crate::Time,
+        tick: crate::Time,
+        sync_shaders: bool,
+    ) -> wgpu::SubmissionIndex {
         let p = progress.clamp(0.0, 1.0);
+        if let TransitionKind::Shader(shader) = kind
+            && let Some(compiled) =
+                self.shaders
+                    .get_or_compile(gpu, ShaderKind::Transition, &shader.file, sync_shaders)
+        {
+            return self.draw_shader(
+                gpu, target, before, after, &compiled, shader, p, canvas, began, tick,
+            );
+        }
         let mut params = [[0.0f32; 4]; PARAMS];
         let mut pattern = None;
         let mut picture = None;
         let entry = match kind {
-            TransitionKind::Cut | TransitionKind::Fade | TransitionKind::Move(_) => {
+            TransitionKind::Cut
+            | TransitionKind::Fade
+            | TransitionKind::Move(_)
+            | TransitionKind::Keyframes(_) => {
                 params[0][0] = p;
+                "fade"
+            }
+            TransitionKind::Shader(shader) => {
+                // Compiling in background or failed (warning already logged):
+                // degrade gracefully to an eased crossfade with zero dropped frames.
+                params[0][0] = shader.easing.apply(p).clamp(0.0, 1.0);
                 "fade"
             }
             TransitionKind::Swipe(swipe) => {
@@ -436,6 +527,189 @@ impl Transitions {
         gpu.queue.submit([encoder.finish()])
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shader(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        before: &wgpu::Texture,
+        after: &wgpu::Texture,
+        compiled: &std::sync::Arc<crate::shader::CompiledShaderPipeline>,
+        shader: &isocast_protocol::ShaderTransition,
+        progress: f32,
+        canvas: (u32, u32),
+        began: crate::Time,
+        tick: crate::Time,
+    ) -> wgpu::SubmissionIndex {
+        let eased = shader.easing.apply(progress);
+        let elapsed = tick.saturating_since(began).as_secs_f32();
+        let needs_feedback = shader.feedback || compiled.uses_prev;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+
+        if needs_feedback {
+            let needs_init = self
+                .feedback
+                .as_ref()
+                .is_none_or(|fb| fb.began != began || fb.size != canvas);
+            if needs_init {
+                let prev = canvas_texture(gpu, self.format, canvas);
+                let out = canvas_texture(gpu, self.format, canvas);
+                // Frame 0: initialize `prev` to `before` (copy when COPY_SRC
+                // and same size, else blit so any TEXTURE_BINDING source works).
+                if before.usage().contains(wgpu::TextureUsages::COPY_SRC)
+                    && (before.width(), before.height()) == canvas
+                {
+                    encoder.copy_texture_to_texture(
+                        before.as_image_copy(),
+                        prev.as_image_copy(),
+                        before.size(),
+                    );
+                } else {
+                    self.encode_blit(gpu, &mut encoder, before, &prev);
+                }
+                self.feedback = Some(TransitionFeedback {
+                    began,
+                    size: canvas,
+                    frame: 0,
+                    prev,
+                    out,
+                });
+            }
+            let fb = self.feedback.as_ref().expect("initialized above");
+            let globals = ShaderGlobals {
+                size: [canvas.0 as f32, canvas.1 as f32],
+                texel: [
+                    1.0 / (canvas.0.max(1) as f32),
+                    1.0 / (canvas.1.max(1) as f32),
+                ],
+                time: elapsed,
+                frame: fb.frame,
+                progress: eased,
+            };
+            self.shaders.encode_transition(
+                gpu,
+                &mut encoder,
+                compiled,
+                before,
+                after,
+                &fb.prev,
+                &fb.out,
+                globals,
+                &shader.params,
+            );
+            // Blit `fb.out` into `target` via the built-in fade pass (p = 0)
+            // so `target` only requires RENDER_ATTACHMENT (works on IOSurface /
+            // DX12 / PNG targets alike).
+            let out_tex = fb.out.clone();
+            self.encode_blit(gpu, &mut encoder, &out_tex, target);
+            let fb = self.feedback.as_mut().expect("initialized above");
+            std::mem::swap(&mut fb.prev, &mut fb.out);
+            fb.frame = fb.frame.wrapping_add(1);
+        } else {
+            self.feedback = None;
+            let frame = match self.shader_run {
+                Some((prev_began, n)) if prev_began == began => n,
+                _ => 0,
+            };
+            self.shader_run = Some((began, frame.wrapping_add(1)));
+            let globals = ShaderGlobals {
+                size: [canvas.0 as f32, canvas.1 as f32],
+                texel: [
+                    1.0 / (canvas.0.max(1) as f32),
+                    1.0 / (canvas.1.max(1) as f32),
+                ],
+                time: elapsed,
+                frame,
+                progress: eased,
+            };
+            self.shaders.encode_transition(
+                gpu,
+                &mut encoder,
+                compiled,
+                before,
+                after,
+                &self.blank,
+                target,
+                globals,
+                &shader.params,
+            );
+        }
+
+        gpu.queue.submit([encoder.finish()])
+    }
+
+    fn encode_blit(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::Texture,
+        dst: &wgpu::Texture,
+    ) {
+        let params = [[0.0f32; 4]; PARAMS];
+        let uniform: Vec<u8> = params
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect();
+        let buffer = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("transition-blit"),
+                contents: &uniform,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let view = |tex: &wgpu::Texture| tex.create_view(&Default::default());
+        let views = [view(src), view(src), view(&self.blank), view(&self.blank)];
+        let entries = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&views[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&views[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&views[2]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&views[3]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(&self.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: buffer.as_entire_binding(),
+            },
+        ];
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("transition-blit"),
+            layout: &self.layout,
+            entries: &entries,
+        });
+        let dst_view = view(dst);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shader-transition-blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipelines["fade"]);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     /// The luma wipe picture at `path` on the GPU, read on first use;
     /// `None` (said once) if it can't be.
     fn picture(&mut self, gpu: &Gpu, path: &str) -> Option<&wgpu::Texture> {
@@ -514,11 +788,17 @@ fn pattern_index(pattern: LumaPattern) -> u32 {
 /// What a layer of a scene is, for Move to find it in the other scene:
 /// the item's key, and what it shows (its source or scene). Items without
 /// a key are never matched.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Identity {
     key: Option<String>,
     source: Option<String>,
     scene: Option<String>,
+}
+
+impl Identity {
+    pub(crate) fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
 }
 
 /// The identities of the layers `crate::scene::layers` makes for `scene`,
@@ -540,6 +820,977 @@ pub fn identities(scene: &Scene) -> Vec<Identity> {
     out
 }
 
+/// Build the two canvas layers for a `keyframes` scene transition at raw
+/// `progress` (0 to 1) over `duration_ms`. When only `exit` is set, the
+/// outgoing canvas is drawn on top so it uncovers the incoming scene;
+/// otherwise the incoming canvas is drawn over the outgoing one.
+#[allow(clippy::too_many_arguments)]
+pub fn keyframe_transition_layers<'a>(
+    before: Option<&'a GpuFrame>,
+    after: Option<&'a GpuFrame>,
+    exit: Option<&Keyframes>,
+    enter: Option<&Keyframes>,
+    easing: Easing,
+    duration_ms: u32,
+    progress: f32,
+    canvas: (u32, u32),
+) -> Vec<Layer<'a>> {
+    let size = [canvas.0 as f32, canvas.1 as f32];
+    let make = |frame: Option<&'a GpuFrame>| Layer {
+        frame,
+        crop: Crop::default(),
+        fit: Fit::Stretch,
+        align: Align::Center,
+        scale_filter: ScaleFilter::Bilinear,
+        blend: Blend::Normal,
+        size,
+        transform: Affine::IDENTITY,
+        opacity: 1.0,
+        background: None,
+        radius: [0.0; 4],
+        border: None,
+        shadow: None,
+        shift: [0.0; 2],
+        clip: None,
+    };
+    let mut before_layer = make(before);
+    let mut after_layer = make(after);
+    let p = progress.clamp(0.0, 1.0);
+    if let Some(set) = exit
+        && let Some(anim) = CompiledAnim::from_keyframe_set(set, easing, duration_ms, size)
+    {
+        anim.apply_to_layer(&mut before_layer, p);
+    }
+    if let Some(set) = enter
+        && let Some(anim) = CompiledAnim::from_keyframe_set(set, easing, duration_ms, size)
+    {
+        anim.apply_to_layer(&mut after_layer, p);
+    }
+    if exit.is_some() && enter.is_none() {
+        vec![after_layer, before_layer]
+    } else {
+        vec![before_layer, after_layer]
+    }
+}
+
+/// One layer entering a Move transition, with its identity and optional
+/// per-item `exit` (for outgoing) or `enter` (for incoming) animation.
+pub(crate) struct MoveEntry<'a> {
+    pub identity: Identity,
+    pub layer: Layer<'a>,
+    pub anim: Option<CompiledAnim>,
+}
+
+/// Tracks whether an outgoing canvas has already been captured for
+/// `Transition::freeze_before`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FreezeGate {
+    captured: Option<(u8, crate::Time)>,
+}
+
+impl FreezeGate {
+    /// Returns true if the outgoing canvas must be rendered on this tick:
+    /// always when `freeze_before` is false, or only on the first tick of a
+    /// `freeze_before` transition.
+    pub(crate) fn should_render_before(
+        &mut self,
+        feed: u8,
+        began: crate::Time,
+        freeze_before: bool,
+    ) -> bool {
+        if !freeze_before {
+            self.captured = None;
+            return true;
+        }
+        if self.captured == Some((feed, began)) {
+            return false;
+        }
+        self.captured = Some((feed, began));
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.captured = None;
+    }
+}
+
+/// Deterministic stagger window `(delay_ns, item_duration_ns)` for item
+/// `index` of `count` in a `Move` transition lasting `duration_ns` with
+/// per-item `stagger_ms`.
+///
+/// When `(count - 1) * stagger_ms` leaves at least one 60 fps tick (~17 ms,
+/// or `duration_ns` if shorter), item `index` starts at `index * stagger_ms`
+/// and every item gets identical motion duration `duration_ns - (count - 1) * stagger_ms`.
+/// When the raw stagger span exceeds that budget, starts compress uniformly
+/// across `[0, duration_ns - min_dur]` so every item still cascades in strict
+/// deterministic order and receives a positive duration `>= min_dur`.
+pub fn stagger_window(index: usize, count: usize, duration_ns: i64, stagger_ms: u32) -> (i64, i64) {
+    let duration_ns = duration_ns.max(0);
+    if stagger_ms == 0 || count <= 1 || duration_ns == 0 {
+        return (0, duration_ns);
+    }
+    let idx = index.min(count - 1) as i128;
+    let last = (count - 1) as i128;
+    let stagger_ns = i128::from(stagger_ms) * 1_000_000;
+    let min_dur = i128::from(duration_ns).clamp(1, 17_000_000);
+    let max_span = (i128::from(duration_ns) - min_dur).max(0);
+    let raw_span = last * stagger_ns;
+    if raw_span <= max_span {
+        let delay = (idx * stagger_ns) as i64;
+        let item_dur = (i128::from(duration_ns) - raw_span) as i64;
+        (delay, item_dur.max(1))
+    } else {
+        let delay = (idx * max_span / last) as i64;
+        (delay, min_dur as i64)
+    }
+}
+
+/// Configuration for one `Move` transition evaluation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MoveSpec {
+    pub began: crate::Time,
+    pub duration_ms: u32,
+    pub easing: Easing,
+    pub stagger_ms: u32,
+    pub freeze_before: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ClipPose {
+    center: [f32; 2],
+    size: [f32; 2],
+    angle: f32,
+    scale: f32,
+    across: f32,
+    radius: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ClipVelocity {
+    center: [f32; 2],
+    size: [f32; 2],
+    angle: f32,
+    scale: f32,
+    across: f32,
+    radius: [f32; 4],
+}
+
+impl ClipPose {
+    fn of(clip: LayerClip) -> Self {
+        let p = Placement::of(clip.transform, clip.size);
+        Self {
+            center: p.center,
+            size: clip.size,
+            angle: p.angle,
+            scale: p.scale,
+            across: p.across,
+            radius: clip.radius,
+        }
+    }
+
+    fn to_layer_clip(self) -> LayerClip {
+        let size = [self.size[0].max(0.0), self.size[1].max(0.0)];
+        let transform = Affine::translate(self.center[0], self.center[1])
+            .after(Affine::rotate(self.angle.to_degrees()))
+            .after(Affine::scale(self.scale))
+            .after(Affine::scale_xy(self.across, 1.0))
+            .after(Affine::translate(-size[0] / 2.0, -size[1] / 2.0));
+        LayerClip {
+            transform,
+            size,
+            radius: self.radius.map(|r| r.max(0.0)),
+        }
+    }
+}
+
+/// Complete continuous pose of a layer in a `Move` transition.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MovePose {
+    pub center: [f32; 2],
+    pub size: [f32; 2],
+    pub angle: f32,
+    pub scale: f32,
+    pub across: f32,
+    pub opacity: f32,
+    pub crop: [f32; 4],
+    pub background: Option<[f32; 4]>,
+    pub border: Option<(f32, [f32; 4])>,
+    pub radius: [f32; 4],
+    pub shadow: Option<LayerShadow>,
+    clip: Option<ClipPose>,
+}
+
+/// Time derivative of [`MovePose`] in units per second, carried across
+/// mid-flight `Move` interrupts so springs maintain C¹ continuity.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct MoveVelocity {
+    pub center: [f32; 2],
+    pub size: [f32; 2],
+    pub angle: f32,
+    pub scale: f32,
+    pub across: f32,
+    pub opacity: f32,
+    pub crop: [f32; 4],
+    pub background: [f32; 4],
+    pub border_width: f32,
+    pub border_color: [f32; 4],
+    pub radius: [f32; 4],
+    pub shadow_offset: [f32; 2],
+    pub shadow_blur: f32,
+    pub shadow_color: [f32; 4],
+    clip: ClipVelocity,
+}
+
+impl MoveVelocity {
+    pub(crate) const ZERO: Self = Self {
+        center: [0.0; 2],
+        size: [0.0; 2],
+        angle: 0.0,
+        scale: 0.0,
+        across: 0.0,
+        opacity: 0.0,
+        crop: [0.0; 4],
+        background: [0.0; 4],
+        border_width: 0.0,
+        border_color: [0.0; 4],
+        radius: [0.0; 4],
+        shadow_offset: [0.0; 2],
+        shadow_blur: 0.0,
+        shadow_color: [0.0; 4],
+        clip: ClipVelocity {
+            center: [0.0; 2],
+            size: [0.0; 2],
+            angle: 0.0,
+            scale: 0.0,
+            across: 0.0,
+            radius: [0.0; 4],
+        },
+    };
+}
+
+impl MovePose {
+    pub(crate) fn of_layer(layer: &Layer<'_>) -> Self {
+        let p = Placement::of(layer.transform, layer.size);
+        let c = layer.crop;
+        Self {
+            center: p.center,
+            size: layer.size,
+            angle: p.angle,
+            scale: p.scale,
+            across: p.across,
+            opacity: layer.opacity,
+            crop: [c.left, c.top, c.right, c.bottom].map(|v| v as f32),
+            background: layer.background,
+            border: layer.border,
+            radius: layer.radius,
+            shadow: layer.shadow,
+            clip: layer.clip.map(ClipPose::of),
+        }
+    }
+
+    pub(crate) fn apply_to_layer<'a>(self, to: Layer<'a>) -> Layer<'a> {
+        let size = [self.size[0].max(0.0), self.size[1].max(0.0)];
+        let transform = Affine::translate(self.center[0], self.center[1])
+            .after(Affine::rotate(self.angle.to_degrees()))
+            .after(Affine::scale(self.scale))
+            .after(Affine::scale_xy(self.across, 1.0))
+            .after(Affine::translate(-size[0] / 2.0, -size[1] / 2.0));
+        Layer {
+            crop: Crop {
+                left: self.crop[0].round().max(0.0) as u32,
+                top: self.crop[1].round().max(0.0) as u32,
+                right: self.crop[2].round().max(0.0) as u32,
+                bottom: self.crop[3].round().max(0.0) as u32,
+            },
+            size,
+            transform,
+            opacity: self.opacity.clamp(0.0, 1.0),
+            background: self.background.map(|c| c.map(|v| v.clamp(0.0, 1.0))),
+            radius: self.radius.map(|r| r.max(0.0)),
+            border: self
+                .border
+                .map(|(w, c)| (w.max(0.0), c.map(|v| v.clamp(0.0, 1.0)))),
+            shadow: self.shadow.map(|s| LayerShadow {
+                offset: s.offset,
+                blur: s.blur.max(0.0),
+                color: s.color.map(|v| v.clamp(0.0, 1.0)),
+            }),
+            clip: self.clip.map(ClipPose::to_layer_clip),
+            ..to
+        }
+    }
+}
+
+fn unwrap_angle(from: f32, to: f32) -> f32 {
+    let mut diff = to - from;
+    while diff > std::f32::consts::PI {
+        diff -= std::f32::consts::TAU;
+    }
+    while diff < -std::f32::consts::PI {
+        diff += std::f32::consts::TAU;
+    }
+    from + diff
+}
+
+fn eval_scalar(
+    from: f32,
+    vel0: f32,
+    to: f32,
+    easing: Easing,
+    elapsed_ns: i64,
+    duration_ns: i64,
+) -> (f32, f32) {
+    if let Easing::Spring {
+        stiffness,
+        damping,
+        mass,
+    } = easing
+    {
+        let t_sec = (elapsed_ns.max(0) as f64 / 1e9) as f32;
+        return isocast_protocol::spring_eval(stiffness, damping, mass, t_sec, from, vel0, to);
+    }
+    if duration_ns <= 0 || elapsed_ns >= duration_ns {
+        return (to, 0.0);
+    }
+    if elapsed_ns <= 0 {
+        return (from, 0.0);
+    }
+    let dur_sec = (duration_ns as f64 / 1e9) as f32;
+    let p = (elapsed_ns as f64 / duration_ns as f64).clamp(0.0, 1.0) as f32;
+    let t = easing.apply(p);
+    let delta = to - from;
+    (from + delta * t, delta * easing.derivative(p) / dur_sec)
+}
+
+fn eval_pose(
+    from: &MovePose,
+    vel0: &MoveVelocity,
+    to: &MovePose,
+    easing: Easing,
+    elapsed_ns: i64,
+    duration_ns: i64,
+) -> (MovePose, MoveVelocity) {
+    let s = |a: f32, v: f32, b: f32| eval_scalar(a, v, b, easing, elapsed_ns, duration_ns);
+    let (cx, vcx) = s(from.center[0], vel0.center[0], to.center[0]);
+    let (cy, vcy) = s(from.center[1], vel0.center[1], to.center[1]);
+    let (sw, vsw) = s(from.size[0], vel0.size[0], to.size[0]);
+    let (sh, vsh) = s(from.size[1], vel0.size[1], to.size[1]);
+    let target_angle = unwrap_angle(from.angle, to.angle);
+    let (angle, vangle) = s(from.angle, vel0.angle, target_angle);
+    let (scale, vscale) = s(from.scale, vel0.scale, to.scale);
+    let (across, vacross) = s(from.across, vel0.across, to.across);
+    let (opacity, vopacity) = s(from.opacity, vel0.opacity, to.opacity);
+    let mut crop = [0.0; 4];
+    let mut vcrop = [0.0; 4];
+    let mut radius = [0.0; 4];
+    let mut vradius = [0.0; 4];
+    for i in 0..4 {
+        (crop[i], vcrop[i]) = s(from.crop[i], vel0.crop[i], to.crop[i]);
+        (radius[i], vradius[i]) = s(from.radius[i], vel0.radius[i], to.radius[i]);
+    }
+    let clear = |c: [f32; 4]| [c[0], c[1], c[2], 0.0];
+    let mut vbackground = [0.0; 4];
+    let background = match (from.background, to.background) {
+        (None, None) => None,
+        (a, b) => {
+            let a = a.unwrap_or_else(|| clear(b.unwrap_or_default()));
+            let b = b.unwrap_or_else(|| clear(a));
+            let mut out = [0.0; 4];
+            for i in 0..4 {
+                (out[i], vbackground[i]) = s(a[i], vel0.background[i], b[i]);
+            }
+            Some(out)
+        }
+    };
+    let mut vborder_w = 0.0;
+    let mut vborder_c = [0.0; 4];
+    let border = match (from.border, to.border) {
+        (None, None) => None,
+        (a, b) => {
+            let (wa, ca) = a.unwrap_or((0.0, b.map_or([0.0; 4], |b| b.1)));
+            let (wb, cb) = b.unwrap_or((0.0, ca));
+            let w;
+            (w, vborder_w) = s(wa, vel0.border_width, wb);
+            let mut c = [0.0; 4];
+            for i in 0..4 {
+                (c[i], vborder_c[i]) = s(ca[i], vel0.border_color[i], cb[i]);
+            }
+            Some((w, c))
+        }
+    };
+    let mut vsh_off = [0.0; 2];
+    let mut vsh_blur = 0.0;
+    let mut vsh_col = [0.0; 4];
+    let shadow = match (from.shadow, to.shadow) {
+        (None, None) => None,
+        (a, b) => {
+            let none = |other: LayerShadow| LayerShadow {
+                color: clear(other.color),
+                ..other
+            };
+            let a = a.unwrap_or_else(|| none(b.expect("one shadow")));
+            let b = b.unwrap_or_else(|| none(a));
+            let (ox, vox) = s(a.offset[0], vel0.shadow_offset[0], b.offset[0]);
+            let (oy, voy) = s(a.offset[1], vel0.shadow_offset[1], b.offset[1]);
+            let (blur, vblur) = s(a.blur, vel0.shadow_blur, b.blur);
+            vsh_off = [vox, voy];
+            vsh_blur = vblur;
+            let mut col = [0.0; 4];
+            for i in 0..4 {
+                (col[i], vsh_col[i]) = s(a.color[i], vel0.shadow_color[i], b.color[i]);
+            }
+            Some(LayerShadow {
+                offset: [ox, oy],
+                blur,
+                color: col,
+            })
+        }
+    };
+    let mut vclip = ClipVelocity::default();
+    let clip = match (from.clip, to.clip) {
+        (Some(a), Some(b)) => {
+            let (ccx, vccx) = s(a.center[0], vel0.clip.center[0], b.center[0]);
+            let (ccy, vccy) = s(a.center[1], vel0.clip.center[1], b.center[1]);
+            let (csw, vcsw) = s(a.size[0], vel0.clip.size[0], b.size[0]);
+            let (csh, vcsh) = s(a.size[1], vel0.clip.size[1], b.size[1]);
+            let (cang, vcang) = s(a.angle, vel0.clip.angle, unwrap_angle(a.angle, b.angle));
+            let (csc, vcsc) = s(a.scale, vel0.clip.scale, b.scale);
+            let (cac, vcac) = s(a.across, vel0.clip.across, b.across);
+            let mut crad = [0.0; 4];
+            let mut vcrad = [0.0; 4];
+            for i in 0..4 {
+                (crad[i], vcrad[i]) = s(a.radius[i], vel0.clip.radius[i], b.radius[i]);
+            }
+            vclip = ClipVelocity {
+                center: [vccx, vccy],
+                size: [vcsw, vcsh],
+                angle: vcang,
+                scale: vcsc,
+                across: vcac,
+                radius: vcrad,
+            };
+            Some(ClipPose {
+                center: [ccx, ccy],
+                size: [csw, csh],
+                angle: cang,
+                scale: csc,
+                across: cac,
+                radius: crad,
+            })
+        }
+        (a, b) => b.or(a),
+    };
+    let pose = MovePose {
+        center: [cx, cy],
+        size: [sw, sh],
+        angle,
+        scale,
+        across,
+        opacity,
+        crop,
+        background,
+        border,
+        radius,
+        shadow,
+        clip,
+    };
+    let vel = MoveVelocity {
+        center: [vcx, vcy],
+        size: [vsw, vsh],
+        angle: vangle,
+        scale: vscale,
+        across: vacross,
+        opacity: vopacity,
+        crop: vcrop,
+        background: vbackground,
+        border_width: vborder_w,
+        border_color: vborder_c,
+        radius: vradius,
+        shadow_offset: vsh_off,
+        shadow_blur: vsh_blur,
+        shadow_color: vsh_col,
+        clip: vclip,
+    };
+    (pose, vel)
+}
+
+#[derive(Clone)]
+struct TrackedMoveItem {
+    identity: Identity,
+    start_pose: MovePose,
+    start_vel: MoveVelocity,
+    target_pose: MovePose,
+    delay_ns: i64,
+    item_dur_ns: i64,
+}
+
+struct ActiveMove {
+    spec: MoveSpec,
+    ends: crate::Time,
+    interrupted: bool,
+    /// Captured starting poses & velocities at `spec.began` (populated on
+    /// mid-flight interrupts and `freeze_before`).
+    captured: Vec<(Identity, MovePose, MoveVelocity)>,
+    /// Live items from the most recent evaluation, sampled analytically on a
+    /// subsequent interrupt.
+    items: Vec<TrackedMoveItem>,
+}
+
+impl ActiveMove {
+    fn sample_all(&self, at: crate::Time) -> Vec<(Identity, MovePose, MoveVelocity)> {
+        let elapsed_total = at
+            .as_nanos()
+            .saturating_sub(self.spec.began.as_nanos())
+            .max(0);
+        self.items
+            .iter()
+            .map(|item| {
+                let local = (elapsed_total - item.delay_ns).max(0);
+                let (pose, vel) = eval_pose(
+                    &item.start_pose,
+                    &item.start_vel,
+                    &item.target_pose,
+                    self.spec.easing,
+                    local,
+                    item.item_dur_ns,
+                );
+                (item.identity.clone(), pose, vel)
+            })
+            .collect()
+    }
+}
+
+/// Stateful, interruptible evaluator for `TransitionKind::Move` transitions.
+/// Captures exact live pose and velocity across mid-flight A -> B -> C
+/// switches, applies deterministic per-item `stagger_ms`, and honors
+/// `freeze_before` and per-item `enter`/`exit` animations.
+#[derive(Default)]
+pub(crate) struct MoveTracker {
+    active: Option<ActiveMove>,
+}
+
+impl MoveTracker {
+    /// Reset state once no transition is running.
+    pub(crate) fn clear(&mut self) {
+        self.active = None;
+    }
+
+    /// Sample the current tracked `(MovePose, MoveVelocity)` of `identity` at
+    /// `at`, if active (used by tests to verify velocity continuity).
+    #[cfg(test)]
+    pub(crate) fn sample_item(
+        &self,
+        identity: &Identity,
+        at: crate::Time,
+    ) -> Option<(MovePose, MoveVelocity)> {
+        let active = self.active.as_ref()?;
+        let item = active.items.iter().find(|it| &it.identity == identity)?;
+        let elapsed_total = at
+            .as_nanos()
+            .saturating_sub(active.spec.began.as_nanos())
+            .max(0);
+        let local = (elapsed_total - item.delay_ns).max(0);
+        Some(eval_pose(
+            &item.start_pose,
+            &item.start_vel,
+            &item.target_pose,
+            active.spec.easing,
+            local,
+            item.item_dur_ns,
+        ))
+    }
+
+    /// Evaluate the `Move` transition `spec` at `tick`, returning the composed
+    /// layers in draw order.
+    pub(crate) fn evaluate<'a>(
+        &mut self,
+        spec: MoveSpec,
+        tick: crate::Time,
+        before: Vec<MoveEntry<'a>>,
+        after: Vec<MoveEntry<'a>>,
+    ) -> Vec<Layer<'a>> {
+        let duration_ns = i64::from(spec.duration_ms) * 1_000_000;
+        let same_run = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.spec.began == spec.began);
+        if !same_run {
+            let prev_in_flight = self
+                .active
+                .as_ref()
+                .filter(|prev| spec.began.as_nanos() < prev.ends.as_nanos());
+            let (interrupted, captured) = match prev_in_flight {
+                Some(prev) => (true, prev.sample_all(spec.began)),
+                None if spec.freeze_before => (
+                    false,
+                    before
+                        .iter()
+                        .map(|e| {
+                            (
+                                e.identity.clone(),
+                                MovePose::of_layer(&e.layer),
+                                MoveVelocity::ZERO,
+                            )
+                        })
+                        .collect(),
+                ),
+                None => (false, Vec::new()),
+            };
+            self.active = Some(ActiveMove {
+                spec,
+                ends: crate::Time::from_nanos(spec.began.as_nanos().saturating_add(duration_ns)),
+                interrupted,
+                captured,
+                items: Vec::new(),
+            });
+        }
+        let active = self.active.as_mut().expect("active initialized");
+        active.spec = spec;
+        let interrupted = active.interrupted;
+        let captured = &active.captured;
+
+        let matched_key = |identity: &Identity| identity.key.is_some();
+        let partner: Vec<Option<usize>> = before
+            .iter()
+            .map(|entry| {
+                matched_key(&entry.identity)
+                    .then(|| {
+                        after
+                            .iter()
+                            .position(|other| other.identity == entry.identity)
+                    })
+                    .flatten()
+            })
+            .collect();
+        let mut before_slots: Vec<Option<(Identity, Layer<'a>, Option<CompiledAnim>)>> = before
+            .into_iter()
+            .map(|entry| Some((entry.identity, entry.layer, entry.anim)))
+            .collect();
+        let mut follows: Vec<Vec<usize>> = vec![Vec::new(); after.len() + 1];
+        let mut below = after.len();
+        for (i, partner) in partner.iter().enumerate() {
+            match partner {
+                Some(j) => below = *j,
+                None => follows[below].push(i),
+            }
+        }
+        let unmatched_before_count: usize = follows.iter().map(Vec::len).sum();
+        let total_slots = after.len() + unmatched_before_count;
+        let elapsed_total = tick.as_nanos().saturating_sub(spec.began.as_nanos()).max(0);
+
+        let mut out = Vec::with_capacity(total_slots);
+        let mut next_items = Vec::with_capacity(total_slots);
+        let mut slot_idx = 0usize;
+
+        let find_captured = |id: &Identity| -> Option<(MovePose, MoveVelocity)> {
+            matched_key(id)
+                .then(|| {
+                    captured
+                        .iter()
+                        .find(|(cid, _, _)| cid == id)
+                        .map(|(_, p, v)| (*p, *v))
+                })
+                .flatten()
+        };
+
+        let anim_progress = |anim: &CompiledAnim, local_ns: i64, window_ns: i64| -> f32 {
+            let window_ms = (window_ns / 1_000_000).max(0) as u32;
+            let item_dur = anim.duration_ms();
+            let eff_ns = if item_dur > 0 && window_ms > 0 && item_dur < window_ms {
+                i64::from(item_dur) * 1_000_000
+            } else {
+                window_ns
+            };
+            if eff_ns <= 0 {
+                1.0
+            } else {
+                (local_ns as f64 / eff_ns as f64).clamp(0.0, 1.0) as f32
+            }
+        };
+
+        let emit_outgoing =
+            |indices: &[usize],
+             before_slots: &mut [Option<(Identity, Layer<'a>, Option<CompiledAnim>)>],
+             slot_idx: &mut usize,
+             out: &mut Vec<Layer<'a>>,
+             next_items: &mut Vec<TrackedMoveItem>| {
+                for &i in indices {
+                    if let Some((identity, mut layer, exit_anim)) = before_slots[i].take() {
+                        let (delay_ns, item_dur_ns) =
+                            stagger_window(*slot_idx, total_slots, duration_ns, spec.stagger_ms);
+                        *slot_idx += 1;
+                        let mut start_vel = MoveVelocity::ZERO;
+                        let mut from_interrupt = false;
+                        if let Some((cap_pose, cap_vel)) = find_captured(&identity)
+                            && (interrupted || spec.freeze_before)
+                        {
+                            layer = cap_pose.apply_to_layer(layer);
+                            if interrupted {
+                                start_vel = cap_vel;
+                                from_interrupt = true;
+                            }
+                        }
+                        let eff_delay = if from_interrupt { 0 } else { delay_ns };
+                        let eff_dur = if from_interrupt {
+                            duration_ns
+                        } else {
+                            item_dur_ns
+                        };
+                        let local_ns = (elapsed_total - eff_delay).max(0);
+                        let start_pose = MovePose::of_layer(&layer);
+                        match exit_anim {
+                            Some(anim) => {
+                                let p = anim_progress(&anim, local_ns, eff_dur);
+                                anim.apply_to_layer(&mut layer, p);
+                                let cur = MovePose::of_layer(&layer);
+                                if identity.key.is_some() {
+                                    next_items.push(TrackedMoveItem {
+                                        identity,
+                                        start_pose: cur,
+                                        start_vel: MoveVelocity::ZERO,
+                                        target_pose: cur,
+                                        delay_ns: eff_delay,
+                                        item_dur_ns: eff_dur,
+                                    });
+                                }
+                            }
+                            None => {
+                                let mut target = start_pose;
+                                target.opacity = 0.0;
+                                let (live_pose, _) = eval_pose(
+                                    &start_pose,
+                                    &start_vel,
+                                    &target,
+                                    spec.easing,
+                                    local_ns,
+                                    eff_dur,
+                                );
+                                layer = live_pose.apply_to_layer(layer);
+                                if identity.key.is_some() {
+                                    next_items.push(TrackedMoveItem {
+                                        identity,
+                                        start_pose,
+                                        start_vel,
+                                        target_pose: target,
+                                        delay_ns: eff_delay,
+                                        item_dur_ns: eff_dur,
+                                    });
+                                }
+                            }
+                        }
+                        out.push(layer);
+                    }
+                }
+            };
+
+        emit_outgoing(
+            &follows[after.len()],
+            &mut before_slots,
+            &mut slot_idx,
+            &mut out,
+            &mut next_items,
+        );
+
+        for (j, entry) in after.into_iter().enumerate() {
+            let (delay_ns, item_dur_ns) =
+                stagger_window(slot_idx, total_slots, duration_ns, spec.stagger_ms);
+            slot_idx += 1;
+            let from_before = partner
+                .iter()
+                .position(|p| *p == Some(j))
+                .and_then(|i| before_slots[i].take())
+                .map(|(_, layer, _)| layer);
+            let from_captured = find_captured(&entry.identity);
+            let local_ns = (elapsed_total - delay_ns).max(0);
+            let target_pose = MovePose::of_layer(&entry.layer);
+
+            let matched_start: Option<(MovePose, MoveVelocity)> = match (from_captured, from_before)
+            {
+                (Some((cap_pose, cap_vel)), _) if interrupted || spec.freeze_before => {
+                    Some((cap_pose, cap_vel))
+                }
+                (_, Some(from_layer)) => {
+                    Some((MovePose::of_layer(&from_layer), MoveVelocity::ZERO))
+                }
+                (Some((cap_pose, cap_vel)), None) => Some((cap_pose, cap_vel)),
+                (None, None) => None,
+            };
+
+            match matched_start {
+                Some((start_pose, start_vel)) => {
+                    // For an interrupted item already carrying velocity, begin
+                    // moving immediately at the interrupt tick so it never
+                    // stalls mid-air waiting on stagger.
+                    let eff_delay = if interrupted { 0 } else { delay_ns };
+                    let eff_local = (elapsed_total - eff_delay).max(0);
+                    let eff_dur = if interrupted {
+                        duration_ns
+                    } else {
+                        item_dur_ns
+                    };
+                    let (live_pose, _) = eval_pose(
+                        &start_pose,
+                        &start_vel,
+                        &target_pose,
+                        spec.easing,
+                        eff_local,
+                        eff_dur,
+                    );
+                    if entry.identity.key.is_some() {
+                        next_items.push(TrackedMoveItem {
+                            identity: entry.identity,
+                            start_pose,
+                            start_vel,
+                            target_pose,
+                            delay_ns: eff_delay,
+                            item_dur_ns: eff_dur,
+                        });
+                    }
+                    out.push(live_pose.apply_to_layer(entry.layer));
+                }
+                None => {
+                    let mut layer = entry.layer;
+                    match entry.anim {
+                        Some(anim) => {
+                            let p = anim_progress(&anim, local_ns, item_dur_ns);
+                            anim.apply_to_layer(&mut layer, p);
+                            let cur = MovePose::of_layer(&layer);
+                            if entry.identity.key.is_some() {
+                                next_items.push(TrackedMoveItem {
+                                    identity: entry.identity,
+                                    start_pose: cur,
+                                    start_vel: MoveVelocity::ZERO,
+                                    target_pose: cur,
+                                    delay_ns,
+                                    item_dur_ns,
+                                });
+                            }
+                        }
+                        None => {
+                            let mut start = target_pose;
+                            start.opacity = 0.0;
+                            let (live_pose, _) = eval_pose(
+                                &start,
+                                &MoveVelocity::ZERO,
+                                &target_pose,
+                                spec.easing,
+                                local_ns,
+                                item_dur_ns,
+                            );
+                            layer = live_pose.apply_to_layer(layer);
+                            if entry.identity.key.is_some() {
+                                next_items.push(TrackedMoveItem {
+                                    identity: entry.identity,
+                                    start_pose: start,
+                                    start_vel: MoveVelocity::ZERO,
+                                    target_pose,
+                                    delay_ns,
+                                    item_dur_ns,
+                                });
+                            }
+                        }
+                    }
+                    out.push(layer);
+                }
+            }
+            emit_outgoing(
+                &follows[j],
+                &mut before_slots,
+                &mut slot_idx,
+                &mut out,
+                &mut next_items,
+            );
+        }
+
+        active.items = next_items;
+        out
+    }
+}
+
+/// The layers of a Move transition with unmatched items honoring their own
+/// `exit` / `enter` animations (falling back to opacity fade when unset).
+pub(crate) fn moved_with_anims<'a>(
+    before: Vec<MoveEntry<'a>>,
+    after: Vec<MoveEntry<'a>>,
+    raw_progress: f32,
+    eased_t: f32,
+    move_duration_ms: u32,
+) -> Vec<Layer<'a>> {
+    let matched = |identity: &Identity| identity.key.is_some();
+    let partner: Vec<Option<usize>> = before
+        .iter()
+        .map(|entry| {
+            matched(&entry.identity)
+                .then(|| {
+                    after
+                        .iter()
+                        .position(|other| other.identity == entry.identity)
+                })
+                .flatten()
+        })
+        .collect();
+    let mut before: Vec<Option<(Layer<'a>, Option<CompiledAnim>)>> = before
+        .into_iter()
+        .map(|entry| Some((entry.layer, entry.anim)))
+        .collect();
+    let mut follows: Vec<Vec<usize>> = vec![Vec::new(); after.len() + 1];
+    let mut below = after.len();
+    for (i, partner) in partner.iter().enumerate() {
+        match partner {
+            Some(j) => below = *j,
+            None => follows[below].push(i),
+        }
+    }
+    let anim_progress = |anim: &CompiledAnim| {
+        let item_dur = anim.duration_ms();
+        if item_dur > 0 && move_duration_ms > 0 && item_dur < move_duration_ms {
+            (raw_progress * move_duration_ms as f32 / item_dur as f32).clamp(0.0, 1.0)
+        } else {
+            raw_progress.clamp(0.0, 1.0)
+        }
+    };
+    let mut out = Vec::new();
+    let emit_outgoing =
+        |out: &mut Vec<Layer<'a>>,
+         indices: &[usize],
+         before: &mut [Option<(Layer<'a>, Option<CompiledAnim>)>]| {
+            for &i in indices {
+                if let Some((mut layer, anim)) = before[i].take() {
+                    match anim {
+                        Some(exit_anim) => {
+                            exit_anim.apply_to_layer(&mut layer, anim_progress(&exit_anim))
+                        }
+                        None => layer.opacity *= (1.0 - eased_t).clamp(0.0, 1.0),
+                    }
+                    out.push(layer);
+                }
+            }
+        };
+    emit_outgoing(&mut out, &follows[after.len()], &mut before);
+    for (j, entry) in after.into_iter().enumerate() {
+        let from = partner
+            .iter()
+            .position(|partner| *partner == Some(j))
+            .and_then(|i| before[i].take())
+            .map(|(layer, _)| layer);
+        match from {
+            Some(from) => out.push(between(&from, entry.layer, eased_t)),
+            None => {
+                let mut layer = entry.layer;
+                match entry.anim {
+                    Some(enter_anim) => {
+                        enter_anim.apply_to_layer(&mut layer, anim_progress(&enter_anim))
+                    }
+                    None => layer.opacity *= eased_t.clamp(0.0, 1.0),
+                }
+                out.push(layer);
+            }
+        }
+        emit_outgoing(&mut out, &follows[j], &mut before);
+    }
+    out
+}
+
 /// The layers of a Move `t` (eased, 0 to 1) of the way from the layers
 /// `before` to `after` (each with its identity): an item in both scenes
 /// moves, resizes, turns and fades between its two looks; an item in only
@@ -550,55 +1801,16 @@ pub fn moved<'a>(
     after: Vec<(Identity, Layer<'a>)>,
     t: f32,
 ) -> Vec<Layer<'a>> {
-    let matched = |identity: &Identity| identity.key.is_some();
-    // For each old layer, the new layer it matches.
-    let partner: Vec<Option<usize>> = before
-        .iter()
-        .map(|(identity, _)| {
-            matched(identity)
-                .then(|| after.iter().position(|(other, _)| other == identity))
-                .flatten()
-        })
-        .collect();
-    let mut before: Vec<Option<Layer<'a>>> =
-        before.into_iter().map(|(_, layer)| Some(layer)).collect();
-    // Old layers only in the old scene, each after the matched layer below
-    // it there (or first).
-    let mut follows: Vec<Vec<usize>> = vec![Vec::new(); after.len() + 1];
-    let mut below = after.len();
-    for (i, partner) in partner.iter().enumerate() {
-        match partner {
-            Some(j) => below = *j,
-            None => follows[below].push(i),
-        }
-    }
-    let mut out = Vec::new();
-    let fade_out =
-        |out: &mut Vec<Layer<'a>>, indices: &[usize], before: &mut [Option<Layer<'a>>]| {
-            for &i in indices {
-                if let Some(mut layer) = before[i].take() {
-                    layer.opacity *= 1.0 - t;
-                    out.push(layer);
-                }
-            }
-        };
-    fade_out(&mut out, &follows[after.len()], &mut before);
-    for (j, (_, layer)) in after.into_iter().enumerate() {
-        let from = partner
-            .iter()
-            .position(|partner| *partner == Some(j))
-            .and_then(|i| before[i].take());
-        match from {
-            Some(from) => out.push(between(&from, layer, t)),
-            None => {
-                let mut layer = layer;
-                layer.opacity *= t;
-                out.push(layer);
-            }
-        }
-        fade_out(&mut out, &follows[j], &mut before);
-    }
-    out
+    let wrap = |list: Vec<(Identity, Layer<'a>)>| {
+        list.into_iter()
+            .map(|(identity, layer)| MoveEntry {
+                identity,
+                layer,
+                anim: None,
+            })
+            .collect()
+    };
+    moved_with_anims(wrap(before), wrap(after), t, t, 0)
 }
 
 /// `to` with its place, size, crop, opacity and style `t` of the way from
@@ -846,5 +2058,429 @@ mod tests {
         let after = vec![(other, layer(50.0, 0.0, 10.0, 0.0, 1.0))];
         let out = moved(before, after, 0.5);
         assert_eq!(out.len(), 2);
+    }
+    #[test]
+    fn keyframes_transition_evaluates_per_frame_offsets_and_single_sided_order() {
+        let exit = isocast_protocol::built_in_keyframes("slide-out-left").unwrap();
+        let enter = isocast_protocol::built_in_keyframes("slide-in-right").unwrap();
+        let canvas = (1000, 500);
+        // Halfway linearly: outgoing shifted -500 px, incoming shifted +500 px.
+        let layers = keyframe_transition_layers(
+            None,
+            None,
+            Some(exit),
+            Some(enter),
+            Easing::Linear,
+            600,
+            0.5,
+            canvas,
+        );
+        assert_eq!(layers.len(), 2);
+        assert!((layers[0].transform.0[2] - (-500.0)).abs() < 1e-3);
+        assert!((layers[1].transform.0[2] - 500.0).abs() < 1e-3);
+
+        // Single-sided exit-only (`fade-out`): incoming stays underneath (index 0),
+        // outgoing fades out on top (index 1).
+        let fade_out = isocast_protocol::built_in_keyframes("fade-out").unwrap();
+        let layers = keyframe_transition_layers(
+            None,
+            None,
+            Some(fade_out),
+            None,
+            Easing::Linear,
+            400,
+            0.25,
+            canvas,
+        );
+        assert_eq!(layers[0].opacity, 1.0);
+        assert!((layers[1].opacity - 0.75).abs() < 1e-5);
+    }
+
+    #[test]
+    fn move_unmatched_items_honor_enter_and_exit_animations() {
+        let exit_anim: isocast_protocol::Animation = serde_json::from_value(serde_json::json!({
+            "keyframes": "slide-out-left",
+            "duration_ms": 600,
+            "easing": "linear"
+        }))
+        .unwrap();
+        let enter_anim: isocast_protocol::Animation = serde_json::from_value(serde_json::json!({
+            "keyframes": "slide-in-right",
+            "duration_ms": 600,
+            "easing": "linear"
+        }))
+        .unwrap();
+        let sets = HashMap::new();
+        let compiled_exit = CompiledAnim::compile(&exit_anim, [100.0, 100.0], &sets).unwrap();
+        let compiled_enter = CompiledAnim::compile(&enter_anim, [100.0, 100.0], &sets).unwrap();
+
+        let before = vec![
+            MoveEntry {
+                identity: id("leaving"),
+                layer: layer(100.0, 0.0, 100.0, 0.0, 1.0),
+                anim: Some(compiled_exit),
+            },
+            MoveEntry {
+                identity: id("shared"),
+                layer: layer(0.0, 0.0, 100.0, 0.0, 1.0),
+                anim: None,
+            },
+        ];
+        let after = vec![
+            MoveEntry {
+                identity: id("arriving"),
+                layer: layer(200.0, 0.0, 100.0, 0.0, 1.0),
+                anim: Some(compiled_enter),
+            },
+            MoveEntry {
+                identity: id("shared"),
+                layer: layer(300.0, 0.0, 100.0, 0.0, 1.0),
+                anim: None,
+            },
+        ];
+        let out = moved_with_anims(before, after, 0.5, 0.5, 600);
+        assert_eq!(out.len(), 3);
+        // `leaving`: slid -50 px left (from x=100 to x=50), opacity stayed 1.0!
+        assert!(
+            (out[0].transform.0[2] - 50.0).abs() < 1e-3,
+            "{:?}",
+            out[0].transform
+        );
+        assert_eq!(out[0].opacity, 1.0);
+        // `arriving`: slid from +100 px right, at 0.5 is at x=250, opacity stayed 1.0!
+        assert!(
+            (out[1].transform.0[2] - 250.0).abs() < 1e-3,
+            "{:?}",
+            out[1].transform
+        );
+        assert_eq!(out[1].opacity, 1.0);
+        // `shared`: matched item moved halfway (0 -> 300 => 150).
+        assert!(
+            (out[2].transform.0[2] - 150.0).abs() < 1e-3,
+            "{:?}",
+            out[2].transform
+        );
+    }
+    #[test]
+    fn interruptible_abc_move_preserves_position_and_spring_velocity() {
+        let mut tracker = MoveTracker::default();
+        let t0 = crate::Time::from_nanos(1_000_000_000);
+        let spring = Easing::Spring {
+            stiffness: 180.0,
+            damping: 18.0,
+            mass: 1.0,
+        };
+        let entry = |x: f32| {
+            vec![MoveEntry {
+                identity: id("card"),
+                layer: layer(x, 0.0, 100.0, 0.0, 1.0),
+                anim: None,
+            }]
+        };
+        let spec_ab = MoveSpec {
+            began: t0,
+            duration_ms: 1000,
+            easing: spring,
+            stagger_ms: 0,
+            freeze_before: false,
+        };
+        // Step A (x=0) -> B (x=400) up to t = 100 ms.
+        let t_int = t0 + std::time::Duration::from_millis(100);
+        let _ = tracker.evaluate(spec_ab, t_int, entry(0.0), entry(400.0));
+        let (pose_before, vel_before) = tracker.sample_item(&id("card"), t_int).unwrap();
+        assert!(
+            vel_before.center[0] > 500.0,
+            "should be moving fast toward B: v={}",
+            vel_before.center[0]
+        );
+
+        // Interrupt mid-flight at t_int -> switch to C (x=0)!
+        let spec_bc = MoveSpec {
+            began: t_int,
+            duration_ms: 1000,
+            easing: spring,
+            stagger_ms: 0,
+            freeze_before: false,
+        };
+        let out_at_int = tracker.evaluate(spec_bc, t_int, entry(400.0), entry(0.0));
+        let (pose_after, vel_after) = tracker.sample_item(&id("card"), t_int).unwrap();
+        // Exact C1 continuity: zero position jump AND zero velocity jump at t_int!
+        assert!(
+            (pose_after.center[0] - pose_before.center[0]).abs() < 1e-3,
+            "pos jump: {} vs {}",
+            pose_after.center[0],
+            pose_before.center[0]
+        );
+        assert!(
+            (vel_after.center[0] - vel_before.center[0]).abs() < 1e-2,
+            "vel jump: {} vs {}",
+            vel_after.center[0],
+            vel_before.center[0]
+        );
+        let rendered_cx = Placement::of(out_at_int[0].transform, out_at_int[0].size).center[0];
+        assert!((rendered_cx - pose_before.center[0]).abs() < 1e-3);
+
+        // One frame later, inherited +x velocity carries it smoothly forward before reversing to C.
+        let t_next = t_int.add_ticks(1, 60);
+        let out_next = tracker.evaluate(spec_bc, t_next, entry(400.0), entry(0.0));
+        let next_cx = Placement::of(out_next[0].transform, out_next[0].size).center[0];
+        assert!(
+            next_cx > pose_before.center[0],
+            "momentum carries briefly toward B before curving to C: {next_cx} vs {}",
+            pose_before.center[0]
+        );
+
+        // Non-spring A -> B -> C retargeting also starts from live on-screen pose without jumping.
+        tracker.clear();
+        let ease_ab = MoveSpec {
+            began: t0,
+            duration_ms: 600,
+            easing: Easing::EaseInOut,
+            stagger_ms: 0,
+            freeze_before: false,
+        };
+        let t_half = t0 + std::time::Duration::from_millis(300);
+        let out_half = tracker.evaluate(ease_ab, t_half, entry(0.0), entry(400.0));
+        let cx_half = Placement::of(out_half[0].transform, out_half[0].size).center[0];
+        assert!(
+            (cx_half - 250.0).abs() < 1e-2,
+            "center halfway is 250: {cx_half}"
+        );
+
+        let ease_bc = MoveSpec {
+            began: t_half,
+            duration_ms: 600,
+            easing: Easing::EaseInOut,
+            stagger_ms: 0,
+            freeze_before: false,
+        };
+        let out_retarget = tracker.evaluate(ease_bc, t_half, entry(400.0), entry(100.0));
+        let cx_retarget = Placement::of(out_retarget[0].transform, out_retarget[0].size).center[0];
+        assert!(
+            (cx_retarget - cx_half).abs() < 1e-3,
+            "non-spring interrupt must not snap to B: {cx_retarget} vs {cx_half}"
+        );
+    }
+
+    #[test]
+    fn move_stagger_cascades_deterministically_and_clamps_inside_duration() {
+        // Exact offsets when (N-1)*stagger fits inside duration_ms.
+        let dur = 600_000_000i64;
+        assert_eq!(stagger_window(0, 3, dur, 100), (0, 400_000_000));
+        assert_eq!(stagger_window(1, 3, dur, 100), (100_000_000, 400_000_000));
+        assert_eq!(stagger_window(2, 3, dur, 100), (200_000_000, 400_000_000));
+
+        // Overflow clamp: 10 items * 200ms > 600ms => every item stays inside dur with >= 17ms.
+        let mut prev_delay = -1;
+        for i in 0..10 {
+            let (delay, item_dur) = stagger_window(i, 10, dur, 200);
+            assert!(delay > prev_delay, "strictly increasing delay at {i}");
+            assert!(
+                item_dur >= 17_000_000,
+                "at least ~1 tick at 60fps: {item_dur}"
+            );
+            assert!(delay + item_dur <= dur, "clamped inside duration");
+            prev_delay = delay;
+        }
+
+        // End-to-end MoveTracker cascade with 3 matched items (x: 0 -> 200).
+        let mut tracker = MoveTracker::default();
+        let t0 = crate::Time::from_nanos(1_000_000_000);
+        let mk = |x: f32| {
+            ["a", "b", "c"]
+                .into_iter()
+                .map(|k| MoveEntry {
+                    identity: id(k),
+                    layer: layer(x, 0.0, 100.0, 0.0, 1.0),
+                    anim: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let spec = MoveSpec {
+            began: t0,
+            duration_ms: 600,
+            easing: Easing::Linear,
+            stagger_ms: 100,
+            freeze_before: false,
+        };
+        // At 150ms: item 0 is at 150/400=75px, item 1 is at 50/400=25px, item 2 hasn't started (0px).
+        let out = tracker.evaluate(
+            spec,
+            t0 + std::time::Duration::from_millis(150),
+            mk(0.0),
+            mk(200.0),
+        );
+        let xs: Vec<f32> = out.iter().map(|l| l.transform.0[2]).collect();
+        assert!((xs[0] - 75.0).abs() < 1e-2, "{xs:?}");
+        assert!((xs[1] - 25.0).abs() < 1e-2, "{xs:?}");
+        assert!(xs[2].abs() < 1e-2, "{xs:?}");
+    }
+
+    #[test]
+    fn freeze_before_holds_outgoing_frame_and_pose_while_incoming_runs_live() {
+        let mut gate = FreezeGate::default();
+        let t0 = crate::Time::from_nanos(1_000_000_000);
+        // First tick captures outgoing canvas; subsequent ticks reuse it.
+        assert!(gate.should_render_before(0, t0, true));
+        assert!(!gate.should_render_before(0, t0, true));
+        assert!(!gate.should_render_before(0, t0, true));
+        // A new transition captures fresh outgoing canvas.
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        assert!(gate.should_render_before(0, t1, true));
+        assert!(!gate.should_render_before(0, t1, true));
+        // Without freeze_before, outgoing renders every tick.
+        assert!(gate.should_render_before(0, t1, false));
+        assert!(gate.should_render_before(0, t1, false));
+
+        // MoveTracker with freeze_before holds outgoing pose captured at t0 even if
+        // `before` moves on later ticks, while `after` tracks live changes.
+        let mut tracker = MoveTracker::default();
+        let spec = MoveSpec {
+            began: t0,
+            duration_ms: 400,
+            easing: Easing::Linear,
+            stagger_ms: 0,
+            freeze_before: true,
+        };
+        let entry = |x: f32| {
+            vec![MoveEntry {
+                identity: id("a"),
+                layer: layer(x, 0.0, 100.0, 0.0, 1.0),
+                anim: None,
+            }]
+        };
+        // Tick 0: before=0, after=200.
+        let _ = tracker.evaluate(spec, t0, entry(0.0), entry(200.0));
+        // Halfway (200ms): before moved to 999 (must be ignored!), after moved live to 300!
+        // Expected x = midpoint(frozen 0.0, live 300.0) = 150.0.
+        let mid = tracker.evaluate(
+            spec,
+            t0 + std::time::Duration::from_millis(200),
+            entry(999.0),
+            entry(300.0),
+        );
+        assert!(
+            (mid[0].transform.0[2] - 150.0).abs() < 1e-2,
+            "got x={}, expected 150.0 (frozen before=0, live after=300)",
+            mid[0].transform.0[2]
+        );
+
+        // Clearing FreezeGate (on completion or interruption) releases its lock so
+        // the next transition captures fresh outgoing pixels even at the same tick.
+        gate.clear();
+        assert!(gate.should_render_before(0, t1, true));
+        assert!(!gate.should_render_before(0, t1, true));
+        // Interrupting with a new transition time re-captures cleanly.
+        let t2 = t1 + std::time::Duration::from_millis(120);
+        assert!(gate.should_render_before(0, t2, true));
+        assert!(!gate.should_render_before(0, t2, true));
+    }
+
+    #[test]
+    fn interruptible_aba_reversal_preserves_matched_and_unmatched_velocity_continuity() {
+        let mut tracker = MoveTracker::default();
+        let t0 = crate::Time::from_nanos(1_000_000_000);
+        let spring = Easing::Spring {
+            stiffness: 180.0,
+            damping: 18.0,
+            mass: 1.0,
+        };
+        let scene_a = || {
+            vec![
+                MoveEntry {
+                    identity: id("shared"),
+                    layer: layer(0.0, 0.0, 100.0, 0.0, 1.0),
+                    anim: None,
+                },
+                MoveEntry {
+                    identity: id("only_a"),
+                    layer: layer(10.0, 200.0, 80.0, 0.0, 1.0),
+                    anim: None,
+                },
+            ]
+        };
+        let scene_b = || {
+            vec![
+                MoveEntry {
+                    identity: id("shared"),
+                    layer: layer(400.0, 0.0, 100.0, 0.0, 1.0),
+                    anim: None,
+                },
+                MoveEntry {
+                    identity: id("only_b"),
+                    layer: layer(300.0, 200.0, 80.0, 0.0, 1.0),
+                    anim: None,
+                },
+            ]
+        };
+        let spec_ab = MoveSpec {
+            began: t0,
+            duration_ms: 1000,
+            easing: spring,
+            stagger_ms: 0,
+            freeze_before: false,
+        };
+        let t_rev = t0 + std::time::Duration::from_millis(100);
+        let _ = tracker.evaluate(spec_ab, t_rev, scene_a(), scene_b());
+        let (shared_p0, shared_v0) = tracker.sample_item(&id("shared"), t_rev).unwrap();
+        let (only_a_p0, only_a_v0) = tracker.sample_item(&id("only_a"), t_rev).unwrap();
+        let (only_b_p0, only_b_v0) = tracker.sample_item(&id("only_b"), t_rev).unwrap();
+        assert!(shared_v0.center[0] > 500.0);
+        assert!(only_a_p0.opacity > 0.1 && only_a_p0.opacity < 0.9 && only_a_v0.opacity < -0.5);
+        assert!(only_b_p0.opacity > 0.1 && only_b_p0.opacity < 0.9 && only_b_v0.opacity > 0.5);
+
+        // Reverse B -> A mid-flight at t_rev!
+        let spec_ba = MoveSpec {
+            began: t_rev,
+            duration_ms: 1000,
+            easing: spring,
+            stagger_ms: 0,
+            freeze_before: false,
+        };
+        let _ = tracker.evaluate(spec_ba, t_rev, scene_b(), scene_a());
+        let (shared_p1, shared_v1) = tracker.sample_item(&id("shared"), t_rev).unwrap();
+        let (only_a_p1, only_a_v1) = tracker.sample_item(&id("only_a"), t_rev).unwrap();
+        let (only_b_p1, only_b_v1) = tracker.sample_item(&id("only_b"), t_rev).unwrap();
+
+        // Exact C1 continuity on matched item AND both unmatched items!
+        assert!((shared_p1.center[0] - shared_p0.center[0]).abs() < 1e-3);
+        assert!((shared_v1.center[0] - shared_v0.center[0]).abs() < 1e-2);
+        assert!((only_a_p1.opacity - only_a_p0.opacity).abs() < 1e-3);
+        assert!((only_a_v1.opacity - only_a_v0.opacity).abs() < 1e-2);
+        assert!((only_b_p1.opacity - only_b_p0.opacity).abs() < 1e-3);
+        assert!((only_b_v1.opacity - only_b_v0.opacity).abs() < 1e-2);
+
+        // One frame later, shared carries briefly toward B before returning to A;
+        // settled at t_rev + 1s, shared is back near x=0, only_a near 1.0, only_b near 0.0.
+        let t_next = t_rev.add_ticks(1, 60);
+        let out_next = tracker.evaluate(spec_ba, t_next, scene_b(), scene_a());
+        let shared_next_cx = Placement::of(out_next[0].transform, out_next[0].size).center[0];
+        assert!(shared_next_cx > shared_p0.center[0]);
+
+        let t_end = t_rev + std::time::Duration::from_millis(1000);
+        let out_end = tracker.evaluate(spec_ba, t_end, scene_b(), scene_a());
+        let shared_end_cx = Placement::of(out_end[0].transform, out_end[0].size).center[0];
+        assert!(
+            (shared_end_cx - 50.0).abs() < 2.0,
+            "shared returned to A: {shared_end_cx}"
+        );
+        let only_a_end = out_end
+            .iter()
+            .find(|l| (l.transform.0[2] - 10.0).abs() < 1.0)
+            .unwrap();
+        let only_b_end = out_end
+            .iter()
+            .find(|l| (l.transform.0[2] - 300.0).abs() < 1.0)
+            .unwrap();
+        assert!(
+            only_a_end.opacity > 0.98,
+            "only_a recovered: {}",
+            only_a_end.opacity
+        );
+        assert!(
+            only_b_end.opacity < 0.02,
+            "only_b faded out: {}",
+            only_b_end.opacity
+        );
     }
 }

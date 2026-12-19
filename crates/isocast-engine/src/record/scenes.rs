@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use isocast_protocol::{Filter, FilterKind, MaskRef, Setup};
+use isocast_protocol::{Filter, FilterKind, MaskRef, Setup, TransitionKind};
 
 use super::Slots;
 use crate::compiled::{CompiledScenes, LaidOut, NodeId, NodeIds, compile};
@@ -60,6 +60,8 @@ pub(super) struct ProgramScenes<F> {
     pub slots: Vec<Option<Arc<FrameSlot<F>>>>,
     /// Each compiled source's filters, by source index.
     pub filters: Vec<Arc<[Filter]>>,
+    /// Each compiled source's opt-in temporal ring buffer depth (0 = off).
+    pub history_frames: Vec<u32>,
     /// Whether a source's filters change its picture over time even when
     /// its frame doesn't (scrolling, a render delay, animated masks).
     pub moving: Vec<bool>,
@@ -70,6 +72,9 @@ pub(super) struct ProgramScenes<F> {
     pub masking: Vec<bool>,
     /// Every slot the program reads, stinger videos too, by id.
     pub all: Slots<F>,
+    /// WGSL transition shader files named anywhere in the setup, to pre-compile
+    /// off the hot path at adopt time.
+    pub shader_transitions: Vec<String>,
 }
 
 /// What a source mask reads: a compiled source, or a scene's canvas (by
@@ -513,7 +518,7 @@ fn resolve<F: Clone>(
         .iter()
         .map(|filters| {
             filters.iter().any(|filter| match &filter.kind {
-                FilterKind::Scroll(_) | FilterKind::RenderDelay(_) => true,
+                FilterKind::Scroll(_) | FilterKind::RenderDelay(_) | FilterKind::Shader(_) => true,
                 FilterKind::ShapeMask(mask) => !mask.animations.is_empty(),
                 FilterKind::GradientMask(mask) => !mask.animations.is_empty(),
                 FilterKind::SourceMask(mask) => !mask.animations.is_empty(),
@@ -543,16 +548,30 @@ fn resolve<F: Clone>(
             masking[*index as usize] = true;
         }
     }
+    let history_frames: Vec<u32> = compiled
+        .sources
+        .iter()
+        .map(|id| setup.source(id).map_or(0, |source| source.history_frames))
+        .collect();
     ProgramScenes {
         version,
         revision: input.revision,
         generation: resolver.generation,
         slots: compiled.sources.iter().map(|id| slot(id)).collect(),
         filters,
+        history_frames,
         moving,
         masks,
         masking,
         all: input.slots,
+        shader_transitions: setup
+            .transitions()
+            .into_iter()
+            .filter_map(|(_, t)| match &t.kind {
+                TransitionKind::Shader(shader) => Some(shader.file.clone()),
+                _ => None,
+            })
+            .collect(),
         compiled: Arc::new(compiled),
     }
 }

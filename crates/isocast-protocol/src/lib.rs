@@ -43,6 +43,7 @@ pub mod replay;
 pub mod roots;
 mod source;
 pub mod stream;
+pub mod temporal;
 mod transition;
 pub mod virtual_camera;
 pub mod websocket;
@@ -56,6 +57,10 @@ pub use layout::Layout;
 pub use manifest::CameraCaptureMetadata;
 pub use mask::*;
 pub use source::*;
+pub use temporal::{
+    ItemTemporal, MAX_HISTORY_FRAMES, MAX_TEMPORAL_DELAY_MS, MAX_TEMPORAL_SPEED,
+    MAX_TOTAL_HISTORY_FRAMES,
+};
 pub use transition::*;
 
 use std::collections::{BTreeMap, HashSet};
@@ -623,6 +628,12 @@ impl Fitting<'_> {
         for animation in &mut item.animations {
             (self.on_animation)(animation, fit);
         }
+        if let Some(enter) = &mut item.enter {
+            (self.on_animation)(enter, fit);
+        }
+        if let Some(exit) = &mut item.exit {
+            (self.on_animation)(exit, fit);
+        }
     }
 
     fn shows_letterboxed(&self, item: &SceneItem) -> bool {
@@ -882,6 +893,12 @@ pub struct Source {
     /// settings.
     #[serde(default, skip_serializing_if = "SourceEncoder::is_default")]
     pub encoder: SourceEncoder,
+    /// Opt-in per-source temporal frame ring buffer depth in frames (0 = off,
+    /// capped at 600 = 10 s at 60 fps). Keeping 0 allocates no ring slots or
+    /// extra VRAM. Required when a scene item references this source with
+    /// `temporal` (`delay_ms`, `freeze`, or `speed != 1.0`).
+    #[serde(default, skip_serializing_if = "temporal::is_zero_u32")]
+    pub history_frames: u32,
     /// Fields its kind doesn't have, kept for validation to report.
     #[serde(flatten)]
     #[schemars(skip)]
@@ -899,6 +916,7 @@ const SOURCE_FIELDS: &[&str] = &[
     "filters",
     "audio_filters",
     "encoder",
+    "history_frames",
 ];
 
 /// A video source's own ISO file encoding, over `recording.iso.encoder`.
@@ -1019,6 +1037,11 @@ pub struct Scene {
     /// override).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<Transition>,
+    /// Per-pair transition overrides: the transition used when switching to
+    /// this scene from the named scene id, in place of `transition` and the
+    /// setup's transition (unless the switch itself names one).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transition_from: BTreeMap<String, Transition>,
     /// Its arrangement on the setup's vertical canvas, in place of `layout`
     /// and `items`. Absent: the main picture fitted inside the vertical
     /// canvas and centred (letterboxed): items placed by `rect` are scaled
@@ -1215,6 +1238,23 @@ pub struct SceneItem {
     /// over an earlier one on the same property.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub animations: Vec<Animation>,
+    /// Animates changes to the item's properties from their current
+    /// on-screen values to the new ones (CSS's `transition`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animate_changes: Option<AnimateChanges>,
+    /// Keyframe animation played when the item appears (added or made
+    /// visible); cannot be set together with `show_transition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter: Option<Animation>,
+    /// Keyframe animation played when the item disappears (removed or
+    /// hidden); leaves layout flow immediately and keeps drawing until it
+    /// ends. Cannot be set together with `hide_transition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Animation>,
+    /// Opt-in temporal playback (`delay_ms`, `freeze`, `speed`) sampled from
+    /// this item's video source ring buffer (`sources[].history_frames`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal: Option<ItemTemporal>,
     /// Locked in the app's canvas editor (OBS's lock): it can be selected
     /// there but not moved or resized. Patches change it as usual; the
     /// engine ignores it.
@@ -2323,6 +2363,9 @@ impl Setup {
                     FilterKind::ApplyLut(lut) => {
                         f(format!("{at}.filters[{i}].path"), &mut lut.path)
                     }
+                    FilterKind::Shader(shader) => {
+                        f(format!("{at}.filters[{i}].file"), &mut shader.file)
+                    }
                     _ => {}
                 }
             }
@@ -2333,6 +2376,11 @@ impl Setup {
         for (i, scene) in self.scenes.iter_mut().enumerate() {
             if let Some(file) = scene.transition.as_mut().and_then(|t| t.files_mut()) {
                 f(format!("scenes[{i}].transition"), file);
+            }
+            for (from, transition) in &mut scene.transition_from {
+                if let Some(file) = transition.files_mut() {
+                    f(format!("scenes[{i}].transition_from.{from}"), file);
+                }
             }
         }
     }
@@ -2414,6 +2462,7 @@ impl Setup {
                 filters: Vec::new(),
                 audio_filters: Vec::new(),
                 encoder: SourceEncoder::default(),
+                history_frames: 0,
                 unknown: UnknownFields::new(),
             });
         }
@@ -2739,6 +2788,7 @@ impl Setup {
         }
 
         let mut source_ids = HashSet::new();
+        let mut total_history_frames: u32 = 0;
         for (i, source) in self.sources.iter().enumerate() {
             issues.check_id(format!("sources[{i}].id"), &source.id, &mut source_ids);
             let audio = &source.audio;
@@ -2834,6 +2884,34 @@ impl Setup {
                     );
                 }
             }
+            if source.history_frames > 0 && !source.kind.has_video() {
+                issues.add(
+                    format!("sources[{i}].history_frames"),
+                    format!(
+                        "only video sources keep frame history, and {:?} is a {} source; set history_frames = 0 or remove it",
+                        source.id,
+                        source.kind.label()
+                    ),
+                );
+            } else if source.history_frames > MAX_HISTORY_FRAMES {
+                issues.add(
+                    format!("sources[{i}].history_frames"),
+                    format!(
+                        "{} exceeds the maximum of {MAX_HISTORY_FRAMES} frames (10 s at 60 fps)",
+                        source.history_frames
+                    ),
+                );
+            } else if source.history_frames > 0 {
+                total_history_frames = total_history_frames.saturating_add(source.history_frames);
+                if total_history_frames > MAX_TOTAL_HISTORY_FRAMES {
+                    issues.add(
+                        format!("sources[{i}].history_frames"),
+                        format!(
+                            "total history_frames across all sources ({total_history_frames}) exceeds the maximum of {MAX_TOTAL_HISTORY_FRAMES} frames"
+                        ),
+                    );
+                }
+            }
             if !source.filters.is_empty() && !source.kind.has_video() {
                 issues.add(
                     format!("sources[{i}].filters"),
@@ -2921,6 +2999,12 @@ impl Setup {
         mask::check_mask_refs(self, &video, &mut issues);
 
         animation::check_keyframes(&self.keyframes, &mut issues);
+        let source_history: std::collections::HashMap<&str, u32> = self
+            .sources
+            .iter()
+            .filter(|s| s.kind.has_video())
+            .map(|s| (s.id.as_str(), s.history_frames))
+            .collect();
         let keyframes: Vec<&str> = self.keyframes.iter().map(|k| k.id.as_str()).collect();
         let scenes: Vec<&str> = self.scenes.iter().map(|s| s.id.as_str()).collect();
         for (i, scene) in self.scenes.iter().enumerate() {
@@ -2929,6 +3013,7 @@ impl Setup {
                 video: &video,
                 scenes: &scenes,
                 keyframes: &keyframes,
+                source_history: &source_history,
             };
             issues.check_items(
                 &format!("scenes[{i}].items"),
@@ -2960,7 +3045,8 @@ impl Setup {
                  `isocast devices`",
             );
         }
-        self.transition.check("transition", &mut issues);
+        self.transition
+            .check_with_keyframes("transition", &keyframes, &mut issues);
         if let Some(stream) = &self.stream {
             stream.check(&mut issues);
         }
@@ -2969,7 +3055,21 @@ impl Setup {
         }
         for (i, scene) in self.scenes.iter().enumerate() {
             if let Some(transition) = &scene.transition {
-                transition.check(&format!("scenes[{i}].transition"), &mut issues);
+                transition.check_with_keyframes(
+                    &format!("scenes[{i}].transition"),
+                    &keyframes,
+                    &mut issues,
+                );
+            }
+            for (from, transition) in &scene.transition_from {
+                let tpath = format!("scenes[{i}].transition_from.{from}");
+                if !scenes.contains(&from.as_str()) {
+                    issues.add(
+                        tpath.clone(),
+                        format!("{from:?} is not a scene; valid: {}", scenes.join(", ")),
+                    );
+                }
+                transition.check_with_keyframes(&tpath, &keyframes, &mut issues);
             }
         }
         let rec = &self.recording;
@@ -3461,6 +3561,7 @@ struct Known<'a> {
     video: &'a [&'a str],
     scenes: &'a [&'a str],
     keyframes: &'a [&'a str],
+    source_history: &'a std::collections::HashMap<&'a str, u32>,
 }
 
 impl Issues {
@@ -3599,6 +3700,18 @@ impl Issues {
                         .check(&format!("{path}.{field}.easing"), self);
                 }
             }
+            if item.show_transition.is_some() && item.enter.is_some() {
+                self.add(
+                    format!("{path}.enter"),
+                    "cannot be set together with `show_transition`; remove one of them",
+                );
+            }
+            if item.hide_transition.is_some() && item.exit.is_some() {
+                self.add(
+                    format!("{path}.exit"),
+                    "cannot be set together with `hide_transition`; remove one of them",
+                );
+            }
             self.check_style(&format!("{path}.style"), &item.style);
             animation::check_animations(
                 &format!("{path}.animations"),
@@ -3606,6 +3719,36 @@ impl Issues {
                 known.keyframes,
                 self,
             );
+            if let Some(changes) = &item.animate_changes {
+                animation::check_animate_changes(&format!("{path}.animate_changes"), changes, self);
+            }
+            if let Some(enter) = &item.enter {
+                animation::check_animation(
+                    &format!("{path}.enter"),
+                    enter,
+                    known.keyframes,
+                    true,
+                    self,
+                );
+            }
+            if let Some(exit) = &item.exit {
+                animation::check_animation(
+                    &format!("{path}.exit"),
+                    exit,
+                    known.keyframes,
+                    true,
+                    self,
+                );
+            }
+            if let Some(temporal) = &item.temporal {
+                temporal::check_item_temporal(
+                    &path,
+                    item.source.as_deref(),
+                    temporal,
+                    known.source_history,
+                    self,
+                );
+            }
             self.check_items(&format!("{path}.children"), &item.children, known, keys);
         }
     }

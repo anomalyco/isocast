@@ -21,8 +21,11 @@ use crate::gpu::{Gpu, GpuFrame, GpuPixels};
 use crate::mask::{self, Clock};
 use crate::picture::{self, Picture};
 use crate::record::expand_home;
+use std::sync::Arc;
+
 use crate::render::{KERNELS, Layer, Renderer, scale_method};
 use crate::scene::canvas_texture;
+use crate::shader::{CompiledShaderPipeline, ShaderCache, ShaderGlobals, ShaderKind};
 
 /// How many vec4 parameters a pass gets.
 const PARAMS: usize = 8;
@@ -344,6 +347,13 @@ pub struct Filters {
     blank_mask: wgpu::Texture,
     /// When the engine's clock started, for mask animations on `clock`.
     epoch: Time,
+    /// Off-hot-path WGSL filter pipeline cache (Shader ABI 1).
+    shaders: ShaderCache,
+    /// Per-(source, pass) frame counters for WGSL `globals.frame`.
+    shader_frames: HashMap<(String, usize), u32>,
+    /// Per-(source, pass) temporal feedback textures (`prev`), allocated only
+    /// when `feedback = true` or the shader references `prev`.
+    shader_feedback: HashMap<(String, usize), wgpu::Texture>,
 }
 
 /// The picture a source mask reads: a source's, or a scene's canvas.
@@ -413,6 +423,14 @@ struct Pass {
     mask: Option<MaskKey>,
     /// The canvas the run of masks it is in started from.
     base: usize,
+    /// Custom WGSL shader pass (Shader ABI 1), when `kind` is `FilterKind::Shader`.
+    shader: Option<ShaderPass>,
+}
+
+struct ShaderPass {
+    compiled: Arc<CompiledShaderPipeline>,
+    params: std::collections::BTreeMap<String, serde_json::Value>,
+    feedback: bool,
 }
 
 /// A file a filter reads, by what it is read as.
@@ -596,6 +614,19 @@ impl Filters {
             mask_generation: 0,
             blank_mask: upload_image(gpu, 1, 1, &[0; 4]),
             epoch: Time::from_nanos(0),
+            shaders: ShaderCache::new(gpu, format),
+            shader_frames: HashMap::new(),
+            shader_feedback: HashMap::new(),
+        }
+    }
+
+    /// Pre-compile any WGSL shader filters in `filters` on background threads
+    /// so they are ready without blocking the compositor hot path.
+    pub fn prewarm_shaders(&self, gpu: &Gpu, filters: &[Filter]) {
+        for filter in filters.iter().filter(|f| f.enabled) {
+            if let FilterKind::Shader(shader) = &filter.kind {
+                self.shaders.prewarm(gpu, ShaderKind::Filter, &shader.file);
+            }
         }
     }
 
@@ -675,6 +706,19 @@ impl Filters {
         self.masks.retain(|key, _| keep(key));
     }
 
+    /// Release per-source WGSL shader feedback textures, frame counters, and
+    /// cached pipeline entries (including failed ones) for sources and shader
+    /// files no longer referenced by the active setup.
+    pub fn retain_shader_state(
+        &mut self,
+        keep_source: impl Fn(&str) -> bool,
+        keep_file: impl Fn(&str) -> bool,
+    ) {
+        self.shader_feedback.retain(|(src, _), _| keep_source(src));
+        self.shader_frames.retain(|(src, _), _| keep_source(src));
+        self.shaders.retain(|_, file| keep_file(file));
+    }
+
     /// `file` on the GPU, loaded on first use; `None` (said once) if it
     /// can't be.
     fn asset(&mut self, gpu: &Gpu, file: &File) -> Option<&Asset> {
@@ -716,6 +760,32 @@ impl Filters {
         let mut run: Option<usize> = None;
         for filter in filters.iter().filter(|filter| filter.enabled) {
             let size = sizes[sizes.len() - 1];
+            if let FilterKind::Shader(shader) = &filter.kind {
+                let sync = self.delays.is_none();
+                let Some(compiled) =
+                    self.shaders
+                        .get_or_compile(gpu, ShaderKind::Filter, &shader.file, sync)
+                else {
+                    continue;
+                };
+                run = None;
+                sizes.push(size);
+                passes.push(Pass {
+                    entry: "shader",
+                    params: [[0.0; 4]; PARAMS],
+                    size,
+                    file: None,
+                    delay: None,
+                    mask: None,
+                    base: 0,
+                    shader: Some(ShaderPass {
+                        compiled,
+                        params: shader.params.clone(),
+                        feedback: shader.feedback,
+                    }),
+                });
+                continue;
+            }
             let Some(mut pass) = pass(&filter.kind, size, &clock) else {
                 continue;
             };
@@ -762,8 +832,15 @@ impl Filters {
             passes.push(pass);
         }
         if passes.is_empty() {
+            self.shader_feedback.retain(|(src, _), _| src != id);
+            self.shader_frames.retain(|(src, _), _| src != id);
             return frame;
         }
+        let pass_count = passes.len();
+        self.shader_feedback
+            .retain(|(src, idx), _| src != id || *idx < pass_count);
+        self.shader_frames
+            .retain(|(src, idx), _| src != id || *idx < pass_count);
         let format = self.format;
         let chain = self.chains.entry(id.to_string()).or_default();
         let fits = chain.canvases.len() == sizes.len()
@@ -790,6 +867,64 @@ impl Filters {
             wgpu::Color::TRANSPARENT,
         );
         for (i, pass) in passes.iter().enumerate() {
+            if let Some(shader) = &pass.shader {
+                let key = (id.to_string(), i);
+                let frame_idx = *self.shader_frames.entry(key.clone()).or_insert(0);
+                let seconds = clock.at.saturating_since(clock.started).as_secs_f32();
+                let (w, h) = pass.size;
+                let globals = ShaderGlobals {
+                    size: [w as f32, h as f32],
+                    texel: [1.0 / (w.max(1) as f32), 1.0 / (h.max(1) as f32)],
+                    time: seconds,
+                    frame: frame_idx,
+                    progress: 0.0,
+                };
+                let needs_feedback =
+                    (shader.feedback || shader.compiled.uses_prev) && self.delays.is_some();
+                if needs_feedback {
+                    let existing = self.shader_feedback.get(&key);
+                    let fits = existing.is_some_and(|tex| (tex.width(), tex.height()) == pass.size);
+                    if !fits {
+                        let fb = canvas_texture(gpu, format, pass.size);
+                        encoder.copy_texture_to_texture(
+                            canvases[i].as_image_copy(),
+                            fb.as_image_copy(),
+                            canvases[i].size(),
+                        );
+                        self.shader_feedback.insert(key.clone(), fb);
+                    }
+                    let prev_tex = self.shader_feedback.get(&key).expect("inserted above");
+                    self.shaders.encode_filter(
+                        gpu,
+                        &mut encoder,
+                        &shader.compiled,
+                        &canvases[i],
+                        prev_tex,
+                        &canvases[i + 1],
+                        globals,
+                        &shader.params,
+                    );
+                    encoder.copy_texture_to_texture(
+                        canvases[i + 1].as_image_copy(),
+                        prev_tex.as_image_copy(),
+                        canvases[i + 1].size(),
+                    );
+                } else {
+                    self.shader_feedback.remove(&key);
+                    self.shaders.encode_filter(
+                        gpu,
+                        &mut encoder,
+                        &shader.compiled,
+                        &canvases[i],
+                        &self.blank_mask,
+                        &canvases[i + 1],
+                        globals,
+                        &shader.params,
+                    );
+                }
+                *self.shader_frames.entry(key).or_insert(0) = frame_idx.wrapping_add(1);
+                continue;
+            }
             match pass.delay {
                 Some(delay) => {
                     let key = (id.to_string(), i);
@@ -1090,6 +1225,7 @@ fn pass(kind: &FilterKind, size: (u32, u32), clock: &Clock) -> Option<Pass> {
                 delay: None,
                 mask: None,
                 base: 0,
+                shader: None,
             });
         }
         FilterKind::ApplyLut(settings) => {
@@ -1103,6 +1239,7 @@ fn pass(kind: &FilterKind, size: (u32, u32), clock: &Clock) -> Option<Pass> {
                 delay: None,
                 mask: None,
                 base: 0,
+                shader: None,
             });
         }
         FilterKind::RenderDelay(settings) => {
@@ -1117,6 +1254,7 @@ fn pass(kind: &FilterKind, size: (u32, u32), clock: &Clock) -> Option<Pass> {
                 delay: Some(Duration::from_millis(settings.delay_ms.into())),
                 mask: None,
                 base: 0,
+                shader: None,
             });
         }
         FilterKind::CropPad(settings) => return Some(crop_pad(settings, size)),
@@ -1140,8 +1278,10 @@ fn pass(kind: &FilterKind, size: (u32, u32), clock: &Clock) -> Option<Pass> {
                 delay: None,
                 mask: Some(key),
                 base: 0,
+                shader: None,
             });
         }
+        FilterKind::Shader(_) => return None,
     };
     Some(Pass {
         entry,
@@ -1151,6 +1291,7 @@ fn pass(kind: &FilterKind, size: (u32, u32), clock: &Clock) -> Option<Pass> {
         delay: None,
         mask: None,
         base: 0,
+        shader: None,
     })
 }
 
@@ -1338,6 +1479,7 @@ fn crop_pad(settings: &CropPad, (width, height): (u32, u32)) -> Pass {
         delay: None,
         mask: None,
         base: 0,
+        shader: None,
     }
 }
 
@@ -1369,6 +1511,7 @@ fn scaling(settings: &Scaling, (width, height): (u32, u32)) -> Option<Pass> {
         delay: None,
         mask: None,
         base: 0,
+        shader: None,
     })
 }
 
@@ -1399,6 +1542,7 @@ fn scroll(settings: &Scroll, (width, height): (u32, u32), seconds: f64) -> Pass 
         delay: None,
         mask: None,
         base: 0,
+        shader: None,
     }
 }
 
