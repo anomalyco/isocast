@@ -12,11 +12,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use isocast_protocol::CanvasId;
+
 use super::OnAir;
-use super::program::{Compositor, Feed};
+use super::program::{self, Compositor, Feed};
 use super::scenes::ProgramScenes;
 use crate::gpu::Gpu;
-use crate::source::{FrameSlot, Timeline};
+use crate::source::{ActiveConsumer, FrameSlot, Timeline};
 use crate::{Platform, Time};
 
 /// How long a scene keeps being drawn after a viewer last asked for it.
@@ -39,6 +41,7 @@ pub(crate) const PREFIX: &str = "scene:";
 
 /// The scenes being watched, and whether the thread drawing them runs.
 pub(super) struct SceneFeeds<F> {
+    canvas: CanvasId,
     state: Mutex<State<F>>,
     timeline: Arc<Timeline>,
 }
@@ -78,8 +81,9 @@ struct Watched<F> {
 }
 
 impl<F: Clone> SceneFeeds<F> {
-    pub(super) fn new(timeline: Arc<Timeline>) -> Self {
+    pub(super) fn new(canvas: CanvasId, timeline: Arc<Timeline>) -> Self {
         Self {
+            canvas,
             state: Mutex::new(State {
                 feeds: HashMap::new(),
                 publishing: [None, None],
@@ -90,15 +94,16 @@ impl<F: Clone> SceneFeeds<F> {
         }
     }
 
-    /// Someone shows scene `id` at `fps`: where its frames arrive, and
-    /// whether the drawing thread must be started (the caller starts it).
-    /// While the thread is waiting to be retried after failing, the error.
+    /// Someone shows scene `id` at `fps`: where its frames arrive, whether
+    /// the drawing thread must be started (the caller starts it), and whether
+    /// `id` is newly watched. While the thread is waiting to be retried after
+    /// failing, the error.
     pub(super) fn want(
         &self,
         id: &str,
         fps: u32,
         size: (Option<u32>, Option<u32>),
-    ) -> Result<(Arc<FrameSlot<F>>, bool), String> {
+    ) -> Result<(Arc<FrameSlot<F>>, bool, bool), String> {
         let mut state = self.state.lock();
         let now = Instant::now();
         if !state.running
@@ -110,13 +115,17 @@ impl<F: Clone> SceneFeeds<F> {
                 (*retry - now).as_secs_f64().ceil()
             ));
         }
-        let watched = state.feeds.entry(id.into()).or_insert_with(|| Watched {
-            slot: Arc::new(FrameSlot::with_capacity(self.timeline.clone(), 1)),
-            fps: 0,
-            fps_asked: now,
-            asked: now,
-            sizes: Vec::new(),
-            published: None,
+        let mut added = false;
+        let watched = state.feeds.entry(id.into()).or_insert_with(|| {
+            added = true;
+            Watched {
+                slot: Arc::new(FrameSlot::with_capacity(self.timeline.clone(), 1)),
+                fps: 0,
+                fps_asked: now,
+                asked: now,
+                sizes: Vec::new(),
+                published: None,
+            }
         });
         // The fastest viewer's rate, until it stops asking (it closed).
         let fps = fps.clamp(1, MAX_FPS);
@@ -134,7 +143,39 @@ impl<F: Clone> SceneFeeds<F> {
         }
         let slot = watched.slot.clone();
         let start = !std::mem::replace(&mut state.running, true);
-        Ok((slot, start))
+        Ok((slot, start, added))
+    }
+
+    /// Report every source used by currently watched scenes to the timeline so
+    /// multiview tiles and scene projectors keep browser sources active.
+    pub(super) fn sync_active(&self, scenes: Option<&ProgramScenes<F>>) {
+        let ids: Vec<Arc<str>> = {
+            let state = self.state.lock();
+            let now = Instant::now();
+            state
+                .feeds
+                .iter()
+                .filter(|(_, watched)| now.duration_since(watched.asked) < HOLD)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if ids.is_empty() {
+            self.clear_active();
+            return;
+        }
+        if let Some(scenes) = scenes {
+            let mut sources = Vec::new();
+            program::scenes_sources(scenes, ids.iter().map(|id| &**id), &mut sources);
+            self.timeline.set_consumer(
+                ActiveConsumer::SceneFeeds(self.canvas),
+                sources.iter().map(|id| &**id),
+            );
+        }
+    }
+
+    pub(super) fn clear_active(&self) {
+        self.timeline
+            .clear_consumer(ActiveConsumer::SceneFeeds(self.canvas));
     }
 
     /// The scenes still watched and their rates (those nobody asked for
@@ -175,18 +216,23 @@ impl<F: Clone> SceneFeeds<F> {
     /// next ask.
     pub(super) fn stopped(&self) {
         self.state.lock().running = false;
+        self.clear_active();
     }
 
     /// The thread failed with `error`: start a new one only after a wait
     /// that doubles with each failure in a row, which it returns.
     pub(super) fn failed(&self, error: String) -> Duration {
-        let mut state = self.state.lock();
-        state.running = false;
-        let failures = state.failure.as_ref().map_or(0, |(_, n, _)| *n) + 1;
-        let wait = RETRY_FIRST
-            .saturating_mul(1 << (failures - 1).min(16))
-            .min(RETRY_MAX);
-        state.failure = Some((error, failures, Instant::now() + wait));
+        let wait = {
+            let mut state = self.state.lock();
+            state.running = false;
+            let failures = state.failure.as_ref().map_or(0, |(_, n, _)| *n) + 1;
+            let wait = RETRY_FIRST
+                .saturating_mul(1 << (failures - 1).min(16))
+                .min(RETRY_MAX);
+            state.failure = Some((error, failures, Instant::now() + wait));
+            wait
+        };
+        self.clear_active();
         wait
     }
 
@@ -269,6 +315,14 @@ impl<F: Clone> SceneFeeds<F> {
 /// `epoch` is the engine clock's zero (animations count from it). Each
 /// scene has a compositor of its own (so its animations and what it
 /// shows start as when it comes on air), all on one GPU device.
+struct ClearSceneFeedsActive<F: Clone>(Arc<SceneFeeds<F>>);
+
+impl<F: Clone> Drop for ClearSceneFeedsActive<F> {
+    fn drop(&mut self) {
+        self.0.clear_active();
+    }
+}
+
 pub(super) fn run<P: Platform>(
     platform: &P,
     feeds: &Arc<SceneFeeds<P::Frame>>,
@@ -276,11 +330,13 @@ pub(super) fn run<P: Platform>(
     epoch: Time,
     stop: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
+    let _clear_active = ClearSceneFeedsActive(feeds.clone());
     let gpu = Gpu::for_platform(platform)?;
     // Each watched scene's compositor, the scenes version it adopted, and
     // when the scene is next due.
     let mut drawing: HashMap<Arc<str>, Drawing<P>> = HashMap::new();
     let mut drew = false;
+    let mut active_key: Option<(u64, Vec<Arc<str>>)> = None;
     loop {
         if platform.reconnect_live_video() && platform.retiring_video() {
             feeds.clear_gpu_slots();
@@ -295,6 +351,15 @@ pub(super) fn run<P: Platform>(
             return Ok(());
         };
         drawing.retain(|id, _| watched.iter().any(|(watched, ..)| watched == id));
+        if let Some(latest) = scenes() {
+            let mut ids: Vec<Arc<str>> = watched.iter().map(|(id, ..)| id.clone()).collect();
+            ids.sort();
+            let key = (latest.version, ids);
+            if active_key.as_ref() != Some(&key) {
+                feeds.sync_active(Some(&latest));
+                active_key = Some(key);
+            }
+        }
         let now = Instant::now();
         let next = watched
             .iter()

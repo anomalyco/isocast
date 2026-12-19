@@ -642,16 +642,18 @@ fn run(args: Args, out: Out) -> i32 {
         main: main.clone(),
         code: Cell::new(0),
     });
+    let now = Instant::now();
     let pacer = Rc::new(Pacer {
-        start: Instant::now(),
+        start: Cell::new(now),
         fps: args.fps,
         tick: Cell::new(0),
+        scheduled: Cell::new(false),
         busy: Cell::new(false),
         cleared: Cell::new(false),
         frame: RefCell::new(Vec::new()),
         warned: Cell::new(false),
-        load_started: Cell::new(Instant::now()),
-        last_beat: Cell::new(Instant::now()),
+        load_started: Cell::new(now),
+        last_beat: Cell::new(now),
     });
     // WebKit's web process ending leaves a dead view that would never
     // draw again: say why and exit, and isocastd restarts the page.
@@ -702,18 +704,53 @@ fn run(args: Args, out: Out) -> i32 {
         })
         .expect("the input thread starts");
     {
-        let (view, loaded, main) = (view.clone(), loaded.clone(), main.clone());
+        let (view, loaded, main, pacer, out, exit) = (
+            view.clone(),
+            loaded.clone(),
+            main.clone(),
+            pacer.clone(),
+            out.clone(),
+            exit.clone(),
+        );
+        let (w, h) = (args.width, args.height);
         glib::timeout_add_local(Duration::from_millis(20), move || {
             while let Ok(command) = commands.try_recv() {
                 match command.trim() {
                     "reload" if loaded.get() => view.reload_bypass_cache(),
                     "unload" => {
-                        loaded.set(false);
-                        view.load_html("", None);
+                        if loaded.replace(false) {
+                            pacer.cleared.set(false);
+                            view.load_html("", None);
+                        }
+                        clear_once(&pacer.cleared, || {
+                            out.send(frame_record(w, h, &vec![0; (w * h * 4) as usize]))
+                        });
+                        if !pacer.cleared.get() {
+                            schedule(
+                                pacer.clone(),
+                                view.clone(),
+                                loaded.clone(),
+                                out.clone(),
+                                exit.clone(),
+                                w,
+                                h,
+                            );
+                        }
                     }
                     "load" if !loaded.get() => {
                         loaded.set(true);
+                        pacer.cleared.set(false);
+                        pacer.reset(Instant::now());
                         load();
+                        schedule(
+                            pacer.clone(),
+                            view.clone(),
+                            loaded.clone(),
+                            out.clone(),
+                            exit.clone(),
+                            w,
+                            h,
+                        );
                     }
                     "quit" => {
                         main.quit();
@@ -742,9 +779,11 @@ fn run(args: Args, out: Out) -> i32 {
 }
 
 struct Pacer {
-    start: Instant,
+    start: Cell<Instant>,
     fps: u32,
     tick: Cell<u64>,
+    /// Whether a snapshot timeout is currently armed on the GLib main loop.
+    scheduled: Cell<bool>,
     busy: Cell<bool>,
     /// An empty picture has been sent since the page was unloaded.
     cleared: Cell<bool>,
@@ -758,10 +797,17 @@ struct Pacer {
 }
 
 impl Pacer {
+    fn reset(&self, now: Instant) {
+        self.start.set(now);
+        self.tick.set(0);
+        self.load_started.set(now);
+        self.last_beat.set(now);
+    }
+
     fn next_delay(&self) -> Duration {
         let n = self.tick.get() + 1;
         self.tick.set(n);
-        let due = self.start + Duration::from_nanos(n * 1_000_000_000 / u64::from(self.fps));
+        let due = self.start.get() + Duration::from_nanos(n * 1_000_000_000 / u64::from(self.fps));
         due.saturating_duration_since(Instant::now())
     }
 }
@@ -775,27 +821,33 @@ fn schedule(
     w: u32,
     h: u32,
 ) {
+    if pacer.scheduled.replace(true) {
+        return;
+    }
     let delay = pacer.next_delay();
     glib::timeout_add_local_once(delay, move || {
-        tick(&pacer, &view, &loaded, &out, &exit, w, h);
-        schedule(pacer, view, loaded, out, exit, w, h);
+        pacer.scheduled.set(false);
+        if tick(&pacer, &view, &loaded, &out, &exit, w, h) {
+            schedule(pacer, view, loaded, out, exit, w, h);
+        }
     });
 }
 
 fn tick(
     pacer: &Rc<Pacer>,
     view: &webkit6::WebView,
-    loaded: &Cell<bool>,
+    loaded: &Rc<Cell<bool>>,
     out: &Rc<Out>,
     exit: &Exit,
     w: u32,
     h: u32,
-) {
+) -> bool {
     if !loaded.get() {
         clear_once(&pacer.cleared, || {
             out.send(frame_record(w, h, &vec![0; (w * h * 4) as usize]))
         });
-        return;
+        // Pause the snapshot timer once the empty frame has been queued.
+        return !pacer.cleared.get();
     }
     pacer.cleared.set(false);
     // Nothing until the page has loaded (as on macOS): the first picture a
@@ -815,23 +867,26 @@ fn tick(
             pacer.last_beat.set(Instant::now());
             out.send(Out::record(b"REDY", 0));
         }
-        return;
+        return true;
     }
     if pacer.busy.replace(true) {
-        return;
+        return true;
     }
     // Video reference point: `Instant::now()` when `view.snapshot` is requested
     // minus half of WebKit's 60 Hz display paint interval, carried to `isocastd`
     // in `FRMT`'s `age_us` along with snapshot + texture download time.
     let captured = Instant::now();
     let half_interval_us = 500_000 / u64::from(pacer.fps.max(60));
-    let (pacer, out) = (pacer.clone(), out.clone());
+    let (pacer, loaded, out) = (pacer.clone(), loaded.clone(), out.clone());
     view.snapshot(
         webkit6::SnapshotRegion::Visible,
         webkit6::SnapshotOptions::TRANSPARENT_BACKGROUND,
         None::<&gio::Cancellable>,
         move |result| {
             pacer.busy.set(false);
+            if !loaded.get() {
+                return;
+            }
             match result {
                 Ok(texture) => {
                     let mut scratch = pacer.frame.borrow_mut();
@@ -855,6 +910,7 @@ fn tick(
             }
         },
     );
+    true
 }
 
 /// Send one empty picture once the page is unloaded, so the source shows

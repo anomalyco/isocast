@@ -1170,6 +1170,15 @@ impl<P: Platform> Compositor<P> {
         true
     }
 
+    /// Sources shown by `scene_id` (with their masks), using this compositor's
+    /// adopted scenes.
+    pub(super) fn scene_sources(&self, scene_id: &str, out: &mut Vec<Arc<str>>) {
+        match &self.inputs {
+            Some(scenes) => scenes_sources(scenes, [scene_id], out),
+            None => out.clear(),
+        }
+    }
+
     /// Draw the transition `changing` to `scene` (from `from`; indexes)
     /// at `tick` for `feed` into the program's canvas: Move from both
     /// scenes' items, the others from both scenes drawn on canvases of
@@ -1432,6 +1441,58 @@ impl<P: Platform> Drop for Compositor<P> {
 /// What `to_ycbcr` reads `picture` through, if there is a conversion.
 fn bind(gpu: &Gpu, to_ycbcr: Option<&ToYCbCr>, picture: &wgpu::Texture) -> Option<wgpu::BindGroup> {
     to_ycbcr.map(|to_ycbcr| to_ycbcr.bind(gpu, picture))
+}
+
+/// Collect every source id shown by `scene_ids` in `scenes`, including sources
+/// read only through source or scene masks.
+pub(super) fn scenes_sources<F>(
+    scenes: &ProgramScenes<F>,
+    scene_ids: impl IntoIterator<Item = impl AsRef<str>>,
+    out: &mut Vec<Arc<str>>,
+) {
+    out.clear();
+    let compiled = &scenes.compiled;
+    let mut shown = Vec::new();
+    for id in scene_ids {
+        let Some(scene) = compiled.scene_index(Some(id.as_ref())) else {
+            continue;
+        };
+        for &source in &compiled.list[scene].sources {
+            need(&mut shown, &scenes.masks, compiled, source, 0);
+        }
+    }
+    for source in shown {
+        let id = &compiled.sources[source as usize];
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+}
+
+/// Collect `source_id` together with any sources its masks read in `scenes`.
+pub(super) fn source_with_masks<F>(
+    scenes: Option<&ProgramScenes<F>>,
+    source_id: &str,
+    out: &mut Vec<Arc<str>>,
+) {
+    if !out.iter().any(|existing| &**existing == source_id) {
+        out.push(Arc::from(source_id));
+    }
+    let Some(scenes) = scenes else {
+        return;
+    };
+    let compiled = &scenes.compiled;
+    let Some(source) = compiled.source_index(source_id) else {
+        return;
+    };
+    let mut shown = Vec::new();
+    need(&mut shown, &scenes.masks, compiled, source, 0);
+    for source in shown {
+        let id = &compiled.sources[source as usize];
+        if !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
 }
 
 /// Add source `source` (an index) to `needed`, after what its masks show
