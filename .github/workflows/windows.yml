@@ -264,18 +264,25 @@ jobs:
           spec = importlib.util.spec_from_file_location("release", "scripts/release-finalize.py")
           release = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(release)
+          import hashlib, os, tempfile
           mac = {"Isocast-1.2.3-arm64.dmg", "Isocast-1.2.3-arm64.dmg.sha256", "appcast.xml"}
           windows = release.windows_asset_names("1.2.3")
+          win_unsigned = release.windows_unsigned_asset_names("1.2.3")
+          win_exe = "Isocast-1.2.3-windows-x64-setup.exe"
           linux = {"SHA256SUMS", *release.linux_packages("1.2.3")}
           current = {}
           def read_only(*args, **kwargs):
               assert args[:2] == ("gh", "api") and "--method" not in args
               return json.dumps(current)
           release.command = read_only
-          for names, accepted in [(mac, True), (mac | windows, True),
+          for names, accepted in [(mac, True), (mac | windows, True), (mac | win_unsigned, True),
                                   (mac | linux, True), (mac | linux | windows, True),
+                                  (mac | linux | win_unsigned, True),
                                   (mac | (linux - {"SHA256SUMS"}), False),
                                   (mac | {"SHA256SUMS"}, False),
+                                  (mac | {win_exe}, False),
+                                  (mac | {win_exe + ".sha256"}, False),
+                                  (mac | win_unsigned | {"appcast-windows.xml"}, False),
                                   (mac | {"appcast-windows.xml"}, False),
                                   (mac | windows | {"unexpected.exe"}, False)]:
               current = {"tag_name": "v1.2.3", "draft": False,
@@ -291,15 +298,93 @@ jobs:
           release.command = forbidden
           release.appcast = forbidden
           release.release_notes = lambda version: "Qualification notes"
-          release.all_releases = lambda: [{"tag_name": "v1.2.3", "draft": True,
-                                          "assets": [{"name": name} for name in mac | windows]}]
-          try:
-              release.draft_release(Path("unused"), {"version": "1.2.3"}, [], replace=True)
-          except ValueError as error:
-              assert "Windows assets" in str(error)
-          else:
-              raise AssertionError("Mac-only replacement accepted a Windows draft")
-          print("Mac-only/full Windows sets accepted; partial/unknown sets and destructive replacement refused")
+          for win_set in (windows, win_unsigned):
+              release.all_releases = lambda s=win_set: [{"tag_name": "v1.2.3", "draft": True,
+                                              "assets": [{"name": name} for name in mac | s]}]
+              try:
+                  release.draft_release(Path("unused"), {"version": "1.2.3"}, [], replace=True)
+              except ValueError as error:
+                  assert "Windows assets" in str(error)
+              else:
+                  raise AssertionError("Mac-only replacement accepted a Windows draft")
+          with tempfile.TemporaryDirectory() as tmp:
+              art = Path(tmp) / "art"
+              out = Path(tmp) / "out"
+              art.mkdir()
+              exe_bytes = b"fake-unsigned-windows-installer"
+              digest = hashlib.sha256(exe_bytes).hexdigest()
+              (art / win_exe).write_bytes(exe_bytes)
+              (art / (win_exe + ".sha256")).write_text(f"{digest}  {win_exe}\r\n", encoding="ascii")
+              os.environ["ISOCAST_WINDOWS_ARTIFACTS"] = str(art)
+              release.attach_windows(out, "1.2.3", dry_run=True)
+              # Corrupt checksum must be rejected before any GitHub call.
+              (art / (win_exe + ".sha256")).write_text("0" * 64 + f"  {win_exe}\n", encoding="ascii")
+              try:
+                  release.attach_windows(out, "1.2.3", dry_run=True)
+              except ValueError as error:
+                  assert "does not match" in str(error)
+              else:
+                  raise AssertionError("attach_windows accepted a bad checksum")
+              (art / (win_exe + ".sha256")).write_text(f"{digest}  {win_exe}\n", encoding="ascii")
+              # Mock full attachment to a Mac+Linux draft and verify idempotent body update.
+              draft_state = {
+                  "id": 42, "tag_name": "v1.2.3", "draft": True,
+                  "body": "Release notes\n\n**Full Changelog**: https://example.test",
+                  "assets": [{"id": i, "name": n, "size": 10 + i, "digest": f"sha256:{i:064x}"}
+                             for i, n in enumerate(sorted(mac | linux), start=1)],
+              }
+              release.all_releases = lambda: [draft_state]
+              def fake_gh(*args, **kwargs):
+                  if args[:3] == ("gh", "api", "repos/anomalyco/isocast/releases/42"):
+                      return json.dumps(draft_state)
+                  if args[:3] == ("gh", "release", "upload"):
+                      p = Path(args[4])
+                      raw = p.read_bytes()
+                      entry = {"id": 100 + len(draft_state["assets"]), "name": p.name,
+                               "size": len(raw), "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}
+                      draft_state["assets"] = [a for a in draft_state["assets"] if a["name"] != p.name] + [entry]
+                      return ""
+                  if args[:5] == ("gh", "api", "--method", "PATCH", "repos/anomalyco/isocast/releases/42"):
+                      assert args[5] == "-f" and args[6].startswith("body=")
+                      draft_state["body"] = args[6].removeprefix("body=")
+                      return json.dumps(draft_state)
+                  raise AssertionError(f"unexpected gh call: {args}")
+              release.command = fake_gh
+              release.attach_windows(out, "1.2.3", dry_run=False)
+              assert win_unsigned <= {a["name"] for a in draft_state["assets"]}
+              assert "**Windows install (unsigned)**" in draft_state["body"]
+              assert "More info -> Run anyway" in draft_state["body"]
+              assert draft_state["body"].index("**Windows install (unsigned)**") < draft_state["body"].index("**Full Changelog**")
+              # Running again is idempotent (no duplicate heading).
+              body_before = draft_state["body"]
+              release.attach_windows(out, "1.2.3", dry_run=False)
+              assert draft_state["body"] == body_before
+              # Refuses to overwrite a draft that already has signed Windows assets.
+              draft_state["assets"].append({"id": 999, "name": "appcast-windows.xml", "size": 5, "digest": "sha256:" + "a" * 64})
+              try:
+                  release.attach_windows(out, "1.2.3", dry_run=False)
+              except ValueError as error:
+                  assert "signed/unknown Windows assets" in str(error)
+              else:
+                  raise AssertionError("attach_windows allowed clobbering signed Windows assets")
+              # attach_linux also accepts a draft that already carries unsigned Windows assets.
+              lroot = Path(tmp) / "linux_art"
+              for name, relpath in release.linux_packages("1.2.3").items():
+                  p = lroot / relpath
+                  p.parent.mkdir(parents=True, exist_ok=True)
+                  p.write_bytes(f"pkg-{name}".encode())
+              os.environ["ISOCAST_LINUX_ARTIFACTS"] = str(lroot)
+              draft_state["assets"] = [
+                  {"id": i, "name": n, "size": 10 + i, "digest": f"sha256:{i:064x}"}
+                  for i, n in enumerate(sorted(mac | win_unsigned), start=1)
+              ]
+              draft_state["body"] = "Release notes\n\n**Windows install (unsigned)**\n\nWin note\n\n**Full Changelog**: https://example.test"
+              release.attach_linux(out, "1.2.3", dry_run=False)
+              assert linux <= {a["name"] for a in draft_state["assets"]}
+              assert win_unsigned <= {a["name"] for a in draft_state["assets"]}
+              assert "**Linux install and update**" in draft_state["body"]
+              assert "**Windows install (unsigned)**" in draft_state["body"]
+          print("Mac-only/signed/unsigned Windows sets and attachment checks passed")
           PY
 
   linux:

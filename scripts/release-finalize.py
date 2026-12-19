@@ -582,6 +582,92 @@ def fingerprints(release, names):
     return {a['name']: (a['id'], a['size'], a['digest']) for a in release['assets'] if a['name'] in names}
 
 
+def stage_windows(output, version):
+    src = os.environ.get('ISOCAST_WINDOWS_ARTIFACTS')
+    require(src, 'Windows attachment requires ISOCAST_WINDOWS_ARTIFACTS')
+    installer = f'Isocast-{version}-windows-x64-setup.exe'
+    checksum = installer + '.sha256'
+    expected = {installer, checksum}
+    root = Path(src)
+    actual = {str(p.relative_to(root)) for p in root.rglob('*') if not p.is_dir()}
+    require(actual == expected, f'incomplete or unexpected Windows artifacts for {version}: {sorted(actual)}')
+    dest = output / 'windows'
+    dest.mkdir(parents=True, exist_ok=True)
+    files = []
+    for name in (installer, checksum):
+        path = root / name
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size, f'empty or invalid {path}')
+        files.append(Path(shutil.copyfile(path, dest / name)))
+    digest = sha(files[0])
+    recorded = files[1].read_text(encoding='ascii').strip()
+    require(recorded == f'{digest}  {installer}',
+            f'{checksum} does not match {installer} ({recorded!r} != {digest!r})')
+    return files
+
+
+def windows_body(body, version):
+    heading = '**Windows install (unsigned)**'
+    if heading in body:
+        return body
+    installer = f'Isocast-{version}-windows-x64-setup.exe'
+    notes = (f'{heading}\n\nDownload `{installer}` and `{installer}.sha256` into the same folder, '
+             f'verify the SHA-256 (`Get-FileHash {installer} -Algorithm SHA256`), then run the setup '
+             'executable. This Windows installer is unsigned until Authenticode signing (#121) is added, '
+             'so Windows SmartScreen will show a warning (**More info -> Run anyway**). The optional '
+             'Windows virtual camera DLLs are omitted until signing is in place.')
+    before, marker, after = body.partition(CHANGELOG)
+    return (before.rstrip() + '\n\n' + notes + '\n\n' + marker + after).strip()
+
+
+def attach_windows(output, version, dry_run=False):
+    require(re.fullmatch(SEMVER, version), 'version must be X.Y.Z')
+    files = stage_windows(output, version)
+    tag = 'v' + version
+    if dry_run:
+        print(f'Would attach unsigned Windows installer to an existing, unpublished {tag}; no Mac or Linux assets are written.')
+        for p in files:
+            print(f'{sha(p)}  {p.name}')
+        return
+    release = find_release(tag)
+    require(release and release['draft'], f'{tag} is missing or published; refusing Windows attachment')
+    rid = release['id']
+    mac = f'Isocast-{version}-arm64.dmg'
+    owned = {p.name for p in files}
+    assets = {a['name']: a for a in release['assets']}
+    adjacent = set(assets) - owned
+    mac_set = {mac, mac + '.sha256', 'appcast.xml'}
+    linux_set = {'SHA256SUMS', *linux_packages(version)}
+    require(adjacent in (mac_set, mac_set | linux_set),
+            f'{tag} needs a complete Mac (and optional Linux) draft with no signed/unknown Windows assets; found {sorted(adjacent)}')
+    untouched = fingerprints(release, adjacent)
+    expected = {p.name: (p.stat().st_size, 'sha256:' + sha(p)) for p in files}
+
+    def matches(name, inventory):
+        asset = inventory.get(name, {})
+        return (asset.get('size'), asset.get('digest')) == expected[name]
+
+    def check_draft():
+        current = json.loads(command('gh', 'api', f'repos/{REPO}/releases/{rid}', capture=True))
+        require(current['draft'] and current['tag_name'] == tag, f'{tag} is no longer this draft')
+        inventory = {a['name']: a for a in current['assets']}
+        require(set(inventory) - owned == adjacent and fingerprints(current, adjacent) == untouched,
+                'non-Windows assets changed during attachment; inspect the draft')
+        return current, inventory
+
+    # Only missing/changed Windows files; publish the checksum last. An
+    # interrupted upload is resumable without replacing matching assets.
+    for p in files:
+        if not matches(p.name, assets):
+            check_draft()
+            command('gh', 'release', 'upload', tag, p, '--repo', REPO, '--clobber')
+    current, uploaded = check_draft()
+    require(all(matches(n, uploaded) for n in expected), 'Windows asset digest or size differs; do not publish')
+    body = windows_body(current.get('body') or '', version)
+    if body != current.get('body'):
+        command('gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{rid}', '-f', 'body=' + body, capture=True)
+    print(f'{tag}: verified both unsigned Windows assets; other asset IDs, sizes and digests unchanged. Draft only.')
+
+
 def attach_linux(output, version, dry_run=False):
     require(re.fullmatch(SEMVER, version), 'version must be X.Y.Z')
     files = stage_linux(output, version)
@@ -599,7 +685,8 @@ def attach_linux(output, version, dry_run=False):
     assets = {a['name']: a for a in release['assets']}
     adjacent = set(assets) - owned
     mac_set = {mac, mac + '.sha256', 'appcast.xml'}
-    require(adjacent in (mac_set, mac_set | windows_asset_names(version)),
+    valid_adjacent = (mac_set, *(mac_set | win for win in windows_asset_sets(version)))
+    require(adjacent in valid_adjacent,
             f'{tag} needs a complete Mac draft with no unknown assets; found {sorted(adjacent)}')
     untouched = fingerprints(release, adjacent)
     expected = {p.name: (p.stat().st_size, 'sha256:' + sha(p)) for p in files}
@@ -683,9 +770,18 @@ def draft_release(output, metadata, files, replace=False, verify_tag=False):
     print("Verified draft:", release["html_url"], flush=True)
 
 
+def windows_unsigned_asset_names(version):
+    installer = f"Isocast-{version}-windows-x64-setup.exe"
+    return {installer, installer + ".sha256"}
+
+
 def windows_asset_names(version):
     installer = f"Isocast-{version}-windows-x64-setup.exe"
     return {installer, installer + ".sha256", installer + ".ed25519", "appcast-windows.xml"}
+
+
+def windows_asset_sets(version):
+    return (windows_unsigned_asset_names(version), windows_asset_names(version))
 
 
 def published_release(tag, names, allow_windows=False):
@@ -700,8 +796,10 @@ def published_release(tag, names, allow_windows=False):
     assets = {a["name"]: a for a in release["assets"]}
     allowed = [names]
     if allow_windows:
-        allowed.append(names | windows_asset_names(tag.removeprefix("v")))
-        linux = {'SHA256SUMS', *linux_packages(tag.removeprefix('v'))}
+        version = tag.removeprefix("v")
+        for win in windows_asset_sets(version):
+            allowed.append(names | win)
+        linux = {'SHA256SUMS', *linux_packages(version)}
         allowed += [s | linux for s in allowed]
     require(set(assets) in allowed, f"{tag} assets are {sorted(assets)}, expected {sorted(names)} "
             "(optionally the complete Windows and/or Linux sets); refusing")
@@ -843,6 +941,7 @@ def main():
     parser.add_argument("--refresh-appcast", metavar="X.Y.Z",
                         help="replace a published release's appcast.xml with one embedding its notes (CI)")
     parser.add_argument('--attach-linux', metavar='X.Y.Z', help='attach verified Linux packages to the existing draft')
+    parser.add_argument('--attach-windows', metavar='X.Y.Z', help='attach the unsigned Windows installer to the existing draft')
     args = parser.parse_args()
     if args.check_notes:
         notes = release_notes(args.check_notes)
@@ -850,9 +949,16 @@ def main():
         return
     require(args.output, "--output is required")
     if args.attach_linux:
-        require(not any((args.refresh_appcast, args.notarize, args.draft_release, args.verify_runtime,
-                         args.hosted, args.replace_draft, args.verify_tag)), '--attach-linux takes --output and --dry-run only')
+        require(not any((args.attach_windows, args.refresh_appcast, args.notarize, args.draft_release,
+                         args.verify_runtime, args.hosted, args.replace_draft, args.verify_tag)),
+                '--attach-linux takes --output and --dry-run only')
         attach_linux(args.output.resolve(), args.attach_linux, args.dry_run)
+        return
+    if args.attach_windows:
+        require(not any((args.attach_linux, args.refresh_appcast, args.notarize, args.draft_release,
+                         args.verify_runtime, args.hosted, args.replace_draft, args.verify_tag)),
+                '--attach-windows takes --output and --dry-run only')
+        attach_windows(args.output.resolve(), args.attach_windows, args.dry_run)
         return
     if args.refresh_appcast:
         require(not (args.notarize or args.draft_release or args.verify_runtime or args.hosted

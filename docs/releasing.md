@@ -164,14 +164,28 @@ sidecar. It uses the same committed `docs/releases/X.Y.Z.md`. For private
 qualification only, `-AllowUnsignedTest` accepts a test-key build and produces
 `appcast-windows-test.xml`; HTTP is allowed only on `127.0.0.1`.
 
-Finish/verify the Mac draft **first**, then the operator attaches the Windows
-installer, its `.sha256`, its `.ed25519` and `appcast-windows.xml` to that same
-unpublished version. A Mac-only draft replacement now refuses to delete any
-attached Windows assets. Published Mac-note refresh accepts an optional
-complete Windows set, verifies and preserves every asset digest, and still
-replaces only the Mac `appcast.xml`. No Windows-only latest release should
-strand Mac users without their feed. Signing, release approval and publishing
-remain the delegator/Ryan's. Actual package/update lifecycle qualification is
+Until Authenticode code signing (#121) is configured, the **Release** workflow
+builds an unsigned release-profile (`cargo build --release --locked`) Windows
+x64 installer on `windows-latest` with no `ISOCAST_WINDOWS_UPDATE_*` test
+overrides (production update key and feed, workspace version `X.Y.Z`, and
+`ISOCAST_UI_NO_GALLERY=1` with `-j 1` for the Slint UI memory budget), omits
+the optional DirectShow/Media Foundation virtual camera DLLs (which require
+signed x86/x64 binaries), verifies silent install/launch/uninstall, and
+attaches `Isocast-X.Y.Z-windows-x64-setup.exe` and its `.sha256` checksum to
+the unpublished draft via `scripts/release-finalize.py --attach-windows` (along
+with a draft note documenting the Windows SmartScreen prompt, "More info ->
+Run anyway"). `package.ps1` keeps its existing Authenticode signing parameters
+so adding a certificate later needs no packaging refactor.
+
+Finish/verify the Mac draft **first**, then attach the Linux and Windows
+assets (unsigned two-file set until #121, or the signed four-file set with
+`.ed25519` and `appcast-windows.xml` once Authenticode is in place) to that
+same unpublished version. A Mac-only draft replacement refuses to delete any
+attached Windows assets. Published Mac-note refresh accepts either the
+two-file unsigned or four-file signed Windows set, verifies and preserves
+every asset digest, and still replaces only the Mac `appcast.xml`. No
+Windows-only latest release should strand Mac users without their feed.
+Signing, release approval and publishing remain the delegator/Ryan's. Actual package/update lifecycle qualification is
 still required before W.7 is complete; source checks are not release sign-off.
 
 Native qualification (2026-10-18): test-key builds0.0.7.1 and0.0.7.2 passed
@@ -565,7 +579,7 @@ published release with one that embeds `docs/releases/X.Y.Z.md` from main:
 Preflight (no secrets) refuses drafts, unpublished or missing versions,
 missing notes and unexpected/partial asset sets. Assets must be the DMG, its
 `.sha256` and `appcast.xml`, optionally plus the complete seven-file Linux
-set and/or the complete four-file Windows set. After approval the job downloads the assets,
+set and/or the complete Windows set (two-file unsigned or four-file signed). After approval the job downloads the assets,
 checks their GitHub digests and the DMG's `.sha256`, reads the version, build
 and `SUPublicEDKey` from the DMG's app (mounted read-only), verifies the
 published appcast (one item, the DMG's EdDSA signature against that key,
