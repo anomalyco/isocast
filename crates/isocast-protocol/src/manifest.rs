@@ -173,6 +173,11 @@ pub struct SessionManifest {
     /// Spans cut out of this take. Old manifests have no pauses.
     #[serde(default)]
     pub pauses: Vec<Pause>,
+    /// Non-fatal warnings noticed during recording, such as a camera delivering
+    /// materially fewer frames than its recorded rate. Absent when empty and in
+    /// older manifests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Problems during recording.
     pub errors: Vec<String>,
     /// Camera capture metadata by source id: every camera source running
@@ -313,6 +318,11 @@ pub struct ManifestFile {
     /// Absent until the file is finished.
     pub duration_seconds: Option<f64>,
     pub frames: Option<u64>,
+    /// New frames delivered by this source during the take. Absent while
+    /// recording, in older manifests, on split rollover parts (counted per
+    /// logical source), and when the source had no capture counter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_captured: Option<u64>,
     /// Explicit tail repeats included in `frames`, without hiding drops.
     pub repeated_frames: Option<u64>,
     pub dropped_frames: Option<u64>,

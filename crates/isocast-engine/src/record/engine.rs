@@ -4639,7 +4639,7 @@ impl<F: Clone> Drop for Unroute<F> {
 
 /// Record the engine's setup until the recording ends.
 /// 16601 -> "16,601", for the per-file drop warnings.
-fn thousands(n: u64) -> String {
+pub(super) fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
@@ -5379,9 +5379,25 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
     for (canvas, output, _) in &extras_recorded {
         counted.push((canvas.program().to_string(), output.program.clone()));
     }
+    let snapshot_captured = || -> BTreeMap<String, u64> {
+        let mut snap: BTreeMap<String, u64> = counted
+            .iter()
+            .map(|(source, slot)| (source.clone(), slot.captured.load(Ordering::Relaxed)))
+            .collect();
+        for source in &setup.sources {
+            if matches!(source.kind, SourceKind::Camera(_))
+                && !snap.contains_key(&source.id)
+                && let Some(slot) = slots.get(&source.id)
+            {
+                snap.insert(source.id.clone(), slot.captured.load(Ordering::Relaxed));
+            }
+        }
+        snap
+    };
+    let initial_captured = snapshot_captured();
     let captured_before: Vec<u64> = counted
         .iter()
-        .map(|(_, slot)| slot.captured.load(Ordering::Relaxed))
+        .map(|(source, _)| initial_captured[source])
         .collect();
 
     // Before the start is announced, so a split asked for as soon as it
@@ -5407,7 +5423,9 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
         on_start(&paths, &first.manifest_path, &admission_notes);
     }
     let started_at = Local::now() + epoch.saturating_since(platform.now());
-    let mut takes = vec![Take::begin(first, epoch, started_at)];
+    let mut first_take = Take::begin(first, epoch, started_at);
+    first_take.captured_start = initial_captured;
+    let mut takes = vec![first_take];
     // Audio sources that stopped so far (see `Inner::audio_stops`).
     let stops = || inner.audio_stops.lock().clone().unwrap_or_default();
     let write = |take: &Take, status, errors: &[String]| {
@@ -5938,8 +5956,12 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                                 continue;
                             }
                             let started_at = Local::now() + at.saturating_since(now);
-                            takes.last_mut().expect("a take").end = Some(at);
+                            let snap = snapshot_captured();
+                            let prev = takes.last_mut().expect("a take");
+                            prev.end = Some(at);
+                            prev.freeze_captures(&snap);
                             let mut take = Take::begin(plan, at, started_at);
+                            take.captured_start = snap;
                             for i in gone {
                                 take.results[i] = Some(Err(anyhow::anyhow!(
                                     "{}: not recorded, because this source's file stopped in the \
@@ -5992,6 +6014,9 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                         let mut errors = take.errors();
                         program_errors(inner, &take.plans, &mut errors);
                         let stops = stops();
+                        if take.captured.is_empty() && !take.captured_start.is_empty() {
+                            take.freeze_captures(&snapshot_captured());
+                        }
                         take.audio_errors = audio_stop_errors(setup, take, &stops, Some(control));
                         errors.extend(take.audio_errors.iter().cloned());
                         let manifest = take_manifest(
@@ -6176,7 +6201,11 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
         let take = takes.pop().expect("a take");
         let _ = std::fs::remove_file(&take.manifest_path);
     }
-    takes.last_mut().expect("a take").end = Some(end);
+    let final_captured = snapshot_captured();
+    let tail = takes.last_mut().expect("a take");
+    tail.end = Some(end);
+    tail.captured.clear();
+    tail.freeze_captures(&final_captured);
     let last = takes.len() - 1;
     let mut files = Vec::new();
     let mut manifests = Vec::new();
@@ -6312,6 +6341,18 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                 drop_percent(file.dropped_frames, expected),
                 file.path.display()
             ));
+        }
+    }
+    for (i, take) in takes.iter().enumerate() {
+        let Some(manifest) = &take.manifest else {
+            continue;
+        };
+        for warning in &manifest.warnings {
+            if takes.len() > 1 {
+                warnings.push(format!("take {}: {warning}", i + 1));
+            } else {
+                warnings.push(warning.clone());
+            }
         }
     }
     if let Some(on_take) = options.on_take {

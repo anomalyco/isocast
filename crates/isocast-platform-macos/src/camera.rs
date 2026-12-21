@@ -128,19 +128,17 @@ pub fn capture_camera(
             err.localizedDescription()
         )
     });
+    if configured.is_ok()
+        && let Some(choice) = &choice
+    {
+        apply_format_and_rate(&device, &name, choice);
+    }
+    // Commit before unlocking so the session keeps the device's active format
+    // and frame duration instead of reverting to its preset.
+    unsafe { session.commitConfiguration() };
     if configured.is_ok() {
-        // Some devices reject frame durations; they then run at their own
-        // rate, which the frame clock evens out.
-        if let Some(choice) = &choice {
-            let _ = catch(|| unsafe {
-                device.setActiveFormat(&choice.format);
-                device.setActiveVideoMinFrameDuration(choice.frame_duration);
-                device.setActiveVideoMaxFrameDuration(choice.frame_duration);
-            });
-        }
         unsafe { device.unlockForConfiguration() };
     }
-    unsafe { session.commitConfiguration() };
     configured?;
 
     *delegate.ivars().clock.lock().unwrap() = unsafe { session.synchronizationClock() };
@@ -153,11 +151,14 @@ pub fn capture_camera(
         bail!("{name:?} did not start");
     }
     let format = match choice {
-        Some(choice) => CaptureFormat {
-            width: choice.width,
-            height: choice.height,
-            fps: choice.fps,
-        },
+        Some(choice) => {
+            // macOS AVCaptureSession::startRunning() can reset both a UVC
+            // device's activeFormat and activeVideoMin/MaxFrameDuration back to
+            // its default (e.g. 1920×1080 @ 25 fps on Elgato 4K S, even when
+            // 3840×2160 @ 60 fps was set inside begin/commitConfiguration).
+            reapply_format_if_reset(&device, &name, &choice);
+            read_active_format(&device, &name, &choice)
+        }
         None => {
             let deadline = Instant::now() + SCREEN_FIRST_FRAME;
             let size = loop {
@@ -301,13 +302,19 @@ pub(crate) fn choose_format(
                 continue;
             }
             // Run at the target rate if the range allows it, else as close
-            // as the range gets.
+            // as the range gets. Clamp to the range's exact CMTime endpoints so
+            // discrete UVC intervals (e.g. 1000000/60000240 for 166666 * 100 ns)
+            // are not rejected by AVFoundation for differing by nanoseconds.
+            let (min_dur, max_dur) =
+                unsafe { (range.minFrameDuration(), range.maxFrameDuration()) };
             let (rate, frame_duration) = if (min - 0.01..=max + 0.01).contains(&target) {
-                (target, unsafe { CMTime::new(1, target as i32) })
+                let duration =
+                    clamp_frame_duration(target.round().max(1.0) as u32, min_dur, max_dur);
+                (rate_from_duration(duration).unwrap_or(target), duration)
             } else if max < target {
-                (max, unsafe { range.minFrameDuration() })
+                (max, min_dur)
             } else {
-                (min, unsafe { range.maxFrameDuration() })
+                (min, max_dur)
             };
             if request.fps.is_some() && (rate - target).abs() > 0.5 {
                 continue;
@@ -345,6 +352,142 @@ pub(crate) fn choose_format(
             offered.join(", ")
         )
     })
+}
+
+fn rate_from_duration(duration: CMTime) -> Option<f64> {
+    let seconds = unsafe { duration.seconds() };
+    (seconds.is_finite() && seconds > 0.0).then(|| 1.0 / seconds)
+}
+
+fn fps_from_duration(duration: CMTime) -> Option<u32> {
+    rate_from_duration(duration).map(|rate| rate.round().max(1.0) as u32)
+}
+
+/// Clamp `1 / target_fps` into `[min_dur, max_dur]` using exact rational
+/// `CMTime` comparison, preserving the device's own endpoint value and
+/// timescale on fixed-rate ranges.
+fn clamp_frame_duration(target_fps: u32, min_dur: CMTime, max_dur: CMTime) -> CMTime {
+    let (lo, hi) = if unsafe { min_dur.compare(max_dur) } <= 0 {
+        (min_dur, max_dur)
+    } else {
+        (max_dur, min_dur)
+    };
+    if unsafe { lo.compare(hi) } == 0 {
+        return lo;
+    }
+    let desired = unsafe { CMTime::new(1, target_fps.max(1) as i32) };
+    if unsafe { desired.compare(lo) } <= 0 {
+        lo
+    } else if unsafe { desired.compare(hi) } >= 0 {
+        hi
+    } else {
+        desired
+    }
+}
+
+fn apply_format_and_rate(device: &AVCaptureDevice, name: &str, choice: &FormatChoice) {
+    if let Err(err) = catch(|| unsafe { device.setActiveFormat(&choice.format) }) {
+        isocast_diagnostics::diagnostic!(
+            "warn";
+            "camera {name:?}: failed to set active format {}×{}: {err:#}",
+            choice.width,
+            choice.height
+        );
+    }
+    apply_frame_duration(device, name, choice);
+}
+
+fn reapply_format_if_reset(device: &AVCaptureDevice, name: &str, choice: &FormatChoice) {
+    let active = unsafe { device.activeFormat() };
+    let format_drifted = !active.isEqual(Some(choice.format.as_ref()));
+    let cur_min = unsafe { device.activeVideoMinFrameDuration() };
+    let cur_max = unsafe { device.activeVideoMaxFrameDuration() };
+    let rate_drifted = unsafe {
+        cur_min.compare(choice.frame_duration) != 0 || cur_max.compare(choice.frame_duration) != 0
+    };
+    if !format_drifted && !rate_drifted {
+        return;
+    }
+    match unsafe { device.lockForConfiguration() } {
+        Ok(()) => {
+            if format_drifted {
+                apply_format_and_rate(device, name, choice);
+            } else {
+                apply_frame_duration(device, name, choice);
+            }
+            unsafe { device.unlockForConfiguration() };
+        }
+        Err(err) => {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "camera {name:?}: could not re-lock after startRunning to restore {}×{} @ {} fps: {}",
+                choice.width,
+                choice.height,
+                choice.fps,
+                err.localizedDescription()
+            );
+        }
+    }
+}
+
+fn apply_frame_duration(device: &AVCaptureDevice, name: &str, choice: &FormatChoice) {
+    let dur = choice.frame_duration;
+    let (value, timescale) = (dur.value, dur.timescale);
+    let current_max = unsafe { device.activeVideoMaxFrameDuration() };
+    let raising =
+        rate_from_duration(current_max).is_some() && unsafe { dur.compare(current_max) } > 0;
+    let set_min = || {
+        if let Err(err) = catch(|| unsafe { device.setActiveVideoMinFrameDuration(dur) }) {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "camera {name:?}: rejected min frame duration {value}/{timescale} ({} fps): {err:#}",
+                choice.fps
+            );
+        }
+    };
+    let set_max = || {
+        if let Err(err) = catch(|| unsafe { device.setActiveVideoMaxFrameDuration(dur) }) {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "camera {name:?}: rejected max frame duration {value}/{timescale} ({} fps): {err:#}",
+                choice.fps
+            );
+        }
+    };
+    if raising {
+        set_max();
+        set_min();
+    } else {
+        set_min();
+        set_max();
+    }
+}
+
+fn read_active_format(
+    device: &AVCaptureDevice,
+    name: &str,
+    fallback: &FormatChoice,
+) -> CaptureFormat {
+    let active = unsafe { device.activeFormat() };
+    let description = unsafe { active.formatDescription() };
+    let dim = unsafe { CMVideoFormatDescriptionGetDimensions(&description) };
+    let (width, height) = if dim.width > 0 && dim.height > 0 {
+        (dim.width as u32, dim.height as u32)
+    } else {
+        (fallback.width, fallback.height)
+    };
+    let active_min = unsafe { device.activeVideoMinFrameDuration() };
+    let fps = fps_from_duration(active_min).unwrap_or(fallback.fps);
+    if fps != fallback.fps || (width, height) != (fallback.width, fallback.height) {
+        isocast_diagnostics::diagnostic!(
+            "warn";
+            "camera {name:?}: requested {}×{} @ {} fps, running at {width}×{height} @ {fps} fps",
+            fallback.width,
+            fallback.height,
+            fallback.fps
+        );
+    }
+    CaptureFormat { width, height, fps }
 }
 
 fn describe(request: CameraRequest) -> String {
@@ -471,5 +614,66 @@ impl VideoDelegate {
             clock: Mutex::new(None),
         });
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_core_media::kCMTimeInvalid;
+
+    #[test]
+    fn clamp_frame_duration_preserves_discrete_uvc_endpoints() {
+        // Elgato 4K S 60p: 166666 * 100 ns -> 60.00024 fps (1/60 is 66.7 ns larger).
+        let uvc60 = unsafe { CMTime::new(1_000_000, 60_000_240) };
+        let got60 = clamp_frame_duration(60, uvc60, uvc60);
+        assert_eq!(
+            (got60.value, got60.timescale),
+            (uvc60.value, uvc60.timescale)
+        );
+        assert_eq!(fps_from_duration(got60), Some(60));
+
+        // Elgato 4K S 30p: 333333 * 100 ns -> 30.00003 fps (1/30 is 33.3 ns larger).
+        let uvc30 = unsafe { CMTime::new(1_000_000, 30_000_030) };
+        let got30 = clamp_frame_duration(30, uvc30, uvc30);
+        assert_eq!(
+            (got30.value, got30.timescale),
+            (uvc30.value, uvc30.timescale)
+        );
+        assert_eq!(fps_from_duration(got30), Some(30));
+
+        // Discrete 25p with non-unit timescale keeps the driver's exact representation.
+        let uvc25 = unsafe { CMTime::new(1_000_000, 25_000_000) };
+        let got25 = clamp_frame_duration(25, uvc25, uvc25);
+        assert_eq!(
+            (got25.value, got25.timescale),
+            (uvc25.value, uvc25.timescale)
+        );
+        assert_eq!(fps_from_duration(got25), Some(25));
+
+        // NTSC 59.94p discrete range clamps 60 fps down to 1001/60000.
+        let ntsc60 = unsafe { CMTime::new(1001, 60_000) };
+        let got_ntsc = clamp_frame_duration(60, ntsc60, ntsc60);
+        assert_eq!((got_ntsc.value, got_ntsc.timescale), (1001, 60_000));
+        assert_eq!(fps_from_duration(got_ntsc), Some(60));
+    }
+
+    #[test]
+    fn clamp_frame_duration_honors_continuous_ranges_and_invalid_readback() {
+        let min = unsafe { CMTime::new(1, 60) };
+        let max = unsafe { CMTime::new(1, 15) };
+        let mid = clamp_frame_duration(30, min, max);
+        assert_eq!((mid.value, mid.timescale), (1, 30));
+        assert_eq!(
+            unsafe { clamp_frame_duration(120, min, max).compare(min) },
+            0
+        );
+        assert_eq!(
+            unsafe { clamp_frame_duration(10, min, max).compare(max) },
+            0
+        );
+
+        assert_eq!(fps_from_duration(unsafe { kCMTimeInvalid }), None);
+        assert_eq!(fps_from_duration(unsafe { CMTime::new(0, 60) }), None);
     }
 }

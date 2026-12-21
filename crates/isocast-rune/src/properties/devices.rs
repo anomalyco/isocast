@@ -2,10 +2,10 @@
 //! camera formats. The values sent to the engine are persistent selectors.
 use std::collections::{BTreeSet, HashSet};
 
-use isocast_protocol::api::{Method, ScreenPickParams};
+use isocast_protocol::api::{Method, ScreenPickParams, SourceRun, SourceStatus};
 use isocast_protocol::devices::{Camera, Devices, Microphone};
 use isocast_protocol::hello::EngineOs;
-use rune::{El, row};
+use rune::{Color, El, row};
 use serde_json::{Value, json};
 
 use super::{Options, choice, fields::write, line};
@@ -142,6 +142,14 @@ pub(super) fn append(s: &App, mut body: El) -> El {
         if let Some(cam) = cam.filter(|c| !c.formats.is_empty()) {
             body = camera_format(s, body, cam);
         }
+    }
+    if kind == "camera" {
+        let (note, warn) = receiving(s.session.running.get(&s.arg));
+        let mut status = kit::muted(note).key("properties/camera/receiving").wrap();
+        if warn {
+            status = status.color(Color::srgb(0xff8f3f));
+        }
+        body = body.child(line("", status));
     }
     if kind == "microphone" && handled(s, "device") {
         body = microphone(s, body, d);
@@ -319,6 +327,44 @@ fn camera_format(s: &App, mut body: El, cam: &Camera) -> El {
     ))
 }
 
+/// What the engine is actually receiving from a camera source, matching the
+/// Slint and web properties views.
+fn receiving(status: Option<&SourceStatus>) -> (String, bool) {
+    let Some(status) = status else {
+        return ("Not running: no scene or output uses it now.".into(), false);
+    };
+    match status.state {
+        SourceRun::Opening => return ("Opening…".into(), false),
+        SourceRun::Failed => return ("Not running.".into(), false),
+        _ => {}
+    }
+    let (Some(w), Some(h)) = (status.width, status.height) else {
+        return ("Running.".into(), false);
+    };
+    let size = format!("{w}×{h}");
+    let opened = status.fps.unwrap_or(0);
+    match status.received_fps {
+        None => (format!("Opened at {size}, {opened} fps."), false),
+        Some(0.0) => (
+            format!("Opened at {size}, {opened} fps, but no frames are arriving."),
+            true,
+        ),
+        Some(got) => {
+            let rate = if (got - got.round()).abs() < 0.05 {
+                format!("{}", got.round() as i64)
+            } else {
+                format!("{got:.1}")
+            };
+            let mut text = format!("Receiving {size} at {rate} fps");
+            let warn = opened > 0 && got < f64::from(opened) - 1.5;
+            if warn {
+                text.push_str(&format!(" (set to {opened}; the camera sends fewer)"));
+            }
+            (text, warn)
+        }
+    }
+}
+
 fn microphone(s: &App, body: El, d: &Devices) -> El {
     let src = &s.properties.source;
     let mic_now = mic(d, src);
@@ -471,4 +517,54 @@ fn exclude(s: &App, mut body: El, d: &Devices) -> El {
             },
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(state: SourceRun, fps: Option<u32>, received_fps: Option<f64>) -> SourceStatus {
+        serde_json::from_value(json!({
+            "source": "camera",
+            "state": state,
+            "width": 1920,
+            "height": 1080,
+            "fps": fps,
+            "received_fps": received_fps,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn receiving_flags_cameras_sending_fewer_frames_than_configured() {
+        assert!(!receiving(None).1);
+        assert!(!receiving(Some(&status(SourceRun::Opening, Some(60), None))).1);
+        assert!(!receiving(Some(&status(SourceRun::Failed, Some(60), Some(0.0)))).1);
+        assert_eq!(
+            receiving(Some(&status(SourceRun::Running, Some(60), None))),
+            ("Opened at 1920×1080, 60 fps.".into(), false)
+        );
+        assert_eq!(
+            receiving(Some(&status(SourceRun::Running, Some(60), Some(0.0)))),
+            (
+                "Opened at 1920×1080, 60 fps, but no frames are arriving.".into(),
+                true
+            )
+        );
+        assert_eq!(
+            receiving(Some(&status(SourceRun::Running, Some(60), Some(59.96)))),
+            ("Receiving 1920×1080 at 60 fps".into(), false)
+        );
+        assert_eq!(
+            receiving(Some(&status(SourceRun::Running, Some(60), Some(59.4)))),
+            ("Receiving 1920×1080 at 59.4 fps".into(), false)
+        );
+        assert_eq!(
+            receiving(Some(&status(SourceRun::Running, Some(60), Some(25.0)))),
+            (
+                "Receiving 1920×1080 at 25 fps (set to 60; the camera sends fewer)".into(),
+                true
+            )
+        );
+    }
 }
