@@ -14,22 +14,15 @@
 
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use isocast_protocol::ChatSource;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 
 /// Twitch's chat servers, over a WebSocket.
 const TWITCH: &str = "wss://irc-ws.chat.twitch.tv";
 /// Where Twitch keeps emotes.
 const EMOTES: &str = "https://static-cdn.jtvnw.net";
-/// How long opening waits for the page to join, so a channel that doesn't
-/// exist is an error at once. The page itself says so, or that it can't
-/// connect, 4.5 s after it has loaded; the rest is for a slow computer to
-/// load it. Past it, the source runs and the page keeps trying.
-const JOIN: Duration = Duration::from_secs(15);
 
 /// The chat page's file, removed with its folder when dropped.
 pub(crate) struct Page {
@@ -106,14 +99,12 @@ fn html(chat: &ChatSource, channel: &str, socket: &str) -> String {
 #[derive(Default)]
 pub(crate) struct Said {
     state: Mutex<State>,
-    changed: Condvar,
 }
 
 #[derive(Default)]
 struct State {
     joined: bool,
     warning: Option<String>,
-    failed: Option<String>,
 }
 
 impl Said {
@@ -126,32 +117,21 @@ impl Said {
         match word {
             "ready" => state.joined = true,
             "warn" => state.warning = (!rest.is_empty()).then(|| rest.to_string()),
-            "fail" => state.failed = Some(rest.to_string()),
-            _ => return None,
+            "fail" => return Some(rest.to_string()),
+            _ => {}
         }
-        self.changed.notify_all();
-        state.failed.clone()
+        None
     }
 
-    /// What isn't right with a chat that is still running.
+    /// Only ROOMSTATE confirms the channel. Once joined, losing the
+    /// connection is a warning while the same page reconnects.
+    pub(crate) fn joined(&self) -> bool {
+        self.state.lock().joined
+    }
+
+    /// What isn't right with the connection.
     pub(crate) fn warning(&self) -> Option<String> {
         self.state.lock().warning.clone()
-    }
-
-    /// Wait until the page has joined, or fail with why it can't. A page
-    /// that is only having trouble gets to go on trying.
-    pub(crate) fn wait_joined(self: &Arc<Self>) -> Result<()> {
-        let deadline = Instant::now() + JOIN;
-        let mut state = self.state.lock();
-        loop {
-            if let Some(why) = &state.failed {
-                bail!("{why}");
-            }
-            if state.joined || state.warning.is_some() || Instant::now() >= deadline {
-                return Ok(());
-            }
-            self.changed.wait_until(&mut state, deadline);
-        }
     }
 }
 

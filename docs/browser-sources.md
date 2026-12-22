@@ -256,10 +256,17 @@ built into the engine, rendered like any browser source. The differences:
   while it can't reach the service, `fail …` when it never will. On macOS and
   Linux no snapshot is taken except after `paint`; on Windows a visual makes
   pictures only when it changes, so `paint` isn't forwarded.
-- **Opening.** The source opens once the page has joined, or fails with why.
+- **Opening.** The chat page supplies pictures as soon as it opens. The
+  program and chat ISO can record and split while Twitch is unreachable.
+  A channel change during ISO recording waits until the recording stops.
+  The source stays `opening` with the reason in `detail` until the channel
+  joins or fails. `apply_checked` and `isocast.wait` for `settled` wait for
+  that outcome, so they can time out during an outage.
   Twitch says nothing about a channel that doesn't exist, so one that isn't
-  joined 4.5 s after connecting is reported as missing. With no connection the
-  source runs with a `warning` and the page keeps trying, up to 30 s apart.
+  joined 4.5 s after connecting is reported as missing. Before the first join
+  a connection failure leaves the source `opening` with a `warning`. After a
+  join the source stays `running` with a `warning` during an outage. In both
+  cases the page keeps trying, up to 30 s apart.
 
 CPU on an M5 Max, a 1120×1560 chat on a 4K canvas, all processes, percent of
 one core: a busy channel (about 5 pictures a second) 15%, a silent one 0.6%,

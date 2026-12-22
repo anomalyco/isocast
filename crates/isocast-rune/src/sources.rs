@@ -416,7 +416,7 @@ fn indicator(s: &App, source: &str, path: &str) -> Option<El> {
             .size(20., 22.),
         );
     }
-    if run.state == SourceRun::Opening {
+    if run.state == SourceRun::Opening && run.warning.is_none() {
         return Some(
             el().size(6., 6.)
                 .mr(6.)
