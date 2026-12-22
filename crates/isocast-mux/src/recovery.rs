@@ -372,6 +372,7 @@ fn recover_with(folder: &Path, recording_only: bool) -> Result<Recovery> {
             // temporary inaccessibility must not erase those on the next launch.
             if newly_detected {
                 file.frames = None;
+                file.frames_captured = None;
                 file.repeated_frames = None;
                 file.dropped_frames = None;
                 file.audio_dropouts = None;
@@ -434,6 +435,7 @@ fn recover_with(folder: &Path, recording_only: bool) -> Result<Recovery> {
                         }
                     }
                     if changed && saved.rebuilt {
+                        file.frames_captured = None;
                         file.repeated_frames = None;
                         file.dropped_frames = None;
                         file.audio_dropouts = None;
@@ -711,6 +713,14 @@ fn update_document(value: &mut Value, manifest: &SessionManifest) -> Result<()> 
             );
         }
         object.insert("frames".into(), serde_json::to_value(file.frames)?);
+        match file.frames_captured {
+            Some(captured) => {
+                object.insert("frames_captured".into(), serde_json::to_value(captured)?);
+            }
+            None => {
+                object.remove("frames_captured");
+            }
+        }
         object.insert(
             "repeated_frames".into(),
             serde_json::to_value(file.repeated_frames)?,

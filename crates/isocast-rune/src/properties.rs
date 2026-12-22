@@ -59,6 +59,10 @@ impl State {
         self.source["kind"].as_str().unwrap_or_default()
     }
 
+    pub(crate) fn is_camera(&self) -> bool {
+        self.kind() == "camera"
+    }
+
     fn has_audio(&self) -> bool {
         if self.kind() == "browser" {
             self.source["control_audio"] == true
@@ -159,6 +163,9 @@ pub fn open(s: &mut App, source_id: &str) {
     s.open_dialog("properties", source_id);
     if devices::uses_devices(s.properties.kind()) {
         s.load_devices();
+    }
+    if s.properties.is_camera() {
+        s.refresh_status();
     }
 }
 

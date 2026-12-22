@@ -19,7 +19,8 @@ use isocast_protocol::manifest::{
     SessionManifest, SessionStatus,
 };
 use isocast_protocol::{
-    AudioSettings, CanvasId, Container, Filter, PROGRAM, PanLaw, Setup, Transition, TransitionKind,
+    AudioSettings, CanvasId, Container, Filter, PROGRAM, PanLaw, Setup, SourceKind, Transition,
+    TransitionKind,
 };
 
 pub use isocast_protocol::api::{
@@ -1159,6 +1160,10 @@ struct Take {
     manifest: Option<SessionManifest>,
     /// The audio-stop errors its final manifest was made with.
     audio_errors: Vec<String>,
+    /// Per-source `FrameSlot::captured` counts when this take started.
+    captured_start: BTreeMap<String, u64>,
+    /// Per-source captured frame deltas frozen when this take ended.
+    captured: BTreeMap<String, u64>,
 }
 
 /// A take's files and manifest name, before it begins.
@@ -1185,6 +1190,20 @@ impl Take {
             metadata_retry_at: None,
             manifest: None,
             audio_errors: Vec::new(),
+            captured_start: BTreeMap::new(),
+            captured: BTreeMap::new(),
+        }
+    }
+
+    fn freeze_captures(&mut self, end: &BTreeMap<String, u64>) {
+        if !self.captured.is_empty() {
+            return;
+        }
+        for (source, &before) in &self.captured_start {
+            if let Some(&after) = end.get(source) {
+                self.captured
+                    .insert(source.clone(), after.saturating_sub(before));
+            }
         }
     }
 
@@ -1883,6 +1902,9 @@ fn take_manifest<P: Platform>(
                     }),
                     duration_seconds: result.as_ref().map(|r| r.duration_seconds),
                     frames: result.as_ref().map(|r| r.frames),
+                    frames_captured: finished
+                        .then(|| take.captured.get(&plan.source).copied())
+                        .flatten(),
                     repeated_frames: result.as_ref().map(|r| r.repeated_frames),
                     dropped_frames: result.as_ref().map(|r| r.dropped_frames),
                     audio_dropouts: result.as_ref().map(|r| r.audio_dropouts),
@@ -1936,6 +1958,7 @@ fn take_manifest<P: Platform>(
                             start_offset_seconds: Some(p.offset),
                             duration_seconds: f.map(|v| v.duration.as_secs_f64()),
                             frames: f.map(|v| v.frames),
+                            frames_captured: None,
                             repeated_frames: f.map(|v| v.repeated),
                             dropped_frames: f.map(|v| {
                                 v.dropped
@@ -1958,6 +1981,7 @@ fn take_manifest<P: Platform>(
                     .collect()
             })
             .collect(),
+        warnings: Vec::new(),
         errors: errors.to_vec(),
         // Frozen once the take's final manifest is made, so restating it
         // later never adds what the cameras saw after the take ended.
@@ -1976,7 +2000,95 @@ fn take_manifest<P: Platform>(
             .filter_map(|f| Some(f.start_offset_seconds? + f.duration_seconds?))
             .reduce(f64::max);
     }
+    manifest.warnings = match &take.manifest {
+        Some(saved) => saved.warnings.clone(),
+        None if finished => low_camera_rate_warnings(setup, &manifest, &take.captured),
+        None => Vec::new(),
+    };
     manifest
+}
+
+/// Minimum take length before warning about a low camera frame rate, so brief
+/// starts or split boundaries do not trigger false positives.
+const MIN_CAMERA_RATE_WARN_SECONDS: f64 = 2.0;
+
+/// Ignore rational-rate rounding (e.g. 59.94 vs 60, 29.97 vs 30) and 1–2 frame
+/// jitter; warn only when a camera delivers both > 10% and > 2 fps below the
+/// recorded rate. Displays, windows and images only deliver on change and are
+/// not checked here.
+fn is_low_camera_rate(captured: u64, duration_seconds: f64, fps: u32) -> bool {
+    if duration_seconds < MIN_CAMERA_RATE_WARN_SECONDS || fps == 0 {
+        return false;
+    }
+    let rate = captured as f64 / duration_seconds;
+    let nominal = f64::from(fps);
+    rate < nominal * 0.9 && rate < nominal - 2.0
+}
+
+fn low_camera_rate_warnings(
+    setup: &Setup,
+    manifest: &SessionManifest,
+    captured: &BTreeMap<String, u64>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut iso_cameras: BTreeMap<&str, (f64, u32)> = BTreeMap::new();
+    for file in &manifest.files {
+        if file.kind != "camera" {
+            continue;
+        }
+        let Some(dur) = file.duration_seconds else {
+            continue;
+        };
+        let entry = iso_cameras.entry(&file.source).or_insert((0.0, file.fps));
+        entry.0 += dur;
+        entry.1 = entry.1.max(file.fps);
+    }
+    for (source, (duration, fps)) in &iso_cameras {
+        if let Some(&count) = captured.get(*source)
+            && is_low_camera_rate(count, *duration, *fps)
+        {
+            let rate = count as f64 / *duration;
+            warnings.push(format!(
+                "{source}: captured {} frames in {duration:.1} s ({rate:.1} fps); file is {fps} fps (intermediate frames were repeated)",
+                engine::thousands(count)
+            ));
+        }
+    }
+    if manifest.files.iter().any(|f| f.source == PROGRAM)
+        && let Some(duration) = manifest.duration_seconds
+    {
+        for source in &setup.sources {
+            if !matches!(source.kind, SourceKind::Camera(_))
+                || iso_cameras.contains_key(source.id.as_str())
+            {
+                continue;
+            }
+            let shown = manifest.scenes.iter().any(|change| {
+                setup
+                    .scenes
+                    .iter()
+                    .find(|scene| scene.id == change.scene)
+                    .is_some_and(|scene| {
+                        scene
+                            .video_sources(&setup.scenes)
+                            .contains(&source.id.as_str())
+                    })
+            });
+            if shown
+                && let Some(&count) = captured.get(&source.id)
+                && is_low_camera_rate(count, duration, setup.canvas.fps)
+            {
+                let rate = count as f64 / duration;
+                warnings.push(format!(
+                    "{}: captured {} frames in {duration:.1} s ({rate:.1} fps); canvas is {} fps (intermediate frames were repeated)",
+                    source.id,
+                    engine::thousands(count),
+                    setup.canvas.fps
+                ));
+            }
+        }
+    }
+    warnings
 }
 
 /// An audio source that stopped while recording (a microphone unplugged, a
@@ -2943,6 +3055,121 @@ encoder = { codec = "hevc", quality = 70 }
         assert_eq!(scenes[3].transition, None);
         assert_eq!(scenes[4].transition, Some(tr3));
         assert_eq!(scenes[5].transition, Some(tr4));
+    }
+
+    #[test]
+    fn low_camera_rate_warns_only_for_materially_slow_cameras() {
+        assert!(!is_low_camera_rate(1798, 30.0, 60)); // 59.93 fps (NTSC)
+        assert!(!is_low_camera_rate(899, 30.0, 30)); // 29.97 fps (NTSC)
+        assert!(!is_low_camera_rate(20, 1.0, 60)); // shorter than 2 s
+        assert!(is_low_camera_rate(756, 30.0, 60)); // 25.2 fps in 60 fps
+        assert!(is_low_camera_rate(750, 30.0, 30)); // 25.0 fps in 30 fps
+        assert!(is_low_camera_rate(0, 5.0, 60));
+
+        let setup = Setup::from_toml(
+            r#"
+version = 1
+name = "Test"
+[canvas]
+width = 1920
+height = 1080
+fps = 60
+[recording]
+folder = "recordings"
+program = { encoder = { codec = "hevc" } }
+iso = { enabled = true, sources = ["cam", "screen"], encoder = { codec = "hevc" } }
+[[sources]]
+id = "cam"
+name = "Camera"
+kind = "camera"
+device = "Elgato"
+[[sources]]
+id = "screen"
+name = "Screen"
+kind = "display"
+display = "main"
+[[scenes]]
+id = "main"
+name = "Main"
+[[scenes.items]]
+source = "cam"
+rect = { x = 0, y = 0, width = 1920, height = 1080 }
+"#,
+        )
+        .unwrap();
+
+        let make_file = |source: &str, kind: &str, dur: f64| ManifestFile {
+            path: format!("{source}.mov"),
+            part: None,
+            source: source.into(),
+            kind: kind.into(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            audio: Vec::new(),
+            start_offset_seconds: Some(0.0),
+            duration_seconds: Some(dur),
+            frames: Some((dur * 60.0) as u64),
+            frames_captured: None,
+            repeated_frames: Some(0),
+            dropped_frames: Some(0),
+            audio_dropouts: Some(0),
+            audio_stops: Vec::new(),
+            encoder: None,
+        };
+        let mut manifest = SessionManifest {
+            version: MANIFEST_VERSION,
+            setup: "Test".into(),
+            status: SessionStatus::Complete,
+            started_at: "2026-12-21T09:20:15.000-05:00".into(),
+            host_time_ns: 0,
+            duration_seconds: Some(30.0),
+            files: vec![
+                make_file("cam", "camera", 30.0),
+                make_file("screen", "display", 30.0),
+            ],
+            video_recovery: None,
+            markers: Vec::new(),
+            scenes: vec![SceneChange {
+                time_seconds: 0.0,
+                scene: "main".into(),
+                transition: Some(Transition::default()),
+            }],
+            vertical_scenes: Vec::new(),
+            canvas_scenes: BTreeMap::new(),
+            pauses: Vec::new(),
+            warnings: Vec::new(),
+            errors: Vec::new(),
+            cameras: BTreeMap::new(),
+        };
+        let mut captured = BTreeMap::new();
+        captured.insert("cam".into(), 756);
+        captured.insert("screen".into(), 10);
+
+        let w = low_camera_rate_warnings(&setup, &manifest, &captured);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("cam: captured 756 frames in 30.0 s (25.2 fps); file is 60 fps"));
+
+        // Program-only camera (no ISO file) still warns against the canvas fps.
+        manifest.files = vec![make_file(PROGRAM, "program", 30.0)];
+        let w_pgm = low_camera_rate_warnings(&setup, &manifest, &captured);
+        assert_eq!(w_pgm.len(), 1, "{w_pgm:?}");
+        assert!(
+            w_pgm[0].contains("cam: captured 756 frames in 30.0 s (25.2 fps); canvas is 60 fps")
+        );
+
+        // Healthy camera rate produces no warnings.
+        captured.insert("cam".into(), 1798);
+        assert!(low_camera_rate_warnings(&setup, &manifest, &captured).is_empty());
+
+        // Empty warnings and None frames_captured are omitted on serialization.
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert!(json.get("warnings").is_none());
+        assert!(json["files"][0].get("frames_captured").is_none());
+        // Legacy JSON without warnings or frames_captured still deserializes.
+        let legacy: SessionManifest = serde_json::from_value(json).unwrap();
+        assert!(legacy.warnings.is_empty());
+        assert_eq!(legacy.files[0].frames_captured, None);
     }
 }
 

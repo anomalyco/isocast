@@ -6,11 +6,15 @@ use isocast_protocol::{
     CanvasId, Transition, TransitionKind,
     api::{EngineState, Method, StreamStartParams},
 };
-use rune::{Align, Color, Cursor, El, Family, HasPopup, LineCap, Shape, TextStyle, col, el, row};
+use rune::{
+    Align, ChromeInsets, Color, Cursor, El, Family, HasPopup, LineCap, Shape, TextStyle, col, el,
+    row,
+};
 use serde_json::json;
 
 const MENU_WIDTH: f32 = 246.;
 const ROW: f32 = 27.;
+const EDGE: f32 = 14.;
 const SMALL: TextStyle = TextStyle::new(11., 400.).lh(14.);
 const NAME: TextStyle = TextStyle::new(12., 500.).lh(16.);
 const TAG: TextStyle = TextStyle::new(10., 600.)
@@ -139,7 +143,47 @@ fn records(s: &App, canvas: CanvasId) -> bool {
         .is_some_and(|r| r.enabled)
 }
 
-pub(super) fn header(s: &App, m: &Monitor<'_>, scale_factor: f32) -> El {
+/// Full-width top stage header. Chrome padding stays inside each zero-basis
+/// wing so `center` stays aligned with the midpoint of `width` even when only
+/// one side holds window controls (such as macOS traffic lights).
+pub(super) fn bar(width: f32, leading: f32, trailing: f32, left: El, center: El, right: El) -> El {
+    let wing = |pl: f32, pr: f32, end: bool, child: El| {
+        let mut inner = row()
+            .w_full()
+            .min_w(0.)
+            .h_full()
+            .pl(pl)
+            .pr(pr)
+            .items_center()
+            .child(child);
+        if end {
+            inner = inner.justify_end();
+        }
+        row()
+            .flex_basis(0.)
+            .grow(1.)
+            .min_w(0.)
+            .h_full()
+            .clip_soft(0.)
+            .child(inner)
+    };
+    row()
+        .absolute(0., 0.)
+        .size(width, HEAD)
+        .items_center()
+        .clip_soft(0.)
+        .child(wing(EDGE + leading, 8., false, left))
+        .child(center)
+        .child(wing(8., EDGE + trailing, true, right))
+}
+
+pub(super) fn header(
+    s: &App,
+    m: &Monitor<'_>,
+    scale_factor: f32,
+    stage_w: f32,
+    chrome: ChromeInsets,
+) -> El {
     let slot = m.slot;
     let c = &m.setup.canvas;
     let format = format!("{}×{}", c.width, c.height);
@@ -160,30 +204,36 @@ pub(super) fn header(s: &App, m: &Monitor<'_>, scale_factor: f32) -> El {
         .h(HEAD);
     if m.role == Role::Editor && !s.session.studio {
         let width = slot.w + 2. * slot.x;
+        let trailing = if width < stage_w - 1. {
+            0.
+        } else {
+            chrome.trailing
+        };
         let format = format!("{info} · Rec. 709");
-        return base
-            .absolute(0., 0.)
-            .w(width)
-            .px(14.)
-            .label(format!("{name} · {format}"))
-            .child(hint(format).flex_basis(0.).grow(1.).min_w(0.).truncate())
-            .child(
-                kit::label(name)
-                    .font(NAME)
-                    .max_w(width / 3.)
-                    .align(Align::Center)
-                    .truncate(),
-            )
-            .child(
-                row()
-                    .flex_basis(0.)
-                    .grow(1.)
-                    .items_center()
-                    .justify_end()
-                    .gap(10.)
-                    .child(scale(s, zoom, width - 82., HEAD))
-                    .child(view_button(s, width - 14., HEAD)),
-            );
+        return bar(
+            width,
+            chrome.leading,
+            trailing,
+            hint(&format)
+                .key("canvas:editor:format")
+                .shrink()
+                .min_w(0.)
+                .truncate(),
+            kit::label(name)
+                .key("canvas:editor:name")
+                .font(NAME)
+                .max_w(width / 3.)
+                .align(Align::Center)
+                .truncate(),
+            row()
+                .items_center()
+                .gap(10.)
+                .child(scale(s, zoom, width - 82. - trailing, HEAD))
+                .child(view_button(s, width - EDGE - trailing, HEAD)),
+        )
+        .key(format!("{}:head", m.role.key()))
+        .role("group")
+        .label(format!("{name} · {format}"));
     }
     let (tag, tint) = match m.role {
         Role::Editor => ("PREVIEW".into(), Color::srgb(0x62d983)),

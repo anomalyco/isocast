@@ -263,7 +263,12 @@ impl App {
             if s.link != Some(Link::Connected) {
                 return;
             }
-            app.client.status_at = Some(app.now + 3.0);
+            let interval = if app.dialog == "properties" && app.properties.is_camera() {
+                1.0
+            } else {
+                3.0
+            };
+            app.client.status_at = Some(app.now + interval);
             if s.record_epoch != epoch || s.status_applied_from.is_some_and(|newer| newer > asked) {
                 return;
             }

@@ -50,6 +50,7 @@ use super::{
 use super::{AudioStopped, audio_stop_errors, file_audio_stops};
 #[cfg(not(windows))]
 use super::{write_manifest, write_manifest_durable};
+use crate::audio_clock::AudioClock;
 use crate::audio_filter::AudioStage;
 use crate::critical::Critical;
 use crate::gpu::{Completion, Gpu, PendingFrame};
@@ -70,6 +71,9 @@ const SLOT_RECHECK: Duration = Duration::from_millis(250);
 /// How often sources that failed (a device unplugged, a permission not
 /// yet granted) are tried again.
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a source's audio must keep missing the mix before clients are
+/// told.
+const LATE_AUDIO_AFTER: Duration = Duration::from_secs(2);
 /// How long a recording waits for sources it needs that are still opening.
 const SOURCE_WAIT: Duration = Duration::from_secs(15);
 /// How long a disk's measured write speed is trusted.
@@ -876,6 +880,10 @@ struct AudioRun<F> {
     /// The end of the newest audio sent to the outputs (on the session
     /// clock, sync offset included); `i64::MIN` before any.
     last_end: Arc<AtomicI64>,
+    /// How many ms late its audio keeps arriving, if too late for the mix.
+    late: Arc<AtomicU64>,
+    /// `late` as last told to clients.
+    late_shown: bool,
     feed: Arc<AudioFeed>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -2236,7 +2244,7 @@ fn statuses<P: Platform>(state: &State<P>) -> Vec<SourceStatus> {
             state: live.run,
             detail: live.detail.map(String::from),
             capture_mode: live.desktop_mode.as_ref().map(|m| m.name.into()),
-            warning: live.desktop_mode.as_ref().and_then(|m| m.warning.clone()),
+            warning: live.warning(),
             error: live.error.clone(),
             needs_pick: live.needs_pick,
             width: live.video.as_ref().map(|v| v.width),
@@ -2762,7 +2770,8 @@ impl<P: Platform> Live<P> {
                 settings,
                 setup.audio.pan_law,
             );
-            AudioRun::spawn(inner, id, audio, tap)
+            let sparse = super::file::AudioTiming::new(setup.source(id)).sparse;
+            AudioRun::spawn(inner, id, audio, tap, sparse)
         });
         Self {
             definition,
@@ -2826,13 +2835,28 @@ impl<P: Platform> Live<P> {
         }
     }
 
+    /// A known limit of the running capture.
+    fn warning(&self) -> Option<String> {
+        let late = self
+            .audio
+            .as_ref()
+            .map_or(0, |audio| audio.late.load(Ordering::Relaxed));
+        if late > 0 {
+            return Some(format!(
+                "its sound arrives {late} ms late, so it is missing from the program mix; turn \
+                 the source off and on again, or reconnect the device"
+            ));
+        }
+        self.desktop_mode.as_ref()?.warning.clone()
+    }
+
     fn status(&self, id: &str) -> EngineEvent {
         EngineEvent::Source(SourceStatus {
             source: id.to_string(),
             state: self.run,
             detail: self.detail.map(String::from),
             capture_mode: self.desktop_mode.as_ref().map(|m| m.name.into()),
-            warning: self.desktop_mode.as_ref().and_then(|m| m.warning.clone()),
+            warning: self.warning(),
             error: self.error.clone(),
             needs_pick: self.needs_pick,
             width: self.video.as_ref().map(|v| v.width),
@@ -2850,6 +2874,7 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
         id: &str,
         audio: Audio,
         mut tap: Tap,
+        sparse: bool,
     ) -> Self {
         let routes: Arc<Routes<F>> = Arc::default();
         let meter: Arc<Meter> = Arc::default();
@@ -2873,6 +2898,7 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
             }
         }));
         let last_end = Arc::new(AtomicI64::new(i64::MIN));
+        let late = Arc::new(AtomicU64::new(0));
         let thread = thread::spawn({
             let fault_inner = inner.clone();
             let failure_feed = feed.clone();
@@ -2882,14 +2908,40 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
             let meter = meter.clone();
             let stop = stop.clone();
             let last_end = last_end.clone();
+            let late = late.clone();
             let id = id.to_string();
             move || {
                 let failure = fault_inner.worker(&format!("audio source {id}"), || {
                     platform.audio_thread();
                     let frame_samples = channels.max(1) as usize;
+                    let mut clock = AudioClock::default();
+                    let mut late_since = None;
                     while !stop.load(Ordering::SeqCst) {
                         match audio.chunks.recv_timeout(Duration::from_millis(10)) {
-                            Ok((samples, pts)) => {
+                            Ok((mut samples, mut pts)) => {
+                                // Devices drift from the engine's clock;
+                                // files and pages are already on it.
+                                if !sparse {
+                                    let (at, resized) = clock.follow(&samples, frame_samples, pts);
+                                    pts = at;
+                                    if let Some(resized) = resized {
+                                        samples = resized.into();
+                                    }
+                                    let end = pts.add_ticks(
+                                        (samples.len() / frame_samples) as u64,
+                                        SAMPLE_RATE,
+                                    );
+                                    let now = platform.now();
+                                    let behind = now.saturating_since(end);
+                                    if behind < MIX_DELAY {
+                                        late_since = None;
+                                        late.store(0, Ordering::Relaxed);
+                                    } else if now.saturating_since(*late_since.get_or_insert(now))
+                                        >= LATE_AUDIO_AFTER
+                                    {
+                                        late.store(behind.as_millis() as u64, Ordering::Relaxed);
+                                    }
+                                }
                                 // The source's sync offset places it later (or
                                 // earlier) on the session clock.
                                 let offset = control
@@ -2931,6 +2983,8 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
             meter,
             channels,
             last_end,
+            late,
+            late_shown: false,
             feed,
             stop,
             thread: Some(thread),
@@ -4261,6 +4315,13 @@ fn housekeeping<P: Platform>(inner: &Arc<Inner<P>>) {
                         mode.warning = cur.warning;
                         changed = true;
                     }
+                    if let Some(audio) = &mut live.audio {
+                        let late = audio.late.load(Ordering::Relaxed) > 0;
+                        if audio.late_shown != late {
+                            audio.late_shown = late;
+                            changed = true;
+                        }
+                    }
                     if changed {
                         events.push(live.status(id));
                     }
@@ -4639,7 +4700,7 @@ impl<F: Clone> Drop for Unroute<F> {
 
 /// Record the engine's setup until the recording ends.
 /// 16601 -> "16,601", for the per-file drop warnings.
-fn thousands(n: u64) -> String {
+pub(super) fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
@@ -5379,9 +5440,25 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
     for (canvas, output, _) in &extras_recorded {
         counted.push((canvas.program().to_string(), output.program.clone()));
     }
+    let snapshot_captured = || -> BTreeMap<String, u64> {
+        let mut snap: BTreeMap<String, u64> = counted
+            .iter()
+            .map(|(source, slot)| (source.clone(), slot.captured.load(Ordering::Relaxed)))
+            .collect();
+        for source in &setup.sources {
+            if matches!(source.kind, SourceKind::Camera(_))
+                && !snap.contains_key(&source.id)
+                && let Some(slot) = slots.get(&source.id)
+            {
+                snap.insert(source.id.clone(), slot.captured.load(Ordering::Relaxed));
+            }
+        }
+        snap
+    };
+    let initial_captured = snapshot_captured();
     let captured_before: Vec<u64> = counted
         .iter()
-        .map(|(_, slot)| slot.captured.load(Ordering::Relaxed))
+        .map(|(source, _)| initial_captured[source])
         .collect();
 
     // Before the start is announced, so a split asked for as soon as it
@@ -5407,7 +5484,9 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
         on_start(&paths, &first.manifest_path, &admission_notes);
     }
     let started_at = Local::now() + epoch.saturating_since(platform.now());
-    let mut takes = vec![Take::begin(first, epoch, started_at)];
+    let mut first_take = Take::begin(first, epoch, started_at);
+    first_take.captured_start = initial_captured;
+    let mut takes = vec![first_take];
     // Audio sources that stopped so far (see `Inner::audio_stops`).
     let stops = || inner.audio_stops.lock().clone().unwrap_or_default();
     let write = |take: &Take, status, errors: &[String]| {
@@ -5938,8 +6017,12 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                                 continue;
                             }
                             let started_at = Local::now() + at.saturating_since(now);
-                            takes.last_mut().expect("a take").end = Some(at);
+                            let snap = snapshot_captured();
+                            let prev = takes.last_mut().expect("a take");
+                            prev.end = Some(at);
+                            prev.freeze_captures(&snap);
                             let mut take = Take::begin(plan, at, started_at);
+                            take.captured_start = snap;
                             for i in gone {
                                 take.results[i] = Some(Err(anyhow::anyhow!(
                                     "{}: not recorded, because this source's file stopped in the \
@@ -5992,6 +6075,9 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                         let mut errors = take.errors();
                         program_errors(inner, &take.plans, &mut errors);
                         let stops = stops();
+                        if take.captured.is_empty() && !take.captured_start.is_empty() {
+                            take.freeze_captures(&snapshot_captured());
+                        }
                         take.audio_errors = audio_stop_errors(setup, take, &stops, Some(control));
                         errors.extend(take.audio_errors.iter().cloned());
                         let manifest = take_manifest(
@@ -6176,7 +6262,11 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
         let take = takes.pop().expect("a take");
         let _ = std::fs::remove_file(&take.manifest_path);
     }
-    takes.last_mut().expect("a take").end = Some(end);
+    let final_captured = snapshot_captured();
+    let tail = takes.last_mut().expect("a take");
+    tail.end = Some(end);
+    tail.captured.clear();
+    tail.freeze_captures(&final_captured);
     let last = takes.len() - 1;
     let mut files = Vec::new();
     let mut manifests = Vec::new();
@@ -6312,6 +6402,18 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                 drop_percent(file.dropped_frames, expected),
                 file.path.display()
             ));
+        }
+    }
+    for (i, take) in takes.iter().enumerate() {
+        let Some(manifest) = &take.manifest else {
+            continue;
+        };
+        for warning in &manifest.warnings {
+            if takes.len() > 1 {
+                warnings.push(format!("take {}: {warning}", i + 1));
+            } else {
+                warnings.push(warning.clone());
+            }
         }
     }
     if let Some(on_take) = options.on_take {
