@@ -148,9 +148,19 @@ impl Contents {
                 text.clone()
             }
             _ => {
-                let text = std::fs::read_to_string(&path)
-                    .map(|text| text.trim_end().to_string())
-                    .ok();
+                let text = match text::read_file_bounded(&path) {
+                    Ok((text, truncated)) => {
+                        if truncated {
+                            self.warn(format!(
+                                "text content {}: exceeded the {} character limit; truncated for drawing",
+                                path.display(),
+                                isocast_protocol::MAX_TEXT_CHARS
+                            ));
+                        }
+                        Some(text.trim_end().to_string())
+                    }
+                    Err(_) => None,
+                };
                 self.files
                     .insert(path.clone(), (modified, text.clone(), round));
                 text
@@ -217,7 +227,12 @@ impl Contents {
         let loaded = picture::load(&path, image.width.zip(image.height));
         self.raster += began.elapsed();
         let picture = match loaded {
-            Ok(mut frames) if !frames.is_empty() => Some(Arc::new(frames.swap_remove(0).0)),
+            Ok(mut loaded) if !loaded.frames.is_empty() => {
+                if let Some(warning) = loaded.warning {
+                    self.warn(warning);
+                }
+                Some(Arc::new(loaded.frames.swap_remove(0).0))
+            }
             Ok(_) => None,
             Err(err) => {
                 self.warn(format!(
@@ -259,8 +274,12 @@ impl Contents {
                             drawn.wrap_width = Some(wrap_width(&drawn, rect.width as f32));
                         }
                     }
-                    drawn.width = Some(rect.width);
-                    drawn.height = Some(rect.height);
+                    drawn.width =
+                        Some(rect.width.clamp(1, isocast_protocol::MAX_PICTURE_DIMENSION));
+                    drawn.height = Some(
+                        rect.height
+                            .clamp(1, isocast_protocol::MAX_PICTURE_DIMENSION),
+                    );
                 }
                 let key = key_of(("text", settings_key(&drawn)));
                 if let Some((picture, used)) = self.pictures.get_mut(&key) {
@@ -268,9 +287,13 @@ impl Contents {
                     return Some((key, picture.clone()));
                 }
                 let began = Instant::now();
-                let picture = text::render(&drawn, drawn.text.as_deref().unwrap_or_default());
+                let rendered =
+                    text::render_checked(&drawn, drawn.text.as_deref().unwrap_or_default());
                 self.raster += began.elapsed();
-                let picture = Some(Arc::new(picture));
+                if let Some(warning) = rendered.warning {
+                    self.warn(warning);
+                }
+                let picture = Some(Arc::new(rendered.picture));
                 self.pictures.insert(key, (picture.clone(), round));
                 Some((key, picture))
             }

@@ -7,7 +7,7 @@ use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,18 +22,19 @@ use objc2_av_foundation::{
     AVCaptureDevice, AVCaptureDeviceInput, AVCaptureOutput, AVCaptureSession,
 };
 use objc2_avf_audio::{
-    AVFormatIDKey, AVLinearPCMBitDepthKey, AVLinearPCMIsFloatKey, AVLinearPCMIsNonInterleaved,
-    AVNumberOfChannelsKey, AVSampleRateKey,
+    AVFormatIDKey, AVLinearPCMBitDepthKey, AVLinearPCMIsBigEndianKey, AVLinearPCMIsFloatKey,
+    AVLinearPCMIsNonInterleaved, AVNumberOfChannelsKey, AVSampleRateKey,
 };
 use objc2_core_audio::{
     AudioObjectAddPropertyListener, AudioObjectID, AudioObjectPropertyAddress,
-    AudioObjectRemovePropertyListener, kAudioDevicePropertyNominalSampleRate,
-    kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeGlobal,
-    kAudioObjectPropertyScopeInput,
+    AudioObjectRemovePropertyListener, kAudioDevicePropertyDeviceUID,
+    kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreamConfiguration,
+    kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyScopeInput, kAudioObjectSystemObject,
 };
 use objc2_core_audio_types::{
-    AudioBufferList, kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved,
-    kAudioFormatLinearPCM,
+    AudioBufferList, kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat,
+    kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsSignedInteger, kAudioFormatLinearPCM,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::{
@@ -62,6 +63,8 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A running microphone capture. Dropping it stops the session.
 pub struct MicrophoneCapture {
+    pub(crate) device_id: String,
+    pub(crate) device_name: String,
     session: Retained<AVCaptureSession>,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     _watch: Option<ChannelWatch>,
@@ -88,6 +91,7 @@ pub fn capture_microphone(
     sink: AudioSink,
 ) -> Result<(MicrophoneCapture, u32)> {
     let device = find_microphone(query)?;
+    let device_id = unsafe { device.uniqueID() }.to_string();
     let name = unsafe { device.localizedName() }.to_string();
     let format = microphone_format(&device, channels)?;
     let channels = format.channels();
@@ -139,6 +143,8 @@ pub fn capture_microphone(
     *delegate.ivars().clock.lock().unwrap() = session_clock(&session, &name);
     Ok((
         MicrophoneCapture {
+            device_id,
+            device_name: name,
             session,
             observers,
             _watch: channel_watch,
@@ -282,6 +288,10 @@ pub(crate) fn pcm_settings(channels: u32) -> Retained<NSDictionary<NSString, Any
     let bits = NSNumber::new_u32(32);
     let yes = NSNumber::new_bool(true);
     let no = NSNumber::new_bool(false);
+    let big_endian = NSNumber::new_bool(cfg!(target_endian = "big"));
+    // Explicitly ask for native byte order: AVAssetReaderTrackOutput
+    // otherwise inherits big-endian byte order from AIFF, AIFC and
+    // big-endian CAF files.
     unsafe {
         NSDictionary::from_slices(
             &[
@@ -290,10 +300,19 @@ pub(crate) fn pcm_settings(channels: u32) -> Retained<NSDictionary<NSString, Any
                 AVNumberOfChannelsKey,
                 AVLinearPCMBitDepthKey,
                 AVLinearPCMIsFloatKey,
+                AVLinearPCMIsBigEndianKey,
                 AVLinearPCMIsNonInterleaved,
             ]
             .map(|key| key.expect("AVFoundation audio settings key")),
-            &[&*format, &*rate, &*channels, &*bits, &*yes, &*no],
+            &[
+                &*format,
+                &*rate,
+                &*channels,
+                &*bits,
+                &*yes,
+                &*big_endian,
+                &*no,
+            ],
         )
     }
 }
@@ -623,12 +642,31 @@ pub(crate) fn interleaved_f32(sample: &CMSampleBuffer, channels: u32) -> Result<
         );
     }
     let float = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0;
+    let big_endian = asbd.mFormatFlags & kAudioFormatFlagIsBigEndian != 0;
+    let signed_int = asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0;
     let planar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0;
     let bits = asbd.mBitsPerChannel;
     if asbd.mFormatID != kAudioFormatLinearPCM
-        || !matches!((float, bits), (true, 32) | (false, 16 | 32))
+        || !matches!(
+            (float, signed_int, bits),
+            (true, _, 32) | (false, true, 16 | 32)
+        )
     {
-        bail!("unsupported audio format ({bits}-bit, float: {float})");
+        bail!(
+            "unsupported audio format ({bits}-bit, float: {float}, signed: {signed_int},              big-endian: {big_endian})"
+        );
+    }
+    let sample_bytes = bits / 8;
+    let expected_frame_bytes = if planar {
+        sample_bytes
+    } else {
+        sample_bytes * asbd.mChannelsPerFrame.max(1)
+    };
+    if asbd.mBytesPerFrame != 0 && asbd.mBytesPerFrame != expected_frame_bytes {
+        bail!(
+            "unsupported audio stride ({} bytes/frame, expected {expected_frame_bytes})",
+            asbd.mBytesPerFrame
+        );
     }
 
     // Ask how big the buffer list is, then fill one that size (it has one
@@ -678,24 +716,20 @@ pub(crate) fn interleaved_f32(sample: &CMSampleBuffer, channels: u32) -> Result<
         if data.is_null() {
             continue;
         }
-        let read = |index: usize| -> f32 {
-            unsafe {
-                match (float, bits) {
-                    (true, _) => data.cast::<f32>().add(index).read_unaligned(),
-                    (false, 16) => data.cast::<i16>().add(index).read_unaligned() as f32 / 32768.0,
-                    _ => data.cast::<i32>().add(index).read_unaligned() as f32 / 2_147_483_648.0,
-                }
-            }
-        };
-        let available = bytes / (bits as usize / 8) / in_channels;
-        for c in 0..in_channels {
-            if channel + c >= out_channels {
-                break;
-            }
-            for frame in 0..frames.min(available) {
-                out[frame * out_channels + channel + c] = read(frame * in_channels + c);
-            }
-        }
+        // SAFETY: CoreMedia guarantees mData points to mDataByteSize valid
+        // bytes for the lifetime of _block.
+        let raw = unsafe { slice::from_raw_parts(data, bytes) };
+        decode_pcm_buffer(
+            raw,
+            &mut out,
+            frames,
+            in_channels,
+            out_channels,
+            channel,
+            float,
+            big_endian,
+            bits,
+        );
         channel += in_channels;
         if !planar {
             break;
@@ -708,6 +742,56 @@ pub(crate) fn interleaved_f32(sample: &CMSampleBuffer, channels: u32) -> Result<
         }
     }
     Ok(Some(out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_pcm_buffer(
+    raw: &[u8],
+    out: &mut [f32],
+    frames: usize,
+    in_channels: usize,
+    out_channels: usize,
+    channel_offset: usize,
+    float: bool,
+    big_endian: bool,
+    bits: u32,
+) {
+    let width = (bits / 8) as usize;
+    if width == 0 || in_channels == 0 {
+        return;
+    }
+    let available = raw.len() / width / in_channels;
+    let count = frames.min(available);
+    let read = |index: usize| -> f32 {
+        let start = index * width;
+        match (float, big_endian, bits) {
+            (true, false, 32) => f32::from_le_bytes(raw[start..start + 4].try_into().unwrap()),
+            (true, true, 32) => f32::from_be_bytes(raw[start..start + 4].try_into().unwrap()),
+            (false, false, 16) => {
+                i16::from_le_bytes(raw[start..start + 2].try_into().unwrap()) as f32 / 32768.0
+            }
+            (false, true, 16) => {
+                i16::from_be_bytes(raw[start..start + 2].try_into().unwrap()) as f32 / 32768.0
+            }
+            (false, false, 32) => {
+                i32::from_le_bytes(raw[start..start + 4].try_into().unwrap()) as f32
+                    / 2_147_483_648.0
+            }
+            (false, true, 32) => {
+                i32::from_be_bytes(raw[start..start + 4].try_into().unwrap()) as f32
+                    / 2_147_483_648.0
+            }
+            _ => 0.0,
+        }
+    };
+    for c in 0..in_channels {
+        if channel_offset + c >= out_channels {
+            break;
+        }
+        for frame in 0..count {
+            out[frame * out_channels + channel_offset + c] = read(frame * in_channels + c);
+        }
+    }
 }
 
 /// A running system or app audio capture. Dropping it stops it.
@@ -939,6 +1023,68 @@ fn capture_played_audio(
     ))
 }
 
+static DEFAULT_INPUT: parking_lot::Mutex<Option<(String, String)>> = parking_lot::Mutex::new(None);
+static DEFAULT_INPUT_WATCH: OnceLock<bool> = OnceLock::new();
+
+fn read_default_input() -> Option<(String, String)> {
+    let device = crate::output::property::<AudioObjectID>(
+        kAudioObjectSystemObject as AudioObjectID,
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+    )
+    .filter(|device| *device != 0)?;
+    let uid = crate::output::string_property(device, kAudioDevicePropertyDeviceUID)
+        .filter(|uid| !uid.is_empty() && !crate::tap::is_ours(uid))?;
+    let name = crate::output::device_name(device);
+    Some((uid, name))
+}
+
+unsafe extern "C-unwind" fn default_input_changed(
+    _object: AudioObjectID,
+    _count: u32,
+    _addresses: NonNull<AudioObjectPropertyAddress>,
+    _context: *mut c_void,
+) -> i32 {
+    let current = read_default_input();
+    *DEFAULT_INPUT.lock() = current;
+    0
+}
+
+/// The system's current default input device (`(uid, name)`), cached through
+/// a Core Audio listener on `kAudioHardwarePropertyDefaultInputDevice`.
+pub(crate) fn default_input() -> Option<(String, String)> {
+    let listening = *DEFAULT_INPUT_WATCH.get_or_init(|| {
+        let addr = crate::output::address(
+            kAudioHardwarePropertyDefaultInputDevice,
+            kAudioObjectPropertyScopeGlobal,
+        );
+        // SAFETY: `default_input_changed` touches only the static `DEFAULT_INPUT`
+        // mutex; `context` is null and never dereferenced.
+        let status = unsafe {
+            AudioObjectAddPropertyListener(
+                kAudioObjectSystemObject as AudioObjectID,
+                NonNull::from(&addr),
+                Some(default_input_changed),
+                ptr::null_mut(),
+            )
+        };
+        let listening = status == 0;
+        if !listening {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "microphone: couldn't watch system default input changes (Core Audio status {status})"
+            );
+        }
+        *DEFAULT_INPUT.lock() = read_default_input();
+        listening
+    });
+    if listening {
+        DEFAULT_INPUT.lock().clone()
+    } else {
+        read_default_input()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1017,5 +1163,48 @@ mod tests {
         assert!(check.default_mono(1));
         assert!(!check.default_mono(18));
         assert!(reasons.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn default_input_returns_non_empty_identity_when_present() {
+        if let Some((id, name)) = default_input() {
+            assert!(!id.is_empty());
+            assert!(!name.is_empty());
+        }
+    }
+
+    #[test]
+    fn decodes_big_and_little_endian_pcm_buffers() {
+        let expected = [0.25_f32, -0.5_f32, 0.123_456_79_f32, -0.358_94_f32];
+        // Big-endian f32 must decode back to the exact floats, not 1e36 garbage.
+        let be_f32: Vec<u8> = expected.iter().flat_map(|s| s.to_be_bytes()).collect();
+        let mut out = vec![0.0; 4];
+        decode_pcm_buffer(&be_f32, &mut out, 2, 2, 2, 0, true, true, 32);
+        assert_eq!(out, expected);
+
+        // Little-endian f32.
+        let le_f32: Vec<u8> = expected.iter().flat_map(|s| s.to_le_bytes()).collect();
+        out.fill(0.0);
+        decode_pcm_buffer(&le_f32, &mut out, 2, 2, 2, 0, true, false, 32);
+        assert_eq!(out, expected);
+
+        // Big-endian and little-endian i16.
+        let i16s = [16_384_i16, -16_384_i16];
+        let be_i16: Vec<u8> = i16s.iter().flat_map(|s| s.to_be_bytes()).collect();
+        let mut out2 = vec![0.0; 2];
+        decode_pcm_buffer(&be_i16, &mut out2, 1, 2, 2, 0, false, true, 16);
+        assert_eq!(out2, [0.5, -0.5]);
+
+        let le_i16: Vec<u8> = i16s.iter().flat_map(|s| s.to_le_bytes()).collect();
+        out2.fill(0.0);
+        decode_pcm_buffer(&le_i16, &mut out2, 1, 2, 2, 0, false, false, 16);
+        assert_eq!(out2, [0.5, -0.5]);
+
+        // Big-endian i32.
+        let i32s = [1_073_741_824_i32, -536_870_912_i32];
+        let be_i32: Vec<u8> = i32s.iter().flat_map(|s| s.to_be_bytes()).collect();
+        out2.fill(0.0);
+        decode_pcm_buffer(&be_i32, &mut out2, 1, 2, 2, 0, false, true, 32);
+        assert_eq!(out2, [0.5, -0.25]);
     }
 }

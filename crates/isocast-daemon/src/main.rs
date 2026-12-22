@@ -91,12 +91,14 @@ const MAX_REQUEST: usize = 16 << 20;
 
 use platform::{NativePlatform, native};
 
+mod agent;
 mod callers;
 mod canvases;
 mod data;
 mod debug;
 mod diagnostics;
 mod governor;
+mod history;
 mod hotkeys;
 #[cfg(windows)]
 mod isolated;
@@ -114,6 +116,7 @@ mod replay;
 mod roots;
 mod store;
 mod streams;
+mod templates;
 mod virtual_camera;
 mod websocket;
 mod whep;
@@ -288,8 +291,10 @@ fn main() -> ExitCode {
                 PARENT_OWNED.store(true, Ordering::SeqCst);
             }
             daemon.load_setup();
+            daemon.start_history();
             daemon.load_machine();
             daemon.recover_recordings();
+            daemon.recover_streams();
             #[cfg(windows)]
             if _workspace_owner.is_none() {
                 isolated::sweep(&daemon);
@@ -601,15 +606,21 @@ fn handle(
         let response = match request {
             Ok(Request {
                 id,
+                by,
                 method: Method::HotkeysInput(params),
                 ..
             }) => {
-                let owner = focused
-                    .get_or_insert_with(|| daemon.focused_connection())
-                    .id;
-                match daemon.hotkeys_input(params, owner) {
-                    Ok(value) => Response::ok(id, value),
-                    Err(error) => Response::err(Some(id), error),
+                if let Err(error) = history::check_labels(by.as_deref(), None) {
+                    Response::err(Some(id), error)
+                } else {
+                    let _request_by = callers::enter_request_by(by);
+                    let owner = focused
+                        .get_or_insert_with(|| daemon.focused_connection())
+                        .id;
+                    match daemon.hotkeys_input(params, owner) {
+                        Ok(value) => Response::ok(id, value),
+                        Err(error) => Response::err(Some(id), error),
+                    }
                 }
             }
             Ok(Request {
@@ -962,6 +973,12 @@ fn watch(
             });
             writeln!(writer, "{}", serde_json::to_string(&warning)?)?;
         }
+        for cut in daemon.interrupted_streams.lock().iter() {
+            let warning = Notification::event(Event::Warning {
+                message: cut.message.clone(),
+            });
+            writeln!(writer, "{}", serde_json::to_string(&warning)?)?;
+        }
     }
     let mut heartbeat = std::time::Instant::now();
     loop {
@@ -1047,6 +1064,10 @@ struct Daemon {
     interrupted: Mutex<Vec<isocast_protocol::manifest::InterruptedRecording>>,
     /// Manifests startup recovery marked that no `start` has mentioned yet.
     interrupted_unnoted: Mutex<Vec<PathBuf>>,
+    /// Streams that were live when the previous daemon exited abnormally.
+    interrupted_streams: Mutex<Vec<isocast_protocol::stream::InterruptedStream>>,
+    /// State file tracking currently live destinations (removed on clean stop).
+    live_streams: Mutex<streams::LiveStreamsTracker>,
     /// Critical (`isocast_engine::critical`): a panic that cuts a change
     /// short finalizes recordings through the emergency stop.
     state: Critical<State>,
@@ -1060,8 +1081,9 @@ struct Daemon {
     saved: Mutex<HashMap<PathBuf, u64>>,
     /// The newest live change not yet saved (revision, setup, files), for
     /// the saver thread; signalled when it changes.
-    live_save: Mutex<Option<(u64, Setup, store::Target)>>,
+    live_save: Mutex<Option<(u64, Arc<Setup>, store::Target)>>,
     live_saved: Condvar,
+    history: history::History,
     /// Connections watching events.
     watchers: Mutex<Vec<Watcher>>,
     /// isocastd's processor use, for `status`.
@@ -1100,6 +1122,15 @@ struct Daemon {
     /// reference was said this run (#128): said once; above it, or with
     /// unqualified outputs, it is said every take.
     software_reference_warned: AtomicBool,
+    /// Short-lived cache of `overview_devices` (invalidated immediately on
+    /// `DeviceChanged` or `request_permissions`).
+    overview_devices_cache: Mutex<
+        Option<(
+            std::time::Instant,
+            isocast_protocol::devices::Devices,
+            Option<PermissionsReport>,
+        )>,
+    >,
 }
 
 /// isocastd's processor use, as `status` reports it: the share of all the
@@ -1164,6 +1195,10 @@ struct State {
     /// start, or was stopped before it started); cleared when one ends
     /// with a report.
     last_error: Option<String>,
+    /// RFC 3339 timestamp when the most recent session finished (or failed).
+    last_finished_at: Option<String>,
+    /// Session token of the most recent finished session.
+    last_session: Option<String>,
     /// The id the next session gets, and the id of the last that ended.
     next_session: u64,
     ended_session: u64,
@@ -1201,6 +1236,10 @@ struct State {
 }
 
 impl State {
+    fn on_air(&self) -> bool {
+        self.session.is_some() || self.streaming() || self.streams_starting > 0
+    }
+
     /// The same demand that prevents idle graph teardown must prevent a GPU
     /// freeze. Include outputs between reserving a start and going live.
     fn live_gpu_client(&self) -> Option<&'static str> {
@@ -1411,6 +1450,11 @@ struct Session {
 trait LiveEngine: Send + Sync {
     fn update(&self, setup: &Setup, revision: u64) -> Result<(), String>;
     fn info(&self) -> EngineInfo;
+    fn levels(&self) -> Vec<isocast_protocol::api::AudioLevel>;
+    fn silent_sources(&self) -> std::collections::HashSet<String>;
+    fn reconcile_gen(&self) -> u64;
+    fn wait_sources(&self, ids: &[String], min_gen: u64, timeout: Duration) -> bool;
+    fn wait_levels(&self, timeout: Duration);
     fn program_failure(&self) -> Option<String>;
     fn canvas_stopped(&self, canvas: CanvasId) -> Option<String>;
     fn control(&self) -> Arc<SessionControl>;
@@ -1471,6 +1515,24 @@ trait LiveEngine: Send + Sync {
         key: String,
         on_change: OnChange,
     ) -> Result<Stream>;
+    /// Stream `canvas`'s program, retrying an initial network failure while
+    /// `peer_active` reports another destination live or connecting.
+    fn stream_canvas_with_peers(
+        &self,
+        canvas: CanvasId,
+        id: &str,
+        settings: StreamSettings,
+        key: String,
+        on_change: OnChange,
+        peer_active: Option<isocast_engine::stream::PeerActive>,
+    ) -> Result<Stream> {
+        let _ = peer_active;
+        if canvas.is_main() {
+            self.stream(id, settings, key, on_change)
+        } else {
+            self.stream_canvas(canvas, id, settings, key, on_change)
+        }
+    }
     /// Put `scene` on air on `canvas` (not the main one, which switches
     /// through `control`): where it sits on the recording's timeline, if
     /// one records.
@@ -1513,6 +1575,26 @@ impl<P: Platform<SharedSurface = Surface>> LiveEngine for LiveEngineOf<P> {
 
     fn info(&self) -> EngineInfo {
         LiveEngineOf::info(self)
+    }
+
+    fn levels(&self) -> Vec<isocast_protocol::api::AudioLevel> {
+        LiveEngineOf::levels(self)
+    }
+
+    fn silent_sources(&self) -> std::collections::HashSet<String> {
+        LiveEngineOf::silent_sources(self)
+    }
+
+    fn reconcile_gen(&self) -> u64 {
+        LiveEngineOf::reconcile_gen(self)
+    }
+
+    fn wait_sources(&self, ids: &[String], min_gen: u64, timeout: Duration) -> bool {
+        LiveEngineOf::wait_sources(self, ids, min_gen, timeout)
+    }
+
+    fn wait_levels(&self, timeout: Duration) {
+        LiveEngineOf::wait_levels(self, timeout)
     }
 
     fn program_failure(&self) -> Option<String> {
@@ -1611,6 +1693,26 @@ impl<P: Platform<SharedSurface = Surface>> LiveEngine for LiveEngineOf<P> {
         on_change: OnChange,
     ) -> Result<Stream> {
         LiveEngineOf::stream_canvas(self, canvas, id, settings, key, on_change)
+    }
+
+    fn stream_canvas_with_peers(
+        &self,
+        canvas: CanvasId,
+        id: &str,
+        settings: StreamSettings,
+        key: String,
+        on_change: OnChange,
+        peer_active: Option<isocast_engine::stream::PeerActive>,
+    ) -> Result<Stream> {
+        LiveEngineOf::stream_canvas_with_peers(
+            self,
+            canvas,
+            id,
+            settings,
+            key,
+            on_change,
+            peer_active,
+        )
     }
 
     fn switch_canvas_scene(
@@ -1757,9 +1859,27 @@ impl Daemon {
                 );
             }
         }
-        let _ = self.stream_stop(Default::default());
+        let canvases: Vec<CanvasId> = {
+            let state = self.state.read();
+            let mut canvases = Vec::new();
+            for (slot, output) in &state.streams {
+                let (canvas, _) = streams::slot_canvas(slot);
+                if output.is_active() && !canvases.contains(&canvas) {
+                    canvases.push(canvas);
+                }
+            }
+            canvases
+        };
+        for canvas in canvases {
+            let _ = self.stream_stop(isocast_protocol::api::StreamStartParams {
+                only: Vec::new(),
+                canvas,
+            });
+        }
+        self.clear_all_live_streams();
         self.stop_engine();
         self.flush_live_save();
+        self.history.stop();
         self.data.flush();
         // After the recording's end went out: OBS clients hear ExitStarted
         // and a close, not a dropped socket.
@@ -1836,6 +1956,10 @@ impl Daemon {
 
     fn call(self: &Arc<Self>, mut request: Request) -> Response {
         let id = request.id;
+        if let Err(error) = history::check_labels(request.by.as_deref(), None) {
+            return Response::err(Some(id), error);
+        }
+        let _request_by = callers::enter_request_by(request.by.take());
         // A network caller's paths must be inside the folder roots, and are
         // used in the form checked (decisions 25, 26); local callers pass
         // at once.
@@ -1891,6 +2015,7 @@ impl Daemon {
             Method::MachineCalibrate => self.machine_calibrate().and_then(to_json),
             Method::MachineCancel => self.machine_cancel().and_then(to_json),
             Method::Status => to_json(self.status()),
+            Method::Overview => to_json(self.overview()),
             Method::Hello => {
                 let mut hello = callers::hello();
                 hello.engine_id = self.remote.status().identity.map(|identity| identity.id);
@@ -1914,13 +2039,51 @@ impl Daemon {
             Method::ScreenPick(params) => self.screen_pick(params).and_then(to_json),
             Method::Get(params) => self.get(params.unwrap_or_default()).and_then(to_json),
             Method::Plan(change) => {
+                let is_patch = matches!(&*change, Change::Patch(_));
+                let (need_cams, need_mics) = {
+                    let state = self.state.read();
+                    let planned = plan_with_identities(
+                        &state,
+                        (*change).clone(),
+                        &self.plugins,
+                        None,
+                        None,
+                    );
+                    match planned {
+                        Ok(planned) => planned
+                            .setup
+                            .as_ref()
+                            .map_or((false, false), |new| {
+                                needs_device_identities(state.setup.as_ref(), new, is_patch)
+                            }),
+                        Err(_) => (false, false),
+                    }
+                };
+                let identities = if need_cams || need_mics {
+                    fetch_device_identities(need_cams, need_mics)
+                } else {
+                    PrefetchedIdentities::default()
+                };
                 let state = self.state.read();
                 let old = state.setup.clone();
                 let mut check_shader =
                     |field: &str, path: &str| self.check_shader_file(field, path, old.as_ref());
-                plan(&state, *change, &self.plugins, Some(&mut check_shader)).and_then(to_json)
+                plan_with_identities(
+                    &state,
+                    *change,
+                    &self.plugins,
+                    Some(&mut check_shader),
+                    Some(&identities),
+                )
+                .and_then(to_json)
             }
             Method::Apply(params) => self.apply(*params).and_then(to_json),
+            Method::ApplyChecked(params) => self.apply_checked(*params).and_then(to_json),
+            Method::HistoryList(params) => self.history_list(params.unwrap_or_default()).and_then(to_json),
+            Method::HistoryDiff(params) => self.history_diff(params).and_then(to_json),
+            Method::HistoryRestore(params) => self.history_restore(params).and_then(to_json),
+            Method::HistoryCheckpoint(params) => self.history_checkpoint(params).and_then(to_json),
+            Method::HistoryUndo(params) => self.history_undo(params.unwrap_or_default()).and_then(to_json),
             Method::Split => self
                 .split_take()
                 .map(|split| Started {
@@ -1946,9 +2109,11 @@ impl Daemon {
             Method::Engine { running } => self.hold_engine(running).and_then(to_json),
             Method::Permissions => permissions().map_err(failed).and_then(to_json),
             Method::RequestPermissions(params) => {
-                request_permissions(params.and_then(|p| p.permission))
+                let res = request_permissions(params.and_then(|p| p.permission))
                     .map_err(failed)
-                    .and_then(to_json)
+                    .and_then(to_json);
+                *self.overview_devices_cache.lock() = None;
+                res
             }
             Method::OpenPermissionSettings { permission } => open_permission_settings(permission)
                 .map(|url| isocast_protocol::api::Opened { url })
@@ -1959,6 +2124,8 @@ impl Daemon {
             Method::SpeedTest(params) => self.speed_test(*params).and_then(to_json),
             Method::Optimize(params) => self.optimize(*params).and_then(to_json),
             Method::InitSetup(params) => self.init_setup(*params).and_then(to_json),
+            Method::TemplateList => to_json(isocast_protocol::template::templates()),
+            Method::TemplateApply(params) => self.template_apply(*params).and_then(to_json),
             Method::Doctor(params) => check_folder(params.folder.as_deref()).and_then(|()| {
                 #[cfg(target_os = "linux")]
                 let live = params.setup.is_none();
@@ -1988,6 +2155,14 @@ impl Daemon {
                         }
                     }
                 }
+                if let Some(detail) = self.history.error() {
+                    report.checks.push(isocast_protocol::api::Check {
+                        name: "setup history".into(),
+                        status: isocast_protocol::api::CheckStatus::Warning,
+                        detail,
+                        fix: Some("Check free space and write access to the history folder. Isocast retries automatically.".into()),
+                    });
+                }
                 if let Some(check) = self.state.read().video_recovery_check() {
                     report.checks.push(check);
                 }
@@ -2001,15 +2176,85 @@ impl Daemon {
                         });
                     }
                 }
-                if let Some(setup) = setup
-                    && let Ok(estimate) = self.estimate_capacity(CapacityParams {
+                if let Some(setup) = setup {
+                    // Align `doctor` with `overview` and `stream_start` on
+                    // "ready to go live?": surface template placeholders and
+                    // enabled stream destinations missing a stream key.
+                    let is_mcp = agent::caller_is_mcp();
+                    let perms = permissions().ok().map(|p| p.permissions);
+                    let devs = native().overview_devices().ok();
+                    for source in &setup.sources {
+                        if let SourceKind::Color(color) = &source.kind
+                            && let Some(role) = color.placeholder_for
+                        {
+                            report.checks.push(isocast_protocol::api::Check {
+                                name: format!("placeholder: {}", source.id),
+                                status: isocast_protocol::api::CheckStatus::Warning,
+                                detail: format!(
+                                    "sources.{} is a placeholder: viewers will see grey (replace with a real {})",
+                                    source.id,
+                                    role.label()
+                                ),
+                                fix: Some(agent::placeholder_fix(
+                                    &source.id,
+                                    role,
+                                    devs.as_ref(),
+                                    perms.as_ref(),
+                                    is_mcp,
+                                )),
+                            });
+                        }
+                    }
+                    let stream_statuses = {
+                        let state = self.state.read();
+                        streams::stream_statuses_for_setup(&state, &setup)
+                    };
+                    for dest in &stream_statuses {
+                        let label = if dest.canvas.is_main() {
+                            format!("stream key: {}", dest.id)
+                        } else {
+                            format!("stream key: {}.{}", dest.canvas, dest.id)
+                        };
+                        if dest.enabled && !dest.key_set {
+                            let fix = if is_mcp {
+                                format!(
+                                    "call {{\"method\":\"stream_key_set\",\"params\":{{\"destination\":{:?},\"key\":\"<key>\"}}}} (a person must provide the key from {}'s dashboard)",
+                                    dest.id,
+                                    dest.service.id()
+                                )
+                            } else {
+                                format!(
+                                    "store a stream key with `isocast stream key set` (or stream_key_set) for destination {:?}",
+                                    dest.id
+                                )
+                            };
+                            report.checks.push(isocast_protocol::api::Check {
+                                name: label,
+                                status: isocast_protocol::api::CheckStatus::Problem,
+                                detail: format!(
+                                    "stream destination {:?} ({}) has no stream key set",
+                                    dest.id,
+                                    dest.service.id()
+                                ),
+                                fix: Some(fix),
+                            });
+                        } else if let Some(problem) = &dest.key_problem {
+                            report.checks.push(isocast_protocol::api::Check {
+                                name: label,
+                                status: isocast_protocol::api::CheckStatus::Problem,
+                                detail: format!("stream destination {:?}: {problem}", dest.id),
+                                fix: Some("check Keychain access and re-save the stream key".into()),
+                            });
+                        }
+                    }
+                    if let Ok(estimate) = self.estimate_capacity(CapacityParams {
                         setup: Some(setup),
                         ..Default::default()
-                    })
-                {
-                    report
-                        .checks
-                        .extend(isocast_engine::estimate::check(&estimate));
+                    }) {
+                        report
+                            .checks
+                            .extend(isocast_engine::estimate::check(&estimate));
+                    }
                 }
                 report.checks.extend(self.plugins.doctor_check());
                 to_json(report)
@@ -2173,6 +2418,9 @@ impl Daemon {
     }
 
     fn publish(&self, event: Event) {
+        if matches!(event, Event::DeviceChanged { .. }) {
+            *self.overview_devices_cache.lock() = None;
+        }
         if matches!(event, Event::SetupChanged { .. }) {
             self.refresh_hotkeys();
             // `recording.folder` may name a new recordings folder.
@@ -2283,7 +2531,10 @@ impl Daemon {
             setup: state.setup.clone(),
             resolved: None,
             canvas: CanvasId::Main,
-            setup_file: Some(state.file.info()),
+            setup_file: Some(isocast_protocol::api::SetupFile {
+                history_error: self.history.error(),
+                ..state.file.info()
+            }),
             collection,
             profile,
         };
@@ -2403,31 +2654,58 @@ impl Daemon {
     }
 
     fn apply(&self, params: ApplyParams) -> Result<Applied, RpcError> {
-        // A network caller's change is checked first, outside the lock
-        // (it may look a browser source's host up): developer settings,
-        // files, URLs and folders (decision 25). The change is then made
-        // only if the setup is still the one checked.
-        let checked = if callers::current().is_local() {
-            None
-        } else {
-            let (revision, old, planned) = {
-                let state = self.state.read();
-                // Skip shader disk reads until `check_setup` approves all paths
-                // (including symlinks) against the allowed folder roots.
-                let planned = plan(&state, params.change.clone(), &self.plugins, None)?;
-                (state.revision, state.setup.clone(), planned)
+        self.apply_inner(params, None).map(|(applied, _)| applied)
+    }
+
+    fn apply_inner(
+        &self,
+        mut params: ApplyParams,
+        mut restore: Option<history::Restore>,
+    ) -> Result<(Applied, Option<Arc<Setup>>), RpcError> {
+        history::check_labels(params.by.as_deref(), params.message.as_deref())?;
+        // Check a network caller's paths/hosts (decision 25) and list any
+        // newly needed camera/microphone identities outside the state lock so
+        // slow device discovery (e.g. a stalled PipeWire) never blocks scene
+        // switches. The change is then made only if the revision didn't move.
+        let is_local = callers::current().is_local();
+        let is_patch = matches!(&params.change, Change::Patch(_));
+        let (pre_revision, old, planned) = {
+            let state = self.state.read();
+            let planned = if !is_local || params.revision == state.revision {
+                // Skip shader disk reads and device listing while holding the lock.
+                Some(plan_with_identities(
+                    &state,
+                    params.change.clone(),
+                    &self.plugins,
+                    None,
+                    None,
+                )?)
+            } else {
+                None
             };
-            if let Some(new) = &planned.setup {
-                self.check_setup(new, old.as_ref())?;
-                // Pre-warm the bounded WGSL validation cache outside `state.lock()`
-                // so the locked `plan` below hits the cache instead of running
-                // `naga` synchronously while holding the state lock.
-                let mut check_shader =
-                    |field: &str, path: &str| self.check_shader_file(field, path, old.as_ref());
-                let _ = isocast_engine::shader::validate_setup_shaders_with(new, &mut check_shader);
-            }
-            Some(revision)
+            (state.revision, state.setup.clone(), planned)
         };
+        if !is_local && let Some(new) = planned.as_ref().and_then(|p| p.setup.as_ref()) {
+            self.check_setup(new, old.as_ref())?;
+            // Pre-warm the bounded WGSL validation cache outside `state.lock()`
+            // so the locked `plan` below hits the cache instead of running
+            // `naga` synchronously while holding the state lock.
+            let mut check_shader =
+                |field: &str, path: &str| self.check_shader_file(field, path, old.as_ref());
+            let _ = isocast_engine::shader::validate_setup_shaders_with(new, &mut check_shader);
+        }
+        let (need_cams, need_mics) = planned
+            .as_ref()
+            .and_then(|p| p.setup.as_ref())
+            .map_or((false, false), |new| {
+                needs_device_identities(old.as_ref(), new, is_patch)
+            });
+        let identities = if need_cams || need_mics {
+            fetch_device_identities(need_cams, need_mics)
+        } else {
+            PrefetchedIdentities::default()
+        };
+        let checked = (!is_local || need_cams || need_mics).then_some(pre_revision);
         let mut state = self.state.lock();
         if checked.is_some_and(|revision| revision != state.revision) {
             return Err(RpcError {
@@ -2439,14 +2717,18 @@ impl Daemon {
                 ),
             });
         }
+        if let Some(restore) = &mut restore {
+            restore.protect_mutes(&state, &mut params.change);
+        }
         let old_for_shaders = state.setup.clone();
         let mut check_shader =
             |field: &str, path: &str| self.check_shader_file(field, path, old_for_shaders.as_ref());
-        let mut plan = plan(
+        let mut plan = plan_with_identities(
             &state,
             params.change,
             &self.plugins,
             Some(&mut check_shader),
+            Some(&identities),
         )?;
         if params.revision != state.revision {
             return Err(RpcError {
@@ -2471,14 +2753,47 @@ impl Daemon {
                 ),
             });
         }
-        // Nothing changes: no new revision, so other clients' plans stay
-        // valid, and nothing to save or announce.
+        let dry_run = restore.as_ref().is_some_and(|r| r.dry_run);
+        let protected = restore.as_ref().is_some_and(|r| !r.kept_muted.is_empty());
+        if let Some(restore) = &restore {
+            plan.notes.extend(restore.kept_muted.iter().cloned());
+        }
+        let edit = history::Edit {
+            by: params.by,
+            message: params.message,
+            live: params.live,
+            restore,
+        };
+        // A mute may be the only difference. Record the protection and
+        // advance the undo cursor without touching the engine or revision.
         if plan.changes.is_empty() {
-            return Ok(Applied {
-                revision: state.revision,
-                changes: Vec::new(),
-                notes: plan.notes,
-            });
+            let revision = state.revision;
+            let receipt = if protected && !dry_run {
+                state.setup.as_ref().and_then(|s| {
+                    self.history
+                        .changed(&state, Arc::new(s.clone()), edit, &mut plan.notes)
+                })
+            } else {
+                None
+            };
+            drop(state);
+            let version = self.history.finish(receipt, &mut plan.notes);
+            if let Some(id) = &version {
+                self.send_event(Event::SetupChanged {
+                    revision,
+                    by: callers::by(),
+                    version: Some(id.clone()),
+                });
+            }
+            return Ok((
+                Applied {
+                    version,
+                    revision,
+                    changes: Vec::new(),
+                    notes: plan.notes,
+                },
+                None,
+            ));
         }
         // A plugin may only move `recording.folder` to a recordings folder
         // there is already, nor plant a hotkey that records elsewhere
@@ -2509,6 +2824,20 @@ impl Daemon {
         {
             roots::normalize_browser_urls(setup);
         }
+        if dry_run {
+            if let Some(error) = self.history.error() {
+                plan.notes.push(error);
+            }
+            return Ok((
+                Applied {
+                    version: None,
+                    revision: state.revision,
+                    changes: plan.changes,
+                    notes: plan.notes,
+                },
+                plan.setup.map(Arc::new),
+            ));
+        }
         // A network caller moving a destination clears its key before
         // anything else changes; refused (engine untouched) if it can't.
         let cleared = self.clear_moved_keys(state.setup.as_ref(), plan.setup.as_ref())?;
@@ -2537,15 +2866,29 @@ impl Daemon {
         // a while, and status, switches and frames shouldn't wait for it.
         let (prepared, target) = state.file.prepare();
         notes.extend(prepared);
-        let to_save = match (&state.setup, target) {
-            (Some(setup), Some(target)) => Some((setup.clone(), target)),
-            _ => None,
-        };
+        // Queue in revision order, even when another apply wins the race
+        // to save the live files. Both writers share this immutable copy.
+        let setup = state.setup.as_ref().map(|s| Arc::new(s.clone()));
+        let receipt = setup.as_ref().and_then(|setup| {
+            self.history
+                .changed(&state, setup.clone(), edit, &mut notes)
+        });
+        let mut to_save = setup.clone().zip(target);
+        let deferred = params.live && to_save.is_some();
+        if deferred && let Some((setup, target)) = to_save.take() {
+            *self.live_save.lock() = Some((state.revision, setup, target));
+            self.live_saved.notify_all();
+        }
+        let mut on_air = None;
         if !state
             .scene_ids()
             .contains(&state.scene.clone().unwrap_or_default())
         {
+            let replacing = state.scene.is_some();
             state.scene = state.scene_ids().into_iter().next();
+            if replacing {
+                on_air = state.scene.clone();
+            }
             if let (Some(control), Some(scene)) = (state.control(), &state.scene) {
                 let _ = control.switch_scene(now(), scene.clone(), Transition::default());
             }
@@ -2566,38 +2909,44 @@ impl Daemon {
         if removes_window {
             self.forget_unused_windows();
         }
+        if !deferred && let Some((setup, target)) = to_save {
+            notes.extend(self.save(revision, &setup, &target));
+        }
+        let version = self.history.finish(receipt, &mut notes);
         self.publish(Event::SetupChanged {
+            version: version.clone(),
             revision,
             by: callers::by(),
         });
         for message in cleared {
             self.publish(Event::Warning { message });
         }
+        if let Some(scene) = on_air {
+            self.publish(Event::SceneChanged {
+                scene,
+                take: None,
+                time_seconds: None,
+                transition: None,
+            });
+        }
         for event in vertical_events {
             self.publish(event);
         }
-        if let Some((setup, target)) = to_save {
-            if params.live {
-                // Saved by the saver thread once the gesture pauses.
-                *self.live_save.lock() = Some((revision, setup, target));
-                self.live_saved.notify_all();
-                return Ok(Applied {
-                    revision,
-                    changes: plan.changes,
-                    notes,
-                });
+        if !deferred {
+            if let Some(message) = self.state.lock().file.info().save_error {
+                self.publish(Event::Warning { message });
             }
-            notes.extend(self.save(revision, &setup, &target));
+            self.follow_collection();
         }
-        if let Some(message) = self.state.lock().file.info().save_error {
-            self.publish(Event::Warning { message });
-        }
-        self.follow_collection();
-        Ok(Applied {
-            revision,
-            changes: plan.changes,
-            notes,
-        })
+        Ok((
+            Applied {
+                version,
+                revision,
+                changes: plan.changes,
+                notes,
+            },
+            setup,
+        ))
     }
 
     /// Write `setup` (at `revision`) to the collection and profile files of
@@ -2690,6 +3039,8 @@ impl Daemon {
         }
         let revision = self.state.lock().revision;
         let mut applied = self.apply(ApplyParams {
+            message: Some("Initialized setup".into()),
+            by: None,
             revision,
             change: Change::Setup(Box::new(made.setup.clone())),
             live: false,
@@ -2742,7 +3093,15 @@ impl Daemon {
         let gate = self.starting.read_recursive();
         self.cancel_calibration("Calibration deferred for tune")?;
         let mut state = self.state.lock();
-        if state.session.is_some() || state.tuning || state.camera.active() {
+        if state.session.is_some() || state.streaming() {
+            return Err(RpcError {
+                code: RpcError::WRONG_STATE,
+                message: "not while recording or streaming: the benchmark would compete for the \
+                          encoders; stop first"
+                    .into(),
+            });
+        }
+        if state.tuning || state.camera.active() {
             return Err(RpcError {
                 code: RpcError::WRONG_STATE,
                 message: "not while recording, tuning or using the virtual camera: the benchmark would compete for the \
@@ -2825,6 +3184,7 @@ impl Daemon {
                     width,
                     height,
                     png_base64: base64::engine::general_purpose::STANDARD.encode(png),
+                    notes: Vec::new(),
                 })
             }
             (None, scene) => {
@@ -2848,12 +3208,14 @@ impl Daemon {
                         &self.data.store,
                     )
                     .map_err(failed)?;
+                    let notes = self.on_air_omission_notes(&setup, on_air.as_deref());
                     return Ok(Snapshot {
                         source: None,
                         scene: on_air,
                         width,
                         height,
                         png_base64: base64::engine::general_purpose::STANDARD.encode(png),
+                        notes,
                     });
                 }
                 let id = match (scene, params.preview) {
@@ -2884,15 +3246,11 @@ impl Daemon {
                 let sources: Vec<String> = (shown.iter().chain(&masks))
                     .map(|id| id.to_string())
                     .collect();
-                check_cameras(&setup, &sources, control.as_deref())?;
-                let (png, width, height) = scene_png(
-                    &setup,
-                    &id,
-                    &sources,
-                    control.as_deref(),
-                    params.width,
-                    &self.data.store,
-                )
+                let (gathered, notes) =
+                    self.gather_scene_frames_with_notes(&setup, &sources, control.as_deref());
+                let (png, width, height) = with_graphics(|graphics| {
+                    graphics.scene_png(&setup, found, &gathered, params.width, &self.data.store)
+                })
                 .map_err(failed)?;
                 Ok(Snapshot {
                     source: None,
@@ -2900,6 +3258,7 @@ impl Daemon {
                     width,
                     height,
                     png_base64: base64::engine::general_purpose::STANDARD.encode(png),
+                    notes,
                 })
             }
         }
@@ -3534,7 +3893,10 @@ impl Daemon {
             last: state.last.clone(),
             last_error: state.last_error.clone(),
             engine: info,
-            setup_file: Some(state.file.info()),
+            setup_file: Some(isocast_protocol::api::SetupFile {
+                history_error: self.history.error(),
+                ..state.file.info()
+            }),
             collection,
             profile,
             stream: stream_status(&state),
@@ -3555,6 +3917,7 @@ impl Daemon {
                 health
             }),
             interrupted: self.interrupted.lock().clone(),
+            interrupted_streams: self.interrupted_streams.lock().clone(),
             virtual_camera: Some(state.camera.status_for(state.setup.as_ref())),
             replay: Some(state.replay.status_for(state.setup.as_ref())),
             recording_free_bytes: None,
@@ -3823,6 +4186,8 @@ impl Daemon {
                 (state.revision, replaced.map(|live| live.name.clone()))
             };
             let applied = self.apply(ApplyParams {
+                message: None,
+                by: None,
                 revision,
                 change: Change::Setup(Box::new(setup)),
                 live: false,
@@ -4111,6 +4476,42 @@ impl Daemon {
                         message: message.clone(),
                     });
                     notes.push(message);
+                }
+                // Tell callers how to wait for completion, and mark any planned
+                // output path that has not been written to disk yet.
+                if let Some(secs) = params.seconds {
+                    if agent::caller_is_mcp() {
+                        notes.push(format!(
+                            "Timed recording ({secs:.1} s): wait for it to finish with run \
+                             `await isocast.wait({{event:\"stopped\"}})` (the stopped event or \
+                             `status.last` has the final files, dropped frames, and errors); \
+                             only call `stop` to cancel early."
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "Timed recording ({secs:.1} s): wait for the `stopped` event (or \
+                             check `status.last` once idle) for the final report; only call \
+                             `stop` to cancel early."
+                        ));
+                    }
+                } else if agent::caller_is_mcp() {
+                    notes.push(
+                        "Recording in progress: call `stop` when finished, or wait on the \
+                         `stopped` event."
+                            .into(),
+                    );
+                }
+                let not_yet_on_disk: Vec<String> = files
+                    .iter()
+                    .filter(|p| !p.exists())
+                    .map(|p| p.display().to_string())
+                    .collect();
+                if !not_yet_on_disk.is_empty() {
+                    notes.push(format!(
+                        "Planned (not written yet; finalized when frames arrive and the recording \
+                         stops): {}",
+                        not_yet_on_disk.join(", ")
+                    ));
                 }
                 Ok(Started {
                     files,
@@ -4816,10 +5217,20 @@ impl Daemon {
             *outcome.lock() = Some(ended.clone());
             finished.notify_all();
         }
+        let finished_token = state
+            .session
+            .as_ref()
+            .filter(|s| s.id == id)
+            .map(|s| s.token.clone());
         if state.session.as_ref().is_some_and(|s| s.id == id) {
             state.session = None;
         }
         state.ended_session = state.ended_session.max(id);
+        state.last_finished_at =
+            Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        if finished_token.is_some() {
+            state.last_session = finished_token;
+        }
         match ended {
             Ok(report) => {
                 state.last = Some(report);
@@ -4887,14 +5298,69 @@ fn already_recording(session: &Session, asked: &StartParams) -> Result<Started, 
 
 /// The running session, if it is `only` (any, without it): `stop` and
 /// `request_stop` with a session id never end another (decision 17).
+fn last_recording_summary(state: &State) -> Option<String> {
+    let at = state
+        .last_finished_at
+        .as_deref()
+        .map(|ts| format!(" at {ts}"))
+        .unwrap_or_default();
+    if let Some(error) = &state.last_error {
+        return Some(format!("last recording failed{at}: {error}"));
+    }
+    let report = state.last.as_ref()?;
+    let files: Vec<String> = report
+        .files
+        .iter()
+        .map(|f| {
+            let name = f
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| f.path.display().to_string());
+            format!("{name} ({} frames, {} dropped)", f.frames, f.dropped_frames)
+        })
+        .collect();
+    let files_part = if files.is_empty() {
+        "0 files".into()
+    } else {
+        format!(
+            "{} file{}: {}",
+            files.len(),
+            if files.len() == 1 { "" } else { "s" },
+            files.join(", ")
+        )
+    };
+    let errs_part = if report.errors.is_empty() {
+        "errors: none".into()
+    } else {
+        format!("errors: {}", report.errors.join("; "))
+    };
+    let warns_part = if report.warnings.is_empty() {
+        String::new()
+    } else {
+        format!("; warnings: {}", report.warnings.join("; "))
+    };
+    Some(format!(
+        "last recording finished{at} ({:.1} s in {}, {files_part}; {errs_part}{warns_part})",
+        report.duration_seconds,
+        report.folder.display()
+    ))
+}
+
 fn running_session<'a>(state: &'a State, only: Option<&str>) -> Result<&'a Session, RpcError> {
     let Some(session) = &state.session else {
+        let base = match only {
+            Some(only) => format!("not recording; session {only:?} has ended"),
+            None => "not recording".into(),
+        };
+        let message = match last_recording_summary(state) {
+            Some(summary) => format!("{base}; {summary}"),
+            None => base,
+        };
         return Err(RpcError {
             code: RpcError::WRONG_STATE,
-            message: match only {
-                Some(only) => format!("not recording; session {only:?} has ended"),
-                None => "not recording".into(),
-            },
+            message,
         });
     };
     if let Some(only) = only
@@ -5458,6 +5924,16 @@ fn plan(
     plugins: &plugins::Registry,
     shader_guard: Option<ShaderFileGuard<'_>>,
 ) -> Result<Plan, RpcError> {
+    plan_with_identities(state, change, plugins, shader_guard, None)
+}
+
+fn plan_with_identities(
+    state: &State,
+    change: Change,
+    plugins: &plugins::Registry,
+    shader_guard: Option<ShaderFileGuard<'_>>,
+    identities: Option<&PrefetchedIdentities>,
+) -> Result<Plan, RpcError> {
     let new_items = matches!(&change, Change::Patch(_));
     let mut notes: Vec<String> = Vec::new();
     let current = match &state.setup {
@@ -5508,6 +5984,26 @@ fn plan(
                     previous, &mut setup, &sizes, new_items,
                 );
                 changes = diff(&current, &to_json(&setup)?);
+            } else if new_items {
+                isocast_engine::layout::default_new_text_fits(&mut setup);
+                changes = diff(&current, &to_json(&setup)?);
+            }
+            if remember_device_identities_with(
+                state.setup.as_ref(),
+                &mut setup,
+                new_items,
+                || {
+                    identities
+                        .and_then(|d| d.cameras.clone())
+                        .unwrap_or_default()
+                },
+                || {
+                    identities
+                        .and_then(|d| d.microphones.clone())
+                        .unwrap_or_default()
+                },
+            ) {
+                changes = diff(&current, &to_json(&setup)?);
             }
             if setup.hotkeys.is_absent()
                 && let Some(current) = &state.setup
@@ -5554,7 +6050,8 @@ fn plan(
                     changes = diff(&current, &to_json(&setup)?);
                 }
             }
-            let mut problems = setup.validate();
+            let mut problems = setup.validate_apply(state.setup.as_ref());
+            canvases::check_scene_removal(state, &setup, &mut problems, &mut notes);
             if let Some(message) = relative_folder(&setup.recording.folder) {
                 problems.push(Issue {
                     path: "recording.folder".into(),
@@ -5623,6 +6120,7 @@ fn plan(
                 isocast_protocol::hotkeys::describe(&issues)
             ));
         }
+        streams::vod_notes(state, setup, &mut notes);
         let (plugin_problems, plugin_notes) = plugins.check_kinds(setup);
         problems.extend(plugin_problems.into_iter().map(|mut issue| {
             setup.identify_source_issue(&mut issue);
@@ -6243,36 +6741,6 @@ fn with_graphics<T>(draw: impl FnOnce(&mut Graphics) -> Result<T>) -> Result<T> 
     result
 }
 
-/// Frames of the setup's sources `ids`: the newest the recording captured
-/// where it captures them, else taken by opening them briefly.
-fn frames(
-    setup: &Setup,
-    ids: &[String],
-    recording: Option<&SessionControl>,
-    data: &Arc<DataStore>,
-) -> Result<Vec<(String, platform::Frame)>> {
-    let mut frames = Vec::new();
-    let mut missing = Vec::new();
-    for id in ids {
-        match recording.and_then(|control| control.newest_frame::<platform::Frame>(id)) {
-            Some(frame) => {
-                let frame =
-                    NativePlatform::retain_frame(&frame, isocast_engine::FrameUse::Auxiliary)
-                        .context("snapshot: auxiliary frame budget exhausted")?;
-                frames.push((id.clone(), frame));
-            }
-            None => missing.push(id.clone()),
-        }
-    }
-    frames.extend(isocast_engine::snapshot::take_frames(
-        native(),
-        setup,
-        &missing,
-        data,
-    )?);
-    Ok(frames)
-}
-
 /// One frame of the setup's source `id` as a PNG.
 fn source_png(
     setup: &Setup,
@@ -6281,29 +6749,13 @@ fn source_png(
     width: Option<u32>,
     data: &Arc<DataStore>,
 ) -> Result<(Vec<u8>, u32, u32)> {
-    let mut frames = frames(setup, &[id.to_string()], recording, data)?;
-    let (_, frame) = frames.pop().context("no frame")?;
+    let frame = match recording.and_then(|control| control.newest_frame::<platform::Frame>(id)) {
+        Some(frame) => NativePlatform::retain_frame(&frame, isocast_engine::FrameUse::Auxiliary)
+            .context("snapshot: auxiliary frame budget exhausted")?,
+        None => isocast_engine::snapshot::take_frame(native(), setup, id, data)?,
+    };
     let filters = setup.source(id).map_or(&[][..], |s| &s.filters[..]);
     with_graphics(|graphics| graphics.png(id, &frame, filters, width))
-}
-
-/// The setup's scene `id`, drawn from frames of its visible `sources` (and
-/// its content, with `data`'s values), as a PNG.
-fn scene_png(
-    setup: &Setup,
-    id: &str,
-    sources: &[String],
-    recording: Option<&SessionControl>,
-    width: Option<u32>,
-    data: &Arc<DataStore>,
-) -> Result<(Vec<u8>, u32, u32)> {
-    let scene = setup
-        .scenes
-        .iter()
-        .find(|s| s.id == id)
-        .context("no scene")?;
-    let frames = frames(setup, sources, recording, data)?;
-    with_graphics(|graphics| graphics.scene_png(setup, scene, &frames, width, data))
 }
 
 /// Free space on the disk holding `folder` (or the nearest folder above
@@ -6326,6 +6778,156 @@ fn doctor(
 
 fn devices() -> Result<isocast_protocol::devices::Devices> {
     native().devices()
+}
+
+/// Fill in `device_name` and `device_model` next to `device` when an applied
+/// setup adds a camera or microphone (or changes its `device`) without
+/// explicitly supplying identity metadata. For merge patches, clear stale
+/// metadata if `device` changed without updating `device_name`/`device_model`;
+/// for whole-setup applies, preserve explicit caller metadata. Never rewrites on open.
+#[derive(Default)]
+struct PrefetchedIdentities {
+    cameras: Option<Vec<isocast_engine::DeviceIdentity>>,
+    microphones: Option<Vec<isocast_engine::DeviceIdentity>>,
+}
+
+/// Whether applying `setup` over `previous` needs camera or microphone
+/// identities to populate newly added or re-targeted device sources.
+fn needs_device_identities(
+    previous: Option<&Setup>,
+    setup: &Setup,
+    is_patch: bool,
+) -> (bool, bool) {
+    let mut need_cameras = false;
+    let mut need_mics = false;
+    for source in &setup.sources {
+        let prev = previous.and_then(|p| p.source(&source.id));
+        match &source.kind {
+            SourceKind::Camera(cam) => {
+                let prev_cam = prev.and_then(|s| match &s.kind {
+                    SourceKind::Camera(c) => Some(c),
+                    _ => None,
+                });
+                let device_changed = prev_cam.is_none_or(|p| p.device != cam.device);
+                let meta_unchanged = prev_cam.is_some_and(|p| {
+                    p.device_name == cam.device_name && p.device_model == cam.device_model
+                });
+                let will_be_absent = (is_patch && device_changed && meta_unchanged)
+                    || (cam.device_name.is_none() && cam.device_model.is_none());
+                if device_changed && will_be_absent {
+                    need_cameras = true;
+                }
+            }
+            SourceKind::Microphone(mic) if mic.device != "default" => {
+                let prev_mic = prev.and_then(|s| match &s.kind {
+                    SourceKind::Microphone(m) => Some(m),
+                    _ => None,
+                });
+                let device_changed = prev_mic.is_none_or(|p| p.device != mic.device);
+                let meta_unchanged = prev_mic.is_some_and(|p| {
+                    p.device_name == mic.device_name && p.device_model == mic.device_model
+                });
+                let will_be_absent = (is_patch && device_changed && meta_unchanged)
+                    || (mic.device_name.is_none() && mic.device_model.is_none());
+                if device_changed && will_be_absent {
+                    need_mics = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (need_cameras, need_mics)
+}
+
+fn fetch_device_identities(need_cameras: bool, need_mics: bool) -> PrefetchedIdentities {
+    PrefetchedIdentities {
+        cameras: need_cameras.then(|| native().camera_identities().unwrap_or_default()),
+        microphones: need_mics.then(|| native().microphone_identities().unwrap_or_default()),
+    }
+}
+
+fn remember_device_identities_with(
+    previous: Option<&Setup>,
+    setup: &mut Setup,
+    is_patch: bool,
+    mut list_cameras: impl FnMut() -> Vec<isocast_engine::DeviceIdentity>,
+    mut list_mics: impl FnMut() -> Vec<isocast_engine::DeviceIdentity>,
+) -> bool {
+    let mut cameras: Option<Vec<isocast_engine::DeviceIdentity>> = None;
+    let mut mics: Option<Vec<isocast_engine::DeviceIdentity>> = None;
+    let mut changed = false;
+    for source in &mut setup.sources {
+        let prev = previous.and_then(|p| p.source(&source.id));
+        match &mut source.kind {
+            SourceKind::Camera(cam) => {
+                let prev_cam = prev.and_then(|s| match &s.kind {
+                    SourceKind::Camera(c) => Some(c),
+                    _ => None,
+                });
+                let device_changed = prev_cam.is_none_or(|p| p.device != cam.device);
+                let meta_unchanged = prev_cam.is_some_and(|p| {
+                    p.device_name == cam.device_name && p.device_model == cam.device_model
+                });
+                if is_patch && device_changed && meta_unchanged {
+                    cam.device_name = None;
+                    cam.device_model = None;
+                    changed = true;
+                }
+                if device_changed && cam.device_name.is_none() && cam.device_model.is_none() {
+                    let list = cameras.get_or_insert_with(&mut list_cameras);
+                    if let Some(found) =
+                        isocast_engine::device_match::primary_match(list, &cam.device)
+                    {
+                        if !found.name.is_empty() {
+                            cam.device_name = Some(found.name.clone());
+                            changed = true;
+                        }
+                        if !found.model.is_empty() {
+                            cam.device_model = Some(found.model.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            SourceKind::Microphone(mic) => {
+                let prev_mic = prev.and_then(|s| match &s.kind {
+                    SourceKind::Microphone(m) => Some(m),
+                    _ => None,
+                });
+                let device_changed = prev_mic.is_none_or(|p| p.device != mic.device);
+                let meta_unchanged = prev_mic.is_some_and(|p| {
+                    p.device_name == mic.device_name && p.device_model == mic.device_model
+                });
+                if is_patch && device_changed && meta_unchanged {
+                    mic.device_name = None;
+                    mic.device_model = None;
+                    changed = true;
+                }
+                if mic.device == "default" {
+                    if mic.device_name.take().is_some() || mic.device_model.take().is_some() {
+                        changed = true;
+                    }
+                } else if device_changed && mic.device_name.is_none() && mic.device_model.is_none()
+                {
+                    let list = mics.get_or_insert_with(&mut list_mics);
+                    if let Some(found) =
+                        isocast_engine::device_match::primary_match(list, &mic.device)
+                    {
+                        if !found.name.is_empty() {
+                            mic.device_name = Some(found.name.clone());
+                            changed = true;
+                        }
+                        if !found.model.is_empty() {
+                            mic.device_model = Some(found.model.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
 }
 
 /// Read an OBS scene collection, matching its devices and sizes against
@@ -6579,7 +7181,15 @@ mod tests {
         daemon.state.lock().wanted_at = Some(std::time::Instant::now());
         refused("stop the preview first");
         daemon.state.lock().wanted_at = Some(std::time::Instant::now() - ENGINE_IDLE);
-        let guard = isocast_engine::RecordingOnly::guard(&daemon, false).unwrap();
+        // The snapshot renderer is one for the process, so a test drawing one
+        // at this moment holds it.
+        let guard = (0..200)
+            .find_map(|_| {
+                isocast_engine::RecordingOnly::guard(&daemon, false)
+                    .map_err(|_| std::thread::sleep(std::time::Duration::from_millis(50)))
+                    .ok()
+            })
+            .expect("an idle engine can be frozen");
         assert!(daemon.state.try_read().is_none()); // no new live demand before freeze
         drop(guard);
         assert!(daemon.state.try_read().is_some());
@@ -6830,6 +7440,21 @@ mod tests {
         fn info(&self) -> EngineInfo {
             unreachable!()
         }
+        fn levels(&self) -> Vec<isocast_protocol::api::AudioLevel> {
+            unreachable!()
+        }
+        fn silent_sources(&self) -> std::collections::HashSet<String> {
+            unreachable!()
+        }
+        fn reconcile_gen(&self) -> u64 {
+            unreachable!()
+        }
+        fn wait_sources(&self, _ids: &[String], _min_gen: u64, _timeout: Duration) -> bool {
+            unreachable!()
+        }
+        fn wait_levels(&self, _timeout: Duration) {
+            unreachable!()
+        }
         fn program_failure(&self) -> Option<String> {
             unreachable!()
         }
@@ -7015,5 +7640,158 @@ mod tests {
         idle.join().unwrap();
         shutdown.join().unwrap();
         assert!(daemon.shutting_down.load(Ordering::SeqCst));
+    }
+
+    /// An unrelated edit (fader or scene change) on an upgraded 0.0.11 setup
+    /// must not backfill device_name/device_model or introduce any new fields
+    /// that 0.0.11 refuses to load, while adding or changing a device fills
+    /// only that source's identity.
+    #[test]
+    fn unrelated_edit_to_0011_setup_adds_no_device_identity_or_new_fields() {
+        let setup_0011 = Setup::from_toml(
+            r##"
+version = 1
+name = "Studio"
+[canvas]
+width = 1920
+height = 1080
+fps = 60
+[[sources]]
+id = "cam"
+kind = "camera"
+device = "cam-1"
+[[sources]]
+id = "mic"
+kind = "microphone"
+device = "mic-1"
+[[scenes]]
+id = "main"
+items = [{ source = "cam", rect = { x = 0, y = 0, width = 1920, height = 1080 } }]
+[recording]
+folder = "/tmp/isocast-0011-test"
+[recording.program]
+audio = ["mic"]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+        let before_json = to_json(&setup_0011).unwrap();
+        let before_toml = setup_0011.to_toml().unwrap();
+        assert!(!before_toml.contains("device_name"));
+        assert!(!before_toml.contains("device_model"));
+
+        let cameras = [
+            isocast_engine::DeviceIdentity {
+                id: "cam-1".into(),
+                name: "Elgato 4K S".into(),
+                model: "UVC-1".into(),
+            },
+            isocast_engine::DeviceIdentity {
+                id: "cam-2".into(),
+                name: "Brio 4K".into(),
+                model: "UVC-2".into(),
+            },
+        ];
+        let mics = [isocast_engine::DeviceIdentity {
+            id: "mic-1".into(),
+            name: "Shure MV7".into(),
+            model: "UAC-1".into(),
+        }];
+
+        // Unrelated fader + scene edit via merge patch: no device lookup, no
+        // device_name/device_model written, and plan() produces only the
+        // requested edits (no extra 0.0.12 fields).
+        let mut cam_listed = 0;
+        let mut mic_listed = 0;
+        let mut edited = setup_0011.clone();
+        edited
+            .sources
+            .iter_mut()
+            .find(|s| s.id == "mic")
+            .unwrap()
+            .audio
+            .gain_db = -6.0;
+        edited.scenes[0].items[0].rect.as_mut().unwrap().x = 12;
+        let changed = remember_device_identities_with(
+            Some(&setup_0011),
+            &mut edited,
+            true,
+            || {
+                cam_listed += 1;
+                cameras.to_vec()
+            },
+            || {
+                mic_listed += 1;
+                mics.to_vec()
+            },
+        );
+        assert!(!changed);
+        assert_eq!(cam_listed, 0, "unrelated edit must not list cameras");
+        assert_eq!(mic_listed, 0, "unrelated edit must not list microphones");
+        let after_toml = edited.to_toml().unwrap();
+        assert!(!after_toml.contains("device_name"), "{after_toml}");
+        assert!(!after_toml.contains("device_model"), "{after_toml}");
+
+        // Also check through full plan() on a Daemon state holding the 0.0.11 setup.
+        let daemon = Daemon::default();
+        daemon.state.lock().setup = Some(setup_0011.clone());
+        let state = daemon.state.read();
+        let planned = plan(
+            &state,
+            Change::Patch(serde_json::json!({
+                "sources": [{ "id": "mic", "audio": { "gain_db": -6.0 } }]
+            })),
+            &daemon.plugins,
+            None,
+        )
+        .unwrap();
+        assert!(planned.problems.is_empty(), "{:?}", planned.problems);
+        let paths: Vec<&str> = planned.changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["sources.mic.audio"], "{:?}", planned.changes);
+        let planned_setup = planned.setup.unwrap();
+        let planned_json = to_json(&planned_setup).unwrap();
+        let diff_paths: Vec<String> = diff(&before_json, &planned_json)
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        assert_eq!(diff_paths, ["sources.mic.audio"]);
+        assert!(
+            !planned_json.to_string().contains("leave_out_of_vod"),
+            "0.0.11 rollback check: {planned_json}"
+        );
+        let planned_toml = planned_setup.to_toml().unwrap();
+        assert!(!planned_toml.contains("device_name"), "{planned_toml}");
+        assert!(!planned_toml.contains("device_model"), "{planned_toml}");
+        drop(state);
+
+        // Changing cam's device DOES fill cam's identity while leaving mic untouched.
+        let mut switched = setup_0011.clone();
+        if let SourceKind::Camera(cam) = &mut switched
+            .sources
+            .iter_mut()
+            .find(|s| s.id == "cam")
+            .unwrap()
+            .kind
+        {
+            cam.device = "cam-2".into();
+        }
+        let changed = remember_device_identities_with(
+            Some(&setup_0011),
+            &mut switched,
+            true,
+            || cameras.to_vec(),
+            || mics.to_vec(),
+        );
+        assert!(changed);
+        let SourceKind::Camera(cam) = &switched.source("cam").unwrap().kind else {
+            unreachable!()
+        };
+        assert_eq!(cam.device_name.as_deref(), Some("Brio 4K"));
+        assert_eq!(cam.device_model.as_deref(), Some("UVC-2"));
+        let SourceKind::Microphone(mic) = &switched.source("mic").unwrap().kind else {
+            unreachable!()
+        };
+        assert_eq!(mic.device_name, None);
+        assert_eq!(mic.device_model, None);
     }
 }

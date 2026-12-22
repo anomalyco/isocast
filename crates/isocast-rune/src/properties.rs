@@ -14,6 +14,7 @@ mod fields;
 mod filters;
 #[path = "../../isocast-ui/src/form/schema.rs"]
 mod schema;
+pub(crate) use schema::humanize;
 mod transform;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +105,7 @@ impl State {
                             && !matches!(
                                 (kind.as_str(), f.name.as_str()),
                                 (_, "name" | "audio" | "filters" | "audio_filters")
-                                    | ("text", "text" | "file" | "data")
+                                    | ("text", "text" | "file" | "data" | "countdown_seconds")
                                     | ("browser", "url" | "file")
                             )
                         {
@@ -325,6 +326,7 @@ fn picture_size(s: &App, id: &str) -> Option<[u32; 2]> {
         (Some(w), Some(h)) if w > 0 && h > 0 => Some([w as u32, h as u32]),
         _ if src["kind"] == "color" => Some([setup.canvas.width, setup.canvas.height]),
         _ if src["kind"] == "browser" => Some([800, 600]),
+        _ if src["kind"] == "chat" => Some([480, 720]),
         _ if src["kind"] == "test_pattern" => Some([1920, 1080]),
         _ => None,
     }

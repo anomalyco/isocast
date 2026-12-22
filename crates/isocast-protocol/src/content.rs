@@ -87,9 +87,28 @@ impl ContentKind {
 
 impl Content {
     /// Check the content at `path` (like `scenes[0].items[2].content`).
-    pub(crate) fn check(&self, path: &str, issues: &mut Issues) {
+    pub(crate) fn check_with_previous(
+        &self,
+        path: &str,
+        issues: &mut Issues,
+        check_new_limits: bool,
+        prev: Option<&Self>,
+    ) {
         match &self.kind {
-            ContentKind::Text(text) => text.check(path, issues),
+            ContentKind::Text(text) => {
+                let prev_text = prev.and_then(|p| match &p.kind {
+                    ContentKind::Text(t) => Some(t),
+                    _ => None,
+                });
+                text.check_with_previous(path, issues, check_new_limits, prev_text);
+                if text.countdown_seconds.is_some() {
+                    issues.add(
+                        format!("{path}.countdown_seconds"),
+                        "only a text source counts down; add one (kind = \"text\") and show it \
+                         with `source`",
+                    );
+                }
+            }
             ContentKind::Image(image) => image.check(path, issues),
         }
         fields::report(
@@ -100,6 +119,12 @@ impl Content {
             self.kind.fields(),
             CONTENT_FIELDS,
         );
+    }
+
+    pub(crate) fn legacy_limit_warnings(&self, path: &str, out: &mut Issues) {
+        if let ContentKind::Text(text) = &self.kind {
+            text.legacy_limit_warnings(path, out);
+        }
     }
 
     pub fn text(text: TextSource) -> Self {
@@ -236,7 +261,7 @@ encoder = { codec = "hevc", quality = 70 }
         assert!(at("scenes[0].items[0].content").contains("already shows a source"));
         assert_eq!(
             at("scenes[0].items[1].content"),
-            "give one of text, file or data"
+            "give one of text, file, data or countdown_seconds"
         );
         assert!(at("scenes[0].items[2].content.data").contains("lowercase"));
         assert!(at("scenes[0].items[2].content.sise").contains("did you mean \"size\""));

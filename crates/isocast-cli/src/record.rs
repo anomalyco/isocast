@@ -79,6 +79,8 @@ fn pick_screens(
     }
     let live: Live = control.call(Method::Get(None))?;
     let _: Applied = control.call(Method::Apply(Box::new(ApplyParams {
+        message: None,
+        by: Some("cli".into()),
         revision: live.revision,
         change: Change::Setup(Box::new(setup.clone())),
         live: false,

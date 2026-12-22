@@ -210,6 +210,7 @@ fn page() -> BrowserPage<'static> {
         fps: 30,
         css: "",
         epoch: None,
+        own: None,
     }
 }
 

@@ -24,7 +24,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use isocast_browser_protocol as protocol;
 use isocast_engine::{
     AudioSink, BrowserAudioStamper, BrowserAudioTiming, BrowserControl, BrowserPage, CaptureFormat,
-    FramePool, PageLocation, SAMPLE_RATE, Time, VideoSink,
+    FramePool, OwnPage, PageLocation, SAMPLE_RATE, Time, VideoSink,
 };
 
 /// How often waits check whether the source was stopped.
@@ -142,6 +142,8 @@ struct Spec {
     page: String,
     width: u32,
     height: u32,
+    /// What hears one of Isocast's own pages.
+    own: Option<OwnPage>,
 }
 
 impl Spec {
@@ -168,11 +170,15 @@ impl Spec {
         if audio {
             args.push("--audio".into());
         }
+        if page.own.is_some() {
+            args.push("--own".into());
+        }
         Self {
             args,
             page: protocol::page_line(&location, page.css),
             width: page.width,
             height: page.height,
+            own: page.own.clone(),
         }
     }
 }
@@ -821,6 +827,16 @@ impl<P: FramePool> Source<P> {
                             }
                             (sink.samples)(&samples, at);
                         }
+                    }
+                }
+                protocol::Header::Page { len } => {
+                    let mut text = vec![0; len];
+                    reader
+                        .read_exact(&mut text)
+                        .context("reading the browser helper")
+                        .map_err(helper)?;
+                    if let Some(own) = &spec.own {
+                        (own.0)(&String::from_utf8_lossy(&text));
                     }
                 }
                 protocol::Header::Fail { len } => {

@@ -2,6 +2,8 @@
 //! Edits always target source ids, even for sources in nested scenes.
 mod advanced;
 mod meters;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use meters::master;
 pub use meters::poll;
@@ -10,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use isocast_protocol::api::SourceRun;
+use isocast_protocol::stream::StreamService;
 use isocast_protocol::{Monitoring, SceneItem, Setup, Source};
 use rune::{Cursor, El, Phase, Shape, TextStyle, col, el, row};
 use serde_json::{Value, json};
@@ -30,6 +33,20 @@ fn source<'a>(s: &'a App, id: &str) -> Option<&'a Source> {
         .as_deref()?
         .source(id)
         .filter(|src| src.kind.has_audio())
+}
+
+/// Any canvas has a Twitch destination.
+fn streams_to_twitch(setup: &Setup) -> bool {
+    let extra = setup.extra_canvas_ids();
+    let extra = extra
+        .iter()
+        .filter_map(|id| setup.extra_canvas(*id)?.stream.as_ref());
+    setup.stream.iter().chain(extra).any(|stream| {
+        let others = stream.destinations.iter().map(|to| to.service);
+        std::iter::once(stream.service)
+            .chain(others)
+            .any(|service| service == StreamService::Twitch)
+    })
 }
 
 fn edit_audio(s: &mut App, id: &str, fields: Value) {
@@ -167,15 +184,22 @@ impl Param {
     fn display(self, value: f64) -> String {
         match self {
             Self::Gain => model::db_text(value),
-            Self::Balance if value.abs() < 0.005 => "C".into(),
-            Self::Balance => format!(
-                "{}{:.0}",
-                if value < 0. { "L" } else { "R" },
-                (value.abs() * 100.).round()
-            ),
+            Self::Balance => balance_text(value),
             Self::Offset => format!("{value:.0} ms"),
         }
     }
+}
+
+/// "C", "L20", "R100".
+pub(crate) fn balance_text(value: f64) -> String {
+    if value.abs() < 0.005 {
+        return "C".into();
+    }
+    format!(
+        "{}{:.0}",
+        if value < 0. { "L" } else { "R" },
+        (value.abs() * 100.).round()
+    )
 }
 
 // The strip is an attenuator. Positive trim is entered in Advanced Audio
@@ -307,6 +331,7 @@ fn strip(
     mixed: bool,
     soloed: bool,
     narrow: bool,
+    twitch: bool,
     meter: &Rc<meters::Meter>,
 ) -> El {
     let name = model::source_name(src);
@@ -330,6 +355,9 @@ fn strip(
         Some(SourceRun::Opening) => Some(kit::muted("Starting…")),
         _ if a.monitor == Monitoring::MonitorOnly => Some(kit::muted("Monitor only")),
         _ if !mixed => Some(kit::muted("Not in mix").help("Not in the program mix")),
+        _ if a.leave_out_of_vod && twitch => {
+            Some(kit::muted("Not in VOD").help("Left out of the Twitch VOD"))
+        }
         _ => None,
     };
     if let Some(flag) = flag {
@@ -472,6 +500,9 @@ pub fn dock(s: &App) -> El {
     let mut has_audio = false;
     let solo = solo(s);
     if let Some(setup) = s.session.setup.as_deref() {
+        // While the engine warns that music is going in, don't say it isn't.
+        let twitch = streams_to_twitch(setup)
+            && crate::controls::live_on_twitch(s).all(|x| x.vod_warning.is_none());
         let mut shown = HashSet::new();
         let preview = s.session.preview.as_deref().filter(|_| s.session.studio);
         for scene in [s.session.scene.as_deref(), preview].into_iter().flatten() {
@@ -502,11 +533,12 @@ pub fn dock(s: &App) -> El {
                 mixed,
                 soloed,
                 narrow,
+                (twitch, a.leave_out_of_vod),
                 run.map(|r| (r.state as u8, r.needs_pick, r.error.as_deref())),
             );
             let meter = s.mixer.meters.for_source(s, src);
             list.push_child(rune::memo(format!("mixer:row:{id}"), version, || {
-                strip(s, src, mixed, soloed, narrow, &meter)
+                strip(s, src, mixed, soloed, narrow, twitch, &meter)
             }));
         }
     }

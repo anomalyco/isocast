@@ -32,12 +32,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use chrono::{Local, SecondsFormat};
 use isocast_protocol::CanvasId;
-use isocast_protocol::stream::ServerUrl;
+use isocast_protocol::stream::{ServerUrl, StreamService};
 use parking_lot::{Condvar, Mutex};
 
 pub use isocast_protocol::stream::{StreamSettings, StreamState, StreamStatus};
 
-use crate::record::Engine;
+use crate::record::{Engine, SessionControl};
 use crate::{AudioEncoder, LiveAudioSpec, LiveVideoSpec, Platform, SAMPLE_RATE, Time};
 use encoder::{EncoderSpec, Sink, Subscription};
 use queue::{Kind, Media, SendQueue};
@@ -56,8 +56,22 @@ pub const KEY_ENV: &str = "ISOCAST_STREAM_KEY";
 /// How long connecting (TCP, TLS, handshake, publish) may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a connection must stay up before reconnecting starts afresh
-/// (with all of `stream.reconnect.max_retries` again).
+/// (with all of `stream.reconnect.max_retries` or the default outage window
+/// again).
 const STABLE: Duration = Duration::from_secs(10);
+/// Default growing reconnect backoff bounds when `stream.reconnect.delay_seconds`
+/// is not set explicitly.
+const DEFAULT_RECONNECT_INITIAL_MS: u64 = 2_000;
+const DEFAULT_RECONNECT_MAX_MS: u64 = 30_000;
+/// Default continuous outage limit when `stream.reconnect.max_retries` is not
+/// set explicitly: keep retrying network failures for up to 2 hours.
+const DEFAULT_OUTAGE_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
+/// Active server refusals (rejected key, stream not allowed) after having been
+/// live get a few tries and then fail with the server's reason.
+const SERVER_REFUSAL_MAX_ATTEMPTS: u32 = 3;
+/// Short-lived accept-then-drop cap when `stream.reconnect.max_retries` is not
+/// set explicitly (e.g. a server silently dropping a bad key).
+const DEFAULT_SHORT_LIVED_MAX: u32 = 5;
 /// How long a stop waits for the connection to say goodbye before cutting
 /// it: a server that stopped reading would otherwise hold a write for up
 /// to the connection's write timeout.
@@ -237,8 +251,92 @@ pub(crate) fn warm_vertical<P: Platform>(
     out
 }
 
-/// Called on the stream's threads whenever its state or bitrate warning changes.
+/// A connection's audio layout is fixed at connect. Source routing is
+/// live, so a reserved track follows the live mix if all marks are removed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Vod {
+    Off,
+    Sending,
+    Unconfirmed,
+    Refused,
+    EncodeFailed,
+    SendFailed,
+}
+
+impl Vod {
+    fn connection(reserved: bool, support: Option<bool>) -> Self {
+        match (reserved, support) {
+            (false, _) => Self::Off,
+            (true, Some(true)) => Self::Sending,
+            (true, None) => Self::Unconfirmed,
+            (true, Some(false)) => Self::Refused,
+        }
+    }
+
+    fn sends(self) -> bool {
+        matches!(self, Self::Sending | Self::Unconfirmed)
+    }
+
+    fn warning(self, service: StreamService) -> Option<&'static str> {
+        Some(match self {
+            Self::Off if service != StreamService::Twitch => {
+                "leave_out_of_vod only works on Twitch. This destination gets the full live mix."
+            }
+            Self::Off => {
+                "Music IS going into the VOD. The first exclusion takes effect at the next stream start."
+            }
+            Self::Sending => return None,
+            Self::Unconfirmed => {
+                "The server did not confirm multitrack AAC. Sending both tracks; assume music IS going into the VOD until you check the archive."
+            }
+            Self::Refused => {
+                "Music IS going into the VOD. The server refused multitrack AAC; only the live mix is being sent."
+            }
+            Self::EncodeFailed => {
+                "Music IS going into the VOD. The separate Twitch AAC encoder failed; only the live mix is being sent."
+            }
+            Self::SendFailed => {
+                "The Twitch VOD track could not be sent. Assume music IS going into the VOD until the stream reconnects."
+            }
+        })
+    }
+}
+
+/// One per connection, so reconnects repeat both sequence headers.
+struct AudioPublisher {
+    vod: Vod,
+    sent_config: bool,
+}
+
+impl AudioPublisher {
+    fn send(&mut self, media: &Media, mut send: impl FnMut(&[u8]) -> Result<()>) -> Result<u64> {
+        if self.vod.sends() && media.vod.is_none() {
+            self.vod = Vod::EncodeFailed;
+        }
+        let archive = media.vod.as_deref().filter(|_| self.vod.sends());
+        if !self.sent_config {
+            let config = flv::audio_specific_config(SAMPLE_RATE, CHANNELS);
+            send(&flv::aac_sequence_header(&config, CHANNELS))?;
+            if archive.is_some() {
+                send(&flv::vod_aac(true, &config)).inspect_err(|_| self.vod = Vod::SendFailed)?;
+            }
+            self.sent_config = true;
+        }
+        send(&flv::aac_frame(&media.data, CHANNELS))?;
+        if let Some(frame) = archive {
+            send(&flv::vod_aac(false, frame)).inspect_err(|_| self.vod = Vod::SendFailed)?;
+        }
+        Ok((media.data.len() + archive.map_or(0, <[u8]>::len)) as u64)
+    }
+}
+
+/// Called on the stream's threads whenever its state or warnings change.
 pub type OnChange = Box<dyn Fn(&StreamStatus) + Send + Sync>;
+
+/// Checked when a destination's first connection hits a network error: returns
+/// true if another destination is currently live or connecting, so this one
+/// should retry instead of failing immediately.
+pub type PeerActive = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// A running stream. Dropping it stops it.
 pub struct Stream {
@@ -247,6 +345,10 @@ pub struct Stream {
 }
 
 struct Shared {
+    control: Arc<SessionControl>,
+    vod_reserved: bool,
+    /// Per AAC track. Status totals the tracks this destination sends.
+    audio_kbps: u32,
     stop: AtomicBool,
     queue: Mutex<SendQueue>,
     queued: Condvar,
@@ -264,12 +366,46 @@ struct Shared {
     ended: Mutex<Option<Ended>>,
     /// The live connection's socket, for a stop to cut it.
     socket: Mutex<Option<std::net::TcpStream>>,
+    /// Scheduled next reconnect attempt (monotonic deadline and local RFC 3339
+    /// timestamp) while waiting in `Reconnecting`.
+    next_retry: Mutex<Option<(Instant, String)>>,
+    /// Whether this stream has reached `Live` at least once.
+    was_live: AtomicBool,
+    /// Optional peer check for retrying an initial network failure when
+    /// another destination is live or connecting.
+    peer_active: Option<PeerActive>,
     status: Mutex<StreamStatus>,
     started: Instant,
     on_change: OnChange,
 }
 
 impl Shared {
+    /// The send thread owns the connection state. A settings change can
+    /// make an existing warning relevant again without changing the wire.
+    fn update_vod(&self, vod: Vod, requested: bool) {
+        let mut status = self.status.lock();
+        if !status.is_active() {
+            return;
+        }
+        let warning = if requested {
+            vod.warning(status.service)
+        } else {
+            None
+        };
+        if status.vod_track == vod.sends() && status.vod_warning.as_deref() == warning {
+            return;
+        }
+        status.vod_track = vod.sends();
+        status.target_audio_kbps = self.audio_kbps * if vod.sends() { 2 } else { 1 };
+        status.vod_warning = warning.map(str::to_owned);
+        if status.state == StreamState::Live {
+            self.snapshot(&mut status);
+            let update = status.clone();
+            drop(status);
+            (self.on_change)(&update);
+        }
+    }
+
     fn fail(&self, message: String) {
         self.stop.store(true, Ordering::SeqCst);
         // Only stream-private state is discarded; recording routes are separate.
@@ -283,6 +419,10 @@ impl Shared {
     }
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+
+    fn peer_active(&self) -> bool {
+        self.peer_active.as_ref().is_some_and(|check| check())
     }
 
     /// Ask the encoder for a keyframe; the queue starts at it.
@@ -324,6 +464,9 @@ impl Shared {
 
     /// Move to `state`, telling `on_change`.
     fn set_state(&self, state: StreamState, error: Option<String>) {
+        if state != StreamState::Reconnecting {
+            *self.next_retry.lock() = None;
+        }
         let status = {
             let mut status = self.status.lock();
             // A late connect or stop must not undo a terminal failure.
@@ -345,14 +488,42 @@ impl Shared {
             status.last_error = error;
             if state != StreamState::Live {
                 status.bitrate_warning = None;
+                status.vod_track = false;
+                if state == StreamState::Offline {
+                    status.vod_warning = None;
+                }
                 status.congestion = 0.0;
                 status.video_kbps = 0.0;
                 status.audio_kbps = 0.0;
                 status.total_kbps = 0.0;
             }
+            self.fill_next_retry(&mut status);
             status.clone()
         };
         (self.on_change)(&status);
+    }
+
+    fn fill_next_retry(&self, status: &mut StreamStatus) {
+        if status.state == StreamState::Reconnecting {
+            let next = self.next_retry.lock();
+            match next.as_ref() {
+                Some((instant, wall)) => {
+                    status.next_retry_at = Some(wall.clone());
+                    status.next_retry_in_seconds = Some(
+                        instant
+                            .saturating_duration_since(Instant::now())
+                            .as_secs_f64(),
+                    );
+                }
+                None => {
+                    status.next_retry_at = None;
+                    status.next_retry_in_seconds = None;
+                }
+            }
+        } else {
+            status.next_retry_at = None;
+            status.next_retry_in_seconds = None;
+        }
     }
 
     /// Bring the counters in `status` up to date.
@@ -367,6 +538,7 @@ impl Shared {
         status.bytes_sent = self.bytes_sent.load(Ordering::Relaxed);
         status.target_video_kbps = self.video_kbps();
         update_elapsed(status, self.started.elapsed().as_secs_f64());
+        self.fill_next_retry(status);
     }
 }
 
@@ -405,6 +577,20 @@ pub fn redact(text: &str, key: &str) -> String {
 }
 
 impl Stream {
+    /// What a first or subsequent exclusion would mean on this running
+    /// stream. Used by plan/apply before changing the setup.
+    pub fn vod_note(&self) -> Option<String> {
+        let status = self.shared.status.lock();
+        if !status.is_active() {
+            return None;
+        }
+        if self.shared.vod_reserved {
+            status.vod_warning.clone()
+        } else {
+            Vod::Off.warning(status.service).map(str::to_owned)
+        }
+    }
+
     pub fn fail(&self, message: String) {
         self.shared.fail(message);
     }
@@ -427,6 +613,11 @@ impl Stream {
         self.shared.status.lock().state
     }
 
+    /// Whether this stream has reached `Live` at least once.
+    pub fn has_been_live(&self) -> bool {
+        self.shared.was_live.load(Ordering::Acquire)
+    }
+
     /// Stop sending, close the connection and return the final status.
     pub fn stop(mut self) -> StreamStatus {
         self.halt();
@@ -435,6 +626,9 @@ impl Stream {
 
     fn halt(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        // Lock/unlock `queue` after setting `stop` so a sender about to sleep
+        // in `wait_until` during a reconnect backoff cannot miss the wakeup.
+        drop(self.shared.queue.lock());
         self.shared.queued.notify_all();
         let threads = std::mem::take(&mut self.threads);
         if threads.is_empty() {
@@ -491,6 +685,18 @@ pub fn start_canvas<P: Platform>(
     key: String,
     on_change: OnChange,
 ) -> Result<Stream> {
+    start_canvas_with_peers(engine, canvas, id, settings, key, on_change, None)
+}
+
+pub fn start_canvas_with_peers<P: Platform>(
+    engine: &Engine<P>,
+    canvas: CanvasId,
+    id: &str,
+    settings: StreamSettings,
+    key: String,
+    on_change: OnChange,
+    peer_active: Option<PeerActive>,
+) -> Result<Stream> {
     let spec = StreamSpec::of_canvas(engine, canvas, settings)?;
     let server = spec
         .settings
@@ -504,6 +710,9 @@ pub fn start_canvas<P: Platform>(
     (status.width, status.height, status.fps) = (spec.width, spec.height, spec.fps);
     status.since = Some(now());
     let shared = Arc::new(Shared {
+        control: engine.control().clone(),
+        vod_reserved: settings.service == StreamService::Twitch && engine.setup().wants_vod_audio(),
+        audio_kbps: settings.audio_bitrate_kbps,
         stop: AtomicBool::new(false),
         queue: Mutex::new(SendQueue::default()),
         queued: Condvar::new(),
@@ -514,6 +723,9 @@ pub fn start_canvas<P: Platform>(
         bytes_sent: AtomicU64::new(0),
         ended: Mutex::new(None),
         socket: Mutex::new(None),
+        next_retry: Mutex::new(None),
+        was_live: AtomicBool::new(false),
+        peer_active,
         status: Mutex::new(status.clone()),
         started: Instant::now(),
         on_change,
@@ -535,10 +747,17 @@ pub fn start_canvas<P: Platform>(
             .name("stream send".into())
             .spawn(move || {
                 platform.real_time_thread();
+                let _awake = platform.keep_awake("Isocast is live");
+                if shared.vod_reserved {
+                    shared.control.vod_outputs.fetch_add(1, Ordering::AcqRel);
+                }
                 if let Err(message) = isocast_diagnostics::contain("stream sender", || {
                     send(&shared, &spec, &server, &key)
                 }) {
                     shared.fail(message);
+                }
+                if shared.vod_reserved {
+                    shared.control.vod_outputs.fetch_sub(1, Ordering::AcqRel);
                 }
                 // The encoder stops with the stream, unless another output
                 // uses it.
@@ -559,6 +778,10 @@ pub fn start_canvas<P: Platform>(
 }
 
 impl Sink for Shared {
+    fn wants_vod(&self) -> bool {
+        self.vod_reserved
+    }
+
     fn missed(&self, frames: u64) {
         self.queue.lock().dropped(frames);
     }
@@ -585,78 +808,129 @@ impl Sink for Shared {
 
     fn ended(&self, ended: &Ended) {
         *self.ended.lock() = Some(ended.clone());
+        drop(self.queue.lock());
         self.queued.notify_all();
     }
 }
 
-/// The audio fed to the AAC encoder, kept continuous, and the times of the
-/// frames it makes.
-pub(crate) struct AudioTrack {
-    /// The time of the first sample.
+/// Both AAC encoders get the same gap fill and overlap trim. Pair their
+/// frames before interleaving: a send queue can only admit, discard or
+/// rebase them together. Replay and single-track outputs use only `data`.
+struct AudioTrack<E> {
+    live: E,
+    /// None while no subscriber needs it. Latch an error rather than
+    /// repeatedly creating an encoder on the realtime thread.
+    vod: Option<Result<E, ()>>,
     start: Option<Time>,
-    /// Samples per channel fed so far.
     fed: i64,
-    /// AAC frames made so far.
     frames: i64,
-    /// The encoder's delay, in samples.
-    delay: i64,
 }
 
-impl AudioTrack {
-    pub(crate) fn new(delay: u32) -> Self {
+impl<E: AudioEncoder> AudioTrack<E> {
+    fn new(live: E) -> Self {
         Self {
+            live,
+            vod: None,
             start: None,
             fed: 0,
             frames: 0,
-            delay: i64::from(delay),
         }
     }
 
-    /// Add stereo samples captured at `pts`: small jitter is ignored, gaps
-    /// become silence and overlaps are trimmed, like file tracks.
-    pub(crate) fn add<E: AudioEncoder>(
+    /// A Twitch subscriber can join an encoder already serving replay or
+    /// another destination. Prime just the outstanding PCM and a few AAC
+    /// frames of history with silence. The next keyframe gate discards
+    /// this pre-roll, and no prior live audio enters the archive.
+    fn join(&self, mut encoder: E) -> Result<E> {
+        anyhow::ensure!(encoder.delay() == self.live.delay(), "different AAC delays");
+        let discard = self.frames.min(4);
+        let samples = self.fed - (self.frames - discard) * AAC_FRAME;
+        anyhow::ensure!(
+            (0..=16 * AAC_FRAME).contains(&samples),
+            "unexpected AAC latency"
+        );
+        if samples != 0 {
+            let silence = vec![0.; samples as usize * CHANNELS as usize];
+            let warm = encoder.encode(&silence)?;
+            anyhow::ensure!(warm.len() as i64 == discard, "AAC priming mismatch");
+        }
+        Ok(encoder)
+    }
+
+    fn add(
         &mut self,
-        samples: &[f32],
+        mut samples: &[f32],
+        mut vod: Option<&[f32]>,
         pts: Time,
-        encoder: &mut E,
+        create: impl FnOnce() -> Result<E>,
         order: &mut Interleaver,
     ) -> Result<()> {
+        if vod.is_none() {
+            self.vod = None;
+        } else if self.vod.is_none() {
+            self.vod = Some(create().and_then(|encoder| self.join(encoder)).map_err(|err| {
+                isocast_diagnostics::diagnostic!("warn"; "could not start Twitch VOD AAC: {err:#}");
+            }));
+        }
         let start = *self.start.get_or_insert(pts);
         let at = pts.ticks_since(start, SAMPLE_RATE);
-        let mut samples = samples;
         if at > self.fed + AUDIO_JITTER {
             // A long encoder stall must not allocate the whole silence gap.
             let silence = [0.0; AAC_FRAME as usize * CHANNELS as usize];
             while self.fed < at {
                 let frames = (at - self.fed).min(AAC_FRAME) as usize;
-                self.feed(&silence[..frames * CHANNELS as usize], encoder, order)?;
+                let chunk = &silence[..frames * CHANNELS as usize];
+                self.feed(chunk, Some(chunk), order)?;
             }
         } else if at < self.fed - AUDIO_JITTER {
             let skip = ((self.fed - at) as usize * CHANNELS as usize).min(samples.len());
             samples = &samples[skip..];
+            vod = vod.map(|v| &v[skip..]);
         }
         if !samples.is_empty() {
-            self.feed(samples, encoder, order)?;
+            self.feed(samples, vod, order)?;
         }
         Ok(())
     }
 
-    fn feed<E: AudioEncoder>(
+    fn feed(
         &mut self,
         samples: &[f32],
-        encoder: &mut E,
+        vod: Option<&[f32]>,
         order: &mut Interleaver,
     ) -> Result<()> {
         let start = self.start.expect("started");
-        for frame in encoder.encode(samples)? {
+        let live = self.live.encode(samples)?;
+        let mut archive = Vec::new();
+        if let (Some(Ok(encoder)), Some(vod)) = (&mut self.vod, vod) {
+            match encoder.encode(vod) {
+                Ok(frames)
+                    if frames.len() == live.len() && frames.iter().all(|f| !f.is_empty()) =>
+                {
+                    archive = frames;
+                }
+                failure => {
+                    // The sender reports the missing paired frame in status
+                    // and as an event. Keep live and other subscribers going.
+                    let why = failure
+                        .err()
+                        .map_or_else(|| "AAC frame mismatch".into(), |e| format!("{e:#}"));
+                    isocast_diagnostics::diagnostic!("warn"; "Twitch VOD AAC failed: {why}");
+                    self.vod = Some(Err(()));
+                }
+            }
+        }
+        let mut archive = archive.into_iter();
+        for frame in live {
             // Frame n holds the audio from sample n·1024 − delay.
-            let first = self.frames * AAC_FRAME - self.delay;
+            let first = self.frames * AAC_FRAME - i64::from(self.live.delay());
             let ts =
                 Time::from_nanos(start.as_nanos() + first * 1_000_000_000 / i64::from(SAMPLE_RATE));
             order.push(Media {
                 ts,
                 kind: Kind::Audio,
                 data: frame,
+                vod: archive.next().map(Into::into),
                 config: None,
             });
             self.frames += 1;
@@ -711,45 +985,90 @@ impl Interleaver {
     }
 }
 
+/// Reconnect delay for 1-based `attempt`. An explicit `delay_seconds` keeps
+/// its fixed spacing; otherwise gaps grow 2 s, 4 s, 8 s, 16 s, 30 s with small
+/// jitter (±10%, clamped to [2 s, 30 s]).
+fn reconnect_delay(
+    attempt: u32,
+    explicit_delay_seconds: Option<u32>,
+    jitter_unit: f64,
+) -> Duration {
+    if let Some(seconds) = explicit_delay_seconds {
+        return Duration::from_secs(seconds.into());
+    }
+    let exp = attempt.saturating_sub(1).min(4);
+    let base_ms =
+        (DEFAULT_RECONNECT_INITIAL_MS.saturating_mul(1u64 << exp)).min(DEFAULT_RECONNECT_MAX_MS);
+    let delta = (base_ms as f64 * 0.10 * jitter_unit.clamp(-1.0, 1.0)).round() as i64;
+    let ms = (base_ms as i64 + delta).clamp(
+        DEFAULT_RECONNECT_INITIAL_MS as i64,
+        DEFAULT_RECONNECT_MAX_MS as i64,
+    ) as u64;
+    Duration::from_millis(ms)
+}
+
+/// A fresh value in [-1.0, 1.0] for small reconnect jitter without extra
+/// dependencies.
+fn jitter_unit() -> f64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let hash = RandomState::new().build_hasher().finish();
+    let unit = (hash as f64) / (u64::MAX as f64);
+    unit * 2.0 - 1.0
+}
+
 /// Connect, send, and reconnect, until the stream stops, fails, or the
 /// program ends.
 fn send(shared: &Shared, spec: &StreamSpec, server: &ServerUrl, key: &str) {
     let reconnect = &spec.settings.reconnect;
     let mut was_live = false;
-    // Attempts since the server last accepted the stream: each outage gets
-    // all of `max_retries`.
+    // Attempts since the server last accepted the stream.
     let mut attempts = 0u32;
+    // Consecutive active server refusals (rejected key, stream not allowed)
+    // after having been live.
+    let mut refusals = 0u32;
     // Connections in a row that dropped within `STABLE`: a server that
     // accepts the stream and drops it at once would otherwise be retried
-    // forever, so these are limited to `max_retries` too.
+    // forever.
     let mut short_lived = 0u32;
     // Until a connection has stayed up, a server that accepted every
     // connection (none failed) and dropped each of them (more than one) is
     // probably refusing the key; one that went away in between is not.
     let mut was_stable = false;
     let mut unreachable = false;
+    // Start of the current continuous outage (reset once a connection stays
+    // up for `STABLE`).
+    let mut outage_started: Option<Instant> = None;
     let outcome = loop {
         if shared.stopping() {
             break Ok(());
         }
-        let result = rtmp::Connection::publish(server, key, CONNECT_TIMEOUT, &shared.stop)
-            .with_context(|| format!("could not stream to {server}"));
-        let error = match result {
+        let result = rtmp::Connection::publish(
+            server,
+            key,
+            CONNECT_TIMEOUT,
+            &shared.stop,
+            shared.vod_reserved,
+        )
+        .with_context(|| format!("could not stream to {server}"));
+        let (error, refused) = match result {
             Ok(mut connection) => {
                 if shared.stopping() || program_ended(shared) {
                     break Ok(());
                 }
                 was_live = true;
+                shared.was_live.store(true, Ordering::Release);
                 shared.queue.lock().restart();
                 shared.request_keyframe();
-                shared.set_state(StreamState::Live, None);
                 let connected = Instant::now();
                 *shared.socket.lock() = connection.socket().ok();
                 attempts = 0;
+                refusals = 0;
                 let result = publish(&mut connection, shared, spec);
                 if connected.elapsed() >= STABLE {
                     short_lived = 0;
                     was_stable = true;
+                    outage_started = None;
                 } else {
                     short_lived += 1;
                 }
@@ -757,7 +1076,7 @@ fn send(shared: &Shared, spec: &StreamSpec, server: &ServerUrl, key: &str) {
                     connection.close(key);
                 }
                 *shared.socket.lock() = None;
-                match result {
+                let msg = match result {
                     Ok(()) => break Ok(()),
                     Err(err) if !was_stable && !unreachable && short_lived >= 2 => format!(
                         "the connection to {server} dropped {:.0} s after the server accepted \
@@ -767,11 +1086,18 @@ fn send(shared: &Shared, spec: &StreamSpec, server: &ServerUrl, key: &str) {
                         connected.elapsed().as_secs_f64()
                     ),
                     Err(err) => format!("the connection to {server} dropped: {err:#}"),
-                }
+                };
+                (msg, false)
             }
             Err(err) => {
-                unreachable = true;
-                format!("{err:#}")
+                let refused = rtmp::is_server_refused(&err);
+                if refused {
+                    refusals += 1;
+                } else {
+                    unreachable = true;
+                    refusals = 0;
+                }
+                (format!("{err:#}"), refused)
             }
         };
         let error = redact(&error, key);
@@ -779,37 +1105,76 @@ fn send(shared: &Shared, spec: &StreamSpec, server: &ServerUrl, key: &str) {
         if shared.stopping() {
             break Ok(());
         }
-        // A first connection that fails is a setup or key problem: say so
-        // at once rather than retry.
-        if !was_live {
+        // A refused key always fails at once; a network error on the first
+        // connection is retried only while another destination is live or
+        // connecting.
+        if !was_live && (refused || !shared.peer_active()) {
             break Err(error);
         }
         shared.queue.lock().disconnect();
-        if !reconnect.enabled || reconnect.max_retries == 0 {
+        if !reconnect.enabled || reconnect.max_retries == Some(0) {
             break Err(format!(
                 "{error}; not reconnecting (stream.reconnect is off)"
             ));
         }
-        if attempts >= reconnect.max_retries {
-            break Err(format!(
-                "gave up after {attempts} attempts to reconnect \
-                 (stream.reconnect.max_retries): {error}"
-            ));
+        let outage = *outage_started.get_or_insert_with(Instant::now);
+        if refused {
+            let limit = reconnect
+                .max_retries
+                .map_or(SERVER_REFUSAL_MAX_ATTEMPTS, |max| {
+                    max.min(SERVER_REFUSAL_MAX_ATTEMPTS)
+                });
+            if refusals >= limit {
+                break Err(format!(
+                    "the server refused the stream {refusals} times in a row: {error}"
+                ));
+            }
         }
-        if short_lived >= reconnect.max_retries {
-            break Err(format!(
-                "gave up after the server dropped the stream {short_lived} times in a row \
-                 within {} s of accepting it (stream.reconnect.max_retries): {error}",
-                STABLE.as_secs()
-            ));
+        if let Some(max) = reconnect.max_retries {
+            if attempts >= max {
+                break Err(format!(
+                    "gave up after {attempts} attempts to reconnect \
+                     (stream.reconnect.max_retries): {error}"
+                ));
+            }
+            if short_lived >= max {
+                break Err(format!(
+                    "gave up after the server dropped the stream {short_lived} times in a row \
+                     within {} s of accepting it (stream.reconnect.max_retries): {error}",
+                    STABLE.as_secs()
+                ));
+            }
+        } else {
+            if outage.elapsed() >= DEFAULT_OUTAGE_LIMIT {
+                break Err(format!(
+                    "gave up after 2 hours of continuous outage trying to reconnect: {error}"
+                ));
+            }
+            if !unreachable && short_lived >= DEFAULT_SHORT_LIVED_MAX {
+                break Err(format!(
+                    "gave up after the server dropped the stream {short_lived} times in a row \
+                     within {} s of accepting it: {error}",
+                    STABLE.as_secs()
+                ));
+            }
         }
         attempts += 1;
+        let delay = reconnect_delay(attempts, reconnect.delay_seconds, jitter_unit());
+        let resume = Instant::now() + delay;
+        let resume_wall = (Local::now() + chrono::Duration::from_std(delay).unwrap_or_default())
+            .to_rfc3339_opts(SecondsFormat::Millis, false);
+        *shared.next_retry.lock() = Some((resume, resume_wall));
         shared.set_state(StreamState::Reconnecting, Some(error));
-        let resume = Instant::now() + Duration::from_secs(reconnect.delay_seconds.into());
-        while Instant::now() < resume && !shared.stopping() && !program_ended(shared) {
-            thread::sleep(Duration::from_millis(50));
+        {
+            let mut queue = shared.queue.lock();
+            while !shared.stopping() && !program_ended(shared) {
+                if shared.queued.wait_until(&mut queue, resume).timed_out() {
+                    break;
+                }
+            }
         }
-        if program_ended(shared) {
+        *shared.next_retry.lock() = None;
+        if shared.stopping() || program_ended(shared) {
             break Ok(());
         }
     };
@@ -837,20 +1202,28 @@ fn program_ended(shared: &Shared) -> bool {
 /// connection fails.
 fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec) -> Result<()> {
     let settings = &spec.settings;
-    connection.send_metadata(&flv::metadata(&flv::Metadata {
-        width: spec.width,
-        height: spec.height,
-        fps: spec.fps,
-        // What the encoder makes now; a later retune isn't re-announced.
-        video_kbps: shared.video_kbps(),
-        audio_kbps: settings.audio_bitrate_kbps,
-        sample_rate: SAMPLE_RATE,
-        channels: CHANNELS,
-    }))?;
-    let audio_config = flv::audio_specific_config(SAMPLE_RATE, CHANNELS);
+    let mut audio = AudioPublisher {
+        vod: Vod::connection(shared.vod_reserved, connection.multitrack),
+        sent_config: false,
+    };
+    let mut requested = shared.control.vod_requested.load(Ordering::Acquire);
+    shared.update_vod(audio.vod, requested);
+    shared.set_state(StreamState::Live, None);
+    connection.send_metadata(&flv::metadata(
+        &flv::Metadata {
+            width: spec.width,
+            height: spec.height,
+            fps: spec.fps,
+            // What the encoder makes now; a later retune isn't re-announced.
+            video_kbps: shared.video_kbps(),
+            audio_kbps: settings.audio_bitrate_kbps,
+            sample_rate: SAMPLE_RATE,
+            channels: CHANNELS,
+        },
+        audio.vod.sends(),
+    ))?;
     let mut base: Option<Time> = None;
     let mut sent_config: Option<Arc<Vec<u8>>> = None;
-    let mut sent_audio_config = false;
     let mut next_poll = Instant::now() + POLL_INTERVAL;
     let mut rate = Rate {
         total: Some(shared.bytes_sent.load(Ordering::Relaxed)),
@@ -910,15 +1283,12 @@ fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec
                     }
                 }
                 Kind::Audio => {
-                    if !sent_audio_config {
-                        connection.send_audio(
-                            timestamp,
-                            &flv::aac_sequence_header(&audio_config, CHANNELS),
-                        )?;
-                        sent_audio_config = true;
+                    let before = audio.vod;
+                    let sent = audio.send(&media, |body| connection.send_audio(timestamp, body));
+                    if before != audio.vod && !shared.stopping() {
+                        shared.update_vod(audio.vod, requested);
                     }
-                    connection.send_audio(timestamp, &flv::aac_frame(&media.data, CHANNELS))?;
-                    rate.audio += media.data.len() as u64;
+                    rate.audio += sent?;
                 }
             }
         }
@@ -928,6 +1298,11 @@ fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec
         counted = connection.bytes_sent;
         if Instant::now() >= next_poll {
             next_poll = Instant::now() + POLL_INTERVAL;
+            let now_requested = shared.control.vod_requested.load(Ordering::Acquire);
+            if now_requested != requested {
+                requested = now_requested;
+                shared.update_vod(audio.vod, requested);
+            }
             connection.poll()?;
         }
         if rate.since.elapsed() >= RATE_INTERVAL {
@@ -1020,7 +1395,173 @@ mod tests {
             ts: Time::from_nanos(ms * 1_000_000),
             kind,
             data: Vec::new(),
+            vod: None,
             config: None,
+        }
+    }
+
+    #[test]
+    fn vod_reconnect_repeats_both_headers_while_other_outputs_stay_byte_identical() {
+        let mut packet = media(10, Kind::Audio);
+        packet.data = vec![31, 32];
+        packet.vod = Some(Arc::from([45, 46]));
+        let publish = |reserved: bool| {
+            let mut audio = AudioPublisher {
+                vod: Vod::connection(reserved, Some(true)),
+                sent_config: false,
+            };
+            let mut sent = Vec::new();
+            for _ in 0..2 {
+                let bytes = audio
+                    .send(&packet, |body| {
+                        sent.push(body.to_vec());
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(bytes, if reserved { 4 } else { 2 });
+            }
+            sent
+        };
+        let legacy = vec![
+            vec![0xaf, 0, 0x11, 0x90],
+            vec![0xaf, 1, 31, 32],
+            vec![0xaf, 1, 31, 32],
+        ];
+        assert_eq!(publish(false), legacy);
+        let both = publish(true);
+        assert_eq!(both, publish(true));
+        assert_eq!(both.len(), 6);
+        assert_eq!(
+            [&both[0], &both[2], &both[4]],
+            [&legacy[0], &legacy[1], &legacy[2]]
+        );
+        assert_eq!(both[1], b"\x95\x00mp4a\x01\x11\x90");
+        assert_eq!(both[3], b"\x95\x01mp4a\x01\x2d\x2e");
+        assert_eq!(both[5], both[3]);
+    }
+
+    #[test]
+    fn vod_failures_warn_and_never_substitute_live_aac_for_missing_archive_audio() {
+        let warning = |vod: Vod| vod.warning(StreamService::Twitch).unwrap();
+        assert!(warning(Vod::Off).contains("next stream start"));
+        assert!(
+            Vod::Off
+                .warning(StreamService::Custom)
+                .unwrap()
+                .contains("only works on Twitch")
+        );
+        assert!(warning(Vod::connection(true, None)).contains("did not confirm"));
+        let mut packet = media(10, Kind::Audio);
+        packet.data = vec![7];
+        for support in [Some(true), Some(false)] {
+            let mut audio = AudioPublisher {
+                vod: Vod::connection(true, support),
+                sent_config: false,
+            };
+            let mut sent = Vec::new();
+            audio
+                .send(&packet, |body| {
+                    sent.push(body.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(sent, [vec![0xaf, 0, 0x11, 0x90], vec![0xaf, 1, 7]]);
+            assert!(warning(audio.vod).contains("IS going into the VOD"));
+            assert_eq!(
+                audio.vod,
+                if support == Some(false) {
+                    Vod::Refused
+                } else {
+                    Vod::EncodeFailed
+                }
+            );
+        }
+        packet.vod = Some(Arc::from([9]));
+        let mut audio = AudioPublisher {
+            vod: Vod::Sending,
+            sent_config: false,
+        };
+        assert!(
+            audio
+                .send(&packet, |body| {
+                    anyhow::ensure!(body[0] != 0x95, "lost the VOD track");
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(audio.vod, Vod::SendFailed);
+        assert!(warning(audio.vod).contains("IS going into the VOD"));
+    }
+
+    #[test]
+    fn vod_and_live_share_frame_boundaries_through_gaps_overlaps_and_a_late_join() {
+        // Encode each stereo frame as its first channel, one byte per
+        // sample, so the exact offsets and gaps are observable.
+        #[derive(Default)]
+        struct Pcm(VecDeque<u8>);
+        impl AudioEncoder for Pcm {
+            fn delay(&self) -> u32 {
+                128
+            }
+            fn encode(&mut self, samples: &[f32]) -> Result<Vec<Vec<u8>>> {
+                self.0.extend(samples.iter().step_by(2).map(|s| *s as u8));
+                let mut out = Vec::new();
+                while self.0.len() >= 1024 {
+                    out.push(self.0.drain(..1024).collect());
+                }
+                Ok(out)
+            }
+        }
+        let mut track = AudioTrack::new(Pcm::default());
+        let mut order = Interleaver::default();
+        let epoch = Time::from_nanos(100_000_000);
+        track
+            .add(
+                &[1.; 2 * 6000],
+                None,
+                epoch,
+                || panic!("unused encoder"),
+                &mut order,
+            )
+            .unwrap();
+        for (at, count, value) in [(6000, 1200, 2), (8400, 1600, 4), (9600, 1664, 6)] {
+            track
+                .add(
+                    &vec![value as f32; 2 * count],
+                    Some(&vec![(value + 1) as f32; 2 * count]),
+                    epoch.add_ticks(at, SAMPLE_RATE),
+                    || Ok(Pcm::default()),
+                    &mut order,
+                )
+                .unwrap();
+        }
+        assert_eq!(order.audio.len(), 11);
+        for (i, packet) in order.audio.iter().enumerate() {
+            assert_eq!(
+                packet.ts.ticks_since(epoch, SAMPLE_RATE),
+                i as i64 * 1024 - 128
+            );
+            if i < 5 {
+                assert!(packet.vod.is_none());
+                continue;
+            }
+            for (j, (&live, &vod)) in packet
+                .data
+                .iter()
+                .zip(packet.vod.as_deref().unwrap())
+                .enumerate()
+            {
+                assert_eq!(
+                    (live, vod),
+                    match i * 1024 + j {
+                        ..6000 => (1, 0),
+                        6000..7200 => (2, 3),
+                        7200..8400 => (0, 0),
+                        8400..10000 => (4, 5),
+                        _ => (6, 7),
+                    }
+                );
+            }
         }
     }
 
@@ -1085,5 +1626,43 @@ mod tests {
             "NetStream.Publish.BadName (<stream key> in use)"
         );
         assert_eq!(redact("no key here", ""), "no key here");
+    }
+
+    #[test]
+    fn reconnect_delay_grows_with_jitter_and_honors_explicit_delay() {
+        // Explicit delay keeps its exact meaning.
+        for attempt in 1..=8 {
+            assert_eq!(
+                reconnect_delay(attempt, Some(7), 0.8),
+                Duration::from_secs(7)
+            );
+        }
+        // Default schedule grows 2 s -> 4 s -> 8 s -> 16 s -> 30 s with zero jitter.
+        let expected = [2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
+        for (i, ms) in expected.iter().enumerate() {
+            assert_eq!(
+                reconnect_delay((i + 1) as u32, None, 0.0),
+                Duration::from_millis(*ms)
+            );
+        }
+        // Jitter stays within ±10% and clamped to [2 s, 30 s].
+        assert_eq!(reconnect_delay(1, None, -1.0), Duration::from_millis(2_000));
+        assert_eq!(reconnect_delay(1, None, 1.0), Duration::from_millis(2_200));
+        assert_eq!(reconnect_delay(3, None, -1.0), Duration::from_millis(7_200));
+        assert_eq!(reconnect_delay(3, None, 1.0), Duration::from_millis(8_800));
+        assert_eq!(
+            reconnect_delay(5, None, -1.0),
+            Duration::from_millis(27_000)
+        );
+        assert_eq!(reconnect_delay(5, None, 1.0), Duration::from_millis(30_000));
+    }
+
+    #[test]
+    fn server_refused_is_detected_through_anyhow_context() {
+        let refused: anyhow::Error = rtmp::ServerRefused("bad key".into()).into();
+        let wrapped = refused.context("could not stream to rtmp://127.0.0.1/live");
+        assert!(rtmp::is_server_refused(&wrapped));
+        let net = anyhow::anyhow!("connection refused").context("could not stream");
+        assert!(!rtmp::is_server_refused(&net));
     }
 }

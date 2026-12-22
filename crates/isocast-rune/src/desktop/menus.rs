@@ -2,8 +2,8 @@
 use rune::{El, Key, KeyEvent, MenuItem, Tx, col, row};
 
 use crate::{
-    App, canvas, diagnostics, hotkeys, kit, library, projectors, properties, remote, scenes,
-    settings, sources, wizard,
+    App, canvas, diagnostics, history, hotkeys, kit, library, projectors, properties, remote,
+    scenes, settings, sources, wizard,
 };
 
 type Entry = (&'static str, fn(&mut App));
@@ -53,6 +53,7 @@ const MENUS: &[Menu] = &[
         &[
             ("Undo", App::undo),
             ("Redo", App::redo),
+            ("History…", history::open),
             ("Source Properties…", selected),
             ("Remove Selected Source", sources::delete_selected),
         ],

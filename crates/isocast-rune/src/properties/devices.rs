@@ -69,6 +69,7 @@ pub(super) fn handled(s: &App, key: &str) -> bool {
     };
     let src = &s.properties.source;
     match (s.properties.kind(), key) {
+        ("camera" | "microphone", "device_name" | "device_model") => true,
         ("camera", "device") => !d.cameras.is_empty(),
         ("camera", "width" | "height" | "fps") => {
             camera(d, src).is_some_and(|c| !c.formats.is_empty())
@@ -136,6 +137,21 @@ pub(super) fn append(s: &App, mut body: El) -> El {
             "Device",
             choice(s, "device", "Camera", &selected, options, |s, value| {
                 write(&mut s.properties, "device", value);
+                let found = s
+                    .session
+                    .devices
+                    .as_ref()
+                    .and_then(|d| camera(d, &s.properties.source))
+                    .map(|c| (c.name.clone(), c.model.clone()));
+                let (name, model) = match found {
+                    Some((n, m)) => (
+                        (!n.is_empty()).then_some(json!(n)).unwrap_or(Value::Null),
+                        (!m.is_empty()).then_some(json!(m)).unwrap_or(Value::Null),
+                    ),
+                    None => (Value::Null, Value::Null),
+                };
+                write(&mut s.properties, "device_name", name);
+                write(&mut s.properties, "device_model", model);
                 reconcile_camera(s);
             }),
         ));
@@ -389,8 +405,27 @@ fn microphone(s: &App, body: El, d: &Devices) -> El {
     let body = body.child(line(
         "Device",
         choice(s, "device", "Microphone", &current, options, |s, v| {
+            let is_default = v.as_str() == Some("default");
             let p = &mut s.properties;
             write(p, "device", v);
+            let matched = if is_default {
+                None
+            } else {
+                s.session.devices.as_ref().and_then(|d| mic(d, &p.source))
+            };
+            let (name, model) = match matched {
+                Some(m) => (
+                    (!m.name.is_empty())
+                        .then_some(json!(m.name))
+                        .unwrap_or(Value::Null),
+                    (!m.model.is_empty())
+                        .then_some(json!(m.model))
+                        .unwrap_or(Value::Null),
+                ),
+                None => (Value::Null, Value::Null),
+            };
+            write(p, "device_name", name);
+            write(p, "device_model", model);
             if let Some(m) = s.session.devices.as_ref().and_then(|d| mic(d, &p.source))
                 && let Some(channels) = p.source["channels"].as_array()
                 && channels

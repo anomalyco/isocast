@@ -454,24 +454,8 @@ impl GpuRingFrame {
                 size.0, size.1
             ));
         };
-        let max_dim = gpu.device.limits().max_texture_dimension_2d;
-        if size.0 > max_dim || size.1 > max_dim {
-            return Err(format!(
-                "temporal ring texture {}x{} exceeds GPU limit {max_dim}",
-                size.0, size.1
-            ));
-        }
-        let val_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let oom_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let texture = canvas_texture(gpu, renderer.format(), size);
-        let oom_err = crate::gpu::block_on(oom_scope.pop());
-        let val_err = crate::gpu::block_on(val_scope.pop());
-        if let Some(err) = oom_err.or(val_err) {
-            return Err(format!(
-                "temporal ring texture {}x{} allocation failed: {err}",
-                size.0, size.1
-            ));
-        }
+        let texture = canvas_texture(gpu, renderer.format(), size)
+            .map_err(|err| format!("temporal ring texture {}x{}: {err:#}", size.0, size.1))?;
         let frame = GpuFrame {
             width: size.0,
             height: size.1,
@@ -1292,7 +1276,7 @@ program = { encoder = { codec = "hevc", quality = 70 } }
         let unchanged = HashMap::new();
         rings.sync_sources(&[(src.clone(), 60)], &unchanged);
 
-        let small_tex = canvas_texture(&gpu, renderer.format(), (16, 16));
+        let small_tex = canvas_texture(&gpu, renderer.format(), (16, 16)).unwrap();
         let small_frame = GpuFrame {
             width: 16,
             height: 16,
@@ -1306,7 +1290,7 @@ program = { encoder = { codec = "hevc", quality = 70 } }
         assert_eq!(rings.total_allocated_bytes(), 16 * 16 * 16 * 4);
 
         // Jump upward 2x in each dimension (4x bytes/slot -> 4 slots max).
-        let big_tex = canvas_texture(&gpu, renderer.format(), (32, 32));
+        let big_tex = canvas_texture(&gpu, renderer.format(), (32, 32)).unwrap();
         let big_frame = GpuFrame {
             width: 32,
             height: 32,

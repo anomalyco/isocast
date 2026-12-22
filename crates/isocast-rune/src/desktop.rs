@@ -11,8 +11,8 @@ pub use quit::Quit;
 use rune::{Color, Cx, El, col, row};
 
 use crate::{
-    App, canvas, controls, daemon::Link, diagnostics, hotkeys, kit, library, mixer, projectors,
-    properties, remote, scenes, settings, sources, wizard,
+    App, canvas, controls, daemon::Link, diagnostics, history, hotkeys, kit, library, mixer,
+    projectors, properties, remote, scenes, settings, sources, wizard,
 };
 
 pub fn open_panel(s: &mut App, panel: &str) {
@@ -22,6 +22,7 @@ pub fn open_panel(s: &mut App, panel: &str) {
         "diagnostics" => diagnostics::open(s),
         "hotkeys" => hotkeys::open(s),
         "library" => library::open(s),
+        "history" => history::open(s),
         "projectors" => projectors::open(s),
         "remote" => remote::open(s),
         "scenes" | "add-scene" => scenes::add(s),
@@ -71,6 +72,7 @@ fn dialog(s: &App) -> Option<El> {
         "remote" => remote::dialog(s),
         "projectors" => projectors::dialog(s),
         "library" => library::dialog(s),
+        "history" => history::dialog(s),
         "hotkeys" => hotkeys::dialog(s),
         "diagnostics" => diagnostics::dialog(s),
         _ => None,
@@ -185,20 +187,31 @@ fn window(s: &App, cx: &mut Cx<App>) -> El {
             kit::ink()
         };
         let close = kit::icon("dismiss-notice", "x", "Dismiss", |s| s.notice = None);
+        let offer = notice.offer(&s.session).filter(|_| !s.busy_with_dialog());
+        let offer = offer.map(|offer| {
+            let run = offer.run.clone();
+            kit::button("notice-offer", offer.label, move |s| run(s)).shrink_by(0.)
+        });
         let banner = row()
             .key("notice")
             .role("status")
             .pin(None, None, Some(16.), Some(34.))
             .max_w(520.)
             .center_y()
+            .justify_between()
             .fill(kit::header())
             .border(1., kit::line())
             .radius(6.)
             .px(12.)
             .py(6.)
             .gap(8.)
-            .child(kit::label(&notice.message).max_w(448.).wrap().color(color))
-            .child(close);
+            .child(
+                kit::label(&notice.message)
+                    .max_w(if offer.is_some() { 380. } else { 448. })
+                    .wrap()
+                    .color(color),
+            )
+            .child(row().center_y().gap(8.).children(offer).child(close));
         root = root.child(banner);
     }
     root.on_layout(|s: &mut App, [_, _, w, h]| {

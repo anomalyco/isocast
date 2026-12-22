@@ -1,13 +1,15 @@
 //! Rune owns one state per window. Worker replies enter only at the poll
 //! boundary, before the view for that frame is built.
+use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use rune::{Tx, Waker};
 
 use crate::{
-    canvas, client, controls, daemon::Link, desktop, diagnostics, engine, hotkeys, library, mixer,
-    preview, projectors, properties, remote, scenes, session::Session, settings, sources, wizard,
+    canvas, client, controls, daemon::Link, desktop, diagnostics, engine, history, hotkeys,
+    library, mixer, preview, projectors, properties, remote, scenes, session::Session, settings,
+    sources, wizard,
 };
 
 pub struct Confirmation {
@@ -20,6 +22,35 @@ pub struct Notice {
     pub message: String,
     pub error: bool,
     until: f64,
+    offer: Option<Offer>,
+}
+
+/// A notice's one button.
+#[derive(Clone)]
+pub struct Offer {
+    pub label: &'static str,
+    /// The setup revision it answers. An edit since then takes the button
+    /// away: it would undo that edit too.
+    revision: Option<u64>,
+    pub run: Rc<dyn Fn(&mut App)>,
+}
+
+impl Notice {
+    pub fn offers(&self) -> bool {
+        self.offer.is_some()
+    }
+
+    pub fn until(&self) -> f64 {
+        self.until
+    }
+
+    pub fn offer(&self, session: &Session) -> Option<&Offer> {
+        self.offer.as_ref().filter(|offer| {
+            offer
+                .revision
+                .is_none_or(|revision| !session.editing() && session.revision <= revision)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -45,6 +76,7 @@ pub struct App {
     pub settings: settings::State,
     pub remote: remote::State,
     pub library: library::State,
+    pub history: history::State,
     pub hotkeys: hotkeys::State,
     pub projectors: projectors::State,
     pub diagnostics: diagnostics::State,
@@ -78,6 +110,11 @@ impl App {
             state.layout = desktop::Layout::load();
         }
         state
+    }
+
+    /// A sheet is up, and nothing outside it takes a press.
+    pub fn busy_with_dialog(&self) -> bool {
+        !self.dialog.is_empty() || self.confirmation.is_some() || self.quit != desktop::Quit::Idle
     }
 
     pub fn connected(&self) -> bool {
@@ -125,6 +162,35 @@ impl App {
             message: message.into(),
             error: false,
             until: self.now + 4.,
+            offer: None,
+        });
+    }
+
+    /// A toast that takes a while to read.
+    pub fn toast_long(&mut self, message: impl Into<String>) {
+        self.toast(message);
+        if let Some(notice) = &mut self.notice {
+            notice.until = self.now + 8.;
+        }
+    }
+
+    /// A toast with a button, up as long as an error: it is there to be used.
+    pub fn offer(
+        &mut self,
+        message: impl Into<String>,
+        label: &'static str,
+        revision: Option<u64>,
+        run: Rc<dyn Fn(&mut App)>,
+    ) {
+        self.notice = Some(Notice {
+            message: message.into(),
+            error: false,
+            until: self.now + 8.,
+            offer: Some(Offer {
+                label,
+                revision,
+                run,
+            }),
         });
     }
 
@@ -133,6 +199,7 @@ impl App {
             message: message.into(),
             error: true,
             until: self.now + 8.,
+            offer: None,
         });
     }
 }
@@ -163,6 +230,7 @@ fn pump(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         changed |= crate::update_host::poll(s, tx);
     }
     mixer::poll(s, tx);
+    changed |= history::poll(s, now, tx);
     changed |= remote::poll(s, now, tx);
     changed |= hotkeys::poll(s, now, tx);
     changed |= wizard::poll(s, now, tx);

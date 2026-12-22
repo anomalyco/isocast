@@ -1,9 +1,10 @@
 # Isocast
 
-**A free, open-source OBS alternative for Mac and Linux that records every source as its own file.**
+**A free, open-source OBS alternative for Mac, Linux and Windows that records every source as its own file, and that AI agents can run.**
 
 Isocast is a screen recorder and streaming app for macOS on Apple silicon
-and for Linux (Ubuntu 24.04 and Debian 12). It works like OBS, with
+and for Linux (Ubuntu 24.04 and Debian 12), with an early preview for
+Windows. It works like OBS, with
 scenes, sources, transitions and an audio mixer, and it also saves each
 screen, window and camera as a separate full-quality file (ISO
 recording), all on one clock. On a Mac it uses
@@ -14,7 +15,7 @@ in Rust, MIT or Apache 2.0.
 
 ![Isocast recording: the Screen scene shows a terminal with a picture-in-picture photo and a title, above the recording timer, frame rate, dropped frames and CPU; below are the scenes, the sources with their ISO badges, the audio mixer and the Controls dock with Stop, Pause, Marker, Replay Buffer, Virtual Camera and Studio Mode](docs/images/app.png)
 
-[Download for Mac or Linux](https://github.com/anomalyco/isocast/releases) ·
+[Download](https://github.com/anomalyco/isocast/releases) ·
 [Getting started](docs/getting-started.md) ·
 [Isocast vs OBS](#isocast-vs-obs) · [FAQ](#faq)
 
@@ -34,21 +35,28 @@ in Rust, MIT or Apache 2.0.
   over is listed with the reason. Tools that speak obs-websocket (Touch
   Portal, community Stream Deck plugins, obs-websocket scripts) work
   unchanged.
-- **Scriptable.** The app, the `isocast` command and AI agents (over MCP)
-  drive the same engine, so anything you can click you can automate.
+- **Your AI agent can run it.** Connect OpenCode, Claude Code, Codex or
+  Cursor with one command. An agent can see your scenes, build new ones,
+  switch them, start a stream and check what's wrong. Every change is a
+  version you can undo ([connect an agent](docs/agents.md)).
+- **Scriptable.** The app, the `isocast` command and agents drive the same
+  engine, so anything you can click you can automate.
 
 ## Isocast vs OBS
 
 | | Isocast | OBS Studio |
 |---|---|---|
 | Price and licence | Free, MIT or Apache 2.0 | Free, GPL |
-| Platforms | macOS 14+ on Apple silicon; Linux (Ubuntu 24.04, Debian 12) | macOS, Windows, Linux |
+| Platforms | macOS 14+ on Apple silicon; Linux (Ubuntu 24.04, Debian 12); Windows x64 preview | macOS, Windows, Linux |
 | Scenes, sources, transitions, Studio Mode | Yes | Yes |
 | Each source as its own file (ISO), on one clock | Built in | Not built in (third-party Source Record plugin) |
 | CPU for the same recording ([benchmarks](docs/benchmarks.md)) | About half of OBS's | Baseline |
 | Memory, 1080p60 on a base M2 | 88 MiB | 630 MiB |
 | Edit the ISO files after recording | Export a take to Final Cut Pro, Premiere Pro or Resolve, every angle on its own track | No, use another editor |
 | Control | App, `isocast` CLI, MCP, and obs-websocket v5 (off by default) | App, obs-websocket and scripts |
+| AI agents | Built in (MCP), with a picture and an undo for every change | Third-party tools over obs-websocket |
+| Setup history: compare, restore and undo any change | Built in | Undo until you quit |
+| Music kept out of the Twitch VOD | A switch on each source | Yes, by audio track |
 | Stream Deck | Through obs-websocket (community plugins, Touch Portal); not Elgato's official OBS actions | Official Elgato plugin |
 | Replay buffer | Yes | Yes |
 | Virtual camera | Yes | Yes, mature |
@@ -61,10 +69,10 @@ in Rust, MIT or Apache 2.0.
 | Adjusts quality live when the machine falls behind | Built in (never the recording) | No |
 | Track record | New, in alpha | Years of polish |
 
-OBS is the better choice today if you need Windows, a specific OBS
-plugin, Elgato's official Stream Deck actions, or years of proven polish.
-Isocast is for Mac and Linux users who want separate files per source, a
-lighter app, or a recorder they can script.
+OBS is the better choice today if you need a proven Windows app, a specific
+OBS plugin, Elgato's official Stream Deck actions, or years of polish.
+Isocast is for people who want separate files per source, a lighter app, or
+a recorder that they or their agent can script.
 
 ![Isocast compared with OBS 32.2.2: less CPU, less memory, faster stop and launch, and no skipped frames on a base M2](docs/images/benchmark.png)
 
@@ -76,11 +84,22 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
 
 ## Features
 
-**In Isocast 0.0.10 (the current download), on a Mac:**
+**On a Mac:**
 
+- **Agents:** seven MCP tools cover the whole app. `overview` reads the setup
+  and its problems, `apply` changes it and returns a picture of each scene it
+  changed, and a mistake is refused with the valid values.
+- **History:** every change is a version with who made it and when. Undo it,
+  compare two versions, or restore one source, one scene or everything.
+- **Stream starter:** `isocast template apply stream-starter` makes Starting
+  soon, Live, Camera, Be right back and Ending scenes from your screen,
+  camera and microphone, with a countdown, your handle and Twitch chat.
+- **Leave out of Twitch VOD:** play music live and keep it out of the
+  recording Twitch saves.
 - Scenes and sources: screens, windows, cameras, microphones, desktop
   audio, one app's audio or everything but some apps (macOS 14.2+),
-  pictures, videos (including WebM and MKV), text and web pages, with
+  pictures, videos (including WebM and MKV), text, countdowns, Twitch chat
+  and web pages, with
   filters and an audio mixer.
 - Transitions, including stingers with track mattes (WebM in VP8 or VP9,
   with transparency), and Studio Mode.
@@ -145,12 +164,11 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   recording, before frames drop.
 - Automatic updates. macOS prompts name the engine "Isocast Engine".
 
-**On Linux (new in 0.0.10):**
+**On Linux:**
 
 - Screens and single windows, chosen in your desktop's screen-sharing
   dialog (or with `isocast screen pick`), cameras (including NV12-only
-  ones), microphones, desktop audio, media files and web pages (Ubuntu
-  24.04 only), recorded to the program and ISO files.
+  ones), microphones, desktop audio, media files and web pages, recorded to the program and ISO files.
 - NVENC on NVIDIA GPUs: 1080p60 recording without dropped frames on a
   tested Tesla T4.
 - Previews through shared memory when the app and engine run on the same
@@ -166,12 +184,16 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   window's ISO keeps its last picture until the take stops; window capture
   on GNOME and KDE isn't tested yet.
 
+**On Windows (x64 preview):** scenes and sources, the program and each source
+in its own file with NVENC or Media Foundation, and streaming at a different
+size from the recording. The installer isn't code-signed yet.
+
 **Coming next** (not in a release yet; see [coming soon](docs/coming.md)):
 
 - **More remote control:** live video for every monitor, not just the
   program, and a choice of where its sound plays.
-- **Windows:** the next release (0.0.11), once its installer is
-  code-signed.
+- **Windows:** a code-signed installer, and a virtual camera that works in
+  every app.
 - Later ideas: running real OBS plugins in a
   helper process, Elgato Stream Deck's own protocol, shader filters and
   WebAssembly sources.
@@ -284,9 +306,7 @@ sudo apt install -t bookworm-backports libpipewire-0.3-0 pipewire wireplumber
 sha256sum --ignore-missing -c SHA256SUMS && sudo apt install ./isocast-*-debian12-$(dpkg --print-architecture).deb
 ```
 
-**Browser sources:** in 0.0.10 the Ubuntu 24.04 `.deb` includes the browser
-helper and the Debian 12 `.deb` omits it. Starting with 0.0.11 both packages
-build the helper for their own distribution. The tarball needs WebKitGTK 6
+**Browser sources:** both `.deb` packages include the browser helper. The tarball needs WebKitGTK 6
 and GTK 4's `gtk4-broadwayd`. On Ubuntu, use the `.deb` to install the
 AppArmor profile for WebKit's sandbox. Run `isocast doctor` to check it.
 
@@ -294,8 +314,7 @@ AppArmor profile for WebKit's sandbox. Run `isocast doctor` to check it.
 choose `isocast-linux-<arch>.tar.gz` for `uname -m` (`x86_64` or `aarch64`).
 The portable build targets Debian 12's glibc 2.36 or newer. Install the
 runtime libraries listed in the archive's `README.txt`, then run its
-`./install.sh`; don't install it over a `.deb`. The older **0.0.10**
-tarballs were built on Ubuntu 24.04, not Debian 12.
+`./install.sh`; don't install it over a `.deb`.
 
 **First launch:** Isocast uses your distro’s OpenH264 for software H.264
 encoding and live previews if you haven’t installed Cisco’s binary. The wizard
@@ -322,6 +341,15 @@ reports capture and codec problems.
 `isocast engine shutdown`, then download the newer `.deb` and
 `SHA256SUMS` into an empty folder and repeat the commands above. Settings
 and recordings stay in place.
+
+### Windows (preview)
+
+1. Get `Isocast-…-windows-x64-setup.exe` from
+   [Releases](https://github.com/anomalyco/isocast/releases).
+2. Run it. The installer isn't signed yet, so SmartScreen shows a warning:
+   choose **More info**, then **Run anyway**.
+
+You need 64-bit Windows 11 or 10.
 
 Isocast is in alpha: expect rough edges, and keep a backup recorder for
 anything you can't redo.
@@ -388,13 +416,19 @@ own OBS plugin rather than obs-websocket, so they don't connect.
 **Does it support stingers and WebM?**
 Yes: stinger transitions with track mattes, and WebM (VP8 or VP9, with
 transparency) and MKV files in media sources and stingers, so older OBS
-stingers in VP8 work too. Stinger audio isn't played yet.
+stingers in VP8 work too. Stingers play their sound.
 
 **Can I edit in Isocast?**
 No, Isocast is a recorder. Export a take to your editor instead:
 `isocast project export-nle` writes a Final Cut Pro, Premiere Pro,
 Resolve or OpenTimelineIO project with every ISO source on its own track,
 pointing at the files you recorded. Nothing is re-encoded or copied.
+
+**Can an AI agent set up or run my stream?**
+Yes. [Connect it](docs/agents.md), then ask for what you want: "make me a be
+right back scene", "why is my mic quiet?". The agent can also start and stop
+recordings and streams, so give it the same care as any tool that can act for
+you. Everything it changes in your setup is in **Edit › History**, with Undo.
 
 **Can it stream to Twitch or YouTube?**
 Yes: Twitch, YouTube, Kick, Facebook or any RTMP/RTMPS server, or
@@ -414,8 +448,8 @@ Yes and yes: free, MIT or Apache 2.0. It's a new app written in Rust, not
 a fork of OBS, and no OBS code was read or copied.
 
 **Does it work on Windows or Linux?**
-Linux, yes, from 0.0.10: Ubuntu 24.04 and Debian 12 (see
-[Download](#download)). Windows comes in the next release.
+Linux, yes: Ubuntu 24.04 and Debian 12. Windows has an early x64 preview
+(see [Download](#download)).
 
 ## Docs
 
@@ -423,6 +457,7 @@ Linux, yes, from 0.0.10: Ubuntu 24.04 and Debian 12 (see
   [recording](docs/recording.md), [streaming](docs/streaming.md)
 - [Hotkeys](docs/hotkeys.md), [scenes as code](docs/scenes.md),
   [plugins](docs/plugins.md)
+- [Let an AI agent run Isocast](docs/agents.md)
 - References: [CLI](docs/cli.md), [setup files](docs/setup-reference.md),
   [MCP tools for agents](docs/mcp-tools.md)
 - [Benchmarks against OBS](docs/benchmarks.md),

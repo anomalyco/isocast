@@ -1308,6 +1308,7 @@ mod tests {
         assert!(!still_lockstep_update(&mut overload_event));
 
         let mut setup_event = Update::Event(Box::new(Event::SetupChanged {
+            version: None,
             revision: 3,
             by: None,
         }));

@@ -2663,6 +2663,8 @@ impl Settings {
         };
         let revision = app.session.borrow().revision;
         let params = ApplyParams {
+            message: None,
+            by: Some("app".into()),
             revision,
             change: Change::Setup(Box::new(typed)),
             live: false,

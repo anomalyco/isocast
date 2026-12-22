@@ -8,12 +8,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use isocast_client::DaemonError;
 use isocast_protocol::api::{
-    Applied, ApplyParams, Capacity, CapacityEstimate, CapacityParams, CheckStatus, DoctorParams,
-    EngineInfo, EngineState, Event, EventKind, Frame, FrameParams, FramesParams, ImportObsParams,
-    Live, Marked, Method, Plan, Refreshed, Report, RpcError, Snapshot, SnapshotParams, SourceRun,
-    StartParams, Started, Status, StopAccepted, StreamDestinationParams, StreamDestinations,
-    StreamKey, StreamKeyParams, StreamKeyTarget, StreamStartParams, Streaming, Switched,
-    TuneParams, Tuning, WatchParams,
+    Applied, ApplyChecked, ApplyCheckedParams, ApplyParams, Capacity, CapacityEstimate,
+    CapacityParams, CheckStatus, DoctorParams, EngineInfo, EngineState, Event, EventKind, Frame,
+    FrameParams, FramesParams, ImportObsParams, Live, Marked, Method, Overview, Plan,
+    ProblemSeverity, Refreshed, Report, RpcError, Snapshot, SnapshotParams, SourceRun, StartParams,
+    Started, Status, StopAccepted, StreamDestinationParams, StreamDestinations, StreamKey,
+    StreamKeyParams, StreamKeyTarget, StreamStartParams, Streaming, Switched, TuneParams, Tuning,
+    WatchParams,
 };
 use isocast_protocol::change::{Change, Difference, DifferenceOp};
 use isocast_protocol::devices::Devices;
@@ -28,6 +29,7 @@ mod client;
 mod data;
 mod debug;
 mod engines;
+mod history;
 mod hotkeys;
 mod library;
 mod mcp;
@@ -41,6 +43,7 @@ mod replay;
 mod roots;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod shared_frames;
+mod template;
 mod virtual_camera;
 mod websocket;
 
@@ -117,6 +120,19 @@ enum MachineCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List setup versions, compare them, save a checkpoint or restore one.
+    History(history::HistoryArgs),
+    /// Undo the last change in this collection, or N changes.
+    Undo {
+        /// Refuse if this is no longer the newest version id.
+        #[arg(long)]
+        expected: Option<String>,
+        /// Number of edits to undo (default 1).
+        steps: Option<usize>,
+        /// Print the engine's JSON result.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remote-control settings, pairing and client identities.
     Remote(remote::RemoteArgs),
     /// Read a bounded page from a redacted report preview.
@@ -185,6 +201,12 @@ enum Command {
     Setup {
         #[command(subcommand)]
         command: SetupCommand,
+    },
+    /// Make a whole stream setup from a template: starting, live, camera,
+    /// break and ending scenes with this machine's devices.
+    Template {
+        #[command(subcommand)]
+        command: template::TemplateCommand,
     },
     /// Scene collections, as in OBS: named sets of scenes, sources,
     /// transitions and the canvas size, swapped as a whole. The one in use
@@ -301,6 +323,12 @@ enum Command {
     },
     /// Show whether isocastd is recording, with live counters.
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one compact summary of the live setup, scenes, sources, audio
+    /// levels, connected devices, permissions, outputs and problems.
+    Overview {
         #[arg(long)]
         json: bool,
     },
@@ -498,10 +526,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Change an audio source's program mix in the live setup: gain in dB,
-    /// mute, sync offset in ms (positive is later), balance (-1 left to 1
-    /// right) and monitoring (hearing it through `audio.monitoring_device`).
-    /// A running recording follows all but the offset at once.
+    /// Change a source's audio in the live setup. A running recording
+    /// follows all but the sync offset at once. To change Twitch VOD
+    /// routing live, exclude at least one source before stream start.
     Audio {
         source: String,
         /// Downmix to mono (before balance) in the program and monitor.
@@ -510,20 +537,29 @@ enum Command {
         /// Keep the source's stereo channels in the program and monitor.
         #[arg(long)]
         stereo: bool,
+        /// Exclude from Twitch VODs. Set false to include.
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        leave_out_of_vod: Option<bool>,
+        /// Program gain in dB (-60 to 24).
         #[arg(long, allow_hyphen_values = true)]
         gain: Option<f64>,
+        /// Mute in the program and monitor.
         #[arg(long, conflicts_with = "unmute")]
         mute: bool,
+        /// Restore the source at its configured gain.
         #[arg(long)]
         unmute: bool,
+        /// Sync offset in milliseconds (positive is later).
         #[arg(long, allow_hyphen_values = true)]
         offset: Option<i32>,
+        /// Balance from -1 (left) to 1 (right).
         #[arg(long, allow_hyphen_values = true)]
         balance: Option<f64>,
         /// off, monitor_only (heard, left out of the program mix) or
         /// monitor_and_output.
         #[arg(long, value_parser = parse_monitoring)]
         monitor: Option<isocast_protocol::Monitoring>,
+        /// Print the applied revision and any notes as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -607,17 +643,38 @@ enum Command {
         json: bool,
     },
     /// Make a change to the live setup, if it is still at --revision (from
-    /// `plan` or `get`; 0 when there is no live setup yet).
+    /// `plan` or `get`; 0 when there is no live setup yet). With --checked,
+    /// revision is optional, touched sources are waited on event-driven, and
+    /// problems plus a contact sheet of changed scenes are returned.
     Apply {
+        /// Why this setup changed (at most 500 characters).
+        #[arg(short, long)]
+        message: Option<String>,
         file: Option<PathBuf>,
         #[arg(long)]
         patch: Option<String>,
         #[arg(long)]
-        revision: u64,
+        revision: Option<u64>,
         /// One step of a gesture: apply at once and save to disk a moment
         /// later (for scripts sending many changes a second).
         #[arg(long)]
         live: bool,
+        /// Apply through `apply_checked`: wait for touched sources, check
+        /// problems, and optionally render a labelled contact sheet.
+        #[arg(long)]
+        checked: bool,
+        /// With --checked: seconds to wait for touched sources (default 8).
+        #[arg(long, requires = "checked")]
+        wait_seconds: Option<f64>,
+        /// With --checked: skip rendering the contact sheet PNG.
+        #[arg(long, requires = "checked")]
+        no_pictures: bool,
+        /// With --checked: validate and diff without applying.
+        #[arg(long, requires = "checked")]
+        dry_run: bool,
+        /// With --checked: write the contact sheet PNG to this file path.
+        #[arg(long, requires = "checked")]
+        contact_sheet: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -703,7 +760,9 @@ enum Command {
     /// Print events from isocastd as they happen, until Ctrl-C.
     Watch {
         /// Also show audio levels (about 20 a second while the live engine
-        /// runs); isocastd doesn't send them otherwise.
+        /// runs); isocastd doesn't send them otherwise. With `--json`, the
+        /// opening `watching` line includes `"levels": []` so scripts reading
+        /// `levels` do not fail on it.
         #[arg(long)]
         levels: bool,
         /// Only these kinds of events, like `scene_changed,stopped`
@@ -716,6 +775,10 @@ enum Command {
         /// Leave out these kinds of events, like `status,source_changed`.
         #[arg(long, value_delimiter = ',', value_name = "KINDS")]
         except: Vec<String>,
+        /// Print newline-delimited JSON objects, each with `"type"`: first
+        /// `{"type":"watching","live":…}` (plus `"levels":[]` when levels
+        /// are subscribed via `--levels` or `--kinds levels`), then each
+        /// matching event.
         #[arg(long)]
         json: bool,
     },
@@ -824,8 +887,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Serve the control API to agents over MCP, on stdin and stdout.
-    Mcp,
+    /// Serve the control API to agents over MCP on stdin/stdout, or install it
+    /// into an MCP client (`isocast mcp install`).
+    Mcp {
+        /// Tool set to serve: `compact` (default, 7 tools under 25 KB) or `all`
+        /// (every individual tool).
+        #[arg(long, value_enum, default_value_t = mcp::ToolMode::Compact)]
+        tools: mcp::ToolMode,
+        #[command(subcommand)]
+        command: Option<mcp::McpCommand>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1374,9 +1445,17 @@ fn main() -> ExitCode {
     // other tools do, not panic on the closed pipe. Not for foreground
     // recording (wait for its files to finish) or the MCP server.
     #[cfg(unix)]
-    if !matches!(cli.command, Command::Record { .. } | Command::Mcp) {
+    if !matches!(
+        cli.command,
+        Command::Record { .. } | Command::Mcp { command: None, .. }
+    ) {
         // SAFETY: setting a signal's disposition before any threads start.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    if matches!(cli.command, Command::Mcp { command: None, .. }) {
+        isocast_client::set_default_by("mcp");
+    } else {
+        isocast_client::set_default_by("cli");
     }
     match run(cli) {
         Ok(code) => code,
@@ -1480,6 +1559,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
     isocast_client::Engine::select(target)?;
     match cli.command {
+        Command::History(args) => history::run(args),
+        Command::Undo {
+            steps,
+            expected,
+            json,
+        } => history::undo(steps, expected, json),
         Command::Remote(args) => {
             remote::run(args)?;
             Ok(ExitCode::SUCCESS)
@@ -1675,6 +1760,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Profile { command } => {
             library::run(isocast_protocol::library::LibraryKind::Profile, command)
         }
+        Command::Template { command } => template::run(command),
         Command::Plugin { command } => plugin::run(command),
         Command::Data { command } => data::run(command),
         Command::Project { command } => project::run(command),
@@ -1737,6 +1823,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Pause { json } => pause(true, json),
         Command::Resume { json } => pause(false, json),
         Command::Status { json } => status(json, explicit_engine),
+        Command::Overview { json } => overview(json),
         Command::Hello { json } => hello(json),
         Command::Get {
             resolved,
@@ -1752,6 +1839,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Audio {
             source,
             mono,
+            leave_out_of_vod,
             stereo,
             gain,
             mute,
@@ -1763,6 +1851,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let change = client::AudioChange {
                 mono: (mono || stereo).then_some(mono),
+                leave_out_of_vod,
                 gain_db: gain,
                 muted: (mute || unmute).then_some(mute),
                 offset_ms: offset,
@@ -1950,12 +2039,46 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Plan { file, patch, json } => plan(file.as_deref(), patch.as_deref(), json),
         Command::Apply {
+            message,
             file,
             patch,
             revision,
             live,
+            checked,
+            wait_seconds,
+            no_pictures,
+            dry_run,
+            contact_sheet,
             json,
-        } => apply(file.as_deref(), patch.as_deref(), revision, live, json),
+        } => {
+            if checked {
+                apply_checked(
+                    file.as_deref(),
+                    patch.as_deref(),
+                    revision,
+                    message,
+                    wait_seconds,
+                    !no_pictures,
+                    dry_run,
+                    contact_sheet.as_deref(),
+                    json,
+                )
+            } else {
+                let Some(revision) = revision else {
+                    bail!(
+                        "--revision is required (or pass --checked to apply on the current revision)"
+                    );
+                };
+                apply(
+                    file.as_deref(),
+                    patch.as_deref(),
+                    revision,
+                    live,
+                    message,
+                    json,
+                )
+            }
+        }
         Command::Watch {
             levels,
             kinds,
@@ -2121,11 +2244,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         .cloned();
                     (first, status.vertical_streams)
                 };
+                if !json {
+                    for cut in status
+                        .interrupted_streams
+                        .iter()
+                        .filter(|cut| cut.canvas == canvas)
+                    {
+                        println!("Interrupted stream: {}", cut.message);
+                    }
+                }
                 match stream {
                     Some(stream) => print_streaming(
                         &Streaming {
                             stream,
                             destinations,
+                            failed: Vec::new(),
+                            notes: Vec::new(),
                         },
                         json,
                     ),
@@ -2229,7 +2363,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 }
             },
         },
-        Command::Mcp => mcp::run().map(|()| ExitCode::SUCCESS),
+        Command::Mcp { tools, command } => match command {
+            None => mcp::run(tools).map(|()| ExitCode::SUCCESS),
+            Some(mcp::McpCommand::Install { client, print }) => {
+                let outcome = mcp::install::run(client, print)?;
+                if print {
+                    println!("{}", outcome.snippet);
+                } else {
+                    println!(
+                        "Installed Isocast MCP for {} in {}",
+                        outcome.client.label(),
+                        outcome.path.display()
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
     }
 }
 
@@ -2966,6 +3115,7 @@ fn status(json: bool, explicit_engine: bool) -> Result<ExitCode> {
             data: None,
             diagnostics: None,
             interrupted: Vec::new(),
+            interrupted_streams: Vec::new(),
             virtual_camera: None,
             replay: None,
             recording_free_bytes: None,
@@ -3024,6 +3174,9 @@ fn status(json: bool, explicit_engine: bool) -> Result<ExitCode> {
             "Interrupted recording: {} (recoverable duration unknown; inspect its manifest)",
             take.manifest.display(),
         );
+    }
+    for cut in &status.interrupted_streams {
+        println!("Interrupted stream: {}", cut.message);
     }
     if let Some(diagnostics) = &status.diagnostics
         && let Some(previous) = diagnostics["previous_abnormal"].as_array()
@@ -3912,7 +4065,7 @@ fn get(resolved: bool, canvas: CanvasId, json: bool) -> Result<ExitCode> {
         ),
     }
     if let Some(file) = file
-        && (file.load_error.is_some() || file.save_error.is_some())
+        && (file.load_error.is_some() || file.save_error.is_some() || file.history_error.is_some())
     {
         print_setup_file(file);
     }
@@ -3976,6 +4129,9 @@ fn print_setup_file(file: &isocast_protocol::api::SetupFile) {
     }
     if let Some(error) = &file.save_error {
         isocast_diagnostics::diagnostic!("warn"; "warning: {error}");
+    }
+    if let Some(error) = &file.history_error {
+        println!("Warning: {error}");
     }
 }
 
@@ -4047,16 +4203,169 @@ fn plan(file: Option<&Path>, patch: Option<&str>, json: bool) -> Result<ExitCode
     Ok(code)
 }
 
+fn overview(json: bool) -> Result<ExitCode> {
+    let ov: Overview = Client::connect_or_launch()?.call(Method::Overview)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&ov)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "Revision: {}  State: {:?}  Engine: {}  Scene: {}",
+        ov.revision,
+        ov.state,
+        if ov.engine_running { "running" } else { "idle" },
+        ov.scene.as_deref().unwrap_or("none")
+    );
+    if let Some(canvas) = &ov.canvas {
+        println!(
+            "Canvas: {}x{} @ {} fps",
+            canvas.width, canvas.height, canvas.fps
+        );
+    }
+    println!(
+        "Scenes ({}): {}",
+        ov.scenes.len(),
+        ov.scenes
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for src in &ov.sources {
+        let state = src
+            .state
+            .map(|s| format!("{s:?}").to_lowercase())
+            .unwrap_or_else(|| "idle".into());
+        let level = src
+            .peak_db
+            .map(|db| format!(" {db:.1} dBFS"))
+            .unwrap_or_default();
+        let err = src
+            .error
+            .as_deref()
+            .map(|e| format!(" ERROR: {e}"))
+            .unwrap_or_default();
+        println!(
+            "  source {} ({}) [{}]{}{}",
+            src.id, src.kind, state, level, err
+        );
+    }
+    if ov.problems.is_empty() {
+        println!("Problems: none");
+    } else {
+        println!("Problems ({}):", ov.problems.len());
+        for p in &ov.problems {
+            let tag = match p.severity {
+                ProblemSeverity::Error => "ERROR",
+                ProblemSeverity::Warning => "WARN",
+            };
+            println!("  [{tag}] {}: {} — fix: {}", p.location, p.what, p.fix);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_checked(
+    file: Option<&Path>,
+    patch: Option<&str>,
+    revision: Option<u64>,
+    message: Option<String>,
+    wait_seconds: Option<f64>,
+    pictures: bool,
+    dry_run: bool,
+    contact_sheet_path: Option<&Path>,
+    json: bool,
+) -> Result<ExitCode> {
+    let (setup_val, patch_val) = match (file, patch) {
+        (Some(path), None) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("could not read {}", path.display()))?;
+            let val: serde_json::Value = match path.extension().and_then(|e| e.to_str()) {
+                Some("json") => serde_json::from_str(&text)
+                    .with_context(|| format!("invalid JSON in {}", path.display()))?,
+                _ => {
+                    let parsed: toml::Value = toml::from_str(&text)
+                        .with_context(|| format!("invalid TOML in {}", path.display()))?;
+                    serde_json::to_value(parsed)?
+                }
+            };
+            (Some(val), None)
+        }
+        (None, Some(patch_str)) => {
+            let val: serde_json::Value =
+                serde_json::from_str(patch_str).context("invalid JSON in --patch")?;
+            (None, Some(val))
+        }
+        (Some(_), Some(_)) => bail!("give either a setup file or --patch, not both"),
+        (None, None) => bail!("give a setup file or --patch"),
+    };
+    let result: ApplyChecked =
+        Client::connect_or_launch()?.call(Method::ApplyChecked(Box::new(ApplyCheckedParams {
+            revision,
+            setup: setup_val,
+            patch: patch_val,
+            message,
+            by: Some("cli".into()),
+            wait_seconds,
+            pictures,
+            dry_run,
+        })))?;
+    if let (Some(out_path), Some(sheet)) = (contact_sheet_path, &result.contact_sheet) {
+        use base64::Engine as _;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&sheet.png_base64)
+            .context("invalid contact sheet base64")?;
+        std::fs::write(out_path, png)
+            .with_context(|| format!("could not write {}", out_path.display()))?;
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    print_differences(&result.changes);
+    for note in &result.notes {
+        println!("note: {note}");
+    }
+    if result.applied {
+        println!("Live setup is now at revision {}.", result.revision);
+    } else {
+        println!("Dry run at revision {} (nothing applied).", result.revision);
+    }
+    if result.timed_out {
+        println!("warning: timed out waiting for some sources to settle");
+    }
+    for p in &result.problems {
+        let tag = match p.severity {
+            ProblemSeverity::Error => "ERROR",
+            ProblemSeverity::Warning => "WARN",
+        };
+        println!("  [{tag}] {}: {} — fix: {}", p.location, p.what, p.fix);
+    }
+    if let Some(sheet) = &result.contact_sheet {
+        println!(
+            "Contact sheet: {}x{} ({})",
+            sheet.width,
+            sheet.height,
+            sheet.scenes.join(", ")
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn apply(
     file: Option<&Path>,
     patch: Option<&str>,
     revision: u64,
     live: bool,
+    message: Option<String>,
     json: bool,
 ) -> Result<ExitCode> {
     let change = change(file, patch)?;
     let applied: Applied =
         Client::connect_or_launch()?.call(Method::Apply(Box::new(ApplyParams {
+            message,
+            by: Some("cli".into()),
             revision,
             change,
             live,
@@ -4070,6 +4379,9 @@ fn apply(
         println!("note: {note}");
     }
     println!("Live setup is now at revision {}.", applied.revision);
+    if let Some(version) = applied.version {
+        println!("Version {version}");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -4440,6 +4752,26 @@ fn engine(command: EngineCommand, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Whether `params` subscribes to `levels` events.
+fn watch_includes_levels(params: &WatchParams) -> bool {
+    !params.except.contains(&EventKind::Levels)
+        && params
+            .kinds
+            .as_ref()
+            .is_none_or(|kinds| kinds.contains(&EventKind::Levels))
+}
+
+/// Opening JSON line printed by `isocast watch --json`. Always carries
+/// `"type": "watching"` and `"live"`; when levels are subscribed, it also
+/// carries `"levels": []` so scripts reading `levels` cannot crash on line 1.
+fn watching_json_line(live: &Live, include_levels: bool) -> serde_json::Value {
+    if include_levels {
+        serde_json::json!({ "type": "watching", "live": live, "levels": [] })
+    } else {
+        serde_json::json!({ "type": "watching", "live": live })
+    }
+}
+
 fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Result<ExitCode> {
     let read = |names: &[String], option: &str| -> Result<Vec<EventKind>> {
         names
@@ -4468,6 +4800,7 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
         kinds: (!kinds.is_empty()).then_some(kinds),
         except,
     };
+    let include_levels = watch_includes_levels(&params);
     let remote = !isocast_client::Engine::selected()?.is_local();
     loop {
         let (live, events) = match Client::connect_or_launch()
@@ -4482,8 +4815,9 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
             Err(error) => return Err(error),
         };
         if json {
-            // What the method returns first: the live setup and its revision.
-            let watching = serde_json::json!({ "type": "watching", "live": live });
+            // What the method returns first: the live setup and its revision
+            // (plus an empty `levels` array when levels are subscribed).
+            let watching = watching_json_line(&live, include_levels);
             println!("{}", serde_json::to_string(&watching)?);
         } else {
             println!(
@@ -4505,9 +4839,16 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
                 continue;
             }
             match event {
-                Event::SetupChanged { revision, by } => println!(
-                    "setup changed: revision {revision}{}",
-                    by.map(|by| format!(" (by {by})")).unwrap_or_default()
+                Event::SetupChanged {
+                    revision,
+                    by,
+                    version,
+                } => println!(
+                    "setup changed: revision {revision}{}{}",
+                    by.map(|by| format!(" (by {by})")).unwrap_or_default(),
+                    version
+                        .map(|id| format!(" (version {id})"))
+                        .unwrap_or_default()
                 ),
                 Event::Started {
                     files,
@@ -4926,10 +5267,15 @@ impl DestinationFields {
 fn print_streaming(streaming: &Streaming, json: bool) -> Result<ExitCode> {
     if json {
         println!("{}", serde_json::to_string_pretty(streaming)?);
-    } else if streaming.destinations.is_empty() {
-        print_stream_lines(&streaming.stream);
     } else {
-        print_destinations(&streaming.destinations);
+        if streaming.destinations.is_empty() {
+            print_stream_lines(&streaming.stream);
+        } else {
+            print_destinations(&streaming.destinations);
+        }
+        for note in &streaming.notes {
+            println!("note: {note}");
+        }
     }
     // Any destination failed (a start or stop names each one's state).
     let failed = streaming.stream.state == StreamState::Failed
@@ -5030,6 +5376,17 @@ fn print_stream_lines(stream: &StreamStatus) {
             stream.reconnects
         );
     }
+    if stream.state == StreamState::Reconnecting {
+        let since = stream.since.as_deref().unwrap_or("unknown time");
+        match (&stream.next_retry_at, stream.next_retry_in_seconds) {
+            (Some(at), Some(secs)) => println!(
+                "  reconnecting since {since}; next try in {:.1} s ({at})",
+                secs.max(0.0)
+            ),
+            (Some(at), None) => println!("  reconnecting since {since}; next try at {at}"),
+            (None, _) => println!("  reconnecting since {since}; trying now"),
+        }
+    }
     if stream.outage_frames > 0 || stream.outage_seconds > 0.0 {
         println!(
             "  Network outages: {} frames lost, {:.1} s reconnecting",
@@ -5041,6 +5398,12 @@ fn print_stream_lines(stream: &StreamStatus) {
     }
     if let Some(problem) = &stream.key_problem {
         println!("  {problem}");
+    }
+    if stream.vod_track {
+        println!("  Sending a separate Twitch VOD audio track.");
+    }
+    if let Some(warning) = &stream.vod_warning {
+        println!("  warning: {warning}");
     }
     if let Some(warning) = &stream.bitrate_warning {
         println!("  warning: {warning}");
@@ -5296,5 +5659,46 @@ mod offline_report_tests {
         };
         let error = offline_report(&sent, &Engine::Local, anyhow::anyhow!("down")).unwrap_err();
         assert_eq!(error.to_string(), "down");
+    }
+
+    #[test]
+    fn watch_json_levels_opening_line_carries_empty_levels_array() {
+        use super::{watch_includes_levels, watching_json_line};
+        use isocast_protocol::api::{EventKind, Live, WatchParams};
+
+        let live: Live = serde_json::from_value(serde_json::json!({
+            "revision": 3,
+            "setup": null
+        }))
+        .unwrap();
+
+        let with_levels = WatchParams {
+            kinds: None,
+            except: Vec::new(),
+        };
+        assert!(watch_includes_levels(&with_levels));
+        let line = watching_json_line(&live, watch_includes_levels(&with_levels));
+        assert_eq!(line["type"], "watching");
+        assert_eq!(line["live"]["revision"], 3);
+        assert_eq!(line["levels"], serde_json::json!([]));
+
+        let kinds_levels = WatchParams {
+            kinds: Some(vec![EventKind::Levels]),
+            except: Vec::new(),
+        };
+        assert!(watch_includes_levels(&kinds_levels));
+        assert_eq!(
+            watching_json_line(&live, watch_includes_levels(&kinds_levels))["levels"],
+            serde_json::json!([])
+        );
+
+        let without_levels = WatchParams {
+            kinds: None,
+            except: vec![EventKind::Levels],
+        };
+        assert!(!watch_includes_levels(&without_levels));
+        let plain = watching_json_line(&live, watch_includes_levels(&without_levels));
+        assert_eq!(plain["type"], "watching");
+        assert!(plain.get("levels").is_none());
     }
 }

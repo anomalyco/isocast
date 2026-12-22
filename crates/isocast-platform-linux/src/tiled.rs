@@ -334,6 +334,7 @@ impl Importer {
         pixels: VideoFormat,
         (w, h): (u32, u32),
     ) -> Result<Imported> {
+        self.gpu.check_texture_size(w, h)?;
         ensure!(
             self.modifiers(pixels)
                 .iter()

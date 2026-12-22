@@ -360,14 +360,117 @@ pub struct CropArea {
     pub height: u32,
 }
 
-impl Check for CropPad {
-    fn check(&self, path: &str, issues: &mut Issues) {
+const LEGACY_MAX_FILTER_DIMENSION: u32 = 16_384;
+
+impl CropPad {
+    fn check_with_previous(
+        &self,
+        path: &str,
+        issues: &mut Issues,
+        check_new_limits: bool,
+        prev: Option<&Self>,
+    ) {
+        let max = crate::MAX_PICTURE_DIMENSION as i32;
         if self.area.is_some() && (self.left, self.top, self.right, self.bottom) != (0, 0, 0, 0) {
             issues.add(
                 format!("{path}.area"),
                 "give edges (left, top, right, bottom) or an area, not both",
             );
         }
+        for (field, value, prev_val) in [
+            ("left", self.left, prev.map(|p| p.left)),
+            ("top", self.top, prev.map(|p| p.top)),
+            ("right", self.right, prev.map(|p| p.right)),
+            ("bottom", self.bottom, prev.map(|p| p.bottom)),
+        ] {
+            if !(-max..=max).contains(&value) && check_new_limits && prev_val != Some(value) {
+                issues.add(
+                    format!("{path}.{field}"),
+                    format!("must be from -{max} to {max}, got {value}"),
+                );
+            }
+        }
+        if let Some(area) = self.area {
+            let prev_area = prev.and_then(|p| p.area);
+            for (field, value, prev_val) in [
+                ("area.x", area.x, prev_area.map(|a| a.x)),
+                ("area.y", area.y, prev_area.map(|a| a.y)),
+            ] {
+                if !(-max..=max).contains(&value) && check_new_limits && prev_val != Some(value) {
+                    issues.add(
+                        format!("{path}.{field}"),
+                        format!("must be from -{max} to {max}, got {value}"),
+                    );
+                }
+            }
+            for (field, value, prev_val) in [
+                ("area.width", area.width, prev_area.map(|a| a.width)),
+                ("area.height", area.height, prev_area.map(|a| a.height)),
+            ] {
+                if value > crate::MAX_PICTURE_DIMENSION
+                    && check_new_limits
+                    && prev_val != Some(value)
+                {
+                    issues.add(
+                        format!("{path}.{field}"),
+                        format!(
+                            "must be from 0 to {}, got {value}",
+                            crate::MAX_PICTURE_DIMENSION
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn legacy_limit_warnings(&self, path: &str, out: &mut Issues) {
+        let max = crate::MAX_PICTURE_DIMENSION as i32;
+        for (field, value) in [
+            ("left", self.left),
+            ("top", self.top),
+            ("right", self.right),
+            ("bottom", self.bottom),
+        ] {
+            if !(-max..=max).contains(&value) {
+                out.add(
+                    format!("{path}.{field}"),
+                    format!(
+                        "legacy crop_pad {field} ({value}) is outside -{max} to {max}; output is clamped to {max}×{max}"
+                    ),
+                );
+            }
+        }
+        if let Some(area) = self.area {
+            for (field, value) in [("area.x", area.x), ("area.y", area.y)] {
+                if !(-max..=max).contains(&value) {
+                    out.add(
+                        format!("{path}.{field}"),
+                        format!(
+                            "legacy crop_pad {field} ({value}) is outside -{max} to {max}; output is clamped to {max}×{max}"
+                        ),
+                    );
+                }
+            }
+            for (field, value) in [("area.width", area.width), ("area.height", area.height)] {
+                if value > crate::MAX_PICTURE_DIMENSION {
+                    out.add(
+                        format!("{path}.{field}"),
+                        format!(
+                            "legacy crop_pad {field} ({value}) exceeds {}; output is clamped to {}×{}",
+                            crate::MAX_PICTURE_DIMENSION,
+                            crate::MAX_PICTURE_DIMENSION,
+                            crate::MAX_PICTURE_DIMENSION
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Check for CropPad {
+    fn check(&self, path: &str, issues: &mut Issues) {
+        self.check_with_previous(path, issues, true, None);
     }
 }
 
@@ -415,8 +518,14 @@ impl Scaling {
     }
 }
 
-impl Check for Scaling {
-    fn check(&self, path: &str, issues: &mut Issues) {
+impl Scaling {
+    fn check_with_previous(
+        &self,
+        path: &str,
+        issues: &mut Issues,
+        check_new_limits: bool,
+        prev: Option<&Self>,
+    ) {
         match (self.width, self.height, &self.aspect) {
             (Some(_), None, _) | (None, Some(_), _) => {
                 issues.add(format!("{path}.height"), "give width and height together")
@@ -427,19 +536,87 @@ impl Check for Scaling {
             ),
             _ => {}
         }
-        for (field, value) in [("width", self.width), ("height", self.height)] {
-            if let Some(value) = value
-                && !(1..=16384).contains(&value)
-            {
-                issues.add(format!("{path}.{field}"), "must be from 1 to 16384");
+        for (field, value, prev_val) in [
+            ("width", self.width, prev.and_then(|p| p.width)),
+            ("height", self.height, prev.and_then(|p| p.height)),
+        ] {
+            if let Some(value) = value {
+                let valid_in_0011 = (1..=LEGACY_MAX_FILTER_DIMENSION).contains(&value);
+                if !valid_in_0011
+                    || (value > crate::MAX_PICTURE_DIMENSION
+                        && check_new_limits
+                        && prev_val != Some(value))
+                {
+                    issues.add(
+                        format!("{path}.{field}"),
+                        format!(
+                            "must be from 1 to {}, got {value}",
+                            crate::MAX_PICTURE_DIMENSION
+                        ),
+                    );
+                }
             }
         }
-        if self.aspect.is_some() && self.ratio().is_none() {
-            issues.add(
+        if self.aspect.is_some() {
+            match self.ratio() {
+                None => issues.add(
+                    format!("{path}.aspect"),
+                    "must be two positive numbers like \"16:9\" or \"4:3\"",
+                ),
+                Some(ratio) if !ratio.is_finite() => issues.add(
+                    format!("{path}.aspect"),
+                    "aspect ratio must be between 1:100 and 100:1",
+                ),
+                Some(ratio)
+                    if !(0.01..=100.0).contains(&ratio)
+                        && check_new_limits
+                        && prev.and_then(|p| p.aspect.as_deref()) != self.aspect.as_deref() =>
+                {
+                    issues.add(
+                        format!("{path}.aspect"),
+                        "aspect ratio must be between 1:100 and 100:1",
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn legacy_limit_warnings(&self, path: &str, out: &mut Issues) {
+        for (field, value) in [("width", self.width), ("height", self.height)] {
+            if let Some(value) = value
+                && value > crate::MAX_PICTURE_DIMENSION
+            {
+                out.add(
+                    format!("{path}.{field}"),
+                    format!(
+                        "legacy scaling {field} ({value}) exceeds {}; clamped to {} when rendering",
+                        crate::MAX_PICTURE_DIMENSION,
+                        crate::MAX_PICTURE_DIMENSION
+                    ),
+                );
+            }
+        }
+        if let Some(ratio) = self.ratio()
+            && ratio.is_finite()
+            && !(0.01..=100.0).contains(&ratio)
+        {
+            out.add(
                 format!("{path}.aspect"),
-                "must be two positive numbers like \"16:9\" or \"4:3\"",
+                format!(
+                    "legacy scaling aspect ({:?}) is outside 1:100 to 100:1; output is clamped to {}×{}",
+                    self.aspect.as_deref().unwrap_or_default(),
+                    crate::MAX_PICTURE_DIMENSION,
+                    crate::MAX_PICTURE_DIMENSION
+                ),
             );
         }
+    }
+}
+
+impl Check for Scaling {
+    fn check(&self, path: &str, issues: &mut Issues) {
+        self.check_with_previous(path, issues, true, None);
     }
 }
 
@@ -464,8 +641,14 @@ pub struct Scroll {
     pub repeat: bool,
 }
 
-impl Check for Scroll {
-    fn check(&self, path: &str, issues: &mut Issues) {
+impl Scroll {
+    fn check_with_previous(
+        &self,
+        path: &str,
+        issues: &mut Issues,
+        check_new_limits: bool,
+        prev: Option<&Self>,
+    ) {
         within(
             issues,
             path,
@@ -482,13 +665,50 @@ impl Check for Scroll {
             -10_000.0,
             10_000.0,
         );
-        for (field, value) in [("width", self.width), ("height", self.height)] {
-            if let Some(value) = value
-                && !(1..=16384).contains(&value)
-            {
-                issues.add(format!("{path}.{field}"), "must be from 1 to 16384");
+        for (field, value, prev_val) in [
+            ("width", self.width, prev.and_then(|p| p.width)),
+            ("height", self.height, prev.and_then(|p| p.height)),
+        ] {
+            if let Some(value) = value {
+                let valid_in_0011 = (1..=LEGACY_MAX_FILTER_DIMENSION).contains(&value);
+                if !valid_in_0011
+                    || (value > crate::MAX_PICTURE_DIMENSION
+                        && check_new_limits
+                        && prev_val != Some(value))
+                {
+                    issues.add(
+                        format!("{path}.{field}"),
+                        format!(
+                            "must be from 1 to {}, got {value}",
+                            crate::MAX_PICTURE_DIMENSION
+                        ),
+                    );
+                }
             }
         }
+    }
+
+    fn legacy_limit_warnings(&self, path: &str, out: &mut Issues) {
+        for (field, value) in [("width", self.width), ("height", self.height)] {
+            if let Some(value) = value
+                && value > crate::MAX_PICTURE_DIMENSION
+            {
+                out.add(
+                    format!("{path}.{field}"),
+                    format!(
+                        "legacy scroll {field} ({value}) exceeds {}; clamped to {} when rendering",
+                        crate::MAX_PICTURE_DIMENSION,
+                        crate::MAX_PICTURE_DIMENSION
+                    ),
+                );
+            }
+        }
+    }
+}
+
+impl Check for Scroll {
+    fn check(&self, path: &str, issues: &mut Issues) {
+        self.check_with_previous(path, issues, true, None);
     }
 }
 
@@ -813,6 +1033,50 @@ macro_rules! filter_kinds {
             }
         }
     };
+}
+
+impl FilterKind {
+    pub(crate) fn check_with_previous(
+        &self,
+        path: &str,
+        issues: &mut Issues,
+        check_new_limits: bool,
+        prev: Option<&Self>,
+    ) {
+        match self {
+            Self::CropPad(cur) => {
+                let prev = prev.and_then(|p| match p {
+                    Self::CropPad(c) => Some(c),
+                    _ => None,
+                });
+                cur.check_with_previous(path, issues, check_new_limits, prev);
+            }
+            Self::Scaling(cur) => {
+                let prev = prev.and_then(|p| match p {
+                    Self::Scaling(s) => Some(s),
+                    _ => None,
+                });
+                cur.check_with_previous(path, issues, check_new_limits, prev);
+            }
+            Self::Scroll(cur) => {
+                let prev = prev.and_then(|p| match p {
+                    Self::Scroll(s) => Some(s),
+                    _ => None,
+                });
+                cur.check_with_previous(path, issues, check_new_limits, prev);
+            }
+            other => other.check(path, issues),
+        }
+    }
+
+    pub(crate) fn legacy_limit_warnings(&self, path: &str, out: &mut Issues) {
+        match self {
+            Self::CropPad(cur) => cur.legacy_limit_warnings(path, out),
+            Self::Scaling(cur) => cur.legacy_limit_warnings(path, out),
+            Self::Scroll(cur) => cur.legacy_limit_warnings(path, out),
+            _ => {}
+        }
+    }
 }
 
 filter_kinds! {

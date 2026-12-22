@@ -169,6 +169,10 @@ impl Surface {
             device.raw_device().clone()
         };
         let (width, height) = (self.width(), self.height());
+        let max = device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max || height > max {
+            bail!("surface size {width}×{height} exceeds the GPU's texture limit of {max}×{max}");
+        }
         let descriptor = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 MTLPixelFormat::RGBA8Unorm,

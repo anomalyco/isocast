@@ -70,10 +70,10 @@ impl WebView {
         view
     }
 
-    pub(super) fn capture_audio(
+    pub(super) fn receive_messages(
         &self,
         name: &str,
-        script: &str,
+        script: Option<&str>,
         receive: impl Fn(&str) + 'static,
     ) -> bool {
         let manager: glib::Object = self.property("user-content-manager");
@@ -99,6 +99,9 @@ impl WebView {
             {
                 return false;
             }
+            let Some(script) = script else {
+                return true;
+            };
             let script = wk::webkit_user_script_new(
                 script.to_glib_none().0,
                 wk::WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,

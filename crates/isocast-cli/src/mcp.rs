@@ -42,14 +42,43 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::Client;
 
+pub mod compact;
 mod events;
+pub mod install;
+pub mod js;
+pub mod search;
 
+use clap::{Subcommand, ValueEnum};
 use isocast_protocol::remote::{
     RemoteEnableParams, RemoteIdentity, RemotePairWindow, RemotePeer, RemoteRevokeParams,
     RemoteStatus,
 };
 use isocast_protocol::replay::{ReplayParams, ReplaySaved, ReplayStatus};
 use isocast_protocol::websocket::{WebsocketEnableParams, WebsocketStatus};
+
+/// Which tool surface `isocast mcp` exposes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ToolMode {
+    /// Default small tool set (overview, apply, snapshot, history, search, call, run).
+    #[default]
+    Compact,
+    /// Legacy full list of every individual engine tool.
+    All,
+}
+
+#[derive(Subcommand)]
+pub enum McpCommand {
+    /// Install (or print) the Isocast MCP config entry for an AI client using
+    /// this binary's absolute path, preserving comments and existing settings.
+    Install {
+        /// Target client config to update.
+        #[arg(value_enum)]
+        client: install::McpClient,
+        /// Print the config snippet without writing any file.
+        #[arg(long)]
+        print: bool,
+    },
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -66,16 +95,25 @@ struct CameraNoArgs {}
 use events::{Events, EventsRead, GetEventsParams};
 
 /// Run the MCP server on stdin and stdout until the client disconnects.
-pub fn run() -> Result<()> {
+pub fn run(mode: ToolMode) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let isocast = Isocast {
-            events: Events::start(),
-        };
-        let service = isocast.serve(rmcp::transport::stdio()).await?;
-        service.waiting().await?;
+        match mode {
+            ToolMode::Compact => {
+                let server = compact::CompactServer::new();
+                let service = server.serve(rmcp::transport::stdio()).await?;
+                service.waiting().await?;
+            }
+            ToolMode::All => {
+                let isocast = Isocast {
+                    events: Events::start(),
+                };
+                let service = isocast.serve(rmcp::transport::stdio()).await?;
+                service.waiting().await?;
+            }
+        }
         Ok(())
     })
 }
@@ -113,6 +151,8 @@ struct GetSetupParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ApplyChangeParams {
+    /// Reason for this setup change, shown in history (up to 500 characters).
+    message: Option<String>,
     /// The revision from plan_change or get_setup (0 when there is no live
     /// setup yet). The change is refused if the live setup has moved on.
     revision: u64,
@@ -217,6 +257,9 @@ struct SetAudioParams {
     source: String,
     /// Downmix stereo to mono before balance in the program and monitoring.
     mono: Option<bool>,
+    /// Exclude this source from Twitch VODs. Enable on at least one
+    /// source before starting the stream. Live and recording mixes stay intact.
+    leave_out_of_vod: Option<bool>,
     /// Volume change in the program mix, in dB (-60 to 24; 0 is as
     /// captured).
     gain_db: Option<f64>,
@@ -803,7 +846,10 @@ impl Isocast {
                        left alone, and recordings start and stop independently. Destinations \
                        with the same bitrate and size share one encoder. Each needs its stream \
                        key set. Returns the first destination's status plus every \
-                       destination's (`destinations`) once each is live or failed, or an error \
+                       destination's (`destinations`), any `failed` destination ids, and \
+                       non-blocking `notes` (failed/reconnecting destinations, failed or \
+                       waiting on-air sources, muted/empty audio mix, or a single-colour \
+                       program) once each is live, reconnecting or failed, or an error \
                        saying what to do. get_status shows each one's health (`streams`). With \
                        canvas \"vertical\", the vertical canvas's program to its own \
                        [vertical.stream] destinations and keys (`vertical_streams`).",
@@ -1700,8 +1746,12 @@ impl Isocast {
                        quality preset, half the frame rate, one ISO file fewer) and recommends \
                        the closest that fits as `change`, a patch for plan_change. start_recording \
                        warns when a setup exceeds what this measured. Takes up to a minute or \
-                       two; refused while recording."),
-        annotations(read_only_hint = true)
+                       two; refused while recording or streaming."),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
     )]
     async fn tune_encoders(
         &self,
@@ -2052,11 +2102,68 @@ impl Isocast {
     ) -> Result<Json<Applied>, String> {
         let change = to_change(params.change)?;
         self.call(Method::Apply(Box::new(ApplyParams {
+            message: params.message,
+            by: None,
             revision: params.revision,
             change,
             live: params.live,
         })))
         .await
+    }
+
+    #[tool(
+        description = "List setup versions, newest first. Use before to page back.",
+        annotations(read_only_hint = true)
+    )]
+    async fn history_list(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::history::HistoryListParams>,
+    ) -> Result<Json<isocast_protocol::history::HistoryList>, String> {
+        self.call(Method::HistoryList(Some(p))).await
+    }
+
+    #[tool(
+        description = "Compare setup versions, or a version with the live setup.",
+        annotations(read_only_hint = true)
+    )]
+    async fn history_diff(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::history::HistoryDiffParams>,
+    ) -> Result<Json<isocast_protocol::history::HistoryDiff>, String> {
+        self.call(Method::HistoryDiff(p)).await
+    }
+
+    #[tool(
+        description = "Restore a setup version, optionally only selected sources and scenes. Use dry_run to preview.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    async fn history_restore(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::history::HistoryRestoreParams>,
+    ) -> Result<Json<isocast_protocol::history::HistoryRestored>, String> {
+        self.call(Method::HistoryRestore(p)).await
+    }
+
+    #[tool(
+        description = "Name and permanently retain the live setup.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn history_checkpoint(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::history::HistoryCheckpointParams>,
+    ) -> Result<Json<isocast_protocol::history::HistoryCheckpoint>, String> {
+        self.call(Method::HistoryCheckpoint(p)).await
+    }
+
+    #[tool(
+        description = "Undo one or more edits to this collection as a new change.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    async fn history_undo(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::history::HistoryUndoParams>,
+    ) -> Result<Json<isocast_protocol::history::HistoryRestored>, String> {
+        self.call(Method::HistoryUndo(Some(p))).await
     }
 
     #[tool(
@@ -2173,8 +2280,9 @@ impl Isocast {
         description = "Change an audio source's program mix in the live setup: gain, mute, \
                        sync offset, balance and monitoring (hearing it through the setup's \
                        audio.monitoring_device). A running recording follows all but the \
-                       offset at once. Each source's level, and the monitor's, is in \
-                       get_status while recording.",
+                       offset at once. Exclude at least one source before going live to \
+                       change Twitch VOD routing during the stream. Source and monitor \
+                       levels are in get_status while recording.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2191,6 +2299,7 @@ impl Isocast {
             let mut client = Client::connect_or_launch()?;
             let change = crate::client::AudioChange {
                 mono: params.mono,
+                leave_out_of_vod: params.leave_out_of_vod,
                 gain_db: params.gain_db,
                 muted: params.muted,
                 offset_ms: params.offset_ms,
@@ -2392,6 +2501,16 @@ impl ServerHandler for Isocast {
         ))
         .with_instructions(wording::description(INSTRUCTIONS))
     }
+
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, rmcp::ErrorData> {
+        isocast_client::set_default_by(compact::format_caller_by(Some(&request.client_info.name)));
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
 }
 
 fn to_change(params: ChangeParams) -> Result<Change, String> {
@@ -2489,5 +2608,22 @@ impl Isocast {
         .map_err(|err| format!("{err}"))?
         .map(Json)
         .map_err(|err: anyhow::Error| format!("{err:#}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tune_encoders_is_not_marked_read_only() {
+        let router = Isocast::tool_router();
+        let tool = router
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "tune_encoders")
+            .expect("tune_encoders tool");
+        let annotations = tool.annotations.expect("tune_encoders annotations");
+        assert_eq!(annotations.read_only_hint, Some(false));
     }
 }

@@ -294,3 +294,114 @@ impl AvReader {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isocast_engine::MediaReader as _;
+
+    /// 80-bit IEEE 754 extended float for 48_000.0 Hz.
+    const RATE_48K_EXTENDED: [u8; 10] = [0x40, 0x0e, 0xbb, 0x80, 0, 0, 0, 0, 0, 0];
+
+    fn write_aiff(path: &Path, bits: i16, pcm: &[u8], frames: u32, aifc_codec: Option<&[u8; 4]>) {
+        let mut comm = Vec::new();
+        comm.extend_from_slice(&2_i16.to_be_bytes());
+        comm.extend_from_slice(&frames.to_be_bytes());
+        comm.extend_from_slice(&bits.to_be_bytes());
+        comm.extend_from_slice(&RATE_48K_EXTENDED);
+        if let Some(codec) = aifc_codec {
+            comm.extend_from_slice(codec);
+            comm.push(0); // empty pstring + pad to even
+            comm.push(0);
+        }
+        let mut ssnd = Vec::with_capacity(8 + pcm.len());
+        ssnd.extend_from_slice(&0_u32.to_be_bytes());
+        ssnd.extend_from_slice(&0_u32.to_be_bytes());
+        ssnd.extend_from_slice(pcm);
+        if ssnd.len() % 2 != 0 {
+            ssnd.push(0);
+        }
+        let mut body = Vec::new();
+        if aifc_codec.is_some() {
+            body.extend_from_slice(b"AIFC");
+            body.extend_from_slice(b"FVER");
+            body.extend_from_slice(&4_u32.to_be_bytes());
+            body.extend_from_slice(&0xa280_5140_u32.to_be_bytes());
+        } else {
+            body.extend_from_slice(b"AIFF");
+        }
+        body.extend_from_slice(b"COMM");
+        body.extend_from_slice(&(comm.len() as u32).to_be_bytes());
+        body.extend_from_slice(&comm);
+        body.extend_from_slice(b"SSND");
+        body.extend_from_slice(&(ssnd.len() as u32).to_be_bytes());
+        body.extend_from_slice(&ssnd);
+
+        let mut file = Vec::with_capacity(8 + body.len());
+        file.extend_from_slice(b"FORM");
+        file.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        file.extend_from_slice(&body);
+        std::fs::write(path, file).unwrap();
+    }
+
+    fn decode_all(path: &Path) -> Vec<f32> {
+        let mut reader = open_media(path, MediaPart::Audio).unwrap();
+        let mut all = Vec::new();
+        while let Some((chunk, _)) = reader.next_audio().unwrap() {
+            all.extend_from_slice(&chunk);
+        }
+        all
+    }
+
+    #[test]
+    fn big_endian_aiff_and_aifc_decode_to_native_float_levels() {
+        let dir = std::env::temp_dir().join(format!("isocast-media-be-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let frames = 4_800_u32; // 100 ms at 48 kHz
+        let amp = 0.25_f64; // -12.04 dBFS
+
+        // 24-bit big-endian signed int AIFF (same format as /System/Library/Sounds/*.aiff).
+        let mut pcm24 = Vec::with_capacity(frames as usize * 6);
+        let mut pcm16 = Vec::with_capacity(frames as usize * 4);
+        let mut pcmf32 = Vec::with_capacity(frames as usize * 8);
+        for i in 0..frames {
+            let t = f64::from(i) / 48_000.0;
+            let s = amp * (2.0 * std::f64::consts::PI * 440.0 * t).sin();
+            for _ in 0..2 {
+                let i24 = (s * 8_388_607.0).round() as i32;
+                let b24 = i24.to_be_bytes();
+                pcm24.extend_from_slice(&b24[1..4]);
+                let i16 = (s * 32_767.0).round() as i16;
+                pcm16.extend_from_slice(&i16.to_be_bytes());
+                pcmf32.extend_from_slice(&(s as f32).to_be_bytes());
+            }
+        }
+
+        let cases = [
+            ("s24be.aiff", 24_i16, pcm24.as_slice(), None),
+            ("s16be.aiff", 16_i16, pcm16.as_slice(), None),
+            ("f32be.aifc", 32_i16, pcmf32.as_slice(), Some(b"fl32")),
+        ];
+        for (name, bits, pcm, codec) in cases {
+            let path = dir.join(name);
+            write_aiff(&path, bits, pcm, frames, codec);
+            let samples = decode_all(&path);
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                samples.len() >= (frames as usize) * 2 - 16,
+                "{name}: too few decoded samples ({})",
+                samples.len()
+            );
+            assert!(
+                samples.iter().all(|s| s.is_finite()),
+                "{name}: non-finite sample decoded"
+            );
+            let peak = samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+            assert!(
+                (peak - amp as f32).abs() < 0.02,
+                "{name}: expected peak near {amp}, got {peak}"
+            );
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+}

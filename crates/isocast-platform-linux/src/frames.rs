@@ -96,7 +96,7 @@ impl Frame {
             // Synthetic source pools outlive a lost device. Recreate their
             // textures for the replacement compositor, never submit a texture
             // from a different device to its queue.
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            let texture = gpu.create_texture_checked(&wgpu::TextureDescriptor {
                 label: Some("Linux BGRA frame"),
                 size: wgpu::Extent3d {
                     width: self.width(),
@@ -112,7 +112,7 @@ impl Frame {
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
-            });
+            })?;
             *cached = Some((gpu.clone(), texture));
         }
         Ok(cached.as_ref().expect("created texture").1.clone())

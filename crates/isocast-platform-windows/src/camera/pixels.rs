@@ -1018,6 +1018,7 @@ impl Draw {
         }) {
             return Ok(());
         }
+        crate::frames::check_d3d11_texture_size(&self.device, layout.width, layout.height)?;
         let mut texture = None;
         unsafe {
             self.device

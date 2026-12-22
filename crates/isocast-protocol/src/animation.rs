@@ -448,7 +448,10 @@ fn check_frame(path: &str, frame: &Keyframe, last: Option<f32>, issues: &mut Iss
     if let Some(opacity) = frame.opacity
         && !(0.0..=1.0).contains(&opacity)
     {
-        issues.add(format!("{path}.opacity"), "must be between 0 and 1");
+        issues.add(
+            format!("{path}.opacity"),
+            format!("must be between 0 and 1, got {opacity}"),
+        );
     }
     if let Some(translate) = &frame.translate {
         for (k, length) in translate.iter().enumerate() {

@@ -369,6 +369,12 @@ pub(crate) fn compile(
 /// Where every item of `compiled`'s scenes is drawn, for `get` with
 /// `resolved`.
 pub fn resolved(compiled: &CompiledScenes) -> Vec<ResolvedScene> {
+    fn skip_nodes(items: &[SceneItem], nodes: &mut std::slice::Iter<'_, Node>) {
+        for item in items {
+            nodes.next().expect("a node per item");
+            skip_nodes(&item.children, nodes);
+        }
+    }
     fn walk(
         items: &[SceneItem],
         nodes: &mut std::slice::Iter<'_, Node>,
@@ -376,8 +382,14 @@ pub fn resolved(compiled: &CompiledScenes) -> Vec<ResolvedScene> {
     ) -> Vec<ResolvedItem> {
         items
             .iter()
-            .map(|item| {
+            .filter_map(|item| {
                 let node = nodes.next().expect("a node per item");
+                // Audio-only items have neither rect nor layout and are not
+                // drawn on the canvas, so omit them from the resolved view.
+                if item.rect.is_none() && item.layout.is_none() {
+                    skip_nodes(&item.children, nodes);
+                    return None;
+                }
                 let rect = rect_of(item);
                 let [a, b, tx, c, d, ty] = node.transform.0;
                 let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
@@ -390,7 +402,7 @@ pub fn resolved(compiled: &CompiledScenes) -> Vec<ResolvedScene> {
                     (right, bottom) = (right.max(x), bottom.max(y));
                 }
                 let shown = shown && item.visible;
-                ResolvedItem {
+                Some(ResolvedItem {
                     id: item.key().map(str::to_string),
                     rect: ResolvedRect {
                         x: rect.x as f32,
@@ -407,7 +419,7 @@ pub fn resolved(compiled: &CompiledScenes) -> Vec<ResolvedScene> {
                     transform: node.transform.0,
                     visible: shown,
                     children: walk(&item.children, nodes, shown),
-                }
+                })
             })
             .collect()
     }

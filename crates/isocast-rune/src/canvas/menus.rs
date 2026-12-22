@@ -623,10 +623,18 @@ fn extra_entries(s: &App) -> Vec<El> {
                     Method::StreamStart(params)
                 };
                 s.session.busy_canvas_stream = true;
-                s.call(method, |s, result| {
+                s.call(method, move |s, result| {
                     s.session.busy_canvas_stream = false;
-                    if let Err(error) = result {
-                        s.error(error.message);
+                    match result {
+                        Ok(reply) if !active => {
+                            if let Ok(reply) =
+                                serde_json::from_value::<isocast_protocol::api::Streaming>(reply)
+                            {
+                                crate::controls::started_notes(s, &reply.notes);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => s.error(error.message),
                     }
                     s.refresh_status();
                 });

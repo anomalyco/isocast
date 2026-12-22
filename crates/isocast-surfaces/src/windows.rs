@@ -288,6 +288,11 @@ impl Surface {
 
     #[cfg(feature = "wgpu")]
     pub fn rgba_on(device: &wgpu::Device, width: u32, height: u32) -> Result<Self> {
+        let max = device.limits().max_texture_dimension_2d;
+        ensure!(
+            width > 0 && height > 0 && width <= max && height <= max,
+            "shared preview size {width}×{height} exceeds the GPU's texture limit of {max}×{max}"
+        );
         let generation = crate::generation::registry().register("shared preview texture")?;
         let budget = Budget::new(width, height)?;
         let raw = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
@@ -360,6 +365,13 @@ impl Surface {
         device: &wgpu::Device,
         usage: wgpu::TextureUsages,
     ) -> Result<wgpu::Texture> {
+        let max = device.limits().max_texture_dimension_2d;
+        ensure!(
+            self.width() > 0 && self.height() > 0 && self.width() <= max && self.height() <= max,
+            "shared preview size {}×{} exceeds the GPU's texture limit of {max}×{max}",
+            self.width(),
+            self.height()
+        );
         self.0.generation.check()?;
         let raw = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
             .context("shared previews require DX12 (no CPU/cross-adapter fallback)")?

@@ -664,7 +664,7 @@ def attach_windows(output, version, dry_run=False):
     require(all(matches(n, uploaded) for n in expected), 'Windows asset digest or size differs; do not publish')
     body = windows_body(current.get('body') or '', version)
     if body != current.get('body'):
-        command('gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{rid}', '-f', 'body=' + body, capture=True)
+        command('gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{rid}', '-f', 'tag_name=' + tag, '-f', 'body=' + body, capture=True)
     print(f'{tag}: verified both unsigned Windows assets; other asset IDs, sizes and digests unchanged. Draft only.')
 
 
@@ -713,7 +713,7 @@ def attach_linux(output, version, dry_run=False):
     require(all(matches(n, uploaded) for n in expected), 'Linux asset digest or size differs; do not publish')
     body = linux_body(current.get('body') or '', tag)
     if body != current.get('body'):
-        command('gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{rid}', '-f', 'body=' + body, capture=True)
+        command('gh', 'api', '--method', 'PATCH', f'repos/{REPO}/releases/{rid}', '-f', 'tag_name=' + tag, '-f', 'body=' + body, capture=True)
     print(f'{tag}: verified all seven Linux assets; other asset IDs, sizes and digests unchanged. Draft only.')
 
 

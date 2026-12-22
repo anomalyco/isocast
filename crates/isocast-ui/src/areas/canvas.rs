@@ -113,18 +113,20 @@ struct Placement {
 }
 
 impl Placement {
-    fn of(item: &SceneItem, origin: (f32, f32)) -> Self {
+    /// Visual box of `item`, or `None` for audio-only / unplaced items so
+    /// they never produce an invisible box to select, hover or snap to.
+    fn of(item: &SceneItem, origin: (f32, f32)) -> Option<Self> {
+        let rect = item.rect?;
         let t = &item.style.transform;
-        let rect = model::rect_of(item);
         let (w, h) = (rect.width as f32, rect.height as f32);
-        Self {
+        (w > 0.0 && h > 0.0 && t.scale > 0.0).then_some(Self {
             cx: origin.0 + rect.x as f32 + w / 2.0 + t.translate[0],
             cy: origin.1 + rect.y as f32 + h / 2.0 + t.translate[1],
             w: w * t.scale,
             h: h * t.scale,
             rotate: t.rotate,
             scale: t.scale,
-        }
+        })
     }
 
     /// The axis-aligned box around it: left, top, right, bottom.
@@ -201,7 +203,10 @@ impl Targets {
             if !item.visible || Some(model::key(item)) == skip {
                 continue;
             }
-            let [l, t, r, b] = Placement::of(item, (0.0, 0.0)).bounds();
+            let Some(p) = Placement::of(item, (0.0, 0.0)) else {
+                continue;
+            };
+            let [l, t, r, b] = p.bounds();
             targets.xs.extend([l, (l + r) / 2.0, r]);
             targets.ys.extend([t, (t + b) / 2.0, b]);
         }
@@ -621,8 +626,8 @@ impl Canvas {
                 .items
                 .iter()
                 .rev()
-                .find(|item| item.visible && model::rect_of(item).width < canvas)
-                .or(scene.items.last())
+                .find(|item| item.visible && item.rect.is_some_and(|rect| rect.width < canvas))
+                .or_else(|| scene.items.iter().rev().find(|item| item.rect.is_some()))
                 .map(|item| model::key(item).to_string())
         };
         if let Some(path) = path {
@@ -694,10 +699,12 @@ impl Canvas {
         let canvas = window.global::<CanvasArea>();
         let preview_locked = window.global::<Ui>().get_preview_locked();
         let s = app.session.borrow();
-        let found = s.selected(|_, chain| {
-            let item = chain[chain.len() - 1];
-            (Placement::of(item, origin_of(chain)), item.locked)
-        });
+        let found = s
+            .selected(|_, chain| {
+                let item = chain[chain.len() - 1];
+                Placement::of(item, origin_of(chain)).map(|p| (p, item.locked))
+            })
+            .flatten();
         let locked = found.is_some_and(|(_, locked)| locked) || preview_locked;
         if let Some((p, _)) = found {
             let BoxShape {
@@ -709,6 +716,12 @@ impl Canvas {
             canvas.set_box_w(w);
             canvas.set_box_h(h);
             canvas.set_box_rotate(rotate);
+        } else {
+            canvas.set_box_x(0.0);
+            canvas.set_box_y(0.0);
+            canvas.set_box_w(0.0);
+            canvas.set_box_h(0.0);
+            canvas.set_box_rotate(0.0);
         }
         canvas.set_box_locked(locked);
         let cropping = matches!(
@@ -1129,7 +1142,7 @@ impl Canvas {
                 if item.locked || preview_locked {
                     return None;
                 }
-                let p = Placement::of(item, origin_of(chain));
+                let p = Placement::of(item, origin_of(chain))?;
                 handle_at(&p, x, y, HANDLE_REACH / k)
             })
             .flatten();
@@ -1173,6 +1186,9 @@ impl Canvas {
             _ => None,
         };
         let origin = origin_of(&chain);
+        let Some(p0) = Placement::of(item, origin) else {
+            return;
+        };
         let crop = &item.crop;
         let gesture = Gesture {
             scene: scene_id.clone(),
@@ -1180,7 +1196,7 @@ impl Canvas {
             kind,
             start: (x, y),
             moved: false,
-            p0: Placement::of(item, origin),
+            p0,
             origin,
             rect0: [
                 rect.x as f32,
@@ -1332,10 +1348,14 @@ impl Canvas {
         // the edit at once and the picture follows. A moved item's box
         // stays with the picture (docs/archive/2026-10-22/notes.md 2026-10-12, "Drag lag").
         if handle {
-            let live = app.session.borrow().selected(|_, chain| {
-                let shape = Placement::of(chain[chain.len() - 1], origin_of(chain)).shape();
-                LiveBox::new(&scene, &path, shape)
-            });
+            let live = app
+                .session
+                .borrow()
+                .selected(|_, chain| {
+                    let shape = Placement::of(chain[chain.len() - 1], origin_of(chain))?.shape();
+                    Some(LiveBox::new(&scene, &path, shape))
+                })
+                .flatten();
             self.set_live_box(live);
         }
     }
@@ -1380,7 +1400,7 @@ impl Canvas {
                 if item.locked || preview_locked {
                     return None;
                 }
-                let p = Placement::of(item, origin_of(chain));
+                let p = Placement::of(item, origin_of(chain))?;
                 handle_at(&p, x, y, HANDLE_REACH / k).map(|h| (h, p.rotate))
             })
             .flatten();
@@ -1671,18 +1691,18 @@ fn hit_boxes<'a>(
         if !item.visible && selected != Some(path.as_str()) {
             continue;
         }
-        out.push((path, Placement::of(item, (0.0, 0.0)), item));
+        if let Some(p) = Placement::of(item, (0.0, 0.0)) {
+            out.push((path, p, item));
+        }
     }
     if let Some(path) = selected
         && path.contains('/')
         && let Some(chain) = model::item_chain(scene, path)
     {
         let item = chain[chain.len() - 1];
-        out.push((
-            path.to_string(),
-            Placement::of(item, origin_of(&chain)),
-            item,
-        ));
+        if let Some(p) = Placement::of(item, origin_of(&chain)) {
+            out.push((path.to_string(), p, item));
+        }
     }
     out
 }
@@ -2274,7 +2294,9 @@ fn layout(setup: &Setup, scene: &str) -> HashMap<String, BoxShape> {
             } else {
                 format!("{prefix}/{}", model::key(item))
             };
-            out.insert(path.clone(), Placement::of(item, origin).shape());
+            if let Some(p) = Placement::of(item, origin) {
+                out.insert(path.clone(), p.shape());
+            }
             let t = &item.style.transform;
             let rect = model::rect_of(item);
             let inner = (
@@ -2358,5 +2380,51 @@ mod tests {
                 "{wanted} {canvas} {max_fps} {cap}"
             );
         }
+    }
+
+    #[test]
+    fn audio_only_items_have_no_canvas_box_or_snap_targets() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 1280
+height = 720
+fps = 30
+[[sources]]
+id = "bg"
+kind = "color"
+color = "#112233"
+[[sources]]
+id = "mic"
+kind = "microphone"
+[[sources]]
+id = "music"
+kind = "media"
+files = ["music.mp3"]
+[[scenes]]
+id = "main"
+items = [
+  { source = "bg", rect = { x = 100, y = 100, width = 400, height = 300 } },
+  { source = "mic" },
+  { source = "music" },
+]
+[recording]
+folder = "/nonexistent/rec"
+[recording.program]
+encoder = { codec = "h264", quality = 70 }
+"##,
+        )
+        .unwrap();
+        let scene = &setup.scenes[0];
+        let boxes = hit_boxes(scene, Some("mic"));
+        let paths: Vec<&str> = boxes.iter().map(|(p, ..)| p.as_str()).collect();
+        assert_eq!(paths, ["bg"]);
+        assert_eq!(topmost(scene, Some("mic"), 0.0, 0.0), None);
+        assert_eq!(topmost(scene, None, 200.0, 200.0).as_deref(), Some("bg"));
+        let targets = Targets::new(&setup, &scene.items, Some("bg"));
+        assert_eq!(targets.xs, [0.0, 640.0, 1280.0]);
+        assert_eq!(targets.ys, [0.0, 360.0, 720.0]);
     }
 }

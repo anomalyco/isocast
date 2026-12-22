@@ -19,6 +19,30 @@ use isocast_surfaces::generation::{Owner, RECEIPT_ID, registry};
 
 pub const MAX_POOL_FRAMES: usize = 32;
 
+/// Check that a 2D texture's dimensions are within the D3D11 device's real
+/// feature-level limit before calling `CreateTexture2D`.
+pub(crate) fn check_d3d11_texture_size(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_9_3, D3D_FEATURE_LEVEL_10_0};
+    let level = unsafe { device.GetFeatureLevel() };
+    let max = if level.0 >= D3D_FEATURE_LEVEL_11_0.0 {
+        D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+    } else if level.0 >= D3D_FEATURE_LEVEL_10_0.0 {
+        8192
+    } else if level.0 >= D3D_FEATURE_LEVEL_9_3.0 {
+        4096
+    } else {
+        2048
+    };
+    if width == 0 || height == 0 || width > max || height > max {
+        bail!("D3D11 texture size {width}×{height} is outside the device limit of 1..={max}");
+    }
+    Ok(())
+}
+
 /// GPU storage; ten-bit storage does not imply HDR colorimetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -283,6 +307,7 @@ impl Slot {
         output: bool,
     ) -> Result<Arc<Self>> {
         device.generation().check()?;
+        check_d3d11_texture_size(device.raw(), width, height)?;
         if format == PixelFormat::Nv12
             && (output
                 || width == 0

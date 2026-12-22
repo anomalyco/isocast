@@ -10,8 +10,8 @@ use rune::{Color, Cursor, El, Family, TextStyle, Tx, col, el, row};
 
 use super::{
     can_mark, can_pause, can_record, can_split, can_stream, close_button, enabled, extra_streams,
-    live, marker, pause, ready, record, record_label, recording, replay_on, sheet, split, stream,
-    stream_label, stream_on, warning,
+    live, live_on_twitch, marker, pause, ready, record, record_label, recording, replay_on, sheet,
+    split, stream, stream_label, stream_on, warning,
 };
 use crate::{App, engine, kit, model};
 
@@ -493,10 +493,17 @@ fn summary(s: &App) -> (String, bool) {
             ));
         }
         if x.outage_frames > 0 {
-            parts.push(format!("{} frames lost to outages", count(x.outage_frames)));
+            parts.push(match x.outage_frames {
+                1 => "1 frame lost to outages".into(),
+                n => format!("{} frames lost to outages", count(n)),
+            });
         }
     } else if stream_on(s) || (s.session.busy_stream && s.controls.starting_stream) {
         parts.push("Connecting the stream…".into());
+    }
+    if let Some((x, vod)) = live_on_twitch(s).find_map(|x| Some((x, x.vod_warning.as_ref()?))) {
+        parts.insert(0, format!("{} · {vod}", x.id));
+        warn = true;
     }
     let issue = session
         .streams
@@ -508,7 +515,32 @@ fn summary(s: &App) -> (String, bool) {
                 || (x.state == StreamState::Live && health(x) != "Live")
         });
     if let Some(x) = issue {
-        parts.insert(0, format!("{} · {}", x.id, health(x)));
+        let said = match x.next_retry_in_seconds {
+            Some(wait) if wait > 0. => {
+                format!("Reconnecting, next try in {:.0} s", wait.ceil())
+            }
+            _ => health(x).to_owned(),
+        };
+        // Its id only helps when there are others.
+        let others = session
+            .streams
+            .iter()
+            .chain(extra_streams(s).flat_map(|(_, streams)| streams))
+            .any(|y| y.id != x.id && (y.enabled || y.is_active()));
+        parts.insert(
+            0,
+            if others {
+                format!("{} · {said}", x.id)
+            } else {
+                said
+            },
+        );
+        warn = true;
+    }
+    if let Some(cut) = status.and_then(|x| x.interrupted_streams.first()) {
+        let at = chrono::DateTime::parse_from_rfc3339(&cut.cut_off_at)
+            .map_or_else(|_| String::new(), |t| format!(" at {}", t.format("%H:%M")));
+        parts.insert(0, format!("The stream was cut off{at}. Start it again"));
         warn = true;
     }
     if parts.is_empty() {
@@ -1033,6 +1065,16 @@ fn destination(s: &App, id: CanvasId, x: &StreamStatus) -> El {
         ));
         if x.audio_dropouts > 0 {
             node.push_child(issue(format!("{} audio gaps", x.audio_dropouts)));
+        }
+        if let Some(warning) = &x.vod_warning {
+            node.push_child(if x.service == StreamService::Twitch {
+                issue(warning)
+            } else {
+                kit::muted("Only Twitch keeps separate VOD audio. This gets the full live mix.")
+                    .wrap()
+            });
+        } else if x.vod_track {
+            node.push_child(detail("VOD audio", "Separate mix"));
         }
     } else if x.enabled && !x.key_set && x.key_problem.is_none() {
         node.push_child(issue("Add a stream key in Settings › Stream."));

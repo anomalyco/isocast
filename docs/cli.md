@@ -7,6 +7,12 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
 
 ## Commands
 
+- [`isocast history`](#isocast-history)
+  - [`isocast history show`](#isocast-history-show)
+  - [`isocast history diff`](#isocast-history-diff)
+  - [`isocast history restore`](#isocast-history-restore)
+  - [`isocast history checkpoint`](#isocast-history-checkpoint)
+- [`isocast undo`](#isocast-undo)
 - [`isocast remote`](#isocast-remote)
   - [`isocast remote status`](#isocast-remote-status)
   - [`isocast remote enable`](#isocast-remote-enable)
@@ -34,6 +40,9 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
   - [`isocast setup init`](#isocast-setup-init)
   - [`isocast setup discover-obs`](#isocast-setup-discover-obs)
   - [`isocast setup import-obs`](#isocast-setup-import-obs)
+- [`isocast template`](#isocast-template)
+  - [`isocast template list`](#isocast-template-list)
+  - [`isocast template apply`](#isocast-template-apply)
 - [`isocast collection`](#isocast-collection)
   - [`isocast collection list`](#isocast-collection-list)
   - [`isocast collection new`](#isocast-collection-new)
@@ -73,6 +82,7 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
 - [`isocast pause`](#isocast-pause)
 - [`isocast resume`](#isocast-resume)
 - [`isocast status`](#isocast-status)
+- [`isocast overview`](#isocast-overview)
 - [`isocast hello`](#isocast-hello)
 - [`isocast split`](#isocast-split)
 - [`isocast marker`](#isocast-marker)
@@ -156,6 +166,7 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
   - [`isocast engine shutdown`](#isocast-engine-shutdown)
 - [`isocast engines`](#isocast-engines)
 - [`isocast mcp`](#isocast-mcp)
+  - [`isocast mcp install`](#isocast-mcp-install)
 
 ## isocast
 
@@ -165,6 +176,8 @@ Isocast: scene-based recording with per-source ISO files, controlled from the co
 Usage: isocast [OPTIONS] <COMMAND>
 
 Commands:
+  history      List setup versions, compare them, save a checkpoint or restore one
+  undo         Undo the last change in this collection, or N changes
   remote       Remote-control settings, pairing and client identities
   report-file  Read a bounded page from a redacted report preview
   report       Create a private, redacted bug-report zip. Nothing is uploaded unless you pass --submit
@@ -173,6 +186,7 @@ Commands:
   encoders     List recording codecs and the containers each supports
   gpu-adapter  Show the daemon's graphics adapter identity (Windows DX12 LUID)
   setup        Work with setup files
+  template     Make a whole stream setup from a template: starting, live, camera, break and ending scenes with this machine's devices
   collection   Scene collections, as in OBS: named sets of scenes, sources, transitions and the canvas size, swapped as a whole. The one in use is the live setup's (with the profile in use)
   profile      Profiles, as in OBS: named frame rate, recording, stream and audio settings, swapped as a whole. The one in use is the live setup's (with the scene collection in use)
   plugin       Plugins: folders with an isocast-plugin.toml, installed from a local folder. A plugin's process runs sandboxed and may only call the methods it was granted
@@ -185,6 +199,7 @@ Commands:
   pause        Pause this take without closing its files; streaming continues
   resume       Resume the paused take into the same files
   status       Show whether isocastd is recording, with live counters
+  overview     Show one compact summary of the live setup, scenes, sources, audio levels, connected devices, permissions, outputs and problems
   hello        Show what the engine is: its machine's operating system and name, its identity, build, protocol version and how many methods it offers (all of them with --json)
   split        Split the background recording into a new take at the next whole second, without stopping any device
   marker       Mark this moment in the background recording, with a label
@@ -198,13 +213,13 @@ Commands:
   capacity     Predict, instantly and without benchmarking, whether a setup's files (the live setup's, at its sources' live formats, if none is given) fit this Mac's video encoders, from measured per-chip data, and list the closest changes that fit as patches for `plan` and `apply`. `tune` measures instead. Runs in isocastd
   optimize     Optimize the live setup for recording, streaming or both, like OBS's Auto-Configuration Wizard: recording favours quality and ISO files; streaming sets the service and a bitrate from the upload speed (tested unless --upload-kbps is given; a custom server only with `isocast stream speed-test`). Then `tune` benchmarks this Mac and steps down where it can't keep up. Prints a one-line summary and the changes; --apply makes them. Runs in isocastd
   snapshot     Save one frame as a PNG: of a video source (an id of the live setup, or a quick source like `screen` or `camera:NAME`), of --scene ID, of --preview, or with none of them the program (while recording, the exact frame it recorded last). Runs in isocastd
-  audio        Change an audio source's program mix in the live setup: gain in dB, mute, sync offset in ms (positive is later), balance (-1 left to 1 right) and monitoring (hearing it through `audio.monitoring_device`). A running recording follows all but the offset at once
+  audio        Change a source's audio in the live setup. A running recording follows all but the sync offset at once. To change Twitch VOD routing live, exclude at least one source before stream start
   iso-audio    Choose the audio sources an ISO file carries, in the live setup: `isocast iso-audio camera mic` gives the camera's ISO file the mic only, --none no audio, --default back to recording.iso.audio (or, without it, the source's own sound). Without a source, list each video source's ISO tracks
   restart      Restart isocastd, for example after granting it screen recording permission. Refused, atomically by isocastd, while it records, streams, exports or feeds the virtual camera
   permissions  Show the screen recording, camera, microphone and system audio recording permissions and what to do about each that isn't granted; with --request, ask macOS for the ones not decided yet (its prompts appear; --request camera asks for that one only) and wait up to a minute for the answers; with --open, open the System Settings pane where one is turned on
   get          Print the live setup (TOML, or JSON with --json) and its revision; with --resolved, also where layout put every item (each item's rect in its parent and its box on the canvas)
   plan         Show what a change to the live setup would do, without doing it: a whole setup FILE, or --patch with a JSON merge patch (lists of sources, scenes and items merge by id)
-  apply        Make a change to the live setup, if it is still at --revision (from `plan` or `get`; 0 when there is no live setup yet)
+  apply        Make a change to the live setup, if it is still at --revision (from `plan` or `get`; 0 when there is no live setup yet). With --checked, revision is optional, touched sources are waited on event-driven, and problems plus a contact sheet of changed scenes are returned
   stream       Stream the program live over RTMP or RTMPS to the live setup's [stream] service, and keep its stream key in the Keychain
   canvas       Canvases besides the main one (#84): the vertical canvas and `[[canvases]]`, each with its own size, frame rate, scene (or the main one's), recording and stream destinations
   screen       Choose screens and windows in the desktop's sharing dialog, where they can't be listed (Linux)
@@ -221,7 +236,7 @@ Commands:
   frames       Record what a monitor shows: the live engine's low-latency H.264 stream of the program (the default), studio mode's preview or a video source, saved as an H.264 elementary stream (Annex B, which ffprobe and ffplay read). Starts the engine if it isn't running
   engine       Keep the live engine running (`start`), or let it stop once nothing needs it (`stop`). It runs the live setup's sources, program and mix all the time, so recording starts at once; it also runs while recording or while a client shows frames
   engines      Paired engines and engines advertising on the local network. Discovery is an unverified hint; the saved TLS pin establishes identity
-  mcp          Serve the control API to agents over MCP, on stdin and stdout
+  mcp          Serve the control API to agents over MCP on stdin/stdout, or install it into an MCP client (`isocast mcp install`)
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -230,6 +245,116 @@ Options:
   -V, --version          Print version
 
 Getting started: `isocast permissions` shows what macOS allows, `isocast setup init --apply` makes a setup from this Mac's devices, `isocast frame` saves a picture of the program, `isocast start --seconds 10` records a test, and `isocast status` shows how it went. Agents: `isocast mcp`.
+```
+
+## isocast history
+
+```text
+List setup versions, compare them, save a checkpoint or restore one
+
+Usage: isocast history [OPTIONS] [COMMAND]
+
+Commands:
+  show        Show a version's author, time, message and summary
+  diff        Compare two versions, or one with the live setup
+  restore     Apply an old version as a new change in the current collection
+  checkpoint  Save a named version that will never be pruned
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --engine <ENGINE>          Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --limit <LIMIT>            List at most this many versions (default 50)
+      --before <BEFORE>          Continue the list before this version id
+      --collection <COLLECTION>  List versions of this collection id
+      --json                     Print the engine's JSON result
+  -h, --help                     Print help
+```
+
+## isocast history show
+
+```text
+Show a version's author, time, message and summary
+
+Usage: isocast history show [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Version id from the history list
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print the engine's JSON result
+  -h, --help             Print help
+```
+
+## isocast history diff
+
+```text
+Compare two versions, or one with the live setup
+
+Usage: isocast history diff [OPTIONS] <FROM> [TO]
+
+Arguments:
+  <FROM>  Starting version id
+  [TO]    Ending version id (default: live setup)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print the engine's JSON result
+  -h, --help             Print help
+```
+
+## isocast history restore
+
+```text
+Apply an old version as a new change in the current collection
+
+Usage: isocast history restore [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Version id in this collection
+
+Options:
+      --engine <ENGINE>      Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --only <KIND:ID>       Restore just source:ID or scene:ID. Repeat to select several
+      --dry-run              Check the restore and show changes without applying them
+      --expected <EXPECTED>  Refuse if this is no longer the newest version id
+      --revision <REVISION>  Refuse if the live revision has changed
+      --json                 Print the engine's JSON result
+  -h, --help                 Print help
+```
+
+## isocast history checkpoint
+
+```text
+Save a named version that will never be pruned
+
+Usage: isocast history checkpoint [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Checkpoint name (1 to 80 characters)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --note <NOTE>      Why this setup is worth keeping
+      --json             Print the engine's JSON result
+  -h, --help             Print help
+```
+
+## isocast undo
+
+```text
+Undo the last change in this collection, or N changes
+
+Usage: isocast undo [OPTIONS] [STEPS]
+
+Arguments:
+  [STEPS]  Number of edits to undo (default 1)
+
+Options:
+      --engine <ENGINE>      Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --expected <EXPECTED>  Refuse if this is no longer the newest version id
+      --json                 Print the engine's JSON result
+  -h, --help                 Print help
 ```
 
 ## isocast remote
@@ -658,6 +783,66 @@ Options:
       --profile <PROFILE>   The OBS profile with the frame rate and recording settings: a name or a basic.ini path. Found automatically if absent
       --json                Print the result (setup, what wasn't imported, notes) as JSON
   -h, --help                Print help
+```
+
+## isocast template
+
+```text
+Make a whole stream setup from a template: starting, live, camera, break and ending scenes with this machine's devices
+
+Usage: isocast template [OPTIONS] <COMMAND>
+
+Commands:
+  list   List the templates, with their scenes and options
+  apply  Make a stream setup: `isocast template apply stream-starter`. It becomes a new scene collection and leaves the current one alone, unless --merge adds it there. A missing device never stops it
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+  -h, --help             Print help
+```
+
+## isocast template list
+
+```text
+List the templates, with their scenes and options
+
+Usage: isocast template list [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             
+  -h, --help             Print help
+```
+
+## isocast template apply
+
+```text
+Make a stream setup: `isocast template apply stream-starter`. It becomes a new scene collection and leaves the current one alone, unless --merge adds it there. A missing device never stops it
+
+Usage: isocast template apply [OPTIONS] <TEMPLATE>
+
+Arguments:
+  <TEMPLATE>  The template: stream-starter
+
+Options:
+      --engine <ENGINE>          Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --title <TITLE>            What the stream is about, shown under your handle
+      --handle <HANDLE>          Your name or handle, as viewers should read it
+      --accent <ACCENT>          The colour of the handle and the countdown: #rgb or #rrggbb
+      --screen <SCREEN>          The display: "main" (the default), or an id or name from `isocast devices`
+      --camera <CAMERA>          The camera: an id, a name or part of one, or "none". The best real camera if absent
+      --microphone <MICROPHONE>  The microphone: "default" (the default), an id, a name or part of one, or "none"
+      --chat <CHANNEL>           A Twitch channel whose chat to show, as in twitch.tv/NAME
+      --music <FILE>             A music file that loops while you are away
+      --countdown <MINUTES>      Count down this many minutes in Starting soon
+      --canvas <WxH>             The new collection's canvas, WIDTHxHEIGHT; the current one's if absent
+      --name <NAME>              The new collection's name; "Stream" if absent
+      --merge                    Add the scenes to the current collection instead, changing nothing there
+      --switch                   Switch to the new collection
+      --dry-run                  Change nothing; print what it would make (with --json, the whole setup)
+      --json                     
+  -h, --help                     Print help
 ```
 
 ## isocast collection
@@ -1330,6 +1515,19 @@ Options:
   -h, --help             Print help
 ```
 
+## isocast overview
+
+```text
+Show one compact summary of the live setup, scenes, sources, audio levels, connected devices, permissions, outputs and problems
+
+Usage: isocast overview [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             
+  -h, --help             Print help
+```
+
 ## isocast hello
 
 ```text
@@ -1599,7 +1797,7 @@ Options:
 ## isocast audio
 
 ```text
-Change an audio source's program mix in the live setup: gain in dB, mute, sync offset in ms (positive is later), balance (-1 left to 1 right) and monitoring (hearing it through `audio.monitoring_device`). A running recording follows all but the offset at once
+Change a source's audio in the live setup. A running recording follows all but the sync offset at once. To change Twitch VOD routing live, exclude at least one source before stream start
 
 Usage: isocast audio [OPTIONS] <SOURCE>
 
@@ -1607,17 +1805,18 @@ Arguments:
   <SOURCE>  
 
 Options:
-      --engine <ENGINE>    Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
-      --mono               Downmix to mono (before balance) in the program and monitor
-      --stereo             Keep the source's stereo channels in the program and monitor
-      --gain <GAIN>        
-      --mute               
-      --unmute             
-      --offset <OFFSET>    
-      --balance <BALANCE>  
-      --monitor <MONITOR>  off, monitor_only (heard, left out of the program mix) or monitor_and_output
-      --json               
-  -h, --help               Print help
+      --engine <ENGINE>            Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --mono                       Downmix to mono (before balance) in the program and monitor
+      --stereo                     Keep the source's stereo channels in the program and monitor
+      --leave-out-of-vod [<BOOL>]  Exclude from Twitch VODs. Set false to include [possible values: true, false]
+      --gain <GAIN>                Program gain in dB (-60 to 24)
+      --mute                       Mute in the program and monitor
+      --unmute                     Restore the source at its configured gain
+      --offset <OFFSET>            Sync offset in milliseconds (positive is later)
+      --balance <BALANCE>          Balance from -1 (left) to 1 (right)
+      --monitor <MONITOR>          off, monitor_only (heard, left out of the program mix) or monitor_and_output
+      --json                       Print the applied revision and any notes as JSON
+  -h, --help                       Print help
 ```
 
 ## isocast iso-audio
@@ -1701,20 +1900,26 @@ Options:
 ## isocast apply
 
 ```text
-Make a change to the live setup, if it is still at --revision (from `plan` or `get`; 0 when there is no live setup yet)
+Make a change to the live setup, if it is still at --revision (from `plan` or `get`; 0 when there is no live setup yet). With --checked, revision is optional, touched sources are waited on event-driven, and problems plus a contact sheet of changed scenes are returned
 
-Usage: isocast apply [OPTIONS] --revision <REVISION> [FILE]
+Usage: isocast apply [OPTIONS] [FILE]
 
 Arguments:
   [FILE]  
 
 Options:
-      --engine <ENGINE>      Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
-      --patch <PATCH>        
-      --revision <REVISION>  
-      --live                 One step of a gesture: apply at once and save to disk a moment later (for scripts sending many changes a second)
-      --json                 
-  -h, --help                 Print help
+      --engine <ENGINE>                Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+  -m, --message <MESSAGE>              Why this setup changed (at most 500 characters)
+      --patch <PATCH>                  
+      --revision <REVISION>            
+      --live                           One step of a gesture: apply at once and save to disk a moment later (for scripts sending many changes a second)
+      --checked                        Apply through `apply_checked`: wait for touched sources, check problems, and optionally render a labelled contact sheet
+      --wait-seconds <WAIT_SECONDS>    With --checked: seconds to wait for touched sources (default 8)
+      --no-pictures                    With --checked: skip rendering the contact sheet PNG
+      --dry-run                        With --checked: validate and diff without applying
+      --contact-sheet <CONTACT_SHEET>  With --checked: write the contact sheet PNG to this file path
+      --json                           
+  -h, --help                           Print help
 ```
 
 ## isocast stream
@@ -2596,10 +2801,10 @@ Usage: isocast watch [OPTIONS]
 
 Options:
       --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
-      --levels           Also show audio levels (about 20 a second while the live engine runs); isocastd doesn't send them otherwise
+      --levels           Also show audio levels (about 20 a second while the live engine runs); isocastd doesn't send them otherwise. With `--json`, the opening `watching` line includes `"levels": []` so scripts reading `levels` do not fail on it
       --kinds <KINDS>    Only these kinds of events, like `scene_changed,stopped` (setup_changed, started, status, warning, scene_changed, preview_changed, marker, stream, stopped, levels, source_changed, engine_changed, library_changed, plugin_changed, data_changed, take_finished, …)
       --except <KINDS>   Leave out these kinds of events, like `status,source_changed`
-      --json             
+      --json             Print newline-delimited JSON objects, each with `"type"`: first `{"type":"watching","live":…}` (plus `"levels":[]` when levels are subscribed via `--levels` or `--kinds levels`), then each matching event
   -h, --help             Print help
 ```
 
@@ -2728,11 +2933,43 @@ Options:
 ## isocast mcp
 
 ```text
-Serve the control API to agents over MCP, on stdin and stdout
+Serve the control API to agents over MCP on stdin/stdout, or install it into an MCP client (`isocast mcp install`)
 
-Usage: isocast mcp [OPTIONS]
+Usage: isocast mcp [OPTIONS] [COMMAND]
+
+Commands:
+  install  Install (or print) the Isocast MCP config entry for an AI client using this binary's absolute path, preserving comments and existing settings
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --engine <ENGINE>
+          Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+
+      --tools <TOOLS>
+          Tool set to serve: `compact` (default, 7 tools under 25 KB) or `all` (every individual tool)
+
+          Possible values:
+          - compact: Default small tool set (overview, apply, snapshot, history, search, call, run)
+          - all:     Legacy full list of every individual engine tool
+          
+          [default: compact]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## isocast mcp install
+
+```text
+Install (or print) the Isocast MCP config entry for an AI client using this binary's absolute path, preserving comments and existing settings
+
+Usage: isocast mcp install [OPTIONS] <CLIENT>
+
+Arguments:
+  <CLIENT>  Target client config to update [possible values: opencode, claude, cursor, codex]
 
 Options:
       --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --print            Print the config snippet without writing any file
   -h, --help             Print help
 ```

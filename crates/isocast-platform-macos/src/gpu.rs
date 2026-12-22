@@ -133,6 +133,7 @@ impl MetalImporter {
                         CVPixelBufferGetHeightOfPlane(buffer, plane),
                     ),
                 };
+                self.check_dimensions(width, height)?;
                 let descriptor = plane_descriptor(format, width, height, target)?;
                 // Reads (and for a target, draws into) the surface's own
                 // memory; keeps the surface alive, but not the frame in it.
@@ -217,6 +218,17 @@ impl MetalImporter {
     /// Plane `plane` of `frame` as a wgpu texture that keeps the frame
     /// alive until the GPU is done with it; one the GPU can also draw into
     /// if `target`.
+    fn check_dimensions(&self, width: usize, height: usize) -> Result<()> {
+        let max = self.device.limits().max_texture_dimension_2d as usize;
+        if width == 0 || height == 0 {
+            bail!("frame size {width}×{height} must be at least 1×1");
+        }
+        if width > max || height > max {
+            bail!("frame size {width}×{height} exceeds the GPU's texture limit of {max}×{max}");
+        }
+        Ok(())
+    }
+
     fn plane(
         &self,
         frame: &PixelBuffer,
@@ -226,6 +238,7 @@ impl MetalImporter {
         height: usize,
         target: bool,
     ) -> Result<wgpu::Texture> {
+        self.check_dimensions(width, height)?;
         let metal_format = metal_format(format)?;
         let usage = if target {
             MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget
@@ -575,5 +588,70 @@ fn matrix(frame: &PixelBuffer) -> Matrix {
         Matrix::Bt2020
     } else {
         Matrix::Bt709
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_core_foundation::CFBoolean;
+    use objc2_core_video::{
+        CVPixelBuffer, CVPixelBufferCreate, kCVPixelBufferIOSurfacePropertiesKey,
+        kCVPixelBufferMetalCompatibilityKey,
+    };
+
+    #[test]
+    fn oversized_frame_returns_error_instead_of_aborting_metal() {
+        let gpu = Gpu::new().expect("Metal GPU");
+        let mut importer = MetalImporter::new(&gpu).expect("MetalImporter");
+        let max = gpu.max_texture_dimension_2d() as usize;
+
+        // FramePool rejects oversized allocations cleanly.
+        let pool_err = crate::frames::FramePool::new(40_000, 100)
+            .err()
+            .expect("40,000x100 pool must fail");
+        assert!(format!("{pool_err:#}").contains("8192"), "{pool_err:#}");
+
+        // Even if an oversized IOSurface CVPixelBuffer reaches MetalImporter
+        // directly, both import and import_cached return Err without calling Metal.
+        let io_surface = CFDictionary::<CFString, objc2_core_foundation::CFType>::empty();
+        let metal = CFBoolean::new(true);
+        let keys = unsafe {
+            [
+                kCVPixelBufferIOSurfacePropertiesKey,
+                kCVPixelBufferMetalCompatibilityKey,
+            ]
+        };
+        let values: [&objc2_core_foundation::CFType; 2] = [&io_surface, metal];
+        let attrs = CFDictionary::from_slices(&keys, &values);
+        let mut raw: *mut CVPixelBuffer = null_mut();
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                max + 1024,
+                16,
+                kCVPixelFormatType_32BGRA,
+                Some(attrs.as_opaque()),
+                NonNull::from(&mut raw),
+            )
+        };
+        assert_eq!(
+            status, kCVReturnSuccess,
+            "CVPixelBufferCreate failed: {status}"
+        );
+        let pb = PixelBuffer::from_raw_for_test(unsafe {
+            CFRetained::from_raw(NonNull::new(raw).unwrap())
+        });
+
+        let err = importer
+            .import(&pb)
+            .err()
+            .expect("import must refuse oversized frame");
+        assert!(format!("{err:#}").contains(&max.to_string()), "{err:#}");
+        let err = importer
+            .import_cached(&pb)
+            .err()
+            .expect("import_cached must refuse oversized frame");
+        assert!(format!("{err:#}").contains(&max.to_string()), "{err:#}");
     }
 }

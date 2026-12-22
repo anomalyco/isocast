@@ -78,7 +78,7 @@ impl Document {
             ),
         };
         let mut problems: Vec<Issue> = setup
-            .validate()
+            .validate_loaded()
             .into_iter()
             .filter(|issue| library::part_of(&issue.path) == Some(self.kind()))
             .collect();
@@ -132,7 +132,7 @@ fn failed(message: impl Into<String>) -> RpcError {
 }
 
 /// A name for a collection or profile: not empty, one line.
-fn check_name(field: &str, name: &str) -> Result<String, RpcError> {
+pub(crate) fn check_name(field: &str, name: &str) -> Result<String, RpcError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(invalid(format!("{field}: a name must not be empty")));
@@ -569,7 +569,7 @@ impl Daemon {
             }
             _ => return Vec::new(),
         };
-        setup.validate()
+        setup.validate_loaded()
     }
 
     pub(crate) fn library_rename(
@@ -592,6 +592,8 @@ impl Daemon {
             // other, saved with it.
             let at = self.state.lock().revision;
             let applied = self.apply(ApplyParams {
+                message: None,
+                by: None,
                 revision: at,
                 change: Change::Patch(serde_json::json!({ "name": name })),
                 live: false,
@@ -733,7 +735,7 @@ impl Daemon {
         };
         let names = (collection.name.clone(), profile.name.clone());
         let mut setup = Setup::from_parts(collection, profile);
-        let mut problems = setup.validate();
+        let mut problems = setup.validate_loaded();
         if let Some(message) = relative_folder(&setup.recording.folder) {
             problems.push(Issue {
                 path: "recording.folder".into(),
@@ -843,6 +845,7 @@ impl Daemon {
         let written = state
             .file
             .set_current((&collection_id, &profile_id), (&names.0, &names.1));
+        let receipt = self.history.switched(&state, &mut notes);
         // Each collection remembers its own on-air and Studio preview ids.
         let mut on_air = None;
         if collection_changed || state.scene != view.scene {
@@ -885,6 +888,7 @@ impl Daemon {
             notes.extend(self.data.load_collection(&file));
         }
         self.publish(Event::SetupChanged {
+            version: self.history.finish(receipt, &mut notes),
             revision,
             by: crate::callers::by(),
         });

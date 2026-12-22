@@ -61,11 +61,40 @@ pub enum DifferenceOp {
     Change,
 }
 
+/// Fields shared across kinds on a `Source`, `Filter`, or `Transition` object
+/// that survive when a merge patch changes `kind` (e.g. replacing a placeholder
+/// `color` source with a `display` or `camera`). Kind-specific fields from the
+/// old kind (like `color` and `placeholder_for`) are dropped cleanly.
+const KIND_ENVELOPE_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "audio",
+    "filters",
+    "audio_filters",
+    "encoder",
+    "history_frames",
+    "enabled",
+];
+
 /// Apply a patch to a document (see [`Change::Patch`]).
 pub fn merge_patch(document: &Value, patch: &Value) -> Value {
     match (document, patch) {
         (Value::Object(doc), Value::Object(patch)) => {
-            let mut out = doc.clone();
+            let kind_changed = matches!(
+                (
+                    doc.get("kind").and_then(Value::as_str),
+                    patch.get("kind").and_then(Value::as_str),
+                ),
+                (Some(old), Some(new)) if old != new
+            );
+            let mut out = if kind_changed {
+                doc.iter()
+                    .filter(|(k, _)| KIND_ENVELOPE_FIELDS.contains(&k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            } else {
+                doc.clone()
+            };
             for (key, value) in patch {
                 if value.is_null() {
                     out.remove(key);
@@ -198,11 +227,18 @@ fn strip_nulls(value: &Value) -> Value {
 /// Every difference between two documents, in document order.
 pub fn diff(old: &Value, new: &Value) -> Vec<Difference> {
     let mut out = Vec::new();
-    diff_into(old, new, String::new(), &mut out);
+    diff_into(old, new, String::new(), &mut out, false);
     out
 }
 
-fn diff_into(old: &Value, new: &Value, path: String, out: &mut Vec<Difference>) {
+/// Like `diff`, with list ids in brackets to distinguish them from field names.
+pub fn indexed_diff(old: &Value, new: &Value) -> Vec<Difference> {
+    let mut out = Vec::new();
+    diff_into(old, new, String::new(), &mut out, true);
+    out
+}
+
+fn diff_into(old: &Value, new: &Value, path: String, out: &mut Vec<Difference>, indexed: bool) {
     let join = |key: &str| {
         if path.is_empty() {
             key.to_string()
@@ -214,7 +250,7 @@ fn diff_into(old: &Value, new: &Value, path: String, out: &mut Vec<Difference>) 
         (Value::Object(a), Value::Object(b)) => {
             for (key, value) in a {
                 match b.get(key) {
-                    Some(other) => diff_into(value, other, join(key), out),
+                    Some(other) => diff_into(value, other, join(key), out, indexed),
                     None => out.push(removed(join(key), value)),
                 }
             }
@@ -229,15 +265,22 @@ fn diff_into(old: &Value, new: &Value, path: String, out: &mut Vec<Difference>) 
                 (keyed(a) || keyed(b)) && (a.is_empty() || keyed(a)) && (b.is_empty() || keyed(b));
             if identified {
                 let id = |item: &Value| item_key(item).unwrap_or_default().to_string();
+                let entry = |item: &Value| {
+                    if indexed {
+                        format!("{path}[{}]", id(item))
+                    } else {
+                        join(&id(item))
+                    }
+                };
                 for item in a {
                     match b.iter().find(|other| item_key(other) == item_key(item)) {
-                        Some(other) => diff_into(item, other, join(&id(item)), out),
-                        None => out.push(removed(join(&id(item)), item)),
+                        Some(other) => diff_into(item, other, entry(item), out, indexed),
+                        None => out.push(removed(entry(item), item)),
                     }
                 }
                 for item in b {
                     if !a.iter().any(|other| item_key(other) == item_key(item)) {
-                        out.push(added(join(&id(item)), item));
+                        out.push(added(entry(item), item));
                     }
                 }
                 // Order matters too (which scene comes first, which item is
@@ -391,5 +434,33 @@ mod tests {
         .map(|d| d.path)
         .collect();
         assert_eq!(only_added, ["scenes.c"]);
+    }
+
+    #[test]
+    fn merge_patch_changing_source_kind_drops_old_kind_and_placeholder_fields() {
+        let doc = json!({
+            "sources": [{
+                "id": "screen",
+                "name": "Screen",
+                "kind": "color",
+                "color": "#262626",
+                "placeholder_for": "screen"
+            }]
+        });
+        let patch = json!({
+            "sources": [{
+                "id": "screen",
+                "kind": "display",
+                "display": "main"
+            }]
+        });
+        let merged = merge_patch(&doc, &patch);
+        let src = &merged["sources"][0];
+        assert_eq!(src["id"], "screen");
+        assert_eq!(src["name"], "Screen");
+        assert_eq!(src["kind"], "display");
+        assert_eq!(src["display"], "main");
+        assert!(src.get("color").is_none(), "{src}");
+        assert!(src.get("placeholder_for").is_none(), "{src}");
     }
 }

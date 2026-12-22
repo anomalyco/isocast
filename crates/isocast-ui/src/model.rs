@@ -51,6 +51,7 @@ pub const KINDS: &[KindInfo] = &[
     kind("media", "Media Source", "media"),
     kind("text", "Text", "text"),
     kind("browser", "Browser", "browser"),
+    kind("chat", "Chat", "chat"),
     kind("color", "Color Source", "color"),
     kind("test_pattern", "Test Pattern", "test-pattern"),
     kind("tone", "Tone", "tone"),

@@ -182,32 +182,27 @@ pub const AUDIO_BITRATES: [u32; 7] = [64, 96, 128, 160, 192, 256, 320];
 pub struct Reconnect {
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// Attempts before giving up (the stream then shows `failed`).
-    #[serde(default = "default_max_retries")]
-    pub max_retries: u32,
-    /// Seconds to wait before each attempt.
-    #[serde(default = "default_retry_delay")]
-    pub delay_seconds: u32,
+    /// Attempts before giving up (the stream then shows `failed`). When
+    /// omitted, a stream that has been live keeps retrying network errors
+    /// for up to 2 hours of continuous outage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    /// Fixed seconds to wait before each attempt. When omitted, gaps grow
+    /// from 2 s up to 30 s with small jitter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_seconds: Option<u32>,
 }
 
 fn yes() -> bool {
     true
 }
 
-fn default_max_retries() -> u32 {
-    25
-}
-
-fn default_retry_delay() -> u32 {
-    2
-}
-
 impl Default for Reconnect {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_retries: default_max_retries(),
-            delay_seconds: default_retry_delay(),
+            max_retries: None,
+            delay_seconds: None,
         }
     }
 }
@@ -612,19 +607,20 @@ impl StreamSettings {
                 ),
             );
         }
-        if !(1..=300).contains(&self.reconnect.delay_seconds) {
+        if let Some(delay) = self.reconnect.delay_seconds
+            && !(1..=300).contains(&delay)
+        {
             issues.add(
                 "stream.reconnect.delay_seconds",
-                format!(
-                    "{} is outside 1 to 300 seconds",
-                    self.reconnect.delay_seconds
-                ),
+                format!("{delay} is outside 1 to 300 seconds"),
             );
         }
-        if self.reconnect.max_retries > 1000 {
+        if let Some(max) = self.reconnect.max_retries
+            && max > 1000
+        {
             issues.add(
                 "stream.reconnect.max_retries",
-                format!("{} is more than 1000", self.reconnect.max_retries),
+                format!("{max} is more than 1000"),
             );
         }
     }
@@ -797,6 +793,25 @@ impl std::fmt::Display for ServerUrl {
     }
 }
 
+/// A stream destination that was live when the previous engine exited
+/// abnormally (crash or kill). Reported in `status` and initial `warning`
+/// events until the next `stream_start`; never auto-resumed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InterruptedStream {
+    /// Destination id (`main`, or an extra destination's id).
+    pub id: String,
+    /// Which canvas it streamed (absent for the main canvas).
+    #[serde(default, skip_serializing_if = "CanvasId::is_main")]
+    pub canvas: CanvasId,
+    pub service: StreamService,
+    /// Server address without the stream key.
+    pub server: String,
+    /// When the destination was last known live (local time, RFC 3339).
+    pub cut_off_at: String,
+    /// Human-readable message: "the stream to X was cut off at TIME by an engine crash".
+    pub message: String,
+}
+
 /// Where a stream is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -837,6 +852,14 @@ pub struct StreamStatus {
     /// When the state last changed (local time, RFC 3339).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
+    /// When the next reconnect attempt is scheduled (local time, RFC 3339),
+    /// while `state` is `reconnecting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<String>,
+    /// Seconds until the next reconnect attempt, while `state` is
+    /// `reconnecting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_in_seconds: Option<f64>,
     /// Seconds since the stream started.
     #[serde(default)]
     pub elapsed_seconds: f64,
@@ -860,6 +883,7 @@ pub struct StreamStatus {
     /// a governor override); the intended bitrate remains in the setup.
     #[serde(default)]
     pub target_video_kbps: u32,
+    /// Combined target of the audio tracks sent to this destination.
     #[serde(default)]
     pub target_audio_kbps: u32,
     #[serde(default)]
@@ -883,6 +907,13 @@ pub struct StreamStatus {
     /// Clears once the rate recovers or the connection stops being live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_warning: Option<String>,
+    /// This destination is sending a second AAC track for Twitch. This
+    /// cannot confirm which track the service actually archives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vod_track: bool,
+    /// A requested VOD exclusion is unavailable or unconfirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vod_warning: Option<String>,
     /// How backed up sending is: 0 when the connection keeps up, 1 when
     /// frames are being dropped.
     #[serde(default)]
@@ -929,6 +960,8 @@ impl StreamStatus {
                 .unwrap_or_default(),
             key_set,
             since: None,
+            next_retry_at: None,
+            next_retry_in_seconds: None,
             elapsed_seconds: 0.0,
             video_kbps: 0.0,
             audio_kbps: 0.0,
@@ -944,6 +977,8 @@ impl StreamStatus {
             outage_seconds: 0.0,
             audio_dropouts: 0,
             bitrate_warning: None,
+            vod_track: false,
+            vod_warning: None,
             congestion: 0.0,
             reconnects: 0,
             bytes_sent: 0,
@@ -1139,6 +1174,28 @@ mod tests {
         // A custom server's app may have slashes.
         let mut issues = Issues::default();
         settings(StreamService::Custom, Some("rtmp://host/live/sub")).check(&mut issues);
+        assert!(issues.0.is_empty(), "{:?}", issues.0);
+    }
+
+    #[test]
+    fn reconnect_distinguishes_defaults_from_explicit_limits() {
+        let default_stream: StreamSettings =
+            serde_json::from_value(serde_json::json!({ "service": "twitch" })).unwrap();
+        assert!(default_stream.reconnect.enabled);
+        assert_eq!(default_stream.reconnect.max_retries, None);
+        assert_eq!(default_stream.reconnect.delay_seconds, None);
+        assert!(default_stream.reconnect.is_default());
+
+        let explicit: StreamSettings = serde_json::from_value(serde_json::json!({
+            "service": "twitch",
+            "reconnect": { "max_retries": 4, "delay_seconds": 5 }
+        }))
+        .unwrap();
+        assert_eq!(explicit.reconnect.max_retries, Some(4));
+        assert_eq!(explicit.reconnect.delay_seconds, Some(5));
+        assert!(!explicit.reconnect.is_default());
+        let mut issues = Issues::default();
+        explicit.check(&mut issues);
         assert!(issues.0.is_empty(), "{:?}", issues.0);
     }
 }

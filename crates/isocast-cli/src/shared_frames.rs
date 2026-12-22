@@ -146,6 +146,8 @@ fn touch() -> Result<u64> {
     let mut client = Client::connect_or_launch()?;
     let live: Live = client.call(Method::Get(None))?;
     let applied: Applied = client.call(Method::Apply(Box::new(ApplyParams {
+        message: None,
+        by: Some("cli".into()),
         revision: live.revision,
         change: Change::Patch(json!({})),
         live: true,

@@ -979,6 +979,7 @@ float4 ps(float4 position : SV_Position) : SV_Target {
                     }
                 }
             }
+            crate::frames::check_d3d11_texture_size(device.raw(), shape.Width, height)?;
             let mut texture = None;
             let mut view = None;
             unsafe {

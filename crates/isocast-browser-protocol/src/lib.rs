@@ -19,6 +19,8 @@
 //! - `AUDI`: u32 sample rate, then interleaved stereo f32 samples;
 //! - `AUDT`: u32 sample rate, u8 kind (0 continuous, 1 resumed), u64 page
 //!   `Date.now()` wall time in microseconds, then interleaved stereo f32;
+//! - `PAGE`: UTF-8 text one of Isocast's own pages (`--own`) posted for the
+//!   engine;
 //! - `FAIL`: a UTF-8 reason, before exiting.
 
 use std::io::Read;
@@ -31,6 +33,7 @@ pub const TIMED_FRAME: &[u8; 4] = b"FRMT";
 pub const AUDIO: &[u8; 4] = b"AUDI";
 pub const TIMED_AUDIO: &[u8; 4] = b"AUDT";
 pub const FAIL: &[u8; 4] = b"FAIL";
+pub const PAGE: &[u8; 4] = b"PAGE";
 
 /// Largest payload accepted: an 8192×8192 picture and its header.
 pub const MAX_PAYLOAD: u32 = 8192 * 8192 * 4 + 12;
@@ -43,6 +46,8 @@ pub const AUDIO_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
 pub const MAX_AUDIO: u32 = 2 << 20;
 /// Largest failure reason.
 pub const MAX_FAIL: u32 = 4 << 10;
+/// Largest text from a page.
+pub const MAX_PAGE: u32 = 4 << 10;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Header {
@@ -74,6 +79,10 @@ pub enum Header {
     Fail {
         len: usize,
     },
+    /// A page's text follows, `len` bytes.
+    Page {
+        len: usize,
+    },
 }
 
 /// Read the next record's header (and, for a frame or audio, its first
@@ -102,6 +111,7 @@ pub fn read_header(input: &mut impl Read) -> Result<Option<Header>> {
         AUDIO => 4 + MAX_AUDIO,
         TIMED_AUDIO => 13 + MAX_AUDIO,
         FAIL => MAX_FAIL,
+        PAGE => MAX_PAGE,
         _ => MAX_PAYLOAD,
     };
     if len > limit {
@@ -185,6 +195,7 @@ pub fn read_header(input: &mut impl Read) -> Result<Option<Header>> {
             }
         }
         FAIL => Header::Fail { len: len as usize },
+        PAGE => Header::Page { len: len as usize },
         tag => bail!(
             "browser helper sent an unknown record {:?}",
             String::from_utf8_lossy(tag)
@@ -313,6 +324,16 @@ pub fn fail(reason: &str) -> Vec<u8> {
     let mut record = record(FAIL, end);
     record.extend_from_slice(&reason.as_bytes()[..end]);
     record
+}
+
+/// A `PAGE` record with `text`; none for text over [`MAX_PAGE`] bytes.
+pub fn page(text: &str) -> Option<Vec<u8>> {
+    if text.len() > MAX_PAGE as usize {
+        return None;
+    }
+    let mut record = record(PAGE, text.len());
+    record.extend_from_slice(text.as_bytes());
+    Some(record)
 }
 
 /// Premultiplied BGRA (what renderers make) to straight alpha, in place.

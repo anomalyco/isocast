@@ -981,7 +981,7 @@ pub fn known_size(app: &Rc<App>, source: &str) -> Option<(f64, f64)> {
             number(&source["width"]).unwrap_or(800.0),
             number(&source["height"]).unwrap_or(600.0),
         )),
-        "camera" | "image" | "slideshow" | "text" => both(source),
+        "camera" | "image" | "slideshow" | "text" | "chat" => both(source),
         _ => None,
     }
 }

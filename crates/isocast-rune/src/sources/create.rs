@@ -212,7 +212,14 @@ fn choices(s: &App, kind: &str) -> Vec<Choice> {
                     .iter()
                     .filter(|cam| !cam.suspended && !cam.id.is_empty())
                 {
-                    options.push((cam.name.clone(), json!({"device":cam.id})));
+                    let mut v = json!({"device": cam.id});
+                    if !cam.name.is_empty() {
+                        v["device_name"] = json!(cam.name);
+                    }
+                    if !cam.model.is_empty() {
+                        v["device_model"] = json!(cam.model);
+                    }
+                    options.push((cam.name.clone(), v));
                 }
             }
         }
@@ -220,7 +227,14 @@ fn choices(s: &App, kind: &str) -> Vec<Choice> {
             options.push(("System default".into(), json!({"device":"default"})));
             if let Some(devices) = devices {
                 for mic in devices.microphones.iter().filter(|mic| !mic.id.is_empty()) {
-                    options.push((mic.name.clone(), json!({"device":mic.id})));
+                    let mut v = json!({"device": mic.id});
+                    if !mic.name.is_empty() {
+                        v["device_name"] = json!(mic.name);
+                    }
+                    if !mic.model.is_empty() {
+                        v["device_model"] = json!(mic.model);
+                    }
+                    options.push((mic.name.clone(), v));
                 }
             }
         }
@@ -527,10 +541,11 @@ pub(super) fn form(s: &App) -> El {
         );
     } else if matches!(kind, "image" | "media" | "slideshow") {
         body.push_child(files(s));
-    } else if matches!(kind, "text" | "browser" | "color") {
+    } else if matches!(kind, "text" | "browser" | "chat" | "color") {
         let (label, example) = match kind {
             "text" => ("Text", "Text"),
             "browser" => ("URL", "https://"),
+            "chat" => ("Twitch channel", "twitch.tv/name"),
             _ => ("Color", "#rrggbb"),
         };
         body.push_child(
@@ -606,6 +621,12 @@ fn settings(s: &App) -> Result<Value, &'static str> {
             }
             json!({"url":input})
         }
+        "chat" => {
+            if isocast_protocol::ChatSource::new(input).login().is_err() {
+                return Err("Enter a Twitch channel, like twitch.tv/name.");
+            }
+            json!({"channel":input})
+        }
         "color" => {
             if isocast_protocol::Color(input.into()).rgba().is_none() {
                 return Err("Enter a color like #2e3338.");
@@ -644,6 +665,7 @@ fn native_size(s: &App, source: &Source) -> Option<(u32, u32)> {
     }
     match &source.kind {
         SourceKind::Browser(v) => Some((v.width, v.height)),
+        SourceKind::Chat(v) => Some((v.width, v.height)),
         SourceKind::TestPattern(v) => Some((v.width, v.height)),
         SourceKind::Camera(v) => v.width.zip(v.height),
         SourceKind::Image(v) => v.width.zip(v.height),

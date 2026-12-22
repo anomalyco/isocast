@@ -74,6 +74,12 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a source's audio must keep missing the mix before clients are
 /// told.
 const LATE_AUDIO_AFTER: Duration = Duration::from_secs(2);
+/// How long the bad-sample warning stays up after the last invalid or
+/// above-+24 dBFS sample before clearing on its own.
+const BAD_SAMPLES_HOLD: Duration = Duration::from_secs(60);
+/// How long a running video source may go without delivering a frame before
+/// carrying a warning.
+const NO_VIDEO_FRAME_AFTER: Duration = Duration::from_secs(5);
 /// How long a recording waits for sources it needs that are still opening.
 const SOURCE_WAIT: Duration = Duration::from_secs(15);
 /// How long a disk's measured write speed is trusted.
@@ -324,20 +330,22 @@ impl<F: Clone> Routes<F> {
     /// Send a chunk of audio to every output, filtered for those that
     /// filter it (placed back by the filters' delay, so it stays in sync).
     pub(crate) fn audio(&self, samples: &Arc<[f32]>, pts: Time) {
-        self.audio_to(samples, pts, None);
+        self.audio_to(samples, None, pts, None);
     }
 
     /// Deliver a stopping recording's tail; report whether live taps need
     /// the same block later, at its original jitter-buffer deadline.
     pub(super) fn audio_recordings(&self, samples: &Arc<[f32]>, pts: Time) -> bool {
-        self.audio_to(samples, pts, Some(true))
+        self.audio_to(samples, None, pts, Some(true))
     }
 
-    pub(super) fn audio_live(&self, samples: &Arc<[f32]>, pts: Time) {
-        self.audio_to(samples, pts, Some(false));
-    }
-
-    fn audio_to(&self, samples: &Arc<[f32]>, pts: Time, recording: Option<bool>) -> bool {
+    pub(super) fn audio_to(
+        &self,
+        samples: &Arc<[f32]>,
+        vod: Option<&Arc<[f32]>>,
+        pts: Time,
+        recording: Option<bool>,
+    ) -> bool {
         let mut live = false;
         for route in self.list.lock().iter_mut() {
             live |= !route.recording_audio;
@@ -351,6 +359,11 @@ impl<F: Clone> Routes<F> {
                 None => Packet::Audio {
                     track: route.track,
                     samples: samples.clone(),
+                    vod: if route.output.is_recording() {
+                        None
+                    } else {
+                        vod.cloned()
+                    },
                     pts,
                 },
                 Some(stage) => {
@@ -359,6 +372,7 @@ impl<F: Clone> Routes<F> {
                     Packet::Audio {
                         track: route.track,
                         samples: filtered.into(),
+                        vod: None,
                         pts: Time::from_nanos(pts.as_nanos() - delay),
                     }
                 }
@@ -664,7 +678,13 @@ struct Inner<P: Platform> {
     /// Native opens cannot be cancelled while macOS presents a prompt.
     /// Keep one in flight per source (including removed/changed sources).
     opening: Mutex<HashSet<String>>,
+    /// Physical camera and microphone ids claimed by running/opening sources,
+    /// so USB port-change fallback never steals a device another source uses.
+    device_claims: Arc<Mutex<crate::device_match::DeviceClaims>>,
     wake: Condvar,
+    /// Event-driven wait counters (leaf lock: never hold while locking another mutex).
+    wait_state: Mutex<WaitState>,
+    wait_cv: Condvar,
     main: CanvasOutput<P>,
     /// The extra canvases' outputs (`[vertical]`, `[[canvases]]`, #84),
     /// each created when a setup first enables it. They share captured
@@ -836,6 +856,14 @@ struct CanvasOutput<P: Platform> {
     encoders: crate::stream::encoder::Encoders,
 }
 
+#[derive(Default)]
+struct WaitState {
+    wanted_gen: u64,
+    reconciled_gen: u64,
+    source_events: u64,
+    levels_gen: u64,
+}
+
 struct State<P: Platform> {
     setup: Arc<Setup>,
     sources: BTreeMap<String, Live<P>>,
@@ -846,8 +874,13 @@ struct State<P: Platform> {
     /// The extra canvases' compositors, by canvas.
     extra_compositors: BTreeMap<CanvasId, CompositorRun>,
     /// Sources a recording uses, which keep running as they are until it
-    /// ends.
+    /// ends. A source whose capture fails is unpinned so it can reopen for
+    /// the program and stream while its ended ISO file stays finished.
     pins: Vec<String>,
+    /// Pinned-screen sources whose original window permanently ended while
+    /// on a recorded canvas; kept from auto-substituting a same-title window
+    /// until the recording stops.
+    ended_screens: HashSet<String>,
     /// Pinned sources to reopen once the recording releases them.
     reopen_after: HashSet<String>,
     /// The revision of `setup` (the daemon's count of applied changes).
@@ -859,14 +892,30 @@ struct Live<P: Platform> {
     /// What it was opened as, to tell when the setup changes it.
     definition: serde_json::Value,
     desktop_mode: Option<crate::SystemAudioMode>,
+    /// The camera or microphone was found at a new port: which one is used.
+    moved: Option<String>,
     run: SourceRun,
     detail: Option<&'static str>,
     error: Option<String>,
     /// Waiting for `screen_pick`: nothing is chosen for it in the desktop's
     /// sharing dialog ([`crate::NotChosen`]).
     needs_pick: bool,
+    /// Earliest time to automatically retry a source that failed while
+    /// running (explicit setup edits still apply at once).
+    retry_after: Option<Time>,
+    /// What isn't right with it while it runs, as last announced.
+    warning: Option<String>,
     video: Option<Video<P::Frame>>,
     audio: Option<AudioRun<P::Frame>>,
+    /// Consecutive 50 ms housekeeping ticks with exact digital silence
+    /// (`peak_db <= -119.5`) while running.
+    silent_ticks: u32,
+    /// Last observed `FrameSlot::delivered()` count for stall detection.
+    video_frames_seen: u64,
+    /// When the video source last had no new frame arrive (reset on frame or pause).
+    video_idle_since: Option<Time>,
+    /// True once a running video source has delivered no frame for `NO_VIDEO_FRAME_AFTER`.
+    no_video_frames: bool,
     /// Keeps it running; dropped last.
     opened: Option<source::Opened<P>>,
 }
@@ -884,6 +933,11 @@ struct AudioRun<F> {
     late: Arc<AtomicU64>,
     /// `late` as last told to clients.
     late_shown: bool,
+    /// Host time (ns) of the newest replaced non-finite or above-+24 dBFS
+    /// sample, or `i64::MIN` when none / cleared.
+    bad_samples_at: Arc<AtomicI64>,
+    /// Whether the bad-sample warning was active as last told to clients.
+    bad_samples_shown: bool,
     feed: Arc<AudioFeed>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -1181,7 +1235,7 @@ impl<P: Platform> Engine<P> {
         control: Option<Arc<SessionControl>>,
         on_event: Option<OnEngineEvent>,
     ) -> Result<Self> {
-        let issues = setup.validate();
+        let issues = setup.validate_loaded();
         if !issues.is_empty() {
             let lines: Vec<String> = issues
                 .iter()
@@ -1234,12 +1288,16 @@ impl<P: Platform> Engine<P> {
                 compositor: None,
                 extra_compositors: BTreeMap::new(),
                 pins: Vec::new(),
+                ended_screens: HashSet::new(),
                 reopen_after: HashSet::new(),
                 revision: 0,
             }),
             wanted: Critical::new(None),
             opening: Mutex::new(HashSet::new()),
+            device_claims: Arc::default(),
             wake: Condvar::new(),
+            wait_state: Mutex::new(WaitState::default()),
+            wait_cv: Condvar::new(),
             camera_source: Mutex::new(None),
             program_meter: Arc::default(),
             frame_streams: Arc::default(),
@@ -1339,7 +1397,11 @@ impl<P: Platform> Engine<P> {
             state.revision = revision;
             publish(inner, &mut state);
         }
-        *inner.wanted.lock() = Some(setup);
+        {
+            let mut wanted = inner.wanted.lock();
+            *wanted = Some(setup);
+            inner.wait_state.lock().wanted_gen += 1;
+        }
         inner.wake.notify_all();
         Ok(())
     }
@@ -1368,6 +1430,12 @@ impl<P: Platform> Engine<P> {
             let _wanted = inner.wanted.read();
             inner.wake.notify_all();
         }
+        {
+            let mut wait = inner.wait_state.lock();
+            wait.source_events += 1;
+            wait.levels_gen += 1;
+        }
+        inner.wait_cv.notify_all();
         frame_stream::stop(&inner.frame_streams);
         for thread in self.threads.lock().drain(..) {
             let _ = thread.join();
@@ -1520,7 +1588,7 @@ impl<P: Platform> Engine<P> {
                 inner.platform.now().saturating_since(epoch).as_secs_f64()
             }),
             canvas: state.setup.canvas.clone(),
-            sources: statuses(&state),
+            sources: statuses(&state, self.inner.platform.now()),
             program_frames: inner.main.frames_drawn.load(Ordering::Relaxed),
             missed_frames: inner.main.frames_missed.load(Ordering::Relaxed),
             fps: f64::from_bits(inner.main.program_fps.load(Ordering::Relaxed)),
@@ -1558,7 +1626,7 @@ impl<P: Platform> Engine<P> {
 
     /// Each source's state, as [`Engine::info`] reports it.
     pub fn sources(&self) -> Vec<SourceStatus> {
-        statuses(&self.inner.state.read())
+        statuses(&self.inner.state.read(), self.inner.platform.now())
     }
 
     /// The first source that couldn't open, and why.
@@ -1573,6 +1641,103 @@ impl<P: Platform> Engine<P> {
     /// The newest levels of every audio source and the program mix.
     pub fn levels(&self) -> Vec<AudioLevel> {
         self.inner.levels.lock().clone()
+    }
+
+    /// Running audio sources that have delivered sustained exact digital
+    /// silence (zero non-zero samples over consecutive housekeeping intervals;
+    /// 0.5 s for continuous capture, 1.25 s for 1 Hz pulsed tone sources).
+    pub fn silent_sources(&self) -> HashSet<String> {
+        let state = self.inner.state.read();
+        state
+            .sources
+            .iter()
+            .filter_map(|(id, live)| {
+                if live.run != SourceRun::Running || live.audio.is_none() {
+                    return None;
+                }
+                let threshold = match state.setup.source(id).map(|s| &s.kind) {
+                    Some(SourceKind::Tone(_)) => 25,
+                    _ => 10,
+                };
+                (live.silent_ticks >= threshold).then(|| id.clone())
+            })
+            .collect()
+    }
+
+    /// Current reconciliation generation (`wanted_gen`), captured right after
+    /// [`Self::update`] so [`Self::wait_sources`] never observes stale source
+    /// states from before the reconciler processed that update.
+    pub fn reconcile_gen(&self) -> u64 {
+        self.inner.wait_state.lock().wanted_gen
+    }
+
+    /// Wait event-driven (without polling) until the reconciler has processed
+    /// at least `min_gen` and every source in `ids` that the setup actually
+    /// needs has settled (running, paused, failed, or waiting_for_permission
+    /// with no open attempt still in flight). Returns `true` if settled before
+    /// `timeout` elapsed.
+    pub fn wait_sources(&self, ids: &[String], min_gen: u64, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.inner.stopping.load(Ordering::SeqCst) {
+                return false;
+            }
+            let seq = self.inner.wait_state.lock().source_events;
+            let settled = {
+                let state = self.inner.state.read();
+                let opening = self.inner.opening.lock();
+                let reconciled = self.inner.wait_state.lock().reconciled_gen;
+                if reconciled < min_gen {
+                    false
+                } else {
+                    let needed = needed_sources(&state.setup);
+                    ids.iter().all(|id| {
+                        if !needed.iter().any(|n| n == id) {
+                            return true;
+                        }
+                        if opening.contains(id) {
+                            return false;
+                        }
+                        match state.sources.get(id) {
+                            Some(live) => {
+                                let same_def = live.definition
+                                    == definition_of(&self.inner.platform, &state.setup, id);
+                                same_def && !matches!(live.run, SourceRun::Opening)
+                            }
+                            None => false,
+                        }
+                    })
+                }
+            };
+            if settled {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            let mut wait = self.inner.wait_state.lock();
+            if wait.source_events == seq && !self.inner.stopping.load(Ordering::SeqCst) {
+                let _ = self.inner.wait_cv.wait_until(&mut wait, deadline);
+            }
+        }
+    }
+
+    /// Wait event-driven for one housekeeping audio-level measurement cycle
+    /// (so newly running audio sources report real peak/RMS readings).
+    pub fn wait_levels(&self, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut wait = self.inner.wait_state.lock();
+        let start = wait.levels_gen;
+        while wait.levels_gen == start && !self.inner.stopping.load(Ordering::SeqCst) {
+            if self
+                .inner
+                .wait_cv
+                .wait_until(&mut wait, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
     }
 
     /// Close source `id` and open it again as the setup has it, after the
@@ -1611,6 +1776,7 @@ impl<P: Platform> Engine<P> {
         let closed = {
             let mut state = inner.state.lock();
             state.pins.clear();
+            state.ended_screens.clear();
             let reopened = std::mem::take(&mut state.reopen_after);
             if inner.state.is_broken() {
                 Vec::new()
@@ -2142,6 +2308,26 @@ impl<P: Platform> Engine<P> {
         crate::stream::start_canvas(self, canvas, id, settings, key, on_change)
     }
 
+    pub fn stream_canvas_with_peers(
+        &self,
+        canvas: CanvasId,
+        id: &str,
+        settings: isocast_protocol::stream::StreamSettings,
+        key: String,
+        on_change: crate::stream::OnChange,
+        peer_active: Option<crate::stream::PeerActive>,
+    ) -> Result<crate::stream::Stream> {
+        crate::stream::start_canvas_with_peers(
+            self,
+            canvas,
+            id,
+            settings,
+            key,
+            on_change,
+            peer_active,
+        )
+    }
+
     /// Whether a recording is running.
     pub fn is_recording(&self) -> bool {
         self.inner.recording.load(Ordering::SeqCst)
@@ -2155,6 +2341,7 @@ impl<P: Platform> Engine<P> {
         if inner.recording.swap(true, Ordering::SeqCst) {
             bail!("already recording; stop the current recording first");
         }
+        let _awake = inner.platform.keep_awake("Isocast is recording");
         let _preview_priority = crate::governor::Recording::new(&inner.state.read().setup.governor);
         *inner.audio_stops.lock() = Some(Vec::new());
         let result = isocast_diagnostics::contain("recording", || record(self, options))
@@ -2232,10 +2419,10 @@ impl<P: Platform> Drop for Engine<P> {
 }
 
 fn pinned<P: Platform>(state: &State<P>, id: &str) -> bool {
-    state.pins.iter().any(|pin| pin == id)
+    state.pins.iter().any(|pin| pin == id) || state.ended_screens.contains(id)
 }
 
-fn statuses<P: Platform>(state: &State<P>) -> Vec<SourceStatus> {
+fn statuses<P: Platform>(state: &State<P>, now: Time) -> Vec<SourceStatus> {
     state
         .sources
         .iter()
@@ -2244,7 +2431,7 @@ fn statuses<P: Platform>(state: &State<P>) -> Vec<SourceStatus> {
             state: live.run,
             detail: live.detail.map(String::from),
             capture_mode: live.desktop_mode.as_ref().map(|m| m.name.into()),
-            warning: live.warning(),
+            warning: live.warning(now),
             error: live.error.clone(),
             needs_pick: live.needs_pick,
             width: live.video.as_ref().map(|v| v.width),
@@ -2259,9 +2446,14 @@ fn statuses<P: Platform>(state: &State<P>) -> Vec<SourceStatus> {
 /// The sources a setup runs: every scene's (so switching never waits for
 /// one), the program mix's and its sidechains, the ISO sources, and those
 /// being monitored.
+/// The source ids the live engine opens for `setup`.
+pub fn needed_source_ids(setup: &Setup) -> Vec<String> {
+    needed_sources(setup)
+}
+
 fn needed_sources(setup: &Setup) -> Vec<String> {
     let mut ids: Vec<&str> = Vec::new();
-    ids.extend(setup.scenes.iter().flat_map(|s| s.all_sources()));
+    ids.extend(setup.scenes.iter().flat_map(|s| s.any_sources()));
     // Other canvases' layouts use the very same opened sources and frame
     // slots.
     let extras: Vec<Setup> = setup
@@ -2463,6 +2655,17 @@ fn definition_of(platform: &impl Platform, setup: &Setup, id: &str) -> serde_jso
         .source(id)
         .and_then(|source| {
             let mut definition = serde_json::to_value(&source.kind).ok()?;
+            // Identity hints are only used for USB port-change fallback when
+            // opening a missing device; changing them must never close and
+            // reopen an already running capture.
+            if matches!(
+                source.kind,
+                SourceKind::Camera(_) | SourceKind::Microphone(_)
+            ) && let Some(fields) = definition.as_object_mut()
+            {
+                fields.remove("device_name");
+                fields.remove("device_model");
+            }
             if let Some(mode) = desktop_mode(platform, setup, id) {
                 definition["capture_mode"] = mode.name.into();
             }
@@ -2493,19 +2696,26 @@ fn definition_of(platform: &impl Platform, setup: &Setup, id: &str) -> serde_jso
 /// Open the sources the reconciler is asked for, one setup at a time.
 fn reconciler<P: Platform>(inner: &Arc<Inner<P>>) {
     loop {
-        let setup = {
+        let (setup, target_gen) = {
             let mut wanted = inner.wanted.lock();
             loop {
                 if inner.stopping.load(Ordering::SeqCst) {
                     return;
                 }
                 if let Some(setup) = wanted.take() {
-                    break setup;
+                    let target_gen = inner.wait_state.lock().wanted_gen;
+                    break (setup, target_gen);
                 }
                 wanted.wait(&inner.wake);
             }
         };
         reconcile(inner, setup);
+        {
+            let mut wait = inner.wait_state.lock();
+            wait.reconciled_gen = wait.reconciled_gen.max(target_gen);
+            wait.source_events += 1;
+        }
+        inner.wait_cv.notify_all();
     }
 }
 
@@ -2523,13 +2733,14 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>, setup: Arc<Setup>) {
     let mut closed = Vec::new();
     {
         let mut state = inner.state.lock();
+        let now = inner.platform.now();
         for id in &needed {
             if inner.opening.lock().contains(id) {
                 continue;
             }
             let definition = definition_of(&inner.platform, &setup, id);
             match state.sources.get(id) {
-                Some(live) if state.pins.contains(id) => {
+                Some(live) if pinned(&state, id) => {
                     if live.definition != definition {
                         inner.event(EngineEvent::Warning(format!(
                             "{id}: the recording keeps the source as it was; the change applies \
@@ -2542,16 +2753,26 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>, setup: Arc<Setup>) {
                         && matches!(live.run, SourceRun::Running | SourceRun::Paused) => {}
                 // Only `screen_pick` (which reopens it) can open it now.
                 Some(live) if live.definition == definition && live.needs_pick => {}
+                // Wait out a fresh mid-run failure's retry interval before
+                // trying again; setup edits take the arm below at once.
+                Some(live)
+                    if live.definition == definition
+                        && live.retry_after.is_some_and(|at| now < at) => {}
                 Some(live) if live.definition == definition => {
-                    opening.push((id.clone(), definition));
+                    let retry = matches!(
+                        live.run,
+                        SourceRun::Failed | SourceRun::WaitingForPermission
+                    );
+                    let timed_retry = live.retry_after.is_some();
+                    opening.push((id.clone(), definition, retry, timed_retry));
                 }
-                _ => opening.push((id.clone(), definition)),
+                _ => opening.push((id.clone(), definition, false, false)),
             }
         }
         let gone: Vec<String> = state
             .sources
             .keys()
-            .filter(|id| !needed.contains(id) && !state.pins.contains(id))
+            .filter(|id| !needed.contains(id) && !pinned(&state, id))
             .cloned()
             .collect();
         for id in gone {
@@ -2562,30 +2783,59 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>, setup: Arc<Setup>) {
         }
     }
     drop(closed);
-    for (id, definition) in opening {
+    for (id, definition, retry, timed_retry) in opening {
         inner.opening.lock().insert(id.clone());
         let permission = setup
             .source(&id)
             .and_then(|s| inner.platform.source_permission(&s.kind));
-        let mut pending = Live::failed(definition.clone(), String::new());
         let budget = source::begin_open(&inner.platform, &setup, &id);
-        pending.detail = budget.wait_for_picture;
-        pending.run = if permission.is_some() {
-            SourceRun::WaitingForPermission
+        if retry {
+            // Keep the last failure or permission error visible while
+            // retrying instead of wiping it with `opening` / empty error.
+            // Drop any dead handles from a stopped capture before reopening.
+            let dead = {
+                let mut state = inner.state.lock();
+                let dead = state.sources.get_mut(&id).and_then(|live| {
+                    if timed_retry {
+                        live.retry_after = Some(inner.platform.now() + RETRY_INTERVAL);
+                    }
+                    let video = live.video.take();
+                    let audio = live.audio.take();
+                    let opened = live.opened.take();
+                    (video.is_some() || audio.is_some() || opened.is_some())
+                        .then_some((video, audio, opened))
+                });
+                if dead.is_some() {
+                    publish(inner, &mut state);
+                }
+                dead
+            };
+            drop(dead);
         } else {
-            SourceRun::Opening
-        };
-        pending.error = permission.as_ref().map(|p| format!("waiting for permission: {p}; {}", isocast_protocol::platform_text::select_linux("check macOS Privacy & Security or its permission prompt", "check Windows Settings › Privacy & security (Privacy on Windows 10); Camera and Microphone must allow desktop apps (isocastd.exe)",
-            "check that the device exists and isn't held by another app, and that PipeWire and the desktop's screen-sharing portal are running")));
-        let event = pending.status(&id);
-        let old = {
-            let mut state = inner.state.lock();
-            let old = state.sources.insert(id.clone(), pending);
-            publish(inner, &mut state);
-            old
-        };
-        drop(old);
-        inner.event(event);
+            let pending = Live::opening(
+                definition.clone(),
+                budget.wait_for_picture,
+                permission.as_ref().map(|p| {
+                    format!(
+                        "waiting for permission: {p}; {}",
+                        isocast_protocol::platform_text::select_linux(
+                            "check macOS Privacy & Security or its permission prompt",
+                            "check Windows Settings › Privacy & security (Privacy on Windows 10); Camera and Microphone must allow desktop apps (isocastd.exe)",
+                            "check that the device exists and isn't held by another app, and that PipeWire and the desktop's screen-sharing portal are running"
+                        )
+                    )
+                }),
+            );
+            let event = pending.status(&id, inner.platform.now());
+            let old = {
+                let mut state = inner.state.lock();
+                let old = state.sources.insert(id.clone(), pending);
+                publish(inner, &mut state);
+                old
+            };
+            drop(old);
+            inner.event(event);
+        }
         let inner = inner.clone();
         let setup = setup.clone();
         // Publish each result independently: one hidden permission prompt
@@ -2593,13 +2843,14 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>, setup: Arc<Setup>) {
         thread::spawn(move || {
             let result = inner
                 .worker("source open", || {
-                    source::open(
+                    source::open_with_claims(
                         &inner.platform,
                         &setup,
                         &id,
                         &inner.timeline,
                         inner.control.data(),
                         budget,
+                        Some(inner.device_claims.clone()),
                     )
                 })
                 .map_err(anyhow::Error::msg)
@@ -2619,6 +2870,9 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>, setup: Arc<Setup>) {
                     }
                     Err(err) => {
                         let mut live = Live::failed(definition, format!("source {id:?}: {err:#}"));
+                        if timed_retry {
+                            live.retry_after = Some(inner.platform.now() + RETRY_INTERVAL);
+                        }
                         let message = format!("{err:#}").to_lowercase();
                         let device_permission = setup.source(&id).is_some_and(|s| {
                             matches!(
@@ -2632,8 +2886,13 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>, setup: Arc<Setup>) {
                                     | SourceKind::ApplicationAudio(_)
                             )
                         });
-                        if let Some(permission) = permission
+                        let missing_permission = permission.or_else(|| {
+                            err.downcast_ref::<source::PermissionNeeded>()
+                                .map(|p| p.label.to_string())
+                        });
+                        if let Some(permission) = missing_permission
                             && (device_permission
+                                || err.is::<source::PermissionNeeded>()
                                 || message.contains("permission")
                                 || message.contains("not permitted")
                                 || message.contains("not authorized")
@@ -2652,10 +2911,23 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>, setup: Arc<Setup>) {
                         live
                     }
                 };
-                let event = live.status(&id);
+                let now = inner.platform.now();
+                let status = live.source_status(&id, now);
+                let prev = state
+                    .sources
+                    .get(&id)
+                    .map(|old| old.source_status(&id, now));
+                let changed = prev.as_ref() != Some(&status);
+                let had_media = state.sources.get(&id).is_some_and(|old| {
+                    old.video.is_some() || old.audio.is_some() || old.opened.is_some()
+                });
+                let has_media =
+                    live.video.is_some() || live.audio.is_some() || live.opened.is_some();
                 replaced = state.sources.insert(id.clone(), live);
-                publish(&inner, &mut state);
-                Some(event)
+                if changed || had_media || has_media {
+                    publish(&inner, &mut state);
+                }
+                changed.then_some(EngineEvent::Source(status))
             } else {
                 // Drop an obsolete native capture outside the state lock.
                 if let Ok(opened) = result {
@@ -2666,11 +2938,17 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>, setup: Arc<Setup>) {
             };
             inner.opening.lock().remove(&id);
             if !wanted && !inner.stopping.load(Ordering::SeqCst) {
-                *inner.wanted.lock() = Some(current);
+                let mut w = inner.wanted.lock();
+                *w = Some(current);
+                inner.wait_state.lock().wanted_gen += 1;
                 inner.wake.notify_all();
             }
             drop(state);
             drop(replaced);
+            {
+                inner.wait_state.lock().source_events += 1;
+            }
+            inner.wait_cv.notify_all();
             if let Some(event) = event {
                 inner.event(event);
             }
@@ -2760,6 +3038,7 @@ impl<P: Platform> Live<P> {
         definition: serde_json::Value,
         mut opened: source::Opened<P>,
     ) -> Self {
+        let moved = opened.warning.take();
         let video = opened.video.take();
         let audio = opened.audio.take().map(|audio| {
             let settings = setup.source(id).map(|s| s.audio).unwrap_or_default();
@@ -2778,11 +3057,47 @@ impl<P: Platform> Live<P> {
             run: SourceRun::Running,
             detail: None,
             desktop_mode: desktop_mode(&inner.platform, setup, id),
+            moved,
             error: None,
             needs_pick: false,
+            retry_after: None,
+            warning: opened.warning(&inner.platform),
+            video_frames_seen: video.as_ref().map_or(0, |v| v.slot.delivered()),
+            video_idle_since: video.as_ref().map(|_| inner.platform.now()),
+            no_video_frames: false,
             video,
             audio,
+            silent_ticks: 0,
             opened: Some(opened),
+        }
+    }
+
+    fn opening(
+        definition: serde_json::Value,
+        detail: Option<&'static str>,
+        permission_error: Option<String>,
+    ) -> Self {
+        Self {
+            definition,
+            run: if permission_error.is_some() {
+                SourceRun::WaitingForPermission
+            } else {
+                SourceRun::Opening
+            },
+            desktop_mode: None,
+            moved: None,
+            detail,
+            error: permission_error,
+            needs_pick: false,
+            retry_after: None,
+            warning: None,
+            video: None,
+            audio: None,
+            silent_ticks: 0,
+            video_frames_seen: 0,
+            video_idle_since: None,
+            no_video_frames: false,
+            opened: None,
         }
     }
 
@@ -2791,11 +3106,18 @@ impl<P: Platform> Live<P> {
             definition,
             run: SourceRun::Failed,
             desktop_mode: None,
+            moved: None,
             detail: None,
             error: Some(error),
             needs_pick: false,
+            retry_after: None,
+            warning: None,
             video: None,
             audio: None,
+            silent_ticks: 0,
+            video_frames_seen: 0,
+            video_idle_since: None,
+            no_video_frames: false,
             opened: None,
         }
     }
@@ -2825,38 +3147,62 @@ impl<P: Platform> Live<P> {
         Self {
             definition: serde_json::Value::Null,
             desktop_mode: None,
+            moved: None,
             detail: None,
             run: SourceRun::Failed,
             error: None,
             needs_pick: false,
+            retry_after: None,
+            warning: None,
             video: None,
             audio: None,
+            silent_ticks: 0,
+            video_frames_seen: 0,
+            video_idle_since: None,
+            no_video_frames: false,
             opened: Some(opened),
         }
     }
 
-    /// A known limit of the running capture.
-    fn warning(&self) -> Option<String> {
-        let late = self
-            .audio
-            .as_ref()
-            .map_or(0, |audio| audio.late.load(Ordering::Relaxed));
-        if late > 0 {
-            return Some(format!(
-                "its sound arrives {late} ms late, so it is missing from the program mix; turn \
-                 the source off and on again, or reconnect the device"
-            ));
+    /// What isn't right with it while it runs.
+    fn warning(&self, now: Time) -> Option<String> {
+        // Active losses take precedence over sanitized-sample warnings.
+        if let Some(audio) = &self.audio {
+            let late = audio.late.load(Ordering::Relaxed);
+            if late > 0 {
+                return Some(format!(
+                    "its sound arrives {late} ms late, so it is missing from the program mix; turn \
+                     the source off and on again, or reconnect the device"
+                ));
+            }
         }
-        self.desktop_mode.as_ref()?.warning.clone()
+        if self.no_video_frames {
+            return Some(
+                "no video frames received for 5 s; check the source or device connection".into(),
+            );
+        }
+        if let Some(audio) = &self.audio
+            && audio.bad_samples_active(now)
+        {
+            return Some(
+                "invalid or clipped audio samples (above +24 dBFS) were replaced with silence"
+                    .into(),
+            );
+        }
+        self.desktop_mode
+            .as_ref()
+            .and_then(|mode| mode.warning.clone())
+            .or_else(|| self.warning.clone())
+            .or_else(|| self.moved.clone())
     }
 
-    fn status(&self, id: &str) -> EngineEvent {
-        EngineEvent::Source(SourceStatus {
+    fn source_status(&self, id: &str, now: Time) -> SourceStatus {
+        SourceStatus {
             source: id.to_string(),
             state: self.run,
             detail: self.detail.map(String::from),
             capture_mode: self.desktop_mode.as_ref().map(|m| m.name.into()),
-            warning: self.warning(),
+            warning: self.warning(now),
             error: self.error.clone(),
             needs_pick: self.needs_pick,
             width: self.video.as_ref().map(|v| v.width),
@@ -2864,11 +3210,20 @@ impl<P: Platform> Live<P> {
             fps: self.video.as_ref().map(|v| v.fps),
             received_fps: None,
             channels: self.audio.as_ref().map(|a| a.channels),
-        })
+        }
+    }
+
+    fn status(&self, id: &str, now: Time) -> EngineEvent {
+        EngineEvent::Source(self.source_status(id, now))
     }
 }
 
 impl<F: Clone + Send + 'static> AudioRun<F> {
+    fn bad_samples_active(&self, now: Time) -> bool {
+        let at = self.bad_samples_at.load(Ordering::Relaxed);
+        at != i64::MIN && now.saturating_since(Time::from_nanos(at)) < BAD_SAMPLES_HOLD
+    }
+
     fn spawn<P: Platform<Frame = F>>(
         inner: &Arc<Inner<P>>,
         id: &str,
@@ -2899,6 +3254,7 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
         }));
         let last_end = Arc::new(AtomicI64::new(i64::MIN));
         let late = Arc::new(AtomicU64::new(0));
+        let bad_samples_at = Arc::new(AtomicI64::new(i64::MIN));
         let thread = thread::spawn({
             let fault_inner = inner.clone();
             let failure_feed = feed.clone();
@@ -2909,6 +3265,7 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
             let stop = stop.clone();
             let last_end = last_end.clone();
             let late = late.clone();
+            let bad_samples_at = bad_samples_at.clone();
             let id = id.to_string();
             move || {
                 let failure = fault_inner.worker(&format!("audio source {id}"), || {
@@ -2948,6 +3305,20 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
                                     .audio_settings(&id)
                                     .map_or(0, |s| i64::from(s.offset_ms) * 1_000_000);
                                 let pts = Time::from_nanos(pts.as_nanos() + offset);
+                                if super::mix::sanitize_source_samples(&mut samples) {
+                                    let now = platform.now();
+                                    let prev =
+                                        bad_samples_at.swap(now.as_nanos(), Ordering::Relaxed);
+                                    if prev == i64::MIN
+                                        || now.saturating_since(Time::from_nanos(prev))
+                                            >= BAD_SAMPLES_HOLD
+                                    {
+                                        isocast_diagnostics::diagnostic!(
+                                            "warn";
+                                            "audio source {id:?}: replaced non-finite or above-+24 dBFS samples with silence"
+                                        );
+                                    }
+                                }
                                 meter.add(&samples);
                                 tap.play(&platform, Some(&control), &samples, || {
                                     fault_inner.main.program_audio.audible(&id, pts)
@@ -2985,6 +3356,8 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
             last_end,
             late,
             late_shown: false,
+            bad_samples_at,
+            bad_samples_shown: false,
             feed,
             stop,
             thread: Some(thread),
@@ -4199,17 +4572,25 @@ fn housekeeping<P: Platform>(inner: &Arc<Inner<P>>) {
         {
             let mut state = inner.state.lock();
             let now = inner.platform.now();
-            if now >= next_retry {
+            let periodic = now >= next_retry;
+            if periodic {
                 next_retry = now + RETRY_INTERVAL;
-                let failed = state.sources.iter().any(|(id, live)| {
-                    matches!(
-                        live.run,
-                        SourceRun::Failed | SourceRun::WaitingForPermission
-                    ) && !live.needs_pick
-                        && !state.pins.contains(id)
-                });
+            }
+            let failed = state.sources.iter().any(|(id, live)| {
+                matches!(
+                    live.run,
+                    SourceRun::Failed | SourceRun::WaitingForPermission
+                ) && !live.needs_pick
+                    && !pinned(&state, id)
+                    && !inner.opening.lock().contains(id)
+                    && match live.retry_after {
+                        Some(at) => now >= at,
+                        None => periodic,
+                    }
+            });
+            if failed {
                 let mut wanted = inner.wanted.lock();
-                if failed && wanted.is_none() {
+                if wanted.is_none() {
                     *wanted = Some(state.setup.clone());
                     inner.wake.notify_all();
                 }
@@ -4225,10 +4606,26 @@ fn housekeeping<P: Platform>(inner: &Arc<Inner<P>>) {
             } else {
                 None
             };
-            let state = &mut *state;
-            for (id, live) in state.sources.iter_mut() {
+            let mut wake_reconcile = false;
+            let State {
+                sources,
+                pins,
+                ended_screens,
+                reopen_after,
+                ..
+            } = &mut *state;
+            for (id, live) in sources.iter_mut() {
                 if let Some(audio) = &live.audio {
                     let (peak_db, rms_db) = audio.meter.take();
+                    if live.run == SourceRun::Running {
+                        if peak_db <= -119.5 {
+                            live.silent_ticks = live.silent_ticks.saturating_add(1);
+                        } else {
+                            live.silent_ticks = 0;
+                        }
+                    } else {
+                        live.silent_ticks = 0;
+                    }
                     levels.push(AudioLevel {
                         source: id.clone(),
                         peak_db,
@@ -4265,22 +4662,31 @@ fn housekeeping<P: Platform>(inner: &Arc<Inner<P>>) {
                     observe_layer(clock, &inner.timeline, id, live, stopped.as_deref(), now);
                 }
                 if let Some(reason) = stopped {
+                    let screen_ended = live.video.as_ref().is_some_and(|video| {
+                        video.slot.screen_edge.get().is_some_and(|e| e.lock().ended)
+                    });
                     if let Some(video) = &live.video {
-                        // ISO owners are already pinned. Don't substitute a
-                        // same-title layer in a recorded program either. Stop
-                        // releases these pins; neither failure needs a picker.
+                        // Don't substitute a same-title layer in a recorded
+                        // program or ISO take when the original pinned window
+                        // ended. Stop releases these pins; neither failure
+                        // needs a picker.
                         if let Some(clock) = &clock
-                            && video.slot.screen_edge.get().is_some_and(|e| e.lock().ended)
-                            && !state.pins.contains(id)
-                            && inner
-                                .timeline
-                                .on_recorded_canvas(id, &clock.recorded_canvases)
+                            && screen_ended
+                            && (pins.iter().any(|pin| pin == id)
+                                || inner
+                                    .timeline
+                                    .on_recorded_canvas(id, &clock.recorded_canvases))
                         {
-                            state.pins.push(id.clone());
+                            ended_screens.insert(id.clone());
                         }
                         video.slot.stop(reason.clone());
                     }
                     if let Some(audio) = &live.audio {
+                        audio
+                            .feed
+                            .stopped
+                            .lock()
+                            .get_or_insert_with(|| reason.clone());
                         let last = audio.last_end.load(Ordering::Relaxed);
                         // Media and browser audio may be silent for a while
                         // before it stops: its last sound isn't the stop.
@@ -4292,9 +4698,30 @@ fn housekeeping<P: Platform>(inner: &Arc<Inner<P>>) {
                         };
                         inner.audio_stopped(id, at, &reason);
                     }
+                    if !screen_ended {
+                        // Its ISO file or ISO audio route has ended with this
+                        // capture; unpin so the 5 s retry and device changes
+                        // can bring it back for the program and stream.
+                        let was_pinned = pins.iter().any(|pin| pin == id);
+                        pins.retain(|pin| pin != id);
+                        reopen_after.remove(id);
+                        if was_pinned
+                            && live.definition != definition_of(&inner.platform, &setup, id)
+                        {
+                            wake_reconcile = true;
+                        }
+                    }
                     live.run = SourceRun::Failed;
-                    live.error = Some(format!("the capture stopped: {reason}"));
-                    events.push(live.status(id));
+                    live.retry_after = Some(now + RETRY_INTERVAL);
+                    // A chat says itself what is wrong with its channel.
+                    let chat = setup
+                        .source(id)
+                        .is_some_and(|s| matches!(s.kind, SourceKind::Chat(_)));
+                    live.error = Some(match chat {
+                        true => format!("source {id:?}: {reason}"),
+                        false => format!("the capture stopped: {reason}"),
+                    });
+                    events.push(live.status(id, now));
                 } else {
                     let run = if live.opened.as_ref().is_some_and(|o| o.paused()) {
                         SourceRun::Paused
@@ -4315,17 +4742,68 @@ fn housekeeping<P: Platform>(inner: &Arc<Inner<P>>) {
                         mode.warning = cur.warning;
                         changed = true;
                     }
+                    let warning = live
+                        .opened
+                        .as_ref()
+                        .and_then(|o| o.warning(&inner.platform));
+                    if live.warning != warning {
+                        live.warning = warning;
+                        changed = true;
+                    }
                     if let Some(audio) = &mut live.audio {
                         let late = audio.late.load(Ordering::Relaxed) > 0;
                         if audio.late_shown != late {
                             audio.late_shown = late;
                             changed = true;
                         }
+                        let at = audio.bad_samples_at.load(Ordering::Relaxed);
+                        let bad = at != i64::MIN
+                            && now.saturating_since(Time::from_nanos(at)) < BAD_SAMPLES_HOLD;
+                        if !bad && at != i64::MIN {
+                            let _ = audio.bad_samples_at.compare_exchange(
+                                at,
+                                i64::MIN,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        if audio.bad_samples_shown != bad {
+                            audio.bad_samples_shown = bad;
+                            changed = true;
+                        }
+                    }
+                    if let Some(video) = &live.video {
+                        let continuous = setup.source(id).is_some_and(|s| {
+                            matches!(s.kind, SourceKind::Camera(_) | SourceKind::TestPattern(_))
+                        });
+                        let delivered = video.slot.delivered();
+                        let stalled = if live.run != SourceRun::Running {
+                            live.video_idle_since = None;
+                            false
+                        } else if delivered != live.video_frames_seen {
+                            live.video_frames_seen = delivered;
+                            live.video_idle_since = Some(now);
+                            false
+                        } else if delivered == 0 || continuous {
+                            let since = *live.video_idle_since.get_or_insert(now);
+                            now.saturating_since(since) >= NO_VIDEO_FRAME_AFTER
+                        } else {
+                            live.video_idle_since = None;
+                            false
+                        };
+                        if live.no_video_frames != stalled {
+                            live.no_video_frames = stalled;
+                            changed = true;
+                        }
                     }
                     if changed {
-                        events.push(live.status(id));
+                        events.push(live.status(id, now));
                     }
                 }
+            }
+            if wake_reconcile {
+                *inner.wanted.lock() = Some(setup);
+                inner.wake.notify_all();
             }
         }
         // The program's, each channel too (the control bar's two bars).
@@ -4347,6 +4825,14 @@ fn housekeeping<P: Platform>(inner: &Arc<Inner<P>>) {
             }
         }
         *inner.levels.lock() = levels.clone();
+        {
+            let mut wait = inner.wait_state.lock();
+            wait.levels_gen += 1;
+            if !events.is_empty() {
+                wait.source_events += 1;
+            }
+        }
+        inner.wait_cv.notify_all();
         for event in events {
             inner.event(event);
         }
@@ -4986,16 +5472,34 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
             if let Some(camera) = live.opened.as_ref().and_then(|o| o.camera_metadata()) {
                 formats.cameras.insert(id.clone(), camera);
             }
-            if live.run == SourceRun::Failed
-                && setup
+            if matches!(
+                live.run,
+                SourceRun::Failed | SourceRun::WaitingForPermission
+            ) {
+                let in_scenes = setup
                     .scenes
                     .iter()
-                    .any(|s| s.all_sources().contains(&id.as_str()))
-            {
-                warnings.push(format!(
-                    "{id} isn't running, so the program shows nothing for it: {}",
-                    live.error.clone().unwrap_or_default()
-                ));
+                    .any(|s| s.shown_sources(&setup.scenes).contains(&id.as_str()));
+                let in_audio = setup.recording.program.audio.contains(id)
+                    || (iso_enabled && iso.listed_audio().any(|a| a == id));
+                if in_scenes || in_audio {
+                    let detail = live.error.clone().unwrap_or_else(|| {
+                        if live.run == SourceRun::WaitingForPermission {
+                            "waiting for permission".into()
+                        } else {
+                            "failed to open".into()
+                        }
+                    });
+                    let effect = if setup
+                        .source(id)
+                        .is_some_and(|s| s.kind.has_audio() && !s.kind.has_video())
+                    {
+                        "so the recording has no audio from it"
+                    } else {
+                        "so the program shows nothing for it"
+                    };
+                    warnings.push(format!("{id} isn't running, {effect}: {detail}"));
+                }
             }
         }
         // A listed audio source that turned out to have no sound (a media
@@ -6381,6 +6885,42 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
         }
     }
     errors.extend(file_errors);
+    let recorded_secs = clock
+        .state
+        .read()
+        .map(shared.end())
+        .saturating_since(shared.epoch)
+        .as_secs_f64();
+    if recorded_secs >= 1.0 {
+        let needed_ticks =
+            ((recorded_secs / HOUSEKEEPING_INTERVAL.as_secs_f64()).floor() as u32).max(10);
+        let state = inner.state.read();
+        for id in &setup.recording.program.audio {
+            if let Some(src) = setup.source(id)
+                && !src.audio.muted
+                && let Some(live) = state.sources.get(id)
+                && live.run == SourceRun::Running
+                && live.audio.is_some()
+                && live.silent_ticks >= needed_ticks
+                // Media in a scene plays only while that scene is on air.
+                && !(matches!(src.kind, SourceKind::Media(_))
+                    && setup
+                        .scenes
+                        .iter()
+                        .any(|s| s.shown_sources(&setup.scenes).contains(&id.as_str())))
+            {
+                let check = if matches!(src.kind, SourceKind::Media(_)) {
+                    "check that the file has sound"
+                } else {
+                    "check hardware mute, input gain, or OS permission"
+                };
+                warnings.push(format!(
+                    "audio source {id:?} delivered digital silence for the entire recording \
+                     ({check})"
+                ));
+            }
+        }
+    }
     for file in &files {
         if file.dropped_frames > 0 {
             // Tail repeats are stored frames, but do not replace a missing
@@ -6694,7 +7234,7 @@ mod tests {
         assert!(routes.audio_recordings(&samples, at));
         assert!(matches!(recorded.try_recv(), Ok(Packet::Audio { .. })));
         assert!(streamed.try_recv().is_err());
-        routes.audio_live(&samples, at);
+        routes.audio_to(&samples, None, at, Some(false));
         assert!(matches!(streamed.try_recv(), Ok(Packet::Audio { .. })));
         assert!(recorded.try_recv().is_err());
 
@@ -6898,8 +7438,45 @@ iso = {iso}
             VideoEncoder, VideoSink, Volume, WriterSpec,
         };
 
+        type CameraHook = Arc<dyn Fn(&str, VideoSink<()>) -> Result<CaptureFormat> + Send + Sync>;
+        type MicHook = Arc<dyn Fn(&str, AudioSink) -> Result<u32> + Send + Sync>;
+        type AwakeHook = Arc<dyn Fn(&str) -> Option<Box<dyn crate::AwakeGuard>> + Send + Sync>;
+        type DefaultMicSlot = Arc<parking_lot::Mutex<Option<(String, String)>>>;
+        type PermHook = Arc<dyn Fn() -> PermissionsReport + Send + Sync>;
+        type ProbeHook =
+            Arc<dyn Fn(&str, &SourceKind, &Canvas) -> Result<Option<Probe>> + Send + Sync>;
+
         #[derive(Clone, Default)]
-        pub(super) struct Inert(pub Option<MediaInfo>);
+        pub(super) struct Inert {
+            pub media: Option<MediaInfo>,
+            pub camera: Option<CameraHook>,
+            pub microphone: Option<MicHook>,
+            pub cameras: Option<Vec<crate::DeviceIdentity>>,
+            pub microphones: Option<Vec<crate::DeviceIdentity>>,
+            pub default_mic: Option<DefaultMicSlot>,
+            pub awake: Option<AwakeHook>,
+            pub permissions: Option<PermHook>,
+            pub probe: Option<ProbeHook>,
+            pub clock_offset_ns: Arc<std::sync::atomic::AtomicI64>,
+        }
+
+        impl Inert {
+            pub(super) fn with_media(info: Option<MediaInfo>) -> Self {
+                Self {
+                    media: info,
+                    ..Self::default()
+                }
+            }
+
+            pub(super) fn with_camera(
+                camera: impl Fn(&str, VideoSink<()>) -> Result<CaptureFormat> + Send + Sync + 'static,
+            ) -> Self {
+                Self {
+                    camera: Some(Arc::new(camera)),
+                    ..Self::default()
+                }
+            }
+        }
 
         /// A resource it never makes.
         pub(super) enum Never {}
@@ -6996,7 +7573,7 @@ iso = {iso}
             type Frame = ();
             type FramePool = Never;
             type Writer = Never;
-            type Capture = Never;
+            type Capture = ();
             type Importer = Never;
             type Media = Never;
             type Playback = Never;
@@ -7007,13 +7584,43 @@ iso = {iso}
             fn now(&self) -> Time {
                 static ORIGIN: OnceLock<Instant> = OnceLock::new();
                 let nanos = ORIGIN.get_or_init(Instant::now).elapsed().as_nanos();
-                Time::from_nanos(i64::try_from(nanos).unwrap_or(i64::MAX))
+                let base = i64::try_from(nanos).unwrap_or(i64::MAX);
+                let extra = self
+                    .clock_offset_ns
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                Time::from_nanos(base.saturating_add(extra))
             }
             fn devices(&self) -> Result<Devices> {
                 bail!("inert")
             }
+            fn camera_identities(&self) -> Result<Vec<crate::DeviceIdentity>> {
+                self.cameras.clone().ok_or_else(|| anyhow::anyhow!("inert"))
+            }
+            fn default_microphone(&self) -> Option<(String, String)> {
+                self.default_mic.as_ref().and_then(|d| d.lock().clone())
+            }
+            fn microphone_identities(&self) -> Result<Vec<crate::DeviceIdentity>> {
+                self.microphones
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("inert"))
+            }
+            fn keep_awake(&self, reason: &str) -> Option<Box<dyn crate::AwakeGuard>> {
+                self.awake.as_ref().and_then(|hook| hook(reason))
+            }
             fn permissions(&self) -> Result<PermissionsReport> {
-                bail!("inert")
+                match &self.permissions {
+                    Some(hook) => Ok(hook()),
+                    None => bail!("inert"),
+                }
+            }
+            fn source_permission(&self, source: &SourceKind) -> Option<String> {
+                let hook = self.permissions.as_ref()?;
+                if matches!(source, SourceKind::Camera(_))
+                    && hook().permissions.camera != isocast_protocol::devices::Permission::Granted
+                {
+                    return Some("Camera".into());
+                }
+                None
             }
             fn request_permissions(
                 &self,
@@ -7025,7 +7632,7 @@ iso = {iso}
                 bail!("inert")
             }
             fn media_info(&self, _path: &Path) -> Result<MediaInfo> {
-                self.0.ok_or_else(|| anyhow::anyhow!("inert"))
+                self.media.ok_or_else(|| anyhow::anyhow!("inert"))
             }
             fn open_media(&self, _path: &Path, _part: MediaPart) -> Result<Never> {
                 bail!("inert")
@@ -7044,11 +7651,14 @@ iso = {iso}
             }
             fn probe(
                 &self,
-                _id: &str,
-                _source: &SourceKind,
-                _canvas: &Canvas,
+                id: &str,
+                source: &SourceKind,
+                canvas: &Canvas,
             ) -> Result<Option<Probe>> {
-                bail!("inert")
+                match &self.probe {
+                    Some(hook) => hook(id, source, canvas),
+                    None => bail!("inert"),
+                }
             }
             fn volume(&self, _path: &Path) -> Result<Volume> {
                 bail!("inert")
@@ -7093,24 +7703,30 @@ iso = {iso}
                 _ten_bit: bool,
                 _cursor: bool,
                 _sink: VideoSink<()>,
-            ) -> Result<(Never, CaptureFormat)> {
+            ) -> Result<((), CaptureFormat)> {
                 Err(crate::NotChosen { what: "window" }.into())
             }
             fn capture_camera(
                 &self,
-                _device: &str,
+                device: &str,
                 _request: CameraRequest,
                 _canvas: &Canvas,
-                _sink: VideoSink<()>,
-            ) -> Result<(Never, CaptureFormat)> {
+                sink: VideoSink<()>,
+            ) -> Result<((), CaptureFormat)> {
+                if let Some(hook) = &self.camera {
+                    return hook(device, sink).map(|fmt| ((), fmt));
+                }
                 bail!("inert")
             }
             fn capture_microphone(
                 &self,
-                _device: &str,
+                device: &str,
                 _channels: Option<&[u32]>,
-                _sink: AudioSink,
-            ) -> Result<(Never, u32)> {
+                sink: AudioSink,
+            ) -> Result<((), u32)> {
+                if let Some(hook) = &self.microphone {
+                    return hook(device, sink).map(|ch| ((), ch));
+                }
                 bail!("inert")
             }
             fn capture_system_audio(
@@ -7118,7 +7734,7 @@ iso = {iso}
                 _exclude: &[String],
                 _sink: AudioSink,
                 _exclude_own: bool,
-            ) -> Result<(Never, u32)> {
+            ) -> Result<((), u32)> {
                 bail!("inert")
             }
             fn play_audio(&self, _device: &str, _render: AudioRender) -> Result<(Never, String)> {
@@ -7129,14 +7745,10 @@ iso = {iso}
                 _page: &BrowserPage<'_>,
                 _video: VideoSink<()>,
                 _audio: Option<AudioSink>,
-            ) -> Result<(Never, CaptureFormat, Arc<dyn BrowserControl>)> {
+            ) -> Result<((), CaptureFormat, Arc<dyn BrowserControl>)> {
                 bail!("inert")
             }
-            fn capture_application_audio(
-                &self,
-                _app: &str,
-                _sink: AudioSink,
-            ) -> Result<(Never, u32)> {
+            fn capture_application_audio(&self, _app: &str, _sink: AudioSink) -> Result<((), u32)> {
                 bail!("inert")
             }
             fn create_video_encoder(&self, _spec: &LiveVideoSpec) -> Result<Never> {
@@ -7261,7 +7873,7 @@ encoder = { codec = "hevc", quality = 70 }
         plan.start.store(0, Ordering::SeqCst);
         plan.newest
             .store(epoch.add_ticks(2, 30).as_nanos(), Ordering::SeqCst);
-        let platform = inert::Inert(Some(crate::MediaInfo {
+        let platform = inert::Inert::with_media(Some(crate::MediaInfo {
             video: Some((64, 64)),
             audio: false,
             duration: Duration::from_millis(500),
@@ -7813,6 +8425,7 @@ encoder = { codec = "hevc", quality = 70 }
             moving: vec![false; compiled.sources.len()],
             masks: vec![Vec::new(); compiled.sources.len()],
             masking: vec![false; compiled.sources.len()],
+            heard: Vec::new(),
             all: Vec::new(),
             shader_transitions: Vec::new(),
             compiled,
@@ -7836,5 +8449,1822 @@ encoder = { codec = "hevc", quality = 70 }
         assert!(timeline.is_source_active_at("web", std::time::Instant::now()));
         drop(guard);
         assert!(!timeline.is_source_active_at("web", std::time::Instant::now()));
+    }
+
+    /// Retrying a failed camera keeps the previous error visible in status
+    /// while the retry is in flight, publishes no duplicate event for an
+    /// identical failure, publishes when the error changes, and clears the
+    /// error once the camera runs.
+    #[test]
+    fn retrying_a_failed_source_keeps_its_error_without_duplicate_events() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "cam"
+kind = "camera"
+device = "0x1100deadbeef"
+[[scenes]]
+id = "main"
+[[scenes.items]]
+id = "cam"
+source = "cam"
+rect = { x = 0, y = 0, width = 64, height = 64 }
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        let err_a =
+            r#"no camera matches "0x1100deadbeef"; cameras: "Elgato 4K S" (id 0x12000000fd900af)"#;
+        let err_b = r#"no camera matches "0x1100deadbeef"; cameras: none"#;
+        let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (retry_entered_tx, retry_entered_rx) = mpsc::channel();
+        let (retry_release_tx, retry_release_rx) = mpsc::channel();
+        let retry_release_rx = Arc::new(Mutex::new(retry_release_rx));
+
+        let attempt_hook = attempt.clone();
+        let platform = inert::Inert::with_camera(move |_device, _sink| {
+            let n = attempt_hook.fetch_add(1, Ordering::SeqCst);
+            match n {
+                0 => anyhow::bail!("{err_a}"),
+                1 => {
+                    // Hold the first retry open so the test can inspect
+                    // status while the retry is actively running.
+                    let _ = retry_entered_tx.send(());
+                    let _ = retry_release_rx.lock().recv_timeout(Duration::from_secs(5));
+                    anyhow::bail!("{err_a}")
+                }
+                2 => anyhow::bail!("{err_b}"),
+                _ => Ok(crate::CaptureFormat {
+                    width: 64,
+                    height: 64,
+                    fps: 30,
+                }),
+            }
+        });
+
+        let events = Arc::new(Mutex::new(Vec::<SourceStatus>::new()));
+        let on_event: OnEngineEvent = {
+            let events = events.clone();
+            Arc::new(move |event| {
+                if let EngineEvent::Source(status) = event {
+                    events.lock().push(status);
+                }
+            })
+        };
+
+        let engine = Engine::start(&platform, &setup, None, Some(on_event)).unwrap();
+        let wait_for = |pred: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // 1. First open settles to Failed with err_a (events: Opening, Failed).
+        wait_for(
+            &|| {
+                !engine.inner.opening.lock().contains("cam")
+                    && events.lock().len() >= 2
+                    && engine
+                        .sources()
+                        .iter()
+                        .any(|s| s.source == "cam" && s.state == SourceRun::Failed)
+            },
+            "initial failure",
+        );
+        let initial = engine
+            .sources()
+            .into_iter()
+            .find(|s| s.source == "cam")
+            .unwrap();
+        assert_eq!(initial.state, SourceRun::Failed);
+        assert_eq!(
+            initial.error.as_deref(),
+            Some(format!(r#"source "cam": {err_a}"#).as_str())
+        );
+        assert_eq!(events.lock().len(), 2);
+        assert_eq!(events.lock()[0].state, SourceRun::Opening);
+        assert_eq!(events.lock()[1].state, SourceRun::Failed);
+
+        // 2. Trigger retry #1 (returns identical err_a). While in flight,
+        // status must stay Failed with err_a and no Opening event may fire.
+        let current_setup = engine.inner.state.read().setup.clone();
+        reconcile(&engine.inner, current_setup);
+        retry_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("retry 1 entered open");
+        let during_retry = engine
+            .sources()
+            .into_iter()
+            .find(|s| s.source == "cam")
+            .unwrap();
+        assert_eq!(during_retry.state, SourceRun::Failed);
+        assert_eq!(
+            during_retry.error.as_deref(),
+            Some(format!(r#"source "cam": {err_a}"#).as_str())
+        );
+        assert_eq!(events.lock().len(), 2, "retry must not emit Opening event");
+
+        // Let retry #1 finish with the same error: still no new event.
+        retry_release_tx.send(()).unwrap();
+        wait_for(
+            &|| !engine.inner.opening.lock().contains("cam"),
+            "retry 1 finished",
+        );
+        assert_eq!(
+            events.lock().len(),
+            2,
+            "identical retry failure must not emit a duplicate event"
+        );
+
+        // 3. Trigger retry #2 (returns a different error err_b): emits one
+        // event with the new error.
+        let current_setup = engine.inner.state.read().setup.clone();
+        reconcile(&engine.inner, current_setup);
+        wait_for(
+            &|| {
+                attempt.load(Ordering::SeqCst) >= 3
+                    && !engine.inner.opening.lock().contains("cam")
+                    && events.lock().len() >= 3
+            },
+            "retry 2 finished",
+        );
+        assert_eq!(events.lock().len(), 3);
+        assert_eq!(events.lock()[2].state, SourceRun::Failed);
+        assert_eq!(
+            events.lock()[2].error.as_deref(),
+            Some(format!(r#"source "cam": {err_b}"#).as_str())
+        );
+
+        // 4. Trigger retry #3 (succeeds): transitions to Running, clears error.
+        let current_setup = engine.inner.state.read().setup.clone();
+        reconcile(&engine.inner, current_setup);
+        wait_for(
+            &|| {
+                !engine.inner.opening.lock().contains("cam")
+                    && events.lock().len() >= 4
+                    && engine
+                        .sources()
+                        .iter()
+                        .any(|s| s.source == "cam" && s.state == SourceRun::Running)
+            },
+            "retry 3 running",
+        );
+        let running = engine
+            .sources()
+            .into_iter()
+            .find(|s| s.source == "cam")
+            .unwrap();
+        assert_eq!(running.state, SourceRun::Running);
+        assert_eq!(running.error, None);
+        assert_eq!(events.lock().len(), 4);
+        assert_eq!(events.lock()[3].state, SourceRun::Running);
+        assert_eq!(events.lock()[3].error, None);
+
+        engine.stop();
+    }
+
+    /// When a saved camera or microphone moves to a different USB port, the
+    /// engine falls back to the unique matching connected device by remembered
+    /// name/model, reports a clear warning on SourceStatus, never rewrites the
+    /// setup, and never lets a second broken source steal that device.
+    #[test]
+    fn usb_port_fallback_opens_moved_camera_and_mic_with_warning_and_no_stealing() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "cam-a"
+kind = "camera"
+device = "0x11000000fd900af"
+device_name = "Elgato 4K S"
+device_model = "UVC Camera VendorID_4057 ProductID_175"
+[[sources]]
+id = "cam-b"
+kind = "camera"
+device = "0x10000000fd900af"
+device_name = "Elgato 4K S"
+device_model = "UVC Camera VendorID_4057 ProductID_175"
+[[sources]]
+id = "mic"
+kind = "microphone"
+device = "AppleUSBAudioEngine:CalDigit, Inc.:CalDigit TS5 Plus Audio - Rear:140000:2"
+device_name = "Microphone In"
+device_model = "CalDigit TS5 Plus Audio - Rear:2188:6647"
+[[scenes]]
+id = "main"
+items = [
+  { source = "cam-a", rect = { x = 0, y = 0, width = 32, height = 64 } },
+  { source = "cam-b", rect = { x = 32, y = 0, width = 32, height = 64 } },
+]
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+audio = ["mic"]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        let opened_cameras = Arc::new(Mutex::new(Vec::<String>::new()));
+        let opened_mics = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cam_log = opened_cameras.clone();
+        let mic_log = opened_mics.clone();
+        let platform = inert::Inert {
+            cameras: Some(vec![crate::DeviceIdentity {
+                id: "0x12000000fd900af".into(),
+                name: "Elgato 4K S".into(),
+                model: "UVC Camera VendorID_4057 ProductID_175".into(),
+            }]),
+            microphones: Some(vec![crate::DeviceIdentity {
+                id: "AppleUSBAudioEngine:CalDigit, Inc.:CalDigit TS5 Plus Audio - Rear:240000:2"
+                    .into(),
+                name: "Microphone In".into(),
+                model: "CalDigit TS5 Plus Audio - Rear:2188:6647".into(),
+            }]),
+            camera: Some(Arc::new(move |device, _sink| {
+                cam_log.lock().push(device.to_string());
+                if device == "0x12000000fd900af" {
+                    Ok(crate::CaptureFormat {
+                        width: 64,
+                        height: 64,
+                        fps: 30,
+                    })
+                } else {
+                    anyhow::bail!("no camera matches {device:?}")
+                }
+            })),
+            microphone: Some(Arc::new(move |device, _sink| {
+                mic_log.lock().push(device.to_string());
+                if device
+                    == "AppleUSBAudioEngine:CalDigit, Inc.:CalDigit TS5 Plus Audio - Rear:240000:2"
+                {
+                    Ok(2)
+                } else {
+                    anyhow::bail!("no microphone matches {device:?}")
+                }
+            })),
+            ..inert::Inert::default()
+        };
+
+        let engine = Engine::start(&platform, &setup, None, None).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let sources = engine.sources();
+            let settled = ["cam-a", "cam-b", "mic"].iter().all(|id| {
+                sources
+                    .iter()
+                    .find(|s| s.source == *id)
+                    .is_some_and(|s| s.state != SourceRun::Opening)
+            });
+            if settled {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sources never settled"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let sources = engine.sources();
+        let cams: Vec<_> = sources
+            .iter()
+            .filter(|s| s.source == "cam-a" || s.source == "cam-b")
+            .collect();
+        let running_cams: Vec<_> = cams
+            .iter()
+            .filter(|s| s.state == SourceRun::Running)
+            .collect();
+        let failed_cams: Vec<_> = cams
+            .iter()
+            .filter(|s| s.state == SourceRun::Failed)
+            .collect();
+        assert_eq!(
+            running_cams.len(),
+            1,
+            "exactly one camera claims the moved port: {cams:?}"
+        );
+        assert_eq!(
+            running_cams[0].warning.as_deref(),
+            Some("using Elgato 4K S, now at a new port")
+        );
+        assert_eq!(
+            failed_cams.len(),
+            1,
+            "second camera must not steal it: {cams:?}"
+        );
+        assert!(
+            failed_cams[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("already used by another source"),
+            "{:?}",
+            failed_cams[0]
+        );
+        assert_eq!(opened_cameras.lock().as_slice(), ["0x12000000fd900af"]);
+
+        let mic = sources.iter().find(|s| s.source == "mic").unwrap();
+        assert_eq!(mic.state, SourceRun::Running);
+        assert_eq!(
+            mic.warning.as_deref(),
+            Some("using Microphone In, now at a new port")
+        );
+        assert_eq!(
+            opened_mics.lock().as_slice(),
+            ["AppleUSBAudioEngine:CalDigit, Inc.:CalDigit TS5 Plus Audio - Rear:240000:2"]
+        );
+
+        // The setup itself must never be rewritten by the fallback.
+        let live_setup = engine.inner.state.read().setup.clone();
+        assert_eq!(*live_setup, setup);
+
+        engine.stop();
+    }
+
+    /// A pinned ISO source that fails while recording is unpinned so the
+    /// normal retry reopens it and device edits apply at once, while a
+    /// healthy pinned source stays pinned until the recording ends.
+    #[test]
+    fn failed_pinned_source_reopens_and_accepts_device_change_while_healthy_pin_stays_pinned() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "cam-a"
+kind = "camera"
+device = "dev-a"
+[[sources]]
+id = "cam-b"
+kind = "camera"
+device = "dev-b"
+[[sources]]
+id = "cam-c"
+kind = "camera"
+device = "dev-c"
+[[scenes]]
+id = "main"
+items = [
+  { source = "cam-a", rect = { x = 0, y = 0, width = 32, height = 32 } },
+  { source = "cam-b", rect = { x = 32, y = 0, width = 32, height = 32 } },
+  { source = "cam-c", rect = { x = 0, y = 32, width = 32, height = 32 } },
+]
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        type StopFn = Box<dyn Fn(String) + Send + Sync>;
+        let stops: Arc<Mutex<HashMap<String, StopFn>>> = Arc::default();
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let cam_a_ready = Arc::new(AtomicBool::new(true));
+        let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
+
+        let platform = inert::Inert::with_camera({
+            let stops = stops.clone();
+            let opened = opened.clone();
+            let cam_a_ready = cam_a_ready.clone();
+            move |device, sink| {
+                opened.lock().push(device.to_string());
+                if device == "dev-a" && !cam_a_ready.load(Ordering::SeqCst) {
+                    anyhow::bail!("no camera matches {device:?}");
+                }
+                stops.lock().insert(device.to_string(), sink.stopped);
+                Ok(crate::CaptureFormat {
+                    width: 64,
+                    height: 64,
+                    fps: 30,
+                })
+            }
+        });
+
+        let on_event: OnEngineEvent = Arc::new({
+            let warnings = warnings.clone();
+            move |event| {
+                if let EngineEvent::Warning(message) = event {
+                    warnings.lock().push(message);
+                }
+            }
+        });
+        let engine = Engine::start(&platform, &setup, None, Some(on_event)).unwrap();
+        let wait_for = |pred: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let state_of = |id: &str| {
+            engine
+                .sources()
+                .into_iter()
+                .find(|s| s.source == id)
+                .map(|s| s.state)
+        };
+
+        wait_for(
+            &|| {
+                ["cam-a", "cam-b", "cam-c"]
+                    .iter()
+                    .all(|id| state_of(id) == Some(SourceRun::Running))
+            },
+            "initial cameras running",
+        );
+
+        // Pin all three as a recording with ISO video+audio does (including a
+        // duplicate entry for cam-a, as iso.sources + iso.audio produces).
+        {
+            let mut state = engine.inner.state.lock();
+            state.pins.extend([
+                "cam-a".into(),
+                "cam-a".into(),
+                "cam-b".into(),
+                "cam-c".into(),
+            ]);
+        }
+
+        // Healthy pinned cam-b keeps its device across setup edits.
+        let mut edited = setup.clone();
+        if let SourceKind::Camera(cam) = &mut edited
+            .sources
+            .iter_mut()
+            .find(|s| s.id == "cam-b")
+            .unwrap()
+            .kind
+        {
+            cam.device = "dev-b-new".into();
+        }
+        engine.update(&edited, 1).unwrap();
+        wait_for(
+            &|| {
+                warnings
+                    .lock()
+                    .iter()
+                    .any(|w| w.contains("cam-b: the recording keeps the source as it was"))
+            },
+            "healthy pin warning",
+        );
+        assert!(engine.recording_uses("cam-b"));
+        assert!(!opened.lock().iter().any(|d| d == "dev-b-new"));
+
+        // Disconnect cam-a: it unpins and stays failed for its retry delay,
+        // then reopens automatically once the device returns and the delay
+        // elapses.
+        cam_a_ready.store(false, Ordering::SeqCst);
+        let stop_a = stops.lock().remove("dev-a").unwrap();
+        stop_a("device unplugged".into());
+        wait_for(
+            &|| state_of("cam-a") == Some(SourceRun::Failed),
+            "cam-a failed",
+        );
+        assert!(!engine.recording_uses("cam-a"));
+        assert!(engine.recording_uses("cam-b"));
+        assert!(engine.recording_uses("cam-c"));
+        assert!(
+            engine
+                .inner
+                .state
+                .lock()
+                .sources
+                .get("cam-a")
+                .and_then(|l| l.retry_after)
+                .is_some(),
+            "mid-run failure should wait out its retry interval"
+        );
+
+        cam_a_ready.store(true, Ordering::SeqCst);
+        // Expire the 5 s retry timer so the test doesn't sleep for 5 seconds.
+        engine
+            .inner
+            .state
+            .lock()
+            .sources
+            .get_mut("cam-a")
+            .unwrap()
+            .retry_after = Some(platform.now());
+        wait_for(
+            &|| state_of("cam-a") == Some(SourceRun::Running),
+            "cam-a reopened by retry",
+        );
+        assert_eq!(
+            opened
+                .lock()
+                .iter()
+                .filter(|d| d.as_str() == "dev-a")
+                .count(),
+            2
+        );
+
+        // Disconnect cam-c and immediately pick a replacement device: accepted
+        // at once without waiting for the 5 s retry or a pin warning.
+        let stop_c = stops.lock().remove("dev-c").unwrap();
+        stop_c("cable pulled".into());
+        wait_for(
+            &|| state_of("cam-c") == Some(SourceRun::Failed),
+            "cam-c failed",
+        );
+        assert!(!engine.recording_uses("cam-c"));
+        let mut switched = edited.clone();
+        if let SourceKind::Camera(cam) = &mut switched
+            .sources
+            .iter_mut()
+            .find(|s| s.id == "cam-c")
+            .unwrap()
+            .kind
+        {
+            cam.device = "dev-c-backup".into();
+        }
+        engine.update(&switched, 2).unwrap();
+        wait_for(
+            &|| state_of("cam-c") == Some(SourceRun::Running),
+            "cam-c opened replacement device",
+        );
+        assert!(opened.lock().iter().any(|d| d == "dev-c-backup"));
+        assert!(
+            !warnings.lock().iter().any(|w| w.contains("cam-c:")),
+            "failed source must not be blocked by pin warning: {:?}",
+            *warnings.lock()
+        );
+
+        // Ending the recording releases healthy cam-b, which then takes its
+        // queued device change.
+        engine.release_pins();
+        wait_for(
+            &|| opened.lock().iter().any(|d| d == "dev-b-new"),
+            "cam-b opened after release_pins",
+        );
+
+        engine.stop();
+    }
+
+    /// Recording acquires `Platform::keep_awake("Isocast is recording")` and
+    /// releases the guard even when startup fails.
+    #[test]
+    fn recording_acquires_and_releases_keep_awake_on_failure() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "bars"
+kind = "test_pattern"
+[[scenes]]
+id = "main"
+items = [{ source = "bars", rect = { x = 0, y = 0, width = 64, height = 64 } }]
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+enabled = false
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        struct TrackedGuard {
+            reason: String,
+            log: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        impl Drop for TrackedGuard {
+            fn drop(&mut self) {
+                self.log
+                    .lock()
+                    .push(("released".into(), self.reason.clone()));
+            }
+        }
+
+        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let platform = inert::Inert {
+            awake: Some(Arc::new({
+                let log = log.clone();
+                move |reason| {
+                    log.lock().push(("acquired".into(), reason.to_string()));
+                    Some(Box::new(TrackedGuard {
+                        reason: reason.to_string(),
+                        log: log.clone(),
+                    }) as Box<dyn crate::AwakeGuard>)
+                }
+            })),
+            ..inert::Inert::default()
+        };
+
+        struct AlwaysRecordingOnly;
+        impl crate::RecordingOnly for AlwaysRecordingOnly {
+            fn without_replay(&self, commit: &mut dyn FnMut()) -> Option<bool> {
+                commit();
+                Some(true)
+            }
+            fn guard(
+                &self,
+                _reconnect_live: bool,
+            ) -> anyhow::Result<Box<dyn crate::RecordingGuard + '_>> {
+                Ok(Box::new(()))
+            }
+        }
+
+        let engine = Engine::start(&platform, &setup, None, None).unwrap();
+        let options = RecordOptions {
+            check_recording_only: Arc::new(AlwaysRecordingOnly),
+            folder: None,
+            duration: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            on_start: None,
+            on_status: None,
+            on_take: None,
+            control: None,
+        };
+        let err = engine.record(&options).unwrap_err();
+        assert!(format!("{err:#}").contains("nothing to record"), "{err:#}");
+        assert_eq!(
+            *log.lock(),
+            vec![
+                ("acquired".into(), "Isocast is recording".into()),
+                ("released".into(), "Isocast is recording".into()),
+            ]
+        );
+        engine.stop();
+    }
+
+    /// When a microphone source is set to "default" and the system's default
+    /// input changes while it runs, it keeps its current device, sets the
+    /// running-source warning without disturbing other warning origins, and
+    /// clears the warning when the default matches again.
+    #[test]
+    fn default_microphone_warns_when_system_default_changes_without_switching() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "mic-default"
+kind = "microphone"
+device = "default"
+[[sources]]
+id = "mic-named"
+kind = "microphone"
+device = "mic-x"
+[[sources]]
+id = "mic-moved"
+kind = "microphone"
+device = "old-port-id"
+device_name = "Studio Mic"
+device_model = "USB-Mic-1"
+[[scenes]]
+id = "main"
+items = []
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+audio = ["mic-default", "mic-named", "mic-moved"]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        let default_mic = Arc::new(Mutex::new(Some((
+            "mic-x".to_string(),
+            "Built-in Mic".to_string(),
+        ))));
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let events: Arc<Mutex<Vec<SourceStatus>>> = Arc::default();
+
+        let platform = inert::Inert {
+            microphones: Some(vec![
+                crate::DeviceIdentity {
+                    id: "mic-x".into(),
+                    name: "Built-in Mic".into(),
+                    model: "BuiltIn".into(),
+                },
+                crate::DeviceIdentity {
+                    id: "mic-y".into(),
+                    name: "AirPods Pro".into(),
+                    model: "AirPods".into(),
+                },
+                crate::DeviceIdentity {
+                    id: "new-port-id".into(),
+                    name: "Studio Mic".into(),
+                    model: "USB-Mic-1".into(),
+                },
+            ]),
+            default_mic: Some(default_mic.clone()),
+            microphone: Some(Arc::new({
+                let opened = opened.clone();
+                move |device, _sink| {
+                    opened.lock().push(device.to_string());
+                    Ok(2)
+                }
+            })),
+            ..inert::Inert::default()
+        };
+
+        let on_event: OnEngineEvent = Arc::new({
+            let events = events.clone();
+            move |event| {
+                if let EngineEvent::Source(status) = event {
+                    events.lock().push(status);
+                }
+            }
+        });
+        let engine = Engine::start(&platform, &setup, None, Some(on_event)).unwrap();
+        let wait_for = |pred: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let status_of = |id: &str| {
+            engine
+                .sources()
+                .into_iter()
+                .find(|s| s.source == id)
+                .unwrap()
+        };
+
+        wait_for(
+            &|| {
+                ["mic-default", "mic-named", "mic-moved"]
+                    .iter()
+                    .all(|id| status_of(id).state == SourceRun::Running)
+            },
+            "all mics running",
+        );
+        assert_eq!(status_of("mic-default").warning, None);
+        assert_eq!(status_of("mic-named").warning, None);
+        assert_eq!(
+            status_of("mic-moved").warning.as_deref(),
+            Some("using Studio Mic, now at a new port")
+        );
+        assert_eq!(
+            opened
+                .lock()
+                .iter()
+                .filter(|d| d.as_str() == "default")
+                .count(),
+            1
+        );
+
+        // System default changes to AirPods Pro: warn on "default" mic only,
+        // never switch or reopen, and preserve moved-device warning on mic-moved.
+        *default_mic.lock() = Some(("mic-y".into(), "AirPods Pro".into()));
+        let want_airpods = "still using Built-in Mic; the default is now AirPods Pro; turn the source off and on to switch";
+        wait_for(
+            &|| status_of("mic-default").warning.as_deref() == Some(want_airpods),
+            "default changed warning",
+        );
+        assert_eq!(status_of("mic-default").state, SourceRun::Running);
+        assert_eq!(status_of("mic-named").warning, None);
+        assert_eq!(
+            status_of("mic-moved").warning.as_deref(),
+            Some("using Studio Mic, now at a new port")
+        );
+        assert_eq!(
+            opened
+                .lock()
+                .iter()
+                .filter(|d| d.as_str() == "default")
+                .count(),
+            1,
+            "default microphone must not switch automatically"
+        );
+        assert!(
+            events
+                .lock()
+                .iter()
+                .any(|e| e.source == "mic-default" && e.warning.as_deref() == Some(want_airpods)),
+            "default change must emit a source status event"
+        );
+
+        // Late audio warning stays separate from the running-source warning:
+        // it takes priority while late, and the default warning returns once
+        // audio catches up.
+        {
+            let state = engine.inner.state.read();
+            let audio = state.sources["mic-default"].audio.as_ref().unwrap();
+            audio.late.store(250, Ordering::Relaxed);
+        }
+        assert!(
+            status_of("mic-default")
+                .warning
+                .as_deref()
+                .unwrap_or_default()
+                .contains("250 ms late")
+        );
+        {
+            let state = engine.inner.state.read();
+            let audio = state.sources["mic-default"].audio.as_ref().unwrap();
+            audio.late.store(0, Ordering::Relaxed);
+        }
+        assert_eq!(
+            status_of("mic-default").warning.as_deref(),
+            Some(want_airpods)
+        );
+
+        // System default changes to another device: warning updates.
+        *default_mic.lock() = Some(("mic-z".into(), "Shure MV7".into()));
+        let want_shure = "still using Built-in Mic; the default is now Shure MV7; turn the source off and on to switch";
+        wait_for(
+            &|| status_of("mic-default").warning.as_deref() == Some(want_shure),
+            "default updated warning",
+        );
+
+        // System default matches again: warning clears, still same capture.
+        *default_mic.lock() = Some(("mic-x".into(), "Built-in Mic".into()));
+        wait_for(
+            &|| status_of("mic-default").warning.is_none(),
+            "default warning cleared",
+        );
+        assert_eq!(
+            opened
+                .lock()
+                .iter()
+                .filter(|d| d.as_str() == "default")
+                .count(),
+            1
+        );
+
+        engine.stop();
+    }
+
+    /// A source delivering non-finite or absurd (> +24 dBFS) samples has them
+    /// replaced with silence before metering and mixing, and raises a source
+    /// warning so bad audio can never reach viewers or a recording.
+    #[test]
+    fn absurd_and_non_finite_source_audio_is_silenced_with_warning() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "mic"
+kind = "microphone"
+device = "fake-mic"
+[[scenes]]
+id = "main"
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+audio = ["mic"]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        let sink_slot: Arc<Mutex<Option<crate::AudioSink>>> = Arc::default();
+        let captured = sink_slot.clone();
+        let platform = inert::Inert {
+            microphone: Some(Arc::new(move |_device, sink| {
+                *captured.lock() = Some(sink);
+                Ok(2)
+            })),
+            ..inert::Inert::default()
+        };
+
+        let engine = Engine::start(&platform, &setup, None, None).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while sink_slot.lock().is_none()
+            || !engine
+                .sources()
+                .iter()
+                .any(|s| s.source == "mic" && s.state == SourceRun::Running)
+        {
+            assert!(std::time::Instant::now() < deadline, "mic never opened");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Push garbage samples matching the Submarine.aiff +739 dB failure plus NaN/Inf.
+        let now = platform.now();
+        let bad = [f32::NAN, f32::INFINITY, 9.16e36_f32, -9.16e36_f32].repeat(120);
+        (sink_slot.lock().as_ref().unwrap().samples)(&bad, now);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let warned = loop {
+            let status = engine
+                .sources()
+                .into_iter()
+                .find(|s| s.source == "mic")
+                .unwrap();
+            if status.warning.is_some() {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "warning never raised");
+            thread::sleep(Duration::from_millis(15));
+        };
+        assert!(
+            warned
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("+24 dBFS") && w.contains("silence")),
+            "{:?}",
+            warned.warning
+        );
+
+        for level in engine.levels() {
+            assert!(
+                level.peak_db.is_finite() && level.peak_db <= 0.0,
+                "bad peak_db: {level:?}"
+            );
+            assert!(
+                level.rms_db.is_finite() && level.rms_db <= 0.0,
+                "bad rms_db: {level:?}"
+            );
+        }
+
+        engine.stop();
+    }
+
+    fn camera_permissions_report(
+        camera: isocast_protocol::devices::Permission,
+    ) -> isocast_protocol::devices::PermissionsReport {
+        use isocast_protocol::devices::{
+            Permission, PermissionAction, PermissionDetail, PermissionKind, Permissions,
+            PermissionsReport,
+        };
+        let permissions = Permissions {
+            screen_recording: Permission::Granted,
+            camera,
+            microphone: Permission::Granted,
+            system_audio: Permission::Granted,
+        };
+        let details = PermissionKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let state = permissions.get(kind);
+                let (action, next_step) = match state {
+                    Permission::Granted => (PermissionAction::None, None),
+                    Permission::NotDetermined => (
+                        PermissionAction::Request,
+                        Some("run `isocast permissions --request camera`".into()),
+                    ),
+                    _ => (
+                        PermissionAction::OpenSettings,
+                        Some("allow Camera in System Settings".into()),
+                    ),
+                };
+                PermissionDetail {
+                    permission: kind,
+                    state,
+                    needed_for: String::new(),
+                    action,
+                    settings_url: String::new(),
+                    next_step,
+                    restart_after_granting: false,
+                    app: "Isocast".into(),
+                    app_path: None,
+                    denied_without_prompt: false,
+                }
+            })
+            .collect();
+        PermissionsReport {
+            permissions,
+            app: "Isocast".into(),
+            details,
+        }
+    }
+
+    /// A camera whose OS permission is `NotDetermined` must stay in
+    /// `waiting_for_permission` (never falsely reporting `running` with 0 fps)
+    /// until permission is granted, and `doctor` must flag it instead of ok.
+    #[test]
+    fn camera_with_undetermined_permission_waits_and_doctor_flags_it() {
+        use isocast_protocol::api::CheckStatus;
+        use isocast_protocol::devices::Permission;
+
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "cam"
+kind = "camera"
+device = "fake-cam"
+[[scenes]]
+id = "main"
+[[scenes.items]]
+id = "cam"
+source = "cam"
+rect = { x = 0, y = 0, width = 64, height = 64 }
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        let perm_state = Arc::new(Mutex::new(Permission::NotDetermined));
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let platform = inert::Inert {
+            permissions: Some(Arc::new({
+                let perm_state = perm_state.clone();
+                move || camera_permissions_report(*perm_state.lock())
+            })),
+            probe: Some(Arc::new(|_id, kind, _canvas| match kind {
+                SourceKind::Camera(_) => Ok(Some(crate::Probe {
+                    device: "Fake Camera".into(),
+                    video: Some(crate::CaptureFormat {
+                        width: 64,
+                        height: 64,
+                        fps: 30,
+                    }),
+                    channels: None,
+                })),
+                _ => Ok(None),
+            })),
+            camera: Some(Arc::new({
+                let opened = opened.clone();
+                move |_device, _sink| {
+                    // Models macOS AVCaptureSession succeeding with 0 frames.
+                    opened.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::CaptureFormat {
+                        width: 64,
+                        height: 64,
+                        fps: 30,
+                    })
+                }
+            })),
+            ..inert::Inert::default()
+        };
+
+        // 1. Doctor must not say ok while camera permission is NotDetermined.
+        let report = crate::doctor::doctor(&platform, Some(&setup), None);
+        let perm_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "permission: camera")
+            .expect("permission: camera check");
+        assert_eq!(perm_check.status, CheckStatus::Problem, "{perm_check:?}");
+        let src_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "source: cam")
+            .expect("source: cam check");
+        assert_ne!(src_check.status, CheckStatus::Ok, "{src_check:?}");
+        assert!(
+            src_check.detail.contains("waiting for camera permission"),
+            "{src_check:?}"
+        );
+        // When the setup doesn't use a camera, NotDetermined stays a warning.
+        let no_cam = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "bg"
+kind = "color"
+color = "#000000"
+[[scenes]]
+id = "main"
+[[scenes.items]]
+id = "bg"
+source = "bg"
+rect = { x = 0, y = 0, width = 64, height = 64 }
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+        let no_cam_report = crate::doctor::doctor(&platform, Some(&no_cam), None);
+        assert_eq!(
+            no_cam_report
+                .checks
+                .iter()
+                .find(|c| c.name == "permission: camera")
+                .unwrap()
+                .status,
+            CheckStatus::Warning
+        );
+
+        // 2. Engine must report WaitingForPermission, never Running with 0 fps.
+        let engine = Engine::start(&platform, &setup, None, None).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let waiting = loop {
+            let status = engine.sources().into_iter().find(|s| s.source == "cam");
+            if let Some(status) = status
+                && !engine.inner.opening.lock().contains("cam")
+                && status.state != SourceRun::Opening
+            {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "cam never settled");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            waiting.state,
+            SourceRun::WaitingForPermission,
+            "{waiting:?}"
+        );
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            0,
+            "camera opened before grant"
+        );
+
+        // 3. Once permission is granted, doctor turns ok and retry opens the camera.
+        *perm_state.lock() = Permission::Granted;
+        let report_after = crate::doctor::doctor(&platform, Some(&setup), None);
+        assert_eq!(
+            report_after
+                .checks
+                .iter()
+                .find(|c| c.name == "permission: camera")
+                .unwrap()
+                .status,
+            CheckStatus::Ok
+        );
+        assert_eq!(
+            report_after
+                .checks
+                .iter()
+                .find(|c| c.name == "source: cam")
+                .unwrap()
+                .status,
+            CheckStatus::Ok
+        );
+
+        let current_setup = engine.inner.state.read().setup.clone();
+        reconcile(&engine.inner, current_setup);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let running = loop {
+            let status = engine
+                .sources()
+                .into_iter()
+                .find(|s| s.source == "cam")
+                .unwrap();
+            if status.state == SourceRun::Running {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cam never ran after grant"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(running.error, None);
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+        engine.stop();
+    }
+
+    /// A running video source that delivers no frame for 5 s carries a warning,
+    /// clears it when a frame arrives, warns again if a continuous camera stalls
+    /// for 5 s, and never falsely warns on a still color source.
+    #[test]
+    fn running_video_source_with_no_frames_for_five_seconds_warns() {
+        use isocast_protocol::devices::Permission;
+
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "cam"
+kind = "camera"
+device = "fake-cam"
+[[sources]]
+id = "bg"
+kind = "color"
+color = "#112233"
+[[scenes]]
+id = "main"
+[[scenes.items]]
+id = "bg"
+source = "bg"
+rect = { x = 0, y = 0, width = 64, height = 64 }
+[[scenes.items]]
+id = "cam"
+source = "cam"
+rect = { x = 0, y = 0, width = 64, height = 64 }
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        let sink_slot: Arc<Mutex<Option<crate::VideoSink<()>>>> = Arc::default();
+        let offset = Arc::new(AtomicI64::new(0));
+        let platform = inert::Inert {
+            permissions: Some(Arc::new(|| camera_permissions_report(Permission::Granted))),
+            camera: Some(Arc::new({
+                let sink_slot = sink_slot.clone();
+                move |_device, sink| {
+                    *sink_slot.lock() = Some(sink);
+                    Ok(crate::CaptureFormat {
+                        width: 64,
+                        height: 64,
+                        fps: 30,
+                    })
+                }
+            })),
+            clock_offset_ns: offset.clone(),
+            ..inert::Inert::default()
+        };
+
+        let engine = Engine::start(&platform, &setup, None, None).unwrap();
+        let wait_for = |pred: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        wait_for(
+            &|| {
+                sink_slot.lock().is_some()
+                    && engine
+                        .sources()
+                        .iter()
+                        .any(|s| s.source == "cam" && s.state == SourceRun::Running)
+            },
+            "cam running",
+        );
+
+        // Before 5 s: running with no warning yet.
+        offset.fetch_add(4_000_000_000, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(120));
+        let cam = engine
+            .sources()
+            .into_iter()
+            .find(|s| s.source == "cam")
+            .unwrap();
+        assert_eq!(cam.state, SourceRun::Running);
+        assert_eq!(cam.warning, None, "warned before 5 s: {cam:?}");
+
+        // Past 5 s with 0 frames: carries warning.
+        offset.fetch_add(1_500_000_000, Ordering::SeqCst);
+        wait_for(
+            &|| {
+                engine
+                    .sources()
+                    .into_iter()
+                    .find(|s| s.source == "cam")
+                    .and_then(|s| s.warning)
+                    .is_some()
+            },
+            "no-frame warning after 5 s",
+        );
+        let warned = engine
+            .sources()
+            .into_iter()
+            .find(|s| s.source == "cam")
+            .unwrap();
+        assert!(
+            warned
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("no video frames") && w.contains("5 s")),
+            "{warned:?}"
+        );
+
+        // Delivering a frame clears the warning.
+        let now = platform.now();
+        (sink_slot.lock().as_ref().unwrap().frame)((), now);
+        wait_for(
+            &|| {
+                engine
+                    .sources()
+                    .into_iter()
+                    .find(|s| s.source == "cam")
+                    .is_some_and(|s| s.warning.is_none())
+            },
+            "warning cleared on frame",
+        );
+
+        // Stopping frames again for > 5 s re-raises the warning on the camera.
+        offset.fetch_add(5_500_000_000, Ordering::SeqCst);
+        wait_for(
+            &|| {
+                engine
+                    .sources()
+                    .into_iter()
+                    .find(|s| s.source == "cam")
+                    .is_some_and(|s| s.warning.is_some())
+            },
+            "warning re-raised on stalled camera",
+        );
+
+        // A still color source (which delivered its picture at open) never warns.
+        if let Some(bg) = engine.sources().into_iter().find(|s| s.source == "bg") {
+            assert_eq!(bg.warning, None, "still source warned falsely: {bg:?}");
+        }
+
+        engine.stop();
+    }
+
+    /// With two cameras or microphones sharing a name, the engine leaves the
+    /// ambiguous selector untouched so the platform's own selection rules and
+    /// ambiguity error apply instead of silently opening the first match.
+    #[test]
+    fn ambiguous_camera_and_mic_selectors_pass_through_to_platform_untouched() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "cam"
+kind = "camera"
+device = "USB Camera"
+[[sources]]
+id = "mic"
+kind = "microphone"
+device = "USB Mic"
+[[scenes]]
+id = "main"
+items = [{ source = "cam", rect = { x = 0, y = 0, width = 64, height = 64 } }]
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+audio = ["mic"]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        let seen_cam: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen_mic: Arc<Mutex<Vec<String>>> = Arc::default();
+        let platform = inert::Inert {
+            cameras: Some(vec![
+                crate::DeviceIdentity {
+                    id: "usb-cam-1".into(),
+                    name: "USB Camera".into(),
+                    model: "UVC".into(),
+                },
+                crate::DeviceIdentity {
+                    id: "usb-cam-2".into(),
+                    name: "USB Camera".into(),
+                    model: "UVC".into(),
+                },
+            ]),
+            microphones: Some(vec![
+                crate::DeviceIdentity {
+                    id: "usb-mic-1".into(),
+                    name: "USB Mic".into(),
+                    model: "UAC".into(),
+                },
+                crate::DeviceIdentity {
+                    id: "usb-mic-2".into(),
+                    name: "USB Mic".into(),
+                    model: "UAC".into(),
+                },
+            ]),
+            camera: Some(Arc::new({
+                let seen_cam = seen_cam.clone();
+                move |device, _sink| {
+                    seen_cam.lock().push(device.to_string());
+                    anyhow::bail!("camera.device: {device:?} matched 2 cameras")
+                }
+            })),
+            microphone: Some(Arc::new({
+                let seen_mic = seen_mic.clone();
+                move |device, _sink| {
+                    seen_mic.lock().push(device.to_string());
+                    anyhow::bail!("microphone.device: {device:?} matched 2 microphones")
+                }
+            })),
+            ..inert::Inert::default()
+        };
+
+        let engine = Engine::start(&platform, &setup, None, None).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let sources = engine.sources();
+            if ["cam", "mic"].iter().all(|id| {
+                sources
+                    .iter()
+                    .find(|s| s.source == *id)
+                    .is_some_and(|s| s.state == SourceRun::Failed)
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sources never settled"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(seen_cam.lock().as_slice(), ["USB Camera"]);
+        assert_eq!(seen_mic.lock().as_slice(), ["USB Mic"]);
+        let sources = engine.sources();
+        assert!(
+            sources
+                .iter()
+                .find(|s| s.source == "cam")
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("matched 2 cameras")
+        );
+        assert!(
+            sources
+                .iter()
+                .find(|s| s.source == "mic")
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("matched 2 microphones")
+        );
+
+        engine.stop();
+    }
+
+    /// Unrelated fader/scene edits and identity-only (device_name/device_model)
+    /// changes must never close and reopen a running camera or microphone.
+    #[test]
+    fn unrelated_and_identity_only_edits_do_not_reopen_running_camera_or_mic() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "cam"
+kind = "camera"
+device = "cam-1"
+[[sources]]
+id = "mic"
+kind = "microphone"
+device = "mic-1"
+[[scenes]]
+id = "main"
+items = [{ source = "cam", rect = { x = 0, y = 0, width = 64, height = 64 } }]
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+audio = ["mic"]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        let cam_opens = Arc::new(AtomicU64::new(0));
+        let mic_opens = Arc::new(AtomicU64::new(0));
+        let platform = inert::Inert {
+            cameras: Some(vec![
+                crate::DeviceIdentity {
+                    id: "cam-1".into(),
+                    name: "Elgato 4K S".into(),
+                    model: "UVC-1".into(),
+                },
+                crate::DeviceIdentity {
+                    id: "cam-2".into(),
+                    name: "Brio 4K".into(),
+                    model: "UVC-2".into(),
+                },
+            ]),
+            microphones: Some(vec![crate::DeviceIdentity {
+                id: "mic-1".into(),
+                name: "Shure MV7".into(),
+                model: "UAC-1".into(),
+            }]),
+            camera: Some(Arc::new({
+                let cam_opens = cam_opens.clone();
+                move |_device, _sink| {
+                    cam_opens.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::CaptureFormat {
+                        width: 64,
+                        height: 64,
+                        fps: 30,
+                    })
+                }
+            })),
+            microphone: Some(Arc::new({
+                let mic_opens = mic_opens.clone();
+                move |_device, _sink| {
+                    mic_opens.fetch_add(1, Ordering::SeqCst);
+                    Ok(2)
+                }
+            })),
+            ..inert::Inert::default()
+        };
+
+        let engine = Engine::start(&platform, &setup, None, None).unwrap();
+        let wait_for = |pred: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(
+            &|| {
+                ["cam", "mic"].iter().all(|id| {
+                    engine
+                        .sources()
+                        .into_iter()
+                        .any(|s| s.source == *id && s.state == SourceRun::Running)
+                })
+            },
+            "initial camera and mic running",
+        );
+        assert_eq!(cam_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(mic_opens.load(Ordering::SeqCst), 1);
+
+        // 1. Unrelated fader + scene edit: must not reopen either capture.
+        let mut fader_edit = setup.clone();
+        fader_edit
+            .sources
+            .iter_mut()
+            .find(|s| s.id == "mic")
+            .unwrap()
+            .audio
+            .gain_db = -6.0;
+        fader_edit.scenes[0].items[0].rect.as_mut().unwrap().x = 4;
+        let before_gen = engine.reconcile_gen();
+        engine.update(&fader_edit, 1).unwrap();
+        assert!(engine.wait_sources(
+            &["cam".into(), "mic".into()],
+            before_gen + 1,
+            Duration::from_secs(5),
+        ));
+        assert_eq!(cam_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(mic_opens.load(Ordering::SeqCst), 1);
+
+        // 2. Identity-only edit (populating device_name/device_model on both):
+        // definition_of ignores identity hints, so neither capture reopens.
+        let mut meta_edit = fader_edit.clone();
+        if let SourceKind::Camera(cam) = &mut meta_edit
+            .sources
+            .iter_mut()
+            .find(|s| s.id == "cam")
+            .unwrap()
+            .kind
+        {
+            cam.device_name = Some("Elgato 4K S".into());
+            cam.device_model = Some("UVC-1".into());
+        }
+        if let SourceKind::Microphone(mic) = &mut meta_edit
+            .sources
+            .iter_mut()
+            .find(|s| s.id == "mic")
+            .unwrap()
+            .kind
+        {
+            mic.device_name = Some("Shure MV7".into());
+            mic.device_model = Some("UAC-1".into());
+        }
+        let before_gen = engine.reconcile_gen();
+        engine.update(&meta_edit, 2).unwrap();
+        assert!(engine.wait_sources(
+            &["cam".into(), "mic".into()],
+            before_gen + 1,
+            Duration::from_secs(5),
+        ));
+        assert_eq!(cam_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(mic_opens.load(Ordering::SeqCst), 1);
+
+        // 3. Actually changing cam's device selector DOES reopen cam (only).
+        let mut device_edit = meta_edit.clone();
+        if let SourceKind::Camera(cam) = &mut device_edit
+            .sources
+            .iter_mut()
+            .find(|s| s.id == "cam")
+            .unwrap()
+            .kind
+        {
+            cam.device = "cam-2".into();
+        }
+        engine.update(&device_edit, 3).unwrap();
+        wait_for(
+            &|| cam_opens.load(Ordering::SeqCst) == 2,
+            "camera reopened after device change",
+        );
+        assert_eq!(mic_opens.load(Ordering::SeqCst), 1);
+
+        engine.stop();
+    }
+
+    /// An active late-audio loss must override the bad-samples warning, and
+    /// bad_samples must clear automatically after BAD_SAMPLES_HOLD (60 s)
+    /// without further bad samples.
+    #[test]
+    fn bad_samples_warning_yields_to_late_audio_and_clears_after_hold() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "mic"
+kind = "microphone"
+device = "mic-1"
+[[scenes]]
+id = "main"
+items = []
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+audio = ["mic"]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        let offset = Arc::new(AtomicI64::new(0));
+        let sink_slot: Arc<Mutex<Option<crate::AudioSink>>> = Arc::default();
+        let events: Arc<Mutex<Vec<SourceStatus>>> = Arc::default();
+
+        let platform = inert::Inert {
+            microphones: Some(vec![crate::DeviceIdentity {
+                id: "mic-1".into(),
+                name: "Mic".into(),
+                model: "UAC".into(),
+            }]),
+            microphone: Some(Arc::new({
+                let sink_slot = sink_slot.clone();
+                move |_device, sink| {
+                    *sink_slot.lock() = Some(sink);
+                    Ok(2)
+                }
+            })),
+            clock_offset_ns: offset.clone(),
+            ..inert::Inert::default()
+        };
+
+        let on_event: OnEngineEvent = Arc::new({
+            let events = events.clone();
+            move |event| {
+                if let EngineEvent::Source(status) = event {
+                    events.lock().push(status);
+                }
+            }
+        });
+
+        let engine = Engine::start(&platform, &setup, None, Some(on_event)).unwrap();
+        let wait_for = |pred: &dyn Fn() -> bool, what: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let warning_of = || {
+            engine
+                .sources()
+                .into_iter()
+                .find(|s| s.source == "mic")
+                .and_then(|s| s.warning)
+        };
+
+        wait_for(&|| sink_slot.lock().is_some(), "mic opened");
+
+        // 1. One invalid sample raises the bad-samples warning.
+        {
+            let guard = sink_slot.lock();
+            let sink = guard.as_ref().unwrap();
+            (sink.samples)(&[f32::NAN, 0.0], platform.now());
+        }
+        let bad_msg =
+            "invalid or clipped audio samples (above +24 dBFS) were replaced with silence";
+        wait_for(
+            &|| warning_of().as_deref() == Some(bad_msg),
+            "bad-samples warning raised",
+        );
+
+        // 2. A later active late-audio loss must win over bad_samples.
+        {
+            let state = engine.inner.state.read();
+            let audio = state.sources["mic"].audio.as_ref().unwrap();
+            audio.late.store(250, Ordering::Relaxed);
+        }
+        wait_for(
+            &|| {
+                events.lock().iter().any(|e| {
+                    e.source == "mic"
+                        && e.warning
+                            .as_deref()
+                            .is_some_and(|w| w.contains("250 ms late"))
+                })
+            },
+            "late-audio warning overrides bad_samples",
+        );
+        assert!(
+            warning_of()
+                .as_deref()
+                .unwrap_or_default()
+                .contains("250 ms late")
+        );
+
+        // 3. Once late audio recovers while still within 60 s, bad_samples shows again.
+        {
+            let state = engine.inner.state.read();
+            let audio = state.sources["mic"].audio.as_ref().unwrap();
+            audio.late.store(0, Ordering::Relaxed);
+        }
+        wait_for(
+            &|| warning_of().as_deref() == Some(bad_msg),
+            "bad_samples resumes after late clears",
+        );
+
+        // 4. After 60 s without further bad samples, the warning clears on its own.
+        offset.fetch_add(61_000_000_000, Ordering::SeqCst);
+        wait_for(&|| warning_of().is_none(), "bad_samples cleared after 60 s");
+        wait_for(
+            &|| {
+                events
+                    .lock()
+                    .last()
+                    .is_some_and(|e| e.source == "mic" && e.warning.is_none())
+            },
+            "clear event emitted",
+        );
+
+        // 5. Clean audio keeps it clear; a fresh bad sample raises it again.
+        {
+            let guard = sink_slot.lock();
+            let sink = guard.as_ref().unwrap();
+            (sink.samples)(&[0.1, -0.1], platform.now());
+        }
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(warning_of(), None);
+
+        {
+            let guard = sink_slot.lock();
+            let sink = guard.as_ref().unwrap();
+            (sink.samples)(&[32.0, 0.0], platform.now());
+        }
+        wait_for(
+            &|| warning_of().as_deref() == Some(bad_msg),
+            "bad_samples re-raised on fresh clipped sample",
+        );
+
+        engine.stop();
     }
 }

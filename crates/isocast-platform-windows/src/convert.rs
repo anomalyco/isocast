@@ -230,6 +230,7 @@ impl Converter {
 
     pub(crate) fn create_texture(&self) -> Result<ID3D11Texture2D> {
         self.idle()?;
+        crate::frames::check_d3d11_texture_size(self.device.raw(), self.width, self.height)?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: self.width,
             Height: self.height,
@@ -442,6 +443,7 @@ impl Converter {
     }
 
     fn staging(&self, mut desc: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
+        crate::frames::check_d3d11_texture_size(self.device.raw(), desc.Width, desc.Height)?;
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;

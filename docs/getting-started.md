@@ -171,7 +171,11 @@ isocast stream start                      # and `isocast stream stop`
 isocast stream status
 ```
 
-The app's **Go live** button does the same. See [streaming.md](streaming.md)
+`isocast template apply stream-starter` makes the scenes for a stream first:
+starting, live, camera, break and ending, with Twitch chat if you want it
+([streaming.md](streaming.md#a-stream-setup-in-one-call)).
+
+The app's **Go live** button starts the stream too. See [streaming.md](streaming.md)
 for services, bitrates and how it behaves on a bad connection.
 
 ## Studio mode, scenes and sources
@@ -184,15 +188,14 @@ position, fit, crop, blending, filters and settings.
 
 ## Agents
 
-Every command takes `--json`. For an agent over MCP:
+Connect an AI agent with one command:
 
 ```sh
-claude mcp add isocast -- isocast mcp
+isocast mcp install opencode    # or claude, cursor, codex
 ```
 
-The tools (`get_setup`, `plan_change`, `apply_change`, `start_recording`,
-`live_frame`, `start_stream`, …) are the same methods the app uses. See
-[mcp-tools.md](mcp-tools.md) for all of them.
+Then ask it for what you want. See [Let an AI agent run Isocast](agents.md).
+Every command also takes `--json`, for scripts.
 
 ## Going further
 

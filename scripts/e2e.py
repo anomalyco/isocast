@@ -68,6 +68,9 @@ Windows browser source: --only win_browser records a local page through
 isocast-browser.exe (WebView2) next to the daemon, strictly (zero writer
 drops); --windows-profile picks the canvas (1080p30 for a GPU machine, 270p30
 or 180p30 for hosted WARP runners).
+
+Chat: --only chat runs the chat source's page against a stand-in for Twitch's
+server on 127.0.0.1. It never connects to Twitch.
 """
 
 import argparse
@@ -96,6 +99,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import wave
@@ -110,12 +114,15 @@ REPO = Path(__file__).resolve().parent.parent
 # one scenario per line, so concurrent PRs don't conflict
 SCENARIOS = (
     "setup",
+    "history_live",
     "record",
     "video_recovery",
     "iso",
     "split",
     "scenes",
+    "scene_sound",
     "stream",
+    "vod_audio",
     "webrtc",
     "nle",
     "data",
@@ -182,7 +189,7 @@ elif sys.platform.startswith("linux"):
     )
 
 if sys.platform in ("darwin", "linux", "win32"):
-    SCENARIOS += ("browser_audio_gap",)
+    SCENARIOS += ("browser_audio_gap", "chat")
 
 OWN_CAPACITY = {"win32": {"win_preview_recording"}}
 
@@ -1193,6 +1200,243 @@ def scenario_setup(e, cfg, evidence):
             errors.append(err.error)
     require(e.rpc("get")["setup"]["canvas"]["width"] == cfg["canvas"]["width"], "invalid apply changed state")
     evidence["field_errors"] = errors
+    check_history(e, cfg, evidence)
+
+
+def check_history(e, cfg, evidence):
+    """Exercise the real writer, apply path, shutdown and startup together."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def versions():
+        return e.rpc("history_list")["versions"]
+
+    def patch(value, **params):
+        return e.rpc("apply", {"revision": e.rpc("get")["revision"], "patch": value, **params})
+
+    def refused(method, params, field):
+        before = e.rpc("get")["revision"]
+        try:
+            e.rpc(method, params)
+            raise Failure(f"{method} should have refused {field}")
+        except RpcError as err:
+            require(field in str(err), f"{field} missing from {err}")
+        require(e.rpc("get")["revision"] == before, f"refused {method} changed the setup")
+
+    first, = versions()
+    at = first["id"]
+    watch = Watch(e, ["setup_changed"])
+    checkpoint = e.rpc("history_checkpoint", {"name": "Before edits"})["version"]
+    root = e.root / "setup" / "history"
+    require(len(list((root / "objects").iterdir())) == 1, "identical setup stored twice")
+    moved = patch({"scenes": [{"id": "main", "items": [{"source": "bars", "rect": {"x": 6}}]}]},
+                  by="setup-test", message="Align picture")
+    changes = e.rpc("history_diff", {"from": at, "to": moved["version"]})["changes"]
+    require(changes == [{"path": "scenes[main].items[bars].rect.x", "before": 0, "after": 6}], changes)
+    require(versions()[0]["by"] == "setup-test" and versions()[0]["origin"] == "local", "lost attribution")
+    refused("history_undo", {"expected": checkpoint}, "setup-test")
+    refused("history_restore", {"version": at, "expected": checkpoint}, "rect.x")
+    refused("history_restore", {"version": at, "revision": 0}, "revision")
+    refused("history_restore", {"version": at, "only": {}}, "only")
+    patch({"name": "Second edit"})
+    e.rpc("history_undo")
+    require(e.rpc("get")["setup"]["name"] == cfg["name"], "first undo missed the name")
+    e.rpc("history_undo", {"steps": 1})
+    require(not e.rpc("history_diff", {"from": at})["changes"], "second undo bounced forward")
+    refused("history_undo", {}, "no earlier")
+    refused("apply", {"revision": e.rpc("get")["revision"], "patch": {}, "by": "x" * 81}, "by")
+    refused("apply", {"revision": e.rpc("get")["revision"], "patch": {}, "message": "x" * 501}, "message")
+
+    removed = copy.deepcopy(cfg)
+    removed["sources"] = [s for s in cfg["sources"] if s["id"] != "bars"]
+    removed["recording"]["iso"]["sources"] = ["bars2"]
+    removed["scenes"][0]["items"][0]["source"] = "bars2"
+    e.apply(removed)
+    refused("history_restore", {"version": checkpoint, "only": {"scenes": ["main"]}}, "bars")
+    restore = {"version": at, "only": {"sources": ["bars"]}}
+    preview = e.rpc("history_restore", dict(restore, dry_run=True))
+    require(not preview["applied"] and preview["version"] is None and
+            len(e.rpc("get")["setup"]["sources"]) == 2, "dry run mutated setup")
+    saved = e.rpc("history_restore", restore)
+    require(saved["applied"] and saved["changes"] == preview["changes"], "restore disagrees with preview")
+    require(versions()[0]["restored_from"] == at and len(e.rpc("get")["setup"]["sources"]) == 3,
+            "deleted source was not restored")
+    e.rpc("history_restore", {"version": at})
+    require(not e.rpc("history_diff", {"from": at})["changes"], "whole restore lost a field")
+
+    e.rpc("hotkeys_set", {"bindings": {"go": {"keys": "f17", "action": "scene.switch", "args": {"scene": "main"}}}})
+    require("go" in e.rpc("get")["setup"]["hotkeys"], "binding not applied")
+    e.rpc("history_undo")
+    require(not e.rpc("get")["setup"].get("hotkeys") and not e.rpc("history_diff", {"from": at})["changes"],
+            "undo did not restore the initial empty bindings")
+
+    count = len(versions())
+    for gain in range(1, 7):
+        step = patch({"sources": [{"id": "tone", "audio": {"gain_db": gain}}]}, live=True)
+        require(not step.get("version"), "live step published a version")
+    until(lambda: len(versions()) > count, description="settled gesture")
+    require(len(versions()) == count + 1 and versions()[0]["revision"] == step["revision"],
+            "gesture needs one version at the last revision")
+    require("gain 0 → 6 dB" in versions()[0]["summary"][0], "missing effective gain change")
+    settled = versions()[0]["id"]
+    until(lambda: any(event.get("version") == settled for event in watch.events),
+          description="gesture version event")
+    require([event["version"] for event in watch.events if event.get("version")] ==
+            [v["id"] for v in reversed(versions()[:-1])], "missing or duplicate version event")
+    watch.close()
+
+    # A storage outage leaves the setup live, but an undo must never jump
+    # over the edits that have not reached disk.
+    warnings = Watch(e, ["warning"])
+    last = versions()[0]["id"]
+    (root / "objects").rename(root / "held")
+    try:
+        for name in ("Missing from history", "Another edit"):
+            result = patch({"name": name})
+            error = e.rpc("status")["setup_file"]["history_error"]
+            require(str(root) in error and error in result["notes"] and not result.get("version"), result)
+        until(lambda: any("history" in event["message"].lower() for event in warnings.events),
+              description="nonfatal history warning")
+        require(e.rpc("get")["setup"]["name"] == "Another edit", "history failure blocked apply")
+        require(any(error in c["detail"] for c in e.rpc("doctor", {})["checks"]), "doctor missed write failure")
+        refused("history_undo", {}, "unsaved")
+        refused("history_restore", {"version": at, "expected": last}, "unsaved")
+    finally:
+        (root / "held").rename(root / "objects")
+        warnings.close()
+    until(lambda: not e.rpc("status")["setup_file"].get("history_error"), description="history retry")
+    e.rpc("history_undo")
+    require(e.rpc("get")["setup"]["name"] == "Missing from history", "undo skipped the intermediate edit")
+    e.rpc("history_undo")
+    require(not e.rpc("history_diff", {"from": last})["changes"], "undo skipped the last good version")
+
+    def concurrent(i):
+        for _ in range(20):
+            try:
+                return patch({"name": f"Concurrent {i}"})["revision"]
+            except RpcError as error:
+                if error.error["code"] != -32001:
+                    raise
+        raise Failure("could not apply after concurrent edit")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        revisions = sorted(pool.map(concurrent, range(8)), reverse=True)
+    require([v["revision"] for v in versions()[:8]] == revisions, "lost or reordered concurrent edits")
+    page = e.rpc("history_list", {"limit": 2, "before": versions()[0]["id"], "collection": first["collection"]})
+    require(page["more"] and page["versions"] == versions()[1:3], "incorrect page boundary")
+
+    secrets = ["fakeURLUser", "fakeURLPass", "fakeOverlayID", "fakeQueryToken", "fakeNoteKey", "fakeFragment"]
+    url = f"https://{secrets[0]}:{secrets[1]}@overlay.invalid/{secrets[2]}?token={secrets[3]}#{secrets[5]}"
+    private = patch({"sources": [{"id": "web", "kind": "browser", "url": url}]},
+                    message=f"stream_key={secrets[4]}", by=e.env["ISOCAST_STREAM_KEY"])["version"]
+    require(versions()[0]["by"] == "[redacted]", "known credential persisted as an author")
+    diff = e.rpc("history_diff", {"from": at})
+    e.rpc("history_checkpoint", {"name": "Private source", "note": f"Bearer {secrets[4]}"})
+    e.stop()
+    log = root / "versions.jsonl"
+    for path in root.rglob("*"):
+        if not WINDOWS:
+            require(path.stat().st_mode & 0o077 == 0, f"history permissions: {path.name}")
+        if path.is_file():
+            contents = path.read_bytes()
+            require(all(s.encode() not in contents and s not in str(diff) for s in secrets),
+                    f"private field in {path.name} or diff")
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    # Damage only this isolated scenario's history, never the live setup.
+    (root / "objects" / rows[2]["object"]).unlink()
+    with log.open("ab") as out:
+        out.write(b'{"torn":')
+    e.start()
+    require(len(versions()) == len(rows), "torn line created a spurious version or lost history")
+    refused("history_diff", {"from": moved["version"]}, "unavailable")
+    patch({"name": "After recovery"})
+    e.rpc("history_restore", {"version": private})
+    require(next(s for s in e.rpc("get")["setup"]["sources"] if s["id"] == "web")["url"] == url,
+            "restore overwrote an unchanged private URL")
+    e.stop()
+    require(len([json.loads(line) for line in log.read_text().splitlines()]) == len(rows) + 2,
+            "log failed to recover after a torn line")
+    # A hand edit while the daemon was down becomes one undoable version.
+    collection = root.parent / "collections" / f"{first['collection']}.toml"
+    original = collection.read_text()
+    edited = re.sub(r'^name = .*$', 'name = "Manual edit"', original, count=1, flags=re.MULTILINE)
+    require(edited != original, "expected a collection name to edit")
+    collection.write_text(edited)
+    e.start()
+    require(len(versions()) == len(rows) + 3 and e.rpc("get")["setup"]["name"] == "Manual edit",
+            "startup missed the hand edit")
+    e.rpc("history_undo")
+    require(not e.rpc("history_diff", {"from": private})["changes"], "could not undo the hand edit")
+    patch({"sources": [{"id": "web", "remove": True}]})
+    refused("history_restore", {"version": private}, "private data")
+    e.rpc("library_create", {"kind": "collection", "id": "alternate", "name": "Alternate", "switch": True})
+    refused("history_restore", {"version": at}, first["collection"])
+    require(versions()[0]["collection"] == "alternate", "no switch version")
+    evidence["history"] = {"versions": len(versions()), "concurrent": len(revisions), "gesture_steps": 6}
+
+    # An unusable path at startup is recoverable without restarting.
+    e.stop()
+    root.rename(root.with_name("backup"))
+    root.write_text("not a directory")
+    e.start()
+    refused("history_list", {}, "must be a directory")
+    refused("history_undo", {}, "must be a directory")
+    require(patch({"name": "Waiting to save"})["notes"], "missing startup failure note")
+    root.unlink()
+    until(lambda: not e.rpc("status")["setup_file"].get("history_error"), description="startup history recovery")
+    require(root.is_dir() and versions()[0]["revision"] == e.rpc("get")["revision"], "startup edits not retried")
+
+
+def scenario_history_live(e, cfg, evidence):
+    """Live mutes and on-air scenes survive history and ordinary edits."""
+    cfg["sources"][2]["name"] = "Mic"
+    cfg["vertical"] = {"width": 360, "height": 640, "follow_main": False}
+    initial = e.apply(cfg)["version"]
+    guest = dict(cfg["scenes"][0], id="guest", name="Guest")
+    look = e.apply(dict(cfg, scenes=cfg["scenes"] + [guest]))["version"]
+    e.rpc("start", {})
+    try:
+        for canvas in ("vertical", "main"):
+            e.rpc("switch_scene", {"scene": "guest", "canvas": canvas})
+            revision = e.rpc("get")["revision"]
+            for method, params in (("apply", {"setup": cfg, "revision": revision}),
+                                   ("history_undo", {"expected": look}),
+                                   ("history_restore", {"version": initial, "dry_run": True}),
+                                   ("history_restore", {"version": initial})):
+                try:
+                    e.rpc(method, params)
+                    raise Failure(f"{method} removed the scene on {canvas}")
+                except RpcError as err:
+                    require(all(s in str(err) for s in ("guest", canvas, "switch to another scene first")), str(err))
+            require(e.rpc("get")["revision"] == revision, "refused scene removal changed setup")
+            e.rpc("switch_scene", {"scene": "main", "canvas": canvas})
+
+        mute = e.rpc("apply", {"revision": revision, "by": "operator",
+                               "patch": {"sources": [{"id": "tone", "audio": {"muted": True}}]}})["version"]
+        undo = e.rpc("history_undo", {"expected": mute})
+        require(not undo["changes"] and "Mic stays muted" in undo["notes"], undo)
+        head = e.rpc("history_list")["versions"][0]
+        require(head["id"] == undo["version"] and "Mic stays muted" in head["summary"], head)
+        preview = e.rpc("history_restore", {"version": initial, "dry_run": True})
+        restored = e.rpc("history_restore", {"version": initial, "expected": head["id"]})
+        require(preview["changes"] == restored["changes"] and restored["applied"], restored)
+        for reply in (preview, restored):
+            require("Mic stays muted" in reply["notes"], reply)
+        require("Mic stays muted" in e.rpc("history_list")["versions"][0]["summary"], "missing restore summary")
+        require(e.rpc("get")["setup"]["sources"][2]["audio"]["muted"], "restored an open mic")
+    finally:
+        e.rpc("stop")
+
+    e.rpc("history_restore", {"version": look})
+    require(not e.rpc("get")["setup"]["sources"][2].get("audio", {}).get("muted"), "idle restore kept mute")
+    e.rpc("switch_scene", {"scene": "guest"})
+    watch = Watch(e, ["scene_changed"])
+    try:
+        result = e.rpc("history_restore", {"version": initial})
+        require(any("guest" in n and "main" in n for n in result["notes"]), result)
+        until(lambda: any(x["scene"] == "main" for x in watch.events), description="idle scene fallback")
+        evidence["fallback"] = result["notes"]
+    finally:
+        watch.close()
 
 
 def scenario_record(e, cfg, evidence):
@@ -1328,6 +1572,43 @@ def scenario_scenes(e, cfg, evidence):
         require(any(s["scene"] == switch["scene"] and abs(s["time_seconds"] - t) < 0.001
                     for s in manifest["scenes"]), "scene change absent from manifest")
     evidence["switches"] = switches
+
+
+def scenario_scene_sound(e, cfg, evidence):
+    """A sound file with no picture, placed in one scene without a position,
+    is heard while that scene is on air, from its start each time, and never
+    otherwise. One in no scene plays throughout."""
+    width, height = (cfg["canvas"][k] for k in ("width", "height"))
+    for name, hz in (("scene", 440), ("always", 880)):
+        ffmpeg("-y", "-f", "lavfi", "-i", f"sine=frequency={hz}:sample_rate={RATE}:duration=0.7", "-ac", "2",
+               e.root / f"{name}.wav")
+    cfg["sources"] = [{"id": "black", "kind": "color", "color": "#000000", "width": width, "height": height}] + [
+        {"id": name, "kind": "media", "files": [str(e.root / f"{name}.wav")], "loop": True}
+        for name in ("scene", "always")]
+    picture = {"source": "black", "rect": {"x": 0, "y": 0, "width": width, "height": height}}
+    cfg["scenes"] = [{"id": "quiet", "name": "quiet", "items": [picture]},
+                     {"id": "music", "name": "music", "items": [picture, {"source": "scene"}]}]
+    cfg["recording"]["iso"] = {"sources": [], "audio": []}
+    cfg["recording"]["program"]["audio"] = ["scene", "always"]
+    e.apply(cfg)
+    start = e.rpc("start", {})
+    for scene in ("music", "quiet", "music"):
+        time.sleep(2)
+        e.rpc("switch_scene", {"scene": scene, "transition": {"kind": "cut"}})
+    time.sleep(2)
+    e.rpc("stop")
+    path = Path(start["manifest"])
+    manifest = read_json(path)
+    movie = path.parent / manifest["files"][0]["path"]
+    cuts = [s["time_seconds"] for s in manifest["scenes"]][-3:]
+    heard = {}
+    for name, at in (("before", cuts[0] - 1.2), ("on air", cuts[0] + 0.5), ("off air", cuts[1] + 0.7),
+                     ("on air again", cuts[2] + 0.5)):
+        scene, always = tone_amplitudes(movie, 0, start=at, seconds=1).values()
+        heard[name] = [round(scene, 4), round(always, 4)]
+        require(always > 0.02, f"{name}: the sound in no scene isn't heard: {heard}")
+        require((scene > 0.02) == name.startswith("on air"), f"{name}: the scene's sound is wrong: {heard}")
+    evidence["heard"] = heard
 
 
 def check_constrained_baseline_file(path, label):
@@ -1752,6 +2033,85 @@ def scenario_stream(e, cfg, evidence):
             f"keyframe interval is not two seconds: {keyframes}")
     ffmpeg("-xerror", "-i", output, "-f", "null", "-")
     evidence.update(kbps=rates, keyframes=keyframes, stream=final)
+
+
+def scenario_vod_audio(e, cfg, evidence):
+    """Receive both AAC streams over one loopback connection, including after a reconnect."""
+    if not evidence["capabilities"]["h264"] and not LINUX:
+        raise Skip("no H.264 stream encoder")
+    version = re.search(rb"libavformat\s+(\d+)", ffmpeg("-version").stdout)
+    if version and int(version[1]) < 62:
+        raise Skip("needs an FFmpeg 8+ Enhanced RTMP audio demuxer")
+    cfg = setup(e.root, "h264", width=640, height=360, fps=30)
+    cfg["sources"][-1]["frequency"] = 440
+    cfg["sources"].append({"id": "music", "kind": "tone", "frequency": 980})
+    cfg["recording"]["program"]["audio"].append("music")
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        server = f"rtmp://127.0.0.1:{reservation.getsockname()[1]}/live"
+    cfg["stream"] = {"service": "twitch", "server": server, "video_bitrate_kbps": 1200,
+                     "audio_bitrate_kbps": 160, "reconnect": {"delay_seconds": 2}}
+    e.apply(cfg)
+    e.rpc("engine", {"running": True})
+    watch = Watch(e, ["warning"])
+    try:
+        for phase in ("original", "interrupt", "reconnected"):
+            output = e.root / f"{phase}.mka"
+            with open(e.root / f"{phase}.log", "wb") as log:
+                listener = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "warning", "-listen", "1",
+                                             "-i", server + "/e2e", "-map", "0:a", "-c", "copy", str(output)],
+                                            stdout=log, stderr=log)
+                try:
+                    time.sleep(0.5)
+                    require(listener.poll() is None, f"{phase}: RTMP listener failed to start")
+                    if phase == "original":
+                        status = e.rpc("stream_start")
+                        require(not status.get("vod_track") and not status.get("vod_warning"), status)
+                        cfg["sources"][-1]["audio"] = {"leave_out_of_vod": True}
+                        notes = e.apply(cfg).get("notes", [])
+                        require(any("next stream start" in note for note in notes), notes)
+                        until(lambda: any("IS going into the VOD" in w["message"] for w in watch.of("warning")),
+                              5, "archive warning event")
+                        status = e.rpc("status")["stream"]
+                        require("IS going into the VOD" in status.get("vod_warning", ""), status)
+                        time.sleep(2)
+                    elif phase == "interrupt":
+                        status = e.rpc("stream_start")
+                        require(status.get("vod_track"), status)
+                        until(lambda: e.rpc("status")["stream"]["frames_sent"] > 10, 10, "live stream")
+                        # Closing the listener forces a new RTMP session and fresh AAC headers.
+                        continue
+                    else:
+                        until(lambda: e.rpc("status")["stream"]["reconnects"] >= 1, 15, "RTMP reconnect")
+                        time.sleep(3.5)
+                        status = e.rpc("status")["stream"]
+                        require(status.get("vod_track") and status["target_audio_kbps"] == 320, status)
+                        cfg["sources"][-1]["audio"]["leave_out_of_vod"] = False
+                        e.apply(cfg)
+                        time.sleep(3.5)
+                    e.rpc("stream_stop")
+                    listener.wait(timeout=10)
+                finally:
+                    if listener.poll() is None:
+                        listener.kill()
+                        listener.wait(timeout=5)
+            packets = json.loads(command(["ffprobe", "-v", "error", "-show_packets", "-of", "json",
+                                          output]).stdout)["packets"]
+            pts = {}
+            for packet in packets:
+                pts.setdefault(packet["stream_index"], []).append(float(packet["pts_time"]))
+            if phase == "original":
+                require(len(pts) == 1, "first live edit changed a single-track connection")
+                continue
+            require(len(pts) == 2 and pts[0] == pts[1] and len(pts[0]) > 200, "unpaired archive timestamps")
+            voice, music = 440, 980
+            live, vod = [tone_amplitudes(output, i, (voice, music), start=0.5) for i in range(2)]
+            restored = tone_amplitudes(output, 1, (voice, music), start=pts[1][-1] - 2.25)
+            evidence.update(packets=len(pts[0]), live=live, vod=vod, restored=restored)
+            require(min(*live.values(), vod[voice], *restored.values()) > 0.01, evidence)
+            require(vod[music] < live[music] * 0.01, evidence)
+    finally:
+        watch.close()
 
 
 def scenario_vertical(e, cfg, evidence):
@@ -7701,6 +8061,201 @@ v.play();
         e.rpc("refresh_browser", {"source": "web"})
         pulse_take("media_av_sync")
 
+
+class FakeTwitch:
+    """Enough of Twitch's chat server (a WebSocket, and its IRC inside) on
+    127.0.0.1 for the engine's chat page to join #someone and be talked to."""
+
+    def __init__(self):
+        self.links, self.lock, self.sent, self.refuse = [], threading.Lock(), 0, False
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.address = f"ws://127.0.0.1:{self.server.getsockname()[1]}"
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def close(self):
+        self.server.close()
+        self.drop()
+
+    def _accept(self):
+        while True:
+            try:
+                link, _ = self.server.accept()
+            except OSError:
+                return
+            if self.refuse:
+                link.close()
+            else:
+                threading.Thread(target=self._serve, args=(link,), daemon=True).start()
+
+    def _serve(self, link):
+        try:
+            reader = link.makefile("rb")
+            headers = {}
+            for line in iter(reader.readline, b"\r\n"):
+                if not line:
+                    return
+                name, _, value = line.partition(b":")
+                headers[name.strip().lower()] = value.strip()
+            key = hashlib.sha1(headers[b"sec-websocket-key"] + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+            link.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                         b"Sec-WebSocket-Accept: " + base64.b64encode(key.digest()) + b"\r\n\r\n")
+            while True:
+                head = reader.read(2)
+                if len(head) < 2 or head[0] & 15 == 8:
+                    return
+                size = head[1] & 127
+                if size == 126:
+                    size = struct.unpack(">H", reader.read(2))[0]
+                mask = reader.read(4)
+                text = bytes(c ^ mask[i % 4] for i, c in enumerate(reader.read(size))).decode()
+                for line in text.split("\r\n"):
+                    if line.startswith("NICK "):
+                        self._send(link, f":tmi.twitch.tv 001 {line[5:]} :Welcome, GLHF!")
+                    elif line == "JOIN #someone":
+                        with self.lock:
+                            self.links.append(link)
+                        self._send(link, "@room-id=1 :tmi.twitch.tv ROOMSTATE #someone")
+        except (OSError, KeyError, struct.error):
+            pass
+        finally:
+            with self.lock:
+                if link in self.links:
+                    self.links.remove(link)
+            link.close()
+
+    @staticmethod
+    def _send(link, line):
+        data = (line + "\r\n").encode()
+        size = bytes([len(data)]) if len(data) < 126 else b"\x7e" + struct.pack(">H", len(data))
+        link.sendall(b"\x81" + size + data)
+
+    def raw(self, line):
+        with self.lock:
+            links = list(self.links)
+        require(links, "nobody is in the chat")
+        for link in links:
+            self._send(link, line)
+
+    def say(self, login, color, text):
+        self.sent += 1
+        self.raw(f"@id=m{self.sent};user-id=u-{login};display-name={login};color={color};emotes= "
+                 f":{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #someone :{text}")
+        return f"m{self.sent}"
+
+    def drop(self):
+        with self.lock:
+            links = list(self.links)
+        for link in links:
+            with contextlib.suppress(OSError):
+                link.shutdown(socket.SHUT_RDWR)
+
+
+def scenario_chat(e, cfg, evidence):
+    """A chat source reading a stand-in for Twitch's server: people's names
+    show in their colours; markup in a message is shown, never run; a deleted
+    message, a timed-out person and a cleared chat disappear while others
+    stay; a still chat takes no pictures; a lost connection is a warning, and
+    after it the old messages are gone and new ones show; a channel that
+    doesn't exist fails by name without ever being reported as running."""
+    helper = {"win32": "isocast-browser.exe", "linux": "isocast-browser"}.get(sys.platform)
+    if helper and not (e.binary.parent / helper).is_file():
+        raise Skip(f"no {helper} next to the daemon (cargo build --release -p isocast-browser)")
+    # Each name's colour, bright enough to be drawn as given.
+    colors = {"ann": (255, 96, 96), "bob": (0, 255, 255), "cat": (255, 255, 0), "dan": (255, 128, 255)}
+    code = {name: "#%02x%02x%02x" % rgb for name, rgb in colors.items()}
+    twitch = FakeTwitch()
+    try:
+        e.stop()
+        e.env["ISOCAST_TEST_TWITCH_CHAT"] = twitch.address
+        e.start()
+        # In the corner, at its own size, over a colour that shows wherever
+        # the chat paints nothing.
+        w, h = min(400, cfg["canvas"]["width"]), min(400, cfg["canvas"]["height"])
+        under = (32, 32, 64)
+        cfg["sources"] = [{"id": "under", "kind": "color", "color": "#%02x%02x%02x" % under},
+                          {"id": "chat", "kind": "chat", "channel": "Someone", "width": w, "height": h,
+                           "text_size": h // 16}]
+        corner = {"x": 0, "y": 0, "width": w, "height": h}
+        cfg["scenes"][0]["items"] = [item("under", (0, 0, 1, 1), (cfg["canvas"]["width"], cfg["canvas"]["height"])),
+                                     {"source": "chat", "fit": "stretch", "rect": corner}]
+        cfg["recording"]["program"]["audio"] = []
+        cfg["recording"]["iso"].update(enabled=False, sources=[], audio=[])
+        e.apply(cfg)
+        e.rpc("engine", {"running": True}, timeout=60)
+
+        def source():
+            sources = (e.rpc("status").get("engine") or {}).get("sources") or []
+            return next((s for s in sources if s["source"] == "chat"), {})
+
+        def shown():
+            """Who has a name in the picture, and how much of it is painted."""
+            try:
+                png = base64.b64decode(e.rpc("snapshot", {"scene": cfg["scenes"][0]["id"]})["png_base64"])
+            except RpcError:
+                return None
+            (e.root / "chat.png").write_bytes(png)
+            pixels = ffmpeg("-i", e.root / "chat.png", "-vf", f"crop={w}:{h}:0:0", "-pix_fmt", "rgb24",
+                            "-f", "rawvideo", "-").stdout
+            counts = {}
+            for at in range(0, len(pixels), 3):
+                rgb = pixels[at:at + 3]
+                counts[rgb] = counts.get(rgb, 0) + 1
+
+            def near(color):
+                return sum(n for rgb, n in counts.items() if all(abs(a - b) < 16 for a, b in zip(rgb, color)))
+            return {name for name, color in colors.items() if near(color) > 5}, 1 - near(under) / (w * h)
+
+        def until_shown(names, what, seconds=15):
+            started = time.monotonic()
+            until(lambda: (shown() or (None,))[0] == names, seconds, what, interval=0.1)
+            return round(time.monotonic() - started, 2)
+
+        # A busy machine can miss the page's first try (4.5 s); the next one joins.
+        until(lambda: source().get("state") == "running" and not source().get("warning"), 60, "the chat joining",
+              interval=0.1)
+        deleted = twitch.say("ann", code["ann"], "<img src=x onerror=\"document.body.style.background='#0f0'\">"
+                             "<script>document.body.style.background='#0f0'</script>")
+        twitch.say("bob", code["bob"], "one")
+        twitch.say("cat", code["cat"], "stays")
+        until_shown({"ann", "bob", "cat"}, "three people's messages")
+        painted = shown()[1]
+        require(painted < 0.5, f"{painted:.0%} of the chat is painted: markup in a message ran")
+        evidence["painted"] = round(painted, 3)
+
+        until(lambda: source().get("received_fps") == 0, 15, "a still chat taking no pictures", interval=0.2)
+        twitch.raw(f"@login=ann;target-msg-id={deleted} :tmi.twitch.tv CLEARMSG #someone :x")
+        evidence["message_deleted_s"] = until_shown({"bob", "cat"}, "a deleted message disappearing")
+        twitch.raw("@ban-duration=60;target-user-id=u-bob :tmi.twitch.tv CLEARCHAT #someone :bob")
+        evidence["person_removed_s"] = until_shown({"cat"}, "a timed-out person's messages disappearing")
+
+        twitch.refuse = True
+        twitch.drop()
+        until(lambda: source().get("warning"), 15, "a warning that the chat can't be reached", interval=0.1)
+        require(source()["state"] == "running", f"a lost connection stopped the source: {source()}")
+        twitch.refuse = False
+        until(lambda: not source().get("warning"), 60, "the chat joining again", interval=0.1)
+        twitch.say("dan", code["dan"], "back")
+        until_shown({"dan"}, "only messages from after the gap")
+        twitch.raw(":tmi.twitch.tv CLEARCHAT #someone")
+        # Windows needs one faint pixel in the corner to take the empty picture.
+        until(lambda: (shown() or (None, 1))[1] < 0.001, 15, "a cleared chat showing nothing", interval=0.1)
+
+        states = []
+        cfg["sources"][1]["channel"] = "nobody_here"
+        e.apply(cfg)
+
+        def failed():
+            now = source()
+            if not states or states[-1] != now.get("state"):
+                states.append(now.get("state"))
+            return now if now.get("state") == "failed" else None
+        now = until(failed, 60, "a missing channel failing", interval=0.05)
+        # The old channel may still be listed for a moment after the change.
+        evidence["missing_channel"] = {"states": states, "error": now.get("error")}
+        require("nobody_here" in (now.get("error") or ""), f"the error doesn't name the channel: {now}")
+        require("running" not in states[1:], f"a missing channel was reported as running: {states}")
+    finally:
+        twitch.close()
 
 def scenario_linux_browser(e, cfg, evidence):
     """A browser source on Linux (the isocast-browser helper next to the

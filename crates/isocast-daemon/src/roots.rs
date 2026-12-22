@@ -45,6 +45,18 @@ pub(super) struct Runtime {
     saved: Mutex<Option<Saved>>,
 }
 
+#[cfg(test)]
+impl Runtime {
+    /// Pre-populate in-memory state so unit tests calling `Daemon::apply`
+    /// never read or write the user's real `setup.roots.json`.
+    pub(crate) fn seed_for_test(&self, recording_folder: &str) {
+        *self.saved.lock() = Some(Saved {
+            folders: None,
+            recording_folders: vec![recording_folder.to_string()],
+        });
+    }
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {

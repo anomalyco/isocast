@@ -21,7 +21,7 @@ use isocast_protocol::CanvasId;
 use super::queue::{Kind, Media};
 use super::{AudioTrack, Ended, Interleaver, TAP_DEPTH, flv};
 use crate::record::{Engine, Packet, ProgramTap, ProgramTapSource};
-use crate::{AudioEncoder, LiveAudioSpec, LiveVideoSpec, Platform, Time, VideoEncoder};
+use crate::{LiveAudioSpec, LiveVideoSpec, Platform, Time, VideoEncoder};
 
 /// What a shared encoder makes. Outputs share an encoder only when their
 /// specs are equal.
@@ -39,6 +39,11 @@ pub(crate) trait Sink: Send + Sync {
     /// A real output needs continuous media; a warm reservation does not.
     fn keeps_encoding(&self) -> bool {
         true
+    }
+    /// Only Twitch subscriptions that reserved an archive track need
+    /// the extra AAC encoder. It doesn't change video sharing.
+    fn wants_vod(&self) -> bool {
+        false
     }
     /// `frames` program frames never reached the encoder (the tap was
     /// full, or the program missed them).
@@ -365,7 +370,7 @@ impl Drop for Subscription {
 /// Returns why it ended.
 fn encode<P: Platform>(
     video: P::VideoEncoder,
-    mut audio: P::AudioEncoder,
+    audio: P::AudioEncoder,
     tap: ProgramTap<P::Frame>,
     retapped: Receiver<ProgramTap<P::Frame>>,
     program: ProgramTapSource<P>,
@@ -393,13 +398,22 @@ fn encode<P: Platform>(
     let mut encoder_dropped = 0;
     let mut intentional_dropped = 0;
     let mut config: Option<Arc<Vec<u8>>> = None;
-    let mut track = AudioTrack::new(audio.delay());
+    let mut track = AudioTrack::new(audio);
     let mut order = Interleaver::default();
     let mut warm_pts = None;
     let mut video_offset = 0;
     let mut live = false;
     let mut tap = Some(tap);
     let platform = program.platform();
+    let mut add_audio = |samples: &[f32], vod: Option<&[f32]>, pts, order: &mut Interleaver| {
+        track.add(
+            samples,
+            vod.filter(|_| hub.sinks().iter().any(|(_, sink)| sink.wants_vod())),
+            pts,
+            || platform.create_audio_encoder(&spec.audio),
+            order,
+        )
+    };
     let mut encoder = Some(video);
     let mut resume_idr = false;
     let mut retry = None;
@@ -477,8 +491,10 @@ fn encode<P: Platform>(
             // Consume (and release) queued old video leases even if no fresh
             // frames arrive. AAC and the connected RTMP sender keep their clocks.
             match packet {
-                Ok(Packet::Audio { samples, pts, .. }) if live => {
-                    track.add(&samples, pts, &mut audio, &mut order)?;
+                Ok(Packet::Audio {
+                    samples, vod, pts, ..
+                }) if live => {
+                    add_audio(&samples, vod.as_deref(), pts, &mut order)?;
                     let ready = order.release();
                     each(&|s| s.push(&ready));
                 }
@@ -556,8 +572,10 @@ fn encode<P: Platform>(
                 }
                 keyframe_missed = keyframe && video.dropped() > dropped;
             }
-            Ok(Packet::Audio { samples, pts, .. }) => {
-                track.add(&samples, pts, &mut audio, &mut order)?;
+            Ok(Packet::Audio {
+                samples, vod, pts, ..
+            }) => {
+                add_audio(&samples, vod.as_deref(), pts, &mut order)?;
             }
             // Only ISO files get skipped ticks; the program tap never does.
             Ok(Packet::Skipped { .. } | Packet::AudioGap { .. })
@@ -610,6 +628,7 @@ fn encode<P: Platform>(
                     keyframe: frame.keyframe,
                 },
                 data: frame.data,
+                vod: None,
                 config: frame.keyframe.then(|| config.clone()).flatten(),
             });
         }

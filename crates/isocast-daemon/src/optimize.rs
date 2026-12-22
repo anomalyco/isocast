@@ -416,6 +416,8 @@ impl Daemon {
         let summary = optimize::summary(&result, params.goal);
         let applied = if params.apply && !differences.is_empty() {
             Some(self.apply(ApplyParams {
+                message: None,
+                by: None,
                 revision,
                 change: Change::Setup(Box::new(result.clone())),
                 live: false,

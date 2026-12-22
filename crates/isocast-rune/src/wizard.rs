@@ -210,6 +210,8 @@ fn install(s: &mut App, setup: Setup, done: impl FnOnce(&mut App) + 'static) {
         return;
     }
     let params = ApplyParams {
+        message: None,
+        by: Some("app".into()),
         revision: s.wizard.first_revision,
         change: Change::Setup(Box::new(setup)),
         live: false,
@@ -219,6 +221,7 @@ fn install(s: &mut App, setup: Setup, done: impl FnOnce(&mut App) + 'static) {
         "Opening setup…",
         Method::Apply(Box::new(params)),
         move |s, applied: Applied| {
+            s.history.made(applied.version.as_deref(), applied.revision);
             s.wizard.notes.extend(applied.notes);
             s.reload();
             s.refresh_status();

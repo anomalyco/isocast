@@ -266,7 +266,7 @@ mod tests {
             let mut file = zip.by_index(i).unwrap();
             let mut text = String::new();
             file.read_to_string(&mut text).unwrap();
-            files.insert(file.name().to_owned(), text);
+            files.insert(file.name().unwrap().into_owned(), text);
         }
         let pem = std::fs::read(std::env::var_os("ISOCAST_TEST_REPORT_CA").unwrap()).unwrap();
         let root = ureq::tls::Certificate::from_pem(&pem).unwrap();

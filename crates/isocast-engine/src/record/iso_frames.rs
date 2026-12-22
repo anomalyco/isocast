@@ -68,20 +68,23 @@ struct Drawing {
 impl Drawing {
     /// Made for frames of `size`, with what `to_ycbcr` reads its picture
     /// through if there is a conversion.
-    fn new(gpu: &Gpu, to_ycbcr: Option<&ToYCbCr>, size: (u32, u32), epoch: Time) -> Self {
+    fn new(gpu: &Gpu, to_ycbcr: Option<&ToYCbCr>, size: (u32, u32), epoch: Time) -> Result<Self> {
         let renderer = Renderer::new(gpu, wgpu::TextureFormat::Bgra8Unorm);
         let mut filters = Filters::new(gpu, renderer.format(), true);
         filters.set_epoch(epoch);
-        let picture = to_ycbcr.map(|to_ycbcr| {
-            let picture = crate::scene::canvas_texture(gpu, renderer.format(), size);
-            let bound = to_ycbcr.bind(gpu, &picture);
-            (picture, bound)
-        });
-        Drawing {
+        let picture = match to_ycbcr {
+            Some(to_ycbcr) => {
+                let picture = crate::scene::canvas_texture(gpu, renderer.format(), size)?;
+                let bound = to_ycbcr.bind(gpu, &picture);
+                Some((picture, bound))
+            }
+            None => None,
+        };
+        Ok(Drawing {
             renderer,
             filters,
             picture,
-        }
+        })
     }
 }
 
@@ -168,9 +171,10 @@ impl<P: Platform> IsoFrames<P> {
             None => {
                 let (gpu, size) = (&self.gpu, self.size);
                 let epoch = self.epoch;
-                let drawing = self
-                    .drawing
-                    .get_or_insert_with(|| Drawing::new(gpu, Some(to_ycbcr), size, epoch));
+                if self.drawing.is_none() {
+                    self.drawing = Some(Drawing::new(gpu, Some(to_ycbcr), size, epoch)?);
+                }
+                let drawing = self.drawing.as_mut().expect("initialized above");
                 let filtered = match &filters {
                     Some(filters) => drawing.filters.apply(
                         gpu,
@@ -238,9 +242,10 @@ impl<P: Platform> IsoFrames<P> {
         };
         let (gpu, size) = (&self.gpu, self.size);
         let epoch = self.epoch;
-        let drawing = self
-            .drawing
-            .get_or_insert_with(|| Drawing::new(gpu, None, size, epoch));
+        if self.drawing.is_none() {
+            self.drawing = Some(Drawing::new(gpu, None, size, epoch)?);
+        }
+        let drawing = self.drawing.as_mut().expect("initialized above");
         // Fallback imports may carry frame leases, so never retain their
         // bindings. Monitors have no source filters or intermediate pictures.
         drawing

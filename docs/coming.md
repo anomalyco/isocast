@@ -5,7 +5,8 @@ be on the API, the CLI and MCP, as well as in the app.
 
 ## Next
 
-- **Windows,** in 0.0.11, once its installer is code-signed.
+- **Windows:** a code-signed installer and a Media Foundation virtual camera.
+  An unsigned x64 preview is on the releases page today.
 - **Linux automatic updates.** Today a Linux update is a manual install of
   the newer `.deb`.
 - **Faster.** More rounds of [benchmarks against OBS](benchmarks.md) and
@@ -26,7 +27,9 @@ be on the API, the CLI and MCP, as well as in the app.
   [plugins](plugins.md).
 - Later: SRT and WHIP streaming, NDI, Syphon, Audio Unit plugins.
 
-In 0.0.10: Isocast on Linux (Ubuntu 24.04 and Debian 12) with window
+In 0.0.12: tools that let AI agents run a show, setup history with undo,
+the stream starter, Twitch chat and VOD audio. In 0.0.11: the new desktop,
+the Windows preview and Diagnostics. In 0.0.10: Isocast on Linux (Ubuntu 24.04 and Debian 12) with window
 sources, flips and previews that give way to the program. In 0.0.9: per-take NLE export replaces the in-app editor; remote control
 with program video and sound, OpenRPC and screen colour-depth settings.
 Shipped in 0.0.8: a canvas for every destination, advanced masks and

@@ -71,6 +71,9 @@ pub(super) struct ProgramScenes<F> {
     pub masks: Vec<Vec<MaskUse>>,
     /// Whether a source's picture masks another's.
     pub masking: Vec<bool>,
+    /// The sources each scene has only for their sound, by scene index:
+    /// nothing draws them, but they play while the scene is on air.
+    pub heard: Vec<Vec<Arc<str>>>,
     /// Every slot the program reads, stinger videos too, by id.
     pub all: Slots<F>,
     /// WGSL transition shader files named anywhere in the setup, to pre-compile
@@ -564,6 +567,19 @@ fn resolve<F: Clone>(
         moving,
         masks,
         masking,
+        heard: setup
+            .scenes
+            .iter()
+            .map(|scene| {
+                let drawn = scene.video_sources(&setup.scenes);
+                scene
+                    .shown_sources(&setup.scenes)
+                    .into_iter()
+                    .filter(|id| !drawn.contains(id))
+                    .map(Arc::from)
+                    .collect()
+            })
+            .collect(),
         all: input.slots,
         shader_transitions: setup
             .transitions()

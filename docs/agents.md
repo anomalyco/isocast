@@ -1,0 +1,74 @@
+# Let an AI agent run Isocast
+
+An agent can build your scenes, change them, switch them, start a recording
+or a stream, and tell you what's wrong. It uses the same engine as the app,
+so you see each change as it happens and can undo it.
+
+## Connect it
+
+```sh
+isocast mcp install opencode    # or claude, cursor, codex
+```
+
+This adds Isocast to that app's MCP settings and leaves the rest of the file
+alone. Add `--print` to see the entry without writing it. For another app,
+use the command `isocast mcp` as a local (stdio) server. Restart the agent
+afterwards.
+
+On a Mac, the command is inside the app:
+`/Applications/Isocast.app/Contents/MacOS/isocast`.
+
+## Things to ask
+
+- "Set me up to stream on Twitch as @yourname, with a five minute countdown
+  on the starting screen."
+- "Put my camera in the top left, a bit bigger, with rounded corners."
+- "Make a be right back screen with 'Back in 5' in the middle."
+- "Keep my music out of the Twitch VOD."
+- "Am I ready to go live?"
+- "What did you change today? Undo the last one."
+
+## What it can do
+
+| Tool | What it does |
+|---|---|
+| `overview` | Reads the setup, devices, levels, streams and problems, each with a fix |
+| `apply` | Changes the setup, waits for the sources to open and returns a picture of each scene it changed |
+| `snapshot` | Takes a picture of one scene or source without putting it on air |
+| `history` | Lists, compares, restores and undoes changes |
+| `search` | Finds any other method or setting |
+| `call` | Calls one method, such as switching scenes |
+| `run` | Runs a short script of several steps |
+
+A change with a mistake in it is refused as a whole, with the field and the
+values it accepts. `isocast mcp --tools all` serves every method as its own
+tool instead; [MCP tools](mcp-tools.md) lists them.
+
+## Undo and history
+
+Every change is a version with who made it, when and what changed. In the
+app, choose **Edit › History**. In a terminal:
+
+```sh
+isocast history                      # the latest versions
+isocast undo                         # take back the last change
+isocast history diff VERSION         # compare a version with now
+isocast history restore VERSION      # go back to it, as a new version
+isocast history checkpoint "Friday"  # keep the setup as it is now
+```
+
+While you're live or recording, undo and restore leave a muted source muted,
+and no change can remove the scene that's on air.
+
+## Before you hand it over
+
+- Through the default tools, an agent can't open the engine to other computers, add plugins or publish a bug report; `isocast mcp --tools all` has them.
+- The agent is told to start a recording or a stream only when you ask. Your
+  agent app decides whether it must check with you first, so keep approval
+  on for `call` and `run` if you want that.
+- Stream keys are kept in your keychain. An agent can set a key and see that
+  one is set, but can't read it back.
+- Granting screen, camera or microphone access always needs a person at the
+  computer.
+- To let an agent control another computer, [pair it](remote-engines.md) and
+  add `--engine NAME`.

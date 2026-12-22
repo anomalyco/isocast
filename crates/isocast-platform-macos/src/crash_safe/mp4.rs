@@ -432,7 +432,17 @@ pub fn open_for_repair(folder: &Path, name: &OsStr) -> Result<File> {
     // left alone. The lock stays with this handle for the repair. A file
     // system that refuses locks (the caller already holds the folder's
     // lock, exclusively) is repaired without one, as it was recorded.
-    match file.try_lock() {
+    // A helper being launched holds a copy of the lock until it has started,
+    // so a lock is only a recorder's if it stays.
+    let mut locked = file.try_lock();
+    for _ in 0..5 {
+        if !matches!(locked, Err(std::fs::TryLockError::WouldBlock)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        locked = file.try_lock();
+    }
+    match locked {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => bail!(
             "{} is still being written by a running recorder; it is left alone",
