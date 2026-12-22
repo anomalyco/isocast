@@ -35,6 +35,8 @@ const PATIENCE: f64 = 0.25;
 #[derive(Default)]
 pub struct State {
     page: Page,
+    /// When this was last polled.
+    polled: f64,
     own: Own,
     heard: notice::Heard,
 }
@@ -483,7 +485,8 @@ fn undo(s: &mut App, version: String, revision: u64, said: &'static str) {
 }
 
 pub fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
-    let changed = notice::poll(s, now, tx);
+    let mut changed = notice::poll(s, now, tx);
+    let before = std::mem::replace(&mut s.history.polled, now);
     if shown(s) {
         // The live setup may have moved on since the last check.
         check(s);
@@ -495,8 +498,14 @@ pub fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
     let page = &s.history.page;
     let asked = page.loading.then_some(page.asked);
     for since in [page.checking, asked].into_iter().flatten() {
-        if shown(s) && now < since + PATIENCE {
+        if !shown(s) {
+            continue;
+        }
+        if now < since + PATIENCE {
             tx.wake_after(Duration::from_secs_f64(since + PATIENCE - now));
+        } else if before < since + PATIENCE {
+            // Once: what is drawn then stays until the reply.
+            changed = true;
         }
     }
     changed

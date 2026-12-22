@@ -171,6 +171,29 @@ The cover's keys have a worker of their own, so hiding everything never waits
 for another action (a stream starting, a library switching). See
 [streaming.md](streaming.md#cover-hide-everything-at-once).
 
+## The app's own shortcuts
+
+These work while the app's window is in front, and can't be reassigned. Each
+menu shows the ones it has.
+
+| Mac | Windows, Linux | Does |
+|---|---|---|
+| ⌘K | Ctrl+K | Search: type to do or find anything in the app |
+| ⌘, | Ctrl+, | Settings |
+| ⌘F | Ctrl+F | In Settings, search the settings (⌘K does the same there) |
+| ⇧⌘N | Ctrl+Shift+N | Add Scene |
+| ⇧⌘A | Ctrl+Shift+A | Add Source |
+| ⌘Z, ⇧⌘Z | Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y | Undo, Redo |
+
+In Search, ↑ ↓, Page Up and Page Down choose a row, Return does it and Escape
+closes. Control-N and Control-P move too on the Mac, and Control-K still cuts
+to the end of the line. Rows show the profile's hotkeys beside the app's own.
+
+A profile's hotkeys keep working while Search is open, unless they are keys
+that type (the keypad's, without a modifier). `hotkeys_set` refuses ⌘K and
+Ctrl+K, so none can take Search's shortcut. What Search lists, and why its
+rows never toggle, is in [app.md](app.md#search).
+
 ## API and client integration
 
 `hotkeys_get` returns current profile id, setup revision, usable `bindings`,
@@ -237,6 +260,8 @@ daemon rather than guessing which old settings to restore.
 ```
 
 Settings > Hotkeys edits the current profile and records physical key chords.
+They are saved as they are set, whatever Apply, OK and Cancel do with the
+other pages. Typing an action or a source in Settings' search finds its rows.
 The native app's focused-key bridge forwards `hotkeys_input` with
 `{"keys":"media_play_pause","phase":"press"}` and then `release`, on
 the **same persistent socket**. Send releases on window blur too. Closing

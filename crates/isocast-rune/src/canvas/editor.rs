@@ -8,7 +8,8 @@ use super::{
 use crate::{App, kit, model, session::Selection};
 use isocast_protocol::{CanvasId, Scene, SceneItem, Setup, SourceKind};
 use rune::{
-    Color, Cursor, Drag, El, Key, KeyEvent, LineCap, Mods, Phase, Shape, TextStyle, Tx, el, row,
+    Color, Cursor, Drag, El, Key, KeyEvent, LineCap, Mods, Phase, Shape, TextStyle, Transition, Tx,
+    el, row,
 };
 use serde_json::{Value, json};
 
@@ -53,6 +54,16 @@ struct Hit {
     path: String,
     handle: Option<Point>,
     cursor: Cursor,
+}
+
+/// The hold on a resized shape ends without a new picture to say so.
+pub(super) fn poll(s: &mut App) -> bool {
+    let editor = &mut s.canvas.editor;
+    let over = editor.released.as_ref().is_some_and(|r| s.now >= r.until);
+    if over {
+        editor.released = None;
+    }
+    over
 }
 
 fn edited(s: &App) -> Option<&Scene> {
@@ -450,6 +461,63 @@ impl Surface {
     }
 }
 
+/// What is drawn over the picture, in canvas pixels.
+#[derive(Default)]
+struct Marks {
+    hover: Option<Placement>,
+    selected: Option<Placement>,
+    locked: bool,
+    crop: bool,
+    guides: [Option<f32>; 2],
+}
+
+impl Marks {
+    fn is_empty(&self) -> bool {
+        self.hover.is_none() && self.selected.is_none() && self.guides == [None; 2]
+    }
+
+    fn draw(&self, surface: Surface, picture: Point) -> Shape {
+        let mut shape = Shape::new();
+        if let Some(p) = self.hover {
+            shape = surface.outline(p, shape, 1., Color::srgb(0xf5f5f5).alpha(0.55));
+        }
+        if let Some(p) = self.selected {
+            let line = if self.locked {
+                kit::dim()
+            } else {
+                kit::accent()
+            };
+            shape = surface.outline(p, shape, 3., Color::BLACK.alpha(0.5));
+            shape = surface.outline(p, shape, 1., line);
+        }
+        // Move the handles and the outline together. Only a resize or crop
+        // follows the pointer ahead of the video's revision.
+        if let Some(p) = self.selected.filter(|_| !self.locked) {
+            let color = if self.crop {
+                kit::accent()
+            } else {
+                Color::srgb(0xf5f5f5)
+            };
+            for side in HANDLES {
+                let [hx, hy] = surface.screen(p.handle(side));
+                shape = shape
+                    .rounded_rect([hx - 4., hy - 4., 8., 8.], 4., Color::BLACK.alpha(0.6))
+                    .rounded_rect([hx - 3., hy - 3., 6., 6.], 3., color);
+            }
+        }
+        let [ox, oy] = surface.origin;
+        if let Some(v) = self.guides[0] {
+            let x = ox + (v * surface.zoom).round();
+            shape = shape.rect([x, oy, 1., picture[1]], kit::accent());
+        }
+        if let Some(v) = self.guides[1] {
+            let y = oy + (v * surface.zoom).round();
+            shape = shape.rect([ox, y, picture[0], 1.], kit::accent());
+        }
+        shape
+    }
+}
+
 pub(super) fn overlay(s: &App, m: &Monitor<'_>) -> El {
     let Slot {
         x,
@@ -484,13 +552,12 @@ pub(super) fn overlay(s: &App, m: &Monitor<'_>) -> El {
     if gesture.is_some_and(|g| g.start.kind == Kind::Move) {
         cursor = Cursor::Move;
     }
-    let mut shape = Shape::new();
+    let mut marks = Marks::default();
     if let Some(hit) = hover
         && gesture.is_none()
         && selected.is_none_or(|sel| sel.path != hit.path)
-        && let Some(p) = m.scene.and_then(|scene| placement(&scene.items, &hit.path))
     {
-        shape = surface.outline(p, shape, 1., Color::srgb(0xf5f5f5).alpha(0.55));
+        marks.hover = m.scene.and_then(|scene| placement(&scene.items, &hit.path));
     }
     let mut label = "Canvas".to_string();
     if let Some(sel) = selected
@@ -500,33 +567,9 @@ pub(super) fn overlay(s: &App, m: &Monitor<'_>) -> El {
         && let Some(current) = Placement::chain(&chain)
     {
         label = format!("Selected: {}", model::item_label(m.setup, item));
-        let locked = s.canvas.locked || chain.iter().any(|it| it.locked);
-        let visible = shown(s, m, sel, current);
-        if let Some(p) = visible {
-            shape = surface.outline(p, shape, 3., Color::BLACK.alpha(0.5));
-            shape = surface.outline(
-                p,
-                shape,
-                1.,
-                if locked { kit::dim() } else { kit::accent() },
-            );
-        }
-        // Move the handles and the outline together. Only a resize or crop
-        // follows the pointer ahead of the video's revision.
-        if !locked && let Some(p) = visible {
-            let crop = gesture.is_some_and(|g| matches!(g.start.kind, Kind::Crop(_)));
-            let color = if crop {
-                kit::accent()
-            } else {
-                Color::srgb(0xf5f5f5)
-            };
-            for side in HANDLES {
-                let [hx, hy] = surface.screen(p.handle(side));
-                shape = shape
-                    .rounded_rect([hx - 4., hy - 4., 8., 8.], 4., Color::BLACK.alpha(0.6))
-                    .rounded_rect([hx - 3., hy - 3., 6., 6.], 3., color);
-            }
-        }
+        marks.locked = s.canvas.locked || chain.iter().any(|it| it.locked);
+        marks.selected = shown(s, m, sel, current);
+        marks.crop = gesture.is_some_and(|g| matches!(g.start.kind, Kind::Crop(_)));
     }
     let mut layer = el()
         .key(SURFACE)
@@ -590,18 +633,35 @@ pub(super) fn overlay(s: &App, m: &Monitor<'_>) -> El {
         });
     let step = gesture.and_then(|g| g.last.as_ref());
     if let Some(step) = step {
-        let [ox, oy] = surface.origin;
-        if let Some(v) = step.guides[0] {
-            shape = shape.rect([ox + (v * zoom).round(), oy, 1., picture[1]], kit::accent());
-        }
-        if let Some(v) = step.guides[1] {
-            shape = shape.rect([ox, oy + (v * zoom).round(), picture[0], 1.], kit::accent());
-        }
+        marks.guides = step.guides;
     }
     // Clip the marks to the monitor, including the handle overhang. The
     // clip on a Rune element applies to its children, not its own ink.
-    if !shape.is_empty() {
-        layer.push_child(el().absolute(0., 0.).w_full().h_full().inert().shape(shape));
+    if !marks.is_empty() {
+        // Drawn to the size it has now, so they keep to a picture that is
+        // still on its way to another one.
+        let fitted = picture == [w, h];
+        let draw = move |[now, _]: [f32; 2], _: f32| {
+            let k = if fitted {
+                (now - BLEED * 2.) / picture[0]
+            } else {
+                1.
+            };
+            let surface = Surface {
+                zoom: zoom * k,
+                ..surface
+            };
+            marks.draw(surface, picture.map(|side| side * k))
+        };
+        layer.push_child(
+            el().key("marks")
+                .transition(Transition::none())
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .inert()
+                .shape_with(draw),
+        );
     }
     if let Some(step) = step {
         let [rx, ry] = surface.screen(step.at);

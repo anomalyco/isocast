@@ -13,7 +13,7 @@ collections, and answers the obs-websocket tools you already use. Written
 in Rust, MIT or Apache 2.0.
 [isocast.com](https://isocast.com)
 
-![Isocast recording: the Screen scene shows a terminal with a picture-in-picture photo and a title, above the recording timer, frame rate, dropped frames and CPU; below are the scenes, the sources with their ISO badges, the audio mixer and the Controls dock with Stop, Pause, Marker, Replay Buffer, Virtual Camera and Studio Mode](docs/images/app.png)
+![Isocast recording: the Screen scene shows terminal output with a picture-in-picture photo and a title, above the recording timer, frame rate, dropped frames and CPU; below are the scenes, the sources with their ISO badges, the audio mixer, the transitions and the Controls dock with Cover, Stop, Pause, Marker, Replay Buffer, Virtual Camera and Studio Mode](docs/images/app.png)
 
 [Download](https://github.com/anomalyco/isocast/releases) ·
 [Getting started](docs/getting-started.md) ·
@@ -88,14 +88,20 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
 
 - **Agents:** seven MCP tools cover the whole app. `overview` reads the setup
   and its problems, `apply` changes it and returns a picture of each scene it
-  changed, and a mistake is refused with the valid values.
+  changed, and a mistake is refused with the valid values. A
+  [scene design guide](docs/scene-design.md) keeps what it makes plain and
+  readable.
+- **Search:** ⌘K (Ctrl+K on Linux and Windows) finds any scene, source,
+  transition, menu entry, output or setting, and opens or runs it.
+- **Settings you can search:** type a setting, or OBS's name for it, and
+  change it right in the results.
 - **History:** every change is a version with who made it and when. Undo it,
   compare two versions, or restore one source, one scene or everything.
 - **Stream starter:** `isocast template apply stream-starter` makes Starting
   soon, Live, Camera, Be right back and Ending scenes from your screen,
   camera and microphone, with a countdown, your handle and Twitch chat.
-- **Cover:** one key hides everything from viewers and mutes your
-  microphones, and the same key puts it back.
+- **Cover:** one button, or a key you set, hides everything from viewers
+  and mutes your microphones, and the same one puts it back.
 - **Cues and past shows:** scenes that switch by themselves at a time or when
   a countdown ends, and a log of every show with chapters to copy.
 - **Leave out of Twitch VOD:** play music live and keep it out of the
@@ -124,7 +130,7 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   is removed; existing `.isoprj` files stay untouched but no longer open
   in Isocast.
 - **Remote control (early):** pair with another Mac running Isocast on
-  your network (Settings › Remote) and drive its engine from a window of
+  your network (Settings › Remote Engines) and drive its engine from a window of
   its own, with its program as live video and, if you turn it on, sound.
 - **Projectors and multiview:** the program, preview, any scene or any
   source full screen on another display or in a window, and an OBS-style
@@ -135,9 +141,9 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   goes to Twitch while 9:16 goes to Shorts. Each has its own replay buffer,
   virtual camera, projectors and multiview tiles.
 - **Advanced masks:** shape masks (rounded rectangle, circle, polygon,
-  star, heart) with soft edges and handles on the picture, gradient masks,
-  and source masks that use any source or scene, a video included, as a
-  live mask. They stack and animate.
+  star, heart) with soft edges, gradient masks, and source masks that use
+  any source or scene, a video included, as a live mask. They stack and
+  animate.
 - Audio interfaces: pick a microphone source's inputs (one input records
   as centred mono at full level) and a Mono switch per source. Interfaces
   with more than two inputs record inputs 1 + 2 by default.
@@ -227,36 +233,36 @@ with a red tally on what's on air and green on what's next.
 **More canvases, one per platform.** Beyond the vertical one, add canvases
 for Shorts, a square feed or anything else, each with its own size, frame
 rate, scenes and stream destinations. The canvas monitor's menu switches
-between them, and Settings › Video › Canvases sets them up.
+between them, and Settings › Video › Extra Canvases sets them up.
 
-![The main window with the Screen scene in its 16:9 monitor and, at the right, the canvas monitor labelled YouTube Shorts with its menu open: the YouTube Shorts and Feed canvases, Show Canvas Monitor, Edit Main Canvas, Edit YouTube Shorts Canvas, Record, Set Up Stream, Replay Buffer and Canvas Settings for the canvas](docs/images/canvases-menu.png)
+![The main window with the Screen scene in its 16:9 monitor and, at the right, the canvas monitor labelled YouTube Shorts with its menu open: the YouTube Shorts and Feed canvases, Show Canvas Monitor, Large Canvas Monitor, Edit Main Canvas, Edit YouTube Shorts Canvas, Use Main Layout for This Scene, Record YouTube Shorts Canvas, Set Up YouTube Shorts Stream, Projectors and Multiview, and Canvas Settings](docs/images/canvases-menu.png)
 
-![Settings, Video page, Canvases: the YouTube Shorts canvas opened at 1080×1920 and 60 fps with Follow Main Scenes on, Record This Canvas and Remove, a Feed canvas at 1080×1080 and 30 fps below it, and Add a Canvas with a shape to choose](docs/images/canvases-settings.png)
+![Settings, Video page: the main canvas at 1080p and 60 fps, then Extra Canvases with the YouTube Shorts canvas opened at 1080×1920 and 60 fps, Follow main scenes on and Record this canvas off, a Feed canvas at 1080×1080 and 30 fps below it, and Add a canvas with four shapes to choose](docs/images/canvases-settings.png)
 
 **Masks.** Show a source inside a shape (a circle, star, heart, polygon or
-rounded rectangle) with handles on the picture to move, size and turn it,
-or let another source's live picture, such as a video, decide what shows.
+rounded rectangle) that you can move, size and turn, or let another
+source's live picture, such as a video, decide what shows.
 
-![The Filters dialog for the Host picture with a circle shape mask: its box with move, size and rotate handles over the picture, and below it the Shape, X, Y, Width, Height, Rotation, Combine and Feather fields](docs/images/masks-shape.png)
+![Properties for the Host picture, Filters tab, with a circle shape mask: the picture cut to a circle at the top, and below it the filter list and the Shape, X, Y, Width, Height, Rotation, Combine, Feather and Invert fields](docs/images/masks-shape.png)
 
-![The Filters dialog for the Reveal picture with a source mask: its Mask source is a looping video called swirl, the channel is Luminance, and Combine and Fit are set below](docs/images/masks-source.png)
+![Properties for the Reveal picture, Filters tab, with a source mask: its Mask source is a looping video called swirl, the channel is Luminance, and Combine and Fit are set below](docs/images/masks-source.png)
 
-**Choose what gets its own file** in Settings › Output.
+**Choose what gets its own file** in Settings › Recording.
 
-![Settings, Output page: the recording path, the quality preset, the program encoder and format, and the ISO Recording switches that give the Terminal and Slides sources their own files](docs/images/settings.png)
+![Settings, Recording page, ISO Recording: Record separate ISO files is on, with the encoder, format, color depth and quality for those files, and the Terminal and Slides sources are ticked to get their own files with the mic; a search field and the list of pages are at the left](docs/images/settings.png)
 
 **Stream to several places at once.** Settings › Stream lists each
 destination with its own key, on or off.
 
-![Settings, Stream page: a list of stream destinations, each with its service, server and key, a switch to turn it on or off, and a button to add another](docs/images/stream.png)
+![Settings, Stream page, Destinations: Twitch, YouTube and a custom backup server, each with a checkbox to turn it on or off, Twitch opened to its service, server and stream key, and a row of services to add another](docs/images/stream.png)
 
 **Bring your OBS scenes:** on first launch Isocast offers the
 scene collections it finds, then **Optimize** picks settings this Mac can
 keep up with.
 
-![The first-launch sheet, Bring your scenes from OBS: three OBS scene collections found on this Mac, each with its profile's size, frame rate, codec and stream settings, ready to import](docs/images/obs-import.png)
+![Import from OBS, Choose scene collections: three OBS scene collections, each with its scenes, sources and its profile's size, frame rate, codec, format and stream settings, the first one ticked, ready to import](docs/images/obs-import.png)
 
-![Optimize summary, ready to apply: 1440p60, HEVC High, 3 ISO files, stepped down to fit a base M2, with each change from the current setup](docs/images/optimize.png)
+![The Auto-Configuration Wizard after Optimize: 1080p60, HEVC Medium, 2 ISO files, with room to spare, then each change from the current setup, and Apply Settings](docs/images/optimize.png)
 
 **Tuned to your Mac.** Isocast measures this Mac once, quietly, and
 Optimize uses that machine profile to choose settings it can keep up with.
@@ -265,11 +271,11 @@ allow (the preview's refresh, the vertical canvas's frame rate, a stream's
 bitrate) when this Mac falls behind, says why in Settings, and puts it all
 back once the load passes.
 
-![Settings, Advanced page, Automatic Quality: Now: GPU pressure, preview limited to 30 fps, then the switches Adjust Automatically, Keep Preview Refresh and Allow ISO Frame Thinning](docs/images/governor.png)
+![Settings, Advanced page, Automatic Quality: Adjust automatically under load is on, with checkboxes to keep the preview refresh rate, extra canvas frame rates and stream bitrate and to allow ISO frame thinning, and the current state below: At requested quality](docs/images/governor.png)
 
 **Script it.** The `isocast` command drives the same engine as the app.
 
-![The isocast command in a terminal: adding a marker, then isocast status showing the recording, its frame counts with nothing dropped, and the three files it is writing](docs/images/cli.png)
+![The isocast command in a terminal: putting a scene on air, starting a recording, adding a marker, switching scenes, stopping with three files and nothing dropped, then printing the show's chapters](docs/images/cli.png)
 
 ## Download
 
@@ -440,7 +446,7 @@ several at once, while recording if you like. See [Streaming](docs/streaming.md)
 
 **Where do my recordings go?**
 To `~/Movies/Isocast` on a Mac and `~/Videos/Isocast` on Linux, unless
-you choose another folder in Settings › Output, one folder per recording. Each take holds the program video, one
+you choose another folder in Settings › Recording, one folder per recording. Each take holds the program video, one
 file per ISO source (`SCREEN-…`, `CAMERA-…`) and a `.session.json`.
 Files are committed every half second, so a crash loses about the last
 0.5 s, and Isocast repairs the files on its next launch (a power cut can
@@ -461,7 +467,8 @@ Linux, yes: Ubuntu 24.04 and Debian 12. Windows has an early x64 preview
   [recording](docs/recording.md), [streaming](docs/streaming.md)
 - [Hotkeys](docs/hotkeys.md), [cues](docs/cues.md),
   [scenes as code](docs/scenes.md), [plugins](docs/plugins.md)
-- [Let an AI agent run Isocast](docs/agents.md)
+- [Let an AI agent run Isocast](docs/agents.md), and its
+  [scene design guide](docs/scene-design.md)
 - References: [CLI](docs/cli.md), [setup files](docs/setup-reference.md),
   [MCP tools for agents](docs/mcp-tools.md)
 - [Benchmarks against OBS](docs/benchmarks.md),

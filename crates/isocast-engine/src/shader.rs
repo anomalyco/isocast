@@ -2421,6 +2421,78 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
     }
 
     #[test]
+    fn scene_transition_covers_the_canvas_at_both_ends() {
+        let Ok(gpu) = Gpu::new() else { return };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut transitions = crate::transition::Transitions::new(&gpu, format);
+        let size = (129, 73);
+        let solid =
+            |value| crate::filter::upload_image(&gpu, 1, 1, &[value, value, value, 255]).unwrap();
+        let old = solid(64);
+        let new = solid(224);
+        let target = crate::scene::canvas_texture(&gpu, format, size).unwrap();
+        let now = crate::Time::from_nanos(0);
+        let mut errors = vec![];
+        let mut check = |name, kind, progress, expected: u8| {
+            transitions.draw_at(
+                &gpu, &target, &old, &new, &kind, progress, None, size, now, now, true,
+            );
+            let encoder = gpu.device.create_command_encoder(&Default::default());
+            let png = crate::render::read_png(&gpu, encoder, &target).unwrap();
+            let image = image::load_from_memory(&png).unwrap().to_rgba8();
+            if let Some((x, y, pixel)) = image
+                .enumerate_pixels()
+                .find(|(_, _, p)| p[0].abs_diff(expected) > 1)
+            {
+                errors.push(format!(
+                    "{name} at {progress}: ({x},{y}) {pixel:?}, expected {expected}"
+                ));
+            }
+        };
+        for name in [
+            "ripple.wgsl",
+            "freeze_peel.wgsl",
+            "whip_smear.wgsl",
+            "echo_zoom.wgsl",
+        ] {
+            let kind = TransitionKind::Shader(isocast_protocol::ShaderTransition {
+                file: repo_shader_path(name).to_string_lossy().into_owned(),
+                params: BTreeMap::new(),
+                easing: isocast_protocol::Easing::Linear,
+                feedback: false,
+            });
+            check(name, kind.clone(), 0.0, 64);
+            check(name, kind, 1.0, 224);
+        }
+        // Overshooting the canvas must never uncover black or the old scene.
+        let easing = isocast_protocol::Easing::CubicBezier([0.33, -0.5, 0.67, 1.5]);
+        for (progress, expected) in [(0.1, 64), (0.9, 224)] {
+            check(
+                "slide",
+                TransitionKind::Slide(isocast_protocol::Slide {
+                    easing,
+                    ..Default::default()
+                }),
+                progress,
+                expected,
+            );
+            for swipe_in in [true, false] {
+                check(
+                    "swipe",
+                    TransitionKind::Swipe(isocast_protocol::Swipe {
+                        swipe_in,
+                        easing,
+                        ..Default::default()
+                    }),
+                    progress,
+                    expected,
+                );
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    #[test]
     fn gpu_feedback_transition_initializes_prev_and_gracefully_falls_back_on_error() {
         let Ok(gpu) = Gpu::new() else {
             return;

@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 
 use isocast_protocol::api::Method;
 use isocast_protocol::hotkeys::{Binding, Catalogue, Chord, Hotkeys, SetParams};
-use rune::{Cursor, El, Tx, WakeKey, col, el, row};
+use rune::{Cursor, El, Tx, WakeKey, col, row};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::settings::{self, Group, at, band};
 use crate::{App, daemon::CallError, kit};
 pub use input::{focus, key, key_up, modifiers};
-use rows::{Row, rows};
+use rows::rows;
 
 #[derive(Default)]
 pub struct State {
@@ -26,14 +27,37 @@ pub struct State {
     request: u64,
     busy: bool,
     recheck: Option<f64>,
+    shown: bool,
 }
 
 /// The keys bound to `action`, as people read them.
 pub fn chord(setup: &isocast_protocol::Setup, action: &str) -> Option<String> {
     let (bindings, _) = setup.hotkeys.usable();
     let keys = &bindings.values().find(|b| b.action == action)?.keys;
+    Some(written(keys))
+}
+
+/// A chord as people read it: "⇧⌘N", "Ctrl+Shift+N".
+pub fn written(chord: &str) -> String {
     let between = if cfg!(target_os = "macos") { "" } else { "+" };
-    Some(input::keycaps(keys).join(between))
+    input::keycaps(chord).join(between)
+}
+
+/// One of the app's own shortcuts, "shift+n", as a chord on this computer.
+pub fn primary(keys: &str) -> String {
+    let command = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    match keys.strip_prefix("shift+") {
+        Some(key) => format!("{command}+shift+{key}"),
+        None => format!("{command}+{keys}"),
+    }
+}
+
+pub fn app_keys(keys: &str) -> String {
+    written(&primary(keys))
 }
 
 struct Edit {
@@ -43,10 +67,23 @@ struct Edit {
 }
 
 pub fn open(s: &mut App) {
-    s.open_dialog("hotkeys", "");
-    s.hotkeys.current = None;
-    s.hotkeys.busy = false;
-    reload(s);
+    settings::open_at(s, "hotkeys");
+}
+
+/// They are read again each time they come up, and an answer to a page that
+/// has gone changes nothing.
+fn show(s: &mut App, shown: bool) {
+    let page = &mut s.hotkeys;
+    if page.shown != shown {
+        page.shown = shown;
+        page.request += 1;
+        page.current = None;
+        page.recording = None;
+        page.refusal = None;
+        page.problem.clear();
+        page.busy = false;
+        page.recheck = None;
+    }
 }
 
 fn decode<T: DeserializeOwned>(result: Result<Value, CallError>) -> Result<T, String> {
@@ -55,10 +92,10 @@ fn decode<T: DeserializeOwned>(result: Result<Value, CallError>) -> Result<T, St
 }
 
 fn reload(s: &mut App) {
-    let page = &mut s.hotkeys;
-    if s.dialog != "hotkeys" || page.busy {
+    if !settings::shows_hotkeys(s) || s.hotkeys.busy {
         return;
     }
+    let page = &mut s.hotkeys;
     page.recording = None;
     page.refusal = None;
     page.problem.clear();
@@ -71,7 +108,7 @@ fn reload(s: &mut App) {
     }
     let request = page.request;
     s.call(Method::HotkeysActions, move |s, result| {
-        if request != s.hotkeys.request || s.dialog != "hotkeys" {
+        if request != s.hotkeys.request {
             return;
         }
         match decode(result) {
@@ -97,7 +134,7 @@ fn install(s: &mut App, current: Hotkeys) {
 fn read(s: &mut App, retry: Option<Edit>) {
     let request = s.hotkeys.request;
     s.call(Method::HotkeysGet, move |s, result| {
-        if request != s.hotkeys.request || s.dialog != "hotkeys" {
+        if request != s.hotkeys.request {
             return;
         }
         let current = match decode::<Hotkeys>(result) {
@@ -140,10 +177,12 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         };
         return false;
     }
-    if s.dialog != "hotkeys" {
-        if s.hotkeys.recheck.take().is_some() {
-            tx.cancel_wake(WAKE);
-        }
+    let shown = settings::shows_hotkeys(s);
+    if !shown && s.hotkeys.recheck.is_some() {
+        tx.cancel_wake(WAKE);
+    }
+    show(s, shown);
+    if !shown {
         return false;
     }
     if s.hotkeys.busy || (s.hotkeys.current.is_none() && !s.hotkeys.problem.is_empty()) {
@@ -165,7 +204,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn bind(s: &mut App, key: &str, chord: Option<Chord>) {
-    if s.hotkeys.busy || s.dialog != "hotkeys" {
+    if s.hotkeys.busy || !s.hotkeys.shown {
         return;
     }
     s.hotkeys.recording = None;
@@ -225,14 +264,14 @@ fn send(s: &mut App, edit: Edit, retry: bool) {
     let request = s.hotkeys.request;
     s.hotkeys.busy = true;
     s.call(Method::HotkeysSet(Box::new(params)), move |s, result| {
-        let active = request == s.hotkeys.request && s.dialog == "hotkeys";
+        let active = request == s.hotkeys.request;
         if active && retry && result.as_ref().is_err_and(|e| e.is_stale()) {
             read(s, Some(edit));
             return;
         }
         match decode::<Hotkeys>(result) {
             Ok(current) => {
-                if request == s.hotkeys.request {
+                if active {
                     install(s, current);
                 }
                 s.reload();
@@ -246,14 +285,14 @@ fn send(s: &mut App, edit: Edit, retry: bool) {
     });
 }
 
-fn chord_field(s: &App, action: &Row) -> El {
+fn chord_field(s: &App, action: &rows::Row) -> El {
     let key = action.key.clone();
     let recording = s.hotkeys.recording.as_ref() == Some(&key);
     let keys = &action.binding.keys;
     let description = if recording {
-        "Type a shortcut, Escape to cancel"
+        "Press the keys, Escape to cancel"
     } else if keys.is_empty() {
-        "Record shortcut"
+        "Set a hotkey"
     } else {
         keys
     };
@@ -267,14 +306,15 @@ fn chord_field(s: &App, action: &Row) -> El {
         .tab_always(true)
         .press_on_return()
         .cursor(Cursor::Pointer)
-        .w(264.0)
-        .h(28.0)
+        // The button that clears it takes the rest of the column.
+        .w(if action.id.is_some() { 212.0 } else { 240.0 })
+        .h(26.0)
         .px(8.0)
         .gap(4.0)
         .center_y()
         .radius(6.0)
         .fill(kit::inset())
-        .hover_fill(kit::control())
+        .hover_fill(kit::hover())
         .on_key_preview(|s: &mut App, e, tx| s.hotkeys.recording.is_some() && input::key(s, e, tx))
         .on_press(move |s: &mut App| {
             if !s.hotkeys.busy {
@@ -291,9 +331,9 @@ fn chord_field(s: &App, action: &Row) -> El {
                     s.hotkeys.recording = None;
                 }
             })
-            .child(kit::muted("Type a shortcut… (Esc cancels)").color(kit::accent()));
+            .child(kit::muted("Press the keys… (Esc cancels)").color(kit::accent()));
     } else if keys.is_empty() {
-        field.push_child(kit::muted("Record Shortcut"));
+        field.push_child(kit::muted("Set…"));
     } else {
         for cap in input::keycaps(keys) {
             field.push_child(
@@ -309,39 +349,32 @@ fn chord_field(s: &App, action: &Row) -> El {
     field
 }
 
-fn action_row(s: &App, current: &Hotkeys, action: &Row) -> El {
+fn action_row(s: &App, current: &Hotkeys, action: &rows::Row, label: &str) -> El {
     let key = action.key.clone();
     let value = chord_field(s, action);
-    let clear = if action.id.is_some() {
+    let clear = action.id.is_some().then(|| {
         kit::icon(
             format!("hotkeys:clear:{key}"),
             "x",
-            format!("Clear shortcut for {}", action.label),
+            format!("Clear the hotkey for {}", action.label),
             move |s| bind(s, &key, None),
         )
+    });
+    let name = if label.is_empty() {
+        kit::label(&action.label)
+            .truncate_fade()
+            .help_when_truncated(&action.label)
     } else {
-        el().size(24.0, 24.0)
+        kit::muted(label)
     };
     let line = row()
         .w_full()
         .center_y()
-        .gap(6.0)
-        .child(
-            kit::label(&action.label)
-                .grow(1.0)
-                .truncate_fade()
-                .help_when_truncated(&action.label),
-        )
-        .child(value)
-        .child(clear);
-    let mut body = col()
-        .key(format!("hotkeys:row:{}", action.key))
-        .w_full()
-        .px(10.0)
-        .py(5.0)
         .gap(4.0)
-        .fill(kit::panel())
-        .child(line);
+        .child(name.grow(1.0))
+        .child(value)
+        .children(clear);
+    let mut body = col().w_full().gap(4.0).child(line);
     if let Some((_, message)) = s.hotkeys.refusal.as_ref().filter(|(k, _)| k == &action.key) {
         body.push_child(
             kit::muted(message)
@@ -358,84 +391,90 @@ fn action_row(s: &App, current: &Hotkeys, action: &Row) -> El {
     {
         body.push_child(kit::muted(message).color(kit::accent()).wrap_anywhere());
     }
-    if s.hotkeys.busy { body.inert() } else { body }
+    let band = band()
+        .key(format!("hotkeys:row:{}", action.key))
+        .child(body);
+    if s.hotkeys.busy { band.inert() } else { band }
 }
 
-pub fn dialog(s: &App) -> Option<El> {
-    if s.dialog != "hotkeys" {
-        return None;
-    }
+/// One action's row on another page.
+pub fn row_for(s: &App, action: &str, label: &str) -> El {
     let page = &s.hotkeys;
-    let mut body = col()
-        .key("hotkeys:list")
-        .w_full()
-        .gap(1.0)
-        .max_h((s.height - 170.0).clamp(120.0, 540.0))
-        .scroll(Default::default());
-    if !s.connected() {
-        body.push_child(kit::muted("Waiting for the engine…"));
-    } else if !page.problem.is_empty() {
-        body.push_child(
-            kit::label(&page.problem)
-                .role("alert")
-                .color(kit::danger_color())
-                .wrap_anywhere()
-                .pb(8.0),
-        );
+    if let (Some(catalogue), Some(current)) = (&page.catalogue, &page.current)
+        && let Some(found) = rows(s.session.setup.as_deref(), catalogue, current)
+            .iter()
+            .find(|row| row.binding.action == action)
+    {
+        return action_row(s, current, found, label);
     }
-    if let (Some(catalogue), Some(current)) = (&page.catalogue, &page.current) {
-        if s.session.setup.is_none() {
-            body.push_child(kit::muted("Open a profile to set its shortcuts."));
-        } else {
-            let note = current.profile.as_deref().map_or_else(
-                || "Changes apply immediately.".to_string(),
-                |id| format!("Changes apply immediately to profile “{id}”."),
-            );
-            body.push_child(kit::muted(note).wrap_anywhere().pb(8.0));
-            if current.pending {
-                body.push_child(kit::muted("Registering shortcuts…").pb(8.0));
-            }
-            for message in &current.warnings {
-                // Registration warnings already sit below the affected row.
-                let on_row = message
-                    .strip_prefix("hotkeys.")
-                    .and_then(|text| text.split_once(".keys: "))
-                    .is_some_and(|(id, text)| {
-                        current
-                            .registrations
-                            .iter()
-                            .any(|r| r.binding == id && r.warning.as_deref() == Some(text))
-                    });
-                if !on_row {
-                    body.push_child(
-                        kit::muted(message)
-                            .color(kit::accent())
-                            .wrap_anywhere()
-                            .pb(8.0),
-                    );
-                }
-            }
-            let mut group = "";
-            for action in rows(s.session.setup.as_deref(), catalogue, current) {
-                if action.group != group {
-                    group = action.group;
-                    body.push_child(
-                        kit::title(group)
-                            .w_full()
-                            .px(10.0)
-                            .py(7.0)
-                            .fill(kit::header()),
-                    );
-                }
-                body.push_child(action_row(s, current, &action));
-            }
+    let state = if page.problem.is_empty() {
+        "Reading hotkeys…"
+    } else {
+        &page.problem
+    };
+    band()
+        .child(kit::muted(label).grow(1.0))
+        .child(kit::muted(state).wrap_anywhere())
+}
+
+/// The Hotkeys page in Settings.
+pub fn groups(s: &App) -> Vec<Group> {
+    let page = &s.hotkeys;
+    let mut notes = Group::new("", []);
+    if !page.problem.is_empty() {
+        let problem = kit::label(&page.problem)
+            .role("alert")
+            .color(kit::danger_color())
+            .wrap_anywhere()
+            .shrink()
+            .grow(1.0);
+        let again = kit::button("hotkeys:refresh", "Try Again", |s| {
+            s.hotkeys.busy = false;
+            reload(s);
+        });
+        notes = notes.note(row().center_y().gap(8.0).child(problem).child(again));
+    }
+    let (Some(catalogue), Some(current)) = (&page.catalogue, &page.current) else {
+        if page.problem.is_empty() {
+            notes = notes.note(kit::muted("Reading hotkeys…"));
         }
-    } else if page.busy {
-        body.push_child(kit::muted("Reading shortcuts…").py(12.0));
+        return vec![notes];
+    };
+    notes = notes.note(kit::muted("Hotkeys are saved as you set them."));
+    if current.pending {
+        notes = notes.note(kit::muted("Registering hotkeys…").pt(6.0));
     }
-    let footer = row()
-        .gap(8.0)
-        .child(kit::quiet("hotkeys:refresh", "Refresh", reload))
-        .child(kit::primary("hotkeys:done", "Done", App::close_dialog));
-    Some(kit::sheet("Hotkeys", 640.0, body, footer))
+    for message in &current.warnings {
+        // Registration warnings already sit below the affected row.
+        let on_row = message
+            .strip_prefix("hotkeys.")
+            .and_then(|text| text.split_once(".keys: "))
+            .is_some_and(|(id, text)| {
+                current
+                    .registrations
+                    .iter()
+                    .any(|r| r.binding == id && r.warning.as_deref() == Some(text))
+            });
+        if !on_row {
+            notes = notes.note(
+                kit::muted(message)
+                    .color(kit::accent())
+                    .wrap_anywhere()
+                    .pt(6.0),
+            );
+        }
+    }
+    let mut groups = vec![notes];
+    let mut title = "";
+    for action in rows(s.session.setup.as_deref(), catalogue, current) {
+        if action.group != title {
+            title = action.group;
+            groups.push(Group::new(title, []));
+        }
+        let row = at("hotkeys", action_row(s, current, &action, "")).named(&action.label);
+        if let Some(group) = groups.last_mut() {
+            group.push(row);
+        }
+    }
+    groups
 }

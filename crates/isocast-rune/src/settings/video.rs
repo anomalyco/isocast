@@ -1,21 +1,19 @@
 //! The main output canvas and each additional program.
-use super::{
-    App, Draft, El, band, change, choices, col, group, hint, kit, model, number, row, setting,
-    size, stream, toggle,
-};
-use super::{EngineOs, engine};
+use super::rows::{Field, bands, choices, number, setting, size, toggle};
+use super::{App, Draft, Group, at, band, change, col, edit, engine, kit, model, row, stream};
 use isocast_protocol::api::EngineState;
+use isocast_protocol::hello::EngineOs;
 use isocast_protocol::replay::ReplayState;
 use isocast_protocol::{
     CanvasId, Codec, MAX_EXTRA_CANVASES, VerticalCanvas, VerticalRecording, canvas_filename,
 };
 
-const SIZES: [(u32, u32); 5] = [
-    (1920, 1080),
-    (2560, 1440),
-    (3840, 2160),
-    (1280, 720),
-    (1080, 1920),
+const SIZES: [((u32, u32), &str); 5] = [
+    ((1280, 720), "720p"),
+    ((1920, 1080), "1080p"),
+    ((2560, 1440), "1440p"),
+    ((3840, 2160), "4K"),
+    ((1080, 1920), "9:16 Vertical"),
 ];
 const FPS: [u32; 5] = [24, 25, 30, 50, 60];
 const PRESETS: [((u32, u32), &str); 4] = [
@@ -81,35 +79,45 @@ fn remove(d: &mut Draft, canvas: CanvasId) {
     d.canvas = d.setup.extra_canvas_ids().first().copied();
 }
 
-pub(super) fn view(s: &App, d: &Draft) -> El {
+pub(super) fn groups(s: &App, d: &Draft) -> Vec<Group> {
+    vec![main(d), extra(s, d)]
+}
+
+fn main(d: &Draft) -> Group {
     let c = &d.setup.canvas;
-    let preset = choices(
+    let presets = choices(
         "main/size",
         Some((c.width, c.height)),
-        SIZES.map(|(w, h)| ((w, h), format!("{w}×{h}"))),
-        |d, (w, h)| {
-            d.setup.canvas.width = w;
-            d.setup.canvas.height = h;
+        SIZES,
+        |d, (width, height)| {
+            d.setup.canvas.width = width;
+            d.setup.canvas.height = height;
         },
     );
     let pixels = size(
         number(
             d,
-            "main/width",
-            "Canvas width",
+            Field("video/size", "main/width", "Canvas width"),
             c.width,
             16..=8192,
             |d, v| d.setup.canvas.width = v,
         ),
         number(
             d,
-            "main/height",
-            "Canvas height",
+            Field("video/size", "main/height", "Canvas height"),
             c.height,
             16..=8192,
             |d, v| d.setup.canvas.height = v,
         ),
     );
+    let size = col()
+        .min_w(0.0)
+        .shrink()
+        .items_end()
+        .gap(6.0)
+        .py(2.0)
+        .child(presets)
+        .child(pixels);
     let rates = row()
         .center_y()
         .gap(8.0)
@@ -121,24 +129,22 @@ pub(super) fn view(s: &App, d: &Draft) -> El {
         ))
         .child(number(
             d,
-            "main/fps",
-            "Canvas frame rate",
+            Field("video/fps", "main/fps", "Canvas frame rate"),
             c.fps,
             1..=240,
             |d, v| d.setup.canvas.fps = v,
         ));
-    let main = group(
-        "Video",
+    Group::new(
+        "Main Canvas",
         [
-            setting("Base resolution", preset),
-            setting("Canvas size", pixels),
-            setting("Frame rate (fps)", rates),
+            at("video/size", setting("Base (canvas) resolution", size)),
+            at("video/fps", setting("Frame rate (fps)", rates)),
         ],
     )
-    .child(hint(
-        "Use even dimensions. Changing the canvas size keeps sources at their pixel positions.",
-    ));
-    let mut rows = vec![];
+    .hint("Sources keep their pixel positions when the size changes.")
+}
+fn extra(s: &App, d: &Draft) -> Group {
+    let mut group = Group::new("Extra Canvases", []);
     let recording = s
         .session
         .status
@@ -157,7 +163,7 @@ pub(super) fn view(s: &App, d: &Draft) -> El {
             c.height,
             c.fps.unwrap_or(d.setup.canvas.fps)
         );
-        rows.push(
+        let mut rows = vec![
             band()
                 .key(format!("settings/canvas/{id}"))
                 .role("button")
@@ -175,21 +181,34 @@ pub(super) fn view(s: &App, d: &Draft) -> El {
                 .hover_fill(kit::hover())
                 .on_press(move |s: &mut App| change(s, |d| d.canvas = (!selected).then_some(id)))
                 .child(
-                    kit::label(label)
+                    kit::label(&label)
                         .color(if selected { kit::accent() } else { kit::ink() })
                         .grow(1.0)
                         .truncate(),
                 )
                 .child(kit::muted(info)),
-        );
+        ];
         if !selected {
+            group.push(at("video/canvases", bands(rows)).named(label));
             continue;
         }
+        let name = kit::field(
+            format!("settings/{id}/name"),
+            c.name.as_deref().unwrap_or_default(),
+            &label,
+            move |s, text| {
+                edit(s, |d| {
+                    if let Some(c) = d.setup.extra_canvas_mut(id) {
+                        c.name = (!text.trim().is_empty()).then_some(text);
+                    }
+                })
+            },
+        );
+        rows.push(setting("Name", name.label("Canvas name")));
         let pixels = size(
             number(
                 d,
-                &format!("{id}/w"),
-                "Extra canvas width",
+                Field("video/canvases", &format!("{id}/w"), "Extra canvas width"),
                 c.width,
                 16..=8192,
                 move |d, v| {
@@ -200,8 +219,7 @@ pub(super) fn view(s: &App, d: &Draft) -> El {
             ),
             number(
                 d,
-                &format!("{id}/h"),
-                "Extra canvas height",
+                Field("video/canvases", &format!("{id}/h"), "Extra canvas height"),
                 c.height,
                 16..=8192,
                 move |d, v| {
@@ -290,16 +308,11 @@ pub(super) fn view(s: &App, d: &Draft) -> El {
                 move |s| change(s, |d| remove(d, id)),
             )));
         }
+        group.push(at("video/canvases", bands(rows)).named(label));
     }
     if ids.len() < MAX_EXTRA_CANVASES {
-        rows.push(setting(
-            "Add a canvas",
-            choices("canvas/add", None, PRESETS, add),
-        ));
+        let add = choices("canvas/add", None, PRESETS, add);
+        group.push(at("video/canvases", setting("Add a canvas", add)));
     }
-    col()
-        .child(main)
-        .child(group("Extra Canvases", rows).child(hint(
-            "Each canvas can have its own layout, recording and stream.",
-        )))
+    group.hint("Each canvas can have its own layout, recording and stream.")
 }

@@ -64,6 +64,27 @@ fn one_press_covers_and_says_what_viewers_see_and_one_press_uncovers() {
 }
 
 #[test]
+fn search_opens_under_what_viewers_see() {
+    for size in [(1280., 800.), (960., 620.)] {
+        for studio in [false, true] {
+            let mut desk = Desk::sized(size);
+            desk.status["scene"] = json!("main");
+            desk.rt.state.session.studio = studio;
+            let mut long = covered();
+            long["reason"] = json!("a password is on screen in the browser behind this");
+            elsewhere(&mut desk, long);
+            desk.wait(4.);
+            desk.press(rune::Key::Command('k'), rune::Mods::CMD, false);
+            desk.wait(1.);
+            let at = |key: &str| desk.rt.presented(key).expect(key).0;
+            let (banner, search) = (at("cover:banner"), at("palette:surface"));
+            assert!(!overlaps(banner, search), "{banner:?} {search:?}");
+            assert!(search[1] + search[3] <= size.1, "{size:?} {search:?}");
+        }
+    }
+}
+
+#[test]
 fn a_cover_that_failed_says_so_and_can_be_tried_again() {
     let mut desk = Desk::new();
     desk.click("cover");

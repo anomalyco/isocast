@@ -5,6 +5,7 @@ use rune::{El, FileDialogOptions, ScrollSpec, Tx, col, row};
 use serde_json::{Value, json};
 
 use super::{close_button, enabled, form_row, picker, ready, sheet, warning};
+use crate::palette::Item;
 use crate::{App, engine, kit};
 
 const KINDS: &[(&str, &str)] = &[
@@ -211,6 +212,50 @@ pub fn transitions(s: &App) -> El {
         .fill(kit::panel())
         .child(header)
         .child(body)
+}
+
+/// What this dock does, for Search.
+pub fn actions(s: &App, out: &mut Vec<Item>) {
+    const HERE: &str = "Scene Transitions";
+    let (now, preset) = (kind(s), selected_preset(s));
+    for &(id, title) in KINDS {
+        let more = if id == "stinger" { "…" } else { "" };
+        out.push(
+            Item::new(
+                format!("transition/{id}/kind/set"),
+                format!("Set Transition to {title}{more}"),
+                HERE,
+                move |s| choose(s, id),
+            )
+            .unless(preset.is_none() && now == id, "In use")
+            .when(ready(s)),
+        );
+    }
+    let presets = s.session.setup.iter().flat_map(|x| &x.transition_presets);
+    for (label, _) in presets {
+        let id = label.clone();
+        out.push(
+            Item::new(
+                format!("transition/{label}/preset/set"),
+                format!("Set Transition to {label}"),
+                HERE,
+                move |s| choose_preset(s, &id),
+            )
+            .also(&["transition preset"])
+            .unless(preset == Some(label.as_str()), "In use")
+            .when(ready(s)),
+        );
+    }
+    out.push(
+        Item::new(
+            "transition/current/properties/open",
+            format!("{} Transition Properties…", name(now)),
+            HERE,
+            |s| open(s, kind(s)),
+        )
+        .also(&["easing", "direction"])
+        .when(ready(s) && !matches!(now, "cut" | "fade")),
+    );
 }
 
 fn choose(s: &mut App, k: &'static str) {

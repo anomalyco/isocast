@@ -39,14 +39,16 @@ impl TemplateId {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateOptions {
-    /// What the stream is about, shown under your handle.
+    /// What the stream is about, shown under your handle in Starting soon, Be
+    /// right back and Ending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Your name or handle, as viewers should read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
-    /// The colour of the handle and the countdown: `#rgb` or `#rrggbb`. One
-    /// too dark to read on the dark background is lightened.
+    /// The channel's colour, `#rgb` or `#rrggbb`: it fills Starting soon, Be
+    /// right back and Ending and the name plate, which are near-black
+    /// without. The words on it are near-black or off-white, whichever reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accent: Option<Color>,
     /// The display to show: "main" (if absent), or an id or name from
@@ -309,17 +311,19 @@ pub struct Built {
     pub notes: Vec<String>,
 }
 
-// The look: flat near-black, off-white type and one accent.
+// The look: flat fields of near-black and the channel's colour, and type in
+// near-black or off-white.
 const BACKGROUND: &str = "#121212";
 const PLACEHOLDER: &str = "#262626";
 const INK: &str = "#f2f2f2";
-const QUIET: &str = "#b8b8b8";
-const ACCENT: &str = "#ffb224";
 
 /// The chat's size and text on a 1920×1080 canvas. Every scene shows it in
 /// this shape, so its text is only ever scaled down.
 const CHAT: (f32, f32) = (560.0, 780.0);
 const CHAT_TEXT: f32 = 40.0;
+/// The narrowest it is shown, on a canvas whose short side is 1080: its text
+/// is 28 pixels there, about 10 points on a phone.
+const CHAT_LEAST: f32 = 392.0;
 
 /// Make `stream-starter` from `devices` for `canvases`. Fails only for a
 /// choice that can't be right (a bad colour, an empty channel), naming the
@@ -349,7 +353,7 @@ pub fn build(
         missing: Vec::new(),
         notes: Vec::new(),
     };
-    let accent = accent(options.accent.as_ref(), &mut made.notes)?;
+    let (accent, ink) = accent(options.accent.as_ref(), &mut made.notes)?;
     let screen_aspect = made.screen(devices, options.screen.as_deref());
     let camera = made.camera(devices, options.camera.as_deref());
     let mut talk = Vec::new();
@@ -371,25 +375,40 @@ pub fn build(
     let chat = match options.chat.as_deref() {
         None => false,
         Some(channel) => {
+            let (width, height) = main.chat();
             let chat = ChatSource {
-                width: main.px(CHAT.0) as u32,
-                height: main.px(CHAT.1) as u32,
-                text_size: (main.px(CHAT_TEXT) as u32).max(8),
+                width: width as u32,
+                height: height as u32,
+                text_size: ((CHAT_TEXT * width / CHAT.0).round() as u32).max(8),
                 ..ChatSource::new(channel)
             };
             let login = chat
                 .login()
                 .map_err(|problem| format!("options.chat: {problem}"))?;
-            made.add(
-                "chat",
-                "Chat",
-                SourceKind::Chat(ChatSource {
-                    channel: login.clone(),
-                    ..chat
-                }),
-                format!("twitch.tv/{login}"),
-            );
-            true
+            let others = canvases.others.iter();
+            let frames: Vec<Frame> = std::iter::once(main)
+                .chain(others.map(|(_, width, height)| Frame::new(*width, *height)))
+                .collect();
+            if frames.iter().any(|frame| frame.tall) {
+                made.notes.push(
+                    "The chat isn't in vertical layouts: phone apps draw their own over the \
+                     picture."
+                        .into(),
+                );
+            }
+            let shown = frames.iter().any(|frame| !frame.tall);
+            if shown {
+                made.add(
+                    "chat",
+                    "Chat",
+                    SourceKind::Chat(ChatSource {
+                        channel: login.clone(),
+                        ..chat
+                    }),
+                    format!("twitch.tv/{login}"),
+                );
+            }
+            shown
         }
     };
     let music = match line("music", &options.music, 4096)? {
@@ -437,13 +456,13 @@ pub fn build(
             if !(1..=600).contains(&minutes) {
                 return Err("options.countdown_minutes: must be from 1 to 600".into());
             }
-            let size = main.px(COUNTDOWN_TEXT);
+            let size = main.px(main.message_text());
             let kind = SourceKind::Text(TextSource {
                 text: None,
                 countdown_seconds: Some(minutes * 60),
                 width: Some((size * 4.5).round() as u32),
                 height: Some((size * COUNTDOWN_LINE).round() as u32),
-                ..text("", size, 700, &accent)
+                ..text("", size, 700, ink)
             });
             made.add("countdown", "Countdown", kind, format!("{minutes}:00"));
             made.notes.push(format!(
@@ -458,6 +477,7 @@ pub fn build(
         title: line("title", &options.title, 120)?,
         handle: line("handle", &options.handle, 50)?,
         accent,
+        ink,
         screen_aspect,
         camera,
         chat,
@@ -492,11 +512,19 @@ pub fn build(
     Ok(made)
 }
 
-/// The accent to draw with: the one asked for, lightened until it reads on
-/// the dark background.
-fn accent(given: Option<&Color>, notes: &mut Vec<String>) -> Result<String, String> {
+/// The accent to fill with, if one is given, and what reads on it: near-black
+/// or off-white.
+fn accent(
+    given: Option<&Color>,
+    notes: &mut Vec<String>,
+) -> Result<(Option<String>, &'static str), String> {
     let Some(given) = given else {
-        return Ok(ACCENT.into());
+        notes.push(
+            "Starting soon, Be right back and Ending are near-black: `options.accent`, a colour \
+             that suits the channel, fills them and makes them its own."
+                .into(),
+        );
+        return Ok((None, INK));
     };
     let Some([r, g, b, _]) = given.rgba() else {
         return Err(format!(
@@ -504,23 +532,18 @@ fn accent(given: Option<&Color>, notes: &mut Vec<String>) -> Result<String, Stri
             given.0
         ));
     };
-    let ground = luminance([0x12 as f32 / 255.0; 3]);
-    let mut color = [r, g, b];
-    let mut lightened = false;
-    while (luminance(color) + 0.05) / (ground + 0.05) < 4.5 {
-        color = color.map(|c| c + (1.0 - c) * 0.08);
-        lightened = true;
-    }
-    let [r, g, b] = color.map(|c| (c * 255.0).round() as u8);
-    let hex = format!("#{r:02x}{g:02x}{b:02x}");
-    if lightened {
-        notes.push(format!(
-            "The accent {} is too dark to read on the dark background, so it is lightened to \
-             {hex}.",
-            given.0
-        ));
-    }
-    Ok(hex)
+    let contrast = |ink: &str| {
+        let [ir, ig, ib, _] = Color(ink.into()).rgba().expect("a colour");
+        let (a, b) = (luminance([r, g, b]) + 0.05, luminance([ir, ig, ib]) + 0.05);
+        a.max(b) / a.min(b)
+    };
+    let ink = if contrast(BACKGROUND) >= contrast(INK) {
+        BACKGROUND
+    } else {
+        INK
+    };
+    let hex = [r, g, b].map(|c| format!("{:02x}", (c * 255.0).round() as u8));
+    Ok((Some(format!("#{}", hex.concat())), ink))
 }
 
 /// WCAG's relative luminance of an sRGB colour.
@@ -878,7 +901,31 @@ impl Frame {
     fn px(&self, size: f32) -> f32 {
         (size * self.scale).round()
     }
+
+    /// The size of a holding scene's words: "Thanks for" fills the line.
+    fn message_text(&self) -> f32 {
+        if self.tall { 164.0 } else { 220.0 }
+    }
+
+    /// The narrowest the chat reads on a phone.
+    fn chat_least(&self) -> f32 {
+        (CHAT_LEAST * self.width.min(self.height) / 1080.0).round()
+    }
+
+    /// The chat at its designed size, or as large as it must be to read.
+    fn chat(&self) -> (f32, f32) {
+        let width = self.px(CHAT.0).max(self.chat_least());
+        (width, (width * CHAT.1 / CHAT.0).round())
+    }
 }
+
+/// What phone apps draw over a tall picture, at 1080×1920: their bars at the
+/// top, captions, comments and gifts at the bottom, buttons down the right
+/// (the widest of TikTok's, Shorts' and Reels' own guides). Words, faces and
+/// the screen keep clear of them.
+const PHONE_TOP: f32 = 270.0;
+const PHONE_BOTTOM: f32 = 670.0;
+const PHONE_RIGHT: f32 = 130.0;
 
 /// A box in canvas pixels.
 #[derive(Debug, Clone, Copy)]
@@ -925,31 +972,38 @@ impl Area {
     }
 }
 
-/// The words of a holding scene, on as many lines as they are drawn.
-fn message(scene: &str) -> &'static [&'static str] {
+/// The words of a holding scene, on the lines they are drawn. A countdown is
+/// the second line.
+fn message(scene: &str, countdown: bool) -> &'static [&'static str] {
     match scene {
-        STARTING => &["Starting soon"],
-        BREAK => &["Be right back"],
+        STARTING if countdown => &["Starting in"],
+        STARTING => &["Starting", "soon"],
+        BREAK => &["Be right", "back"],
         _ => &["Thanks for", "watching"],
     }
 }
 
-/// Tight, but with room for the last line's descenders.
+/// A message of two lines is set tight, with padding for what hangs below its
+/// last line; one line above a countdown has that room in its line.
 const MESSAGE_LINE: f32 = 1.18;
-const COUNTDOWN_TEXT: f32 = 96.0;
+const TIGHT_LINE: f32 = 1.0;
+const TIGHT_PAD: f32 = 32.0;
 const COUNTDOWN_LINE: f32 = 1.15;
-/// The handle and title of the holding scenes.
+/// The handle and title of the holding scenes, and the name on the camera.
+/// With the words' own size, the only two there are; the countdown is as
+/// large as the words.
 const LABEL_TEXT: f32 = 56.0;
 const LABEL_LINE: f32 = 1.2;
-/// How far apart pictures sit, and how round their corners are.
+/// How far apart pictures sit.
 const GAP: f32 = 24.0;
-const ROUND: f32 = 12.0;
 
 /// Everything the scenes show.
 struct Look {
     title: Option<String>,
     handle: Option<String>,
-    accent: String,
+    accent: Option<String>,
+    /// What reads on the accent, or on near-black without one.
+    ink: &'static str,
     /// The screen's width over its height.
     screen_aspect: f32,
     /// There is a real camera (else a placeholder).
@@ -965,14 +1019,14 @@ impl Look {
     /// Scene `id`'s items on `frame`, back to front.
     fn items(&self, id: &str, frame: Frame) -> Vec<SceneItem> {
         let mut items = Vec::new();
+        let ground = match &self.accent {
+            Some(accent) if !matches!(id, LIVE | CAMERA) => accent,
+            _ => BACKGROUND,
+        };
+        let whole = Area::new(0.0, 0.0, frame.width, frame.height);
         items.push(SceneItem {
-            id: Some("background".into()),
             locked: true,
-            style: Style {
-                background: Some(Color(BACKGROUND.into())),
-                ..Style::default()
-            },
-            ..item(Area::new(0.0, 0.0, frame.width, frame.height))
+            ..field("background", whole, ground)
         });
         let audio = match id {
             LIVE if frame.tall => {
@@ -1007,24 +1061,31 @@ impl Look {
         items
     }
 
-    /// Starting soon, Be right back and Ending: who and what at the top,
-    /// the scene's words at the bottom, the chat beside or between them.
+    /// Starting soon, Be right back and Ending: who and what at the top, the
+    /// scene's words large at the bottom, all on the channel's colour, and
+    /// the chat beside them on near-black, where its names' colours read.
     fn holding(&self, id: &str, frame: Frame, items: &mut Vec<SceneItem>) {
         let px = |size| frame.px(size);
-        // A tall canvas keeps clear of where phone apps draw their own
-        // buttons and captions.
-        let (side, top, bottom) = if frame.tall {
-            (px(72.0), px(200.0), frame.height - px(400.0))
+        let (side, right, top, bottom) = if frame.tall {
+            let bottom = frame.height - px(PHONE_BOTTOM);
+            (px(72.0), px(PHONE_RIGHT), px(PHONE_TOP), bottom)
         } else {
-            (px(96.0), px(88.0), frame.height - px(88.0))
+            (px(64.0), px(64.0), px(56.0), frame.height - px(40.0))
         };
-        let full = frame.width - 2.0 * side;
-        let beside = self.chat && !frame.tall;
-        let width = if beside {
-            full - px(CHAT.0) - px(64.0)
-        } else {
-            full
-        };
+        let mut width = frame.width - side - right;
+        if self.chat && !frame.tall {
+            let margin = px(48.0);
+            let w = px(488.0).max(frame.chat_least());
+            let h = (w * CHAT.1 / CHAT.0).round();
+            let column = w + 2.0 * margin;
+            width -= column;
+            if self.accent.is_some() {
+                let panel = Area::new(frame.width - column, 0.0, column, frame.height);
+                items.push(field("chat-panel", panel, BACKGROUND));
+            }
+            let (x, y) = (frame.width - margin - w, frame.height - px(64.0) - h);
+            items.push(chat(Area::new(x, y, w, h), Align::BottomRight));
+        }
 
         let mut y = top;
         let label = px(LABEL_TEXT);
@@ -1037,20 +1098,38 @@ impl Look {
                 Align::TopLeft,
                 label,
                 700,
-                &self.accent,
+                self.ink,
             ));
-            y = area.bottom() + px(4.0);
+            y = area.bottom();
         }
         if let Some(title) = &self.title {
             let area = Area::new(side, y, width, (label * LABEL_LINE * 3.0).round());
-            items.push(words("title", title, area, Align::TopLeft, label, 500, INK));
-            y = area.bottom();
+            items.push(words(
+                "title",
+                title,
+                area,
+                Align::TopLeft,
+                label,
+                700,
+                self.ink,
+            ));
         }
 
-        let size = px(if frame.tall { 136.0 } else { 152.0 });
-        let lines = message(id);
-        let height = (size * MESSAGE_LINE * lines.len() as f32).round();
-        let area = Area::new(side, bottom - height, width, height);
+        let size = px(frame.message_text());
+        let countdown = self.countdown && id == STARTING;
+        let lines = message(id, countdown);
+        let (line_height, pad) = if countdown {
+            (MESSAGE_LINE, 0.0)
+        } else {
+            (TIGHT_LINE, px(TIGHT_PAD))
+        };
+        let line = (size * line_height).round();
+        let area = Area::new(
+            side - pad,
+            bottom - 2.0 * line - pad,
+            width + 2.0 * pad,
+            line * lines.len() as f32 + 2.0 * pad,
+        );
         let mut big = words(
             "message",
             &lines.join("\n"),
@@ -1058,50 +1137,27 @@ impl Look {
             Align::BottomLeft,
             size,
             700,
-            INK,
+            self.ink,
         );
         if let Some(Content {
             kind: ContentKind::Text(text),
             ..
         }) = &mut big.content
         {
-            text.line_height = MESSAGE_LINE;
+            text.line_height = line_height;
+            text.padding = pad as u32;
             text.wrap_width = None;
         }
         items.push(big);
-        let mut room = area.y;
-        if self.countdown && id == STARTING {
-            let size = px(COUNTDOWN_TEXT);
+        if countdown {
             let (w, h) = ((size * 4.5).round(), (size * COUNTDOWN_LINE).round());
-            let area = Area::new(side, area.y - h, w, h);
+            let area = Area::new(side, area.bottom(), w.min(width), h);
             items.push(SceneItem {
                 source: Some("countdown".into()),
                 fit: Fit::Contain,
                 align: Align::Left,
                 ..item(area)
             });
-            room = area.y;
-        }
-
-        if beside {
-            let area = Area::new(side + full - px(CHAT.0), 0.0, px(CHAT.0), px(CHAT.1));
-            items.push(chat(
-                Area {
-                    y: bottom - area.height,
-                    ..area
-                },
-                Align::BottomRight,
-            ));
-        } else if self.chat {
-            // The same height in every holding scene: what is left with the
-            // longest words and the countdown.
-            let room = room.min(bottom - (size * MESSAGE_LINE * 2.0).round()) - px(48.0);
-            let from = y.max(top + px(290.0)) + px(40.0);
-            let height = (room - from).min(px(720.0));
-            if height >= px(240.0) {
-                let area = Area::new(side, from, full, height).fit(CHAT.0 / CHAT.1);
-                items.push(chat(area, Align::BottomLeft));
-            }
         }
     }
 
@@ -1120,40 +1176,37 @@ impl Look {
             });
             let (w, h) = (px(480.0), px(270.0));
             let corner = Area::new(frame.width - margin - w, frame.height - margin - h, w, h);
-            items.push(self.camera_box(corner, frame));
+            items.push(self.camera_box(corner));
             return;
         }
-        let caption = self.title.is_some() || self.handle.is_some();
-        let line = (px(44.0) * LABEL_LINE).round();
-        let below = if caption { gap + line } else { 0.0 };
         let room = frame.width - 2.0 * margin - gap;
-        let tall = frame.height - 2.0 * margin - below;
-        let column = (room - tall * self.screen_aspect).clamp(px(392.0), px(CHAT.0));
+        let tall = frame.height - 2.0 * margin;
+        let column = (room - tall * self.screen_aspect).clamp(frame.chat_least(), frame.chat().0);
         let screen = Area::new(margin, 0.0, room - column, tall).fit(self.screen_aspect);
-        // The screen and its caption sit in the middle of the canvas.
         let screen = Area {
-            y: ((frame.height - screen.height - below) / 2.0).round(),
+            y: ((frame.height - screen.height) / 2.0).round(),
             ..screen
         };
         items.push(SceneItem {
             source: Some("screen".into()),
             fit: Fit::Contain,
             scale_filter: ScaleFilter::Area,
-            style: rounded(frame),
             ..item(screen)
         });
         let left = frame.width - margin - column;
         let camera = Area::new(left, screen.y, column, (column * 9.0 / 16.0).round());
-        items.push(self.camera_box(camera, frame));
+        items.push(self.camera_box(camera));
         let from = if self.camera {
             camera.bottom() + gap
         } else {
             screen.y
         };
-        // A short screen (an ultrawide) leaves the chat room below it.
+        // A short screen (an ultrawide, or a squarer canvas) leaves the chat
+        // room below it.
+        let least = (frame.chat_least() * CHAT.1 / CHAT.0).round();
         let bottom = screen
             .bottom()
-            .max((from + px(420.0)).min(frame.height - margin));
+            .max((from + least).min(frame.height - margin));
         let area = Area::new(left, from, column, bottom - from);
         let shown = area.fit(CHAT.0 / CHAT.1);
         items.push(chat(
@@ -1163,163 +1216,107 @@ impl Look {
             },
             Align::BottomLeft,
         ));
-        if caption {
-            let y = screen.bottom() + gap;
-            let size = px(44.0);
-            // The title runs from the left; the handle ends at the screen's
-            // edge, or takes the title's place.
-            let handle = if self.handle.is_some() && self.title.is_some() {
-                (screen.width * 0.35).round()
-            } else {
-                0.0
-            };
-            if let Some(title) = &self.title {
-                let area = Area::new(margin, y, screen.width - handle - gap, line);
-                items.push(words("title", title, area, Align::Left, size, 500, INK));
-                unwrapped(items);
-            }
-            if let Some(name) = &self.handle {
-                let (area, align) = if self.title.is_some() {
-                    let left = screen.right() - handle;
-                    (Area::new(left, y, handle, line), Align::Right)
-                } else {
-                    (Area::new(margin, y, screen.width, line), Align::Left)
-                };
-                items.push(words("handle", name, area, align, size, 700, &self.accent));
-                unwrapped(items);
-            }
-        }
     }
 
-    /// The screen across the top, the camera and the chat under it.
+    /// The screen under phone apps' top bars, and the camera from there to the
+    /// bottom edge: a face sits in a picture's upper half, above what the apps
+    /// draw at the bottom, their own chat included.
     fn live_tall(&self, frame: Frame, items: &mut Vec<SceneItem>) {
-        let px = |size| frame.px(size);
-        let (margin, gap) = (px(48.0), px(GAP));
-        let (top, bottom) = (px(192.0), frame.height - px(384.0));
-        let width = frame.width - 2.0 * margin;
-        let alone = !self.camera && !self.chat;
-        let room = Area::new(
-            margin,
-            top,
-            width,
-            if alone { bottom - top } else { px(640.0) },
-        );
-        let mut screen = room.fit(self.screen_aspect);
+        let (top, bottom) = (frame.px(PHONE_TOP), frame.height - frame.px(PHONE_BOTTOM));
+        let most = if self.camera {
+            frame.px(640.0)
+        } else {
+            bottom - top
+        };
+        let mut screen = Area::new(0.0, top, frame.width, most).fit(self.screen_aspect);
         screen.x = ((frame.width - screen.width) / 2.0).round();
-        if alone {
-            screen.y = ((frame.height - screen.height) / 2.0).round();
+        if !self.camera {
+            screen.y = (top + (most - screen.height) / 2.0).round();
         }
         items.push(SceneItem {
             source: Some("screen".into()),
             fit: Fit::Contain,
             scale_filter: ScaleFilter::Area,
-            style: rounded(frame),
             ..item(screen)
         });
-        let from = screen.bottom() + gap;
-        let height = (bottom - from).max(px(240.0));
-        let camera_width = if self.chat {
-            ((width - gap) * 0.54).round()
-        } else {
-            width
-        };
-        let camera = Area::new(margin, from, camera_width, height);
-        items.push(self.camera_box(camera, frame));
-        if self.chat {
-            let left = if self.camera {
-                camera.right() + gap
-            } else {
-                margin
-            };
-            let area = Area::new(left, from, margin + width - left, height);
-            let shown = area.fit(CHAT.0 / CHAT.1);
-            items.push(chat(
-                Area {
-                    y: area.bottom() - shown.height,
-                    ..shown
-                },
-                Align::BottomLeft,
-            ));
-        }
+        let from = screen.bottom().round();
+        let camera = Area::new(0.0, from, frame.width, frame.height - from);
+        items.push(self.camera_box(camera));
     }
 
     /// The camera filling the canvas, with a name plate and the chat.
     fn camera_alone(&self, frame: Frame, items: &mut Vec<SceneItem>) {
         let px = |size| frame.px(size);
         let margin = px(48.0);
-        let bottom = if frame.tall { px(384.0) } else { margin };
         items.push(SceneItem {
             source: Some("camera".into()),
             fit: Fit::Cover,
             ..item(Area::new(0.0, 0.0, frame.width, frame.height))
         });
-        // On a tall canvas the chat would cover the face, and phone apps show
-        // their own over it.
         if self.chat && !frame.tall {
-            let (w, h) = (px(CHAT.0 * 0.8), px(CHAT.1 * 0.8));
+            let w = px(CHAT.0 * 0.8).max(frame.chat_least());
+            let h = (w * CHAT.1 / CHAT.0).round();
             let (x, y) = (frame.width - margin - w, frame.height - margin - h);
             items.push(chat(Area::new(x, y, w, h), Align::BottomLeft));
         }
-        let mut plate = Vec::new();
-        for (id, text, size, weight, color) in [
-            ("handle", &self.handle, 48.0, 700, INK),
-            ("title", &self.title, 40.0, 500, QUIET),
-        ] {
-            if let Some(text) = text {
-                plate.push(SceneItem {
-                    id: Some(id.into()),
-                    content: Some(Content::text(self::text(text, px(size), weight, color))),
-                    rect: None,
-                    layout: Some(Layout::default()),
-                    fit: Fit::ScaleDown,
-                    align: Align::Left,
-                    ..item(Area::new(0.0, 0.0, 1.0, 1.0))
-                });
-            }
-        }
-        if plate.is_empty() {
+        // Phone apps show the name and the title themselves.
+        if frame.tall {
             return;
         }
+        let Some(handle) = &self.handle else {
+            return;
+        };
+        let pad = Sides::Pair([Length::Px(px(16.0)), Length::Px(px(28.0))]);
+        let name = text(handle, px(LABEL_TEXT), 700, self.ink);
         items.push(SceneItem {
-            id: Some("name-plate".into()),
             rect: None,
             layout: Some(Layout {
                 position: Some(Position::Absolute),
                 left: Some(Length::Px(margin)),
-                bottom: Some(Length::Px(bottom)),
+                bottom: Some(Length::Px(margin)),
                 max_width: Some(Length::Px((frame.width * 0.62).round())),
                 display: Some(LayoutDisplay::Flex),
-                direction: Some(layout::FlexDirection::Column),
-                padding: Some(Sides::Pair([Length::Px(px(18.0)), Length::Px(px(28.0))])),
+                padding: Some(pad),
                 ..Layout::default()
             }),
-            style: Style {
-                background: Some(Color(BACKGROUND.into())),
-                radius: Radius::All(px(ROUND)),
-                ..Style::default()
-            },
-            children: plate,
-            ..item(Area::new(0.0, 0.0, 1.0, 1.0))
+            children: vec![SceneItem {
+                id: Some("handle".into()),
+                content: Some(Content::text(name)),
+                rect: None,
+                layout: Some(Layout::default()),
+                fit: Fit::ScaleDown,
+                align: Align::Left,
+                ..item(Area::new(0.0, 0.0, 1.0, 1.0))
+            }],
+            ..field(
+                "name-plate",
+                Area::new(0.0, 0.0, 1.0, 1.0),
+                self.accent.as_deref().unwrap_or(BACKGROUND),
+            )
         });
     }
 
     /// The camera cropped to `area`; hidden while it is a placeholder.
-    fn camera_box(&self, area: Area, frame: Frame) -> SceneItem {
+    fn camera_box(&self, area: Area) -> SceneItem {
         SceneItem {
             source: Some("camera".into()),
             fit: Fit::Cover,
             scale_filter: ScaleFilter::Area,
             visible: self.camera,
-            style: rounded(frame),
             ..item(area)
         }
     }
 }
 
-fn rounded(frame: Frame) -> Style {
-    Style {
-        radius: Radius::All(frame.px(ROUND)),
-        ..Style::default()
+/// A plain box of one colour.
+fn field(id: &str, area: Area, color: &str) -> SceneItem {
+    SceneItem {
+        id: Some(id.into()),
+        style: Style {
+            background: Some(Color(color.into())),
+            ..Style::default()
+        },
+        ..item(area)
     }
 }
 
@@ -1330,17 +1327,6 @@ fn chat(area: Area, align: Align) -> SceneItem {
         align,
         scale_filter: ScaleFilter::Area,
         ..item(area)
-    }
-}
-
-/// Text that is shrunk to its area's one line instead of wrapped.
-fn unwrapped(items: &mut [SceneItem]) {
-    if let Some(Content {
-        kind: ContentKind::Text(text),
-        ..
-    }) = items.last_mut().and_then(|item| item.content.as_mut())
-    {
-        text.wrap_width = None;
     }
 }
 
@@ -1651,6 +1637,7 @@ mod tests {
             chat: Some("https://twitch.tv/Someone".into()),
             music: Some("~/song.m4a".into()),
             countdown_minutes: Some(5),
+            accent: Some(Color("#6cc24a".into())),
             ..TemplateOptions::default()
         }
     }
@@ -1776,7 +1763,10 @@ mod tests {
                         // but for a camera in a full screen's corner and the
                         // chat over a full camera.
                         let full = |r: &Rect| (r.width, r.height) == (w, h);
-                        let placed: Vec<_> = boxes.iter().filter(|(_, r)| !full(r)).collect();
+                        let placed: Vec<_> = boxes
+                            .iter()
+                            .filter(|(id, r)| *id != "chat-panel" && !full(r))
+                            .collect();
                         for (i, (a, ra)) in placed.iter().enumerate() {
                             for (b, rb) in &placed[i + 1..] {
                                 assert!(!overlap(ra, rb), "{a} covers {b} in {at}");
@@ -1999,21 +1989,21 @@ mod tests {
     }
 
     #[test]
-    fn a_dark_accent_is_lightened_until_it_reads() {
+    fn an_accent_is_kept_and_the_words_on_it_read() {
         let mut notes = Vec::new();
-        assert_eq!(
-            accent(Some(&Color("#ffcc00".into())), &mut notes).unwrap(),
-            "#ffcc00"
-        );
-        assert_eq!(notes, [] as [String; 0]);
-        for dark in ["#000", "#1a1a80", "#5a0000"] {
-            let light = Color(accent(Some(&Color(dark.into())), &mut notes).unwrap());
-            let [r, g, b, _] = light.rgba().unwrap();
-            let ground = luminance([0x12 as f32 / 255.0; 3]);
-            let contrast = (luminance([r, g, b]) + 0.05) / (ground + 0.05);
-            assert!(contrast > 4.4, "{dark} became {light:?}, {contrast}");
+        for (given, kept, words) in [
+            ("#ffcc00", "#ffcc00", BACKGROUND),
+            ("#6cc24a", "#6cc24a", BACKGROUND),
+            ("#1a1a80", "#1a1a80", INK),
+            ("#000", "#000000", INK),
+        ] {
+            let made = accent(Some(&Color(given.into())), &mut notes).unwrap();
+            assert_eq!(made, (Some(kept.into()), words), "{given}");
         }
-        assert_eq!(notes.len(), 3);
+        assert_eq!(notes, [] as [String; 0]);
+        // Without one, the result says what it would do.
+        assert_eq!(accent(None, &mut notes).unwrap(), (None, INK));
+        assert!(notes[0].contains("options.accent"));
     }
 
     #[test]

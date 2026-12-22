@@ -9,12 +9,18 @@ use isocast_protocol::api::{AudioLevel, SourceRun};
 use rune::{El, Live, LiveRev, Shape, Tx, WakeKey, col, el};
 
 use super::State;
+use crate::app::NEXT_REFRESH;
 use crate::{App, kit};
 
 const FLOOR: f32 = -60.;
 const HOLD: f64 = 1.5;
 const STALE: f64 = 1.5;
-const FRAME: f64 = 1. / 30.;
+/// The longest step a bar takes at once, after the window was busy or away.
+const STEP: f64 = 1. / 15.;
+/// A rising bar is this many seconds behind the sound: two or three frames,
+/// so it moves between the engine's packets instead of standing and jumping.
+/// The peak's mark is where the sound was, at once.
+const RISE: f32 = 0.018;
 const PROGRAM: &str = "program";
 const WAKE: WakeKey = WakeKey::new(u64::from_be_bytes(*b"isometer"));
 
@@ -23,6 +29,9 @@ pub(super) struct Bank {
     strips: RefCell<HashMap<String, Rc<Meter>>>,
     program: [Rc<Meter>; 2],
     arrived: HashMap<String, f64>,
+    /// The window could not be seen: the bars stood still, and show the sound
+    /// as it is at once when it can.
+    away: Cell<bool>,
 }
 
 impl State {
@@ -59,7 +68,7 @@ impl Bank {
         let gain = src.audio.gain_db;
         // Muting changes the colour, not what the source hears.
         let target = level.map(|l| (l.rms_db + gain, l.peak_db + gain));
-        meter.step(s.now, target)
+        meter.step(s.now, target, self.away.get())
     }
 
     pub(super) fn for_source(&self, s: &App, src: &Source) -> Rc<Meter> {
@@ -83,16 +92,22 @@ impl Bank {
                 Some(ch) => (ch[i].rms_db, ch[i].peak_db),
                 None => (l.rms_db, l.peak_db),
             });
-            due = due.min(bar.step(s.now, target));
+            due = due.min(bar.step(s.now, target, self.away.get()));
         }
         due
     }
 }
 
 /// Drive only falling bars and expiring peaks between packets. LiveRev
-/// notifies the renderer; this never requests a view commit.
+/// notifies the renderer; this never requests a view commit. In a window that
+/// can't be seen nothing moves and nothing asks to; Rune polls once when it can.
 pub fn poll(s: &App, tx: &mut Tx) {
     let bank = &s.mixer.meters;
+    if !tx.window_visible() {
+        bank.away.set(true);
+        tx.cancel_wake(WAKE);
+        return;
+    }
     let mut due = f64::INFINITY;
     let mut strips = bank.strips.borrow_mut();
     // Paint closures retain the meters of mounted rows. No work for a
@@ -113,6 +128,7 @@ pub fn poll(s: &App, tx: &mut Tx) {
             }
         }
     }
+    bank.away.set(false);
     if due.is_finite() {
         tx.wake_at_key(WAKE, due);
     } else {
@@ -156,28 +172,28 @@ impl Default for Meter {
 }
 
 impl Meter {
-    fn step(&self, now: f64, target: Option<(f64, f64)>) -> f64 {
+    /// Where the bar is now, and when it moves next. `snap`: at the sound, at once.
+    fn step(&self, now: f64, target: Option<(f64, f64)>, snap: bool) -> f64 {
         let (rms, peak) = target.map_or((FLOOR, FLOOR), |(rms, peak)| {
             ((rms as f32).max(FLOOR), (peak as f32).max(FLOOR))
         });
         let mut value = self.current.get();
-        // A preview can poll faster than the meter. Show attacks at once,
-        // but let the next scheduled tick do the work of a falling bar.
-        let next = self.last.get() + FRAME;
-        if now < next
-            && rms <= value.rms
-            && peak <= value.peak
-            && (rms < value.rms || peak < value.peak)
-        {
-            return next;
-        }
         // The last packet may be followed by a single wake at its expiry.
         // Don't spend that quiet interval falling before the signal stops.
-        let dt = (now - self.last.replace(now)).clamp(0., 2. * FRAME) as f32;
-        value.rms = rms.max(value.rms - 24. * dt);
-        value.peak = peak.max(value.peak - 32. * dt);
-        if value.peak >= value.hold || now >= self.held_at.get() + HOLD {
-            value.hold = value.peak;
+        let dt = (now - self.last.replace(now)).clamp(0., STEP) as f32;
+        let toward = |from: f32, to: f32, fall: f32| {
+            if snap {
+                to
+            } else if to > from + 0.1 {
+                to + (from - to) * (-dt / RISE).exp()
+            } else {
+                to.max(from - fall * dt)
+            }
+        };
+        value.rms = toward(value.rms, rms, 24.);
+        value.peak = toward(value.peak, peak, 32.);
+        if snap || peak.max(value.peak) >= value.hold || now >= self.held_at.get() + HOLD {
+            value.hold = peak.max(value.peak);
             self.held_at.set(now);
         }
         self.current.set(value);
@@ -193,8 +209,9 @@ impl Meter {
             self.rms.set(lit.rms);
             self.rev.bump();
         }
-        if value.rms > rms || value.peak > peak {
-            now + FRAME
+        // The next refresh, while a bar is on its way.
+        if value.rms != rms || value.peak != peak {
+            now + NEXT_REFRESH
         } else if value.hold > value.peak {
             self.held_at.get() + HOLD
         } else {
@@ -268,4 +285,50 @@ pub(crate) fn master(s: &App, key: &'static str) -> El {
                     .fill(kit::line()),
             )
     })
+}
+
+#[cfg(test)]
+#[test]
+fn a_bar_moves_every_refresh_until_it_is_where_the_sound_is() {
+    let meter = Meter::default();
+    let at = |frame: i32| f64::from(frame) / 60.;
+    meter.step(0., None, false);
+    // Up in a few frames, never past, with the peak's mark there at once.
+    let mut last = FLOOR;
+    for frame in 1..=8 {
+        let next = meter.step(at(frame), Some((-20., -6.)), false);
+        let drawn = meter.drawn.get();
+        assert_eq!(drawn.hold, -6.);
+        assert!(drawn.rms <= -20. && drawn.peak <= -6.);
+        assert!(drawn.rms > last || last > -20.2, "stood at {last}");
+        last = drawn.rms;
+        assert!(next == at(frame) + NEXT_REFRESH || drawn.rms > -20.2);
+    }
+    assert!(last > -20.2, "still at {last} after 8 refreshes");
+    // Down a little each refresh, not in steps of the engine's packets.
+    for frame in 9..=60 {
+        let next = meter.step(at(frame), Some((-60., -60.)), false);
+        let now = meter.drawn.get().rms;
+        assert!((last - now - 0.4).abs() < 0.25, "{last} to {now}");
+        assert_eq!(next, at(frame) + NEXT_REFRESH);
+        last = now;
+    }
+    // At rest it asks for nothing but the mark's end, then nothing at all.
+    for frame in 61..=400 {
+        meter.step(at(frame), None, false);
+    }
+    assert_eq!(meter.step(at(401), None, false), f64::INFINITY);
+    // A steady sound is rest too, once its mark is where the bar is.
+    for frame in 402..=600 {
+        meter.step(at(frame), Some((-12., -12.)), false);
+    }
+    assert_eq!(
+        meter.step(at(601), Some((-12., -12.)), false),
+        f64::INFINITY
+    );
+    // Seen again after a minute: at the sound as it is now, mark and all.
+    let next = meter.step(at(4200), Some((-40., -30.)), true);
+    let drawn = meter.drawn.get();
+    assert_eq!((drawn.rms, drawn.peak, drawn.hold), (-40., -30., -30.));
+    assert_eq!(next, f64::INFINITY);
 }

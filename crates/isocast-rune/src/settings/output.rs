@@ -1,11 +1,10 @@
 //! Recording, per-source ISO routing and replay buffer.
+use isocast_protocol::hello::EngineOs;
 use isocast_protocol::{Codec, Container, EncoderQuality, QualityPreset, Recording, replay};
-use rune::{FileDialogOptions, Tx};
+use rune::{FileDialogOptions, Tx, row};
 
-use super::{
-    App, Draft, El, EngineOs, band, change, choices, col, current, edit, engine, group_with, hint,
-    kit, model, number, row, setting, toggle, units,
-};
+use super::rows::{Field, button, choice, choices, number, setting, toggle, units};
+use super::{App, Draft, El, Group, Row, at, band, change, current, edit, engine, kit, model};
 
 pub(super) fn summary(s: &App, d: &Draft) -> El {
     let canvas = &d.setup.canvas;
@@ -66,18 +65,33 @@ fn browse(s: &mut App, tx: &mut Tx) {
     });
 }
 
-fn revert(key: &'static str, reset: impl Fn(&mut Recording, &Recording) + 'static) -> El {
+/// Puts a group back as it was when Settings opened, once it has changed.
+fn revert(
+    d: &Draft,
+    key: &'static str,
+    reset: impl Fn(&mut Recording, &Recording) + 'static,
+) -> Option<El> {
     let prefix = format!("{key}/");
-    kit::quiet(format!("settings/revert/{key}"), "Revert", move |s| {
+    let mut before = d.setup.recording.clone();
+    reset(&mut before, &d.base.recording);
+    let unfinished = d.invalid.keys().any(|k| k.starts_with(&prefix));
+    if before == d.setup.recording && !unfinished {
+        return None;
+    }
+    let button = kit::quiet(format!("settings/revert/{key}"), "Revert", move |s| {
         edit(s, |d| {
             d.invalid.retain(|k, _| !k.starts_with(&prefix));
             reset(&mut d.setup.recording, &d.base.recording);
         })
-    })
-    .label(format!("Revert {key} settings"))
+    });
+    Some(button.label(format!("Revert {key} settings")))
 }
 
-pub(super) fn view(d: &Draft) -> El {
+pub(super) fn groups(s: &App, d: &Draft) -> Vec<Group> {
+    vec![recording(d), program(d), iso(d), replay_buffer(s, d)]
+}
+
+fn recording(d: &Draft) -> Group {
     let rec = &d.setup.recording;
     let mut path = row().w_full().min_w(0.0).center_y().gap(6.0).child(
         kit::field(
@@ -89,40 +103,22 @@ pub(super) fn view(d: &Draft) -> El {
         .label("Recording folder"),
     );
     if engine::is_local() {
-        path = path.child(
-            row()
-                .key("settings/browse")
-                .role("button")
-                .label("Choose a recording folder")
-                .focusable(true)
-                .tab_always(true)
-                .press_on_return()
-                .focus_ring(1.0, -1.0, kit::accent())
-                .center()
-                .h(26.0)
-                .px(10.0)
-                .radius(5.0)
-                .fill(kit::chrome())
-                .hover_fill(kit::hover())
-                .on_press(browse)
-                .child(kit::label("Browse…")),
-        );
+        let choose = button("settings/browse", "Browse…", |_| {})
+            .label("Choose a recording folder")
+            .shrink_by(0.0)
+            .on_press(browse);
+        path = path.child(choose);
     }
-    let mut rows = vec![setting("Recording path", path)];
-    let program = &rec.program;
-    let iso = &rec.iso;
-    let program_quality = program.enabled && variable(program.encoder.codec);
-    let iso_quality = iso.enabled && variable(iso.encoder.codec);
-    let pq = program.encoder.quality.value();
-    let iq = iso.encoder.quality.value();
-    if program_quality || iso_quality {
-        let quality = if program_quality && iso_quality && pq != iq {
-            None
-        } else if program_quality {
-            Some(pq)
-        } else {
-            Some(iq)
-        };
+    let mut rows = vec![at("recording/folder", setting("Recording path", path))];
+    let quality = match (program_quality(rec), iso_quality(rec)) {
+        (true, true) if rec.program.encoder.quality.value() != rec.iso.encoder.quality.value() => {
+            Some(None)
+        }
+        (true, _) => Some(Some(rec.program.encoder.quality.value())),
+        (_, true) => Some(Some(rec.iso.encoder.quality.value())),
+        _ => None,
+    };
+    if let Some(quality) = quality {
         let presets = [
             (QualityPreset::Low, "Low"),
             (QualityPreset::Medium, "Medium"),
@@ -134,150 +130,149 @@ pub(super) fn view(d: &Draft) -> El {
             .iter()
             .find(|(q, _)| Some(EncoderQuality::Preset(*q).value()) == quality)
             .map(|(q, _)| *q);
-        rows.push(setting(
-            "Recording quality",
-            choices("quality", selected, presets, |d, preset| {
-                let q = EncoderQuality::Preset(preset);
-                d.setup.recording.program.encoder.quality = q;
-                let iso = &mut d.setup.recording.iso.encoder;
-                iso.quality = q;
-                // Incredible HEVC promotes an omitted depth to 10. Only the
-                // Mac engine captures screens at that depth.
-                if engine::os() != EngineOs::Macos && iso.bit_depth.is_none() && iso.depth() == 10 {
-                    iso.bit_depth = Some(8);
-                }
-            }),
+        let presets = choices("quality", selected, presets, |d, preset| {
+            let q = EncoderQuality::Preset(preset);
+            d.setup.recording.program.encoder.quality = q;
+            let iso = &mut d.setup.recording.iso.encoder;
+            iso.quality = q;
+            // Incredible HEVC promotes an omitted depth to 10. Only the
+            // Mac engine captures screens at that depth.
+            if engine::os() != EngineOs::Macos && iso.bit_depth.is_none() && iso.depth() == 10 {
+                iso.bit_depth = Some(8);
+            }
+        });
+        rows.push(at(
+            "recording/quality",
+            setting("Recording quality", presets),
         ));
-        if program_quality {
-            rows.push(setting(
-                "Program quality",
-                number(
-                    d,
-                    "recording/program",
-                    "Program quality",
-                    pq,
-                    1..=100,
-                    |d, n| d.setup.recording.program.encoder.quality = EncoderQuality::Value(n),
-                ),
-            ));
-        }
-        if iso_quality {
-            rows.push(setting(
-                "ISO quality",
-                number(d, "recording/iso", "ISO quality", iq, 1..=100, |d, n| {
-                    d.setup.recording.iso.encoder.quality = EncoderQuality::Value(n)
-                }),
-            ));
-        }
     }
-    rows.push(setting(
-        "Keep free",
-        units(
-            number(
-                d,
-                "recording/free",
-                "Free space in GB",
-                rec.keep_free_gb,
-                0.0..=1_000_000.0,
-                |d, n| d.setup.recording.keep_free_gb = n,
-            ),
-            "GB",
-        ),
+    let free = number(
+        d,
+        Field("recording/free", "recording/free", "Free space in GB"),
+        rec.keep_free_gb,
+        0.0..=1_000_000.0,
+        |d, n| d.setup.recording.keep_free_gb = n,
+    );
+    rows.push(at(
+        "recording/free",
+        setting("Keep free", units(free, "GB")),
     ));
-    let reset = revert("recording", |r, b| {
+    let reset = revert(d, "recording", |r, b| {
         r.folder.clone_from(&b.folder);
         r.keep_free_gb = b.keep_free_gb;
         r.program.encoder.quality = b.program.encoder.quality;
         r.iso.encoder.quality = b.iso.encoder.quality;
     });
-    let mut body = col().child(group_with("Recording", Some(reset), rows).child(hint(
-        "Isocast stops recording cleanly when free space falls below this limit.",
-    )));
-    let mut rows = vec![toggle(
-        "program",
-        "Record program",
-        program.enabled,
-        |d, on| d.setup.recording.program.enabled = on,
-    )];
-    if program.enabled {
-        rows.extend(encoder(rec, false));
-    }
-    let reset = revert("program", |r, b| {
-        let q = r.program.encoder.quality;
-        r.program.clone_from(&b.program);
-        r.program.encoder.quality = q;
-    });
-    body = body.child(group_with("Program", Some(reset), rows));
-    let mut rows = vec![toggle(
-        "iso",
-        "Record separate ISO files",
-        iso.enabled,
-        |d, on| d.setup.recording.iso.enabled = on,
-    )];
-    if iso.enabled {
-        rows.extend(encoder(rec, true));
-        rows.push(toggle(
-            "filtered",
-            "Record with filters",
-            iso.filtered,
-            |d, on| d.setup.recording.iso.filtered = on,
-        ));
-        rows.extend(iso_sources(d));
-    }
-    let reset = revert("iso", |r, b| {
-        let q = r.iso.encoder.quality;
-        r.iso.clone_from(&b.iso);
-        r.iso.encoder.quality = q;
-    });
-    body = body.child(group_with("ISO Recording", Some(reset), rows));
-    let reset = revert("replay", |r, b| r.replay.clone_from(&b.replay));
-    body.child(
-        group_with(
-            "Replay Buffer",
-            Some(reset),
-            [
-                setting(
-                    "Maximum replay time",
-                    units(
-                        number(
-                            d,
-                            "replay/time",
-                            "Replay time in seconds",
-                            rec.replay.seconds,
-                            replay::MIN_SECONDS..=replay::MAX_SECONDS,
-                            |d, n| d.setup.recording.replay.seconds = n,
-                        ),
-                        "s",
-                    ),
-                ),
-                setting(
-                    "Maximum memory",
-                    units(
-                        number(
-                            d,
-                            "replay/memory",
-                            "Replay memory in MB",
-                            rec.replay.max_memory_mb,
-                            16..=8192,
-                            |d, n| d.setup.recording.replay.max_memory_mb = n,
-                        ),
-                        "MB",
-                    ),
-                ),
-            ],
-        )
-        .child(hint(
-            "Changes take effect the next time the replay buffer starts.",
-        )),
-    )
+    Group::new("Recording", rows)
+        .action(reset)
+        .hint("A recording stops, and is saved, when less than this is left.")
 }
 
-fn variable(codec: Codec) -> bool {
+fn program(d: &Draft) -> Group {
+    let program = &d.setup.recording.program;
+    let record = toggle("program", "Record program", program.enabled, |d, on| {
+        d.setup.recording.program.enabled = on
+    });
+    let mut rows = vec![at("program", record)];
+    if program.enabled {
+        rows.extend(encoder(d, false));
+    }
+    let reset = revert(d, "program", |r, b| {
+        let filename = std::mem::take(&mut r.program.filename);
+        r.program.clone_from(&b.program);
+        r.program.filename = filename;
+    });
+    Group::new("Program", rows).action(reset)
+}
+
+fn iso(d: &Draft) -> Group {
+    let iso = &d.setup.recording.iso;
+    let separate = toggle("iso", "Record separate ISO files", iso.enabled, |d, on| {
+        d.setup.recording.iso.enabled = on
+    });
+    let mut rows = vec![at("iso", separate)];
+    if iso.enabled {
+        rows.extend(encoder(d, true));
+        let filtered = toggle("filtered", "Record with filters", iso.filtered, |d, on| {
+            d.setup.recording.iso.filtered = on
+        });
+        rows.push(at("iso/filtered", filtered));
+        rows.extend(iso_sources(d));
+    }
+    let reset = revert(d, "iso", |r, b| {
+        let filename = std::mem::take(&mut r.iso.filename);
+        r.iso.clone_from(&b.iso);
+        r.iso.filename = filename;
+    });
+    Group::new("ISO Recording", rows).action(reset)
+}
+
+fn replay_buffer(s: &App, d: &Draft) -> Group {
+    let replay = &d.setup.recording.replay;
+    let time = number(
+        d,
+        Field("replay/time", "replay/time", "Replay time in seconds"),
+        replay.seconds,
+        replay::MIN_SECONDS..=replay::MAX_SECONDS,
+        |d, n| d.setup.recording.replay.seconds = n,
+    );
+    let memory = number(
+        d,
+        Field("replay/memory", "replay/memory", "Replay memory in MB"),
+        replay.max_memory_mb,
+        16..=8192,
+        |d, n| d.setup.recording.replay.max_memory_mb = n,
+    );
+    let reset = revert(d, "replay", |r, b| r.replay.clone_from(&b.replay));
+    let group = Group::new(
+        "Replay Buffer",
+        [
+            at(
+                "replay/time",
+                setting("Maximum replay time", units(time, "s")),
+            ),
+            at(
+                "replay/memory",
+                setting("Maximum memory", units(memory, "MB")),
+            ),
+        ],
+    )
+    .action(reset);
+    let running = s
+        .session
+        .replay
+        .as_ref()
+        .is_some_and(|x| x.state == replay::ReplayState::Running);
+    if running {
+        group.hint("Changes take effect the next time the replay buffer starts.")
+    } else {
+        group
+    }
+}
+
+pub(super) fn program_quality(rec: &Recording) -> bool {
+    rec.program.enabled && variable(rec.program.encoder.codec)
+}
+
+pub(super) fn iso_quality(rec: &Recording) -> bool {
+    rec.iso.enabled && variable(rec.iso.encoder.codec)
+}
+pub(super) fn variable(codec: Codec) -> bool {
     matches!(codec, Codec::Hevc | Codec::H264)
 }
 
-fn encoder(rec: &Recording, iso: bool) -> Vec<El> {
-    let key = if iso { "iso" } else { "program" };
+fn encoder(d: &Draft, iso: bool) -> Vec<Row> {
+    let rec = &d.setup.recording;
+    let [key, encoder_id, format_id, depth_id] = if iso {
+        ["iso", "iso/encoder", "iso/format", "iso/depth"]
+    } else {
+        [
+            "program",
+            "program/encoder",
+            "program/format",
+            "program/depth",
+        ]
+    };
     let (codec, container, depth) = if iso {
         let e = &rec.iso.encoder;
         (e.codec, e.container, e.depth())
@@ -294,7 +289,7 @@ fn encoder(rec: &Recording, iso: bool) -> Vec<El> {
             _ => true,
         })
         .map(|c| (c.codec, c.label));
-    let mut rows = vec![setting(
+    let encoder = setting(
         "Encoder",
         choices(
             &format!("{key}/codec"),
@@ -325,15 +320,17 @@ fn encoder(rec: &Recording, iso: bool) -> Vec<El> {
                 }
             },
         ),
-    )];
+    );
+    let mut rows = vec![at(encoder_id, encoder)];
     if !variable(codec) {
-        rows.push(setting(
+        let fixed = setting(
             "Recording format",
             kit::label("MOV · 10-bit · Fixed quality"),
-        ));
+        );
+        rows.push(at(format_id, fixed));
         return rows;
     }
-    rows.push(setting(
+    let format = setting(
         "Recording format",
         choices(
             &format!("{key}/container"),
@@ -347,7 +344,8 @@ fn encoder(rec: &Recording, iso: bool) -> Vec<El> {
                 }
             },
         ),
-    ));
+    );
+    rows.push(at(format_id, format));
     let promoted =
         !iso && rec.program.encoder.quality == EncoderQuality::Preset(QualityPreset::Incredible);
     let control = if codec == Codec::H264 {
@@ -373,35 +371,50 @@ fn encoder(rec: &Recording, iso: bool) -> Vec<El> {
             },
         )
     };
-    rows.push(setting(
-        if iso {
-            "Screen / ISO depth"
-        } else {
-            "Colour depth"
+    rows.push(at(depth_id, setting("Color depth", control)));
+    let quality = if iso {
+        rec.iso.encoder.quality
+    } else {
+        rec.program.encoder.quality
+    };
+    let (id, name) = if iso {
+        ("iso/quality", "ISO quality")
+    } else {
+        ("program/quality", "Program quality")
+    };
+    let value = number(
+        d,
+        Field(id, id, name),
+        quality.value(),
+        1..=100,
+        move |d, n| {
+            let quality = EncoderQuality::Value(n);
+            if iso {
+                d.setup.recording.iso.encoder.quality = quality;
+            } else {
+                d.setup.recording.program.encoder.quality = quality;
+            }
         },
-        control,
-    ));
+    );
+    rows.push(at(id, setting("Quality", units(value, "of 100"))));
     rows
 }
 
-fn iso_sources(d: &Draft) -> Vec<El> {
+fn iso_sources(d: &Draft) -> Vec<Row> {
     let mut rows = vec![];
     let iso = &d.setup.recording.iso;
     for src in d.setup.sources.iter().filter(|src| src.kind.has_video()) {
         let on = iso.sources.contains(&src.id);
         let id = src.id.clone();
-        rows.push(toggle(
-            &format!("iso/source/{id}"),
-            model::source_name(src),
-            on,
-            move |d, on| {
-                let ids = &mut d.setup.recording.iso.sources;
-                ids.retain(|v| v != &id);
-                if on {
-                    ids.push(id.clone());
-                }
-            },
-        ));
+        let name = model::source_name(src);
+        let record = toggle(&format!("iso/source/{id}"), name, on, move |d, on| {
+            let ids = &mut d.setup.recording.iso.sources;
+            ids.retain(|v| v != &id);
+            if on {
+                ids.push(id.clone());
+            }
+        });
+        rows.push(at("iso/sources", record).named(name).lead());
         if !on {
             continue;
         }
@@ -412,7 +425,7 @@ fn iso_sources(d: &Draft) -> Vec<El> {
             .shrink()
             .gap(4.0)
             .justify_end()
-            .child(super::choice(
+            .child(choice(
                 format!("settings/iso/{id}/shared"),
                 "Same as others",
                 !iso.source_audio.contains_key(&id),
@@ -435,7 +448,7 @@ fn iso_sources(d: &Draft) -> Vec<El> {
                 continue;
             }
             tracks = tracks.child(
-                super::choice(
+                choice(
                     format!("settings/iso/{id}/track/{track}"),
                     model::source_name(audio),
                     selected.contains(&track),
@@ -458,10 +471,13 @@ fn iso_sources(d: &Draft) -> Vec<El> {
                 .max_w(210.0),
             );
         }
-        rows.push(setting("ISO audio", tracks));
+        // Under the source's name.
+        let audio = setting("Audio", tracks).pl(34.0);
+        rows.push(at("iso/sources", audio).named(format!("{name} audio tracks")));
     }
     if rows.is_empty() {
-        rows.push(band().child(kit::muted("No video sources yet.")));
+        let none = band().child(kit::muted("No video sources yet."));
+        rows.push(at("iso/sources", none));
     }
     rows
 }

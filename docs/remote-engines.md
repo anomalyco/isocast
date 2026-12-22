@@ -67,7 +67,7 @@ itself, a window per engine, and agents allowed. He can overrule the rest.
 
 1. **Standalone by default, like OBS.** Out of the box Isocast is one app
    with its own engine, and nothing about remote control shows anywhere.
-   Settings → **Remote** has two independent switches, both off:
+   Settings → **Remote Engines** has two independent switches, both off:
    - **"Control other computers":** adds the engine picker and lets you
      pair with and manage other engines.
    - **"Let other computers control this one":** starts the listener,
@@ -165,7 +165,8 @@ itself, a window per engine, and agents allowed. He can overrule the rest.
      LAN.
 9. **Pairing: a one-time code with SPAKE2, opened only on the engine.**
    - **Opening the window:** only a local caller opens it (Settings →
-     Remote → "Pair a computer", or `isocast remote pair --show` over SSH).
+     Remote Engines → "Pair a Computer…", or `isocast remote pair --show`
+     over SSH).
      An unsolicited connection never shows anything on the engine's
      screen.
    - **The code:** 6 digits from the OS random generator, valid 2 minutes.
@@ -243,8 +244,8 @@ itself, a window per engine, and agents allowed. He can overrule the rest.
         folders, replay, screenshots, take exports (NLE project files),
         reports, text, image, media, slideshow and browser files, OBS
         import paths;
-      - the roots are set only on the machine itself (Settings → Remote →
-        "Folders other computers can use"). By default: Movies/Videos,
+      - the roots are set only on the machine itself (Settings → Remote
+        Engines → "Folders Other Computers Can Use"). By default: Movies/Videos,
         Pictures, Music, Desktop, Downloads, the configured recording
         folders, and fonts (read-only);
       - changing `recording.folder` never widens the roots.
@@ -447,7 +448,7 @@ Tier 1.
 
 ### R2. The app on a remote engine (control, no live pictures yet)
 
-- **Settings → Remote:** the two switches, "Pair a computer" (shows the
+- **Settings → Remote Engines:** the two switches, "Pair a computer" (shows the
   code), the paired engines and clients, revoking, and the internet warning.
   These controls are hidden from remote windows (decision 4).
 - **Engine picker and pairing:**

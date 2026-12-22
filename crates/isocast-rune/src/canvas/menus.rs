@@ -1,14 +1,15 @@
 //! Viewer lines, Studio takes, and focusable menus inside the stage. These
 //! menus use Rune on all three platforms, including Linux.
 use super::{COLUMN, GAP, HEAD, Monitor, Point, Role, Viewport, live, stream};
+use crate::palette::Item;
 use crate::{App, kit, model};
 use isocast_protocol::{
     CanvasId, Transition, TransitionKind,
     api::{EngineState, Method, StreamStartParams},
 };
 use rune::{
-    Align, ChromeInsets, Color, Cursor, El, Family, HasPopup, LineCap, Shape, TextStyle, col, el,
-    row,
+    Align, Chrome, ChromeInsets, Color, Cursor, El, Family, HasPopup, LineCap, Shape, TextStyle,
+    col, el, row,
 };
 use serde_json::json;
 
@@ -167,9 +168,16 @@ pub(super) fn bar(width: f32, leading: f32, trailing: f32, left: El, center: El,
             .clip_soft(0.)
             .child(inner)
     };
+    // macOS's buttons are centred lower than this row, at `LIGHTS`.
+    let drop = if leading + trailing > 0. {
+        2. * super::LIGHTS.1 + Chrome::TRAFFIC_LIGHT - HEAD
+    } else {
+        0.
+    };
     row()
         .absolute(0., 0.)
         .size(width, HEAD)
+        .pt(drop)
         .items_center()
         .clip_soft(0.)
         .child(wing(EDGE + leading, 8., false, left))
@@ -197,8 +205,9 @@ pub(super) fn header(
         format!("{label} · ")
     };
     let info = format!("{prefix}{format} · {}p", c.fps);
+    let key = format!("{}:head", m.key(s.session.studio));
     let base = row()
-        .key(format!("{}:head", m.role.key()))
+        .key(&key)
         .role("group")
         .items_center()
         .clip_soft(0.)
@@ -232,7 +241,7 @@ pub(super) fn header(
                 .child(scale(s, zoom, width - 82. - trailing, HEAD))
                 .child(view_button(s, width - EDGE - trailing, HEAD)),
         )
-        .key(format!("{}:head", m.role.key()))
+        .key("canvas:bar")
         .role("group")
         .label(format!("{name} · {format}"));
     }
@@ -339,14 +348,62 @@ fn available(button: El, enabled: bool) -> El {
     }
 }
 
+fn transition_ms(s: &App) -> u32 {
+    let setup = s.session.setup_json();
+    let ms = setup.and_then(|v| v["transition"]["duration_ms"].as_u64());
+    ms.unwrap_or(300) as u32
+}
+
+fn quick_transitions(ms: u32) -> [(&'static str, &'static str, Transition); 3] {
+    let black = Transition {
+        kind: TransitionKind::FadeToColor(Default::default()),
+        ..Transition::fade(ms)
+    };
+    [
+        ("cut", "Cut", Transition::default()),
+        ("fade", "Fade", Transition::fade(ms)),
+        ("black", "Fade to Black", black),
+    ]
+}
+
+/// Studio Mode's buttons between the monitors, for Search.
+pub fn actions(s: &App, out: &mut Vec<Item>) {
+    let staged = s.session.staged().filter(|_| s.session.studio);
+    let setup = s.session.setup.as_deref();
+    let Some(scene) = staged.and_then(|id| model::find_scene(setup?, id)) else {
+        return;
+    };
+    let name = model::scene_name(scene);
+    let place = "Studio Mode";
+    let take = Item::new(
+        "studio/preview/take/set",
+        format!("Transition to {name}"),
+        place,
+        |s| s.take(None),
+    );
+    out.push(
+        take.also(&["take", "put the preview on air"])
+            .bound(&["transition.take"]),
+    );
+    for (id, label, transition) in quick_transitions(transition_ms(s)) {
+        let title = if id == "black" {
+            format!("{label}, Then {name}")
+        } else {
+            format!("{label} to {name}")
+        };
+        out.push(Item::new(
+            format!("studio/preview/{id}/set"),
+            title,
+            place,
+            move |s| s.take(Some(transition.clone())),
+        ));
+    }
+}
+
 pub(super) fn studio(s: &App, m: &Monitor<'_>, height: f32) -> El {
     let x = m.slot.x + m.slot.w + GAP;
     let enabled = m.scene.is_some();
-    let ms = s
-        .session
-        .setup_json()
-        .and_then(|v| v["transition"]["duration_ms"].as_u64())
-        .unwrap_or(300) as u32;
+    let ms = transition_ms(s);
     let mut quick = col()
         .key("canvas:quick")
         .role("group")
@@ -355,15 +412,7 @@ pub(super) fn studio(s: &App, m: &Monitor<'_>, height: f32) -> El {
         .radius(6.)
         .fill(kit::control())
         .gap(1.);
-    let black = Transition {
-        kind: TransitionKind::FadeToColor(Default::default()),
-        ..Transition::fade(ms)
-    };
-    for (id, label, transition) in [
-        ("cut", "Cut", Transition::default()),
-        ("fade", "Fade", Transition::fade(ms)),
-        ("black", "Fade to Black", black),
-    ] {
+    for (id, label, transition) in quick_transitions(ms) {
         let mut button = row()
             .key(format!("canvas:take:{id}"))
             .role("button")
@@ -423,7 +472,8 @@ pub(super) fn studio(s: &App, m: &Monitor<'_>, height: f32) -> El {
             .radius(14.)
             .fill(kit::control()),
         );
-    el().absolute(0., 0.)
+    el().key("canvas:studio")
+        .absolute(0., 0.)
         .w_full()
         .h_full()
         .child(
@@ -499,14 +549,13 @@ pub(super) fn entry(
     item
 }
 
+fn canvas_settings(s: &mut App) {
+    crate::settings::open_canvas(s, s.session.extra_canvas());
+}
+
 fn extra_entries(s: &App) -> Vec<El> {
     let Some(chosen) = s.session.extra_canvas() else {
-        return vec![entry(
-            "settings",
-            "Canvas Settings…",
-            None,
-            crate::settings::open,
-        )];
+        return vec![entry("settings", "Canvas Settings…", None, canvas_settings)];
     };
     let editing = s.session.editing_extra();
     let name = s.session.canvas_label(chosen);
@@ -611,7 +660,7 @@ fn extra_entries(s: &App) -> Vec<El> {
             None,
             move |s| {
                 if !active && !configured {
-                    crate::settings::open(s);
+                    crate::settings::open_stream(s, chosen);
                     return;
                 }
                 let params = Some(StreamStartParams {
@@ -649,12 +698,7 @@ fn extra_entries(s: &App) -> Vec<El> {
         None,
         crate::projectors::open,
     ));
-    items.push(entry(
-        "settings",
-        "Canvas Settings…",
-        None,
-        crate::settings::open,
-    ));
+    items.push(entry("settings", "Canvas Settings…", None, canvas_settings));
     items
 }
 
@@ -747,6 +791,7 @@ pub(super) fn popup(s: &App, menu: &Menu, viewport: Viewport) -> El {
         .radius(7.)
         .border(1., kit::control())
         .scroll(Default::default())
+        .instant_entrances()
         .modal(true, |s: &mut App| s.canvas.menu = None);
     for item in items {
         panel.push_child(item);

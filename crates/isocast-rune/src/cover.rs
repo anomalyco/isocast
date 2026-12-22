@@ -12,6 +12,7 @@ use isocast_protocol::cover::{CoverParams, CoverStatus, Covered};
 use isocast_protocol::virtual_camera::VirtualCameraState;
 use rune::{El, Provided, TextStyle, col, row};
 
+use crate::palette::Item;
 use crate::{App, clock, hotkeys, kit, model};
 
 /// A press this soon after covering is the end of a double-click, or meant
@@ -34,6 +35,8 @@ pub struct State {
     asking: Option<bool>,
     request: u64,
     covered_at: f64,
+    /// Where the banner ends, down from the top of the window.
+    banner_end: f32,
     /// The button in a sheet's header, where nothing behind can be pressed.
     in_sheets: Provided<Option<Face>>,
 }
@@ -46,6 +49,7 @@ impl Default for State {
             asking: None,
             request: 0,
             covered_at: f64::NEG_INFINITY,
+            banner_end: 0.,
             in_sheets: Provided::new(None),
         }
     }
@@ -124,12 +128,14 @@ pub fn disconnected(s: &mut App) {
     };
 }
 
-pub fn poll(s: &mut App) {
+pub fn poll(s: &mut App) -> bool {
     let wanted = face(s).filter(|face| *face != Face::Cover || going_out(s));
     // Kept while it is the same: a new one redraws every row of a sheet.
-    if **s.cover.in_sheets() != wanted {
+    let changed = **s.cover.in_sheets() != wanted;
+    if changed {
         s.cover.in_sheets = Provided::new(wanted);
     }
+    changed
 }
 
 pub fn press(s: &mut App) {
@@ -138,6 +144,29 @@ pub fn press(s: &mut App) {
         Some(Face::Uncover) if s.now >= s.cover.covered_at + SETTLE => ask(s, false),
         _ => {}
     }
+}
+
+/// Two things, for Search: neither ever does the other.
+pub fn actions(s: &App, out: &mut Vec<Item>) {
+    let Some(face) = face(s) else { return };
+    let covered = matches!(face, Face::Uncover | Face::Covering);
+    let settled = s.now >= s.cover.covered_at + SETTLE;
+    out.push(
+        Item::new("output/cover/run/on", "Cover", "Controls", press)
+            .live()
+            .also(&["hide everything", "panic", "privacy", "black screen", "brb"])
+            .bound(&["cover.on", "cover.toggle"])
+            .unless(covered, "Covered"),
+    );
+    out.push(
+        Item::new("output/cover/run/off", "Uncover", "Controls", press)
+            .live()
+            .also(&["show everything"])
+            .careful()
+            .bound(&["cover.off", "cover.toggle"])
+            .unless(!covered, "Not covered")
+            .when(face == Face::Uncover && settled),
+    );
 }
 
 fn ask(s: &mut App, on: bool) {
@@ -229,6 +258,11 @@ pub fn line(s: &App) -> Option<String> {
     Some(line)
 }
 
+/// Where the banner ends, for what opens over the window: never over it.
+pub fn banner_end(s: &App) -> Option<f32> {
+    on(s).map(|_| s.cover.banner_end)
+}
+
 /// Across the top of the program monitor: its picture is the cover, not
 /// `hidden`, the scene that comes back.
 pub fn banner(s: &App, hidden: &str) -> Option<El> {
@@ -264,6 +298,7 @@ pub fn banner(s: &App, hidden: &str) -> Option<El> {
         .gap(12.)
         .center_y()
         .fill(kit::solid_fill())
+        .on_layout(|s: &mut App, [_, y, _, h]| s.cover.banner_end = y + h)
         .child(text);
     // The button is in the Controls dock. Never leave it out of reach.
     if !s.layout.visible[4] {
@@ -301,6 +336,14 @@ fn solid(key: &str, face: Face) -> El {
 /// The Controls dock's heading, which holds the button: always in sight at
 /// any size, and all of it while covered.
 pub fn heading(s: &App) -> El {
+    // Never half of one and half of the other: it says what viewers see.
+    col()
+        .key("cover:heading")
+        .instant_changes()
+        .child(face_of(s))
+}
+
+fn face_of(s: &App) -> El {
     let Some(face) = face(s) else {
         return kit::dock_heading("Controls");
     };

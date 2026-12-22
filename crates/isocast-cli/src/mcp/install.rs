@@ -1,8 +1,11 @@
-//! `isocast mcp install opencode|claude|cursor|codex [--print]`
+//! `isocast mcp install opencode|claude|cursor|codex [--print] [--no-skill]`
+//! and `isocast mcp uninstall`.
 //!
 //! Writes (or prints) the Isocast MCP server config entry with the absolute
 //! path of this `isocast` binary, preserving all comments, trailing commas,
-//! formatting, and unrelated keys in JSON, JSONC, and TOML files.
+//! formatting, and unrelated keys in JSON, JSONC, and TOML files. For clients
+//! that have skills it adds the scene design guide as one, and only ever
+//! replaces or removes a skill file it wrote and nobody changed.
 
 use std::path::{Path, PathBuf};
 
@@ -38,6 +41,27 @@ pub struct InstallOutcome {
     pub snippet: String,
     #[cfg_attr(not(test), expect(dead_code))]
     pub written: bool,
+    /// The skill, for a client that has them.
+    pub skill: Option<Skill>,
+}
+
+/// What became of the skill file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Skill {
+    Written(PathBuf),
+    /// Somebody's own or changed file is there, so it stays as it is.
+    Kept(PathBuf),
+    Removed(PathBuf),
+}
+
+/// Outcome of an uninstall.
+#[derive(Debug, Clone)]
+pub struct UninstallOutcome {
+    pub client: McpClient,
+    pub path: PathBuf,
+    /// The entry was there, and isn't any more.
+    pub removed: bool,
+    pub skill: Option<Skill>,
 }
 
 /// Resolve the current `isocast` binary's absolute canonical path.
@@ -46,26 +70,170 @@ pub fn current_binary_path() -> Result<PathBuf> {
     Ok(exe.canonicalize().unwrap_or(exe))
 }
 
+/// The real user's folders.
+struct Folders {
+    home: PathBuf,
+    xdg_config: Option<PathBuf>,
+    codex_home: Option<PathBuf>,
+}
+
+impl Folders {
+    fn new() -> Self {
+        let folder = |name| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            home: isocast_protocol::api::home_folder(),
+            xdg_config: folder("XDG_CONFIG_HOME").filter(|p| p.is_absolute()),
+            codex_home: folder("CODEX_HOME"),
+        }
+    }
+}
+
 /// Run `isocast mcp install` against the real user home directory (or print
-/// only when `print_only` is true).
-pub fn run(client: McpClient, print_only: bool) -> Result<InstallOutcome> {
+/// only when `print_only` is true), with the skill if `skill`.
+pub fn run(client: McpClient, print_only: bool, skill: bool) -> Result<InstallOutcome> {
     let binary = current_binary_path()?;
-    let home = isocast_protocol::api::home_folder();
-    let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    install_in(
+    let folders = Folders::new();
+    let mut outcome = install_in(
         client,
         &binary,
-        &home,
-        xdg_config.as_deref(),
-        codex_home.as_deref(),
+        &folders.home,
+        folders.xdg_config.as_deref(),
+        folders.codex_home.as_deref(),
         print_only,
+    )?;
+    if skill && !print_only {
+        outcome.skill = skill_path(client, &folders.home, folders.xdg_config.as_deref())
+            .map(|path| write_skill(&path))
+            .transpose()?;
+    }
+    Ok(outcome)
+}
+
+/// Run `isocast mcp uninstall` against the real user home directory.
+pub fn uninstall(client: McpClient) -> Result<UninstallOutcome> {
+    let folders = Folders::new();
+    uninstall_in(
+        client,
+        &folders.home,
+        folders.xdg_config.as_deref(),
+        folders.codex_home.as_deref(),
     )
+}
+
+pub fn uninstall_in(
+    client: McpClient,
+    home: &Path,
+    xdg_config: Option<&Path>,
+    codex_home: Option<&Path>,
+) -> Result<UninstallOutcome> {
+    let path = config_path(client, home, xdg_config, codex_home);
+    let rest = match read_if_there(&path)? {
+        None => None,
+        Some(text) => match client {
+            McpClient::Opencode => remove_json_nested(&text, "mcp", "isocast", true)?,
+            McpClient::Claude | McpClient::Cursor => {
+                remove_json_nested(&text, "mcpServers", "isocast", false)?
+            }
+            McpClient::Codex => remove_codex_toml(&text)?,
+        },
+    };
+    if let Some(rest) = &rest {
+        write_atomic(&path, rest)?;
+    }
+    Ok(UninstallOutcome {
+        client,
+        path,
+        removed: rest.is_some(),
+        skill: match skill_path(client, home, xdg_config) {
+            Some(path) => remove_skill(&path)?,
+            None => None,
+        },
+    })
+}
+
+fn read_if_there(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("could not read {}", path.display())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scene design skill
+// ---------------------------------------------------------------------------
+
+const SKILL: &str = "isocast-scenes";
+const SKILL_ABOUT: &str = "Rules for building or changing Isocast scenes so they look designed, not \
+    generated. Read it before making or editing any scene in Isocast: a starting soon or be right \
+    back screen, a lower third or name plate, a camera, screen or chat layout, an overlay, or a \
+    vertical (TikTok, Shorts, Reels) layout, even when nobody says how it should look.";
+const SKILL_MARK: &str = "<!-- Written by `isocast mcp install`; `isocast mcp uninstall` removes it \
+    unless you change it. ";
+
+/// Where `client` looks for the skill, if it has skills.
+fn skill_path(client: McpClient, home: &Path, xdg_config: Option<&Path>) -> Option<PathBuf> {
+    let folder = match client {
+        McpClient::Opencode => xdg_config
+            .map_or_else(|| home.join(".config"), Path::to_path_buf)
+            .join("opencode"),
+        McpClient::Claude => home.join(".claude"),
+        McpClient::Cursor | McpClient::Codex => return None,
+    };
+    Some(folder.join("skills").join(SKILL).join("SKILL.md"))
+}
+
+fn skill_text() -> String {
+    let head = format!("---\nname: {SKILL}\ndescription: >-\n  {SKILL_ABOUT}\n---\n\n");
+    let body = format!("\n{}", super::guide::SCENE_DESIGN);
+    let mark = fingerprint(&[&head, &body]);
+    format!("{head}{SKILL_MARK}{mark} -->\n{body}")
+}
+
+/// Whether `text` is a skill file this wrote (any version of it) and nobody
+/// has changed since.
+fn untouched(text: &str) -> bool {
+    let Some((head, rest)) = text.split_once(SKILL_MARK) else {
+        return false;
+    };
+    rest.split_once(" -->\n")
+        .is_some_and(|(mark, body)| mark == fingerprint(&[head, body]))
+}
+
+/// FNV-1a: it only has to notice an edit.
+fn fingerprint(parts: &[&str]) -> String {
+    let bytes = parts.iter().flat_map(|part| part.bytes());
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
+fn write_skill(path: &Path) -> Result<Skill> {
+    if read_if_there(path)?.is_some_and(|text| !untouched(&text)) {
+        return Ok(Skill::Kept(path.to_path_buf()));
+    }
+    write_atomic(path, &skill_text())?;
+    Ok(Skill::Written(path.to_path_buf()))
+}
+
+fn remove_skill(path: &Path) -> Result<Option<Skill>> {
+    let Some(text) = read_if_there(path)? else {
+        return Ok(None);
+    };
+    if !untouched(&text) {
+        return Ok(Some(Skill::Kept(path.to_path_buf())));
+    }
+    std::fs::remove_file(path).with_context(|| format!("could not remove {}", path.display()))?;
+    // Its folder too, unless there is something else in it.
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::remove_dir(folder);
+    }
+    Ok(Some(Skill::Removed(path.to_path_buf())))
 }
 
 /// Testable core: resolves config path relative to `home` (and optional
@@ -89,16 +257,11 @@ pub fn install_in(
             path,
             snippet,
             written: false,
+            skill: None,
         });
     }
 
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(text) => Some(text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => {
-            return Err(err).with_context(|| format!("could not read {}", path.display()));
-        }
-    };
+    let existing = read_if_there(&path)?;
 
     let updated = match client {
         McpClient::Opencode => {
@@ -118,6 +281,7 @@ pub fn install_in(
         path,
         snippet,
         written: true,
+        skill: None,
     })
 }
 
@@ -634,6 +798,52 @@ pub(crate) fn upsert_json_nested(
     Ok(result)
 }
 
+/// Surgically take `root[container_key][entry_key]` out, leaving everything
+/// else as it is; None if it isn't there.
+pub(crate) fn remove_json_nested(
+    src: &str,
+    container_key: &str,
+    entry_key: &str,
+    allow_jsonc: bool,
+) -> Result<Option<String>> {
+    if src.trim().is_empty() {
+        return Ok(None);
+    }
+    let toks = lex_jsonc(src, allow_jsonc)?;
+    let root = parse_object(&toks, 0)?;
+    let Some((_, container, _)) = root.entries.iter().find(|(k, _, _)| k == container_key) else {
+        return Ok(None);
+    };
+    if !matches!(toks[*container].kind, TokKind::LBrace) {
+        return Ok(None);
+    }
+    let container = parse_object(&toks, *container)?;
+    let Some((_, value, after)) = container.entries.iter().find(|(k, _, _)| k == entry_key) else {
+        return Ok(None);
+    };
+    let key = value - 2;
+    let comma = |at: usize| matches!(toks.get(at).map(|t| &t.kind), Some(TokKind::Comma));
+    let mut out = src.to_string();
+    // With its comma: the one after it, or for the last entry the one before.
+    let mut end = toks[after - 1].end;
+    if comma(*after) {
+        end = toks[*after].end;
+    }
+    let mut start = toks[key].start;
+    // And its whole line, where nothing else is on it.
+    let line = src[..start].rfind('\n').map_or(0, |at| at + 1);
+    let rest = src[end..].find('\n').map_or(src.len(), |at| end + at + 1);
+    if src[line..start].trim().is_empty() && src[end..rest].trim().is_empty() {
+        (start, end) = (line, rest);
+    }
+    out.replace_range(start..end, "");
+    if !comma(*after) && comma(key - 1) {
+        out.replace_range(toks[key - 1].start..toks[key - 1].end, "");
+    }
+    validate_json_output(&out, allow_jsonc)?;
+    Ok(Some(out))
+}
+
 fn insert_object_member(
     src: &str,
     toks: &[Tok],
@@ -793,12 +1003,49 @@ pub(crate) fn upsert_codex_toml(existing: Option<&str>, binary: &str) -> Result<
     Ok(updated)
 }
 
-fn is_isocast_mcp_header(header: &str) -> bool {
-    let parts: Vec<&str> = header
+/// Take `[mcp_servers.isocast]` and its own tables out, leaving everything
+/// else as it is; None if it isn't there.
+pub(crate) fn remove_codex_toml(src: &str) -> Result<Option<String>> {
+    let mut out: Vec<&str> = Vec::new();
+    // Blank lines and comments may belong to what comes next.
+    let mut held: Vec<&str> = Vec::new();
+    let mut inside = false;
+    let mut found = false;
+    for line in src.split_inclusive('\n') {
+        let code = strip_toml_line_comment(line).trim();
+        if code.starts_with('[') && code.ends_with(']') {
+            let header = code.trim_start_matches('[').trim_end_matches(']').trim();
+            inside = header_parts(header).starts_with(&["mcp_servers", "isocast"]);
+            found |= inside;
+        }
+        match (inside, code.is_empty()) {
+            (true, true) => held.push(line),
+            (true, false) => held.clear(),
+            (false, _) => {
+                out.append(&mut held);
+                out.push(line);
+            }
+        }
+    }
+    if !found {
+        return Ok(None);
+    }
+    out.append(&mut held);
+    let text = out.concat();
+    let _: toml::Value =
+        toml::from_str(&text).context("resulting Codex config.toml did not parse as TOML")?;
+    Ok(Some(text))
+}
+
+fn header_parts(header: &str) -> Vec<&str> {
+    header
         .split('.')
         .map(|p| p.trim().trim_matches('"').trim_matches('\''))
-        .collect();
-    parts == ["mcp_servers", "isocast"]
+        .collect()
+}
+
+fn is_isocast_mcp_header(header: &str) -> bool {
+    header_parts(header) == ["mcp_servers", "isocast"]
 }
 
 fn strip_toml_line_comment(line: &str) -> &str {
@@ -1021,5 +1268,94 @@ mod tests {
         let mode = std::fs::metadata(&real).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn uninstalling_takes_out_only_our_entry() {
+        let home = temp_home("uninstall");
+        let bin = Path::new("/Applications/Isocast.app/Contents/MacOS/isocast");
+        let opencode = home.join(".config/opencode/opencode.jsonc");
+        std::fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+        let before = "{\n  // mine\n  \"theme\": \"dark\",\n  \"mcp\": {\n    \"other\": { \"type\": \"local\" } // keep\n  }\n}\n";
+        std::fs::write(&opencode, before).unwrap();
+        for client in [
+            McpClient::Opencode,
+            McpClient::Claude,
+            McpClient::Cursor,
+            McpClient::Codex,
+        ] {
+            let gone = uninstall_in(client, &home, None, None).unwrap();
+            assert!(!gone.removed && gone.skill.is_none(), "{gone:?}");
+            install_in(client, bin, &home, None, None, false).unwrap();
+            assert!(uninstall_in(client, &home, None, None).unwrap().removed);
+        }
+        assert_eq!(std::fs::read_to_string(&opencode).unwrap(), before);
+
+        // First, last and only entries, and one on the line of others.
+        for (src, left) in [
+            (
+                r#"{"mcp":{"isocast":{"a":[1,2]},"b":1}}"#,
+                r#"{"mcp":{"b":1}}"#,
+            ),
+            (r#"{"mcp":{"b":1,"isocast":{}}}"#, r#"{"mcp":{"b":1}}"#),
+            (r#"{"mcp":{"isocast":{}}}"#, r#"{"mcp":{}}"#),
+        ] {
+            let out = remove_json_nested(src, "mcp", "isocast", false).unwrap();
+            assert_eq!(out.as_deref(), Some(left));
+        }
+        let toml = "[a]\nx = 1\n\n[mcp_servers.isocast]\ncommand = \"i\"\n\n[mcp_servers.isocast.env]\nK = \"v\"\n\n# b's own\n[mcp_servers.b]\ncommand = \"b\"\n";
+        assert_eq!(
+            remove_codex_toml(toml).unwrap().unwrap(),
+            "[a]\nx = 1\n\n\n# b's own\n[mcp_servers.b]\ncommand = \"b\"\n"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_skill_never_replaces_or_removes_a_file_someone_changed() {
+        let home = temp_home("skill");
+        let path = skill_path(McpClient::Claude, &home, None).unwrap();
+        assert!(path.ends_with(".claude/skills/isocast-scenes/SKILL.md"));
+        assert!(
+            skill_path(McpClient::Opencode, &home, Some(Path::new("/x")))
+                .unwrap()
+                .starts_with("/x/opencode/skills")
+        );
+        assert_eq!(skill_path(McpClient::Cursor, &home, None), None);
+
+        assert_eq!(write_skill(&path).unwrap(), Skill::Written(path.clone()));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("---\nname: isocast-scenes\ndescription:"));
+        assert!(text.ends_with(super::super::guide::SCENE_DESIGN));
+        // Again, over an older version of ours too.
+        let older = {
+            let (head, body) = ("---\nname: isocast-scenes\n---\n", "\nOld rules\n");
+            let mark = fingerprint(&[head, body]);
+            format!("{head}{SKILL_MARK}{mark} -->\n{body}")
+        };
+        std::fs::write(&path, older).unwrap();
+        assert_eq!(write_skill(&path).unwrap(), Skill::Written(path.clone()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        for theirs in [
+            "# My own skill\n".to_string(),
+            format!("{text}\nAnd use teal.\n"),
+        ] {
+            std::fs::write(&path, &theirs).unwrap();
+            assert_eq!(write_skill(&path).unwrap(), Skill::Kept(path.clone()));
+            assert_eq!(
+                remove_skill(&path).unwrap(),
+                Some(Skill::Kept(path.clone()))
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+        }
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(
+            remove_skill(&path).unwrap(),
+            Some(Skill::Removed(path.clone()))
+        );
+        assert!(!path.parent().unwrap().exists());
+        assert_eq!(remove_skill(&path).unwrap(), None);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

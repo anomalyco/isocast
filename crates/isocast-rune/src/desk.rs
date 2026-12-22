@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::client::ClientState;
 use crate::daemon::{CallError, Link, Request, Update};
-use crate::{App, client, cover, cues, desktop, history, shows};
+use crate::{App, client, cover, cues, desktop, history, hotkeys, palette, settings, shows};
 
 pub struct Desk {
     pub rt: Runtime<App>,
@@ -80,6 +80,9 @@ impl Desk {
                 cues::poll(s, now, tx);
                 history::poll(s, now, tx);
                 shows::poll(s, now, tx);
+                hotkeys::poll(s, now, tx);
+                settings::poll(s, now, tx);
+                palette::poll(s, tx.clock(), tx);
             });
             self.rt.frame(1. / 60.);
             for request in self.asked.try_iter() {
@@ -90,6 +93,13 @@ impl Desk {
                     "status" => self.status.clone(),
                     "hello" => Value::Null,
                     "cue_list" => self.cues.clone(),
+                    "hotkeys_actions" => {
+                        serde_json::to_value(isocast_protocol::hotkeys::catalogue()).unwrap()
+                    }
+                    "hotkeys_get" => json!({
+                        "profile": "main", "revision": self.revision, "bindings": {},
+                        "registrations": [], "held_sources": {}, "studio_mode": false
+                    }),
                     "library" => json!({
                         "collection": "show", "profile": "main", "profiles": [], "folder": "/tmp",
                         "collections": [
@@ -116,6 +126,7 @@ impl Desk {
 
     pub fn wait(&mut self, seconds: f64) {
         self.now += seconds;
+        self.rt.frame(seconds);
         self.settle();
     }
 
@@ -170,6 +181,27 @@ impl Desk {
             mods: Mods::default(),
         });
         self.settle();
+    }
+
+    /// A key as the window hears it: Search first, then what has focus.
+    pub fn press(&mut self, key: Key, mods: Mods, repeat: bool) {
+        let event = KeyEvent { key, mods };
+        let mut taken = false;
+        self.rt.update(|s, tx| {
+            taken = palette::key_first(s, &event, repeat, tx.clock());
+        });
+        if !taken && repeat {
+            self.rt.repeat_key(event);
+        } else if !taken {
+            self.rt.key(event);
+        }
+        self.settle();
+    }
+
+    pub fn typing(&mut self, text: &str) {
+        for c in text.chars() {
+            self.press(Key::Text(c.into()), Mods::NONE, false);
+        }
     }
 
     /// Everything a screen reader would find.

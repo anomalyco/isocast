@@ -24,7 +24,8 @@ fn transition(uv: vec2<f32>) -> vec4<f32> {
     let dir = select(vec2<f32>(0.0), delta / max(length(delta), 0.0001), dist > 0.0001);
 
     let max_radius = length(vec2<f32>(max(center.x, 1.0 - center.x) * aspect, max(center.y, 1.0 - center.y))) + 0.25;
-    let front = p * max_radius;
+    // Start the entire soft edge outside the image, including its centre.
+    let front = mix(-0.08, max_radius, p);
     let band = dist - front;
 
     // Envelope concentrates refraction near the expanding crest and vanishes at p = 0 and p = 1.

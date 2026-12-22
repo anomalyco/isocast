@@ -1,14 +1,86 @@
-//! One action table for native Mac and Windows menus and the Linux menubar.
+//! One action table for native Mac and Windows menus, the Linux menubar and
+//! Search.
 use rune::{El, Key, KeyEvent, MenuItem, Tx, col, row};
 
+use crate::palette::Item;
 use crate::{
-    App, canvas, cues, diagnostics, history, hotkeys, kit, library, projectors, properties, remote,
-    scenes, settings, shows, sources, wizard,
+    App, canvas, cues, diagnostics, history, hotkeys, kit, library, mixer, palette, projectors,
+    properties, remote, scenes, settings, shows, sources, wizard,
 };
 
-type Entry = (&'static str, fn(&mut App));
-type Menu = (&'static str, &'static [Entry]);
+pub(super) struct Entry {
+    name: &'static str,
+    run: fn(&mut App),
+    /// "k" is ⌘K, and Ctrl+K off the Mac.
+    keys: &'static str,
+    more_keys: &'static str,
+    /// Other words for it, for Search.
+    also: &'static [&'static str],
+    needs: Option<fn(&App) -> bool>,
+    switch: Option<Switch>,
+}
 
+/// An entry with a check mark. The menu shows whether it is on; Search says
+/// what choosing it does.
+struct Switch {
+    on: fn(&App) -> bool,
+    turn: [&'static str; 2],
+    is: [&'static str; 2],
+}
+
+const fn entry(name: &'static str, run: fn(&mut App)) -> Entry {
+    Entry {
+        name,
+        run,
+        keys: "",
+        more_keys: "",
+        also: &[],
+        needs: None,
+        switch: None,
+    }
+}
+
+const fn switch(
+    name: &'static str,
+    run: fn(&mut App),
+    on: fn(&App) -> bool,
+    turn: [&'static str; 2],
+    is: [&'static str; 2],
+) -> Entry {
+    Entry {
+        switch: Some(Switch { on, turn, is }),
+        ..entry(name, run)
+    }
+}
+
+impl Entry {
+    const fn keys(self, keys: &'static str) -> Self {
+        Self { keys, ..self }
+    }
+
+    const fn also(self, also: &'static [&'static str]) -> Self {
+        Self { also, ..self }
+    }
+
+    const fn needs(self, needs: fn(&App) -> bool) -> Self {
+        Self {
+            needs: Some(needs),
+            ..self
+        }
+    }
+
+    fn pressed(&self, e: &KeyEvent) -> bool {
+        [self.keys, self.more_keys].into_iter().any(|keys| {
+            let bare = keys.strip_prefix("shift+");
+            let key = bare.unwrap_or(keys).chars().next();
+            key.is_some_and(|key| {
+                e.is_command(key) && (!key.is_alphabetic() || e.mods.shift == bare.is_some())
+            })
+        })
+    }
+}
+
+type Menu = (&'static str, &'static [Entry]);
 fn recordings(s: &mut App) {
     let Some(setup) = &s.session.setup else {
         s.toast("Set up a recording folder in Settings first.");
@@ -36,63 +108,231 @@ fn selected(s: &mut App) {
     }
 }
 
+fn has_selection(s: &App) -> bool {
+    s.session.selection.is_some()
+}
+
+const SHOWN: [&str; 2] = ["Shown", "Hidden"];
+
 const MENUS: &[Menu] = &[
     (
         "File",
         &[
-            ("Show Recordings", recordings),
-            ("Past Shows…", shows::open),
-            ("Add Scene…", scenes::add),
-            ("Add Source…", sources::add),
-            ("Profiles and Scene Collections…", library::open),
-            ("Engines…", remote::open),
-            ("Settings…", settings::open),
+            entry("Show Recordings", recordings).also(&[
+                "open recording folder",
+                "files",
+                "output folder",
+                "videos",
+            ]),
+            entry("Past Shows…", shows::open).also(&[
+                "show log",
+                "chapters",
+                "timestamps",
+                "previous streams",
+                "vod",
+            ]),
+            entry("Add Scene…", scenes::add)
+                .keys("shift+n")
+                .also(&["new scene", "create scene"]),
+            entry("Add Source…", sources::add).keys("shift+a").also(&[
+                "new source",
+                "create source",
+                "webcam",
+                "camera",
+                "video capture device",
+                "display capture",
+                "screen capture",
+                "window capture",
+                "game capture",
+                "microphone",
+                "desktop audio",
+                "browser source",
+                "image",
+                "media",
+                "text",
+                "alerts",
+                "overlay",
+            ]),
+            entry("Profiles and Scene Collections…", library::open).also(&[
+                "projects",
+                "import from obs",
+                "export",
+                "duplicate profile",
+            ]),
+            entry("Remote Engines…", remote::open).also(&[
+                "remote",
+                "connect to another computer",
+                "server",
+                "pair",
+            ]),
+            entry("Settings…", settings::open).keys(",").also(&[
+                "preferences",
+                "options",
+                "configuration",
+            ]),
         ],
     ),
     (
         "Edit",
         &[
-            ("Undo", App::undo),
-            ("Redo", App::redo),
-            ("History…", history::open),
-            ("Source Properties…", selected),
-            ("Remove Selected Source", sources::delete_selected),
+            entry("Undo", App::undo).keys("z"),
+            Entry {
+                more_keys: "y",
+                ..entry("Redo", App::redo).keys("shift+z")
+            },
+            entry("History…", history::open).also(&["versions", "restore", "changes", "backup"]),
+            entry("Source Properties…", selected).needs(has_selection),
+            entry("Advanced Audio Properties…", mixer::open).also(&[
+                "audio monitoring",
+                "sync offset",
+                "balance",
+                "audio tracks",
+            ]),
+            entry("Remove Selected Source", sources::delete_selected)
+                .also(&["delete source"])
+                .needs(has_selection),
         ],
     ),
     (
         "View",
         &[
-            ("Studio Mode", |s| s.set_studio(!s.session.studio)),
-            ("Projectors and Multiview…", projectors::open),
-            ("Source Toolbar", |s| s.layout.transport ^= true),
-            ("Status Bar", |s| s.layout.status ^= true),
+            entry("Search…", palette::open).keys("k"),
+            switch(
+                "Studio Mode",
+                |s| s.set_studio(!s.session.studio),
+                |s| s.session.studio,
+                ["Turn On Studio Mode", "Turn Off Studio Mode"],
+                ["On", "Off"],
+            )
+            .also(&["preview and program"]),
+            entry("Projectors and Multiview…", projectors::open).also(&[
+                "fullscreen projector",
+                "windowed projector",
+                "second monitor",
+            ]),
+            switch(
+                "Source Toolbar",
+                |s| s.layout.transport ^= true,
+                |s| s.layout.transport,
+                ["Show Source Toolbar", "Hide Source Toolbar"],
+                SHOWN,
+            ),
+            switch(
+                "Status Bar",
+                |s| s.layout.status ^= true,
+                |s| s.layout.status,
+                ["Show Status Bar", "Hide Status Bar"],
+                SHOWN,
+            ),
         ],
     ),
     (
         "Docks",
         &[
-            ("Lock Docks", |s| s.layout.locked ^= true),
-            ("Reset Docks", |s| s.layout.reset_docks()),
-            ("Scenes", |s| s.layout.visible[0] ^= true),
-            ("Sources", |s| s.layout.visible[1] ^= true),
-            ("Audio Mixer", |s| s.layout.visible[2] ^= true),
-            ("Scene Transitions", |s| s.layout.visible[3] ^= true),
-            ("Controls", |s| s.layout.visible[4] ^= true),
+            switch(
+                "Lock Docks",
+                |s| s.layout.locked ^= true,
+                |s| s.layout.locked,
+                ["Lock Docks", "Unlock Docks"],
+                ["Locked", "Unlocked"],
+            ),
+            entry("Reset Docks", |s| s.layout.reset_docks()).also(&["reset ui", "default layout"]),
+            switch(
+                "Scenes",
+                |s| s.layout.visible[0] ^= true,
+                |s| s.layout.visible[0],
+                ["Show Scenes Dock", "Hide Scenes Dock"],
+                SHOWN,
+            ),
+            switch(
+                "Sources",
+                |s| s.layout.visible[1] ^= true,
+                |s| s.layout.visible[1],
+                ["Show Sources Dock", "Hide Sources Dock"],
+                SHOWN,
+            ),
+            switch(
+                "Audio Mixer",
+                |s| s.layout.visible[2] ^= true,
+                |s| s.layout.visible[2],
+                ["Show Audio Mixer Dock", "Hide Audio Mixer Dock"],
+                SHOWN,
+            ),
+            switch(
+                "Scene Transitions",
+                |s| s.layout.visible[3] ^= true,
+                |s| s.layout.visible[3],
+                ["Show Scene Transitions Dock", "Hide Scene Transitions Dock"],
+                SHOWN,
+            ),
+            switch(
+                "Controls",
+                |s| s.layout.visible[4] ^= true,
+                |s| s.layout.visible[4],
+                ["Show Controls Dock", "Hide Controls Dock"],
+                SHOWN,
+            ),
         ],
     ),
     (
         "Tools",
         &[
-            ("Auto-Configuration Wizard…", wizard::open),
-            ("Add Cue…", cues::open),
-            ("Permissions…", |s| {
+            entry("Auto-Configuration Wizard…", wizard::open).also(&[
+                "setup",
+                "optimize",
+                "first run",
+                "get started",
+            ]),
+            entry("Add Cue…", cues::open).also(&["timer", "schedule", "automatic scene switcher"]),
+            entry("Permissions…", |s| {
                 s.open_dialog("wizard:permissions", "")
-            }),
-            ("Hotkeys…", hotkeys::open),
-            ("Diagnostics and Recovery…", diagnostics::open),
+            })
+            .also(&[
+                "camera access",
+                "microphone access",
+                "screen recording access",
+            ]),
+            entry("Hotkeys…", hotkeys::open).also(&["keyboard shortcuts", "stream deck"]),
+            entry("Diagnostics…", diagnostics::open).also(&[
+                "recovery",
+                "logs",
+                "stats",
+                "report a problem",
+                "help",
+                "crash",
+            ]),
         ],
     ),
 ];
+
+/// Every menu entry but Search itself, for Search.
+pub(crate) fn menu_actions(s: &App, out: &mut Vec<Item>) {
+    for &(menu, entries) in MENUS {
+        for entry in entries {
+            let &Entry { name, run, .. } = entry;
+            if name == "Search…" {
+                continue;
+            }
+            let item = |title: &str, end: &str| {
+                let id = format!("menu/{name}/choose/{end}");
+                let item = Item::new(id, title, menu, run).also(entry.also);
+                let item = item.when(entry.needs.is_none_or(|needs| needs(s)));
+                if entry.keys.is_empty() {
+                    item
+                } else {
+                    item.keys(entry.keys)
+                }
+            };
+            if let Some(Switch { on, turn, is }) = &entry.switch {
+                let on = on(s);
+                out.push(item(turn[0], "on").unless(on, is[0]));
+                out.push(item(turn[1], "off").unless(!on, is[1]));
+            } else {
+                out.push(item(name, "open"));
+            }
+        }
+    }
+}
 
 fn run(s: &mut App, action: fn(&mut App)) {
     s.menu = None;
@@ -103,10 +343,22 @@ fn run(s: &mut App, action: fn(&mut App)) {
 
 pub fn menus(mut app: rune::App<App>) -> rune::App<App> {
     if !cfg!(target_os = "linux") {
-        for &(name, entries) in MENUS {
-            for &(label, action) in entries {
-                app = app
-                    .menu_item(MenuItem::with_action(label, move |s, _| run(s, action)).menu(name));
+        for &(menu, entries) in MENUS {
+            for &Entry {
+                name,
+                run: action,
+                keys,
+                ..
+            } in entries
+            {
+                let mut item = MenuItem::with_action(name, move |s, _| run(s, action)).menu(menu);
+                // The standard Edit menu has its own Undo and Redo keys.
+                if menu != "Edit"
+                    && let Ok(keys) = hotkeys::primary(keys).parse()
+                {
+                    item = item.key_equivalent(keys).keys_first();
+                }
+                app = app.menu_item(item);
             }
         }
     }
@@ -114,7 +366,7 @@ pub fn menus(mut app: rune::App<App>) -> rune::App<App> {
 }
 
 const ITEM_WIDTH: f32 = 54.;
-const BAR_HEIGHT: f32 = 26.;
+pub(super) const BAR_HEIGHT: f32 = 26.;
 
 pub fn bar(s: &App) -> El {
     let mut bar = row()
@@ -150,16 +402,16 @@ pub fn dropdown(index: usize, s: &App) -> El {
         .padding(4.)
         .radius(4.)
         .border(1., kit::line())
+        .instant_entrances()
         .modal(true, |s: &mut App| s.menu = None);
-    for (n, &(label, action)) in entries.iter().enumerate() {
-        let checked = match (title, n) {
-            ("View", 0) => s.session.studio,
-            ("View", 2) => s.layout.transport,
-            ("View", 3) => s.layout.status,
-            ("Docks", 0) => s.layout.locked,
-            ("Docks", i) if i >= 2 => s.layout.visible[i - 2],
-            _ => false,
-        };
+    for (n, entry) in entries.iter().enumerate() {
+        let &Entry {
+            name: label,
+            run: action,
+            keys,
+            ..
+        } = entry;
+        let checked = entry.switch.as_ref().is_some_and(|x| (x.on)(s));
         let line = row()
             .key(format!("menu-{index}-{n}"))
             .w_full()
@@ -174,8 +426,10 @@ pub fn dropdown(index: usize, s: &App) -> El {
             .child(rune::el().grow(1.));
         menu = menu.child(if checked {
             line.child(kit::label("✓"))
-        } else {
+        } else if keys.is_empty() {
             line
+        } else {
+            line.child(kit::muted(hotkeys::app_keys(keys)))
         });
     }
     menu
@@ -189,22 +443,18 @@ pub fn key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if settings::key(s, e, tx) {
+        return true;
+    }
     if s.confirmation.is_some() || s.quit != super::Quit::Idle || tx.text_focused() {
         return false;
     }
     if !s.dialog.is_empty() || s.menu.is_some() {
         return false;
     }
-    if e.is_command('z') && !e.mods.shift {
-        s.undo();
-    } else if e.is_command('z') || e.is_command('y') {
-        s.redo();
-    } else if e.is_command(',') {
-        settings::open(s);
-    } else if e.is_command('n') && e.mods.shift {
-        scenes::add(s);
-    } else if e.is_command('a') && e.mods.shift {
-        sources::add(s);
+    let mut entries = MENUS.iter().flat_map(|(_, entries)| *entries);
+    if let Some(entry) = entries.find(|entry| entry.pressed(e)) {
+        (entry.run)(s);
     } else if e.mods.is_empty() && matches!(e.key, Key::Delete | Key::Backspace) {
         sources::delete_selected(s);
     } else if e.key == Key::Escape && s.session.selection.is_some() {

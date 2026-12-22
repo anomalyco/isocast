@@ -15,6 +15,12 @@ alone. Add `--print` to see the entry without writing it. For another app,
 use the command `isocast mcp` as a local (stdio) server. Restart the agent
 afterwards.
 
+For OpenCode and Claude Code it also adds a skill, `isocast-scenes`: the
+[scene design guide](scene-design.md), so scenes come out plain and readable
+instead of covered in badges and glows. `--no-skill` leaves it out. Change the
+skill file and it is yours: Isocast never overwrites or removes it.
+`isocast mcp uninstall opencode` takes both out again.
+
 On a Mac, the command is inside the app:
 `/Applications/Isocast.app/Contents/MacOS/isocast`.
 
@@ -33,15 +39,17 @@ On a Mac, the command is inside the app:
 | Tool | What it does |
 |---|---|
 | `overview` | Reads the setup, devices, levels, streams and problems, each with a fix |
-| `apply` | Changes the setup, waits for the sources to open and returns a picture of each scene it changed |
-| `snapshot` | Takes a picture of one scene or source without putting it on air |
+| `apply` | Changes the setup, waits for the sources to open and returns a picture of each scene it changed, vertical layouts included |
+| `snapshot` | Takes a picture of one scene, vertical layout or source without putting it on air |
 | `history` | Lists, compares, restores and undoes changes |
-| `search` | Finds any other method or setting |
+| `search` | Finds any other method or setting, and the scene design guide |
 | `call` | Calls one method, such as switching scenes |
 | `run` | Runs a short script of several steps |
 
 A change with a mistake in it is refused as a whole, with the field and the
-values it accepts. `isocast mcp --tools all` serves every method as its own
+values it accepts. When a change leaves something viewers would trip over, like
+text too small for a phone, cut off, covered or hard to read, the reply says so
+in `look` with a fix (three at most, only about what changed). `isocast mcp --tools all` serves every method as its own
 tool instead; [MCP tools](mcp-tools.md) lists them.
 
 ## Undo and history

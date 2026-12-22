@@ -5,8 +5,14 @@
 mod gpu;
 
 /// The caller has already sized the monitor to the picture's aspect ratio.
-pub fn picture(mark: u32) -> rune::El {
-    rune::effect(mark).w_full().h_full()
+/// `fresh` draws this slot again for each new picture: the window around it
+/// stays as it is, and building that 60 times a second took most of a frame
+/// with a few hundred sources.
+pub fn picture(mark: u32, fresh: &rune::LiveRev) -> rune::El {
+    rune::effect(mark)
+        .w_full()
+        .h_full()
+        .shape_with_live(fresh, |_, _, shape| shape)
 }
 
 #[derive(Default)]

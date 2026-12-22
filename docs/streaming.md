@@ -166,9 +166,9 @@ own `[vertical.stream]` destinations, with keys of its own: their
 Keychain accounts start `canvas:vertical:<id>:` (for example
 `canvas:vertical:main:twitch`), so a vertical key never replaces the main
 canvas's. The CLI and MCP take `--canvas vertical` / `canvas: "vertical"`
-on every stream and key command. In the app, Settings › Stream has a
-**Streams of: Main Canvas / Vertical Canvas** choice (shown once there is
-a vertical canvas) and the same service, server, key and destination
+on every stream and key command. In the app, Settings › Stream starts
+with a **Canvas** choice, Main or Vertical (shown once there is a vertical
+canvas), and the same service, server, key and destination
 steps for each. Start Streaming starts the vertical canvas's streams too
 when they are set up with keys (else it says what's missing, with a way
 to Settings), and stops them with the main one's; the canvas monitor's
@@ -210,7 +210,7 @@ else the main picture letterboxed. Destinations of one canvas with the
 same format share one encoder. The CLI has `isocast canvas list|add|set|
 remove`, and every stream command takes `--canvas ID`; MCP has
 `canvas_add`, `canvas_set`, `canvas_remove` and `canvas` on the stream
-tools; Settings › Video › Canvases and Stream › Streams of do the same.
+tools; Settings › Video › Extra Canvases and Stream › Canvas do the same.
 Keys are each canvas's own (`canvas:<id>:<destination>:<account>`).
 obs-websocket's `GetCanvasList` lists every canvas. Aitum Vertical
 Canvas's vendor requests (`aitum-vertical-canvas`) answer in the plugin's
@@ -266,8 +266,11 @@ the options; the methods are `template_list` and `template_apply`.
   placeholder; other missing devices are left out. The result lists both under
   `missing`.
 - Scenes are laid out for the canvas's own size, and again for the vertical
-  and other canvases there are. Upright layouts keep clear of where phone apps
-  draw their own buttons.
+  and other canvases there are. Vertical layouts keep clear of where phone apps
+  draw their own bars, captions and chat, and leave the chat out: the apps show
+  theirs.
+- `--accent`, your channel's colour, fills Starting soon, Be right back, Ending
+  and the name plate. Without it they are near-black.
 - The microphone and desktop audio are heard only in Live and Camera
   (`audio.follow_scene`), so a break never broadcasts the room.
 - The countdown starts each time Starting soon goes on air. To go to Live by

@@ -14,10 +14,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use crate::agent::{
-    ApplyChecked, ApplyCheckedParams, ContactSheet, Overview, OverviewAudioOutput, OverviewCamera,
-    OverviewCanvas, OverviewDevices, OverviewDisplay, OverviewMicrophone, OverviewOutputs,
-    OverviewRecording, OverviewScene, OverviewSceneItem, OverviewSource, OverviewStream, Problem,
-    ProblemSeverity,
+    ApplyChecked, ApplyCheckedParams, ContactSheet, LookNote, Overview, OverviewAudioOutput,
+    OverviewCamera, OverviewCanvas, OverviewDevices, OverviewDisplay, OverviewMicrophone,
+    OverviewOutputs, OverviewRecording, OverviewScene, OverviewSceneItem, OverviewSource,
+    OverviewStream, Problem, ProblemSeverity,
 };
 use crate::change::{Change, Difference};
 use crate::data::{DataDeleteParams, DataGetParams, DataSetParams, DataStatus};
@@ -4000,9 +4000,10 @@ pub struct SnapshotParams {
     /// `test-pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Or a scene id. With neither, the program (while recording, exactly
-    /// the frame it recorded last, mid-transition included; else the scene
-    /// on air).
+    /// Or a scene id; `vertical-scene:ID` (`<canvas>-scene:ID`) for the
+    /// scene as another canvas arranges it. With neither, the program (while
+    /// recording, exactly the frame it recorded last, mid-transition
+    /// included; else the scene on air).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<String>,
     /// Or, with neither, the scene in preview.

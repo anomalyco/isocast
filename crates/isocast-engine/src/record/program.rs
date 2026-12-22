@@ -177,6 +177,10 @@ struct SourceFrame<F> {
 /// What a feed drew last.
 struct Shown<F> {
     frame: Option<PendingFrame<(F, Option<F>)>>,
+    /// The RGB picture before conversion, for an interrupted transition.
+    picture: Option<wgpu::Texture>,
+    /// A blend is never a reusable still of its destination.
+    changing: bool,
     rgb: bool,
     version: u64,
     scene: Option<usize>,
@@ -188,6 +192,8 @@ impl<F> Default for Shown<F> {
     fn default() -> Self {
         Self {
             frame: None,
+            picture: None,
+            changing: false,
             rgb: false,
             version: 0,
             scene: None,
@@ -696,6 +702,7 @@ impl<P: Platform> Compositor<P> {
         self.clear_inputs(false);
         for shown in &mut self.shown {
             shown.frame = None;
+            shown.picture = None;
         }
         self.filters.forget_pictures();
         self.filters.retain_masks(|_| false);
@@ -725,6 +732,7 @@ impl<P: Platform> Compositor<P> {
     /// on air again.
     pub(super) fn forget(&mut self, feed: Feed) {
         self.shown[feed as usize].frame = None;
+        self.shown[feed as usize].picture = None;
         if feed == Feed::Preview {
             self.starts[Feed::Preview as usize].clear();
         }
@@ -884,6 +892,7 @@ impl<P: Platform> Compositor<P> {
         let shown = &self.shown[feed as usize];
         if let Some(frame) = &shown.frame
             && changing.is_none()
+            && !shown.changing
             && self.stinger.is_none()
             && !moving
             && !animating
@@ -973,6 +982,8 @@ impl<P: Platform> Compositor<P> {
         let canvas = PendingFrame::new((canvas, rgb), done);
         let shown = &mut self.shown[feed as usize];
         shown.frame = Some(canvas.clone());
+        shown.picture = Some(self.picture.clone());
+        shown.changing = changing.is_some();
         shown.rgb = monitor;
         shown.version = version;
         shown.generation = generation;
@@ -1640,11 +1651,33 @@ impl<P: Platform> Compositor<P> {
             self.frozen_move = None;
         }
         let [(before, before_view), (after, after_view)] = self.scratch()?.clone();
-        let render_before = self.freeze_gate.should_render_before(
+        // If several switches arrive between ticks, the previous target
+        // may never have been shown. Capture the last composite once as the
+        // outgoing canvas. Move retargets its own layers above.
+        let mut render_before = self.freeze_gate.should_render_before(
             feed as u8,
             changing.began,
-            changing.transition.freeze_before,
+            changing.transition.freeze_before || changing.interrupted,
         );
+        let shown = &self.shown[feed as usize];
+        if render_before
+            && changing.interrupted
+            && let (Some(picture), Some(frame)) = (&shown.picture, &shown.frame)
+            && self
+                .inputs
+                .as_ref()
+                .is_some_and(|s| s.version == shown.version)
+        {
+            let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+            self.transitions
+                .encode_blit(&self.gpu, &mut encoder, picture, &before);
+            // A cached import does not retain its pooled surface.
+            let held = frame.clone();
+            let commands = encoder.finish();
+            commands.on_submitted_work_done(move || drop(held));
+            self.gpu.queue.submit([commands]);
+            render_before = false;
+        }
         for (idx, (scene, view)) in [(from, &before_view), (scene, &after_view)]
             .into_iter()
             .enumerate()

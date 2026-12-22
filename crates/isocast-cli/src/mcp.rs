@@ -45,6 +45,7 @@ use crate::client::Client;
 
 pub mod compact;
 mod events;
+mod guide;
 pub mod install;
 pub mod js;
 pub mod search;
@@ -79,6 +80,16 @@ pub enum McpCommand {
         /// Print the config snippet without writing any file.
         #[arg(long)]
         print: bool,
+        /// Don't add the scene design skill (OpenCode and Claude Code).
+        #[arg(long)]
+        no_skill: bool,
+    },
+    /// Take Isocast's MCP config entry and its skill out of an AI client
+    /// again. A skill file you changed stays.
+    Uninstall {
+        /// Client to take it out of.
+        #[arg(value_enum)]
+        client: install::McpClient,
     },
 }
 
@@ -212,8 +223,9 @@ struct PreviewFrameParams {
     /// A source id in the live setup, or a quick source like "screen",
     /// "display:NAME", "camera:NAME" or "test-pattern".
     source: Option<String>,
-    /// Or a scene id. With neither, the program (while recording, exactly
-    /// the frame it recorded last).
+    /// Or a scene id ("vertical-scene:ID" for its vertical layout). With
+    /// neither, the program (while recording, exactly the frame it recorded
+    /// last).
     scene: Option<String>,
     /// Or, with neither, the scene in preview.
     #[serde(default)]
@@ -2628,7 +2640,9 @@ rename_project names one once it has stopped. export_take_nle writes a take as a
 Pro, Premiere Pro or Resolve project pointing at its program and ISO files. \
 cue_set queues actions for a time or the end of an on-screen countdown, like going from \
 Starting soon to Live, and the engine runs them even after you disconnect. \
-Sources and scenes are addressed by id. Errors name the field and list valid options.";
+Sources and scenes are addressed by id. Errors name the field and list valid options. \
+Before you build or change scenes, read the resource isocast://guide/scene-design: less is \
+more, in the look they already have, and preview_frame before you say it's done.";
 
 #[tool_handler(name = "isocast")]
 impl ServerHandler for Isocast {
@@ -2636,6 +2650,7 @@ impl ServerHandler for Isocast {
         rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()
                 .enable_tools()
+                .enable_resources()
                 .build(),
         )
         .with_server_info(rmcp::model::Implementation::new(
@@ -2643,6 +2658,22 @@ impl ServerHandler for Isocast {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(wording::description(INSTRUCTIONS))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> Result<rmcp::model::ListResourcesResult, rmcp::ErrorData> {
+        Ok(guide::list_resources())
+    }
+
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
+        guide::read_resource(&request)
     }
 
     async fn initialize(

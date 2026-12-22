@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use isocast_protocol::CanvasId;
 use isocast_protocol::agent::MAX_BY_CHARS;
 use isocast_protocol::api::{
     ApplyChecked, ApplyCheckedParams, Method, Overview, RpcError, Snapshot, SnapshotParams,
@@ -16,25 +17,30 @@ use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, InitializeRequestParams,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
-    Tool, ToolAnnotations,
+    InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::client::Client;
+use crate::mcp::guide;
 use crate::mcp::js::{self, DEFAULT_TIMEOUT_SECONDS, DaemonBridge, MAX_TIMEOUT_SECONDS};
 use crate::mcp::search::{self, STREAMING_METHODS};
 
 /// Short server instructions sent during MCP `initialize`.
 pub const COMPACT_INSTRUCTIONS: &str = "\
 Start with `overview` to see the live setup, scenes, sources, devices, audio levels, and problems in one call. \
-For a new stream setup, call `template_apply` first (`call {method:\"template_apply\", params:{template:\"stream-starter\"}}`; `dry_run: true` shows it). \
+To set up a whole stream (not for one scene), call `template_apply` first (`call {method:\"template_apply\", params:{template:\"stream-starter\"}}`; `dry_run: true` shows it). \
 Change the setup with `apply` (validates, waits for touched sources, and returns a labelled contact sheet of changed scenes). \
 Use `run` for multi-step or conditional JavaScript workflows (`await isocast.<method>(params)`, `isocast.wait(...)`). \
 Use `search` to find any engine method or Setup field and `call` to invoke a method directly; `snapshot` captures a single scene or source. \
 Inspect or revert changes with `history`. \
+Scenes should look designed: before you build or change one, read `search {\"query\":\"scene design\"}`. In short, less is more. \
+Take background, typeface and accent from their other scenes and logo, and leave those scenes as they are; few items, text 36 px or larger on a 1080p canvas; \
+no gradients, glows, shadows, cards, badges, emoji, all-caps labels, or text they didn't give you. Look at the picture before you say it's done. \
 Never start a recording or stream unless the user explicitly asked.";
 
 #[derive(Clone, Default)]
@@ -98,7 +104,8 @@ pub fn compact_tools() -> Vec<Tool> {
             "apply",
             "Apply a setup change (`patch` JSON merge patch or full `setup`), wait event-driven \
              for touched sources to open or fail, inspect levels and problems, and return a \
-             labelled contact sheet image of changed scenes (all scenes on canvas change). \
+             labelled contact sheet image of changed scenes (all scenes on canvas change), and in \
+             `look` what viewers would trip over in them (text small, cut, covered or faint). \
              Refused changes fail loudly naming each problem's path and valid options.",
             json!({
                 "type": "object",
@@ -158,6 +165,10 @@ pub fn compact_tools() -> Vec<Tool> {
                     "scene": {
                         "type": "string",
                         "description": "Scene id to render (even if off air). Omit both source and scene for the program."
+                    },
+                    "canvas": {
+                        "type": "string",
+                        "description": "With `scene`: the canvas whose layout of it to show, like `vertical` (default main)."
                     },
                     "preview": {
                         "type": "boolean",
@@ -269,7 +280,7 @@ pub fn compact_tools() -> Vec<Tool> {
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Keywords matching method names, Setup fields, or types (omit to list methods)."
+                        "description": "Keywords matching method names, Setup fields, or types (omit to list methods); `scene design` for the guide to good-looking scenes."
                     },
                     "limit": {
                         "type": "integer",
@@ -364,7 +375,11 @@ fn make_tool(
 
 impl ServerHandler for CompactServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        ServerConfig::new(capabilities)
             .with_server_info(rmcp::model::Implementation::new(
                 "isocast",
                 env!("CARGO_PKG_VERSION"),
@@ -389,6 +404,22 @@ impl ServerHandler for CompactServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         Ok(ListToolsResult::with_all_items(compact_tools()))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(guide::list_resources())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        guide::read_resource(&request)
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -491,6 +522,7 @@ impl CompactServer {
         let mut blocks = Vec::new();
         let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
         let image_b64 = extract_contact_sheet_image(&mut val);
+        guide::point(&mut val);
         blocks.push(ContentBlock::text(
             serde_json::to_string(&val).map_err(|e| e.to_string())?,
         ));
@@ -509,14 +541,25 @@ impl CompactServer {
             #[serde(default)]
             scene: Option<String>,
             #[serde(default)]
+            canvas: CanvasId,
+            #[serde(default)]
             preview: bool,
             #[serde(default)]
             width: Option<u32>,
         }
         let params: Params = parse_args(&args)?;
+        let scene = match params.scene {
+            Some(scene) if !params.canvas.is_main() => {
+                Some(format!("{}{scene}", params.canvas.scene_prefix()))
+            }
+            None if !params.canvas.is_main() => {
+                return Err("canvas: give the `scene` to show as well".into());
+            }
+            scene => scene,
+        };
         let req = SnapshotParams {
             source: params.source,
-            scene: params.scene,
+            scene,
             preview: params.preview,
             width: Some(params.width.unwrap_or(1280)),
         };
@@ -605,10 +648,19 @@ impl CompactServer {
             offset: Option<usize>,
         }
         let params: Params = parse_args(&args)?;
+        let query = params.query.as_deref().unwrap_or_default();
+        if guide::answers(query) {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                guide::SCENE_DESIGN,
+            )]));
+        }
         let limit = params.limit.unwrap_or(15);
         let offset = params.offset.unwrap_or(0);
         let found = search::search(params.query.as_deref(), limit, offset);
-        let text = serde_json::to_string(&found).map_err(|e| e.to_string())?;
+        let mut text = serde_json::to_string(&found).map_err(|e| e.to_string())?;
+        if guide::concerns(query) {
+            text.push_str(&format!("\nHow scenes should look: `{}`", guide::SEE_GUIDE));
+        }
         Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
@@ -630,6 +682,12 @@ impl CompactServer {
                 "`{method}` opens a streaming connection and cannot be invoked through `call`; \
                  use `run` with `isocast.wait(...)` for events or `snapshot`/`frame` for pictures"
             ));
+        }
+        // The same checks, pictures and `look` as the tool gives: an agent that
+        // came this way would never see what it made. `live` steps stay plain.
+        if let Some(fields) = for_apply_tool(&method, params.params.as_ref()) {
+            check_agent_may_call(&method, params.params.as_ref())?;
+            return self.handle_apply(fields).await;
         }
         let by = self.caller_by();
         let rpc_params = params.params;
@@ -693,6 +751,20 @@ impl CompactServer {
             Err(err) => Err(err.to_string()),
         }
     }
+}
+
+/// `call apply`'s parameters as the `apply` tool takes them. None for a `live`
+/// step, and for what `apply` refuses and the tool wouldn't: no `revision`, or
+/// a `live` that isn't a boolean. The engine answers those itself.
+fn for_apply_tool(method: &str, params: Option<&Value>) -> Option<Value> {
+    let mut fields = params.filter(|_| method == "apply")?.as_object()?.clone();
+    let plain = matches!(fields.get("live"), None | Some(Value::Bool(false)));
+    if !plain || !fields.get("revision").is_some_and(Value::is_u64) {
+        return None;
+    }
+    fields.remove("by");
+    fields.remove("live");
+    Some(Value::Object(fields))
 }
 
 /// Convert `history` tool arguments into the exact `(method_name, params)` RPC
@@ -971,11 +1043,15 @@ pub(crate) fn call_engine_for_mcp(
             compact_status_value(full)
         });
     }
-    match deadline {
+    let mut reply = match deadline {
         Some(d) => client.call_value_until(method, params, d),
         None => client.call_value(method, params),
     }
-    .map_err(|e| format!("{e:#}"))
+    .map_err(|e| format!("{e:#}"))?;
+    if matches!(method, "apply" | "apply_checked") {
+        guide::point(&mut reply);
+    }
+    Ok(reply)
 }
 
 /// Condense daemon `Status` (which includes ~7.5 KB of internal governor,
@@ -1462,6 +1538,71 @@ mod tests {
         assert!(lower.contains("run"));
         assert!(lower.contains("history"));
         assert!(lower.contains("never start a recording or stream"));
+        assert!(lower.contains("scene design"));
+        // Clients cut long instructions off.
+        assert!(COMPACT_INSTRUCTIONS.len() < 2048);
+    }
+
+    #[test]
+    fn the_design_guide_is_a_search_away_and_named_when_scenes_change() {
+        let server = CompactServer::new();
+        let search = |query: &str| {
+            let found = server.handle_search(json!({ "query": query })).unwrap();
+            let text = &serde_json::to_value(&found).unwrap()["content"][0]["text"];
+            text.as_str().unwrap().to_string()
+        };
+        assert_eq!(search("scene design"), guide::SCENE_DESIGN);
+        assert!(guide::SCENE_DESIGN.len() < 8 * 1024);
+        assert!(search("font").contains(guide::SEE_GUIDE));
+        assert!(!search("stream key").contains(guide::SEE_GUIDE));
+
+        let listed = guide::list_resources().resources;
+        let read = |uri: &str| guide::read_resource(&ReadResourceRequestParams::new(uri));
+        assert!(read(&listed[0].uri).is_ok());
+        assert!(read("isocast://nope").is_err());
+
+        let next = |reply: Value| {
+            let mut reply = reply;
+            guide::point(&mut reply);
+            reply.get("next").is_some()
+        };
+        let changed = |path: &str| json!({ "applied": true, "changes": [{ "path": path }] });
+        assert!(next(changed("scenes.live.items.title")));
+        assert!(!next(changed("sources.mic.audio.muted")));
+        let mut dry = changed("scenes.live");
+        dry["applied"] = json!(false);
+        assert!(!next(dry));
+    }
+
+    #[test]
+    fn call_apply_gets_the_tools_reply_and_keeps_what_apply_refuses() {
+        let patch = json!({ "name": "Show" });
+        let good = json!({ "patch": patch, "revision": 4, "live": false, "by": "someone" });
+        assert_eq!(
+            for_apply_tool("apply", Some(&good)),
+            Some(json!({ "patch": patch, "revision": 4 }))
+        );
+        assert_eq!(for_apply_tool("status", Some(&good)), None);
+        let step = json!({ "patch": patch, "revision": 4, "live": true });
+        assert_eq!(for_apply_tool("apply", Some(&step)), None);
+        // The engine's `apply` gets these as they are, and says what's wrong.
+        for (field, params) in [
+            ("revision", json!({ "patch": patch })),
+            ("revision", json!({ "patch": patch, "revision": null })),
+            (
+                "live",
+                json!({ "patch": patch, "revision": 4, "live": "yes" }),
+            ),
+            (
+                "live",
+                json!({ "patch": patch, "revision": 4, "live": null }),
+            ),
+        ] {
+            assert_eq!(for_apply_tool("apply", Some(&params)), None);
+            let refused = serde_json::from_value::<isocast_protocol::api::ApplyParams>(params);
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains(field), "{error}");
+        }
     }
 
     #[test]

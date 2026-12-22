@@ -142,6 +142,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
     if s.client.edit_at.is_some_and(|at| now >= at) {
         s.client.edit_at = None;
         s.pump();
+        changed = true;
     }
     if s.client.reload_at.is_some_and(|at| now >= at) && !s.client.reading_setup {
         s.reload();

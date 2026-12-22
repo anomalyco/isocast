@@ -16,9 +16,13 @@ use isocast_protocol::{
 use rune::{ChromeInsets, Color, Cx, El, col, el, row};
 
 pub use editor::{key, nudge};
+pub use menus::actions;
 pub use transforms::transform;
 
 const HEAD: f32 = 28.;
+/// Where macOS 26 puts the close button itself, kept there on older ones too
+/// so that the title beside it lines up on all of them.
+pub const LIGHTS: (f32, f32) = (9., 9.);
 const GAP: f32 = 8.;
 const COLUMN: f32 = 160.;
 
@@ -47,16 +51,6 @@ enum Role {
     Editor,
     Program,
     Extra,
-}
-
-impl Role {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Editor => "canvas:editor",
-            Self::Program => "canvas:program",
-            Self::Extra => "canvas:extra",
-        }
-    }
 }
 
 /// The part of the stage reserved for one monitor, and the picture relative
@@ -129,6 +123,16 @@ struct Monitor<'a> {
 }
 
 impl Monitor<'_> {
+    /// Named for what it shows: the picture on air moves aside for Studio
+    /// Mode and back, and the preview comes and goes beside it.
+    fn key(&self, studio: bool) -> &'static str {
+        match self.role {
+            Role::Editor if studio => "canvas:editor",
+            Role::Editor | Role::Program => "canvas:program",
+            Role::Extra => "canvas:extra",
+        }
+    }
+
     fn name(&self) -> &str {
         self.scene.map_or("", model::scene_name)
     }
@@ -246,6 +250,10 @@ fn monitors(s: &App, viewport: Viewport) -> Vec<Monitor<'_>> {
     monitors
 }
 
+pub fn poll(s: &mut App) -> bool {
+    editor::poll(s)
+}
+
 pub fn targets(s: &App) -> Vec<(String, u32, u32, u32)> {
     // Headless snapshots wait for the first picture before the first layout.
     // Bootstrap only that first request; visible windows use measured pixels.
@@ -349,7 +357,7 @@ fn monitor(s: &App, m: &Monitor<'_>) -> El {
         _ => "Program".to_string(),
     };
     let mut viewport = el()
-        .key(role.key())
+        .key(m.key(s.session.studio))
         .absolute(slot.x, slot.y)
         .size(slot.w, slot.h)
         .role("group")
@@ -372,12 +380,17 @@ fn monitor(s: &App, m: &Monitor<'_>) -> El {
     let mut note = message(s, m);
     let blank = note.is_some();
     let empty = editor && !covered && m.scene.is_some_and(|scene| scene.items.is_empty());
-    let mut picture = el().absolute(x, y).size(w, h).fill(Color::BLACK);
+    // Rune moves only what has a name when its neighbours come and go.
+    let mut picture = el()
+        .key("picture")
+        .absolute(x, y)
+        .size(w, h)
+        .fill(Color::BLACK);
     if !blank && !empty {
         picture = picture.child(s.feeds.picture(&m.target));
         if let Some(error) = s.feeds.error(&m.target) {
             note = Some(error.to_string());
-        } else if !s.feeds.has_picture(&m.target) {
+        } else if s.feeds.is_late(&m.target) {
             note = Some("Waiting for picture…".into());
         }
     }
@@ -387,12 +400,14 @@ fn monitor(s: &App, m: &Monitor<'_>) -> El {
     let left = x.max(0.);
     let top = y.max(0.);
     viewport.push_child(
-        el().absolute(left - stroke, top - stroke)
+        el().key("ring")
+            .absolute(left - stroke, top - stroke)
             .size(rw + 2. * stroke, rh + 2. * stroke)
             .fill(color),
     );
     viewport.push_child(
-        el().absolute(0., 0.)
+        el().key("view")
+            .absolute(0., 0.)
             .w_full()
             .h_full()
             .clip_soft(0.)
@@ -404,6 +419,7 @@ fn monitor(s: &App, m: &Monitor<'_>) -> El {
     }
     if note.is_some() || empty {
         let mut caption = col()
+            .key("caption")
             .absolute(left, top)
             .size(rw, rh)
             .padding(8.)
@@ -437,6 +453,7 @@ fn monitor(s: &App, m: &Monitor<'_>) -> El {
     if covered && role != Role::Extra {
         viewport.push_child(
             row()
+                .key("cover:line")
                 .absolute(left, top)
                 .w(rw)
                 .children(cover::banner(s, m.name())),
@@ -450,11 +467,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.canvas.chrome.set(chrome);
     let mut viewport = s.canvas.viewport;
     viewport.scale = cx.env().scale;
-    // A row that appears under the stage takes its room at once; the
-    // measured height follows a frame later.
-    viewport.h = viewport
-        .h
-        .min((cx.window_size().1 - crate::desktop::below_stage(s)).max(0.));
+    // The measured height follows a frame later. Laid out for where the stage
+    // is going, the pictures and the lines under them move as one.
+    viewport.h = crate::desktop::stage_height(s, cx.window_size().1);
     let mut stage = el()
         .key("canvas:stage")
         .w_full()

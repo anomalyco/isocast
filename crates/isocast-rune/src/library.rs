@@ -7,7 +7,8 @@ use isocast_protocol::library::{
 };
 use rune::{El, col, row};
 
-use crate::{App, kit};
+use crate::palette::Item;
+use crate::{App, kit, projectors};
 
 #[derive(Default)]
 pub struct State {
@@ -18,6 +19,11 @@ pub struct State {
     problem: String,
     naming: Option<(Kind, Naming)>,
     name: String,
+    /// The library's names for Search, read again whenever it changes, so
+    /// that opening Search waits for nothing.
+    known: Option<Library>,
+    learning: bool,
+    outdated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +69,7 @@ pub fn open(s: &mut App) {
 /// Also called on a library change or reconnect. A name being edited stays
 /// pinned to its original id; the server validates it on submit.
 pub fn reload(s: &mut App) {
+    learn(s);
     if s.dialog != "library" {
         return;
     }
@@ -92,6 +99,67 @@ pub fn reload(s: &mut App) {
         if s.library.again {
             reload(s);
         }
+    });
+}
+
+fn learn(s: &mut App) {
+    if projectors::active(s) {
+        return;
+    }
+    if s.library.learning {
+        s.library.outdated = true;
+        return;
+    }
+    s.library.learning = true;
+    s.library.outdated = false;
+    s.call(Method::Library, |s, result| {
+        s.library.learning = false;
+        let list = result.ok().and_then(|v| serde_json::from_value(v).ok());
+        if list.is_some() {
+            s.library.known = list;
+        }
+        if s.library.outdated && s.connected() {
+            learn(s);
+        }
+    });
+}
+
+/// Every profile and scene collection, for Search.
+pub fn actions(s: &App, out: &mut Vec<Item>) {
+    let Some(list) = &s.library.known else { return };
+    for (kind, what, place) in [
+        (Kind::Profile, "Profile", "Profiles"),
+        (Kind::Collection, "Scene Collection", "Scene Collections"),
+    ] {
+        let all = entries(list, kind);
+        for entry in all {
+            let id = entry.id.clone();
+            out.push(
+                Item::new(
+                    format!("library/{}/{id}/use", kind.command()),
+                    format!("Switch to {what} {}", label(entry, all)),
+                    place,
+                    move |s| switch_to(s, kind, &id),
+                )
+                .also(&["project"])
+                .unless(entry.current, "In use")
+                .when(entry.problem.is_none()),
+            );
+        }
+    }
+}
+
+fn switch_to(s: &mut App, kind: Kind, id: &str) {
+    let list = s.library.known.as_ref();
+    let Some(params) = list.and_then(|list| switch(list, kind, id)) else {
+        return;
+    };
+    s.call(Method::LibrarySwitch(params), |s, result| match result {
+        Ok(_) => {
+            s.session.forget_undo();
+            s.reload();
+        }
+        Err(error) => s.error(error.message),
     });
 }
 

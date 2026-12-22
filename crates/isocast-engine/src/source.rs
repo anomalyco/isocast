@@ -2348,10 +2348,25 @@ fn a_countdown_shows_whole_seconds_and_then_nothing() {
     assert_eq!(text(1), "0:01");
     assert_eq!(text(0), "");
     assert_eq!(text(3_725_000), "1:02:05");
+    // A visibility change can wake the generator out of phase. Polling
+    // must not put the next numeral up to three 60 Hz frames late.
+    let wait = |ms| countdown_wait(Duration::from_millis(ms));
+    assert_eq!(wait(3012), Duration::from_millis(12));
+    assert_eq!(wait(1), Duration::from_millis(1));
+    assert_eq!(wait(3000), Duration::from_secs(1));
+    assert_eq!(wait(0), Duration::ZERO);
 }
 
 /// How often a countdown looks whether the program shows it.
 const COUNTDOWN_POLL: Duration = Duration::from_millis(50);
+
+fn countdown_wait(left: Duration) -> Duration {
+    // Time until the next numeral, including the full first second.
+    match left.subsec_nanos() {
+        0 if !left.is_zero() => Duration::from_secs(1),
+        ns => Duration::from_nanos(ns.into()),
+    }
+}
 
 /// A countdown that starts each time the program shows it (whole, while it
 /// doesn't), drawn once a second at one size: the settings', or that of its
@@ -2380,13 +2395,25 @@ fn text_countdown<P: Platform>(
         let (platform, slot) = (platform.clone(), slot.clone());
         let (id, timeline) = (id.to_string(), timeline.clone());
         move |stop| {
+            let period = Duration::from_secs(1) / fps;
+            let mut clock = timeline.clocks.start(format!("source:{id}:video"), period);
             while !stop.load(Ordering::SeqCst) {
                 let seq = timeline.air_seq();
-                let left = match timeline.on_air_since(&id) {
-                    Some(since) => whole.saturating_sub(platform.now().saturating_since(since)),
+                let since = timeline.on_air_since(&id);
+                let now = platform.now();
+                let left = match since {
+                    Some(since) => whole.saturating_sub(now.saturating_since(since)),
                     None => whole,
                 };
-                let text = countdown_text(left);
+                // Shape the next numeral ahead of time. A slow font lookup
+                // should not change when a second ends on screen.
+                let mut text = countdown_text(left);
+                let mut due = now;
+                if text == shown && since.is_some() && !left.is_zero() {
+                    let wait = countdown_wait(left);
+                    text = countdown_text(left - wait);
+                    due = now + wait;
+                }
                 if text != shown {
                     let rendered = text::render_checked(&settings, &text);
                     if rendered.warning.is_some() {
@@ -2395,8 +2422,19 @@ fn text_countdown<P: Platform>(
                     if let Ok(Some(frame)) =
                         pool.draw(&mut |pixels, stride| rendered.picture.write_bgra(pixels, stride))
                     {
-                        slot.push(frame, platform.now());
-                        shown = text;
+                        // Background timer coalescing can stretch a condvar
+                        // timeout by several frames. Use the video clock, but
+                        // still notice a hidden or restarted timer in one tick.
+                        while !stop.load(Ordering::SeqCst) && timeline.on_air_since(&id) == since {
+                            let now = platform.now();
+                            if now >= due {
+                                slot.push(frame, due);
+                                shown = text;
+                                break;
+                            }
+                            clock.sleep_until(&platform, due.min(now + period.min(COUNTDOWN_POLL)));
+                        }
+                        continue;
                     }
                 }
                 timeline.wait_air_change(seq, COUNTDOWN_POLL, stop);

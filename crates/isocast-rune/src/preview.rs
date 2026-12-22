@@ -16,9 +16,20 @@ use isocast_protocol::api::{
     Frame, FrameParams, Method, RpcError, SharedFramesParams, Snapshot, SnapshotParams,
 };
 use isocast_protocol::hello::EngineOs;
-use rune::{El, Pixels, Waker, el};
+use rune::{El, LiveRev, Pixels, Tx, WakeKey, Waker, el};
 
+use crate::app::NEXT_REFRESH;
 pub use crate::compositor::VideoCompositor;
+
+/// A first picture takes a frame or two. Only a longer wait is said.
+const PATIENCE: f64 = 0.4;
+const WAKE: WakeKey = WakeKey::new(u64::from_be_bytes(*b"isofeeds"));
+/// Rune stops the display's clock after a frame that leaves nothing to do, and a picture that
+/// comes just before the next refresh then waits for the one after: 60 pictures a second show
+/// as 30. A timer that is always due soon keeps the clock running while pictures come this often
+/// and the window can be seen.
+const PLAYING: f64 = 0.1;
+const BEAT: WakeKey = WakeKey::new(u64::from_be_bytes(*b"isobeats"));
 
 #[derive(Default)]
 pub struct Feeds {
@@ -65,6 +76,13 @@ struct Feed {
     pixels: Option<Pixels>,
     revision: Option<u64>,
     error: Option<String>,
+    /// Counts the GPU pictures: a new one redraws its slot, not the window.
+    fresh: LiveRev,
+    /// When the newest picture came.
+    at: f64,
+    /// When the wait for the first picture has been long.
+    late_at: f64,
+    late: bool,
     // The compositor draws with &App. Change transport on the next poll,
     // never during the pass that still refers to the old picture.
     rejected: Cell<Option<String>>,
@@ -84,7 +102,7 @@ impl Feeds {
         }
     }
 
-    pub fn sync(&mut self, targets: &[(String, u32, u32, u32)]) {
+    pub fn sync(&mut self, targets: &[(String, u32, u32, u32)], now: f64) {
         // A watcher can disconnect and reconnect between UI polls. Never
         // carry images, pending writes or sequence numbers across that gap.
         let (up, generation) = crate::daemon::link();
@@ -128,15 +146,17 @@ impl Feeds {
                     break;
                 }
             }
-            self.feeds.insert(
-                target.into(),
-                Feed::start(target, self.next_mark, want, self.wake.clone(), true),
-            );
+            let mut feed = Feed::start(target, self.next_mark, want, self.wake.clone(), true);
+            feed.late_at = now + PATIENCE;
+            self.feeds.insert(target.into(), feed);
         }
     }
 
-    pub fn poll(&mut self) -> bool {
+    /// Whether the window around the pictures has something new to show.
+    pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = std::mem::take(&mut self.changed);
+        let mut due = f64::INFINITY;
+        let mut playing = false;
         for (target, feed) in &mut self.feeds {
             if let Some(message) = feed.rejected.take() {
                 // A fresh inbox also discards any shared frames that arrived
@@ -145,7 +165,25 @@ impl Feeds {
                 feed.error.get_or_insert(message);
                 changed = true;
             }
-            changed |= feed.poll();
+            changed |= feed.poll(now);
+            playing |= now < feed.at + PLAYING;
+            if !feed.has_picture() && !feed.late {
+                feed.late = now >= feed.late_at;
+                changed |= feed.late;
+                due = due.min(if feed.late { due } else { feed.late_at });
+            }
+        }
+        let beat = if playing && tx.window_visible() {
+            now + NEXT_REFRESH
+        } else {
+            f64::INFINITY
+        };
+        for (key, at) in [(WAKE, due), (BEAT, beat)] {
+            if at.is_finite() {
+                tx.wake_at_key(key, at);
+            } else {
+                tx.cancel_wake(key);
+            }
         }
         changed
     }
@@ -165,16 +203,21 @@ impl Feeds {
         };
         match &feed.pixels {
             Some(pixels) => blank.pixels(pixels),
-            None if feed.shared.is_some() => crate::compositor::picture(feed.mark),
+            None if feed.shared.is_some() => crate::compositor::picture(feed.mark, &feed.fresh),
             None => blank,
         }
     }
 
     /// Sources, scene tiles and PNG snapshots have no setup stamp.
     pub fn has_picture(&self, target: &str) -> bool {
+        self.feeds.get(target).is_some_and(Feed::has_picture)
+    }
+
+    /// Without a picture for long enough to say so.
+    pub fn is_late(&self, target: &str) -> bool {
         self.feeds
             .get(target)
-            .is_some_and(|f| f.shared.is_some() || f.pixels.is_some())
+            .is_some_and(|feed| feed.late && !feed.has_picture())
     }
 
     /// Offscreen capture waits for all requested monitors, including scene
@@ -264,12 +307,24 @@ impl Feed {
             error: thread
                 .err()
                 .map(|e| format!("Could not start preview: {e}")),
+            fresh: LiveRev::new(),
+            at: f64::NEG_INFINITY,
+            late_at: f64::NEG_INFINITY,
+            late: false,
             rejected: Cell::new(None),
         }
     }
 
-    fn poll(&mut self) -> bool {
+    fn has_picture(&self) -> bool {
+        self.shared.is_some() || self.pixels.is_some()
+    }
+
+    /// Whether anything but the picture itself is new.
+    fn poll(&mut self, now: f64) -> bool {
         let update = self.inbox.slot.lock().unwrap().latest.take();
+        if matches!(&update, Some(update) if !matches!(update, Update::Lost(_))) {
+            self.at = now;
+        }
         match update {
             None => return false,
             Some(Update::Lost(why)) => {
@@ -283,8 +338,13 @@ impl Feed {
             }
             #[cfg(not(target_os = "linux"))]
             Some(Update::Gpu(frame)) => {
+                let same = self.shared.is_some() && self.revision == frame.revision;
                 self.revision = frame.revision;
                 self.shared = Some(frame);
+                self.fresh.bump();
+                if same {
+                    return false;
+                }
                 self.pixels = None;
                 self.error = None;
             }
@@ -600,6 +660,10 @@ fn cover_waits_for_the_linux_projector_to_replace_or_blank_the_copy() -> Result<
             pixels: None,
             revision: None,
             error: None,
+            fresh: LiveRev::new(),
+            at: f64::NEG_INFINITY,
+            late_at: 0.,
+            late: false,
             rejected: Cell::new(None),
         },
     );
@@ -610,7 +674,7 @@ fn cover_waits_for_the_linux_projector_to_replace_or_blank_the_copy() -> Result<
         Ok(slot)
     };
     let private = receive([255, 0, 0, 255], 1)?;
-    assert!(feeds.poll());
+    assert!(feeds.poll(0., &mut Tx::default()));
     assert!(feeds.has_picture("program"));
     feeds.drawn();
     assert_eq!(feeds.revision("program"), Some(1));
@@ -619,16 +683,73 @@ fn cover_waits_for_the_linux_projector_to_replace_or_blank_the_copy() -> Result<
     assert_ne!(private, covered, "reused the displayed private slot");
     assert_eq!(ring.take()?, None);
     assert_eq!(feeds.revision("program"), Some(1));
-    assert!(feeds.poll());
+    assert!(feeds.poll(0., &mut Tx::default()));
     assert_eq!(feeds.revision("program"), Some(2));
     assert_eq!(ring.take()?, None, "poll is not presentation");
     feeds.drawn();
     assert_eq!(ring.take()?, Some(private));
     inbox.push(Update::Lost("stream ended".into()));
-    assert!(feeds.poll());
+    assert!(feeds.poll(0., &mut Tx::default()));
     assert!(!feeds.has_picture("program"));
     assert_eq!(ring.take()?, None, "the blank has not drawn yet");
     feeds.drawn();
     assert_eq!(ring.take()?, Some(covered));
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn the_displays_clock_runs_only_while_pictures_come() {
+    let inbox = Arc::new(Inbox::default());
+    inbox.slot.lock().unwrap().want = Some(Want::default());
+    let mut feeds = Feeds::default();
+    feeds.feeds.insert(
+        "program".into(),
+        Feed {
+            mark: 1,
+            want: Want::default(),
+            inbox: inbox.clone(),
+            shared: None,
+            pixels: None,
+            revision: None,
+            error: None,
+            fresh: LiveRev::new(),
+            at: f64::NEG_INFINITY,
+            late_at: f64::INFINITY,
+            late: false,
+            rejected: Cell::new(None),
+        },
+    );
+    let mut rt = rune::Runtime::new(feeds, |_, _| el(), (100., 100.), rune::Env::new(true, 1.));
+    let mut due = |picture: bool, seen: bool| {
+        rt.set_live_visible(seen);
+        if picture {
+            inbox.push(Update::Pixels(RgbaImage::new(2, 2), None, None));
+        }
+        let now = rt.clock();
+        rt.update(|feeds, tx| {
+            feeds.poll(now, tx);
+        });
+        rt.frame(0.);
+        let next = Duration::from_secs_f64(NEXT_REFRESH);
+        let due = rt.next_wake();
+        assert!(due.is_none_or(|wait| !wait.is_zero()), "turns the loop");
+        let due = due.is_some_and(|wait| wait <= next);
+        rt.frame(1. / 60.);
+        due
+    };
+    assert!(!due(false, true), "nothing has come yet");
+    // 30 pictures a second on 60 refreshes: also between two of them.
+    for i in 0..12 {
+        assert!(due(i % 2 == 0, true), "stopped at refresh {i}");
+    }
+    let running = (0..30).take_while(|_| due(false, true)).count();
+    assert!((3..=7).contains(&running), "ran on for {running} refreshes");
+    assert!(!due(false, true));
+    assert!(due(true, true), "runs again with the next picture");
+    // Pictures still come to a window nobody sees. They ask for nothing.
+    for _ in 0..12 {
+        assert!(!due(true, false), "ran on behind a closed window");
+    }
+    assert!(due(true, true), "runs again once it is seen");
 }

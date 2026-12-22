@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::controls::{form_row, picker, warning};
 use crate::daemon::CallError;
+use crate::palette::Item;
 use crate::{App, kit, model};
 
 const ROW: f32 = 32.;
@@ -26,6 +27,8 @@ pub struct State {
     list: CueList,
     /// When `list` was read: its times count from then.
     read: f64,
+    /// The seconds the counting cues showed at the last poll.
+    shown: Vec<u64>,
     asking: bool,
     stale: bool,
     draft: Draft,
@@ -43,6 +46,13 @@ struct Draft {
 }
 
 fn install(s: &mut App, list: CueList) {
+    let ids = |list: &'_ CueList| {
+        list.cues
+            .iter()
+            .map(|cue| cue.id.clone())
+            .collect::<Vec<_>>()
+    };
+    s.animate |= ids(&s.cues.list) != ids(&list);
     s.cues.list = list;
     s.cues.read = s.now;
 }
@@ -105,6 +115,37 @@ fn hold(s: &mut App, on: bool) {
             s.error(format!("Couldn’t change the cues: {}", error.message));
         }
     });
+}
+
+/// The strip's buttons, for Search.
+pub fn actions(s: &App, out: &mut Vec<Item>) {
+    const HERE: &str = "Cues";
+    let list = &s.cues.list;
+    if list.cues.is_empty() && !list.held {
+        return;
+    }
+    out.push(
+        Item::new("cues/all/held/on", "Hold Cues", HERE, |s| hold(s, true))
+            .also(&["pause cues"])
+            .unless(list.held, "Held"),
+    );
+    out.push(
+        Item::new("cues/all/held/off", "Release Cues", HERE, |s| {
+            hold(s, false)
+        })
+        .also(&["resume cues"])
+        .unless(!list.held, "Not held"),
+    );
+    for cue in &list.cues {
+        let id = cue.id.clone();
+        let when = when(s, cue);
+        out.push(Item::new(
+            format!("cues/{id}/waiting/cancel"),
+            format!("Cancel Cue: {} {when}", title(s, cue)),
+            HERE,
+            move |s| cancel(s, &id),
+        ));
+    }
 }
 
 fn scene_name(s: &App, id: &str) -> String {
@@ -218,6 +259,7 @@ fn sentence(s: &App, text: &str) -> String {
 /// Gone from the list at once, whatever else changed with it.
 fn over(s: &mut App, id: &str) {
     s.cues.list.cues.retain(|cue| cue.id != id);
+    s.animate = true;
     refresh(s);
 }
 
@@ -266,17 +308,24 @@ fn clock(seconds: f64) -> String {
     }
 }
 
-/// Tick with the seconds of the next cue, only while one is counting.
-pub fn poll(s: &App, now: f64, tx: &mut rune::Tx) -> bool {
-    let Some(left) = s.cues.list.cues.iter().find_map(|cue| left(s, cue)) else {
-        tx.cancel_wake(WAKE);
-        return false;
-    };
-    if left > 0. {
-        let next = left - (left.ceil() - 1.);
-        tx.wake_at_key(WAKE, now + next + 0.005);
+/// Tick with the cues that are counting. There is something new to draw only
+/// when one of them comes to another second, however often this is asked.
+pub fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
+    let (mut shown, mut next) = (Vec::new(), f64::INFINITY);
+    for left in s.cues.list.cues.iter().filter_map(|cue| left(s, cue)) {
+        shown.push(left.ceil() as u64);
+        if left > 0. {
+            next = next.min(left - (left.ceil() - 1.));
+        }
     }
-    true
+    if next.is_finite() {
+        tx.wake_at_key(WAKE, now + next + 0.005);
+    } else {
+        tx.cancel_wake(WAKE);
+    }
+    let changed = s.cues.shown != shown;
+    s.cues.shown = shown;
+    changed
 }
 
 fn when(s: &App, cue: &WaitingCue) -> String {

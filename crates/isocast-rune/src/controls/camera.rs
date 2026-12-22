@@ -11,6 +11,7 @@ use rune::{El, Tx, col, row};
 use serde_json::json;
 
 use super::{close_button, enabled, failed, picker, ready, request, sheet, switch, warning};
+use crate::palette::Item;
 use crate::{App, engine, kit, model};
 
 fn state(s: &App) -> Camera {
@@ -61,7 +62,7 @@ fn can_toggle(s: &App) -> bool {
         && (on(s) || (configurable(s) && unavailable(s).is_none() && !s.session.editing()))
 }
 
-fn open(s: &mut App) {
+pub(crate) fn open(s: &mut App) {
     s.controls.expanded.clear();
     s.open_dialog("controls:camera", "");
     if engine::os() == EngineOs::Windows {
@@ -136,6 +137,35 @@ fn action(s: &App) -> &'static str {
     } else {
         "Start Virtual Camera"
     }
+}
+
+pub(super) fn actions(s: &App, place: &'static str, out: &mut Vec<Item>) {
+    let running = on(s);
+    let ready = can_toggle(s) && !matches!(state(s), Camera::Stopping);
+    out.push(
+        Item::new(
+            "output/camera/run/on",
+            "Start Virtual Camera",
+            place,
+            toggle,
+        )
+        .also(&["virtual webcam", "start virtual cam"])
+        .unless(running, "Running")
+        .when(ready),
+    );
+    out.push(
+        Item::new(
+            "output/camera/run/off",
+            "Stop Virtual Camera",
+            place,
+            toggle,
+        )
+        .also(&["stop virtual cam"])
+        .careful()
+        .running()
+        .unless(!running, "Not running")
+        .when(ready),
+    );
 }
 
 pub(super) fn buttons(s: &App) -> El {

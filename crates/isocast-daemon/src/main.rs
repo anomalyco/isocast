@@ -3469,9 +3469,27 @@ impl Daemon {
                         ids_or_none(setup.scenes.iter().map(|s| &s.id))
                     )));
                 };
-                let Some(found) = setup.scenes.iter().find(|s| s.id == id) else {
+                // As another canvas arranges it (`vertical-scene:ID`).
+                let (canvas, scene) = CanvasId::from_scene_target(&id)
+                    .map_or((CanvasId::Main, id.clone()), |(canvas, scene)| {
+                        (canvas, scene.to_string())
+                    });
+                let Some(setup) = setup.for_canvas(canvas).map(Arc::new) else {
                     return Err(failed(anyhow::anyhow!(
-                        "no scene {id:?} in {whose} setup; scenes: {}",
+                        "no canvas \"{canvas}\" in {whose} setup; canvases: {}",
+                        ids_or_none(
+                            setup
+                                .canvas_ids()
+                                .iter()
+                                .map(CanvasId::to_string)
+                                .collect::<Vec<_>>()
+                                .iter()
+                        )
+                    )));
+                };
+                let Some(found) = setup.scenes.iter().find(|s| s.id == scene) else {
+                    return Err(failed(anyhow::anyhow!(
+                        "no scene {scene:?} in {whose} setup; scenes: {}",
                         ids_or_none(setup.scenes.iter().map(|s| &s.id))
                     )));
                 };

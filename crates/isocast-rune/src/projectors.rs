@@ -13,6 +13,7 @@ use isocast_protocol::projector::{
 };
 use rune::{Cursor, El, ScrollSpec, Tx, col, el, row};
 
+use crate::palette::Item;
 use crate::{App, daemon, engine, kit, model, session::Session};
 
 pub use tiles::{targets, view};
@@ -218,6 +219,109 @@ fn show(s: &mut App, mut params: OpenParams) {
     if s.projectors.fullscreen {
         params.display.clone_from(&s.projectors.display);
     }
+    launch(s, params);
+}
+
+/// For Search. A projector opened by name is always a window: full screen
+/// could land on the screen people are watching.
+pub fn actions(s: &App, out: &mut Vec<Item>) {
+    const HERE: &str = "Projectors";
+    let mut add = |id: String, name: String, params: OpenParams| {
+        let open = Item::new(
+            format!("projector/{id}/open/window"),
+            name,
+            HERE,
+            move |s| {
+                let params = OpenParams {
+                    fullscreen: Some(false),
+                    ..params.clone()
+                };
+                launch(s, params);
+            },
+        );
+        out.push(open.also(&["windowed projector"]));
+    };
+    for canvas in std::iter::once(CanvasId::Main).chain(s.session.extra_canvases()) {
+        let (prefix, of) = if canvas.is_main() {
+            (String::new(), None)
+        } else {
+            let label = s.session.canvas_label(canvas);
+            (format!("{label} "), Some(canvas.to_string()))
+        };
+        for (view, name) in [
+            (ProjectorView::Program, "Program"),
+            (ProjectorView::Preview, "Preview"),
+        ] {
+            let params = OpenParams {
+                view,
+                canvas: of.clone(),
+                ..Default::default()
+            };
+            add(
+                format!("{canvas}/{name}"),
+                format!("Open {prefix}{name} Projector"),
+                params,
+            );
+        }
+    }
+    for (layout, name) in LAYOUTS {
+        let params = OpenParams {
+            view: ProjectorView::Multiview,
+            layout: Some(layout),
+            ..Default::default()
+        };
+        add(
+            format!("multiview/{}", layout.name()),
+            format!("Open Multiview: {name}"),
+            params,
+        );
+    }
+    let setup = s.session.setup.as_deref();
+    for scene in setup.iter().flat_map(|x| &x.scenes) {
+        let params = OpenParams {
+            view: ProjectorView::Scene,
+            scene: Some(scene.id.clone()),
+            ..Default::default()
+        };
+        let name = model::scene_name(scene);
+        add(
+            format!("scene/{}", scene.id),
+            format!("Open Scene Projector: {name}"),
+            params,
+        );
+    }
+    let sources = setup.iter().flat_map(|x| &x.sources);
+    for src in sources.filter(|src| src.kind.has_video()) {
+        let params = OpenParams {
+            view: ProjectorView::Source,
+            source: Some(src.id.clone()),
+            ..Default::default()
+        };
+        let name = model::source_name(src);
+        add(
+            format!("source/{}", src.id),
+            format!("Open Source Projector: {name}"),
+            params,
+        );
+    }
+    for p in &s.projectors.list.projectors {
+        let id = p.id.clone();
+        out.push(Item::new(
+            format!("projector/{id}/window/close"),
+            format!("Close {}", title(&s.session, p)),
+            HERE,
+            move |s| close(s, id.clone()),
+        ));
+    }
+}
+
+const LAYOUTS: [(MultiviewLayout, &str); 3] = [
+    (MultiviewLayout::Top8, "Top 8"),
+    (MultiviewLayout::Grid3, "3 × 3"),
+    (MultiviewLayout::Grid2, "2 × 2"),
+];
+
+fn launch(s: &mut App, mut params: OpenParams) {
     if let Some(layout) = params.layout {
         // As in the desktop menu, reserve the last cells for extra programs.
         params.vertical = Some(false);
@@ -439,11 +543,7 @@ pub fn dialog(s: &App) -> Option<El> {
             .items_center()
             .gap(6.)
             .child(kit::title("Multiview").grow(1.));
-        for (layout, name) in [
-            (MultiviewLayout::Top8, "Top 8"),
-            (MultiviewLayout::Grid3, "3 × 3"),
-            (MultiviewLayout::Grid2, "2 × 2"),
-        ] {
+        for (layout, name) in LAYOUTS {
             grid.push_child(
                 kit::button(format!("projectors-{}", layout.name()), name, move |s| {
                     show(
@@ -539,5 +639,10 @@ pub fn dialog(s: &App) -> Option<El> {
         .w_full()
         .justify_end()
         .child(kit::button("projectors-done", "Done", |s| s.close_dialog()));
-    Some(kit::sheet("Projectors", 480., viewport, footer))
+    Some(kit::sheet(
+        "Projectors and Multiview",
+        480.,
+        viewport,
+        footer,
+    ))
 }

@@ -85,7 +85,7 @@ pub fn key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.confirmation.is_some() || crate::projectors::active(s) {
         return false;
     }
-    let recording = s.dialog == "hotkeys" && s.hotkeys.recording.is_some();
+    let recording = s.hotkeys.shown && s.hotkeys.recording.is_some();
     if matches!(event.key, Key::Modifier { .. }) {
         return recording;
     }
@@ -118,7 +118,10 @@ pub fn key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if tx.text_focused() || !s.connected() {
+    // While searching, a chord that types nothing still does what it is for.
+    let types = matches!(event.key, Key::Text(_)) && chord.modifiers & 0b1001 == 0;
+    let taken = tx.text_focused() && (types || !crate::palette::is_open(s));
+    if taken || !s.connected() {
         return false;
     }
     // The session supplies saved bindings even before the editor first

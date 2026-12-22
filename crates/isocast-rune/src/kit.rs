@@ -354,6 +354,11 @@ impl State {
         }
         cx.provide(&Provided::new(self.clone()), view)
     }
+
+    /// An input method is still composing what goes into this field.
+    pub fn composing(&self, key: &str) -> bool {
+        self.fields.get(key).is_some_and(TextEdit::is_composing)
+    }
 }
 
 fn editor(
