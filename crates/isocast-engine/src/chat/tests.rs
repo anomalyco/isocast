@@ -42,26 +42,28 @@ fn the_page_file_is_private_and_goes_with_its_source() {
 
 #[test]
 fn what_the_page_says_opens_warns_or_fails_the_source() {
-    let said = Arc::new(Said::default());
+    let said = Said::default();
+    assert!(!said.joined());
+    said.hear("warn trying again");
+    assert!(!said.joined());
+    assert_eq!(said.warning().as_deref(), Some("trying again"));
+    said.hear("warn ");
+    assert!(!said.joined());
     assert_eq!(said.hear("ready"), None);
-    said.wait_joined().unwrap();
+    assert!(said.joined());
     assert_eq!(said.hear("warn it can't be reached"), None);
+    assert!(said.joined());
     assert_eq!(said.warning().as_deref(), Some("it can't be reached"));
     said.hear("warn ");
     assert_eq!(said.warning(), None);
-    let why = said.hear("fail Twitch has no channel named \"x\"").unwrap();
-    assert!(why.starts_with("Twitch has no channel"));
 
-    let said = Arc::new(Said::default());
-    said.hear("fail no such channel");
-    assert_eq!(
-        said.wait_joined().unwrap_err().to_string(),
-        "no such channel"
-    );
-    // Trouble that may pass doesn't hold the source up.
-    let said = Arc::new(Said::default());
+    let said = Said::default();
     said.hear("warn trying again");
-    said.wait_joined().unwrap();
+    assert_eq!(
+        said.hear("fail no such channel").as_deref(),
+        Some("no such channel")
+    );
+    assert!(!said.joined());
 }
 
 /// Runs the page's own script in JavaScriptCore, without a page: `lines` are
@@ -197,6 +199,7 @@ fn moderators_remove_a_message_a_person_or_everything() {
 #[test]
 fn it_answers_the_server_and_shows_what_the_settings_say() {
     let mut settings = all();
+    settings["channel"] = "someone".into();
     settings["max_messages"] = 2.into();
     settings["name_colors"] = false.into();
     let lines = [
@@ -211,12 +214,14 @@ fn it_answers_the_server_and_shows_what_the_settings_say() {
         &say("3", "ann", "", "!!! what"),
         &say("4", "ann", "", "\u{1}ACTION waves\u{1}"),
         "@login=bob;id=5;msg-id=resub;system-msg=bob\\ssubscribed :tmi.twitch.tv USERNOTICE #someone",
+        ":tmi.twitch.tv ROOMSTATE #elsewhere",
     ];
     let (messages, said) = chat(settings, &lines);
     assert_eq!(texts(&messages), ["!!! what", "waves"]);
     assert_eq!(messages[0]["color"], "");
     assert_eq!(said[0]["welcome"], true);
     assert_eq!(said[1]["joined"], true);
+    assert_eq!(said[lines.len() - 1]["joined"], false);
     assert_eq!(said[2]["send"], "PONG :tmi.twitch.tv");
     assert_eq!(said[3]["move"], true);
     // A name too dark for a dark picture is lightened, not replaced.

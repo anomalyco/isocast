@@ -128,7 +128,7 @@ class Chat {
         if (tags["msg-id"] === "msg_channel_suspended") return { suspended: true };
         return {};
       case "ROOMSTATE":
-        return { joined: true };
+        return { joined: params[0]?.toLowerCase() === `#${this.settings.channel}` };
       case "CLEARCHAT": {
         // A person's messages (a ban or timeout), or everyone's.
         const who = (params[1] ?? "").toLowerCase();
