@@ -50,6 +50,7 @@ use super::{
 use super::{AudioStopped, audio_stop_errors, file_audio_stops};
 #[cfg(not(windows))]
 use super::{write_manifest, write_manifest_durable};
+use crate::audio_clock::AudioClock;
 use crate::audio_filter::AudioStage;
 use crate::critical::Critical;
 use crate::gpu::{Completion, Gpu, PendingFrame};
@@ -70,6 +71,9 @@ const SLOT_RECHECK: Duration = Duration::from_millis(250);
 /// How often sources that failed (a device unplugged, a permission not
 /// yet granted) are tried again.
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a source's audio must keep missing the mix before clients are
+/// told.
+const LATE_AUDIO_AFTER: Duration = Duration::from_secs(2);
 /// How long a recording waits for sources it needs that are still opening.
 const SOURCE_WAIT: Duration = Duration::from_secs(15);
 /// How long a disk's measured write speed is trusted.
@@ -876,6 +880,10 @@ struct AudioRun<F> {
     /// The end of the newest audio sent to the outputs (on the session
     /// clock, sync offset included); `i64::MIN` before any.
     last_end: Arc<AtomicI64>,
+    /// How many ms late its audio keeps arriving, if too late for the mix.
+    late: Arc<AtomicU64>,
+    /// `late` as last told to clients.
+    late_shown: bool,
     feed: Arc<AudioFeed>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -2236,7 +2244,7 @@ fn statuses<P: Platform>(state: &State<P>) -> Vec<SourceStatus> {
             state: live.run,
             detail: live.detail.map(String::from),
             capture_mode: live.desktop_mode.as_ref().map(|m| m.name.into()),
-            warning: live.desktop_mode.as_ref().and_then(|m| m.warning.clone()),
+            warning: live.warning(),
             error: live.error.clone(),
             needs_pick: live.needs_pick,
             width: live.video.as_ref().map(|v| v.width),
@@ -2762,7 +2770,8 @@ impl<P: Platform> Live<P> {
                 settings,
                 setup.audio.pan_law,
             );
-            AudioRun::spawn(inner, id, audio, tap)
+            let sparse = super::file::AudioTiming::new(setup.source(id)).sparse;
+            AudioRun::spawn(inner, id, audio, tap, sparse)
         });
         Self {
             definition,
@@ -2826,13 +2835,28 @@ impl<P: Platform> Live<P> {
         }
     }
 
+    /// A known limit of the running capture.
+    fn warning(&self) -> Option<String> {
+        let late = self
+            .audio
+            .as_ref()
+            .map_or(0, |audio| audio.late.load(Ordering::Relaxed));
+        if late > 0 {
+            return Some(format!(
+                "its sound arrives {late} ms late, so it is missing from the program mix; turn \
+                 the source off and on again, or reconnect the device"
+            ));
+        }
+        self.desktop_mode.as_ref()?.warning.clone()
+    }
+
     fn status(&self, id: &str) -> EngineEvent {
         EngineEvent::Source(SourceStatus {
             source: id.to_string(),
             state: self.run,
             detail: self.detail.map(String::from),
             capture_mode: self.desktop_mode.as_ref().map(|m| m.name.into()),
-            warning: self.desktop_mode.as_ref().and_then(|m| m.warning.clone()),
+            warning: self.warning(),
             error: self.error.clone(),
             needs_pick: self.needs_pick,
             width: self.video.as_ref().map(|v| v.width),
@@ -2850,6 +2874,7 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
         id: &str,
         audio: Audio,
         mut tap: Tap,
+        sparse: bool,
     ) -> Self {
         let routes: Arc<Routes<F>> = Arc::default();
         let meter: Arc<Meter> = Arc::default();
@@ -2873,6 +2898,7 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
             }
         }));
         let last_end = Arc::new(AtomicI64::new(i64::MIN));
+        let late = Arc::new(AtomicU64::new(0));
         let thread = thread::spawn({
             let fault_inner = inner.clone();
             let failure_feed = feed.clone();
@@ -2882,14 +2908,40 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
             let meter = meter.clone();
             let stop = stop.clone();
             let last_end = last_end.clone();
+            let late = late.clone();
             let id = id.to_string();
             move || {
                 let failure = fault_inner.worker(&format!("audio source {id}"), || {
                     platform.audio_thread();
                     let frame_samples = channels.max(1) as usize;
+                    let mut clock = AudioClock::default();
+                    let mut late_since = None;
                     while !stop.load(Ordering::SeqCst) {
                         match audio.chunks.recv_timeout(Duration::from_millis(10)) {
-                            Ok((samples, pts)) => {
+                            Ok((mut samples, mut pts)) => {
+                                // Devices drift from the engine's clock;
+                                // files and pages are already on it.
+                                if !sparse {
+                                    let (at, resized) = clock.follow(&samples, frame_samples, pts);
+                                    pts = at;
+                                    if let Some(resized) = resized {
+                                        samples = resized.into();
+                                    }
+                                    let end = pts.add_ticks(
+                                        (samples.len() / frame_samples) as u64,
+                                        SAMPLE_RATE,
+                                    );
+                                    let now = platform.now();
+                                    let behind = now.saturating_since(end);
+                                    if behind < MIX_DELAY {
+                                        late_since = None;
+                                        late.store(0, Ordering::Relaxed);
+                                    } else if now.saturating_since(*late_since.get_or_insert(now))
+                                        >= LATE_AUDIO_AFTER
+                                    {
+                                        late.store(behind.as_millis() as u64, Ordering::Relaxed);
+                                    }
+                                }
                                 // The source's sync offset places it later (or
                                 // earlier) on the session clock.
                                 let offset = control
@@ -2931,6 +2983,8 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
             meter,
             channels,
             last_end,
+            late,
+            late_shown: false,
             feed,
             stop,
             thread: Some(thread),
@@ -4260,6 +4314,13 @@ fn housekeeping<P: Platform>(inner: &Arc<Inner<P>>) {
                     {
                         mode.warning = cur.warning;
                         changed = true;
+                    }
+                    if let Some(audio) = &mut live.audio {
+                        let late = audio.late.load(Ordering::Relaxed) > 0;
+                        if audio.late_shown != late {
+                            audio.late_shown = late;
+                            changed = true;
+                        }
                     }
                     if changed {
                         events.push(live.status(id));

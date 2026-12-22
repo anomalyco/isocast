@@ -5,6 +5,7 @@
 //! [`Platform`] implementation such as `isocast-platform-macos`.
 
 mod animate;
+mod audio_clock;
 mod audio_filter;
 pub mod capacity;
 pub(crate) mod compiled;

@@ -48,7 +48,7 @@ use objc2_screen_capture_kit::{
     SCStreamOutputType,
 };
 
-use crate::camera::{host_time, watch};
+use crate::camera::{host_time, session_clock, watch};
 use crate::devices::{find_display, find_microphone, shareable_content};
 use crate::tap::{self, Backend, TapCapture, Target};
 use crate::writer::catch;
@@ -126,7 +126,6 @@ pub fn capture_microphone(
     .then_some(())
     .with_context(|| format!("{name:?} can't be added to a capture session"))?;
 
-    *delegate.ivars().clock.lock().unwrap() = unsafe { session.synchronizationClock() };
     let stopped = delegate.ivars().stopped.clone();
     let observers = watch(&session, &device, move |reason| stopped(reason));
     let channel_watch = format
@@ -137,6 +136,7 @@ pub fn capture_microphone(
     if !unsafe { session.isRunning() } {
         bail!("{name:?} did not start");
     }
+    *delegate.ivars().clock.lock().unwrap() = session_clock(&session, &name);
     Ok((
         MicrophoneCapture {
             session,

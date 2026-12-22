@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 /// How long an iPhone or iPad screen may take to send its first frame.
 const SCREEN_FIRST_FRAME: Duration = Duration::from_secs(5);
+/// How long a started session may take to have a clock.
+const SESSION_CLOCK: Duration = Duration::from_millis(500);
 
 use anyhow::{Context, Result, anyhow, bail};
 use block2::RcBlock;
@@ -143,7 +145,6 @@ pub fn capture_camera(
     unsafe { session.commitConfiguration() };
     configured?;
 
-    *delegate.ivars().clock.lock().unwrap() = unsafe { session.synchronizationClock() };
     let observers = watch(&session, &device, {
         let delegate = delegate.clone();
         move |reason| (delegate.ivars().sink.stopped)(reason)
@@ -152,6 +153,7 @@ pub fn capture_camera(
     if !unsafe { session.isRunning() } {
         bail!("{name:?} did not start");
     }
+    *delegate.ivars().clock.lock().unwrap() = session_clock(&session, &name);
     let format = match choice {
         Some(choice) => CaptureFormat {
             width: choice.width,
@@ -237,6 +239,26 @@ pub(crate) fn unwatch(observers: &[Retained<ProtocolObject<dyn NSObjectProtocol>
     for observer in observers {
         let observer: &AnyObject = observer.as_ref();
         unsafe { center.removeObserver(observer) };
+    }
+}
+
+/// The clock a running session's sample times are on. A session has none
+/// before it starts: read then, a microphone's times pass for host time and
+/// run away from it with the device's crystal (0.1 s an hour at 26 ppm).
+pub(crate) fn session_clock(session: &AVCaptureSession, name: &str) -> Option<Retained<CMClock>> {
+    let deadline = Instant::now() + SESSION_CLOCK;
+    loop {
+        if let Some(clock) = unsafe { session.synchronizationClock() } {
+            return Some(clock);
+        }
+        if Instant::now() > deadline {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "{name:?}: its capture session has no clock; its sound and picture may drift apart"
+            );
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
