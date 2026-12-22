@@ -48,13 +48,18 @@ fn tiles<'a>(s: &'a App, p: &Projector, size: (f32, f32)) -> Vec<Tile<'a>> {
         extras.truncate(layout.canvas_tiles());
     }
     let first_extra = rects.len() - extras.len();
-    let (pad, gap, head) = if multi {
+    let (pad, gap, head): (f32, f32, f32) = if multi {
         (12., 4., if size.1 < 420. { 18. } else { 28. })
     } else {
         (0., 0., 0.)
     };
+    let top = if multi && s.projectors.chrome.get() {
+        pad.max(28.)
+    } else {
+        pad
+    };
     let width = (size.0 - 2. * pad + gap).max(0.);
-    let height = (size.1 - 2. * pad + gap).max(0.);
+    let height = (size.1 - top - pad + gap).max(0.);
     rects
         .into_iter()
         .enumerate()
@@ -117,7 +122,7 @@ fn tiles<'a>(s: &'a App, p: &Projector, size: (f32, f32)) -> Vec<Tile<'a>> {
                 role,
                 target,
                 fps,
-                bounds: [pad + x * width, pad + y * height, cw, ch],
+                bounds: [pad + x * width, top + y * height, cw, ch],
                 picture: [(cw - pw) * 0.5, head + (room - ph) * 0.5, pw, ph],
             }
         })
@@ -389,6 +394,10 @@ fn cell(s: &App, p: &Projector, tile: Tile<'_>, index: usize) -> El {
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    let insets = cx.chrome_insets();
+    s.projectors
+        .chrome
+        .set(insets.leading > 0. || insets.trailing > 0.);
     let size = cx.window_size();
     let mut root = el()
         .key("projector")

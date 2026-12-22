@@ -219,7 +219,190 @@ pub fn save(s: &mut App, _: &mut rune::Tx) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Env, Runtime};
+    use rune::{Chrome, ChromeInsets, Env, Runtime};
+
+    fn connected_app(projector: Option<&str>, studio: bool) -> App {
+        let mut app = App::new(projector, true, None, 0);
+        let setup = isocast_protocol::Setup::from_toml(include_str!(
+            "../../../scripts/screenshots/offscreen.toml"
+        ))
+        .unwrap();
+        let active = setup.scenes[0].id.clone();
+        let staged = setup.scenes.get(1).unwrap_or(&setup.scenes[0]).id.clone();
+        app.session
+            .confirm(Some(serde_json::to_value(setup).unwrap()), 1);
+        app.session.recompute();
+        app.session.scene = Some(active);
+        app.session.preview = studio.then_some(staged);
+        app.session.studio = studio;
+        app.session.loaded = true;
+        app.session.link = Some(Link::Connected);
+        app
+    }
+
+    fn settle(rt: &mut Runtime<App>) {
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(1. / 60.);
+    }
+
+    fn insets_with(leading: f32, trailing: f32) -> ChromeInsets {
+        let mut insets = ChromeInsets::default();
+        insets.leading = leading;
+        insets.trailing = trailing;
+        insets
+    }
+
+    #[test]
+    fn stage_header_clears_window_controls_without_shifting_the_scene_title() {
+        let inset = Chrome::DEFAULT.titlebar_inset();
+        assert!(inset > 0.);
+        for &(w, h) in &[(1280., 800.), (960., 620.)] {
+            let mut rt = Runtime::new(connected_app(None, false), view, (w, h), Env::new(true, 1.));
+            settle(&mut rt);
+
+            let fmt0 = rt.presented("canvas:editor:format").unwrap().0;
+            let name0 = rt.presented("canvas:editor:name").unwrap().0;
+            let view0 = rt.presented("canvas:view").unwrap().0;
+            assert!((fmt0[0] - 14.).abs() <= 0.5, "{w}x{h}: {fmt0:?}");
+            assert!(
+                (name0[0] + name0[2] / 2. - w / 2.).abs() <= 0.5,
+                "{w}x{h}: {name0:?}"
+            );
+            assert!(
+                (view0[0] + view0[2] - (w - 14.)).abs() <= 0.5,
+                "{w}x{h}: {view0:?}"
+            );
+
+            // LTR macOS traffic lights: leading clears the buttons, title stays centered.
+            rt.set_chrome_insets(insets_with(inset, 0.));
+            settle(&mut rt);
+            let fmt_ltr = rt.presented("canvas:editor:format").unwrap().0;
+            let name_ltr = rt.presented("canvas:editor:name").unwrap().0;
+            let view_ltr = rt.presented("canvas:view").unwrap().0;
+            assert!(
+                (fmt_ltr[0] - (inset + 14.)).abs() <= 0.5,
+                "{w}x{h} LTR: {fmt_ltr:?}"
+            );
+            assert!(
+                fmt_ltr[0] + fmt_ltr[2] <= name_ltr[0] + 0.5,
+                "{w}x{h} LTR overlap"
+            );
+            assert!(
+                (name_ltr[0] + name_ltr[2] / 2. - w / 2.).abs() <= 0.5,
+                "{w}x{h} LTR: {name_ltr:?}"
+            );
+            assert!(
+                (view_ltr[0] + view_ltr[2] - (w - 14.)).abs() <= 0.5,
+                "{w}x{h} LTR: {view_ltr:?}"
+            );
+
+            // RTL macOS traffic lights: trailing clears the buttons, title stays centered.
+            rt.set_chrome_insets(insets_with(0., inset));
+            settle(&mut rt);
+            let fmt_rtl = rt.presented("canvas:editor:format").unwrap().0;
+            let name_rtl = rt.presented("canvas:editor:name").unwrap().0;
+            let view_rtl = rt.presented("canvas:view").unwrap().0;
+            assert!((fmt_rtl[0] - 14.).abs() <= 0.5, "{w}x{h} RTL: {fmt_rtl:?}");
+            assert!(
+                (name_rtl[0] + name_rtl[2] / 2. - w / 2.).abs() <= 0.5,
+                "{w}x{h} RTL: {name_rtl:?}"
+            );
+            assert!(
+                (view_rtl[0] + view_rtl[2] - (w - inset - 14.)).abs() <= 0.5,
+                "{w}x{h} RTL: {view_rtl:?}"
+            );
+
+            // Full screen clears insets back to the resting margin.
+            rt.set_chrome_insets(ChromeInsets::default());
+            settle(&mut rt);
+            let fmt_fs = rt.presented("canvas:editor:format").unwrap().0;
+            assert!((fmt_fs[0] - 14.).abs() <= 0.5, "{w}x{h} FS: {fmt_fs:?}");
+        }
+    }
+
+    #[test]
+    fn studio_headers_and_multiview_tiles_clear_the_titlebar_band_when_controls_overlap() {
+        let inset = Chrome::DEFAULT.titlebar_inset();
+
+        // Short Studio window: header drops below the 28 pt titlebar band under chrome insets.
+        let mut short = Runtime::new(
+            connected_app(None, true),
+            view,
+            (1280., 620.),
+            Env::new(true, 1.),
+        );
+        settle(&mut short);
+        let head_plain = short.presented("canvas:editor:head").unwrap().0;
+        // Linux draws the menu bar in the window, above the stage.
+        assert!(
+            cfg!(target_os = "linux") || head_plain[1] < 28.,
+            "expected tight studio header: {head_plain:?}"
+        );
+        short.set_chrome_insets(insets_with(inset, 0.));
+        settle(&mut short);
+        let head_chrome = short.presented("canvas:editor:head").unwrap().0;
+        assert!(
+            head_chrome[1] >= 28.,
+            "studio header overlapped traffic lights: {head_chrome:?}"
+        );
+        let editor_rect = short.presented("canvas:editor").unwrap().0;
+        let targets = canvas::targets(&short.state);
+        assert!(
+            (targets[0].2 as f32 - editor_rect[3]).abs() <= 1.5,
+            "targets must match inset slot"
+        );
+
+        // Tall Studio window: already well below 28 pt, so layout is unchanged.
+        let mut tall = Runtime::new(
+            connected_app(None, true),
+            view,
+            (1280., 800.),
+            Env::new(true, 1.),
+        );
+        settle(&mut tall);
+        let tall_plain = tall.presented("canvas:editor:head").unwrap().0;
+        assert!(
+            tall_plain[1] > 28.,
+            "expected roomy studio header: {tall_plain:?}"
+        );
+        tall.set_chrome_insets(insets_with(inset, 0.));
+        settle(&mut tall);
+        assert_eq!(tall.presented("canvas:editor:head").unwrap().0, tall_plain);
+
+        // Zooming the tall Studio window to Canvas (100%) still clears the 28 pt band.
+        tall.click("canvas:zoom");
+        settle(&mut tall);
+        tall.click("canvas:menu:actual");
+        settle(&mut tall);
+        let zoomed = tall.presented("canvas:editor:head").unwrap().0;
+        assert!(
+            zoomed[1] >= 28.,
+            "100% studio header overlapped traffic lights: {zoomed:?}"
+        );
+
+        // Windowed Multiview projector pushes top tiles below the 28 pt titlebar band.
+        for &(w, h) in &[(1280., 720.), (640., 360.)] {
+            let mut mv = Runtime::new(
+                connected_app(Some("multiview"), false),
+                view,
+                (w, h),
+                Env::new(true, 1.),
+            );
+            settle(&mut mv);
+            assert!((mv.presented("projector-cell-0").unwrap().0[1] - 12.).abs() <= 0.5);
+            mv.set_chrome_insets(insets_with(inset, 0.));
+            settle(&mut mv);
+            let cell = mv.presented("projector-cell-0").unwrap().0;
+            assert!(
+                cell[1] >= 28.,
+                "multiview {w}x{h} overlapped traffic lights: {cell:?}"
+            );
+            mv.set_chrome_insets(ChromeInsets::default());
+            settle(&mut mv);
+            assert!((mv.presented("projector-cell-0").unwrap().0[1] - 12.).abs() <= 0.5);
+        }
+    }
 
     #[test]
     fn the_minimum_window_keeps_all_docks_and_the_record_control_reachable() {

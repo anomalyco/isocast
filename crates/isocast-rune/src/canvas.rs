@@ -5,13 +5,15 @@ mod geometry;
 mod menus;
 mod transforms;
 
+use std::cell::Cell;
+
 use crate::{App, kit, model};
 use geometry::Point;
 use isocast_protocol::{
     CanvasId, Scene, Setup,
     stream::{StreamState, StreamStatus},
 };
-use rune::{Color, Cx, El, col, el, row};
+use rune::{ChromeInsets, Color, Cx, El, col, el};
 
 pub use editor::{key, nudge};
 pub use transforms::transform;
@@ -23,6 +25,7 @@ const COLUMN: f32 = 160.;
 #[derive(Default)]
 pub struct State {
     viewport: Viewport,
+    chrome: Cell<ChromeInsets>,
     actual: bool,
     pan: [Point; 2],
     locked: bool,
@@ -151,6 +154,7 @@ fn monitors(s: &App, viewport: Viewport) -> Vec<Monitor<'_>> {
     if w <= 2. * GAP || h <= HEAD + GAP || scale <= 0. {
         return monitors;
     }
+    let chrome = s.canvas.chrome.get();
     let mut main = w;
     let mut extra = None;
     if !s.canvas.hide_extra
@@ -164,10 +168,12 @@ fn monitors(s: &App, viewport: Viewport) -> Vec<Monitor<'_>> {
         } else {
             (0.2, 0.6)
         };
-        let sw = (w * width).min((h - GAP - HEAD) * height * aspect);
+        let top = if chrome.trailing > 0. { HEAD } else { 0. };
+        let avail = (h - GAP - HEAD - top).max(0.);
+        let sw = (w * width).min(avail * height * aspect);
         let sh = sw / aspect;
         main -= sw + GAP;
-        let bounds = [main, HEAD + (h - GAP - HEAD - sh) / 2., sw, sh];
+        let bounds = [main, HEAD + top + (avail - sh) / 2., sw, sh];
         extra = Some(Monitor {
             role: Role::Extra,
             canvas,
@@ -184,8 +190,13 @@ fn monitors(s: &App, viewport: Viewport) -> Vec<Monitor<'_>> {
     let program = session.on_air().and_then(|id| model::find_scene(setup, id));
     let actual = s.canvas.actual;
     if session.studio {
+        let top = if chrome.leading > 0. || chrome.trailing > 0. {
+            HEAD
+        } else {
+            GAP
+        };
         let room = ((main - 4. * GAP - COLUMN) / 2.).max(0.);
-        let height = (h - HEAD - 2. * GAP).max(0.);
+        let height = (h - HEAD - top - GAP).max(0.);
         let fit = (room / source[0]).min(height / source[1]);
         let [pw, ph] = if actual {
             [
@@ -195,7 +206,7 @@ fn monitors(s: &App, viewport: Viewport) -> Vec<Monitor<'_>> {
         } else {
             source.map(|n| n * fit)
         };
-        let y = HEAD + (h - HEAD - ph) / 2.;
+        let y = (HEAD + (h - HEAD - ph) / 2.).max(HEAD + top);
         let left = GAP + room - pw;
         let right = main - GAP - room;
         monitors.push(Monitor {
@@ -422,6 +433,8 @@ fn monitor(s: &App, m: &Monitor<'_>) -> El {
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    let chrome = cx.chrome_insets();
+    s.canvas.chrome.set(chrome);
     let mut viewport = s.canvas.viewport;
     viewport.scale = cx.env().scale;
     let mut stage = el()
@@ -454,22 +467,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             .min((viewport.h - HEAD - GAP).max(0.) * 16. / 9.);
         let h = w * 9. / 16.;
         return stage
-            .child(
-                row()
-                    .absolute(0., 0.)
-                    .h(HEAD)
-                    .w_full()
-                    .px(14.)
-                    .items_center()
-                    .child(kit::muted("No format").flex_basis(0.).grow(1.))
-                    .child(kit::muted("No scene"))
-                    .child(
-                        kit::muted("Fit")
-                            .flex_basis(0.)
-                            .grow(1.)
-                            .align(rune::Align::End),
-                    ),
-            )
+            .child(menus::bar(
+                viewport.w,
+                chrome.leading,
+                chrome.trailing,
+                kit::muted("No format").shrink().min_w(0.).truncate(),
+                kit::muted("No scene"),
+                kit::muted("Fit"),
+            ))
             .child(
                 el().absolute(
                     (viewport.w - w) / 2.,
@@ -484,7 +489,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             continue;
         }
         stage.push_child(monitor(s, m));
-        stage.push_child(menus::header(s, m, viewport.scale));
+        stage.push_child(menus::header(s, m, viewport.scale, viewport.w, chrome));
         if m.role == Role::Editor && s.session.studio {
             stage.push_child(menus::studio(s, m, viewport.h));
         }

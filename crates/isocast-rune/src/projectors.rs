@@ -3,6 +3,7 @@
 mod tiles;
 mod window;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use isocast_protocol::CanvasId;
@@ -20,6 +21,7 @@ pub use window::placement;
 #[derive(Default)]
 pub struct State {
     viewer: Option<window::Viewer>,
+    chrome: Cell<bool>,
     list: Projectors,
     children: HashMap<String, window::Child>,
     // An event that passed an outstanding list read wins over its reply.
