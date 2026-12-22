@@ -326,6 +326,37 @@ fn native_rects(
     }
 }
 
+/// Default omitted `fit` on new inline text items added via `apply` (including
+/// initial empty-engine applies) to `Fit::ScaleDown` so text in an explicit
+/// `rect` is not stretched. Saved setups loaded from disk and explicit
+/// `fit: "stretch"` / `"fill"` are untouched.
+pub fn default_new_text_fits(setup: &mut Setup) {
+    fn walk(items: &mut [SceneItem]) {
+        for item in items {
+            if item.fit.is_legacy()
+                && item.layout.is_none()
+                && item.rect.is_some()
+                && item
+                    .content
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.kind, isocast_protocol::ContentKind::Text(_)))
+            {
+                item.fit = Fit::ScaleDown;
+            }
+            walk(&mut item.children);
+        }
+    }
+    for scene in &mut setup.scenes {
+        walk(&mut scene.items);
+        if let Some(v) = &mut scene.vertical {
+            walk(&mut v.items);
+        }
+        for c in scene.canvases.values_mut() {
+            walk(&mut c.items);
+        }
+    }
+}
+
 /// Normalize new API items and source-size edits without changing authored
 /// bounds. An omitted legacy fit follows only if its unchanged box was the
 /// previous native size. Explicit stretch never migrates.
@@ -345,13 +376,17 @@ pub fn follow_source_sizes(
     ) {
         for item in items {
             let before = old.iter().find(|old| old.key() == item.key());
-            if new_items
-                && before.is_none()
-                && item.fit.is_legacy()
-                && item.layout.is_none()
-                && (item.video_source().is_some() || item.scene.is_some())
-            {
-                item.fit = Fit::None;
+            if new_items && before.is_none() && item.fit.is_legacy() && item.layout.is_none() {
+                if item.video_source().is_some() || item.scene.is_some() {
+                    item.fit = Fit::None;
+                } else if item
+                    .content
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.kind, isocast_protocol::ContentKind::Text(_)))
+                    && item.rect.is_some()
+                {
+                    item.fit = Fit::ScaleDown;
+                }
             }
             if let Some(id) = &item.source {
                 let a = previous.source(id);
@@ -459,6 +494,7 @@ pub(crate) fn settings_size(kind: &SourceKind, canvas: (u32, u32)) -> Option<(u3
                 .then(|| crate::text::size(text, text.text.as_deref().unwrap_or_default()))
         }),
         SourceKind::Browser(browser) => Some((browser.width, browser.height)),
+        SourceKind::Chat(chat) => Some((chat.width, chat.height)),
         _ => None,
     }
 }
@@ -1263,5 +1299,60 @@ items = [{ source = "p", rect = { x = 1, y = 2, width = 3, height = 4 } }]
             &DataStore::default(),
         );
         assert_eq!(scenes, setup.scenes);
+    }
+
+    #[test]
+    fn audio_only_items_take_no_layout_space_and_are_omitted_from_resolved() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 1000
+height = 500
+fps = 30
+[[sources]]
+id = "left"
+kind = "color"
+color = "#111111"
+[[sources]]
+id = "right"
+kind = "color"
+color = "#222222"
+[[sources]]
+id = "mic"
+kind = "microphone"
+[[sources]]
+id = "music"
+kind = "media"
+files = ["music.wav"]
+[[scenes]]
+id = "flex"
+layout = { display = "flex", direction = "row", gap = 100 }
+items = [
+  { source = "left", layout = { flex_grow = 1, height = "100%" } },
+  { source = "mic" },
+  { source = "music" },
+  { source = "right", layout = { flex_grow = 1, height = "100%" } },
+]
+[recording]
+folder = "/nonexistent/rec"
+[recording.program]
+encoder = { codec = "h264", quality = 70 }
+"##,
+        )
+        .unwrap();
+        assert!(setup.validate().is_empty());
+        let resolved = resolve_setup(&setup, &DataStore::default());
+        assert_eq!(resolved.len(), 1);
+        let items = &resolved[0].items;
+        // Audio-only items (mic, music) must be omitted from the resolved view
+        // and must not consume flex space or extra gaps between left and right.
+        let ids: Vec<_> = items.iter().filter_map(|i| i.id.as_deref()).collect();
+        assert_eq!(ids, ["left", "right"]);
+        assert_eq!(items[0].rect.x, 0.0);
+        assert_eq!(items[0].rect.width, 450.0);
+        assert_eq!(items[1].rect.x, 550.0);
+        assert_eq!(items[1].rect.width, 450.0);
     }
 }

@@ -37,6 +37,7 @@ mod output;
 mod pacing;
 mod permissions;
 pub mod plugin;
+mod power;
 pub mod pressure;
 mod stream;
 mod system;
@@ -241,6 +242,22 @@ impl Platform for MacPlatform {
         devices::devices()
     }
 
+    fn camera_identities(&self) -> anyhow::Result<Vec<isocast_engine::DeviceIdentity>> {
+        Ok(devices::camera_identities())
+    }
+
+    fn default_microphone(&self) -> Option<(String, String)> {
+        audio::default_input()
+    }
+
+    fn microphone_identities(&self) -> anyhow::Result<Vec<isocast_engine::DeviceIdentity>> {
+        Ok(devices::microphone_identities())
+    }
+
+    fn overview_devices(&self) -> anyhow::Result<Devices> {
+        devices::overview_devices()
+    }
+
     fn volume(&self, path: &Path) -> anyhow::Result<Volume> {
         volume(path)
     }
@@ -327,6 +344,11 @@ impl Platform for MacPlatform {
 
     fn frame_budget(&self) -> Option<serde_json::Value> {
         Some(frames::diagnostics())
+    }
+
+    fn keep_awake(&self, reason: &str) -> Option<Box<dyn isocast_engine::AwakeGuard>> {
+        power::SleepAssertion::hold(reason)
+            .map(|guard| Box::new(guard) as Box<dyn isocast_engine::AwakeGuard>)
     }
 
     fn real_time_thread(&self) {
@@ -447,6 +469,13 @@ impl Platform for MacPlatform {
         Ok((Capture::Microphone(capture), channels))
     }
 
+    fn microphone_device(&self, capture: &Capture) -> Option<(String, String)> {
+        match capture {
+            Capture::Microphone(mic) => Some((mic.device_id.clone(), mic.device_name.clone())),
+            _ => None,
+        }
+    }
+
     fn capture_system_audio(
         &self,
         exclude: &[String],
@@ -558,6 +587,19 @@ pub(crate) fn hard_links_possible_fd(file: &std::fs::File) -> bool {
         unsafe { libc::fpathconf(file.as_raw_fd(), libc::_PC_LINK_MAX) },
         0 | 1
     )
+}
+
+/// Order a private journal write before its index entry without flushing
+/// the entire drive's cache on every edit. The journal also uses full
+/// syncs at checkpoints, after a burst and on shutdown.
+pub fn journal_barrier(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the borrowed File keeps this descriptor open for the call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == -1 {
+        // Other filesystems may not implement barrier fsync.
+        return file.sync_all();
+    }
+    Ok(())
 }
 
 /// Write 4 KB at the start of `probe` and fsync it, timed. Plain fsync,

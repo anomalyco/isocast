@@ -799,10 +799,10 @@ fn profile_extras(
     if let (Some(stream), Some((enabled, delay, retries))) = (stream, profile.reconnect) {
         stream.reconnect.enabled = enabled;
         if (1..=600).contains(&delay) {
-            stream.reconnect.delay_seconds = delay;
+            stream.reconnect.delay_seconds = Some(delay);
         }
         if (1..=1000).contains(&retries) {
-            stream.reconnect.max_retries = retries;
+            stream.reconnect.max_retries = Some(retries);
         }
     }
     if let Some(device) = &profile.monitoring {
@@ -1913,9 +1913,13 @@ impl<'a, 'v> Importer<'a, 'v> {
                 "deinterlacing isn't available; the picture comes through as captured",
             );
         }
+        let video = match &kind {
+            SourceKind::Media(media) => !media_is_audio_only(&media.files),
+            _ => kind.has_video(),
+        };
         self.targets[i] = Target::Source {
             id: id.clone(),
-            video: kind.has_video(),
+            video,
             audio: kind.has_audio(),
         };
         self.sources.push(Source {
@@ -1978,6 +1982,7 @@ impl<'a, 'v> Importer<'a, 'v> {
         };
         AudioSettings {
             follow_scene,
+            leave_out_of_vod: false,
             // OBS_SOURCE_FLAG_FORCE_MONO (Advanced Audio Properties' Mono).
             mono: int(obs.json, "flags").unwrap_or(0) & 2 != 0,
             iso: None,
@@ -2054,8 +2059,23 @@ impl<'a, 'v> Importer<'a, 'v> {
                     Some((w, h)) => (Some(w), Some(h), camera_fps(s)),
                     None => (None, None, None),
                 };
+                let obs_id = text(s, "device");
+                let obs_name = text(s, "device_name");
+                let device = self.camera(&label, obs_id, obs_name)?;
+                let matched = self.options.devices.and_then(|d| {
+                    d.cameras
+                        .iter()
+                        .find(|c| Some(c.id.as_str()) == obs_id || c.name == device)
+                });
+                let device_name = matched
+                    .map(|c| c.name.clone())
+                    .or_else(|| obs_name.map(str::to_string))
+                    .filter(|s| !s.is_empty());
+                let device_model = matched.map(|c| c.model.clone()).filter(|s| !s.is_empty());
                 SourceKind::Camera(CameraSource {
-                    device: self.camera(&label, text(s, "device"), text(s, "device_name"))?,
+                    device,
+                    device_name,
+                    device_model,
                     width,
                     height,
                     fps,
@@ -2070,16 +2090,40 @@ impl<'a, 'v> Importer<'a, 'v> {
                 self.notes.push(format!(
                     "{label}: a camera on another system; matched by its name {name:?}"
                 ));
+                let device = self.camera(&label, None, Some(name))?;
+                let matched = self
+                    .options
+                    .devices
+                    .and_then(|d| d.cameras.iter().find(|c| c.name == device));
+                let device_name = matched
+                    .map(|c| c.name.clone())
+                    .or_else(|| (!name.is_empty()).then(|| name.to_string()));
+                let device_model = matched.map(|c| c.model.clone()).filter(|s| !s.is_empty());
                 SourceKind::Camera(CameraSource {
-                    device: self.camera(&label, None, Some(name))?,
+                    device,
+                    device_name,
+                    device_model,
                     width: None,
                     height: None,
                     fps: None,
                 })
             }
-            "coreaudio_input_capture" => SourceKind::Microphone(MicrophoneSource::new(
-                self.microphone(&label, text(s, "device_id")),
-            )),
+            "coreaudio_input_capture" => {
+                let obs_id = text(s, "device_id");
+                let device = self.microphone(&label, obs_id);
+                let mut mic = MicrophoneSource::new(device.clone());
+                if device != "default"
+                    && let Some(found) = self.options.devices.and_then(|d| {
+                        d.microphones
+                            .iter()
+                            .find(|m| Some(m.id.as_str()) == obs_id || m.name == device)
+                    })
+                {
+                    mic.device_name = (!found.name.is_empty()).then(|| found.name.clone());
+                    mic.device_model = (!found.model.is_empty()).then(|| found.model.clone());
+                }
+                SourceKind::Microphone(mic)
+            }
             "wasapi_input_capture" | "pulse_input_capture" | "alsa_input_capture" => {
                 self.notes.push(format!(
                     "{label}: a microphone on another system; imported as the default input"
@@ -2110,6 +2154,7 @@ impl<'a, 'v> Importer<'a, 'v> {
                 color: obs_color(int(s, "color").unwrap_or(0xFFFF_FFFF), true),
                 width: int(s, "width").filter(|w| *w > 0).map(|w| w as u32),
                 height: int(s, "height").filter(|h| *h > 0).map(|h| h as u32),
+                placeholder_for: None,
             }),
             "image_source" => match text(s, "file").filter(|f| !f.is_empty()) {
                 Some(file) => SourceKind::Image(ImageSource {
@@ -2395,6 +2440,7 @@ impl<'a, 'v> Importer<'a, 'v> {
             text,
             file,
             data: None,
+            countdown_seconds: None,
             font: font_face(font),
             size: number(font, "size").unwrap_or(256.0).clamp(1.0, 1000.0) as f32,
             weight: if flags & 1 != 0 { 700 } else { 400 },
@@ -2449,6 +2495,7 @@ impl<'a, 'v> Importer<'a, 'v> {
             text: content,
             file,
             data: None,
+            countdown_seconds: None,
             font: font_face(font),
             size: number(font, "size").unwrap_or(256.0).clamp(1.0, 1000.0) as f32,
             weight: if flags & 1 != 0 { 700 } else { 400 },
@@ -4320,6 +4367,33 @@ fn base64(text: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+fn media_is_audio_only(files: &[String]) -> bool {
+    !files.is_empty()
+        && files.iter().all(|path| {
+            let ext = std::path::Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            matches!(
+                ext.as_deref(),
+                Some(
+                    "mp3"
+                        | "wav"
+                        | "m4a"
+                        | "flac"
+                        | "ogg"
+                        | "opus"
+                        | "aac"
+                        | "aiff"
+                        | "aif"
+                        | "caf"
+                        | "wma"
+                        | "alac"
+                )
+            )
+        })
+}
+
 fn looks_like_image(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [
@@ -4650,6 +4724,31 @@ mod tests {
         assert_eq!(scenes[0].shown_sources(scenes), ["clip"]);
         scenes[0].items[0].children[0].visible = false;
         assert!(scenes[0].shown_sources(scenes).is_empty());
+    }
+
+    #[test]
+    fn obs_import_keeps_audio_only_media_without_rect() {
+        let saved = collection(json!([
+            {"name": "Music", "id": "ffmpeg_source", "settings": {"local_file": "/m/theme.mp3"}},
+            {"name": "Clip", "id": "ffmpeg_source", "settings": {"local_file": "/m/clip.mov"}},
+            scene("Main", json!([
+                {"name": "Music"},
+                {"name": "Clip"},
+            ]))
+        ]));
+        let imported = run(saved);
+        assert!(imported.problems.is_empty(), "{:?}", imported.problems);
+        let items = &imported.setup.scenes[0].items;
+        let music = items
+            .iter()
+            .find(|i| i.source.as_deref() == Some("music"))
+            .unwrap();
+        assert!(music.rect.is_none() && music.layout.is_none());
+        let clip = items
+            .iter()
+            .find(|i| i.source.as_deref() == Some("clip"))
+            .unwrap();
+        assert!(clip.rect.is_some());
     }
 
     #[test]

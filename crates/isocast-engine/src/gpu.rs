@@ -433,9 +433,12 @@ impl Gpu {
             let source = GpuFrame {
                 width: 32,
                 height: 32,
-                pixels: GpuPixels::Rgb(crate::scene::canvas_texture(self, format, size)),
+                pixels: GpuPixels::Rgb(
+                    crate::scene::canvas_texture(self, format, size).expect("32x32 warmup texture"),
+                ),
             };
-            let target = crate::scene::canvas_texture(self, format, size);
+            let target =
+                crate::scene::canvas_texture(self, format, size).expect("32x32 warmup target");
             let submit = isocast_diagnostics::gpu_startup_span("warmup.submit");
             let submission = renderer.render(
                 self,
@@ -554,6 +557,132 @@ impl Gpu {
 
     pub(crate) fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
+    }
+
+    /// Maximum 2D texture width or height supported by this GPU device.
+    pub fn max_texture_dimension_2d(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
+    /// Maximum 3D texture dimension supported by this GPU device.
+    pub fn max_texture_dimension_3d(&self) -> u32 {
+        self.device.limits().max_texture_dimension_3d
+    }
+
+    /// Verify `width`×`height` is positive and within this GPU's real 2D limit.
+    pub fn check_texture_size(&self, width: u32, height: u32) -> Result<()> {
+        let max = self.max_texture_dimension_2d();
+        if width == 0 || height == 0 {
+            anyhow::bail!("texture size {width}×{height} must be at least 1×1");
+        }
+        if width > max || height > max {
+            anyhow::bail!("texture size {width}×{height} exceeds the GPU's limit of {max}×{max}");
+        }
+        Ok(())
+    }
+
+    /// Verify `width`×`height`×`depth` is positive and within this GPU's real 3D limit.
+    pub fn check_texture_3d_size(&self, width: u32, height: u32, depth: u32) -> Result<()> {
+        let max = self.max_texture_dimension_3d();
+        if width == 0 || height == 0 || depth == 0 {
+            anyhow::bail!("3D texture size {width}×{height}×{depth} must be at least 1×1×1");
+        }
+        if width > max || height > max || depth > max {
+            anyhow::bail!(
+                "3D texture size {width}×{height}×{depth} exceeds the GPU's limit of {max}×{max}×{max}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Check the descriptor against the device's real limits and create the
+    /// texture inside validation and out-of-memory error scopes so oversized
+    /// or rejected allocations return an error instead of aborting.
+    pub fn create_texture_checked(
+        &self,
+        desc: &wgpu::TextureDescriptor<'_>,
+    ) -> Result<wgpu::Texture> {
+        match desc.dimension {
+            wgpu::TextureDimension::D1 => {
+                let max = self.device.limits().max_texture_dimension_1d;
+                if desc.size.width == 0 || desc.size.width > max {
+                    anyhow::bail!(
+                        "1D texture width {} exceeds the GPU's limit of {max}",
+                        desc.size.width
+                    );
+                }
+            }
+            wgpu::TextureDimension::D2 => {
+                self.check_texture_size(desc.size.width, desc.size.height)?;
+            }
+            wgpu::TextureDimension::D3 => {
+                self.check_texture_3d_size(
+                    desc.size.width,
+                    desc.size.height,
+                    desc.size.depth_or_array_layers,
+                )?;
+            }
+        }
+        let val_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let texture = self.device.create_texture(desc);
+        let oom = block_on(oom_scope.pop());
+        let val = block_on(val_scope.pop());
+        if let Some(err) = oom.or(val) {
+            anyhow::bail!(
+                "GPU could not create {}×{} texture: {err}",
+                desc.size.width,
+                desc.size.height
+            );
+        }
+        Ok(texture)
+    }
+
+    /// Like [`Self::create_texture_checked`], also uploading initial texels.
+    pub fn create_texture_with_data_checked(
+        &self,
+        desc: &wgpu::TextureDescriptor<'_>,
+        order: wgpu::util::TextureDataOrder,
+        data: &[u8],
+    ) -> Result<wgpu::Texture> {
+        use wgpu::util::DeviceExt;
+
+        match desc.dimension {
+            wgpu::TextureDimension::D1 => {
+                let max = self.device.limits().max_texture_dimension_1d;
+                if desc.size.width == 0 || desc.size.width > max {
+                    anyhow::bail!(
+                        "1D texture width {} exceeds the GPU's limit of {max}",
+                        desc.size.width
+                    );
+                }
+            }
+            wgpu::TextureDimension::D2 => {
+                self.check_texture_size(desc.size.width, desc.size.height)?;
+            }
+            wgpu::TextureDimension::D3 => {
+                self.check_texture_3d_size(
+                    desc.size.width,
+                    desc.size.height,
+                    desc.size.depth_or_array_layers,
+                )?;
+            }
+        }
+        let val_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let texture = self
+            .device
+            .create_texture_with_data(&self.queue, desc, order, data);
+        let oom = block_on(oom_scope.pop());
+        let val = block_on(val_scope.pop());
+        if let Some(err) = oom.or(val) {
+            anyhow::bail!(
+                "GPU could not upload {}×{} texture: {err}",
+                desc.size.width,
+                desc.size.height
+            );
+        }
+        Ok(texture)
     }
 
     /// Submit with a callback attached to THIS command buffer, not whatever
@@ -1027,5 +1156,32 @@ pub trait FrameImporter: Send {
     ) -> Result<Option<(wgpu::Texture, wgpu::Texture)>> {
         let _ = frame;
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn checked_texture_creation_refuses_oversized_and_zero_dimensions() {
+        let gpu = Gpu::new().expect("test GPU");
+        let max = gpu.max_texture_dimension_2d();
+        assert!(gpu.check_texture_size(max, max).is_ok());
+        for (w, h) in [
+            (0, 100),
+            (100, 0),
+            (max + 1, 100),
+            (100, max + 1),
+            (40_000, 100),
+        ] {
+            let err = crate::scene::canvas_texture(&gpu, wgpu::TextureFormat::Bgra8Unorm, (w, h))
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&format!("{w}×{h}")),
+                "expected size {w}×{h} in error: {msg}"
+            );
+        }
     }
 }

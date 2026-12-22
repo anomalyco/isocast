@@ -203,11 +203,11 @@ pub fn init(devices: &Devices, options: &InitOptions) -> Result<Initialized, Str
                  again."
                     .into(),
             );
-            placeholder()
+            placeholder(crate::PlaceholderFor::Screen)
         }
         None => {
             notes.push("No display was found, so the screen is a placeholder.".into());
-            placeholder()
+            placeholder(crate::PlaceholderFor::Screen)
         }
     };
     sources.push(source("screen", "Screen", screen_kind));
@@ -289,6 +289,8 @@ pub fn init(devices: &Devices, options: &InitOptions) -> Result<Initialized, Str
                 }
                 SourceKind::Camera(CameraSource {
                     device,
+                    device_name: (!camera.name.is_empty()).then(|| camera.name.clone()),
+                    device_model: (!camera.model.is_empty()).then(|| camera.model.clone()),
                     width: None,
                     height: None,
                     fps: None,
@@ -301,7 +303,7 @@ pub fn init(devices: &Devices, options: &InitOptions) -> Result<Initialized, Str
                      init` again.",
                     refused.label()
                 ));
-                placeholder()
+                placeholder(crate::PlaceholderFor::Camera)
             }
         };
         sources.push(source("camera", "Camera", kind));
@@ -373,11 +375,12 @@ pub fn init(devices: &Devices, options: &InitOptions) -> Result<Initialized, Str
                     .into(),
                 );
             }
-            sources.push(source(
-                "mic",
-                "Mic",
-                SourceKind::Microphone(MicrophoneSource::new(device)),
-            ));
+            let mut mic = MicrophoneSource::new(device.clone());
+            if device != "default" {
+                mic.device_name = (!found.name.is_empty()).then(|| found.name.clone());
+                mic.device_model = (!found.model.is_empty()).then(|| found.model.clone());
+            }
+            sources.push(source("mic", "Mic", SourceKind::Microphone(mic)));
             audio.push("mic".to_string());
         }
         (Some(_), refused) => notes.push(format!(
@@ -498,18 +501,19 @@ fn source(id: &str, name: &str, kind: SourceKind) -> Source {
 }
 
 /// What stands in for a device Isocast may not use yet.
-fn placeholder() -> SourceKind {
+fn placeholder(role: crate::PlaceholderFor) -> SourceKind {
     SourceKind::Color(ColorSource {
         color: Color("#1e1e24".into()),
         width: None,
         height: None,
+        placeholder_for: Some(role),
     })
 }
 
 /// The best camera for a first setup: a real one that can deliver a
 /// picture, in the order external (USB), Continuity Camera, built-in;
 /// then virtual and Desk View cameras; never an iPhone or iPad screen.
-fn best_camera(cameras: &[Camera]) -> Option<&Camera> {
+pub(crate) fn best_camera(cameras: &[Camera]) -> Option<&Camera> {
     let rank = |camera: &Camera| {
         let kind = match camera.kind {
             CameraKind::External => 0,
@@ -530,7 +534,7 @@ fn best_camera(cameras: &[Camera]) -> Option<&Camera> {
 }
 
 /// A camera's name, or its id if another camera has the same name.
-fn unique_name(camera: &Camera, cameras: &[Camera]) -> String {
+pub(crate) fn unique_name(camera: &Camera, cameras: &[Camera]) -> String {
     match cameras.iter().filter(|c| c.name == camera.name).count() {
         1 => camera.name.clone(),
         _ => camera.id.clone(),
@@ -539,7 +543,7 @@ fn unique_name(camera: &Camera, cameras: &[Camera]) -> String {
 
 /// Find a device by id, exact name, name ignoring case, or the shortest
 /// name containing `query` (as capture does).
-fn find<'a, T>(
+pub(crate) fn find<'a, T>(
     items: &'a [T],
     query: &str,
     key: impl Fn(&T) -> (&String, &String),
@@ -565,7 +569,7 @@ fn find<'a, T>(
 }
 
 /// `"Name" (id X), …` for error messages.
-fn list<'a>(items: impl Iterator<Item = (&'a String, &'a String)>) -> String {
+pub(crate) fn list<'a>(items: impl Iterator<Item = (&'a String, &'a String)>) -> String {
     let items: Vec<String> = items
         .map(|(name, id)| format!("{name:?} (id {id})"))
         .collect();

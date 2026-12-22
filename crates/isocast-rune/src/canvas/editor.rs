@@ -185,6 +185,7 @@ pub(super) fn natural_size(s: &App, setup: &Setup, item: &SceneItem) -> Option<P
     }
     let (w, h) = match &model::find_source(setup, id)?.kind {
         SourceKind::Browser(b) => (b.width, b.height),
+        SourceKind::Chat(c) => (c.width, c.height),
         SourceKind::TestPattern(t) => (t.width, t.height),
         SourceKind::Camera(c) => (c.width?, c.height?),
         SourceKind::Image(img) => (img.width?, img.height?),

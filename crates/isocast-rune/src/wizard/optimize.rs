@@ -208,6 +208,8 @@ fn apply(s: &mut App) {
     // recommended setup onto a newer edit, even during a pending reload.
     let revision = opt.revision;
     let params = ApplyParams {
+        message: None,
+        by: Some("app".into()),
         revision,
         change: Change::Setup(Box::new(result.setup.clone())),
         live: false,
@@ -216,7 +218,8 @@ fn apply(s: &mut App) {
         s,
         "Applying settings…",
         Method::Apply(Box::new(params)),
-        move |s, _: Applied| {
+        move |s, applied: Applied| {
+            s.history.made(applied.version.as_deref(), applied.revision);
             if s.session.revision == revision && !s.session.editing() {
                 s.session.remember(None);
             }

@@ -126,6 +126,15 @@ impl Dx12Importer {
     }
 
     fn texture(&self, frame: &Frame, retain: bool) -> Result<wgpu::Texture> {
+        let max = self.device.limits().max_texture_dimension_2d;
+        if frame.width() == 0 || frame.height() == 0 || frame.width() > max || frame.height() > max
+        {
+            bail!(
+                "frame size {}×{} exceeds the GPU's texture limit of {max}×{max}",
+                frame.width(),
+                frame.height()
+            );
+        }
         let (native_format, format) = match frame.pixel_format() {
             PixelFormat::Bgra8 => (DXGI_FORMAT_B8G8R8A8_UNORM, wgpu::TextureFormat::Bgra8Unorm),
             PixelFormat::Rgba10 => (

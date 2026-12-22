@@ -81,7 +81,10 @@ impl StingerAudio {
             }
             self.chunks.push_back((
                 pts.add_ticks((skip / 2) as u64, SAMPLE_RATE),
-                samples[skip..count].to_vec(),
+                samples[skip..count]
+                    .iter()
+                    .map(|&s| clean_source_sample(s))
+                    .collect(),
             ));
         }
         count == samples.len()
@@ -143,6 +146,63 @@ const MONITOR_DELAY_SAMPLES: i64 = MONITOR_DELAY.as_millis() as i64 * SAMPLE_RAT
 pub(super) const MONITOR_BURST: usize =
     (2 * MONITOR_DELAY_SAMPLES / AUDIO_CHUNK as i64) as usize + 1;
 
+/// Above +24 dBFS (`10^(24/20) ≈ 15.85`) is far beyond valid source audio
+/// and indicates corrupt samples; sources entering the mix replace such
+/// samples (and any NaN/Inf) with silence.
+pub(super) const MAX_SOURCE_SAMPLE: f32 = 15.848_932;
+
+/// Reported meter floor and ceiling in dBFS.
+pub(super) const MIN_METER_DB: f64 = -120.0;
+pub(super) const MAX_METER_DB: f64 = 36.0;
+const MAX_METER_LINEAR: f32 = 63.095_734; // 10^(36/20)
+
+/// Whether a raw source sample is finite and within `+24 dBFS`.
+#[inline]
+pub(super) fn sample_valid(sample: f32) -> bool {
+    // `NaN <= x` and `Inf <= x` are both false, so one comparison catches all.
+    sample.abs() <= MAX_SOURCE_SAMPLE
+}
+
+#[inline]
+fn clean_source_sample(sample: f32) -> f32 {
+    if sample_valid(sample) { sample } else { 0.0 }
+}
+
+#[inline]
+fn clean_filtered_sample(sample: f32) -> f32 {
+    if sample.abs() <= MAX_METER_LINEAR {
+        sample
+    } else {
+        0.0
+    }
+}
+
+/// Replace non-finite or above-+24 dBFS samples in `samples` with silence.
+/// Zero allocations on the normal (clean) path, and in-place with zero
+/// allocations whenever `samples` is uniquely owned. Returns true if any
+/// sample was replaced.
+pub(super) fn sanitize_source_samples(samples: &mut Arc<[f32]>) -> bool {
+    if samples.iter().all(|&sample| sample_valid(sample)) {
+        return false;
+    }
+    if let Some(slice) = Arc::get_mut(samples) {
+        for sample in slice {
+            if !sample_valid(*sample) {
+                *sample = 0.0;
+            }
+        }
+        return true;
+    }
+    let mut clean = samples.to_vec();
+    for sample in &mut clean {
+        if !sample_valid(*sample) {
+            *sample = 0.0;
+        }
+    }
+    *samples = clean.into();
+    true
+}
+
 /// Peak and power of the samples since it was last read.
 #[derive(Default)]
 pub(super) struct Meter(Mutex<(f32, f64, u64)>);
@@ -156,8 +216,13 @@ impl Meter {
     pub(super) fn add_all(&self, samples: impl Iterator<Item = f32>) {
         let mut state = self.0.lock();
         for sample in samples {
-            state.0 = state.0.max(sample.abs());
-            state.1 += f64::from(sample) * f64::from(sample);
+            if !sample.is_finite() {
+                state.2 += 1;
+                continue;
+            }
+            let abs = sample.abs().min(MAX_METER_LINEAR);
+            state.0 = state.0.max(abs);
+            state.1 += f64::from(abs) * f64::from(abs);
             state.2 += 1;
         }
     }
@@ -185,8 +250,12 @@ impl StereoMeter {
         let mut state = self.0.lock();
         for frame in samples.as_chunks::<2>().0 {
             for (channel, sample) in frame.iter().enumerate() {
-                state.0[channel] = state.0[channel].max(sample.abs());
-                state.1[channel] += f64::from(*sample) * f64::from(*sample);
+                if !sample.is_finite() {
+                    continue;
+                }
+                let abs = sample.abs().min(MAX_METER_LINEAR);
+                state.0[channel] = state.0[channel].max(abs);
+                state.1[channel] += f64::from(abs) * f64::from(abs);
             }
             state.2 += 1;
         }
@@ -218,10 +287,10 @@ impl StereoMeter {
 }
 
 fn decibels(level: f64) -> f64 {
-    if level <= 1e-6 {
-        -120.0
+    if !level.is_finite() || level <= 1e-6 {
+        MIN_METER_DB
     } else {
-        (20.0 * level.log10()).max(-120.0)
+        (20.0 * level.log10()).clamp(MIN_METER_DB, MAX_METER_DB)
     }
 }
 
@@ -460,7 +529,10 @@ impl Input {
             if t >= at
                 && let Some(stereo) = self.frame_mut(t)
             {
-                *stereo = [frame[0], frame[channels - 1]];
+                *stereo = [
+                    clean_filtered_sample(frame[0]),
+                    clean_filtered_sample(frame[channels - 1]),
+                ];
             }
         }
         self.fed = Some(end);
@@ -472,8 +544,11 @@ impl Input {
     fn push(&mut self, samples: &[f32], at: i64) {
         let channels = self.channels.max(1);
         let stereo = samples.chunks_exact(channels).map(|frame| match frame {
-            [mono] => [*mono, *mono],
-            [left, right, ..] => [*left, *right],
+            [mono] => {
+                let s = clean_source_sample(*mono);
+                [s, s]
+            }
+            [left, right, ..] => [clean_source_sample(*left), clean_source_sample(*right)],
             [] => [0.0, 0.0],
         });
         let next = self.start + self.frames.len() as i64;
@@ -629,12 +704,12 @@ impl<F: Clone> Mixer<F> {
         // Stop may compute at most MIX_DELAY of audio ahead of live delivery.
         // Only recordings get that tail early; a concurrent stream must not
         // receive a burst when another output stops. Keep the same PTS/order.
-        type Pending<F> = VecDeque<(Time, Time, Arc<[f32]>, Arc<Routes<F>>)>;
+        type Pending<F> = VecDeque<(Time, Time, Arc<[f32]>, Option<Arc<[f32]>>, Arc<Routes<F>>)>;
         let mut pending = Pending::new();
         let deliver_pending = |pending: &mut Pending<F>, now| {
             while pending.front().is_some_and(|(due, ..)| *due <= now) {
-                let (_, pts, samples, outputs) = pending.pop_front().expect("checked");
-                outputs.audio_live(&samples, pts);
+                let (_, pts, samples, vod, outputs) = pending.pop_front().expect("checked");
+                outputs.audio_to(&samples, vod.as_ref(), pts, Some(false));
             }
         };
         loop {
@@ -647,7 +722,7 @@ impl<F: Clone> Mixer<F> {
             if !pending.is_empty() {
                 deliver_pending(&mut pending, platform.now());
             }
-            if out >= last && pending.iter().all(|(_, _, _, outputs)| outputs.is_empty()) {
+            if out >= last && pending.iter().all(|(.., outputs)| outputs.is_empty()) {
                 break;
             }
             match self.packets.recv_timeout(Duration::from_millis(5)) {
@@ -655,6 +730,7 @@ impl<F: Clone> Mixer<F> {
                     track,
                     samples,
                     pts,
+                    ..
                 }) => {
                     if let Some(input) = self.inputs.get_mut(track) {
                         input.push(&samples, pts.ticks_since(epoch, SAMPLE_RATE));
@@ -710,10 +786,21 @@ impl<F: Clone> Mixer<F> {
                     }
                 }
                 self.gate(pts);
-                let mut samples = self.mix(out, count);
-                plan.stinger.lock().mix(pts, &mut samples, true);
+                let want_vod = control.is_some_and(|c| c.vod_outputs.load(Ordering::Acquire) != 0);
+                let (mut samples, mut vod) = self.mix_tracks(out, count, want_vod);
+                {
+                    let mut stinger = plan.stinger.lock();
+                    if let Some(vod) = &mut vod {
+                        stinger.mix(pts, vod, false);
+                    }
+                    stinger.mix(pts, &mut samples, true);
+                }
                 self.meter.add(&samples);
                 let samples: Arc<[f32]> = samples.into();
+                // Only a mixer that evaluated exclusions can declare these
+                // identical. A late subscriber must never reuse queued live
+                // PCM from before it requested an alternate mix.
+                let vod = want_vod.then(|| vod.map_or_else(|| samples.clone(), Arc::from));
                 for outputs in &plan.outputs {
                     if now < due + MIX_DELAY {
                         if outputs.audio_recordings(&samples, pts) {
@@ -721,11 +808,12 @@ impl<F: Clone> Mixer<F> {
                                 due + MIX_DELAY,
                                 pts,
                                 samples.clone(),
+                                vod.clone(),
                                 outputs.clone(),
                             ));
                         }
                     } else {
-                        outputs.audio(&samples, pts);
+                        outputs.audio_to(&samples, vod.as_ref(), pts, None);
                     }
                 }
                 out += count as i64;
@@ -762,6 +850,7 @@ impl<F: Clone> Mixer<F> {
                     track,
                     samples,
                     pts,
+                    ..
                 }) => {
                     if let Some(input) = self.inputs.get_mut(track) {
                         input.push(&samples, pts.ticks_since(epoch, SAMPLE_RATE));
@@ -848,6 +937,7 @@ impl<F: Clone> Mixer<F> {
             let packet = Packet::Audio {
                 track: 0,
                 samples: samples.into(),
+                vod: None,
                 pts,
             };
             *out = until;
@@ -861,8 +951,21 @@ impl<F: Clone> Mixer<F> {
 
     /// `count` stereo frames of the mix from session sample `at`.
     fn mix(&mut self, at: i64, count: usize) -> Vec<f32> {
+        self.mix_tracks(at, count, false).0
+    }
+
+    /// Run DSP and sidechains once. Fork at the first audible exclusion,
+    /// preserving summation order (and avoiding cancellation by subtraction).
+    /// No alternate buffer means the two mixes are identical.
+    fn mix_tracks(
+        &mut self,
+        at: i64,
+        count: usize,
+        want_vod: bool,
+    ) -> (Vec<f32>, Option<Vec<f32>>) {
         self.filter(at, count);
         let mut mixed = vec![0.0f32; count * 2];
+        let mut vod = None;
         for input in &mut self.inputs {
             // Sources monitored only, or only heard as sidechains, are not
             // mixed.
@@ -871,6 +974,13 @@ impl<F: Clone> Mixer<F> {
                 false => [0.0; 2],
             };
             if gains != [0.0; 2] {
+                let archive = if want_vod && input.settings.leave_out_of_vod {
+                    vod.get_or_insert_with(|| mixed.clone());
+                    None
+                } else {
+                    vod.as_deref_mut()
+                };
+                let mut archive = archive.map(|samples| samples.as_chunks_mut::<2>().0);
                 for (i, frame) in mixed.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let index = at + i as i64 - input.start;
                     if let Some([left, right]) = usize::try_from(index)
@@ -883,14 +993,19 @@ impl<F: Clone> Mixer<F> {
                         } else {
                             (*left, *right)
                         };
-                        frame[0] += left * gains[0];
-                        frame[1] += right * gains[1];
+                        let (left, right) = (left * gains[0], right * gains[1]);
+                        frame[0] += left;
+                        frame[1] += right;
+                        if let Some(other) = &mut archive {
+                            other[i][0] += left;
+                            other[i][1] += right;
+                        }
                     }
                 }
             }
             input.release(at + count as i64);
         }
-        mixed
+        (mixed, vod)
     }
 
     /// Run every input's filters on its `count` frames from session sample
@@ -1052,6 +1167,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vod_uses_the_same_filtered_samples_and_keeps_excluded_sidechains_live() {
+        let marked = AudioSettings {
+            leave_out_of_vod: true,
+            ..Default::default()
+        };
+        let mut mix = mixer(vec![
+            ("music".into(), 1, marked),
+            (
+                "game".into(),
+                1,
+                AudioSettings {
+                    gain_db: -6.,
+                    ..Default::default()
+                },
+            ),
+            ("mic".into(), 1, marked),
+        ]);
+        let key = mix.add_key("key".into(), 1, marked);
+        mix.set_filters(live_filters(
+            r#"[
+            {"id":"music", "kind":"tone"},
+            {"id":"game", "kind":"tone", "audio_filters":[
+                {"kind":"compressor", "ratio":32, "threshold_db":-36,
+                 "attack_ms":1, "release_ms":1, "sidechain_source":"key"}]},
+            {"id":"mic", "kind":"tone"}, {"id":"key", "kind":"tone"}
+        ]"#,
+        ));
+        for (input, level) in mix.inputs.iter_mut().zip([0.25, 0.5, 0.125, 0.5]) {
+            input.push(&[level; 4800], 0);
+        }
+        assert!(!mix.inputs[key].mixed);
+        for block in 0..10 {
+            // Off-air inputs don't leak. Switching the last mark off
+            // reuses the live PCM; switching it on needs no DSP restart.
+            mix.inputs[0].settings.leave_out_of_vod = block != 7;
+            mix.inputs[2].off_air = block >= 6;
+            let (live, vod) = mix.mix_tracks(block * 480, 480, true);
+            if block == 7 {
+                assert!(vod.is_none());
+                assert!((0.25..0.27).contains(&live[959]));
+                continue;
+            }
+            let vod = vod.unwrap();
+            assert_eq!(live.len(), vod.len());
+            let excluded = if block >= 6 { 0.25 } else { 0.375 };
+            for (a, b) in live.iter().zip(&vod) {
+                assert!((a - b - excluded).abs() < 1e-6);
+            }
+            // Without the sidechain the game would be about 0.25.
+            if block >= 4 {
+                assert!((0.001..0.02).contains(&vod[959]));
+            }
+        }
+    }
+
     /// Every source's audio filters from `sources` (setup JSON).
     fn live_filters(sources: &str) -> Arc<LiveAudioFilters> {
         let setup = isocast_protocol::Setup::from_json(&format!(
@@ -1136,6 +1307,7 @@ mod tests {
                     track,
                     samples,
                     pts,
+                    ..
                 } => {
                     assert_eq!(track, 0);
                     (pts, samples.to_vec())
@@ -1607,5 +1779,59 @@ mod tests {
         assert!((rms - -9.03).abs() < 0.01);
         assert!((left.0 - -6.02).abs() < 0.01 && (left.1 - -6.02).abs() < 0.01);
         assert_eq!(right, (-120.0, -120.0));
+    }
+
+    #[test]
+    fn meters_never_report_non_finite_or_impossible_levels() {
+        let meter = Meter::default();
+        meter.add(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+        let (peak, rms) = meter.take();
+        assert_eq!((peak, rms), (MIN_METER_DB, MIN_METER_DB));
+
+        // Non-finite samples must not poison valid samples in the same window.
+        meter.add(&[0.5, f32::NAN, -0.5, f32::INFINITY]);
+        let (peak, rms) = meter.take();
+        assert!(peak.is_finite() && rms.is_finite(), "{peak} {rms}");
+        assert!((peak - -6.02).abs() < 0.01, "{peak}");
+        assert!(rms <= peak && rms > -12.0, "{rms}");
+
+        // Absurd magnitudes are clamped to a finite ceiling, never +739 dB.
+        meter.add(&[9.16e36, -f32::MAX]);
+        let (peak, rms) = meter.take();
+        assert!(peak.is_finite() && peak <= MAX_METER_DB, "{peak}");
+        assert!(rms.is_finite() && rms <= MAX_METER_DB, "{rms}");
+
+        let stereo = StereoMeter::default();
+        stereo.add(&[f32::NAN, f32::INFINITY, 9.16e36, -9.16e36]);
+        let ((both_p, both_r), [l, r]) = stereo.take();
+        for db in [both_p, both_r, l.0, l.1, r.0, r.1] {
+            assert!(
+                db.is_finite() && (MIN_METER_DB..=MAX_METER_DB).contains(&db),
+                "out-of-bounds meter value: {db}"
+            );
+        }
+    }
+
+    #[test]
+    fn mix_silences_non_finite_and_absurd_samples_without_touching_clean_audio() {
+        let mut mixer = mixer(vec![("src".into(), 2, AudioSettings::default())]);
+        let mut chunk = vec![0.25_f32, -0.25_f32];
+        chunk.extend_from_slice(&[f32::NAN, f32::INFINITY]);
+        chunk.extend_from_slice(&[9.16e36, -20.0]);
+        chunk.extend_from_slice(&[10.0, -10.0]); // +20 dBFS, below +24 dBFS limit
+        mixer.inputs[0].push(&chunk, 0);
+        let mixed = mixer.mix(0, 4);
+        assert_eq!(mixed, [0.25, -0.25, 0.0, 0.0, 0.0, 0.0, 10.0, -10.0]);
+
+        // Uniquely owned Arc<[f32]> is sanitized in place without reallocating.
+        let mut buf: Arc<[f32]> = Arc::from([0.5, f32::NAN, 1e37, -0.5]);
+        let ptr_before = buf.as_ptr();
+        assert!(sanitize_source_samples(&mut buf));
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(&*buf, &[0.5, 0.0, 0.0, -0.5]);
+
+        // Clean buffer is untouched and reports false.
+        let mut clean: Arc<[f32]> = Arc::from([0.25, -0.25, 15.0, -15.0]);
+        assert!(!sanitize_source_samples(&mut clean));
     }
 }

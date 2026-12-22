@@ -329,36 +329,16 @@ impl Redactor {
             other => other.clone(),
         }
     }
-    pub fn text(&mut self, text: &str) -> String {
+    /// Remove credentials (including URL capabilities) without rewriting local
+    /// file paths, device identifiers or window names needed to restore a setup.
+    pub fn credentials(&mut self, text: &str) -> String {
+        self.redact_credentials(text.to_owned())
+    }
+
+    fn redact_credentials(&mut self, mut text: String) -> String {
         self.refresh();
-        static HOME: OnceLock<Option<String>> = OnceLock::new();
         static URL: OnceLock<Regex> = OnceLock::new();
         static ASSIGN: OnceLock<Regex> = OnceLock::new();
-        static TITLES: OnceLock<Regex> = OnceLock::new();
-        static PATH: OnceLock<Regex> = OnceLock::new();
-        static BLUETOOTH_ID: OnceLock<Regex> = OnceLock::new();
-        let mut text = text.to_owned();
-        if let Some(at) = text.find("; windows: ") {
-            text.truncate(at);
-            text.push_str("; windows: [titles omitted]");
-            self.removed("window lists");
-        }
-        if text.contains(" titled \"") {
-            text = TITLES
-                .get_or_init(|| Regex::new(r#" titled "(?:[^"\\]|\\.)*""#).unwrap())
-                .replace_all(&text, |c: &regex::Captures<'_>| {
-                    self.removed("window titles");
-                    format!(
-                        " titled {}",
-                        if self.hash_paths {
-                            self.fingerprint(c[0].trim_start_matches(" titled "))
-                        } else {
-                            "[title omitted]".into()
-                        }
-                    )
-                })
-                .into_owned();
-        }
         let secrets = self.secrets.clone();
         let pinned = self.pinned.clone();
         for secret in self
@@ -409,6 +389,37 @@ impl Redactor {
                 })
                 .into_owned();
         }
+        text
+    }
+    pub fn text(&mut self, text: &str) -> String {
+        self.refresh();
+        static HOME: OnceLock<Option<String>> = OnceLock::new();
+        static TITLES: OnceLock<Regex> = OnceLock::new();
+        static PATH: OnceLock<Regex> = OnceLock::new();
+        static BLUETOOTH_ID: OnceLock<Regex> = OnceLock::new();
+        let mut text = text.to_owned();
+        if let Some(at) = text.find("; windows: ") {
+            text.truncate(at);
+            text.push_str("; windows: [titles omitted]");
+            self.removed("window lists");
+        }
+        if text.contains(" titled \"") {
+            text = TITLES
+                .get_or_init(|| Regex::new(r#" titled "(?:[^"\\]|\\.)*""#).unwrap())
+                .replace_all(&text, |c: &regex::Captures<'_>| {
+                    self.removed("window titles");
+                    format!(
+                        " titled {}",
+                        if self.hash_paths {
+                            self.fingerprint(c[0].trim_start_matches(" titled "))
+                        } else {
+                            "[title omitted]".into()
+                        }
+                    )
+                })
+                .into_owned();
+        }
+        text = self.redact_credentials(text);
         if let Some(home) = HOME.get_or_init(|| {
             isocast_protocol::api::home_folder()
                 .into_os_string()

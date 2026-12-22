@@ -92,6 +92,8 @@ fn edit(
     let reply = change(&mut setup)?;
     if setup.scenes != old.scenes {
         *apply = Some(ApplyParams {
+            message: None,
+            by: None,
             revision: world.revision,
             change: Change::Setup(Box::new(setup)),
             live: false,
@@ -386,25 +388,29 @@ fn new_item(world: &World, d: &Data) -> Result<SceneItem, Fail> {
     if name.is_none() && id.is_none() {
         return Err(missing("sourceName` or `sourceUuid"));
     }
-    let (source, nested) = match (world.find_input(name, id), world.find_scene(name, id)) {
-        (Some(s), None) if s.kind.has_video() => (Some(s.id.clone()), None),
-        (Some(_), None) => return Err(Fail::new(602, "A scene item needs a video source.")),
-        (None, Some(s)) => (None, Some(s.id.clone())),
-        (Some(_), Some(_)) => return Err(invalid("Ambiguous `sourceName`; use `sourceUuid`.")),
-        _ => {
-            return Err(Fail::new(
-                code::RESOURCE_NOT_FOUND,
-                "No such input or nested scene.",
-            ));
-        }
-    };
+    let (source, nested, audio_only) =
+        match (world.find_input(name, id), world.find_scene(name, id)) {
+            (Some(s), None) => (
+                Some(s.id.clone()),
+                None,
+                s.kind.has_audio() && !s.kind.has_video(),
+            ),
+            (None, Some(s)) => (None, Some(s.id.clone()), false),
+            (Some(_), Some(_)) => return Err(invalid("Ambiguous `sourceName`; use `sourceUuid`.")),
+            _ => {
+                return Err(Fail::new(
+                    code::RESOURCE_NOT_FOUND,
+                    "No such input or nested scene.",
+                ));
+            }
+        };
     let canvas = &world.setup.as_ref().ok_or_else(no_setup)?.canvas;
     Ok(SceneItem {
         id: None,
         source,
         scene: nested,
         content: None,
-        rect: Some(Rect {
+        rect: (!audio_only).then_some(Rect {
             x: 0,
             y: 0,
             width: canvas.width,
@@ -412,7 +418,7 @@ fn new_item(world: &World, d: &Data) -> Result<SceneItem, Fail> {
         }),
         layout: None,
         crop: Default::default(),
-        fit: Fit::None,
+        fit: if audio_only { Fit::Legacy } else { Fit::None },
         align: Align::Center,
         scale_filter: ScaleFilter::Bilinear,
         blend: Blend::Normal,
@@ -748,6 +754,7 @@ fn picture(world: &World, item: &SceneItem, status: Option<&Status>) -> Option<(
     match &world.source(id)?.kind {
         SourceKind::TestPattern(s) => Some((s.width, s.height)),
         SourceKind::Browser(s) => Some((s.width, s.height)),
+        SourceKind::Chat(s) => Some((s.width, s.height)),
         SourceKind::Camera(s) => s.width.zip(s.height),
         SourceKind::Image(s) => s.width.zip(s.height),
         SourceKind::Slideshow(s) => s.width.zip(s.height),

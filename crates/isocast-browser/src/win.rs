@@ -116,6 +116,8 @@ struct Args {
     fps: u32,
     css: String,
     audio: bool,
+    /// One of Isocast's own pages: what it posts goes to isocastd.
+    own: bool,
 }
 
 /// The page from the first line on stdin, the rest from the arguments.
@@ -132,7 +134,7 @@ fn parse_args() -> Result<Args, String> {
         )),
     };
     let mut args = std::env::args().skip(1);
-    let (mut width, mut height, mut fps, mut audio) = (0, 0, 0, false);
+    let (mut width, mut height, mut fps, mut audio, mut own) = (0, 0, 0, false, false);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
@@ -144,6 +146,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--fps" => fps = value("--fps")?.parse().map_err(|_| "--fps: a number")?,
             "--audio" => audio = true,
+            "--own" => own = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -157,6 +160,7 @@ fn parse_args() -> Result<Args, String> {
         fps,
         css,
         audio,
+        own,
     })
 }
 
@@ -935,6 +939,31 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                     &mut token,
                 )
                 .map_err(hr("listening to the page's sound"))?;
+        }
+        if args.own {
+            let send = out.waiting_sender();
+            webview
+                .add_WebMessageReceived(
+                    &WebMessageReceivedEventHandler::create(Box::new(move |_, message| {
+                        let Some(message) = message else {
+                            return Ok(());
+                        };
+                        let mut text = PWSTR::null();
+                        if message.TryGetWebMessageAsString(&mut text).is_ok() {
+                            let text = CoTaskMemPWSTR::from(text).to_string();
+                            // A visual makes pictures only when it changes, so
+                            // when to take them needs no telling here.
+                            if !text.starts_with("paint ")
+                                && let Some(record) = protocol::page(&text)
+                            {
+                                send(record);
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+                .map_err(hr("listening to the page"))?;
         }
         let starting = state.clone();
         webview

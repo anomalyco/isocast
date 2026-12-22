@@ -80,6 +80,7 @@ impl App {
             for done in std::mem::take(&mut self.client.completions) {
                 done(self, false);
             }
+            crate::history::reload(self);
         }
 
         // Removing the scene on air can put another up without a scene event.
@@ -194,6 +195,10 @@ impl App {
                 }
             }
             if now != Some(&setup) {
+                // "Restored…" with its own Undo is no longer so.
+                if self.notice.as_ref().is_some_and(|n| n.offers()) {
+                    self.notice = None;
+                }
                 self.enqueue(
                     EditChange::Setup(setup),
                     EditOptions {
@@ -257,6 +262,8 @@ impl App {
             };
             let revision = s.inflight.back().map_or(s.revision, |(_, base)| base + 1);
             let params = ApplyParams {
+                message: None,
+                by: Some("app".into()),
                 revision,
                 change,
                 live: edit.pipelines(),
@@ -276,6 +283,8 @@ impl App {
         };
         match result {
             Ok(applied) => {
+                self.history
+                    .made(applied.version.as_deref(), applied.revision);
                 let setup = match &edit.change {
                     EditChange::Setup(setup) => Some(setup.clone()),
                     EditChange::Patch(patch) => {

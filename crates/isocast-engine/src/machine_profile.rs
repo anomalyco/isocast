@@ -879,7 +879,7 @@ fn graphics_at<P: Platform>(
     if imported.is_empty() {
         bail!("no synthetic frames");
     }
-    let canvas = crate::scene::canvas_texture(gpu, renderer.format(), (width, height));
+    let canvas = crate::scene::canvas_texture(gpu, renderer.format(), (width, height))?;
     let bound = to_ycbcr.bind(gpu, &canvas);
     let mut pool = platform.ycbcr_frame_pool(width, height)?;
     let target = pool

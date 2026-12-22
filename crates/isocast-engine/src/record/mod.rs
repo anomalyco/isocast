@@ -53,7 +53,7 @@ pub use virtual_camera::{CameraSink, OnCameraChange, VirtualCamera};
 
 pub use engine::{Engine, EngineEvent, JpegFrame, OnEngineEvent, ProgramTap};
 pub(crate) use engine::{ProgramTapSource, canvas_off};
-pub use engine::{compositor_canvas, compositor_worker};
+pub use engine::{compositor_canvas, compositor_worker, needed_source_ids};
 pub use frame_stream::{FeedRate, FrameFeed};
 pub use iso_frames::ProgramScaler;
 pub(crate) use mix::StingerAudio;
@@ -178,6 +178,9 @@ pub struct SessionControl {
     frames: Mutex<Frames>,
     /// Each audio source's mix settings, which can change while recording.
     audio: Mutex<BTreeMap<String, AudioSettings>>,
+    /// Live Twitch outputs that reserved an archive track at stream start.
+    pub(crate) vod_outputs: AtomicU32,
+    pub(crate) vod_requested: AtomicBool,
     /// How balance pans sources, which can change while recording.
     pan_law: Mutex<PanLaw>,
     /// The browser sources' pages, by source id.
@@ -781,6 +784,8 @@ impl SessionControl {
         for source in setup.sources.iter().filter(|s| s.kind.has_audio()) {
             audio.insert(source.id.clone(), source.audio);
         }
+        self.vod_requested
+            .store(setup.wants_vod_audio(), Ordering::Release);
         *self.pan_law.lock() = setup.audio.pan_law;
         self.audio_filters.set(setup);
     }
@@ -1058,6 +1063,9 @@ pub enum Packet<F> {
     Audio {
         track: usize,
         samples: Arc<[f32]>,
+        /// Twitch archive PCM on the same clock, sharing the live buffer
+        /// when identical. A lost chunk costs both mixes together.
+        vod: Option<Arc<[f32]>>,
         pts: Time,
     },
     /// An ISO file's frame for `pts` that encoder admission left out
@@ -2134,8 +2142,19 @@ fn file_audio_stops(
                 continue;
             }
             // Only the program mix takes a reopened source back: the ISO
-            // files' routes are fixed for the recording.
+            // files' routes are fixed for the recording. Once an ISO track
+            // has lost a source, later stops of its reopened capture cannot
+            // affect that already-ended ISO track again.
             let resumed = stop.resumed.filter(|_| program);
+            if !program
+                && out.iter().any(|prior: &AudioStop| {
+                    prior.track == track as u32
+                        && prior.source == stop.source
+                        && prior.resumed_seconds.is_none()
+                })
+            {
+                continue;
+            }
             if resumed.is_some_and(|at| at <= take.epoch) {
                 continue;
             }
@@ -3170,6 +3189,100 @@ rect = { x = 0, y = 0, width = 1920, height = 1080 }
         let legacy: SessionManifest = serde_json::from_value(json).unwrap();
         assert!(legacy.warnings.is_empty());
         assert_eq!(legacy.files[0].frames_captured, None);
+    }
+
+    #[test]
+    fn file_audio_stops_resumes_program_only_and_does_not_duplicate_ended_iso_stops() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "bars"
+kind = "test_pattern"
+[[sources]]
+id = "cam"
+kind = "tone"
+[[scenes]]
+id = "main"
+items = [{ source = "bars", rect = { x = 0, y = 0, width = 64, height = 64 } }]
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+audio = ["cam"]
+encoder = { codec = "hevc", quality = 70 }
+[recording.iso]
+enabled = true
+sources = ["bars"]
+audio = ["cam"]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+
+        let formats = Formats {
+            video: BTreeMap::from([("bars".into(), (64, 64, 30))]),
+            audio: BTreeMap::from([("cam".into(), 2)]),
+            stinger_audio: false,
+            cameras: BTreeMap::new(),
+            recording: 1,
+        };
+        let planned = plan_take(&setup, &formats, Path::new("/tmp/test-stops"), 1).unwrap();
+        let epoch = Time::from_nanos(10_000_000_000);
+        let mut take = Take::begin(planned, epoch, Local::now());
+        take.end = Some(epoch + Duration::from_secs(25));
+
+        let stops = vec![
+            AudioStopped {
+                source: "cam".into(),
+                at: epoch + Duration::from_secs(5),
+                reason: "first disconnect".into(),
+                resumed: Some(epoch + Duration::from_secs(9)),
+            },
+            AudioStopped {
+                source: "cam".into(),
+                at: epoch + Duration::from_secs(15),
+                reason: "second disconnect".into(),
+                resumed: Some(epoch + Duration::from_secs(19)),
+            },
+        ];
+
+        let program_plan = take.plans.iter().find(|p| p.source == PROGRAM).unwrap();
+        let iso_plan = take.plans.iter().find(|p| p.source == "bars").unwrap();
+
+        let pgm_stops = file_audio_stops(&setup, &take, program_plan, &stops, |t| t);
+        assert_eq!(pgm_stops.len(), 2, "{pgm_stops:?}");
+        assert_eq!(pgm_stops[0].time_seconds, 5.0);
+        assert_eq!(pgm_stops[0].resumed_seconds, Some(9.0));
+        assert_eq!(pgm_stops[1].time_seconds, 15.0);
+        assert_eq!(pgm_stops[1].resumed_seconds, Some(19.0));
+
+        let iso_stops = file_audio_stops(&setup, &take, iso_plan, &stops, |t| t);
+        assert_eq!(iso_stops.len(), 1, "{iso_stops:?}");
+        assert_eq!(iso_stops[0].time_seconds, 5.0);
+        assert_eq!(iso_stops[0].resumed_seconds, None);
+
+        let errors = audio_stop_errors(&setup, &take, &stops, None);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("from there: first disconnect"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("from there until 9.000 s: first disconnect"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("from there until 19.000 s: second disconnect"))
+        );
     }
 }
 

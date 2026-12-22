@@ -18,6 +18,8 @@ pub(super) fn edit(ctx: &Ctx, make: impl FnOnce(&mut World) -> Answer) -> Answer
     }
     let response = make(&mut world)?;
     ctx.act(Method::Apply(Box::new(ApplyParams {
+        message: None,
+        by: None,
         revision: world.revision,
         change: Change::Setup(Box::new(world.setup.ok_or_else(no_setup)?)),
         live: false,

@@ -163,6 +163,28 @@ pub fn devices() -> Result<Devices> {
     })
 }
 
+/// Fast connected-device summary for `overview`: skips `SCShareableContent`
+/// window enumeration and per-camera format tables (neither is included in
+/// `overview`), keeping latency well under 150 ms.
+pub fn overview_devices() -> Result<Devices> {
+    let permissions = permissions()?;
+    let audio_outputs = crate::output::audio_outputs().unwrap_or_default();
+    let audio_apps = match crate::tap::backend() {
+        crate::tap::Backend::ProcessTap => crate::tap::audio_apps(),
+        crate::tap::Backend::ScreenCaptureKit => Vec::new(),
+    };
+    Ok(Devices {
+        displays: displays()?.into_iter().map(|(_, d)| d).collect(),
+        windows: Vec::new(),
+        cameras: cameras_with_formats(false)?,
+        microphones: microphones()?,
+        audio_outputs,
+        audio_apps,
+        permissions,
+        notes: Vec::new(),
+    })
+}
+
 /// Diagnostics inventory: never ask ScreenCaptureKit to enumerate windows,
 /// which can trigger a picker-consent prompt. Device formats need no capture.
 pub(crate) fn inventory() -> Result<Devices> {
@@ -499,6 +521,10 @@ fn match_device(
 }
 
 fn cameras() -> Result<Vec<Camera>> {
+    cameras_with_formats(true)
+}
+
+fn cameras_with_formats(include_formats: bool) -> Result<Vec<Camera>> {
     let devices = camera_devices();
     Ok(devices
         .iter()
@@ -529,7 +555,11 @@ fn cameras() -> Result<Vec<Camera>> {
                 model,
                 manufacturer,
                 kind,
-                formats: video_formats(device),
+                formats: if include_formats {
+                    video_formats(device)
+                } else {
+                    Vec::new()
+                },
                 suspended: unsafe { device.isSuspended() },
             }
         })
@@ -687,6 +717,26 @@ fn discover(
         )
         .devices()
     }
+}
+
+pub(crate) fn camera_identities() -> Vec<isocast_engine::DeviceIdentity> {
+    camera_devices()
+        .iter()
+        .map(|d| {
+            let (id, name, model, _) = identity(d);
+            isocast_engine::DeviceIdentity { id, name, model }
+        })
+        .collect()
+}
+
+pub(crate) fn microphone_identities() -> Vec<isocast_engine::DeviceIdentity> {
+    microphone_devices()
+        .iter()
+        .map(|d| {
+            let (id, name, model, _) = identity(d);
+            isocast_engine::DeviceIdentity { id, name, model }
+        })
+        .collect()
 }
 
 fn identity(device: &AVCaptureDevice) -> (String, String, String, String) {

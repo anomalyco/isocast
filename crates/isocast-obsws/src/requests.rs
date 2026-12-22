@@ -258,6 +258,8 @@ impl Ctx<'_> {
             }
             let patch = make(&world)?;
             let method = Method::Apply(Box::new(ApplyParams {
+                message: None,
+                by: None,
                 revision: world.revision,
                 change: Change::Patch(patch),
                 live,

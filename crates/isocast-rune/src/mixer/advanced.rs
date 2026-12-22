@@ -3,7 +3,8 @@ use isocast_protocol::{Monitoring, Setup, Source};
 use rune::{El, InputMode, Key, TextStyle, col, el, row};
 use serde_json::json;
 
-use super::{Param, edit_audio, set_monitor, slider, source, toggle_mute};
+use super::{Param, edit_audio, set_monitor, slider, source, streams_to_twitch, toggle_mute};
+use crate::controls::{live_on_twitch, warning};
 use crate::{App, kit, model};
 
 // Leave partially typed numbers alone, including a leading minus sign. Only
@@ -220,6 +221,37 @@ fn tracks(setup: &Setup, src: &Source) -> El {
     })
     .opacity(if iso.enabled { 1. } else { 0.60 });
     row().gap(12.).center_y().child(program).child(iso_track)
+}
+
+/// Only Twitch keeps a separate mix for the VOD. The track is reserved when
+/// a stream starts, so the first source marked mid-stream waits for the next.
+fn vod(s: &App, setup: &Setup, src: &Source) -> Option<El> {
+    let on = src.audio.leave_out_of_vod;
+    if !on && !streams_to_twitch(setup) {
+        return None;
+    }
+    let id = src.id.clone();
+    let toggle = kit::toggle(
+        format!("mixer:vod:{id}"),
+        "Leave out of Twitch VOD",
+        on,
+        move |s| {
+            if let Some(src) = source(s, &id) {
+                let on = !src.audio.leave_out_of_vod;
+                edit_audio(s, &id, json!({"leave_out_of_vod": on}));
+            }
+        },
+    );
+    let live: Vec<_> = live_on_twitch(s).collect();
+    let note = if let Some(why) = live.iter().find_map(|x| x.vod_warning.as_ref()) {
+        kit::muted(why).role("status").color(warning())
+    } else if live.iter().any(|x| !x.vod_track) {
+        kit::muted("You’re live, so this starts with your next stream.")
+    } else {
+        // The tooltip would cover a note.
+        return Some(toggle.help("Viewers still hear it live. Recordings keep it too."));
+    };
+    Some(col().w_full().gap(4.).child(toggle).child(note.wrap()))
 }
 
 fn mode_name(mode: Monitoring) -> &'static str {
@@ -566,6 +598,7 @@ pub(super) fn actions(s: &App) -> El {
                 }))
                 .child(tracks(setup, src)),
         )
+        .children(vod(s, setup, src))
         .child(visibility)
         .child(
             kit::button("mixer:properties", "Properties & Filters…", {

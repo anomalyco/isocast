@@ -56,10 +56,19 @@ pub(crate) struct HotkeyRuntime {
 enum Input {
     /// A key edge, its source, owner, time, the plugin whose request sent
     /// it (`hotkeys_input`), if one did: its action is then checked as that
-    /// plugin's request (#103), and the caller who sent it: its action runs
+    /// plugin's request (#103), the caller who sent it: its action runs
     /// as that caller (a network caller's is held to its policy, and its
-    /// changes carry its name; decision 25). Native keys are local.
-    Key(Edge, InputSource, u64, Instant, Option<String>, Caller),
+    /// changes carry its name; decision 25), and any envelope `by` author
+    /// label from the request. Native keys are local.
+    Key(
+        Edge,
+        InputSource,
+        u64,
+        Instant,
+        Option<String>,
+        Caller,
+        Option<String>,
+    ),
     Disconnect(u64),
 }
 
@@ -237,9 +246,9 @@ impl Daemon {
                     daemon.publish(Event::Warning { message: "hotkey input queue overflowed; pending actions cancelled and push keys released".into() });
                     continue;
                 }
-                let (edge, source, owner, at, plugin, caller) = match input {
-                    Input::Key(edge, source, owner, at, plugin, caller) => {
-                        (edge, source, owner, at, plugin, caller)
+                let (edge, source, owner, at, plugin, caller, request_by) = match input {
+                    Input::Key(edge, source, owner, at, plugin, caller, request_by) => {
+                        (edge, source, owner, at, plugin, caller, request_by)
                     }
                     Input::Disconnect(owner) => {
                         let released = pressed.disconnect(owner);
@@ -282,6 +291,7 @@ impl Daemon {
                     // Every path an action takes (methods, setup patches,
                     // library switches) sees who pressed it.
                     let _entered = crate::callers::enter(caller.clone());
+                    let _request_by = crate::callers::enter_request_by(request_by);
                     daemon.fire_hotkey(&hold_id, &binding, edge.phase)
                 };
                 if let Err(error) = &result {
@@ -385,6 +395,7 @@ impl Daemon {
                     Instant::now(),
                     None,
                     Caller::local(),
+                    None,
                 ))
                 .is_err()
             {
@@ -572,6 +583,8 @@ impl Daemon {
         // a whole-map replacement explicitly removed.
         setup.hotkeys = bindings.into();
         self.apply(ApplyParams {
+            message: None,
+            by: None,
             revision: params.revision.unwrap_or(revision),
             change: Change::Setup(Box::new(setup)),
             live: false,
@@ -620,6 +633,7 @@ impl Daemon {
                 Instant::now(),
                 crate::PluginCaller::current(),
                 crate::callers::current(),
+                crate::callers::request_by(),
             ))
             .is_err()
         {
@@ -684,6 +698,8 @@ impl Daemon {
     fn hotkey_patch(&self, patch: Value) -> Result<(), RpcError> {
         let revision = self.state.lock().revision;
         self.apply(ApplyParams {
+            message: None,
+            by: None,
             revision,
             change: Change::Patch(patch),
             live: false,

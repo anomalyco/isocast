@@ -37,6 +37,8 @@ pub(crate) struct Media {
     pub kind: Kind,
     /// H.264 NAL units with 4-byte lengths, or one raw AAC frame.
     pub data: Vec<u8>,
+    /// Raw AAC for Twitch track 1, paired with the live frame.
+    pub vod: Option<Arc<[u8]>>,
     /// For a keyframe, the AVC decoder configuration record it needs.
     pub config: Option<Arc<Vec<u8>>>,
 }
@@ -211,6 +213,7 @@ mod tests {
             ts: Time::from_nanos(ms * 1_000_000),
             kind: Kind::Video { keyframe },
             data: Vec::new(),
+            vod: None,
             config: None,
         }
     }

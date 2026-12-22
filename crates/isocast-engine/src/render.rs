@@ -1339,7 +1339,7 @@ impl Renderer {
         if self.format != wgpu::TextureFormat::Rgba8Unorm {
             bail!("PNGs are drawn by an Rgba8Unorm renderer");
         }
-        Ok(gpu.device.create_texture(&wgpu::TextureDescriptor {
+        gpu.create_texture_checked(&wgpu::TextureDescriptor {
             label: Some("snapshot"),
             size: wgpu::Extent3d {
                 width,
@@ -1352,7 +1352,7 @@ impl Renderer {
             format: self.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        }))
+        })
     }
 }
 
@@ -1562,7 +1562,7 @@ mod tests {
         let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
         renderer.cache_pooled_frames(true);
         let source = |size, color| {
-            let texture = crate::scene::canvas_texture(&gpu, renderer.format(), size);
+            let texture = crate::scene::canvas_texture(&gpu, renderer.format(), size).unwrap();
             let view = texture.create_view(&Default::default());
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             {

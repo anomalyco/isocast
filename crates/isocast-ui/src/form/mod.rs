@@ -139,6 +139,10 @@ pub fn build(ctx: &Context, fields: &[Field], value: &Map<String, Value>) -> Vec
         .iter()
         .filter(|f| !ctx.skip.contains(&f.name.as_str()))
         .filter(|f| !(camera && CAMERA_FORMAT.contains(&f.name.as_str())))
+        .filter(|f| {
+            !(matches!(ctx.kind, "camera" | "microphone")
+                && matches!(f.name.as_str(), "device_name" | "device_model"))
+        })
         // The desktop's dialog chooses the window itself, not by its title.
         .filter(|f| !(dev::picked_in_dialog() && ctx.kind == "window" && f.name == "title"))
         .collect();
@@ -812,6 +816,26 @@ fn microphone_change(
     device: &str,
 ) -> Map<String, Value> {
     let mut out = one("device", json!(device));
+    if device == "default" {
+        out.insert("device_name".into(), Value::Null);
+        out.insert("device_model".into(), Value::Null);
+    } else if let Some(mic) = dev::find_microphone(devices, device) {
+        out.insert(
+            "device_name".into(),
+            (!mic.name.is_empty())
+                .then_some(json!(mic.name))
+                .unwrap_or(Value::Null),
+        );
+        out.insert(
+            "device_model".into(),
+            (!mic.model.is_empty())
+                .then_some(json!(mic.model))
+                .unwrap_or(Value::Null),
+        );
+    } else {
+        out.insert("device_name".into(), Value::Null);
+        out.insert("device_model".into(), Value::Null);
+    }
     let highest = all
         .get("channels")
         .and_then(Value::as_array)
@@ -842,6 +866,23 @@ pub fn camera_change(
         fps.is_none() || dev::camera_supports(camera, if keep_size { size } else { None }, fps);
     let mut out = Map::new();
     out.insert("device".into(), json!(device));
+    if let Some(cam) = camera {
+        out.insert(
+            "device_name".into(),
+            (!cam.name.is_empty())
+                .then_some(json!(cam.name))
+                .unwrap_or(Value::Null),
+        );
+        out.insert(
+            "device_model".into(),
+            (!cam.model.is_empty())
+                .then_some(json!(cam.model))
+                .unwrap_or(Value::Null),
+        );
+    } else {
+        out.insert("device_name".into(), Value::Null);
+        out.insert("device_model".into(), Value::Null);
+    }
     if !keep_size {
         out.insert("width".into(), Value::Null);
         out.insert("height".into(), Value::Null);

@@ -355,6 +355,7 @@ pub(super) fn write_files<W: FileWriter>(
                         track,
                         samples,
                         pts,
+                        ..
                     } => {
                         if let Some(c) = &mut closing
                             && c.failure.is_ok()

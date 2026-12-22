@@ -5,6 +5,7 @@
 //! arrange those sources, and how recordings are written. People write it as
 //! TOML; agents and the control API exchange the same structure as JSON.
 
+pub mod agent;
 mod animation;
 pub mod api;
 mod audio_filter;
@@ -21,6 +22,7 @@ pub mod fs;
 pub mod governor;
 pub mod h264;
 pub mod hello;
+pub mod history;
 pub mod hotkeys;
 pub mod init;
 pub mod layout;
@@ -43,6 +45,7 @@ pub mod replay;
 pub mod roots;
 mod source;
 pub mod stream;
+pub mod template;
 pub mod temporal;
 mod transition;
 pub mod virtual_camera;
@@ -954,6 +957,10 @@ pub struct AudioSettings {
     /// Independent of ISO routing and mute.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow_scene: bool,
+    /// Exclude this source from Twitch's VOD audio track. Live audio and
+    /// recordings are unchanged. Enable on at least one source before going live.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave_out_of_vod: bool,
     /// Downmix stereo to mono in the program and monitoring, before balance:
     /// (left + right) / 2 in both channels. Raw ISO audio stays as captured.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1189,6 +1196,25 @@ impl Scene {
         walk(&self.items, &mut out);
         out
     }
+
+    /// Every source any of its items names, visible or not, including
+    /// audio-only items without a rect or layout (not those of scenes it
+    /// shows).
+    pub fn any_sources(&self) -> Vec<&str> {
+        fn walk<'a>(items: &'a [SceneItem], out: &mut Vec<&'a str>) {
+            for item in items {
+                if let Some(source) = item.source.as_deref()
+                    && !out.contains(&source)
+                {
+                    out.push(source);
+                }
+                walk(&item.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.items, &mut out);
+        out
+    }
 }
 
 /// An item in a scene: a source, a scene, content (text or an image made
@@ -1328,6 +1354,7 @@ pub enum Fit {
     #[serde(skip)]
     Legacy,
     /// Stretched to the rect, whatever its shape (OBS: stretch to bounds).
+    #[serde(alias = "fill")]
     Stretch,
     /// As large as fits inside the rect, keeping its shape (OBS: scale to
     /// inner bounds).
@@ -1490,7 +1517,7 @@ impl Style {
 }
 
 fn negative_or_nan(value: f32) -> bool {
-    value.is_nan() || value < 0.0
+    !value.is_finite() || value < 0.0
 }
 
 fn one() -> f32 {
@@ -2251,6 +2278,12 @@ impl From<located::Located> for LoadError {
 }
 
 impl Setup {
+    /// Reserve Twitch's second track even for a currently muted or off-air
+    /// source: its routing can change without a new RTMP connection.
+    pub fn wants_vod_audio(&self) -> bool {
+        self.sources.iter().any(|s| s.audio.leave_out_of_vod)
+    }
+
     /// Parse a setup from TOML.
     pub fn from_toml(text: &str) -> Result<Self, LoadError> {
         Ok(toml::from_str(text)?)
@@ -2477,6 +2510,8 @@ impl Setup {
                 },
                 ("camera", Some(device)) => SourceKind::Camera(CameraSource {
                     device: device.to_string(),
+                    device_name: None,
+                    device_model: None,
                     width: None,
                     height: None,
                     fps: None,
@@ -2799,6 +2834,69 @@ impl Setup {
     /// Check references and values the type system cannot express. An empty
     /// list means the setup is valid.
     pub fn validate(&self) -> Vec<Issue> {
+        self.validate_with(true, None)
+    }
+
+    /// Validate a setup that was already saved on disk: grandfathers every
+    /// limit tightened after 0.0.11 (text length/shadow/padding/wrap_width,
+    /// crop_pad/scaling/scroll filter bounds, and finite transform scales
+    /// above 1000) so existing 0.0.11 setups always open while the renderer clamps
+    /// them safely with warnings.
+    pub fn validate_loaded(&self) -> Vec<Issue> {
+        self.validate_with(false, None)
+    }
+
+    /// Validate an incoming apply against `previous`, if one is loaded:
+    /// enforces all 0.0.12 limits on new or changed values while allowing
+    /// unrelated edits on an existing saved setup whose legacy 0.0.11 values
+    /// remain unchanged.
+    pub fn validate_apply(&self, previous: Option<&Setup>) -> Vec<Issue> {
+        self.validate_with(true, previous)
+    }
+
+    /// Warnings for grandfathered 0.0.11 values in this setup that exceed
+    /// 0.0.12 limits and are safely clamped by the renderer.
+    pub fn legacy_limit_warnings(&self) -> Vec<Issue> {
+        let mut issues = Issues::default();
+        for (i, source) in self.sources.iter().enumerate() {
+            let base = format!("sources[{i}]");
+            source.kind.legacy_limit_warnings(&base, &mut issues);
+            for (j, filter) in source.filters.iter().enumerate() {
+                filter
+                    .kind
+                    .legacy_limit_warnings(&format!("{base}.filters[{j}]"), &mut issues);
+            }
+        }
+        for (i, scene) in self.scenes.iter().enumerate() {
+            let base = format!("scenes[{i}]");
+            for (j, filter) in scene.filters.iter().enumerate() {
+                filter
+                    .kind
+                    .legacy_limit_warnings(&format!("{base}.filters[{j}]"), &mut issues);
+            }
+            collect_item_legacy_warnings(&format!("{base}.items"), &scene.items, &mut issues);
+            if let Some(vertical) = &scene.vertical {
+                collect_item_legacy_warnings(
+                    &format!("{base}.vertical.items"),
+                    &vertical.items,
+                    &mut issues,
+                );
+            }
+            for (cid, layout) in &scene.canvases {
+                collect_item_legacy_warnings(
+                    &format!("{base}.canvases.{cid}.items"),
+                    &layout.items,
+                    &mut issues,
+                );
+            }
+        }
+        for issue in &mut issues.0 {
+            self.identify_source_issue(issue);
+        }
+        issues.0
+    }
+
+    fn validate_with(&self, check_new_limits: bool, previous: Option<&Setup>) -> Vec<Issue> {
         let mut issues = Issues::default();
         if self.governor.pins.len() > 128 {
             issues.add("governor.pins", "at most 128 pins");
@@ -2830,7 +2928,10 @@ impl Setup {
             }
         }
         if !(1..=240).contains(&self.canvas.fps) {
-            issues.add("canvas.fps", "fps must be between 1 and 240");
+            issues.add(
+                "canvas.fps",
+                format!("fps must be between 1 and 240, got {}", self.canvas.fps),
+            );
         }
 
         let mut source_ids = HashSet::new();
@@ -2893,7 +2994,13 @@ impl Setup {
                      another id",
                 );
             }
-            source.kind.check(&format!("sources[{i}]"), &mut issues);
+            let prev_source = previous.and_then(|p| p.source(&source.id));
+            source.kind.check_with_previous(
+                &format!("sources[{i}]"),
+                &mut issues,
+                check_new_limits,
+                prev_source.map(|s| &s.kind),
+            );
             fields::report(
                 &mut issues,
                 &format!("sources[{i}]"),
@@ -2967,12 +3074,29 @@ impl Setup {
                     ),
                 );
             }
-            issues.check_filters(&format!("sources[{i}]"), &source.filters, false);
+            let prev_filters = prev_source.map(|s| s.filters.as_slice()).unwrap_or(&[]);
+            issues.check_filters(
+                &format!("sources[{i}]"),
+                &source.filters,
+                false,
+                check_new_limits,
+                prev_filters,
+            );
         }
         let mut scene_ids = HashSet::new();
         for (i, scene) in self.scenes.iter().enumerate() {
             issues.check_id(format!("scenes[{i}].id"), &scene.id, &mut scene_ids);
-            issues.check_filters(&format!("scenes[{i}]"), &scene.filters, true);
+            let prev_scene_filters = previous
+                .and_then(|p| p.scenes.iter().find(|s| s.id == scene.id))
+                .map(|s| s.filters.as_slice())
+                .unwrap_or(&[]);
+            issues.check_filters(
+                &format!("scenes[{i}]"),
+                &scene.filters,
+                true,
+                check_new_limits,
+                prev_scene_filters,
+            );
             if let Some(layout) = &scene.layout {
                 layout::check(&format!("scenes[{i}].layout"), layout, true, &mut issues);
             }
@@ -3011,6 +3135,7 @@ impl Setup {
         let video = self.source_ids(SourceKind::has_video);
         let audio = self.source_ids(SourceKind::has_audio);
         let audio_only = self.source_ids(|kind| kind.has_audio() && !kind.has_video());
+        let media = self.source_ids(|kind| matches!(kind, SourceKind::Media(_)));
         for (i, source) in self.sources.iter().enumerate() {
             audio_filter::check_chain(&format!("sources[{i}]"), source, &audio, &mut issues);
         }
@@ -3027,16 +3152,23 @@ impl Setup {
         let scenes: Vec<&str> = self.scenes.iter().map(|s| s.id.as_str()).collect();
         for (i, scene) in self.scenes.iter().enumerate() {
             let mut keys = HashSet::new();
+            let prev_scene_items = previous
+                .and_then(|p| p.scenes.iter().find(|s| s.id == scene.id))
+                .map(|s| s.items.as_slice())
+                .unwrap_or(&[]);
             let known = Known {
                 video: &video,
                 audio_only: &audio_only,
+                media: &media,
                 scenes: &scenes,
                 keyframes: &keyframes,
                 source_history: &source_history,
+                check_new_limits,
             };
             issues.check_items(
                 &format!("scenes[{i}].items"),
                 &scene.items,
+                prev_scene_items,
                 &known,
                 &mut keys,
             );
@@ -3255,7 +3387,13 @@ impl Setup {
             self.identify_source_issue(issue);
         }
         if let Some(vertical) = &self.vertical {
-            self.validate_vertical(CanvasId::Vertical, vertical, &mut issues);
+            self.validate_vertical(
+                CanvasId::Vertical,
+                vertical,
+                check_new_limits,
+                previous,
+                &mut issues,
+            );
         }
         let mut seen = HashSet::new();
         for canvas in &self.canvases {
@@ -3265,7 +3403,7 @@ impl Setup {
             if id.is_main() || id.is_vertical() || !seen.insert(id) {
                 continue;
             }
-            self.validate_vertical(id, canvas, &mut issues);
+            self.validate_vertical(id, canvas, check_new_limits, previous, &mut issues);
         }
         issues.0
     }
@@ -3372,7 +3510,14 @@ impl Setup {
     /// setup it sees ([`Setup::for_canvas`]) adds to the main canvas's
     /// problems, under the vertical fields they come from (`vertical.width`,
     /// `vertical.recording.encoder`, `scenes[2].vertical.items[0].rect`…).
-    fn validate_vertical(&self, canvas: CanvasId, vertical: &VerticalCanvas, issues: &mut Issues) {
+    fn validate_vertical(
+        &self,
+        canvas: CanvasId,
+        vertical: &VerticalCanvas,
+        check_text_len: bool,
+        previous: Option<&Setup>,
+        issues: &mut Issues,
+    ) {
         let field = self.canvas_field(canvas);
         if let Some(recording) = &vertical.recording {
             if !recording.audio.is_empty() {
@@ -3406,7 +3551,8 @@ impl Setup {
             .iter()
             .map(|issue| (issue.path.clone(), issue.message.clone()))
             .collect();
-        for mut issue in setup.validate() {
+        let prev_canvas = previous.and_then(|prev| prev.for_canvas(canvas));
+        for mut issue in setup.validate_with(check_text_len, prev_canvas.as_ref()) {
             match self.vertical_path(canvas, vertical, &issue.path) {
                 VerticalPath::Own(path) => issue.path = path,
                 VerticalPath::Main => continue,
@@ -3588,9 +3734,43 @@ enum VerticalPath {
 struct Known<'a> {
     video: &'a [&'a str],
     audio_only: &'a [&'a str],
+    media: &'a [&'a str],
     scenes: &'a [&'a str],
     keyframes: &'a [&'a str],
     source_history: &'a std::collections::HashMap<&'a str, u32>,
+    check_new_limits: bool,
+}
+
+fn collect_item_legacy_warnings(path: &str, items: &[SceneItem], out: &mut Issues) {
+    for (j, item) in items.iter().enumerate() {
+        let at = format!("{path}[{j}]");
+        if let Some(content) = &item.content {
+            content.legacy_limit_warnings(&format!("{at}.content"), out);
+        }
+        if item.style.transform.scale.is_finite() && item.style.transform.scale > 1000.0 {
+            out.add(
+                format!("{at}.style.transform.scale"),
+                format!(
+                    "legacy transform scale ({}) exceeds 1000",
+                    item.style.transform.scale
+                ),
+            );
+        }
+        collect_item_legacy_warnings(&format!("{at}.children"), &item.children, out);
+    }
+}
+
+fn find_prev_item<'a>(
+    prev_items: &'a [SceneItem],
+    item: &SceneItem,
+    index: usize,
+) -> Option<&'a SceneItem> {
+    if let Some(key) = item.key()
+        && let Some(found) = prev_items.iter().find(|p| p.key() == Some(key))
+    {
+        return Some(found);
+    }
+    prev_items.get(index)
 }
 
 impl Issues {
@@ -3613,7 +3793,14 @@ impl Issues {
         }
     }
 
-    fn check_filters(&mut self, at: &str, filters: &[Filter], scene: bool) {
+    fn check_filters(
+        &mut self,
+        at: &str,
+        filters: &[Filter],
+        scene: bool,
+        check_new_limits: bool,
+        prev_filters: &[Filter],
+    ) {
         let owner = if scene { "scene" } else { "source" };
         let mut keys = HashSet::new();
         for (j, filter) in filters.iter().enumerate() {
@@ -3639,7 +3826,17 @@ impl Issues {
             if scene && let Some(reason) = filter.kind.scene_problem() {
                 self.add(format!("{path}.kind"), reason);
             }
-            filter.kind.check(&path, self);
+            let prev = prev_filters
+                .iter()
+                .find(|p| p.key() == filter.key())
+                .or_else(|| {
+                    prev_filters
+                        .get(j)
+                        .filter(|p| p.kind.label() == filter.kind.label())
+                });
+            filter
+                .kind
+                .check_with_previous(&path, self, check_new_limits, prev.map(|p| &p.kind));
             fields::report(
                 self,
                 &path,
@@ -3657,11 +3854,13 @@ impl Issues {
         &mut self,
         path: &str,
         items: &'a [SceneItem],
+        prev_items: &[SceneItem],
         known: &Known<'_>,
         keys: &mut HashSet<&'a str>,
     ) {
         let (video, scenes) = (known.video, known.scenes);
         for (j, item) in items.iter().enumerate() {
+            let prev_item = find_prev_item(prev_items, item, j);
             let path = format!("{path}[{j}]");
             if let Some(id) = &item.id
                 && !is_valid_id(id)
@@ -3682,32 +3881,40 @@ impl Issues {
                     ),
                 );
             }
+            let has_visual = item.scene.is_some()
+                || item.content.is_some()
+                || !item.children.is_empty()
+                || !item.crop.is_none()
+                || !item.style.is_default()
+                || !item.fit.is_legacy()
+                || !item.align.is_center()
+                || !is_bilinear(&item.scale_filter)
+                || !item.blend.is_normal()
+                || item.show_transition.is_some()
+                || item.hide_transition.is_some()
+                || !item.animations.is_empty()
+                || item.animate_changes.is_some()
+                || item.enter.is_some()
+                || item.exit.is_some()
+                || item.temporal.is_some();
             if let Some(source) = item.source.as_deref()
                 && item.rect.is_none()
                 && item.layout.is_none()
-                && known.audio_only.contains(&source)
             {
-                if item.scene.is_some()
-                    || item.content.is_some()
-                    || !item.children.is_empty()
-                    || !item.crop.is_none()
-                    || !item.style.is_default()
-                    || !item.fit.is_legacy()
-                    || !item.align.is_center()
-                    || !is_bilinear(&item.scale_filter)
-                    || !item.blend.is_normal()
-                    || item.show_transition.is_some()
-                    || item.hide_transition.is_some()
-                    || !item.animations.is_empty()
-                {
-                    self.add(
-                        format!("{path}.source"),
-                        format!(
-                            "{source:?} is audio-only; give just source, id, visible and locked"
-                        ),
-                    );
+                if known.audio_only.contains(&source) {
+                    if has_visual {
+                        self.add(
+                            format!("{path}.source"),
+                            format!(
+                                "{source:?} is audio-only; give just source, id, visible and locked"
+                            ),
+                        );
+                    }
+                    continue;
                 }
-                continue;
+                if known.media.contains(&source) && !has_visual {
+                    continue;
+                }
             }
             match (&item.source, &item.scene) {
                 (Some(_), Some(_)) => self.add(
@@ -3746,7 +3953,12 @@ impl Issues {
                         ),
                     );
                 }
-                content.check(&format!("{path}.content"), self);
+                content.check_with_previous(
+                    &format!("{path}.content"),
+                    self,
+                    known.check_new_limits,
+                    prev_item.and_then(|p| p.content.as_ref()),
+                );
             }
             if item.source.is_none() && item.scene.is_none() && item.content.is_none() {
                 for (field, set) in [
@@ -3771,7 +3983,10 @@ impl Issues {
                 ),
                 (Some(rect), None) if rect.width == 0 || rect.height == 0 => self.add(
                     format!("{path}.rect"),
-                    "width and height must be at least 1",
+                    format!(
+                        "width and height must be at least 1, got {}x{}",
+                        rect.width, rect.height
+                    ),
                 ),
                 (None, Some(layout)) => {
                     layout::check(&format!("{path}.layout"), layout, false, self)
@@ -3806,7 +4021,12 @@ impl Issues {
                     "cannot be set together with `hide_transition`; remove one of them",
                 );
             }
-            self.check_style(&format!("{path}.style"), &item.style);
+            self.check_style(
+                &format!("{path}.style"),
+                &item.style,
+                known.check_new_limits,
+                prev_item.map(|p| &p.style),
+            );
             animation::check_animations(
                 &format!("{path}.animations"),
                 &item.animations,
@@ -3843,13 +4063,28 @@ impl Issues {
                     self,
                 );
             }
-            self.check_items(&format!("{path}.children"), &item.children, known, keys);
+            self.check_items(
+                &format!("{path}.children"),
+                &item.children,
+                prev_item.map_or(&[], |p| p.children.as_slice()),
+                known,
+                keys,
+            );
         }
     }
 
-    fn check_style(&mut self, path: &str, style: &Style) {
+    fn check_style(
+        &mut self,
+        path: &str,
+        style: &Style,
+        check_new_limits: bool,
+        prev: Option<&Style>,
+    ) {
         if !(0.0..=1.0).contains(&style.opacity) {
-            self.add(format!("{path}.opacity"), "must be between 0 and 1");
+            self.add(
+                format!("{path}.opacity"),
+                format!("must be between 0 and 1, got {}", style.opacity),
+            );
         }
         let mut colors = Vec::new();
         if let Some(color) = &style.background {
@@ -3881,8 +4116,28 @@ impl Issues {
         if style.radius.corners().into_iter().any(negative_or_nan) {
             self.add(format!("{path}.radius"), "must be 0 or more");
         }
-        if negative_or_nan(style.transform.scale) || style.transform.scale == 0.0 {
-            self.add(format!("{path}.transform.scale"), "must be more than 0");
+        if negative_or_nan(style.transform.scale)
+            || style.transform.scale == 0.0
+            || (style.transform.scale > 1000.0
+                && check_new_limits
+                && prev.map(|p| p.transform.scale) != Some(style.transform.scale))
+        {
+            self.add(
+                format!("{path}.transform.scale"),
+                format!(
+                    "must be more than 0 and at most 1000, got {}",
+                    style.transform.scale
+                ),
+            );
+        }
+        if !style.transform.rotate.is_finite() {
+            self.add(format!("{path}.transform.rotate"), "must be a finite angle");
+        }
+        if !style.transform.translate[0].is_finite() || !style.transform.translate[1].is_finite() {
+            self.add(
+                format!("{path}.transform.translate"),
+                "must be finite numbers",
+            );
         }
     }
 
@@ -4140,6 +4395,21 @@ iso = { enabled = false, encoder = { codec = "hevc", quality = 70 } }
     }
 
     #[test]
+    fn vod_exclusion_is_opt_in_and_round_trips() {
+        let mut settings: AudioSettings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.leave_out_of_vod);
+        let before = serde_json::to_value(settings).unwrap();
+        assert!(before.get("leave_out_of_vod").is_none());
+        settings.leave_out_of_vod = true;
+        let saved = serde_json::to_value(settings).unwrap();
+        assert_eq!(saved["leave_out_of_vod"], true);
+        assert_eq!(
+            serde_json::from_value::<AudioSettings>(saved).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
     fn audio_only_items_allow_visibility_but_not_visual_properties() {
         let found = issues(
             r#"
@@ -4161,6 +4431,59 @@ iso = { enabled = false, encoder = { codec = "hevc", quality = 70 } }
                 "scenes[0].items[2].source",
                 "scenes[0].items[3].rect"
             ]
+        );
+    }
+
+    #[test]
+    fn audio_only_sources_including_media_are_valid_without_rect_or_layout() {
+        let setup = Setup::from_toml(
+            r##"
+            version = 1
+            name = "audio-scene-items"
+            [canvas]
+            width = 1280
+            height = 720
+            fps = 30
+            [[sources]]
+            id = "bg"
+            kind = "color"
+            color = "#112233"
+            [[sources]]
+            id = "mic"
+            kind = "microphone"
+            [[sources]]
+            id = "desktop"
+            kind = "system_audio"
+            [[sources]]
+            id = "app"
+            kind = "application_audio"
+            app = "Spotify"
+            [[sources]]
+            id = "music"
+            kind = "media"
+            files = ["music.mp3"]
+            [[scenes]]
+            id = "main"
+            layout = { display = "flex", gap = 12 }
+            items = [
+                { source = "bg", layout = { width = "100%", height = "100%" } },
+                { source = "mic" },
+                { source = "desktop", visible = false },
+                { source = "app", locked = true },
+                { source = "music" },
+            ]
+            [recording]
+            folder = "/tmp/rec"
+            [recording.program]
+            encoder = { codec = "h264", quality = 70 }
+            "##,
+        )
+        .unwrap();
+        let found = setup.validate();
+        assert!(found.is_empty(), "expected valid setup, got {found:?}");
+        assert_eq!(
+            setup.scenes[0].any_sources(),
+            ["bg", "mic", "desktop", "app", "music"]
         );
     }
 
@@ -4662,5 +4985,318 @@ iso = {{ enabled = true, sources = ["screen", "window", "camera", "keyed"], enco
             .remove("encoder");
         value["sources"][0]["encoder"] = json!({ "depth": 10 });
         assert!(Setup::from_value(value).is_err());
+    }
+
+    #[test]
+    fn text_length_and_filter_bounds_are_checked_while_saved_setups_still_load() {
+        let long = "W".repeat(MAX_TEXT_CHARS + 1);
+        let base = Setup::from_toml(
+            r#"
+version = 1
+name = "t"
+canvas = { width = 1280, height = 720, fps = 30 }
+[[sources]]
+id = "title"
+kind = "text"
+text = "hi"
+[[sources]]
+id = "beep"
+kind = "tone"
+[[scenes]]
+id = "s"
+items = [
+  { id = "t", source = "title", rect = { x = 0, y = 0, width = 200, height = 60 } },
+  { id = "c", content = { kind = "text", text = "ok" }, rect = { x = 0, y = 70, width = 200, height = 60 } },
+]
+[recording]
+folder = "."
+program = { encoder = { codec = "hevc", quality = 70 } }
+"#,
+        )
+        .unwrap();
+        assert_eq!(base.validate(), Vec::new());
+
+        let mut too_long = base.clone();
+        let SourceKind::Text(t) = &mut too_long.sources[0].kind else {
+            unreachable!()
+        };
+        t.text = Some(long.clone());
+        let issues = too_long.validate();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].path, "sources.title.text");
+        assert!(
+            issues[0].message.contains(&MAX_TEXT_CHARS.to_string()),
+            "{:?}",
+            issues[0]
+        );
+        // Existing saved setups with longer text still open.
+        assert_eq!(too_long.validate_loaded(), Vec::new());
+        // Unrelated edits on an already-loaded long setup still apply.
+        let mut muted = too_long.clone();
+        muted.sources[1].audio.muted = true;
+        assert_eq!(muted.validate_apply(Some(&too_long)), Vec::new());
+        // Changing the long text to another over-limit string is refused.
+        let mut edited = too_long.clone();
+        let SourceKind::Text(t) = &mut edited.sources[0].kind else {
+            unreachable!()
+        };
+        t.text = Some(format!("{long}!"));
+        assert_eq!(
+            edited
+                .validate_apply(Some(&too_long))
+                .into_iter()
+                .map(|i| i.path)
+                .collect::<Vec<_>>(),
+            ["sources.title.text"]
+        );
+
+        // Content text, wrap_width, padding, shadow, filters, and scale are bounded.
+        let mut bad = base.clone();
+        let SourceKind::Text(t) = &mut bad.sources[0].kind else {
+            unreachable!()
+        };
+        t.wrap_width = Some(MAX_PICTURE_DIMENSION + 1);
+        t.padding = 5000;
+        t.shadow = Some(TextShadow {
+            x: 5000.0,
+            y: f32::INFINITY,
+            color: Color("#000".into()),
+        });
+        bad.sources[0].filters = vec![
+            Filter {
+                id: Some("pad".into()),
+                enabled: true,
+                kind: FilterKind::CropPad(CropPad {
+                    left: -50_000,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                    area: None,
+                }),
+                unknown: Default::default(),
+            },
+            Filter {
+                id: Some("scale".into()),
+                enabled: true,
+                kind: FilterKind::Scaling(Scaling {
+                    width: Some(16_384),
+                    height: Some(1080),
+                    aspect: None,
+                    scale_filter: ScaleFilter::Bicubic,
+                    undistort: false,
+                }),
+                unknown: Default::default(),
+            },
+            Filter {
+                id: Some("scroll".into()),
+                enabled: true,
+                kind: FilterKind::Scroll(Scroll {
+                    horizontal_speed: 0.0,
+                    vertical_speed: 0.0,
+                    width: Some(16_384),
+                    height: None,
+                    repeat: true,
+                }),
+                unknown: Default::default(),
+            },
+        ];
+        bad.scenes[0].items[0].style.transform.scale = f32::INFINITY;
+        if let Some(content) = &mut bad.scenes[0].items[1].content
+            && let ContentKind::Text(ct) = &mut content.kind
+        {
+            ct.text = Some(long);
+        }
+        let paths: Vec<String> = bad.validate().into_iter().map(|i| i.path).collect();
+        for expected in [
+            "sources.title.wrap_width",
+            "sources.title.padding",
+            "sources.title.shadow.x",
+            "sources.title.shadow.y",
+            "sources.title.filters[0].left",
+            "sources.title.filters[1].width",
+            "sources.title.filters[2].width",
+            "scenes[0].items[0].style.transform.scale",
+            "scenes[0].items[1].content.text",
+        ] {
+            assert!(
+                paths.contains(&expected.to_string()),
+                "missing {expected} in {paths:?}"
+            );
+        }
+
+        // Every finite value 0.0.11 could save still loads cleanly via `validate_loaded()`
+        // and allows unrelated edits via `validate_apply(Some(&legacy))`, while changing
+        // any grandfathered field to another over-limit value is refused.
+        let mut legacy = base.clone();
+        if let SourceKind::Text(t) = &mut legacy.sources[0].kind {
+            t.text = Some("X".repeat(MAX_TEXT_CHARS + 50));
+            t.wrap_width = Some(12_000);
+            t.padding = 4_000;
+            t.shadow = Some(TextShadow {
+                x: 1_500.0,
+                y: -1_500.0,
+                color: Color("#000".into()),
+            });
+        }
+        legacy.sources[0].filters = vec![
+            Filter {
+                id: Some("pad".into()),
+                enabled: true,
+                kind: FilterKind::CropPad(CropPad {
+                    left: -12_000,
+                    top: 9_000,
+                    right: 0,
+                    bottom: 0,
+                    area: None,
+                }),
+                unknown: Default::default(),
+            },
+            Filter {
+                id: Some("area".into()),
+                enabled: true,
+                kind: FilterKind::CropPad(CropPad {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                    area: Some(CropArea {
+                        x: -9_000,
+                        y: 9_000,
+                        width: 12_000,
+                        height: 10_000,
+                    }),
+                }),
+                unknown: Default::default(),
+            },
+            Filter {
+                id: Some("scale".into()),
+                enabled: true,
+                kind: FilterKind::Scaling(Scaling {
+                    width: Some(16_384),
+                    height: Some(10_000),
+                    aspect: None,
+                    scale_filter: ScaleFilter::Bicubic,
+                    undistort: false,
+                }),
+                unknown: Default::default(),
+            },
+            Filter {
+                id: Some("aspect".into()),
+                enabled: true,
+                kind: FilterKind::Scaling(Scaling {
+                    width: None,
+                    height: None,
+                    aspect: Some("200:1".into()),
+                    scale_filter: ScaleFilter::Bicubic,
+                    undistort: false,
+                }),
+                unknown: Default::default(),
+            },
+            Filter {
+                id: Some("scroll".into()),
+                enabled: true,
+                kind: FilterKind::Scroll(Scroll {
+                    horizontal_speed: 0.0,
+                    vertical_speed: 0.0,
+                    width: Some(16_384),
+                    height: Some(9_000),
+                    repeat: true,
+                }),
+                unknown: Default::default(),
+            },
+        ];
+        legacy.scenes[0].items[0].style.transform.scale = 2_500.0;
+        if let Some(content) = &mut legacy.scenes[0].items[1].content
+            && let ContentKind::Text(ct) = &mut content.kind
+        {
+            ct.text = Some("Y".repeat(MAX_TEXT_CHARS + 10));
+            ct.padding = 3_000;
+            ct.wrap_width = Some(10_000);
+            ct.shadow = Some(TextShadow {
+                x: 2_000.0,
+                y: 0.0,
+                color: Color("#000".into()),
+            });
+        }
+
+        // Strict `validate()` rejects every one of them; `validate_loaded()` accepts all!
+        assert!(!legacy.validate().is_empty());
+        assert_eq!(legacy.validate_loaded(), Vec::new());
+
+        // `legacy_limit_warnings()` surfaces warnings for each clamped field.
+        let warn_paths: Vec<String> = legacy
+            .legacy_limit_warnings()
+            .into_iter()
+            .map(|i| i.path)
+            .collect();
+        for expected in [
+            "sources.title.text",
+            "sources.title.wrap_width",
+            "sources.title.padding",
+            "sources.title.shadow.x",
+            "sources.title.shadow.y",
+            "sources.title.filters[0].left",
+            "sources.title.filters[1].area.width",
+            "sources.title.filters[2].width",
+            "sources.title.filters[3].aspect",
+            "sources.title.filters[4].width",
+            "scenes[0].items[0].style.transform.scale",
+            "scenes[0].items[1].content.text",
+            "scenes[0].items[1].content.padding",
+            "scenes[0].items[1].content.wrap_width",
+            "scenes[0].items[1].content.shadow.x",
+        ] {
+            assert!(
+                warn_paths.contains(&expected.to_string()),
+                "missing legacy warning for {expected}: {warn_paths:?}"
+            );
+        }
+
+        // Unrelated edit on the loaded 0.0.11 setup succeeds!
+        let mut unrelated = legacy.clone();
+        unrelated.sources[1].audio.muted = true;
+        assert_eq!(unrelated.validate_apply(Some(&legacy)), Vec::new());
+
+        // Editing any grandfathered field to another out-of-range value is refused.
+        let mut changed_scale = legacy.clone();
+        if let FilterKind::Scaling(s) = &mut changed_scale.sources[0].filters[2].kind {
+            s.width = Some(12_000);
+        }
+        assert_eq!(
+            changed_scale
+                .validate_apply(Some(&legacy))
+                .into_iter()
+                .map(|i| i.path)
+                .collect::<Vec<_>>(),
+            ["sources.title.filters[2].width"]
+        );
+
+        let mut changed_item_scale = legacy.clone();
+        changed_item_scale.scenes[0].items[0].style.transform.scale = 3_000.0;
+        assert_eq!(
+            changed_item_scale
+                .validate_apply(Some(&legacy))
+                .into_iter()
+                .map(|i| i.path)
+                .collect::<Vec<_>>(),
+            ["scenes[0].items[0].style.transform.scale"]
+        );
+
+        // Values invalid even in 0.0.11 (e.g. scaling width > 16384 or wrap_width == 0)
+        // are still rejected on load.
+        let mut invalid_0011 = base.clone();
+        invalid_0011.sources[0].filters.push(Filter {
+            id: Some("too-big".into()),
+            enabled: true,
+            kind: FilterKind::Scaling(Scaling {
+                width: Some(20_000),
+                height: Some(1080),
+                aspect: None,
+                scale_filter: ScaleFilter::Bicubic,
+                undistort: false,
+            }),
+            unknown: Default::default(),
+        });
+        assert!(!invalid_0011.validate_loaded().is_empty());
     }
 }

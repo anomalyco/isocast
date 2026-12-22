@@ -20,7 +20,7 @@ use base64::Engine as _;
 use block2::RcBlock;
 use isocast_engine::{
     AudioSink, BrowserAudioStamper as Stamper, BrowserAudioTiming, BrowserControl, BrowserPage,
-    CaptureFormat, FramePool as _, PageLocation, SAMPLE_RATE, Time, VideoSink,
+    CaptureFormat, FramePool as _, OwnPage, PageLocation, SAMPLE_RATE, Time, VideoSink,
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -106,6 +106,8 @@ fn audio_script_source() -> &'static str {
 
 /// The message handler `audio.js` posts to.
 const AUDIO_HANDLER: &str = "isocastAudio";
+/// The message handler Isocast's own pages post to ([`OwnPage`]).
+const PAGE_HANDLER: &str = "isocastPage";
 
 const AUDIO_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
 const FRAME_BYTES: usize = 2 * size_of::<f32>();
@@ -193,6 +195,14 @@ struct Page {
     generation: Rc<Cell<u64>>,
     closed: Arc<AtomicBool>,
     pacer: Arc<PacerGate>,
+}
+
+/// When one of Isocast's own pages needs pictures taken: it says when what it
+/// draws changes, and a picture is taken after the last change.
+struct Painting {
+    until: Cell<Time>,
+    /// Changed since a picture was last begun.
+    changed: Cell<bool>,
 }
 
 impl Page {
@@ -315,6 +325,7 @@ pub fn capture_browser(
         PageLocation::File(path) => Location::File(path.to_string_lossy().into_owned()),
     };
     let css = page.css.to_string();
+    let own = page.own.clone();
     let sink = Arc::new(sink);
     let closed = Arc::new(AtomicBool::new(false));
     let pacer = Arc::new(PacerGate::new());
@@ -335,6 +346,7 @@ pub fn capture_browser(
             pool,
             sink,
             audio,
+            own,
             page_closed,
             page_pacer,
         )?;
@@ -469,6 +481,7 @@ fn open_page(
     pool: FramePool,
     sink: Arc<VideoSink<PixelBuffer>>,
     audio: Option<AudioSink>,
+    own: Option<OwnPage>,
     closed: Arc<AtomicBool>,
     pacer: Arc<PacerGate>,
 ) -> Result<Page> {
@@ -503,6 +516,20 @@ fn open_page(
     } else {
         None
     };
+    let painting = own.map(|own| {
+        let painting = Rc::new(Painting {
+            until: Cell::new(host_time()),
+            changed: Cell::new(true),
+        });
+        let handler = PageMessages::new(mtm, own, painting.clone(), pacer.clone());
+        unsafe {
+            config.userContentController().addScriptMessageHandler_name(
+                ProtocolObject::from_ref(&*handler),
+                &NSString::from_str(PAGE_HANDLER),
+            );
+        }
+        painting
+    });
     // The custom CSS, added once the document is there.
     if !css.trim().is_empty() {
         let quoted = serde_json_string(css);
@@ -588,6 +615,7 @@ fn open_page(
         busy: Cell::new(false),
         reported: Cell::new(false),
         last_frame: Cell::new(None),
+        painting,
         pool: RefCell::new(pool),
         sink,
     });
@@ -621,6 +649,8 @@ struct Snapshotter {
     busy: Cell<bool>,
     reported: Cell<bool>,
     last_frame: Cell<Option<Time>>,
+    /// For Isocast's own pages; others may change at any time.
+    painting: Option<Rc<Painting>>,
     pool: RefCell<FramePool>,
     sink: Arc<VideoSink<PixelBuffer>>,
 }
@@ -661,6 +691,14 @@ impl Snapshotter {
             return;
         }
         if unsafe { self.web.isLoading() } {
+            return;
+        }
+        if let Some(painting) = &self.painting
+            && !painting.changed.replace(false)
+            && host_time() > painting.until.get()
+        {
+            // Nothing to draw until the page says so.
+            self.pacer.park();
             return;
         }
         self.busy.set(true);
@@ -871,6 +909,65 @@ impl PageAudio {
         if let Some((until, gap)) = pending {
             (self.ivars().sink.report_gap)(until, gap);
         }
+    }
+}
+
+struct PageMessagesIvars {
+    own: OwnPage,
+    painting: Rc<Painting>,
+    pacer: Arc<PacerGate>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and PageMessages
+    // doesn't implement Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "IsocastPageMessages"]
+    #[ivars = PageMessagesIvars]
+    struct PageMessages;
+
+    unsafe impl NSObjectProtocol for PageMessages {}
+
+    unsafe impl WKScriptMessageHandler for PageMessages {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn did_receive(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
+            let Ok(text) = unsafe { message.body() }.downcast::<NSString>() else {
+                return;
+            };
+            if text.length() > OwnPage::MESSAGE {
+                return;
+            }
+            let text = text.to_string();
+            let ivars = self.ivars();
+            if let Some(paint) = OwnPage::paint(&text) {
+                let until = host_time() + paint;
+                ivars
+                    .painting
+                    .until
+                    .set(ivars.painting.until.get().max(until));
+                ivars.painting.changed.set(true);
+                ivars.pacer.unpark();
+            } else {
+                (ivars.own.0)(&text);
+            }
+        }
+    }
+);
+
+impl PageMessages {
+    fn new(
+        mtm: MainThreadMarker,
+        own: OwnPage,
+        painting: Rc<Painting>,
+        pacer: Arc<PacerGate>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PageMessagesIvars {
+            own,
+            painting,
+            pacer,
+        });
+        unsafe { msg_send![super(this), init] }
     }
 }
 

@@ -61,6 +61,39 @@ fails with "No route to host"; the error says where to turn it on (System Settin
 Network). Isocast can't read that setting, so `isocast permissions` doesn't
 list it (#57).
 
+## Leaving music out of Twitch VODs
+
+In the app, right-click a source in the Audio Mixer and turn on **Leave
+out of Twitch VOD** (it's there once a Twitch destination is set up). In a
+setup it's `audio.leave_out_of_vod = true` on each audio source to exclude;
+from the CLI, `isocast audio music --leave-out-of-vod` for a source named
+`music` (MCP: `set_audio` with `leave_out_of_vod: true`). The default is
+false.
+Keep music on its own source: any music also captured by a mic or desktop
+source stays in that source's mix.
+
+Start the Twitch stream with at least one exclusion, even if that source
+is muted or off air. This reserves a second stereo AAC track on the same
+RTMP(S) connection. Each track uses `audio_bitrate_kbps` (320 kb/s total
+at the default). After startup, `isocast audio music --leave-out-of-vod false`
+puts music back in the archive mix. Re-enable the flag to exclude it again.
+The second track stays open until stop. If the first exclusion is added
+after a single-track start, the change takes effect at the next stream
+start. Reconnecting preserves the original track layout.
+
+The live mix, local recordings, replay and other services keep their
+normal audio. The archive mix follows the same canvas, filters and levels.
+An excluded source can still duck another source through its sidechain.
+
+While you're live, the app's status bar and Streaming details show any
+warning. Check `isocast stream status --json` for each destination. `vod_track: true`
+means Isocast is sending track 1 alongside the usual live track 0. Twitch
+doesn't confirm archive selection over RTMP. Check a short saved broadcast
+with cleared audio before relying on the separation. `vod_warning` and
+`warning` events flag missing support, unconfirmed negotiation, encoder
+or send failures, and exclusions waiting for restart. A non-Twitch
+destination with exclusions reports that it gets the full live mix.
+
 ## Several destinations at once
 
 The `[stream]` section is the main destination (id `main`). More go in
@@ -207,6 +240,61 @@ multiview `canvases: [ID, …]` (`--canvases shorts,square`; at most half
 its scene tiles). The virtual camera shows a canvas's program with
 `virtual_camera.target = "canvas"` and `canvas = "shorts"`.
 
+## A stream setup in one call
+
+`isocast template apply stream-starter` makes a scene collection ready to
+stream with, from this machine's devices: Starting soon, Live (screen with
+camera), Camera, Be right back and Ending.
+
+```sh
+isocast template apply stream-starter \
+  --handle @you --title "Building a compiler" --chat you \
+  --music ~/Music/waiting.m4a --countdown 5 --accent "#6cc5ff"
+isocast collection switch stream
+```
+
+Every option can be left out. `--dry-run` changes nothing and prints what it
+would make (with `--json`, the whole setup). `isocast template list` describes
+the options; the methods are `template_list` and `template_apply`.
+
+- The collection in use isn't touched. The new one is switched to only with
+  `--switch`, or when none is in use yet. `--merge` adds the scenes to the
+  current collection instead: nothing there changes, devices it already
+  captures are used as they are, and ids that were taken get a number, listed
+  in the result.
+- A camera or screen that isn't there or isn't allowed becomes a plain
+  placeholder; other missing devices are left out. The result lists both under
+  `missing`.
+- Scenes are laid out for the canvas's own size, and again for the vertical
+  and other canvases there are. Upright layouts keep clear of where phone apps
+  draw their own buttons.
+- The microphone and desktop audio are heard only in Live and Camera
+  (`audio.follow_scene`), so a break never broadcasts the room.
+- The countdown starts each time Starting soon goes on air.
+
+## Twitch chat
+
+A `chat` source shows a channel's chat over a transparent background:
+
+```toml
+[[sources]]
+id = "chat"
+kind = "chat"
+channel = "you"       # as in twitch.tv/you
+width = 480
+height = 720
+text_size = 28
+```
+
+It is read anonymously: no login or key, and nothing can be sent. A message
+moderators delete, the messages of someone they time out or ban, and a cleared
+chat disappear at once. It reconnects by itself; messages from before a gap
+are removed, because deletions during it were missed. Nothing is kept on disk.
+
+A channel that doesn't exist is the source's `error` in `isocast status`; a
+connection that is down is its `warning`. Emotes show as still pictures, so a
+quiet chat costs nothing to draw. How it is drawn is in
+[browser-sources.md](browser-sources.md#isocasts-own-pages-chat).
 ## Service presets
 
 Each preset fills in the service's documented ingest server, RTMPS where

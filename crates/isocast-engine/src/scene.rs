@@ -100,13 +100,14 @@ pub(crate) fn clips(item: &SceneItem) -> bool {
         .is_some_and(|layout| layout.overflow == Some(Overflow::Hidden))
 }
 
-/// A texture to draw a canvas on and then draw from.
+/// A texture to draw a canvas on and then draw from, checked against the
+/// GPU's real texture limit.
 pub(crate) fn canvas_texture(
     gpu: &Gpu,
     format: wgpu::TextureFormat,
     (width, height): (u32, u32),
-) -> wgpu::Texture {
-    gpu.device.create_texture(&wgpu::TextureDescriptor {
+) -> anyhow::Result<wgpu::Texture> {
+    gpu.create_texture_checked(&wgpu::TextureDescriptor {
         label: Some("canvas"),
         size: wgpu::Extent3d {
             width,

@@ -486,17 +486,17 @@ enum Decoded {
 }
 
 impl Decoded {
-    fn upload(&self, gpu: &Gpu) -> Asset {
-        match self {
+    fn upload(&self, gpu: &Gpu) -> Result<Asset> {
+        Ok(match self {
             Self::Image(image) => {
-                Asset::Image(upload_image(gpu, image.width, image.height, &image.rgba))
+                Asset::Image(upload_image(gpu, image.width, image.height, &image.rgba)?)
             }
             Self::Table { size, domain, rgba } => Asset::Table {
-                texture: upload_table(gpu, *size, rgba),
+                texture: upload_table(gpu, *size, rgba)?,
                 size: *size,
                 domain: *domain,
             },
-        }
+        })
     }
 }
 
@@ -666,13 +666,13 @@ impl Filters {
             started: HashMap::new(),
             assets: HashMap::new(),
             scene_assets: None,
-            blank_image: upload_image(gpu, 1, 1, &[255; 4]),
-            blank_table: upload_table(gpu, 1, &[255; 4]),
+            blank_image: upload_image(gpu, 1, 1, &[255; 4]).expect("1x1 blank image"),
+            blank_table: upload_table(gpu, 1, &[255; 4]).expect("1x1x1 blank table"),
             delays: over_time.then(HashMap::new),
             masks_on: false,
             masks: HashMap::new(),
             mask_generation: 0,
-            blank_mask: upload_image(gpu, 1, 1, &[0; 4]),
+            blank_mask: upload_image(gpu, 1, 1, &[0; 4]).expect("1x1 blank mask"),
             epoch: Time::from_nanos(0),
             shaders: ShaderCache::new(gpu, format),
             shader_frames: HashMap::new(),
@@ -735,8 +735,19 @@ impl Filters {
                 &self.masks[&key]
             }
             _ => {
+                let texture = match canvas_texture(gpu, self.format, size) {
+                    Ok(texture) => texture,
+                    Err(err) => {
+                        isocast_diagnostics::diagnostic!(
+                            "warn";
+                            "isocastd: mask texture {}×{} skipped: {err:#}",
+                            size.0,
+                            size.1
+                        );
+                        return;
+                    }
+                };
                 self.mask_generation += 1;
-                let texture = canvas_texture(gpu, self.format, size);
                 self.masks.insert(
                     key.clone(),
                     MaskPicture {
@@ -824,10 +835,16 @@ impl Filters {
             .entry(file.clone())
             .or_insert_with(|| {
                 if let Some(decoded) = self.scene_assets.as_ref().and_then(|assets| assets.0.get(file)) {
-                    return decoded.as_ref().map(|asset| asset.upload(gpu));
+                    return decoded.as_ref().and_then(|asset| match asset.upload(gpu) {
+                        Ok(uploaded) => Some(uploaded),
+                        Err(err) => {
+                            isocast_diagnostics::diagnostic!("warn"; "isocastd: a filter asset is skipped: {err:#}");
+                            None
+                        }
+                    });
                 }
-                match load_asset(file) {
-                    Ok(asset) => Some(asset.upload(gpu)),
+                match load_asset(file).and_then(|asset| asset.upload(gpu)) {
+                    Ok(asset) => Some(asset),
                     Err(err) => {
                         isocast_diagnostics::diagnostic!("warn"; "isocastd: a filter is skipped: {err:#}");
                         None
@@ -999,11 +1016,23 @@ impl Filters {
                 .zip(&sizes)
                 .all(|(canvas, &size)| (canvas.width(), canvas.height()) == size);
         if !fits {
-            chain.canvases = sizes
+            let made: Result<Vec<wgpu::Texture>> = sizes
                 .iter()
                 .map(|&size| canvas_texture(gpu, format, size))
                 .collect();
-            chain.bound.clear();
+            match made {
+                Ok(canvases) => {
+                    chain.canvases = canvases;
+                    chain.bound.clear();
+                }
+                Err(err) => {
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "isocastd: filter chain on {id:?} skipped: {err:#}"
+                    );
+                    return None;
+                }
+            }
         }
         let canvases = chain.canvases.clone();
         draw(encoder, &canvases[0]);
@@ -1026,7 +1055,21 @@ impl Filters {
                     let existing = self.shader_feedback.get(&key);
                     let fits = existing.is_some_and(|tex| (tex.width(), tex.height()) == pass.size);
                     if !fits {
-                        let fb = canvas_texture(gpu, format, pass.size);
+                        let Ok(fb) = canvas_texture(gpu, format, pass.size) else {
+                            self.shader_feedback.remove(&key);
+                            self.shaders.encode_filter(
+                                gpu,
+                                encoder,
+                                &shader.compiled,
+                                &canvases[i],
+                                &self.blank_mask,
+                                &canvases[i + 1],
+                                globals,
+                                &shader.params,
+                            );
+                            *self.shader_frames.entry(key).or_insert(0) = frame_idx.wrapping_add(1);
+                            continue;
+                        };
                         encoder.copy_texture_to_texture(
                             canvases[i].as_image_copy(),
                             fb.as_image_copy(),
@@ -1117,7 +1160,21 @@ impl Filters {
         if held.held.back().is_none_or(|(time, _)| *time < at) {
             let copy = match held.spare.pop() {
                 Some(texture) if fits(&texture) => texture,
-                _ => canvas_texture(gpu, format, size),
+                _ => match canvas_texture(gpu, format, size) {
+                    Ok(texture) => texture,
+                    Err(err) => {
+                        isocast_diagnostics::diagnostic!(
+                            "warn";
+                            "isocastd: render_delay frame copy skipped: {err:#}"
+                        );
+                        encoder.copy_texture_to_texture(
+                            from.as_image_copy(),
+                            to.as_image_copy(),
+                            to.size(),
+                        );
+                        return;
+                    }
+                },
             };
             encoder.copy_texture_to_texture(
                 from.as_image_copy(),
@@ -1469,8 +1526,12 @@ fn load_asset(file: &File) -> Result<Decoded> {
 }
 
 fn first_picture(path: &std::path::Path) -> Result<Picture> {
-    let frames = picture::load(path, None)?;
-    let (picture, _) = frames
+    let loaded = picture::load(path, None)?;
+    if let Some(warning) = loaded.warning {
+        isocast_diagnostics::diagnostic!("warn"; "isocastd: filter {warning}");
+    }
+    let (picture, _) = loaded
+        .frames
         .into_iter()
         .next()
         .context("the image has no frames")?;
@@ -1519,7 +1580,7 @@ fn parse_cube(text: &str) -> Result<(u32, [[f32; 3]; 2], Vec<u8>)> {
 fn png_table(picture: &Picture) -> Result<(u32, Vec<u8>)> {
     let (w, h) = (picture.width, picture.height);
     let size = (f64::from(w) * f64::from(h)).cbrt().round() as u32;
-    if size < 2 || size.pow(3) != w * h || w % size != 0 || h % size != 0 {
+    if !(2..=256).contains(&size) || size.pow(3) != w * h || w % size != 0 || h % size != 0 {
         bail!("{w}×{h} holds no cube of colours");
     }
     let across = w / size;
@@ -1542,11 +1603,16 @@ fn png_table(picture: &Picture) -> Result<(u32, Vec<u8>)> {
     Ok((size, rgba))
 }
 
-pub(crate) fn upload_image(gpu: &Gpu, width: u32, height: u32, rgba: &[u8]) -> wgpu::Texture {
+pub(crate) fn upload_image(
+    gpu: &Gpu,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<wgpu::Texture> {
     upload(gpu, (width, height, 1), wgpu::TextureDimension::D2, rgba)
 }
 
-fn upload_table(gpu: &Gpu, size: u32, rgba: &[u8]) -> wgpu::Texture {
+fn upload_table(gpu: &Gpu, size: u32, rgba: &[u8]) -> Result<wgpu::Texture> {
     upload(gpu, (size, size, size), wgpu::TextureDimension::D3, rgba)
 }
 
@@ -1555,9 +1621,8 @@ fn upload(
     (width, height, depth): (u32, u32, u32),
     dimension: wgpu::TextureDimension,
     rgba: &[u8],
-) -> wgpu::Texture {
-    gpu.device.create_texture_with_data(
-        &gpu.queue,
+) -> Result<wgpu::Texture> {
+    gpu.create_texture_with_data_checked(
         &wgpu::TextureDescriptor {
             label: Some("filter file"),
             size: wgpu::Extent3d {
@@ -1578,12 +1643,13 @@ fn upload(
 }
 
 fn crop_pad(settings: &CropPad, (width, height): (u32, u32)) -> Pass {
-    let (width, height) = (width as i32, height as i32);
+    let max = i64::from(isocast_protocol::MAX_PICTURE_DIMENSION);
+    let (width, height) = (i64::from(width), i64::from(height));
     let (x, y, w, h) = match settings.area {
         Some(area) => {
-            let reach = |size: u32, edge: i32, whole: i32| match size {
-                0 => whole - edge,
-                size => size as i32,
+            let reach = |size: u32, edge: i32, whole: i64| match size {
+                0 => whole - i64::from(edge),
+                size => i64::from(size),
             };
             (
                 area.x,
@@ -1595,11 +1661,11 @@ fn crop_pad(settings: &CropPad, (width, height): (u32, u32)) -> Pass {
         None => (
             settings.left,
             settings.top,
-            width - settings.left - settings.right,
-            height - settings.top - settings.bottom,
+            width - i64::from(settings.left) - i64::from(settings.right),
+            height - i64::from(settings.top) - i64::from(settings.bottom),
         ),
     };
-    let size = (w.max(1) as u32, h.max(1) as u32);
+    let size = (w.clamp(1, max) as u32, h.clamp(1, max) as u32);
     let mut params = [[0.0; 4]; PARAMS];
     params[0] = [size.0 as f32, size.1 as f32, x as f32, y as f32];
     Pass {
@@ -1615,9 +1681,13 @@ fn crop_pad(settings: &CropPad, (width, height): (u32, u32)) -> Pass {
 }
 
 fn scaling(settings: &Scaling, (width, height): (u32, u32)) -> Option<Pass> {
+    let max = isocast_protocol::MAX_PICTURE_DIMENSION;
     let size = match (settings.width, settings.height, settings.ratio()) {
-        (Some(w), Some(h), _) => (w, h),
-        (_, _, Some(ratio)) => (((height as f64 * ratio).round() as u32).max(1), height),
+        (Some(w), Some(h), _) => (w.clamp(1, max), h.clamp(1, max)),
+        (_, _, Some(ratio)) => {
+            let w = ((height as f64 * ratio).round().clamp(1.0, f64::from(max))) as u32;
+            (w, height.clamp(1, max))
+        }
         _ => return None,
     };
     if size == (width, height) {
@@ -1647,9 +1717,10 @@ fn scaling(settings: &Scaling, (width, height): (u32, u32)) -> Option<Pass> {
 }
 
 fn scroll(settings: &Scroll, (width, height): (u32, u32), seconds: f64) -> Pass {
+    let max = isocast_protocol::MAX_PICTURE_DIMENSION;
     let size = (
-        settings.width.unwrap_or(width),
-        settings.height.unwrap_or(height),
+        settings.width.unwrap_or(width).clamp(1, max),
+        settings.height.unwrap_or(height).clamp(1, max),
     );
     // Moving right shows what was to the left; moving up, what was below.
     let mut x = -f64::from(settings.horizontal_speed) * seconds / f64::from(width);
@@ -1745,6 +1816,48 @@ fn hue_rotation(degrees: f32) -> [[f32; 4]; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extreme_crop_pad_scaling_and_scroll_stay_within_picture_limit() {
+        let max = isocast_protocol::MAX_PICTURE_DIMENSION;
+        let pad = crop_pad(
+            &CropPad {
+                left: i32::MIN,
+                top: -50_000,
+                right: i32::MIN,
+                bottom: -50_000,
+                area: None,
+            },
+            (1920, 1080),
+        );
+        assert_eq!(pad.size, (max, max));
+
+        let wide_scale = scaling(
+            &Scaling {
+                width: None,
+                height: None,
+                aspect: Some("1000:1".into()),
+                scale_filter: isocast_protocol::ScaleFilter::Bicubic,
+                undistort: false,
+            },
+            (1920, 1080),
+        )
+        .unwrap();
+        assert_eq!(wide_scale.size, (max, 1080));
+
+        let big_scroll = scroll(
+            &Scroll {
+                horizontal_speed: 10.0,
+                vertical_speed: 0.0,
+                width: Some(50_000),
+                height: Some(50_000),
+                repeat: true,
+            },
+            (1920, 1080),
+            1.0,
+        );
+        assert_eq!(big_scroll.size, (max, max));
+    }
 
     fn turn(degrees: f32, rgb: [f32; 3]) -> [f32; 3] {
         hue_rotation(degrees).map(|row| row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2])

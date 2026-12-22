@@ -10,6 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Color, Issues};
 
+/// Largest picture width or height a source or filter may make, in pixels.
+pub const MAX_PICTURE_DIMENSION: u32 = 8192;
+
+/// Longest literal text accepted at apply time, in Unicode scalar values.
+/// Existing saved setups with longer text still open and are truncated for drawing.
+pub const MAX_TEXT_CHARS: usize = 16_384;
+
 /// What every source kind's settings provide.
 pub(crate) trait Kind {
     /// It makes pictures.
@@ -107,6 +114,14 @@ pub struct CameraSource {
     /// An id from `isocast devices`, a name, or part of a name (the
     /// shortest name containing it wins).
     pub device: String,
+    /// Remembered display name of the camera, used as a fallback if its USB
+    /// port or cable changes and gives it a new id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// Remembered model id of the camera, paired with `device_name` when
+    /// falling back after a port change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +156,14 @@ pub struct MicrophoneSource {
     /// "default", or an id, name or part of a name from `isocast devices`.
     #[serde(default = "default")]
     pub device: String,
+    /// Remembered display name of the microphone, used as a fallback if its
+    /// USB port or cable changes and gives it a new id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// Remembered model id of the microphone, paired with `device_name`
+    /// when falling back after a port change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_model: Option<String>,
     /// Which of the device's input channels to record, numbered from 1 as
     /// `isocast devices` lists them: one (`[1]`, a mic on input 1) is
     /// recorded as centred mono at full level; two (`[1, 2]`, `[3, 4]`) as
@@ -156,6 +179,8 @@ impl MicrophoneSource {
     pub fn new(device: impl Into<String>) -> Self {
         Self {
             device: device.into(),
+            device_name: None,
+            device_model: None,
             channels: None,
         }
     }
@@ -225,6 +250,23 @@ impl Kind for SystemAudioSource {
     }
 }
 
+/// Which real device kind a template/init placeholder colour source stands in for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceholderFor {
+    Screen,
+    Camera,
+}
+
+impl PlaceholderFor {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Screen => "screen",
+            Self::Camera => "camera",
+        }
+    }
+}
+
 /// A solid colour (OBS's Color Source).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ColorSource {
@@ -235,6 +277,11 @@ pub struct ColorSource {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// Set by templates or `init_setup` when this colour stands in for a missing
+    /// screen or camera. Survives save, undo, and rename, and clears
+    /// automatically when the source is given a real kind (`display` or `camera`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_for: Option<PlaceholderFor>,
 }
 
 impl Kind for ColorSource {
@@ -312,7 +359,10 @@ impl Kind for SlideshowSource {
             issues.add(format!("{path}.files"), "give at least one image file");
         }
         if self.slide_ms < 100 {
-            issues.add(format!("{path}.slide_ms"), "must be at least 100");
+            issues.add(
+                format!("{path}.slide_ms"),
+                format!("must be at least 100, got {}", self.slide_ms),
+            );
         }
         if !matches!(
             self.transition.kind,
@@ -338,8 +388,8 @@ impl Kind for SlideshowSource {
     }
 }
 
-/// Text (OBS's Text source), from `text`, a file or a data key, in a font,
-/// with an optional outline, shadow and background.
+/// Text (OBS's Text source), from `text`, a file, a data key or a countdown,
+/// in a font, with an optional outline, shadow and background.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TextSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,6 +404,11 @@ pub struct TextSource {
     /// the key isn't set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<String>,
+    /// Or a countdown from this many seconds, as `M:SS`. It starts each
+    /// time the program shows it, and shows nothing once it has run out.
+    /// Only a text source counts down, not an item's `content`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub countdown_seconds: Option<u32>,
     /// A font family installed on this Mac, like "Helvetica Neue" or
     /// "Menlo".
     #[cfg_attr(
@@ -428,17 +483,46 @@ pub enum TextAlign {
     Right,
 }
 
-impl Kind for TextSource {
-    const VIDEO: bool = true;
-
-    fn check(&self, path: &str, issues: &mut Issues) {
+impl TextSource {
+    /// Check settings, enforcing limits tightened after 0.0.11 only when
+    /// `check_new_limits` is true and the value is not unchanged from `prev`.
+    pub(crate) fn check_with_previous(
+        &self,
+        path: &str,
+        issues: &mut Issues,
+        check_new_limits: bool,
+        prev: Option<&Self>,
+    ) {
         let given = [
             self.text.is_some(),
             self.file.is_some(),
             self.data.is_some(),
+            self.countdown_seconds.is_some(),
         ];
         if given.into_iter().filter(|given| *given).count() != 1 {
-            issues.add(path, "give one of text, file or data");
+            issues.add(path, "give one of text, file, data or countdown_seconds");
+        }
+        if check_new_limits
+            && let Some(text) = &self.text
+            && prev.and_then(|p| p.text.as_deref()) != Some(text.as_str())
+        {
+            let chars = text.chars().count();
+            if chars > MAX_TEXT_CHARS {
+                issues.add(
+                    format!("{path}.text"),
+                    format!(
+                        "{chars} characters exceeds the limit of {MAX_TEXT_CHARS}; shorten the text or read it from a file or data key"
+                    ),
+                );
+            }
+        }
+        if let Some(seconds) = self.countdown_seconds
+            && !(1..=86_400).contains(&seconds)
+        {
+            issues.add(
+                format!("{path}.countdown_seconds"),
+                "must be from 1 to 86400 (a day)",
+            );
         }
         if let Some(problem) = self.data.as_deref().and_then(crate::data::key_problem) {
             issues.add(format!("{path}.data"), problem);
@@ -477,10 +561,114 @@ impl Kind for TextSource {
                 "must be from 0 to 100 pixels",
             );
         }
-        if self.wrap_width == Some(0) {
-            issues.add(format!("{path}.wrap_width"), "must be at least 1");
+        if let Some(shadow) = &self.shadow {
+            for (field, value, prev_val) in [
+                (
+                    "shadow.x",
+                    shadow.x,
+                    prev.and_then(|p| p.shadow.as_ref()).map(|s| s.x),
+                ),
+                (
+                    "shadow.y",
+                    shadow.y,
+                    prev.and_then(|p| p.shadow.as_ref()).map(|s| s.y),
+                ),
+            ] {
+                if !value.is_finite() {
+                    issues.add(
+                        format!("{path}.{field}"),
+                        "must be from -1000 to 1000 pixels",
+                    );
+                } else if !(-1000.0..=1000.0).contains(&value)
+                    && check_new_limits
+                    && prev_val != Some(value)
+                {
+                    issues.add(
+                        format!("{path}.{field}"),
+                        format!("must be from -1000 to 1000 pixels, got {value}"),
+                    );
+                }
+            }
+        }
+        if self.padding > 2048 && check_new_limits && prev.map(|p| p.padding) != Some(self.padding)
+        {
+            issues.add(
+                format!("{path}.padding"),
+                format!("must be from 0 to 2048 pixels, got {}", self.padding),
+            );
+        }
+        if let Some(wrap_width) = self.wrap_width {
+            if wrap_width == 0 {
+                issues.add(
+                    format!("{path}.wrap_width"),
+                    format!("must be from 1 to {MAX_PICTURE_DIMENSION}, got 0"),
+                );
+            } else if wrap_width > MAX_PICTURE_DIMENSION
+                && check_new_limits
+                && prev.and_then(|p| p.wrap_width) != Some(wrap_width)
+            {
+                issues.add(
+                    format!("{path}.wrap_width"),
+                    format!("must be from 1 to {MAX_PICTURE_DIMENSION}, got {wrap_width}"),
+                );
+            }
         }
         check_size(path, self.width, self.height, issues);
+    }
+
+    /// Warnings for legacy 0.0.11 values that exceed 0.0.12 limits and are
+    /// clamped safely by the renderer.
+    pub(crate) fn legacy_limit_warnings(&self, path: &str, out: &mut Issues) {
+        if let Some(text) = &self.text {
+            let chars = text.chars().count();
+            if chars > MAX_TEXT_CHARS {
+                out.add(
+                    format!("{path}.text"),
+                    format!(
+                        "legacy text length ({chars} chars) exceeds {MAX_TEXT_CHARS}; clamped when drawing"
+                    ),
+                );
+            }
+        }
+        if let Some(shadow) = &self.shadow {
+            for (field, value) in [("shadow.x", shadow.x), ("shadow.y", shadow.y)] {
+                if value.is_finite() && !(-1000.0..=1000.0).contains(&value) {
+                    out.add(
+                        format!("{path}.{field}"),
+                        format!(
+                            "legacy {field} ({value}) is outside -1000 to 1000; clamped when drawing"
+                        ),
+                    );
+                }
+            }
+        }
+        if self.padding > 2048 {
+            out.add(
+                format!("{path}.padding"),
+                format!(
+                    "legacy padding ({}) exceeds 2048; clamped to 2048 when drawing",
+                    self.padding
+                ),
+            );
+        }
+        if let Some(w) = self.wrap_width
+            && w > MAX_PICTURE_DIMENSION
+        {
+            out.add(
+                format!("{path}.wrap_width"),
+                format!(
+                    "legacy wrap_width ({w}) exceeds {MAX_PICTURE_DIMENSION}; clamped when drawing"
+                ),
+            );
+        }
+    }
+}
+
+impl Kind for TextSource {
+    const VIDEO: bool = true;
+
+    fn check(&self, path: &str, issues: &mut Issues) {
+        self.check_with_previous(path, issues, true, None);
     }
 }
 
@@ -629,6 +817,135 @@ pub(crate) fn browser_css() -> String {
     "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }".into()
 }
 
+/// The service a chat is read from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatService {
+    /// Twitch, read anonymously: no account, login or key.
+    #[default]
+    Twitch,
+}
+
+/// A live chat, drawn by Isocast on a transparent background, newest
+/// message at the bottom. Twitch's is read anonymously: no login or key,
+/// and Isocast can't write in it. Messages moderators delete, and chats
+/// they clear, disappear at once. Nothing is kept on disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ChatSource {
+    #[serde(default)]
+    pub service: ChatService,
+    /// The channel's name, as in its address: `twitch.tv/NAME`.
+    pub channel: String,
+    /// The chat's width in pixels, where messages wrap.
+    #[serde(default = "chat_width")]
+    pub width: u32,
+    /// Its height in pixels: only whole messages that fit show.
+    #[serde(default = "chat_height")]
+    pub height: u32,
+    /// Text size in pixels.
+    #[serde(default = "chat_text_size")]
+    pub text_size: u32,
+    /// The most messages shown at once, however many fit.
+    #[serde(default = "chat_messages")]
+    pub max_messages: u32,
+    /// Show each name in the colour its owner chose, lightened where it
+    /// would be too dark to read; else every name is white.
+    #[serde(default = "yes")]
+    pub name_colors: bool,
+    /// Leave out messages that are commands for bots (`!uptime`).
+    #[serde(default = "yes")]
+    pub hide_commands: bool,
+    /// The side messages line up on.
+    #[serde(default)]
+    pub align: TextAlign,
+}
+
+impl ChatSource {
+    /// Frames drawn per second while messages come in; none while the
+    /// chat is still.
+    pub const FPS: u32 = 30;
+
+    /// A chat of `channel` with the default look.
+    pub fn new(channel: impl Into<String>) -> Self {
+        Self {
+            service: ChatService::Twitch,
+            channel: channel.into(),
+            width: chat_width(),
+            height: chat_height(),
+            text_size: chat_text_size(),
+            max_messages: chat_messages(),
+            name_colors: true,
+            hide_commands: true,
+            align: TextAlign::Left,
+        }
+    }
+
+    /// The channel as the service spells it: `Name`, `@name`, `#name` and
+    /// the channel's address are all `name`. Fails, saying what to give,
+    /// if it can't be a channel.
+    pub fn login(&self) -> Result<String, String> {
+        let given = self.channel.trim();
+        let mut name = given;
+        for prefix in ["https://", "http://", "www.", "m.", "twitch.tv/"] {
+            if let Some(head) = name.get(..prefix.len())
+                && head.eq_ignore_ascii_case(prefix)
+            {
+                name = &name[prefix.len()..];
+            }
+        }
+        let name = name
+            .trim_start_matches(['@', '#'])
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if name.is_empty() {
+            return Err("give the Twitch channel's name, as in twitch.tv/NAME".into());
+        }
+        let valid = name.len() <= 25
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !valid {
+            return Err(format!(
+                "{given:?} is not a Twitch channel; give its name as in twitch.tv/NAME: at most \
+                 25 letters, digits and underscores"
+            ));
+        }
+        Ok(name)
+    }
+}
+
+impl Kind for ChatSource {
+    const VIDEO: bool = true;
+
+    fn check(&self, path: &str, issues: &mut Issues) {
+        if let Err(problem) = self.login() {
+            issues.add(format!("{path}.channel"), problem);
+        }
+        check_size(path, Some(self.width), Some(self.height), issues);
+        if !(8..=400).contains(&self.text_size) {
+            issues.add(format!("{path}.text_size"), "must be from 8 to 400 pixels");
+        }
+        if !(1..=200).contains(&self.max_messages) {
+            issues.add(format!("{path}.max_messages"), "must be from 1 to 200");
+        }
+    }
+}
+
+fn chat_width() -> u32 {
+    480
+}
+
+fn chat_height() -> u32 {
+    720
+}
+
+fn chat_text_size() -> u32 {
+    28
+}
+
+fn chat_messages() -> u32 {
+    50
+}
 /// Width and height come together, from 1 to 8192.
 fn check_size(path: &str, width: Option<u32>, height: Option<u32>, issues: &mut Issues) {
     match (width, height) {
@@ -703,7 +1020,10 @@ impl Kind for TestPatternSource {
             }
         }
         if !(1..=240).contains(&self.fps) {
-            issues.add(format!("{path}.fps"), "fps must be between 1 and 240");
+            issues.add(
+                format!("{path}.fps"),
+                format!("fps must be between 1 and 240, got {}", self.fps),
+            );
         }
     }
 }
@@ -824,6 +1144,35 @@ macro_rules! source_kinds {
     };
 }
 
+impl SourceKind {
+    /// Check the kind's settings for the source at `path`, grandfathering
+    /// limits tightened after 0.0.11 on load (`check_new_limits == false`) or
+    /// when unchanged from `prev`.
+    pub(crate) fn check_with_previous(
+        &self,
+        path: &str,
+        issues: &mut Issues,
+        check_new_limits: bool,
+        prev: Option<&Self>,
+    ) {
+        if let Self::Text(settings) = self {
+            let prev_text = prev.and_then(|p| match p {
+                Self::Text(t) => Some(t),
+                _ => None,
+            });
+            settings.check_with_previous(path, issues, check_new_limits, prev_text);
+        } else {
+            self.check(path, issues);
+        }
+    }
+
+    pub(crate) fn legacy_limit_warnings(&self, path: &str, out: &mut Issues) {
+        if let Self::Text(settings) = self {
+            settings.legacy_limit_warnings(path, out);
+        }
+    }
+}
+
 source_kinds! {
     "display" => Display(DisplaySource),
     "window" => Window(WindowSource),
@@ -838,6 +1187,7 @@ source_kinds! {
     "text" => Text(TextSource),
     "media" => Media(MediaSource),
     "browser" => Browser(BrowserSource),
+    "chat" => Chat(ChatSource),
     "test_pattern" => TestPattern(TestPatternSource),
     "tone" => Tone(ToneSource),
 }

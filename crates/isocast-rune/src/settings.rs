@@ -1027,11 +1027,11 @@ fn advanced(s: &App, d: &Draft) -> El {
                         d,
                         "retry-delay",
                         "Retry delay",
-                        r.delay_seconds,
+                        r.delay_seconds.unwrap_or(2),
                         1..=300,
                         |d, v| {
                             if let Some(stream) = &mut d.setup.stream {
-                                stream.reconnect.delay_seconds = v;
+                                stream.reconnect.delay_seconds = Some(v);
                             }
                         },
                     ),
@@ -1044,11 +1044,11 @@ fn advanced(s: &App, d: &Draft) -> El {
                     d,
                     "retries",
                     "Maximum retries",
-                    r.max_retries,
+                    r.max_retries.unwrap_or(25),
                     0..=1000,
                     |d, v| {
                         if let Some(stream) = &mut d.setup.stream {
-                            stream.reconnect.max_retries = v;
+                            stream.reconnect.max_retries = Some(v);
                         }
                     },
                 ),

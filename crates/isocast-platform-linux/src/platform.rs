@@ -326,7 +326,8 @@ impl Platform for LinuxPlatform {
             | SourceKind::Slideshow(_)
             | SourceKind::Text(_)
             | SourceKind::Media(_)
-            | SourceKind::Browser(_) => Ok(None),
+            | SourceKind::Browser(_)
+            | SourceKind::Chat(_) => Ok(None),
             other => Err(unsupported(other.label())),
         }
     }
@@ -368,7 +369,7 @@ impl Platform for LinuxPlatform {
         height: u32,
     ) -> Result<(Self::SharedSurface, wgpu::Texture)> {
         let surface = isocast_surfaces::Surface::rgba(width, height)?;
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = gpu.create_texture_checked(&wgpu::TextureDescriptor {
             label: Some("shared frame"),
             size: wgpu::Extent3d {
                 width,
@@ -381,7 +382,7 @@ impl Platform for LinuxPlatform {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
-        });
+        })?;
         Ok((surface, texture))
     }
     fn shared_surface_in_memory(&self) -> bool {

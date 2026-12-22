@@ -17,7 +17,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::daemon::{self, CallError, Link, Request, Update};
-use crate::{App, clock, diagnostics, engine, library, model, projectors};
+use crate::session::Session;
+use crate::{App, clock, diagnostics, engine, history, library, model, projectors};
 
 type Reply = Box<dyn FnOnce(&mut App, Result<Value, CallError>)>;
 type EditDone = Box<dyn FnOnce(&mut App, bool)>;
@@ -35,9 +36,33 @@ pub struct ClientState {
     library: (Option<String>, Option<String>),
     reading_setup: bool,
     status_at: Option<f64>,
+    /// Up to when the streams' clocks have run.
+    clocks_at: Option<f64>,
     reload_at: Option<f64>,
     last_edit_at: Option<f64>,
     edit_at: Option<f64>,
+}
+
+impl ClientState {
+    /// The scene collection in use, as the last read setup had it.
+    pub fn collection(&self) -> Option<&str> {
+        self.library.0.as_deref()
+    }
+}
+
+#[cfg(test)]
+impl ClientState {
+    /// What the window asks its engine, and a way to answer.
+    pub fn stand_in() -> (Self, Receiver<Request>, Sender<Update>) {
+        let (requests, asked) = mpsc::channel();
+        let (tell, updates) = mpsc::channel();
+        let state = Self {
+            requests: Some(requests),
+            updates: Some(updates),
+            ..Self::default()
+        };
+        (state, asked, tell)
+    }
 }
 
 pub fn start(s: &mut App, wake: rune::Waker) {
@@ -51,9 +76,57 @@ pub fn start(s: &mut App, wake: rune::Waker) {
     }));
 }
 
+/// The streams on air or trying to be.
+fn running_streams(s: &mut Session) -> impl Iterator<Item = &mut StreamStatus> {
+    s.stream
+        .iter_mut()
+        .chain(&mut s.streams)
+        .chain(&mut s.vertical_streams)
+        .chain(s.canvases.iter_mut().flat_map(|c| &mut c.streams))
+        .filter(|x| matches!(x.state, StreamState::Live | StreamState::Reconnecting))
+}
+
+/// The engine is only asked every few seconds how the streams are. Their
+/// clocks run on in between, or they would jump by that much. Returns
+/// whether one now reads differently.
+fn run_clocks(s: &mut App, now: f64) -> bool {
+    let passed = now - s.client.clocks_at.replace(now).unwrap_or(now);
+    let reads = |x: &StreamStatus| {
+        let wait = x.next_retry_in_seconds.unwrap_or_default();
+        (x.elapsed_seconds as u64, wait.ceil() as u64)
+    };
+    let mut turned = false;
+    for x in running_streams(&mut s.session) {
+        let before = reads(x);
+        x.elapsed_seconds += passed.max(0.);
+        if let Some(wait) = &mut x.next_retry_in_seconds {
+            *wait = (*wait - passed).max(0.);
+        }
+        turned |= reads(x) != before;
+    }
+    turned
+}
+
+/// Seconds until one of them reads differently, and a little more: a wake
+/// just short of it would show the old time for another second.
+fn next_turn(s: &mut Session) -> Option<f64> {
+    running_streams(s)
+        .flat_map(|x| {
+            let wait = x.next_retry_in_seconds.filter(|wait| *wait > 0.);
+            [
+                Some(1. - x.elapsed_seconds.fract()),
+                wait.map(|wait| wait - (wait.ceil() - 1.)),
+            ]
+        })
+        .flatten()
+        .reduce(f64::min)
+        .map(|seconds| seconds + 0.005)
+}
+
 pub fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
     const WAKE: rune::WakeKey = rune::WakeKey::new(u64::from_be_bytes(*b"isoclnt1"));
-    let mut changed = false;
+    // First: what arrives below is as of now.
+    let mut changed = run_clocks(s, now);
     while let Some(update) = s.client.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
         changed |= s.update_client(update);
     }
@@ -73,6 +146,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
         s.client.edit_at,
         s.client.reload_at.filter(|_| !s.client.reading_setup),
         s.client.status_at,
+        next_turn(&mut s.session).map(|seconds| now + seconds),
     ]
     .into_iter()
     .flatten()
@@ -242,6 +316,7 @@ impl App {
         self.install_setup(live);
         self.refresh_status();
         library::reload(self);
+        history::reconnected(self);
         if self.session.devices.is_some() {
             self.load_devices();
         }
@@ -329,7 +404,12 @@ impl App {
     fn event(&mut self, event: Event) -> bool {
         projectors::event(self, &event);
         match event {
-            Event::SetupChanged { revision, .. } => {
+            Event::SetupChanged {
+                revision,
+                version,
+                by,
+            } => {
+                history::changed(self, version, by);
                 if revision > self.session.revision && !self.session.editing() {
                     self.reload();
                 }
@@ -498,6 +578,9 @@ impl App {
                 )),
                 StreamState::Reconnecting if before == Some(StreamState::Live) => {
                     self.toast(format!("{name} is reconnecting"));
+                }
+                StreamState::Live if before == Some(StreamState::Reconnecting) => {
+                    self.toast(format!("{name} is live again"));
                 }
                 _ => {}
             }

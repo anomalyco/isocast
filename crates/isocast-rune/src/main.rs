@@ -6,8 +6,11 @@ mod canvas;
 mod client;
 mod compositor;
 mod controls;
+#[cfg(test)]
+mod desk;
 mod desktop;
 mod diagnostics;
+mod history;
 mod hotkeys;
 mod kit;
 mod library;
@@ -80,6 +83,7 @@ fn main() -> Result<()> {
     if let Some(result) = update::command_line(&std::env::args().skip(1).collect::<Vec<_>>()) {
         return result;
     }
+    isocast_client::set_default_by("app");
     let mut target = None;
     let mut projector = None;
     let mut state = None;

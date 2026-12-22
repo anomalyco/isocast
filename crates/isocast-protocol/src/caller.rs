@@ -181,6 +181,11 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         | Method::Get(_)
         | Method::Plan(_)
         | Method::Apply(_)
+        | Method::HistoryList(_)
+        | Method::HistoryDiff(_)
+        | Method::HistoryRestore(_)
+        | Method::HistoryCheckpoint(_)
+        | Method::HistoryUndo(_)
         | Method::Watch(_)
         | Method::Start(_)
         | Method::Stop(_)
@@ -201,6 +206,8 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         | Method::Engine { .. }
         | Method::ImportObs(_)
         | Method::InitSetup(_)
+        | Method::TemplateList
+        | Method::TemplateApply(_)
         | Method::Permissions
         | Method::StreamStart(_)
         | Method::StreamStop(_)
@@ -256,7 +263,9 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         | Method::Hello
         | Method::FolderRoots
         | Method::FilesRoots
-        | Method::FilesList(_) => None,
+        | Method::FilesList(_)
+        | Method::Overview
+        | Method::ApplyChecked(_) => None,
     }
 }
 
@@ -320,6 +329,11 @@ mod tests {
         }
         for json in [
             r#"{"method":"status"}"#,
+            r#"{"method":"history_list"}"#,
+            r#"{"method":"history_diff","params":{"from":"a"}}"#,
+            r#"{"method":"history_checkpoint","params":{"name":"saved"}}"#,
+            r#"{"method":"history_restore","params":{"version":"a"}}"#,
+            r#"{"method":"history_undo"}"#,
             r#"{"method":"virtual_camera_status"}"#,
             r#"{"method":"virtual_camera_start"}"#,
             r#"{"method":"virtual_camera_stop"}"#,

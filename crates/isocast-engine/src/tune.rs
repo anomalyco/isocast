@@ -83,7 +83,7 @@ pub fn tune<P: Platform>(
     folder: Option<&Path>,
     memory: Option<&Path>,
 ) -> Result<Tuning> {
-    let issues = setup.validate();
+    let issues = setup.validate_loaded();
     if !issues.is_empty() {
         let lines: Vec<String> = issues
             .iter()

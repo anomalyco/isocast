@@ -290,6 +290,7 @@ pub fn starting(
         "slideshow" | "media" => json!({ "files": [] }),
         "text" => json!({ "text": "Text", "size": 96, "weight": 600, "color": "#eeeae2" }),
         "browser" => json!({ "url": "https://" }),
+        "chat" => json!({ "channel": "" }),
         "color" => json!({ "color": "#2e3338" }),
         _ => json!({}),
     };
@@ -309,6 +310,7 @@ pub fn missing(kind: &str, settings: &Map<String, Value>) -> Option<&'static str
         "image" if text("path").is_empty() => Some("Choose an image file."),
         "slideshow" | "media" if empty_list("files") => Some("Choose at least one file."),
         "camera" if text("device").is_empty() => Some("Choose a device."),
+        "chat" if text("channel").trim().is_empty() => Some("Enter a Twitch channel."),
         "window" | "application" | "application_audio" if text("app").is_empty() => {
             Some("Choose an app.")
         }

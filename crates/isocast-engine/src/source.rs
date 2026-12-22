@@ -16,21 +16,38 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use isocast_protocol::platform_text as wording;
 use isocast_protocol::{
-    CameraSource, MediaSource, Setup, SlideshowSource, Source, SourceKind, TestPatternSource,
-    TextSource, ToneSource,
+    CameraSource, ChatSource, MediaSource, Setup, SlideshowSource, Source, SourceKind,
+    TestPatternSource, TextSource, ToneSource,
 };
 use parking_lot::{Condvar, Mutex};
 
 use crate::data::DataStore;
+use crate::device_match::{self, DeviceClaim, DeviceClaims};
 use crate::picture::{self, Picture};
 use crate::record::{StingerAudio, expand_home};
 use crate::synthetic::{TestPattern, Tone};
-use crate::text;
 use crate::{
     AudioSink, BrowserControl, BrowserPage, CameraMetadataReader, CameraRequest, CaptureFormat,
-    FramePool, MediaInfo, MediaPart, MediaReader, PageLocation, Platform, SAMPLE_RATE,
+    FramePool, MediaInfo, MediaPart, MediaReader, OwnPage, PageLocation, Platform, SAMPLE_RATE,
     ScreenTarget, SourceOpenBudget, Time, VideoSink,
 };
+use crate::{chat, text};
+
+/// A source cannot open because the OS has not granted its privacy permission
+/// yet (e.g. macOS camera access is `NotDetermined`).
+#[derive(Debug)]
+pub(crate) struct PermissionNeeded {
+    pub(crate) label: &'static str,
+    pub(crate) detail: String,
+}
+
+impl std::fmt::Display for PermissionNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for PermissionNeeded {}
 
 /// Audio is delivered in 10 ms chunks by generators, like a capture device.
 pub(crate) const AUDIO_CHUNK: u64 = SAMPLE_RATE as u64 / 100;
@@ -318,6 +335,8 @@ pub(crate) struct FrameSlot<F> {
     pub(crate) screen_edge: OnceLock<Mutex<ScreenEdge>>,
     /// Frames received since the timeline started.
     pub(crate) captured: AtomicU64,
+    /// Total frames ever delivered into this slot (before or after timeline start).
+    delivered: AtomicU64,
     /// When the last second's frames arrived, to measure the rate.
     arrivals: Mutex<VecDeque<Instant>>,
     timeline: Arc<Timeline>,
@@ -353,6 +372,7 @@ impl<F: Clone> FrameSlot<F> {
             stopped: Mutex::new(None),
             screen_edge: OnceLock::new(),
             captured: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
             arrivals: Mutex::new(VecDeque::new()),
             timeline,
         }
@@ -360,6 +380,7 @@ impl<F: Clone> FrameSlot<F> {
 
     pub(crate) fn push(&self, frame: F, at: Time) {
         self.first_picture.get_or_init(|| at);
+        self.delivered.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let mut arrivals = self.arrivals.lock();
         while arrivals
@@ -507,6 +528,10 @@ impl<F: Clone> FrameSlot<F> {
         !self.frames.lock().is_empty()
     }
 
+    pub(crate) fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn stop(&self, reason: String) {
         self.stopped.lock().get_or_insert(reason);
     }
@@ -559,6 +584,8 @@ pub(crate) struct Audio {
 pub(crate) struct Opened<P: Platform> {
     pub(crate) video: Option<Video<P::Frame>>,
     pub(crate) audio: Option<Audio>,
+    /// Non-fatal note about how the source opened (e.g. USB port fallback).
+    pub(crate) warning: Option<String>,
     _running: Running<P>,
 }
 
@@ -568,6 +595,12 @@ enum Running<P: Platform> {
         _capture: P::Capture,
         /// A camera's metadata reader, from [`Platform::camera_metadata`].
         camera: Option<CameraMetadataReader>,
+        /// Releases this source's claimed physical camera/microphone id when
+        /// the capture closes.
+        _claim: Option<DeviceClaim>,
+        /// For a microphone set to `"default"`, the `(id, name)` it opened,
+        /// so default-input changes warn without switching automatically.
+        default_microphone: Option<(String, String)>,
     },
     Generator {
         _generator: Generator,
@@ -584,6 +617,13 @@ enum Running<P: Platform> {
         _watcher: Option<Generator>,
         control: Arc<dyn BrowserControl>,
         _capture: P::Capture,
+    },
+    /// A chat's page, its file, and what it has said.
+    Chat {
+        control: Arc<dyn BrowserControl>,
+        _capture: P::Capture,
+        _page: chat::Page,
+        said: Arc<chat::Said>,
     },
 }
 
@@ -610,7 +650,30 @@ impl<P: Platform> Opened<P> {
     /// The page of a browser source.
     pub(crate) fn browser(&self) -> Option<Arc<dyn BrowserControl>> {
         match &self._running {
-            Running::Browser { control, .. } => Some(control.clone()),
+            Running::Browser { control, .. } | Running::Chat { control, .. } => {
+                Some(control.clone())
+            }
+            _ => None,
+        }
+    }
+    /// What isn't right with a source that still runs.
+    pub(crate) fn warning(&self, platform: &P) -> Option<String> {
+        match &self._running {
+            Running::Chat { said, .. } => said.warning(),
+            Running::Capture {
+                default_microphone: Some((opened_id, opened_name)),
+                ..
+            } => platform
+                .default_microphone()
+                .and_then(|(current_id, current_name)| {
+                    (current_id != *opened_id).then(|| {
+                        format!(
+                            "still using {opened_name}; the default is now {current_name}; turn \
+                             the source off and on to switch"
+                        )
+                    })
+                }),
+            Running::Generator { _generator } => _generator.warning.lock().clone(),
             _ => None,
         }
     }
@@ -619,12 +682,20 @@ impl<P: Platform> Opened<P> {
 /// A thread producing a synthetic source, stopped when dropped.
 struct Generator {
     failure: Arc<Mutex<Option<String>>>,
+    warning: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Generator {
     fn spawn(run: impl FnOnce(&AtomicBool) + Send + 'static) -> Self {
+        Self::spawn_with_warning(Arc::new(Mutex::new(None)), run)
+    }
+
+    fn spawn_with_warning(
+        warning: Arc<Mutex<Option<String>>>,
+        run: impl FnOnce(&AtomicBool) + Send + 'static,
+    ) -> Self {
         let failure = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = thread::spawn({
@@ -646,6 +717,7 @@ impl Generator {
         });
         Self {
             failure,
+            warning,
             stop,
             thread: Some(thread),
         }
@@ -863,6 +935,18 @@ pub(crate) fn open<P: Platform>(
     data: &Arc<DataStore>,
     budget: SourceOpenBudget,
 ) -> Result<Opened<P>> {
+    open_with_claims(platform, setup, id, timeline, data, budget, None)
+}
+
+pub(crate) fn open_with_claims<P: Platform>(
+    platform: &P,
+    setup: &Setup,
+    id: &str,
+    timeline: &Arc<Timeline>,
+    data: &Arc<DataStore>,
+    budget: SourceOpenBudget,
+    claims: Option<Arc<Mutex<DeviceClaims>>>,
+) -> Result<Opened<P>> {
     let kind = setup.source(id).map(|s| &s.kind);
     let permission = kind.and_then(|kind| platform.source_permission(kind));
     // Opens are told apart by source and device, so choosing another
@@ -902,7 +986,7 @@ pub(crate) fn open<P: Platform>(
         isocast_diagnostics::diagnostic!("info"; "{key}: {notice} (up to {} s)", timeout.as_secs());
     }
     let opened = bounded_open(slot, help, timeout, move || {
-        open_native(&platform, &setup, &id, &timeline, &data)
+        open_native(&platform, &setup, &id, &timeline, &data, claims.as_ref())
     })
     .and_then(|opened| {
         if let Some(detail) = budget.wait_for_picture {
@@ -968,6 +1052,7 @@ fn open_native<P: Platform>(
     id: &str,
     timeline: &Arc<Timeline>,
     data: &Arc<DataStore>,
+    claims: Option<&Arc<Mutex<DeviceClaims>>>,
 ) -> Result<Opened<P>> {
     let Some(source) = setup.source(id) else {
         let ids: Vec<&str> = setup.sources.iter().map(|s| s.id.as_str()).collect();
@@ -1009,6 +1094,28 @@ fn open_native<P: Platform>(
             application.cursor,
         ),
         SourceKind::Camera(camera) => {
+            if let Ok(report) = platform.permissions()
+                && !matches!(
+                    report.permissions.camera,
+                    isocast_protocol::devices::Permission::Granted
+                        | isocast_protocol::devices::Permission::Unknown
+                )
+            {
+                let state = report.permissions.camera;
+                let step = report
+                    .details
+                    .iter()
+                    .find(|d| d.permission == isocast_protocol::devices::PermissionKind::Camera)
+                    .and_then(|d| d.next_step.as_deref());
+                let detail = match step {
+                    Some(step) => format!("camera permission is {}: {step}", state.label()),
+                    None => format!("camera permission is {}", state.label()),
+                };
+                return Err(anyhow::Error::new(PermissionNeeded {
+                    label: "Camera",
+                    detail,
+                }));
+            }
             // Hosted Windows has no capture hardware. Only substitute the
             // producer in this isolated debug fixture; admission still sees
             // an actual Camera source definition, not a restartable pattern.
@@ -1033,11 +1140,14 @@ fn open_native<P: Platform>(
                 );
             }
             let CameraSource {
-                device,
-                width,
-                height,
-                fps,
+                width, height, fps, ..
             } = camera;
+            let (resolved_device, warning, claim) = match platform.camera_identities() {
+                Ok(candidates) => {
+                    device_match::resolve_camera_and_claim(id, camera, &candidates, setup, claims)?
+                }
+                Err(_) => (camera.device.clone(), None, None),
+            };
             let slot = Arc::new(FrameSlot::new(timeline.clone()));
             let request = CameraRequest {
                 size: width.zip(*height),
@@ -1045,18 +1155,51 @@ fn open_native<P: Platform>(
             };
             let sink = slot_sink(&slot);
             let (capture, format) =
-                platform.capture_camera(device, request, &setup.canvas, sink)?;
+                platform.capture_camera(&resolved_device, request, &setup.canvas, sink)?;
             let camera = platform.camera_metadata(&capture);
-            Ok(captured_video(slot, capture, format, camera))
+            let mut opened = captured_video(slot, capture, format, camera);
+            opened.warning = warning;
+            if let Running::Capture { _claim, .. } = &mut opened._running {
+                *_claim = claim;
+            }
+            Ok(opened)
         }
         SourceKind::Microphone(microphone) => {
+            let (resolved_device, warning, claim) = match platform.microphone_identities() {
+                Ok(candidates) => device_match::resolve_microphone_and_claim(
+                    id,
+                    microphone,
+                    &candidates,
+                    setup,
+                    claims,
+                )?,
+                Err(_) => (microphone.device.clone(), None, None),
+            };
             let (feed, sink, chunks) = audio_feed(id);
             let (capture, channels) = platform.capture_microphone(
-                &microphone.device,
+                &resolved_device,
                 microphone.channels.as_deref(),
                 sink,
             )?;
-            Ok(captured_audio(feed, chunks, capture, channels))
+            let default_microphone = (microphone.device == "default")
+                .then(|| {
+                    platform
+                        .microphone_device(&capture)
+                        .or_else(|| platform.default_microphone())
+                })
+                .flatten();
+            let mut opened = captured_audio(feed, chunks, capture, channels);
+            opened.warning = warning;
+            if let Running::Capture {
+                _claim,
+                default_microphone: opened_default,
+                ..
+            } = &mut opened._running
+            {
+                *_claim = claim;
+                *opened_default = default_microphone;
+            }
+            Ok(opened)
         }
         SourceKind::SystemAudio(system) => {
             let (feed, sink, chunks) = audio_feed(id);
@@ -1087,16 +1230,21 @@ fn open_native<P: Platform>(
         }
         SourceKind::Image(image) => {
             let path = expand_home(&image.path);
-            let mut frames = picture::load(&path, image.width.zip(image.height))?;
-            if frames.len() == 1 {
-                let (picture, _) = frames.remove(0);
-                still(platform, timeline, &picture, setup.canvas.fps)
+            let mut loaded = picture::load(&path, image.width.zip(image.height))?;
+            let mut opened = if loaded.frames.len() == 1 {
+                let (picture, _) = loaded.frames.remove(0);
+                still(platform, timeline, &picture, setup.canvas.fps)?
             } else {
-                animation(platform, id, timeline, frames, setup.canvas.fps)
-            }
+                animation(platform, id, timeline, loaded.frames, setup.canvas.fps)?
+            };
+            opened.warning = loaded.warning;
+            Ok(opened)
         }
         SourceKind::Slideshow(slideshow) => {
             slideshow_generator(platform, id, slideshow, setup, timeline)
+        }
+        SourceKind::Text(settings) if settings.countdown_seconds.is_some() => {
+            text_countdown(platform, id, settings, timeline, setup.canvas.fps)
         }
         SourceKind::Text(settings) => match (&settings.file, &settings.data) {
             (Some(file), _) => text_file(
@@ -1110,8 +1258,11 @@ fn open_native<P: Platform>(
                 text_data(platform, settings, key, data, timeline, setup.canvas.fps)
             }
             (None, None) => {
-                let picture = text::render(settings, settings.text.as_deref().unwrap_or(""));
-                still(platform, timeline, &picture, setup.canvas.fps)
+                let rendered =
+                    text::render_checked(settings, settings.text.as_deref().unwrap_or(""));
+                let mut opened = still(platform, timeline, &rendered.picture, setup.canvas.fps)?;
+                opened.warning = rendered.warning;
+                Ok(opened)
             }
         },
         SourceKind::Tone(tone) => Ok(tone_generator(platform, id, tone, timeline)),
@@ -1130,6 +1281,7 @@ fn open_native<P: Platform>(
                 fps: browser.fps,
                 css: &browser.css,
                 epoch: Some(timeline.epoch()),
+                own: None,
             };
             let slot = Arc::new(FrameSlot::new(timeline.clone()));
             let (audio, audio_sink) = match browser.control_audio {
@@ -1165,6 +1317,7 @@ fn open_native<P: Platform>(
                     fps: setup.canvas.fps,
                 }),
                 audio,
+                warning: None,
                 _running: Running::Browser {
                     _watcher: watcher,
                     control,
@@ -1172,7 +1325,56 @@ fn open_native<P: Platform>(
                 },
             })
         }
+        SourceKind::Chat(settings) => chat_page(platform, settings, timeline, setup.canvas.fps),
     }
+}
+
+/// A chat: Isocast's own page, opened once it has joined the channel (or
+/// can't yet, which is a warning). A channel that doesn't exist fails.
+fn chat_page<P: Platform>(
+    platform: &P,
+    settings: &ChatSource,
+    timeline: &Arc<Timeline>,
+    fps: u32,
+) -> Result<Opened<P>> {
+    let file = chat::Page::write(settings)?;
+    let path = file.path();
+    let slot = Arc::new(FrameSlot::new(timeline.clone()));
+    let said = Arc::new(chat::Said::default());
+    let page = BrowserPage {
+        location: PageLocation::File(&path),
+        width: settings.width,
+        height: settings.height,
+        fps: ChatSource::FPS,
+        css: "",
+        epoch: Some(timeline.epoch()),
+        own: Some(OwnPage(Arc::new({
+            let (slot, said) = (slot.clone(), said.clone());
+            move |message| {
+                if let Some(why) = said.hear(message) {
+                    slot.stop(why);
+                }
+            }
+        }))),
+    };
+    let (capture, format, control) = platform.capture_browser(&page, slot_sink(&slot), None)?;
+    said.wait_joined()?;
+    Ok(Opened {
+        warning: None,
+        video: Some(Video {
+            slot,
+            width: format.width,
+            height: format.height,
+            fps,
+        }),
+        audio: None,
+        _running: Running::Chat {
+            control,
+            _capture: capture,
+            _page: file,
+            said,
+        },
+    })
 }
 
 /// A screen capture: the same pixels a recording of the setup gets.
@@ -1349,9 +1551,12 @@ fn captured_video<P: Platform>(
             fps: format.fps,
         }),
         audio: None,
+        warning: None,
         _running: Running::Capture {
             _capture: capture,
             camera,
+            _claim: None,
+            default_microphone: None,
         },
     }
 }
@@ -1369,9 +1574,12 @@ fn captured_audio<P: Platform>(
             chunks,
             channels,
         }),
+        warning: None,
         _running: Running::Capture {
             _capture: capture,
             camera: None,
+            _claim: None,
+            default_microphone: None,
         },
     }
 }
@@ -1519,6 +1727,7 @@ fn test_pattern<P: Platform>(
             fps,
         }),
         audio: None,
+        warning: None,
         _running: Running::Generator {
             _generator: generator,
         },
@@ -1572,6 +1781,7 @@ fn tone_generator<P: Platform>(
             chunks,
             channels: Tone::CHANNELS,
         }),
+        warning: None,
         _running: Running::Generator {
             _generator: generator,
         },
@@ -1600,6 +1810,7 @@ fn still<P: Platform>(
             fps,
         }),
         audio: None,
+        warning: None,
         _running: Running::Still,
     })
 }
@@ -1649,6 +1860,7 @@ fn animation<P: Platform>(
             fps,
         }),
         audio: None,
+        warning: None,
         _running: Running::Generator {
             _generator: generator,
         },
@@ -1679,12 +1891,19 @@ fn slideshow_generator<P: Platform>(
             files.swap(i, (seed % (i as u64 + 1)) as usize);
         }
     }
-    let first = first_picture(&files[0])?;
+    let (first, first_warning) = first_picture(&files[0])?;
     let (width, height) = settings
         .width
         .zip(settings.height)
+        .map(|(w, h)| {
+            (
+                w.clamp(1, isocast_protocol::MAX_PICTURE_DIMENSION),
+                h.clamp(1, isocast_protocol::MAX_PICTURE_DIMENSION),
+            )
+        })
         .unwrap_or((first.width, first.height));
     let first = first.fit(width, height);
+    let warning = Arc::new(Mutex::new(first_warning));
     let mut pool = platform.frame_pool(width, height)?;
     let slot = Arc::new(FrameSlot::new(timeline.clone()));
     if let Some(frame) = pool.draw(&mut |pixels, stride| first.write_bgra(pixels, stride))? {
@@ -1701,21 +1920,25 @@ fn slideshow_generator<P: Platform>(
         format!("source:{id}:video"),
         Duration::from_secs(1) / FADE_FPS,
     );
-    let generator = Generator::spawn({
+    let generator = Generator::spawn_with_warning(warning.clone(), {
         let (platform, slot, timeline) = (platform.clone(), slot.clone(), timeline.clone());
         move |stop| {
             let Some(start) = timeline.wait(stop) else {
                 return;
             };
             // An image that can't be read shows as transparent.
-            let load = |index: usize| {
-                first_picture(&files[index % files.len()])
-                    .map(|p| p.fit(width, height))
-                    .unwrap_or_else(|_| Picture {
-                        width,
-                        height,
-                        rgba: vec![0; (width * height * 4) as usize],
-                    })
+            let load = |index: usize| match first_picture(&files[index % files.len()]) {
+                Ok((p, warn)) => {
+                    if warn.is_some() {
+                        *warning.lock() = warn;
+                    }
+                    p.fit(width, height)
+                }
+                Err(_) => Picture {
+                    width,
+                    height,
+                    rgba: vec![0; (width * height * 4) as usize],
+                },
             };
             let mut show = |picture: &Picture, at: Time| {
                 if let Ok(Some(frame)) =
@@ -1756,6 +1979,7 @@ fn slideshow_generator<P: Platform>(
             fps: setup.canvas.fps,
         }),
         audio: None,
+        warning: None,
         _running: Running::Generator {
             _generator: generator,
         },
@@ -1776,11 +2000,32 @@ fn text_file<P: Platform>(
 ) -> Result<Opened<P>> {
     let read = |path: &std::path::Path| {
         let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        std::fs::read_to_string(path).map(|text| (text, modified))
+        text::read_file_bounded(path).map(|(text, truncated)| (text, truncated, modified))
     };
-    let (contents, mut modified) =
+    let (contents, file_truncated, mut modified) =
         read(&path).with_context(|| format!("could not read {}", path.display()))?;
-    let first = text::render(settings, contents.trim_end());
+    let render_file = |settings: &TextSource, contents: &str, file_truncated: bool| {
+        let mut rendered = text::render_checked(settings, contents.trim_end());
+        if file_truncated
+            && rendered
+                .warning
+                .as_deref()
+                .is_none_or(|w| !w.contains("truncated"))
+        {
+            let note = format!(
+                "text file exceeded the {} character limit; truncated for drawing",
+                isocast_protocol::MAX_TEXT_CHARS
+            );
+            rendered.warning = Some(match rendered.warning {
+                Some(other) => format!("{note}; {other}"),
+                None => note,
+            });
+        }
+        rendered
+    };
+    let first_rendered = render_file(settings, &contents, file_truncated);
+    let first = first_rendered.picture;
+    let warning = Arc::new(Mutex::new(first_rendered.warning));
     let mut settings = settings.clone();
     settings.width = Some(first.width);
     settings.height = Some(first.height);
@@ -1789,21 +2034,22 @@ fn text_file<P: Platform>(
     if let Some(frame) = pool.draw(&mut |pixels, stride| first.write_bgra(pixels, stride))? {
         slot.push(frame, platform.now());
     }
-    let generator = Generator::spawn({
+    let generator = Generator::spawn_with_warning(warning.clone(), {
         let (platform, slot) = (platform.clone(), slot.clone());
         move |stop| {
             while !stop.load(Ordering::SeqCst) {
                 thread::sleep(TEXT_FILE_POLL);
-                let Ok((contents, now_modified)) = read(&path) else {
+                let Ok((contents, file_truncated, now_modified)) = read(&path) else {
                     continue;
                 };
                 if now_modified == modified {
                     continue;
                 }
                 modified = now_modified;
-                let picture = text::render(&settings, contents.trim_end());
+                let rendered = render_file(&settings, &contents, file_truncated);
+                *warning.lock() = rendered.warning;
                 if let Ok(Some(frame)) =
-                    pool.draw(&mut |pixels, stride| picture.write_bgra(pixels, stride))
+                    pool.draw(&mut |pixels, stride| rendered.picture.write_bgra(pixels, stride))
                 {
                     slot.push(frame, platform.now());
                 }
@@ -1818,6 +2064,7 @@ fn text_file<P: Platform>(
             fps,
         }),
         audio: None,
+        warning: None,
         _running: Running::Generator {
             _generator: generator,
         },
@@ -1842,7 +2089,9 @@ fn text_data<P: Platform>(
     fps: u32,
 ) -> Result<Opened<P>> {
     let first_text = data.text(key);
-    let first = text::render(settings, &first_text);
+    let first_rendered = text::render_checked(settings, &first_text);
+    let first = first_rendered.picture;
+    let warning = Arc::new(Mutex::new(first_rendered.warning));
     let (width, height) = (first.width, first.height);
     let mut pool = platform.frame_pool(width, height)?;
     let slot = Arc::new(FrameSlot::new(timeline.clone()));
@@ -1861,7 +2110,7 @@ fn text_data<P: Platform>(
             }
         })
     });
-    let generator = Generator::spawn({
+    let generator = Generator::spawn_with_warning(warning.clone(), {
         let (platform, slot, data, settings) = (
             platform.clone(),
             slot.clone(),
@@ -1897,7 +2146,9 @@ fn text_data<P: Platform>(
                 if text == shown {
                     continue;
                 }
-                let picture = text::render(&settings, &text);
+                let rendered = text::render_checked(&settings, &text);
+                *warning.lock() = rendered.warning;
+                let picture = rendered.picture;
                 if (picture.width, picture.height) != size {
                     match platform.frame_pool(picture.width, picture.height) {
                         Ok(new) => {
@@ -1922,6 +2173,98 @@ fn text_data<P: Platform>(
             slot,
             width,
             height,
+            fps,
+        }),
+        audio: None,
+        warning: None,
+        _running: Running::Generator {
+            _generator: generator,
+        },
+    })
+}
+
+/// What a countdown with `left` to go shows: `M:SS`, or `H:MM:SS` from an
+/// hour, and nothing once it has run out.
+fn countdown_text(left: Duration) -> String {
+    // Counted in whole seconds that have begun: 5:00 shows for one second.
+    let seconds = left.as_nanos().div_ceil(1_000_000_000) as u64;
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, 0) => String::new(),
+        (0, m, s) => format!("{m}:{s:02}"),
+        (h, m, s) => format!("{h}:{m:02}:{s:02}"),
+    }
+}
+
+#[test]
+fn a_countdown_shows_whole_seconds_and_then_nothing() {
+    let text = |ms| countdown_text(Duration::from_millis(ms));
+    assert_eq!(text(300_000), "5:00");
+    assert_eq!(text(299_999), "5:00");
+    assert_eq!(text(299_000), "4:59");
+    assert_eq!(text(1), "0:01");
+    assert_eq!(text(0), "");
+    assert_eq!(text(3_725_000), "1:02:05");
+}
+
+/// How often a countdown looks whether the program shows it.
+const COUNTDOWN_POLL: Duration = Duration::from_millis(50);
+
+/// A countdown that starts each time the program shows it (whole, while it
+/// doesn't), drawn once a second at one size: the settings', or that of its
+/// first text.
+fn text_countdown<P: Platform>(
+    platform: &P,
+    id: &str,
+    settings: &TextSource,
+    timeline: &Arc<Timeline>,
+    fps: u32,
+) -> Result<Opened<P>> {
+    let whole = Duration::from_secs(settings.countdown_seconds.unwrap_or_default().into());
+    let mut shown = countdown_text(whole);
+    let first_rendered = text::render_checked(settings, &shown);
+    let first = first_rendered.picture;
+    let warning = Arc::new(Mutex::new(first_rendered.warning));
+    let mut settings = settings.clone();
+    settings.width = Some(first.width);
+    settings.height = Some(first.height);
+    let mut pool = platform.frame_pool(first.width, first.height)?;
+    let slot = Arc::new(FrameSlot::new(timeline.clone()));
+    if let Some(frame) = pool.draw(&mut |pixels, stride| first.write_bgra(pixels, stride))? {
+        slot.push(frame, platform.now());
+    }
+    let generator = Generator::spawn_with_warning(warning.clone(), {
+        let (platform, slot) = (platform.clone(), slot.clone());
+        let (id, timeline) = (id.to_string(), timeline.clone());
+        move |stop| {
+            while !stop.load(Ordering::SeqCst) {
+                let seq = timeline.air_seq();
+                let left = match timeline.on_air_since(&id) {
+                    Some(since) => whole.saturating_sub(platform.now().saturating_since(since)),
+                    None => whole,
+                };
+                let text = countdown_text(left);
+                if text != shown {
+                    let rendered = text::render_checked(&settings, &text);
+                    if rendered.warning.is_some() {
+                        *warning.lock() = rendered.warning;
+                    }
+                    if let Ok(Some(frame)) =
+                        pool.draw(&mut |pixels, stride| rendered.picture.write_bgra(pixels, stride))
+                    {
+                        slot.push(frame, platform.now());
+                        shown = text;
+                    }
+                }
+                timeline.wait_air_change(seq, COUNTDOWN_POLL, stop);
+            }
+        }
+    });
+    Ok(Opened {
+        warning: None,
+        video: Some(Video {
+            slot,
+            width: first.width,
+            height: first.height,
             fps,
         }),
         audio: None,
@@ -1966,14 +2309,16 @@ fn media<P: Platform>(
     let in_a_scene = setup
         .scenes
         .iter()
-        .any(|scene| scene.all_sources().contains(&id));
-    let playlist = Playlist {
+        .any(|scene| scene.any_sources().contains(&id));
+    let mut playlist = Playlist {
         id: id.to_string(),
         files: files.into_iter().zip(infos.iter().copied()).collect(),
         speed,
         repeat: settings.repeat,
         restart: settings.restart_on_activate && (has_video || in_a_scene),
         stinger,
+        opened_at: platform.now(),
+        fps: setup.canvas.fps,
     };
     let mut generators = Vec::new();
 
@@ -2002,6 +2347,10 @@ fn media<P: Platform>(
             if let Some((frame, _)) = platform.open_media(first, MediaPart::Video)?.next_video()? {
                 slot.push(frame, platform.now());
             }
+            // Share one post-prime timestamp between video and audio so a
+            // source opened or reopened while already on air starts now in
+            // sync rather than bursting from an earlier activation time.
+            playlist.opened_at = platform.now();
             generators.push(Generator::spawn({
                 let (platform, slot, timeline, playlist) = (
                     platform.clone(),
@@ -2212,6 +2561,7 @@ fn media<P: Platform>(
     Ok(Opened {
         video,
         audio,
+        warning: None,
         _running: Running::Generators {
             _generators: generators,
         },
@@ -2306,9 +2656,25 @@ struct Playlist {
     /// Play from the start each time it comes on air, and only then.
     restart: bool,
     stinger: Option<Arc<Mutex<StingerAudio>>>,
+    /// When this source instance opened, so reopening while already on air
+    /// starts from now in A/V sync instead of replaying past time.
+    opened_at: Time,
+    /// The canvas's frame rate: playback starts on its frame grid.
+    fps: u32,
 }
 
 impl Playlist {
+    /// Where to play from for a start at `since`. A file that was only just
+    /// opening then plays from it. One that opened later (a source that came
+    /// back, or was added on air) plays from the next frame after it opened.
+    fn starts(&self, since: Time) -> Time {
+        if self.opened_at <= since + Duration::from_secs(1) {
+            return since;
+        }
+        let ticks = self.opened_at.ticks_since(since, self.fps).max(0) as u64;
+        since.add_ticks(ticks + 1, self.fps)
+    }
+
     /// Play `part` on the timeline: from its start, or (restarting on
     /// activation) from each moment it comes on air until it goes off air.
     /// Restarting, the first file waits opened with its first sample read,
@@ -2327,6 +2693,7 @@ impl Playlist {
             return;
         };
         if !self.restart {
+            let start = self.starts(start);
             let played = self.play(platform, start, part, stop, None, |reader, base| {
                 read(reader, base, &|| true)
             });
@@ -2360,9 +2727,19 @@ impl Playlist {
             played = since;
             let since = since.expect("checked");
             let on = || activation() == Some(since);
-            let played = self.play(platform, since, part, stop, cued.take(), |reader, base| {
-                read(reader, base, &on)
-            });
+            let play_start = if self.stinger.is_some() {
+                since
+            } else {
+                self.starts(since)
+            };
+            let played = self.play(
+                platform,
+                play_start,
+                part,
+                stop,
+                cued.take(),
+                |reader, base| read(reader, base, &on),
+            );
             // The next time it comes on air it tries again.
             if let Err(err) = played {
                 failed(err);
@@ -2483,10 +2860,10 @@ fn resample(samples: &[f32], channels: usize, speed: f64) -> Vec<f32> {
     out
 }
 
-/// The first frame of an image file.
-fn first_picture(path: &std::path::Path) -> Result<Picture> {
-    let mut frames = picture::load(path, None)?;
-    Ok(frames.remove(0).0)
+/// The first frame of an image file, with any scaling warning.
+fn first_picture(path: &std::path::Path) -> Result<(Picture, Option<String>)> {
+    let mut loaded = picture::load(path, None)?;
+    Ok((loaded.frames.remove(0).0, loaded.warning))
 }
 
 /// Sleep until `at` on the host clock, in steps so `stop` is noticed.

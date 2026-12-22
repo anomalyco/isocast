@@ -410,3 +410,52 @@ impl DragStart {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_only_items_have_no_placement_or_snap_targets() {
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 1280
+height = 720
+fps = 30
+[[sources]]
+id = "bg"
+kind = "color"
+color = "#112233"
+[[sources]]
+id = "mic"
+kind = "microphone"
+[[sources]]
+id = "music"
+kind = "media"
+files = ["music.mp3"]
+[[scenes]]
+id = "main"
+items = [
+  { source = "bg", rect = { x = 100, y = 100, width = 400, height = 300 } },
+  { source = "mic" },
+  { source = "music" },
+]
+[recording]
+folder = "/nonexistent/rec"
+[recording.program]
+encoder = { codec = "h264", quality = 70 }
+"##,
+        )
+        .unwrap();
+        let items = &setup.scenes[0].items;
+        assert!(Placement::of(&items[0], Frame::ROOT).is_some());
+        assert!(Placement::of(&items[1], Frame::ROOT).is_none());
+        assert!(Placement::of(&items[2], Frame::ROOT).is_none());
+        let drag = DragStart::new(&setup, items, &[&items[0]], Kind::Move, None).unwrap();
+        assert_eq!(drag.targets[0], [0.0, 640.0, 1280.0]);
+        assert_eq!(drag.targets[1], [0.0, 360.0, 720.0]);
+    }
+}

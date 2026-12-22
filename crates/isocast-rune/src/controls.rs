@@ -3,6 +3,8 @@
 
 mod camera;
 mod readouts;
+#[cfg(test)]
+mod tests;
 mod transition;
 
 use isocast_protocol::CanvasId;
@@ -11,7 +13,7 @@ use isocast_protocol::api::{
     StopParams, StreamStartParams, Streaming,
 };
 use isocast_protocol::replay::{ReplayParams, ReplaySaved, ReplayState, ReplayStatus};
-use isocast_protocol::stream::{StreamState, StreamStatus};
+use isocast_protocol::stream::{StreamService, StreamState, StreamStatus};
 use rune::{Color, El, ScrollSpec, col, row};
 use serde::de::DeserializeOwned;
 
@@ -331,6 +333,15 @@ fn extra_streams(s: &App) -> impl Iterator<Item = (CanvasId, &[StreamStatus])> {
     )
 }
 
+/// Every canvas's live Twitch destinations.
+pub(crate) fn live_on_twitch(s: &App) -> impl Iterator<Item = &StreamStatus> {
+    s.session
+        .streams
+        .iter()
+        .chain(extra_streams(s).flat_map(|(_, streams)| streams))
+        .filter(|x| x.service == StreamService::Twitch && x.state == StreamState::Live)
+}
+
 fn stream_on(s: &App) -> bool {
     s.session
         .stream
@@ -443,6 +454,9 @@ pub fn stream(s: &mut App) {
         };
         let before = destinations(s, id).to_vec();
         request::<Streaming>(s, method, move |s, result| {
+            if start && let Ok(reply) = &result {
+                started_notes(s, &reply.notes);
+            }
             match result {
                 // A watch event may already have supplied newer counters or
                 // reported a failure after this reply was produced.
@@ -483,6 +497,13 @@ pub fn stream(s: &mut App) {
                 s.refresh_status();
             }
         });
+    }
+}
+
+/// What viewers would notice, said once when the stream starts.
+pub(crate) fn started_notes(s: &mut App, notes: &[String]) {
+    if !notes.is_empty() {
+        s.toast_long(format!("You’re live, but {}.", notes.join("; ")));
     }
 }
 
@@ -575,7 +596,7 @@ fn enabled(button: El, on: bool) -> El {
     }
 }
 
-fn warning() -> Color {
+pub(crate) fn warning() -> Color {
     Color::srgb(0xff8f3f)
 }
 

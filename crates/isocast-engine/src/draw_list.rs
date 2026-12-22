@@ -256,7 +256,16 @@ impl DrawList {
                         write_picture(gpu, &texture.texture, picture);
                         texture
                     }
-                    None => Arc::new(content_texture(gpu, renderer, picture)),
+                    None => match content_texture(gpu, renderer, picture) {
+                        Ok(texture) => Arc::new(texture),
+                        Err(err) => {
+                            isocast_diagnostics::diagnostic!(
+                                "warn";
+                                "isocastd: skipping oversized content picture: {err:#}"
+                            );
+                            return None;
+                        }
+                    },
                 };
                 textures.insert(content.key, texture.clone());
                 Some(texture)
@@ -1248,7 +1257,10 @@ impl DrawList {
             self.draws += self.encode_one(renderer, encoder, scene, target, wgpu::Color::BLACK);
             return;
         }
-        let frame = self.encode_canvas(gpu, renderer, encoder, scene, filters, at);
+        let Some(frame) = self.encode_canvas(gpu, renderer, encoder, scene, filters, at) else {
+            self.draws += self.encode_one(renderer, encoder, scene, target, wgpu::Color::BLACK);
+            return;
+        };
         let target = target.texture();
         let size = (target.width(), target.height());
         let layer = Layer::full(&frame, size.0, size.1);
@@ -1291,10 +1303,10 @@ impl DrawList {
         scene: usize,
         filters: &mut Filters,
         at: Time,
-    ) -> GpuFrame {
+    ) -> Option<GpuFrame> {
         self.encode_nested(gpu, renderer, encoder, scene, filters, at);
         self.draw_canvas(gpu, renderer, encoder, scene, filters, at);
-        self.canvas_frame(scene).expect("drawn above")
+        self.canvas_frame(scene)
     }
 
     /// Draw one complete composite into its chain, keeping the last pass
@@ -1339,9 +1351,20 @@ impl DrawList {
                 *canvas = Some(Canvas::new(gpu, renderer, &texture));
             }
         } else {
-            canvas.get_or_insert_with(|| {
-                Canvas::new(gpu, renderer, &canvas_texture(gpu, renderer.format(), size))
-            });
+            if canvas.is_none() {
+                match canvas_texture(gpu, renderer.format(), size) {
+                    Ok(texture) => *canvas = Some(Canvas::new(gpu, renderer, &texture)),
+                    Err(err) => {
+                        isocast_diagnostics::diagnostic!(
+                            "warn";
+                            "isocastd: nested scene canvas {}×{} skipped: {err:#}",
+                            size.0,
+                            size.1
+                        );
+                        return;
+                    }
+                }
+            }
             let view = &self.canvases[scene].as_ref().expect("made above").view;
             draws = self.encode_one(renderer, encoder, scene, view, wgpu::Color::TRANSPARENT);
         }
@@ -1563,13 +1586,17 @@ impl DrawList {
 /// `picture` (straight-alpha RGBA) as a texture, sampled as a captured
 /// BGRA frame is (the same texels, so content draws as the same picture
 /// shown by a source would).
-fn content_texture(gpu: &Gpu, renderer: &Renderer, picture: &Picture) -> ContentTexture {
+fn content_texture(
+    gpu: &Gpu,
+    renderer: &Renderer,
+    picture: &Picture,
+) -> anyhow::Result<ContentTexture> {
     let size = wgpu::Extent3d {
         width: picture.width,
         height: picture.height,
         depth_or_array_layers: 1,
     };
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = gpu.create_texture_checked(&wgpu::TextureDescriptor {
         label: Some("content"),
         size,
         mip_level_count: 1,
@@ -1578,10 +1605,10 @@ fn content_texture(gpu: &Gpu, renderer: &Renderer, picture: &Picture) -> Content
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
+    })?;
     write_picture(gpu, &texture, picture);
     let group = renderer.planes_group(gpu, &texture, &texture);
-    ContentTexture {
+    Ok(ContentTexture {
         texels: Texels {
             width: picture.width,
             height: picture.height,
@@ -1589,7 +1616,7 @@ fn content_texture(gpu: &Gpu, renderer: &Renderer, picture: &Picture) -> Content
         },
         texture,
         group,
-    }
+    })
 }
 
 /// Write `picture` into `texture`, a content texture its size (queued

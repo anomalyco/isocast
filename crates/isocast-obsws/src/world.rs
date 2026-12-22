@@ -304,7 +304,7 @@ pub fn kind_for(kind: &str) -> &'static str {
         "slideshow" => "slideshow_v2",
         "text" => "text_ft2_source_v2",
         "media" => "ffmpeg_source",
-        "browser" => "browser_source",
+        "browser" | "chat" => "browser_source",
         "test_pattern" => "isocast_test_pattern",
         "tone" => "isocast_tone",
         _ => "isocast_plugin",

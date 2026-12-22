@@ -177,9 +177,9 @@ Reconnecting after the connection to the server drops.
 
 | Field | Type | Description |
 |---|---|---|
-| `delay_seconds` | integer | Seconds to wait before each attempt. Default `2`. |
+| `delay_seconds` | integer (optional) | Fixed seconds to wait before each attempt. When omitted, gaps grow from 2 s up to 30 s with small jitter. |
 | `enabled` | boolean |  Default `true`. |
-| `max_retries` | integer | Attempts before giving up (the stream then shows `failed`). Default `25`. |
+| `max_retries` | integer (optional) | Attempts before giving up (the stream then shows `failed`). When omitted, a stream that has been live keeps retrying network errors for up to 2 hours of continuous outage. |
 
 ## DeveloperSettings
 
@@ -569,13 +569,14 @@ One of:
 
 ## TextSource
 
-Text (OBS's Text source), from `text`, a file or a data key, in a font, with an optional outline, shadow and background.
+Text (OBS's Text source), from `text`, a file, a data key or a countdown, in a font, with an optional outline, shadow and background.
 
 | Field | Type | Description |
 |---|---|---|
 | `align` | [TextAlign](#textalign) |  Default `"left"`. |
 | `background` | [Color](#color) (optional) | A colour behind the text box. |
 | `color` | [Color](#color) |  Default `"#ffffff"`. |
+| `countdown_seconds` | integer (optional) | Or a countdown from this many seconds, as `M:SS`. It starts each time the program shows it, and shows nothing once it has run out. Only a text source counts down, not an item's `content`. |
 | `data` | string (optional) | Or a data key whose value it shows, drawn again when the value changes (`isocast data set KEY VALUE`, MCP set_data): strings as they are, numbers formatted, anything else as JSON; nothing while the key isn't set. |
 | `file` | string (optional) | Or a file to read the text from, re-read when it changes: absolute, `~/...`, or relative to the setup file. |
 | `font` | string | A font family installed on this Mac, like "Helvetica Neue" or "Menlo". Default `"Helvetica Neue"`. |
@@ -1341,6 +1342,7 @@ Plus one of these, chosen by its tag:
 - `kind = "text"`: [TextSource](#textsource)
 - `kind = "media"`: [MediaSource](#mediasource)
 - `kind = "browser"`: [BrowserSource](#browsersource)
+- `kind = "chat"`: [ChatSource](#chatsource)
 - `kind = "test_pattern"`: [TestPatternSource](#testpatternsource)
 - `kind = "tone"`: [ToneSource](#tonesource)
 
@@ -1354,6 +1356,7 @@ How an audio source sounds in the program mix, and its sync offset. ISO files ke
 | `follow_scene` | boolean | Hear this source only while a visible item of it is on air on the output's canvas. Off by default: the source plays in every scene. Independent of ISO routing and mute. |
 | `gain_db` | number | Volume change in the program mix, in dB (0 keeps it as captured). Default `0.0`. |
 | `iso` | boolean (optional) | Include this source's own sound in its ISO. Absent follows the ISO audio policy; false is an explicit opt-out, true an explicit opt-in. |
+| `leave_out_of_vod` | boolean | Exclude this source from Twitch's VOD audio track. Live audio and recordings are unchanged. Enable on at least one source before going live. |
 | `monitor` | [Monitoring](#monitoring) | Whether it is heard through the monitoring device (`audio.monitoring_device`) while recording, after gain, mute and balance. Default `"off"`. |
 | `mono` | boolean | Downmix stereo to mono in the program and monitoring, before balance: (left + right) / 2 in both channels. Raw ISO audio stays as captured. |
 | `muted` | boolean | Left out of the program mix. Default `false`. |
@@ -1541,6 +1544,8 @@ A camera, capture card, Continuity Camera, or an iPhone or iPad screen over USB.
 | Field | Type | Description |
 |---|---|---|
 | `device` (required) | string | An id from `isocast devices`, a name, or part of a name (the shortest name containing it wins). |
+| `device_model` | string (optional) | Remembered model id of the camera, paired with `device_name` when falling back after a port change. |
+| `device_name` | string (optional) | Remembered display name of the camera, used as a fallback if its USB port or cable changes and gives it a new id. |
 | `fps` | integer (optional) | |
 | `height` | integer (optional) | |
 | `width` | integer (optional) | |
@@ -1553,6 +1558,8 @@ A microphone or audio interface input.
 |---|---|---|
 | `channels` | list of integer (optional) | Which of the device's input channels to record, numbered from 1 as `isocast devices` lists them: one (`[1]`, a mic on input 1) is recorded as centred mono at full level; two (`[1, 2]`, `[3, 4]`) as left and right. Absent records inputs 1 and 2 as left and right (a 1-input device's input as one channel), on larger interfaces too; pick other inputs here. |
 | `device` | string | "default", or an id, name or part of a name from `isocast devices`. Default `"default"`. |
+| `device_model` | string (optional) | Remembered model id of the microphone, paired with `device_name` when falling back after a port change. |
+| `device_name` | string (optional) | Remembered display name of the microphone, used as a fallback if its USB port or cable changes and gives it a new id. |
 
 ## SystemAudioSource
 
@@ -1570,7 +1577,14 @@ A solid colour (OBS's Color Source).
 |---|---|---|
 | `color` (required) | [Color](#color) | `#rgb`, `#rrggbb` or `#rrggbbaa`. |
 | `height` | integer (optional) | |
+| `placeholder_for` | [PlaceholderFor](#placeholderfor) (optional) | Set by templates or `init_setup` when this colour stands in for a missing screen or camera. Survives save, undo, and rename, and clears automatically when the source is given a real kind (`display` or `camera`). |
 | `width` | integer (optional) | Size in pixels; the canvas size if absent. |
+
+## PlaceholderFor
+
+Which real device kind a template/init placeholder colour source stands in for.
+
+One of: `"screen"`, `"camera"`.
 
 ## SlideshowSource
 
@@ -1612,6 +1626,30 @@ A web page (OBS's Browser Source), rendered by WebKit at a set size, transparent
 | `shutdown_when_hidden` | boolean | Unload the page while the program doesn't show it, and load it afresh when it does (OBS's "Shutdown source when not visible"). |
 | `url` | string (optional) | An http(s) or file URL. |
 | `width` | integer | The page's size in CSS pixels. Default `800`. |
+
+## ChatSource
+
+A live chat, drawn by Isocast on a transparent background, newest message at the bottom. Twitch's is read anonymously: no login or key, and Isocast can't write in it. Messages moderators delete, and chats they clear, disappear at once. Nothing is kept on disk.
+
+| Field | Type | Description |
+|---|---|---|
+| `align` | [TextAlign](#textalign) | The side messages line up on. Default `"left"`. |
+| `channel` (required) | string | The channel's name, as in its address: `twitch.tv/NAME`. |
+| `height` | integer | Its height in pixels: only whole messages that fit show. Default `720`. |
+| `hide_commands` | boolean | Leave out messages that are commands for bots (`!uptime`). Default `true`. |
+| `max_messages` | integer | The most messages shown at once, however many fit. Default `50`. |
+| `name_colors` | boolean | Show each name in the colour its owner chose, lightened where it would be too dark to read; else every name is white. Default `true`. |
+| `service` | [ChatService](#chatservice) |  Default `"twitch"`. |
+| `text_size` | integer | Text size in pixels. Default `28`. |
+| `width` | integer | The chat's width in pixels, where messages wrap. Default `480`. |
+
+## ChatService
+
+The service a chat is read from.
+
+One of:
+
+- `"twitch"`: Twitch, read anonymously: no account, login or key.
 
 ## TestPatternSource
 

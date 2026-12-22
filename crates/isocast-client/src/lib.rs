@@ -302,16 +302,159 @@ mod remote_tests {
         server.disable();
         Ok(())
     }
+
+    #[test]
+    fn client_set_by_stamps_envelope_on_call_and_call_value() -> Result<()> {
+        use isocast_remote::{Hooks, Identity, PairedClient, Pins, Server, pairing::Pairing};
+
+        let engine = Arc::new(Identity::from_pkcs8(&Identity::generate()?)?);
+        let identity = Identity::from_pkcs8(&Identity::generate()?)?;
+        let server = Server::bind(
+            engine.clone(),
+            vec![PairedClient {
+                spki: identity.spki().to_vec(),
+                name: "by-test".into(),
+            }],
+            Arc::new(Pairing::default()),
+            "127.0.0.1".parse()?,
+            Some(0),
+            Hooks {
+                on_link: Box::new(|_| false),
+                paired: Box::new(|_, _| Err(std::io::Error::other("pre-paired"))),
+                connected: Box::new(|stream| {
+                    let mut writer = stream.try_clone().unwrap();
+                    for line in BufReader::new(stream).lines() {
+                        let Ok(line) = line else { break };
+                        let Ok(raw) = serde_json::from_str::<Value>(&line) else {
+                            break;
+                        };
+                        let id = raw["id"].as_u64().unwrap();
+                        let reply = Response::ok(
+                            id,
+                            serde_json::json!({
+                                "seen_by": raw.get("by").cloned().unwrap_or(Value::Null),
+                                "method": raw["method"]
+                            }),
+                        );
+                        if writeln!(writer, "{}", serde_json::to_string(&reply).unwrap()).is_err() {
+                            break;
+                        }
+                    }
+                }),
+            },
+        )?;
+        let pins = Arc::new(Pins::default());
+        pins.insert(engine.spki().to_vec())?;
+        let config = isocast_remote::client_config(&identity, pins)?;
+        let stream = isocast_remote::connect(server.local_addr(), config)?;
+        let mut client = Client::new(UnixStream::Tls(stream))?;
+        client.set_by("mcp:opencode");
+
+        let typed: Value = client.call(Method::HistoryUndo(None))?;
+        assert_eq!(typed["seen_by"], "mcp:opencode");
+        assert_eq!(typed["method"], "history_undo");
+
+        let raw = client.call_value("history_undo", None)?;
+        assert_eq!(raw["seen_by"], "mcp:opencode");
+        assert_eq!(raw["method"], "history_undo");
+
+        server.disable();
+        Ok(())
+    }
+
+    #[test]
+    fn remote_apply_checked_timeout_covers_wait_plus_pictures() {
+        assert_eq!(
+            remote_read_timeout(&serde_json::json!({"method": "status"})),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            remote_read_timeout(&serde_json::json!({"method": "start"})),
+            Duration::from_secs(180)
+        );
+        assert!(
+            remote_read_timeout(&serde_json::json!({"method": "apply_checked", "params": {}}))
+                >= Duration::from_secs(60)
+        );
+        assert_eq!(
+            remote_read_timeout(&serde_json::json!({
+                "method": "apply_checked",
+                "params": { "wait_seconds": 45.0 }
+            })),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            remote_read_timeout(&serde_json::json!({
+                "method": "apply_checked",
+                "params": { "wait_seconds": 60.0 }
+            })),
+            Duration::from_secs(105)
+        );
+    }
+}
+
+static DEFAULT_BY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Read timeout for a remote (TLS) JSON-RPC request: `apply_checked` gets its
+/// `wait_seconds` plus headroom for contact-sheet pictures so a remote client
+/// does not give up after 30 s while the change is already saved.
+fn remote_read_timeout(audit: &Value) -> Duration {
+    let method = audit["method"].as_str().unwrap_or_default();
+    let seconds = if matches!(method, "start" | "stop" | "request_stop") {
+        180
+    } else if method == "apply_checked" {
+        let wait = audit
+            .pointer("/params/wait_seconds")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(isocast_protocol::agent::DEFAULT_WAIT_SECONDS)
+            .min(isocast_protocol::agent::MAX_WAIT_SECONDS);
+        (wait.ceil() as u64).saturating_add(45).max(60)
+    } else {
+        30
+    };
+    Duration::from_secs(seconds)
+}
+
+fn normalize_by(by: &str) -> Option<String> {
+    let trimmed = by.trim();
+    (!trimmed.is_empty()).then(|| trimmed.chars().take(80).collect())
+}
+
+/// Set the default envelope `by` author label stamped on every new [`Client`]
+/// created in this process (e.g. `"cli"`, `"app"`, or `"mcp:<client>"`).
+pub fn set_default_by(by: impl AsRef<str>) {
+    *DEFAULT_BY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = normalize_by(by.as_ref());
+}
+
+fn default_by() -> Option<String> {
+    DEFAULT_BY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 pub struct Client {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     next_id: u64,
+    by: Option<String>,
     hello: Option<isocast_protocol::hello::Hello>,
     compatibility_error: Option<String>,
     handoff_warning: Option<String>,
     pending_update: Option<PendingEngineUpdate>,
+}
+
+fn is_unknown_param_error(err: &anyhow::Error, fields: &[&str]) -> bool {
+    err.downcast_ref::<DaemonError>().is_some_and(|e| {
+        e.code() == RpcError::INVALID_PARAMS
+            && fields.iter().any(|field| {
+                e.0.message
+                    .starts_with(&format!("params.{field}: unknown field "))
+            })
+    })
 }
 
 /// An error the daemon returned, with its JSON-RPC code.
@@ -692,6 +835,7 @@ impl Client {
             writer: stream.try_clone()?,
             reader: BufReader::new(stream),
             next_id: 1,
+            by: default_by(),
             hello: None,
             compatibility_error: None,
             handoff_warning: None,
@@ -699,12 +843,37 @@ impl Client {
         })
     }
 
+    /// Stamp every request sent by this client (`call`, `call_value`,
+    /// `call_value_until`) with a top-level `by` author label (up to 80 chars).
+    pub fn set_by(&mut self, by: impl AsRef<str>) {
+        self.by = normalize_by(by.as_ref());
+    }
+
+    /// Current top-level `by` author label stamped on requests, if any.
+    pub fn by(&self) -> Option<&str> {
+        self.by.as_deref()
+    }
+
     /// Call a method and decode its result. Errors the daemon reports come
     /// back as [`DaemonError`].
     pub fn call<T: DeserializeOwned>(&mut self, method: Method) -> Result<T> {
         let status = matches!(method, Method::Status);
         let id = self.next_id();
-        let mut result = self.request(&Request::new(id, method))?;
+        let mut request = Request::new(id, method).with_by(self.by.clone());
+        let mut result = match (self.request(&request), &mut request.method) {
+            // Older engines reject these fields while parsing, before dispatch.
+            // Never replay a change on a transport failure or an apply error.
+            (Err(err), Method::Apply(params))
+                if (params.by.is_some() || params.message.is_some())
+                    && is_unknown_param_error(&err, &["by", "message"]) =>
+            {
+                params.by = None;
+                params.message = None;
+                request.id = self.next_id();
+                self.request(&request)?
+            }
+            (other, _) => other?,
+        };
         // A running (older) daemon cannot report a client-side handoff
         // decision. Carry it in the existing diagnostics object for CLI
         // status --json and MCP get_status without changing the wire schema.
@@ -724,10 +893,38 @@ impl Client {
     pub fn call_value(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
         let id = self.next_id();
         let mut request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method});
+        if let Some(by) = &self.by {
+            request["by"] = Value::String(by.clone());
+        }
         if let Some(params) = params {
             request["params"] = params;
         }
         self.request(&request)
+    }
+
+    /// Like [`Self::call_value`], bounded by `deadline`.
+    pub fn call_value_until(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Instant,
+    ) -> Result<Value> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("timed out before calling `{method}`");
+        }
+        let id = self.next_id();
+        let mut request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method});
+        if let Some(by) = &self.by {
+            request["by"] = Value::String(by.clone());
+        }
+        if let Some(params) = params {
+            request["params"] = params;
+        }
+        self.reader.get_ref().set_read_timeout(Some(left))?;
+        let res = self.request_until(&request, Some(deadline));
+        let _ = self.reader.get_ref().set_read_timeout(None);
+        res
     }
 
     fn next_id(&mut self) -> u64 {
@@ -760,16 +957,16 @@ impl Client {
             })
             .into());
         }
+        let method_name = audit["method"].as_str().unwrap_or_default();
         if self.writer.peer().is_some() {
-            let method = audit["method"].as_str().unwrap_or_default();
-            let seconds = if matches!(method, "start" | "stop" | "request_stop") {
-                180
-            } else {
-                30
+            let default_timeout = remote_read_timeout(&audit);
+            let read_timeout = match reply_deadline {
+                Some(deadline) => deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1)),
+                None => default_timeout,
             };
-            self.reader
-                .get_ref()
-                .set_read_timeout(Some(Duration::from_secs(seconds)))?;
+            self.reader.get_ref().set_read_timeout(Some(read_timeout))?;
             self.writer
                 .set_write_timeout(Some(Duration::from_secs(5)))?;
         }
@@ -790,9 +987,12 @@ impl Client {
                     {
                         let left = deadline.saturating_duration_since(Instant::now());
                         if left.is_zero() {
-                            bail!(
-                                "timed out waiting for idle shutdown; no replacement was launched"
-                            );
+                            if method_name == "shutdown_if_idle" {
+                                bail!(
+                                    "timed out waiting for idle shutdown; no replacement was launched"
+                                );
+                            }
+                            bail!("timed out waiting for `{method_name}` reply");
                         }
                         self.reader.get_ref().set_read_timeout(Some(left))?;
                     }
@@ -940,6 +1140,58 @@ impl Client {
                 .unwrap_or_default())
         });
         Ok((live, events))
+    }
+
+    /// Turn this connection into an interruptible event stream whose reads
+    /// return `Ok(None)` when a bounded timeout expires.
+    pub fn watch_stream(mut self, params: Option<WatchParams>) -> Result<(Value, EventStream)> {
+        let params = params.map(serde_json::to_value).transpose()?;
+        let live = self.call_value("watch", params)?;
+        Ok((
+            live,
+            EventStream {
+                reader: self.reader,
+                line: String::new(),
+            },
+        ))
+    }
+}
+
+/// Event-driven reader over a `watch` connection supporting bounded timeouts.
+pub struct EventStream {
+    reader: BufReader<UnixStream>,
+    line: String,
+}
+
+impl EventStream {
+    /// Wait up to `timeout` for the next event. Returns `Ok(None)` on timeout
+    /// so callers can check cancellation or an outer deadline cleanly.
+    pub fn next_timeout(&mut self, timeout: Duration) -> Result<Option<Value>> {
+        self.reader.get_ref().set_read_timeout(Some(timeout))?;
+        self.line.clear();
+        match self.reader.read_line(&mut self.line) {
+            Ok(0) => bail!("lost the connection to isocastd"),
+            Ok(_) => {
+                let trimmed = self.line.trim_end_matches(['\r', '\n']);
+                let mut notification: Value = serde_json::from_str(trimmed)
+                    .with_context(|| format!("isocastd sent an unreadable event: {trimmed}"))?;
+                Ok(Some(
+                    notification
+                        .get_mut("params")
+                        .map(Value::take)
+                        .unwrap_or_default(),
+                ))
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err).context("lost the connection to isocastd"),
+        }
     }
 }
 

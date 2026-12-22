@@ -57,6 +57,26 @@ const PING_RESPONSE: u16 = 7;
 /// roots and every other check stay as they are.
 pub const CA_FILE_ENV: &str = "ISOCAST_STREAM_CA_FILE";
 
+/// The server answered and explicitly refused the connection or publish
+/// (bad stream key, stream not allowed, unauthorized), rather than a
+/// network or transport failure.
+#[derive(Debug)]
+pub(crate) struct ServerRefused(pub String);
+
+impl std::fmt::Display for ServerRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ServerRefused {}
+
+/// Whether `err` came from an explicit server refusal (rejected key,
+/// disallowed stream, or RTMP `_error`).
+pub(crate) fn is_server_refused(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<ServerRefused>())
+}
+
 /// TCP, or TLS over TCP for RTMPS.
 enum Transport {
     Plain(TcpStream),
@@ -111,6 +131,8 @@ pub(crate) struct Connection {
     server_window: Option<u32>,
     /// Bytes written to the socket, protocol included.
     pub(crate) bytes_sent: u64,
+    /// None when the server did not advertise the enhancement.
+    pub(super) multitrack: Option<bool>,
     /// The server's first and latest acknowledgement (when, and its byte
     /// count), for the upload test.
     acks: Option<((Instant, u32), (Instant, u32))>,
@@ -154,6 +176,7 @@ impl Connection {
         key: &str,
         timeout: Duration,
         stop: &AtomicBool,
+        vod: bool,
     ) -> Result<Self> {
         let until = Until {
             deadline: Instant::now() + timeout,
@@ -176,11 +199,12 @@ impl Connection {
             acknowledged: 0,
             server_window: None,
             bytes_sent: 0,
+            multitrack: None,
             acks: None,
         };
         connection.handshake(until).context("RTMP handshake")?;
         connection.send_control(SET_CHUNK_SIZE, &(CHUNK_SIZE as u32).to_be_bytes())?;
-        connection.start(server, key, until)?;
+        connection.start(server, key, until, vod)?;
         until.next_wait()?;
         connection
             .transport
@@ -219,26 +243,22 @@ impl Connection {
 
     /// `connect`, then `releaseStream`, `FCPublish`, `createStream` and
     /// `publish`, waiting for the server's answers.
-    fn start(&mut self, server: &ServerUrl, key: &str, until: Until) -> Result<()> {
-        let url = server.to_string();
-        let connect = self.command(
-            "connect",
-            &[Amf::object(&[
-                ("app", Amf::string(&server.app)),
-                ("type", Amf::string("nonprivate")),
-                ("flashVer", Amf::string("FMLE/3.0 (compatible; FMSc/1.0)")),
-                ("swfUrl", Amf::string(&url)),
-                ("tcUrl", Amf::string(&url)),
-            ])],
-            0,
-        )?;
+    fn start(&mut self, server: &ServerUrl, key: &str, until: Until, vod: bool) -> Result<()> {
+        let connect = self.command("connect", &[connect_properties(server, vod)], 0)?;
         let reply = self.wait_for_result(connect, until).context("connect")?;
+        if vod {
+            self.multitrack = multitrack_support(&reply);
+        }
         if let Some(code) = info(&reply)
             .and_then(|i| i.get("code"))
             .and_then(Amf::as_str)
             && code != "NetConnection.Connect.Success"
         {
-            bail!("the server refused the connection: {}", describe(&reply));
+            return Err(ServerRefused(format!(
+                "the server refused the connection: {}",
+                describe(&reply)
+            ))
+            .into());
         }
         self.command("releaseStream", &[Amf::Null, Amf::string(key)], 0)?;
         self.command("FCPublish", &[Amf::Null, Amf::string(key)], 0)?;
@@ -270,13 +290,27 @@ impl Connection {
                 .unwrap_or_default();
             match name {
                 "onStatus" if code == "NetStream.Publish.Start" => return Ok(()),
-                "onStatus" if level == "error" || code.contains("Fail") || code.contains("Bad") => {
-                    bail!(
+                "onStatus"
+                    if level == "error"
+                        || code.contains("Fail")
+                        || code.contains("Bad")
+                        || code.contains("Reject")
+                        || code.contains("Denied")
+                        || code.contains("Unauth") =>
+                {
+                    return Err(ServerRefused(format!(
                         "the server refused to publish: {}; check the stream key",
                         describe(&values)
-                    )
+                    ))
+                    .into());
                 }
-                "_error" | "close" => bail!("the server refused to publish: {}", describe(&values)),
+                "_error" | "close" => {
+                    return Err(ServerRefused(format!(
+                        "the server refused to publish: {}",
+                        describe(&values)
+                    ))
+                    .into());
+                }
                 _ => {}
             }
         }
@@ -306,7 +340,11 @@ impl Connection {
             match name {
                 "_result" if id == Some(transaction) => return Ok(values),
                 "_error" if id == Some(transaction) => {
-                    bail!("the server refused: {}", describe(&values))
+                    return Err(ServerRefused(format!(
+                        "the server refused: {}",
+                        describe(&values)
+                    ))
+                    .into());
                 }
                 "close" => bail!("the server closed the connection: {}", describe(&values)),
                 _ => {}
@@ -819,6 +857,58 @@ fn same_prefix(a: &[u8; 16], b: &[u8; 16], mask: &[u8; 16]) -> bool {
     mask.iter().any(|&m| m != 0) && (0..16).all(|i| a[i] & mask[i] == b[i] & mask[i])
 }
 
+// Enhanced RTMP v2, "Extending NetConnection connect": publish AAC
+// (CanEncode) and advertise only the multitrack bit of capsEx.
+fn connect_properties(server: &ServerUrl, vod: bool) -> Amf {
+    let url = server.to_string();
+    let mut fields = vec![
+        ("app", Amf::string(&server.app)),
+        ("type", Amf::string("nonprivate")),
+        ("flashVer", Amf::string("FMLE/3.0 (compatible; FMSc/1.0)")),
+        ("swfUrl", Amf::string(&url)),
+        ("tcUrl", Amf::string(&url)),
+    ];
+    if vod {
+        fields.push(("capsEx", Amf::Number(2.0)));
+        fields.push((
+            "audioFourCcInfoMap",
+            Amf::object(&[("mp4a", Amf::Number(2.0))]),
+        ));
+    }
+    Amf::object(&fields)
+}
+
+/// A server SHOULD echo capabilities, but many (including FFmpeg in
+/// listen mode) omit them. Distinguish that from an explicit refusal.
+fn multitrack_support(reply: &[Amf]) -> Option<bool> {
+    let field = |name: &str| reply.iter().skip(2).find_map(|v| v.get(name));
+    let multi = field("capsEx")
+        .and_then(Amf::as_f64)
+        .map(|mask| mask as u32 & 2 != 0);
+    let aac = field("audioFourCcInfoMap")
+        .map(|map| {
+            // Either CanDecode or CanForward, including the wildcard.
+            ["*", "mp4a"].iter().any(|key| {
+                map.get(key)
+                    .and_then(Amf::as_f64)
+                    .is_some_and(|mask| mask as u32 & 5 != 0)
+            })
+        })
+        .or_else(|| match field("fourCcList") {
+            Some(Amf::StrictArray(codecs)) => Some(
+                codecs
+                    .iter()
+                    .any(|c| matches!(c.as_str(), Some("*" | "mp4a"))),
+            ),
+            _ => None,
+        });
+    match (multi, aac) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
 /// The info object of a `_result`, `_error` or `onStatus`: the first
 /// object after the transaction id.
 fn info(values: &[Amf]) -> Option<&Amf> {
@@ -1105,6 +1195,43 @@ mod tests {
         ));
         assert!(maybe_local("studio.local") && maybe_local("[fd00::2]") && maybe_local("10.0.0.5"));
         assert!(!maybe_local("live.twitch.tv") && !maybe_local("8.8.8.8"));
+    }
+
+    #[test]
+    fn vod_negotiation_distinguishes_silence_from_refusal_and_leaves_legacy_connect_alone() {
+        let server = ServerUrl::parse("rtmp://127.0.0.1/live").unwrap();
+        let legacy = Amf::object(&[
+            ("app", Amf::string("live")),
+            ("type", Amf::string("nonprivate")),
+            ("flashVer", Amf::string("FMLE/3.0 (compatible; FMSc/1.0)")),
+            ("swfUrl", Amf::string(&server.to_string())),
+            ("tcUrl", Amf::string(&server.to_string())),
+        ]);
+        assert_eq!(
+            amf::encode(&[connect_properties(&server, false)]),
+            amf::encode(&[legacy])
+        );
+        let enhanced = connect_properties(&server, true);
+        assert_eq!(enhanced.get("capsEx"), Some(&Amf::Number(2.0)));
+        assert_eq!(
+            enhanced.get("audioFourCcInfoMap").unwrap().get("mp4a"),
+            Some(&Amf::Number(2.0))
+        );
+        let mut reply = vec![Amf::string("_result"), Amf::Number(1.0), Amf::Null];
+        assert_eq!(multitrack_support(&reply), None);
+        reply.push(Amf::object(&[("capsEx", Amf::Number(0.0))]));
+        assert_eq!(multitrack_support(&reply), Some(false));
+        reply[3] = Amf::object(&[("capsEx", Amf::Number(3.0))]);
+        reply[2] = Amf::object(&[(
+            "audioFourCcInfoMap",
+            Amf::object(&[("*", Amf::Number(4.0))]),
+        )]);
+        assert_eq!(multitrack_support(&reply), Some(true));
+        reply[2] = Amf::object(&[(
+            "audioFourCcInfoMap",
+            Amf::object(&[("Opus", Amf::Number(1.0))]),
+        )]);
+        assert_eq!(multitrack_support(&reply), Some(false));
     }
 
     #[test]

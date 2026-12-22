@@ -14,6 +14,7 @@ use super::*;
 
 thread_local! {
     static CALLER: RefCell<Caller> = RefCell::new(Caller::local());
+    static REQUEST_BY: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Marks this thread as answering `caller`'s request until dropped (then
@@ -33,9 +34,32 @@ impl Drop for Entered {
     }
 }
 
+/// Marks this thread as answering a request carrying top-level envelope `by`
+/// until dropped (reset to the prior value on drop, like [`Entered`]).
+pub(crate) struct RequestBy(Option<Option<String>>);
+
+pub(crate) fn enter_request_by(by: Option<String>) -> RequestBy {
+    let normalized = by.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    RequestBy(Some(REQUEST_BY.with(|current| current.replace(normalized))))
+}
+
+impl Drop for RequestBy {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            REQUEST_BY.with(|current| *current.borrow_mut() = before);
+        }
+    }
+}
+
 /// The caller this thread is answering.
 pub(crate) fn current() -> Caller {
     CALLER.with(|current| current.borrow().clone())
+}
+
+/// The client author label on the current request's JSON-RPC envelope (`by`),
+/// if any. Kept separate from [`by`] so event `by` semantics stay network-only.
+pub(crate) fn request_by() -> Option<String> {
+    REQUEST_BY.with(|current| current.borrow().clone())
 }
 
 /// The name events give the caller (`by`): a network caller's, else none.

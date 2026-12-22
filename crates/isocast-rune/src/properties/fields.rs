@@ -42,7 +42,9 @@ pub(super) fn write(p: &mut State, path: &str, value: Value) {
     let kind = obj["kind"].as_str().unwrap_or_default();
     let shape_changed = kind == "shape_mask" && path == "shape";
     let clear: &[&str] = match (kind, path, value.is_null()) {
-        ("text", "file" | "text" | "data", false) => &["text", "file", "data"],
+        ("text", "file" | "text" | "data" | "countdown_seconds", false) => {
+            &["text", "file", "data", "countdown_seconds"]
+        }
         ("browser", "url" | "file", false) => &["url", "file"],
         ("source_mask", "mask_source" | "mask_scene", false) => &["mask_source", "mask_scene"],
         ("crop_pad", "area", false) => &["left", "top", "right", "bottom"],

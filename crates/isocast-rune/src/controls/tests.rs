@@ -1,0 +1,83 @@
+use isocast_protocol::stream::StreamStatus;
+use serde_json::json;
+
+use crate::desk::Desk;
+
+fn dropped(id: &str, wait: f64) -> StreamStatus {
+    serde_json::from_value(json!({
+        "id": id, "service": "twitch", "server": "rtmp://127.0.0.1/live",
+        "state": "reconnecting", "enabled": true, "key_set": true,
+        "next_retry_in_seconds": wait, "outage_frames": 1
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_dropped_stream_says_when_it_tries_next() {
+    let mut desk = Desk::new();
+    desk.rt
+        .update(|s, _| s.session.set_stream(dropped("main", 3.2)));
+    desk.settle();
+    desk.shows("Reconnecting, next try in 4 s · 1 frame lost to outages");
+    desk.hides("main ·");
+
+    // Trying right now.
+    desk.rt
+        .update(|s, _| s.session.set_stream(dropped("main", 0.)));
+    desk.settle();
+    desk.hides("next try");
+
+    // With another destination, which one it is matters.
+    desk.rt.update(|s, _| {
+        s.session.set_stream(dropped("main", 2.));
+        s.session.streams.push(dropped("backup", 2.));
+    });
+    desk.settle();
+    desk.shows("main · Reconnecting, next try in 2 s");
+}
+
+#[test]
+fn a_stream_that_comes_back_says_so_instead_of_reconnecting() {
+    let mut desk = Desk::new();
+    let now = |desk: &mut Desk, state: &str| {
+        let mut stream = json!(dropped("main", 2.));
+        stream["state"] = json!(state);
+        desk.event(json!({"type": "stream", "stream": stream}));
+        desk.settle();
+    };
+    now(&mut desk, "live");
+    desk.hides("live again");
+    now(&mut desk, "reconnecting");
+    desk.shows("Stream is reconnecting");
+    now(&mut desk, "live");
+    desk.shows("Stream is live again");
+    desk.hides("Stream is reconnecting");
+}
+
+#[test]
+fn a_streams_clock_ticks_every_second_between_the_engines_answers() {
+    let mut desk = Desk::new();
+    let stream = |state: &str, elapsed: f64| {
+        let mut stream = json!(dropped("main", 2.6));
+        stream["state"] = json!(state);
+        stream["elapsed_seconds"] = json!(elapsed);
+        stream
+    };
+    desk.event(json!({"type": "stream", "stream": stream("live", 63.2)}));
+    desk.settle();
+    desk.shows("LIVE 00:01:03");
+    for (seconds, clock) in [(0.7, "00:01:03"), (0.2, "00:01:04"), (1., "00:01:05")] {
+        desk.wait(seconds);
+        desk.shows(&format!("LIVE {clock}"));
+        desk.shows(&format!("Streaming for {clock}"));
+    }
+
+    // The engine's own time wins when it answers.
+    desk.event(json!({"type": "stream", "stream": stream("reconnecting", 65.9)}));
+    desk.settle();
+    desk.shows("RECONNECTING 00:01:05");
+    desk.shows("next try in 3 s");
+    desk.wait(0.7);
+    desk.shows("RECONNECTING 00:01:06");
+    desk.shows("next try in 2 s");
+}

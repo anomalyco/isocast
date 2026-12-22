@@ -234,6 +234,7 @@ impl Store {
             profile_path,
             load_error: self.load_error.as_ref().map(|f| f.error.clone()),
             save_error: self.save_error.clone(),
+            history_error: None,
             notes: self.notes.clone(),
         }
     }
@@ -308,7 +309,7 @@ impl Store {
             ));
         }
         let setup = Setup::from_parts(collection, profile);
-        let issues = setup.validate();
+        let issues = setup.validate_loaded();
         if !issues.is_empty() {
             // Each file reads, but together they don't make a valid setup;
             // nothing is moved aside, and the next change replaces both.
@@ -477,7 +478,7 @@ impl Store {
         };
         let setup =
             parsed.map_err(|err| failed(format!("it is not a valid setup: {err}"), Vec::new()))?;
-        let issues = setup.validate();
+        let issues = setup.validate_loaded();
         if !issues.is_empty() {
             return Err(failed(
                 format!("it has {} problem(s)", issues.len()),

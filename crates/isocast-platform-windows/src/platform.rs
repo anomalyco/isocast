@@ -935,7 +935,7 @@ impl Platform for WindowsPlatform {
 
     fn source_open_timeout(&self, source: &SourceKind) -> Duration {
         // Upper bound for a recording waiting on an already opening source.
-        if matches!(source, SourceKind::Browser(_)) {
+        if matches!(source, SourceKind::Browser(_) | SourceKind::Chat(_)) {
             Duration::from_secs(35) // Includes the helper's 30 s REDY deadline.
         } else {
             Duration::from_secs(8)
@@ -943,7 +943,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn begin_source_open(&self, source: &SourceKind) -> isocast_engine::SourceOpenBudget {
-        if matches!(source, SourceKind::Browser(_))
+        if matches!(source, SourceKind::Browser(_) | SourceKind::Chat(_))
             && !self.browser_open_attempted.swap(true, Ordering::Relaxed)
         {
             isocast_engine::SourceOpenBudget {
@@ -1212,6 +1212,7 @@ impl Platform for WindowsPlatform {
             | SourceKind::Slideshow(_)
             | SourceKind::Text(_)
             | SourceKind::Browser(_)
+            | SourceKind::Chat(_)
             | SourceKind::Media(_) => Ok(None),
             other => Err(unsupported(&format!("probing {} sources", other.label()))),
         }
@@ -1908,6 +1909,8 @@ mod tests {
         };
         let mic = SourceKind::Microphone(MicrophoneSource {
             device: "default".into(),
+            device_name: None,
+            device_model: None,
             channels: Some(vec![]),
         });
         assert!(

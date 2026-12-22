@@ -237,3 +237,33 @@ canvas flash + WebAudio beep pulses on both `web` and `program` using
   so `AudioContext` reports `0 ms` WASAPI latency against `32–66 ms` CPU
   Chromium + WARP DWM composition) skip Take 3 while keeping `win_browser`
   strict on `windows-latest`.
+
+## Isocast's own pages: chat
+
+A `chat` source (`crates/isocast-engine/src/chat.rs` and `chat/`) is a page
+built into the engine, rendered like any browser source. The differences:
+
+- **Where it is.** Written to an owner-only temporary folder while the source
+  runs. It holds the settings; messages exist only in the page's memory.
+- **What it can reach.** Its content policy allows its own script and style,
+  `wss://irc-ws.chat.twitch.tv` and pictures from
+  `https://static-cdn.jtvnw.net`, nothing else. Everything in a message is
+  untrusted: text becomes text nodes, a colour must match `#rrggbb`, and an
+  emote's id must match a pattern before it goes into an address.
+- **What it tells the engine** (`BrowserPage::own`; the page posts text to the
+  `isocastPage` handler, which helpers forward as a `PAGE` record):
+  `paint MS` when what it draws changes, `ready` once it has joined, `warn …`
+  while it can't reach the service, `fail …` when it never will. On macOS and
+  Linux no snapshot is taken except after `paint`; on Windows a visual makes
+  pictures only when it changes, so `paint` isn't forwarded.
+- **Opening.** The source opens once the page has joined, or fails with why.
+  Twitch says nothing about a channel that doesn't exist, so one that isn't
+  joined 4.5 s after connecting is reported as missing. With no connection the
+  source runs with a `warning` and the page keeps trying, up to 30 s apart.
+
+CPU on an M5 Max, a 1120×1560 chat on a 4K canvas, all processes, percent of
+one core: a busy channel (about 5 pictures a second) 15%, a silent one 0.6%,
+the same as the engine with no chat.
+
+`ISOCAST_TEST_TWITCH_CHAT=ws://127.0.0.1:PORT` points it at a stand-in server;
+no other address is accepted. `scripts/e2e.py --only chat` uses it.

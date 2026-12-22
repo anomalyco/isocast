@@ -333,7 +333,7 @@ impl<P: Platform> Compositor<P> {
             EncoderFrameFormat::Bgra => (platform.frame_pool(size.0, size.1)?, None),
         };
         let rgb_pool = platform.frame_pool(size.0, size.1)?;
-        let picture = crate::scene::canvas_texture(&gpu, renderer.format(), size);
+        let picture = crate::scene::canvas_texture(&gpu, renderer.format(), size)?;
         let picture_view = picture.create_view(&Default::default());
         let picture_bound = bind(&gpu, to_ycbcr.as_ref(), &picture);
         Ok(Self {
@@ -1012,11 +1012,19 @@ impl<P: Platform> Compositor<P> {
                             tick,
                         );
                         self.gpu.queue.submit([encoder.finish()]);
-                        let key = MaskKey::Scene(compiled.list[scene].id.to_string());
-                        let most = largest(&self.frames, &inputs.masks, used);
-                        let own = Some(compiled.canvas);
-                        self.filters
-                            .set_mask(&self.gpu, &self.renderer, key, &canvas, own, most);
+                        if let Some(canvas) = canvas {
+                            let key = MaskKey::Scene(compiled.list[scene].id.to_string());
+                            let most = largest(&self.frames, &inputs.masks, used);
+                            let own = Some(compiled.canvas);
+                            self.filters.set_mask(
+                                &self.gpu,
+                                &self.renderer,
+                                key,
+                                &canvas,
+                                own,
+                                most,
+                            );
+                        }
                     }
                 }
             }
@@ -1051,9 +1059,31 @@ impl<P: Platform> Compositor<P> {
                         }
                         continue;
                     };
-                    let (imported, cached) = match self.importer.import_cached(&frame)? {
-                        Some(imported) => (imported, true),
-                        None => (self.importer.import(&frame)?, false),
+                    let imported = match self.importer.import_cached(&frame) {
+                        Ok(Some(imported)) => Ok((imported, true)),
+                        Ok(None) => self.importer.import(&frame).map(|i| (i, false)),
+                        Err(err) => Err(err),
+                    };
+                    let (imported, cached) = match imported {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            if self.gpu.is_lost() {
+                                return Err(err);
+                            }
+                            let reason = format!("{err:#}");
+                            isocast_diagnostics::diagnostic!(
+                                "error";
+                                "isocastd: source {id:?} failed GPU import: {reason}"
+                            );
+                            if let Some(slot) = &inputs.slots[index] {
+                                slot.stop(reason);
+                            }
+                            if self.frames[index].take().is_some() {
+                                self.remade[index] = true;
+                            }
+                            list.set_picture(source, None);
+                            continue;
+                        }
                     };
                     let picture = filtered(
                         &mut self.filters,
@@ -1229,9 +1259,23 @@ impl<P: Platform> Compositor<P> {
                     crate::FrameUse::Auxiliary
                 };
                 if let Some(frame) = P::retain_frame(&frame, usage) {
-                    let (imported, cached) = match self.importer.import_cached(&frame)? {
-                        Some(imported) => (imported, true),
-                        None => (self.importer.import(&frame)?, false),
+                    let imported = match self.importer.import_cached(&frame) {
+                        Ok(Some(imported)) => Ok((imported, true)),
+                        Ok(None) => self.importer.import(&frame).map(|i| (i, false)),
+                        Err(err) => Err(err),
+                    };
+                    let (imported, cached) = match imported {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            if self.gpu.is_lost() {
+                                return Err(err);
+                            }
+                            isocast_diagnostics::diagnostic!(
+                                "warn";
+                                "isocastd: exiting source {id:?} skipped on GPU import error: {err:#}"
+                            );
+                            continue;
+                        }
                     };
                     let picture = imported.clone();
                     let grp = group(list, &self.gpu, &self.renderer, &imported, &picture, cached);
@@ -1441,6 +1485,16 @@ impl<P: Platform> Compositor<P> {
                     out.push(id);
                 }
             }
+            for id in [scene, from]
+                .into_iter()
+                .flatten()
+                .filter_map(|scene| self.inputs.as_ref()?.heard.get(scene))
+                .flatten()
+            {
+                if !out.contains(id) {
+                    out.push(id.clone());
+                }
+            }
         }
         if let Some(playing) = &self.stinger {
             out.push(playing.id.as_str().into());
@@ -1490,7 +1544,7 @@ impl<P: Platform> Compositor<P> {
             self.move_tracker.clear();
             self.frozen_move = None;
         }
-        let [(before, before_view), (after, after_view)] = self.scratch().clone();
+        let [(before, before_view), (after, after_view)] = self.scratch()?.clone();
         let render_before = self.freeze_gate.should_render_before(
             feed as u8,
             changing.began,
@@ -1553,7 +1607,7 @@ impl<P: Platform> Compositor<P> {
         let overlays;
         let overlay = match kind {
             TransitionKind::Stinger(stinger) => {
-                overlays = self.overlays().clone();
+                overlays = self.overlays()?.clone();
                 Some(self.stinger_overlay(stinger, changing, limit, &overlays)?)
             }
             _ => None,
@@ -1803,24 +1857,28 @@ impl<P: Platform> Compositor<P> {
                         && frame.width > 0
                         && frame.height > 0
                     {
-                        let tex = crate::scene::canvas_texture(
+                        match crate::scene::canvas_texture(
                             &self.gpu,
                             self.renderer.format(),
                             (frame.width, frame.height),
-                        );
-                        let copy = Layer::full(frame, frame.width, frame.height);
-                        self.renderer.render_on(
-                            &self.gpu,
-                            &tex,
-                            &[copy],
-                            (frame.width, frame.height),
-                            wgpu::Color::TRANSPARENT,
-                        );
-                        Some(GpuFrame {
-                            width: frame.width,
-                            height: frame.height,
-                            pixels: crate::gpu::GpuPixels::Premultiplied(tex),
-                        })
+                        ) {
+                            Ok(tex) => {
+                                let copy = Layer::full(frame, frame.width, frame.height);
+                                self.renderer.render_on(
+                                    &self.gpu,
+                                    &tex,
+                                    &[copy],
+                                    (frame.width, frame.height),
+                                    wgpu::Color::TRANSPARENT,
+                                );
+                                Some(GpuFrame {
+                                    width: frame.width,
+                                    height: frame.height,
+                                    pixels: crate::gpu::GpuPixels::Premultiplied(tex),
+                                })
+                            }
+                            Err(_) => None,
+                        }
                     } else {
                         None
                     };
@@ -1862,24 +1920,29 @@ impl<P: Platform> Compositor<P> {
         )
     }
 
-    fn overlays(&mut self) -> &[wgpu::Texture; 2] {
+    fn overlays(&mut self) -> Result<&[wgpu::Texture; 2]> {
         let (gpu, canvas) = (&self.gpu, self.canvas);
         let format = self.renderer.format();
-        self.overlays.get_or_insert_with(|| {
-            [0, 1].map(|_| crate::scene::canvas_texture(gpu, format, canvas))
-        })
+        if self.overlays.is_none() {
+            let a = crate::scene::canvas_texture(gpu, format, canvas)?;
+            let b = crate::scene::canvas_texture(gpu, format, canvas)?;
+            self.overlays = Some([a, b]);
+        }
+        Ok(self.overlays.as_ref().expect("initialized above"))
     }
 
-    fn scratch(&mut self) -> &[(wgpu::Texture, wgpu::TextureView); 2] {
+    fn scratch(&mut self) -> Result<&[(wgpu::Texture, wgpu::TextureView); 2]> {
         let (gpu, canvas) = (&self.gpu, self.canvas);
         let format = self.renderer.format();
-        self.scratch.get_or_insert_with(|| {
-            [0, 1].map(|_| {
-                let texture = crate::scene::canvas_texture(gpu, format, canvas);
+        if self.scratch.is_none() {
+            let make = || -> Result<(wgpu::Texture, wgpu::TextureView)> {
+                let texture = crate::scene::canvas_texture(gpu, format, canvas)?;
                 let view = texture.create_view(&Default::default());
-                (texture, view)
-            })
-        })
+                Ok((texture, view))
+            };
+            self.scratch = Some([make()?, make()?]);
+        }
+        Ok(self.scratch.as_ref().expect("initialized above"))
     }
 }
 

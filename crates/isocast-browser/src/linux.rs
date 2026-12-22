@@ -25,6 +25,9 @@ const AUDIO_SCRIPT: &str = concat!(
     include_str!("../../isocast-platform-macos/src/browser/audio.js")
 );
 const AUDIO_HANDLER: &str = "isocastAudio";
+/// What Isocast's own pages (`--own`) post to: `paint MS` when what they draw
+/// changes for that long, and text for isocastd.
+const PAGE_HANDLER: &str = "isocastPage";
 /// How long the private display may take to start.
 const DISPLAY_START: Duration = Duration::from_secs(10);
 /// Pictures waiting for isocastd; more are dropped, so memory stays bounded.
@@ -42,6 +45,7 @@ struct Args {
     fps: u32,
     css: String,
     audio: bool,
+    own: bool,
 }
 
 /// The page and its CSS: `page url|file <hex> <hex css>`, the first line
@@ -91,7 +95,7 @@ fn parse_args() -> Result<Args, String> {
         .map_err(|e| format!("reading the page from stdin: {e}"))?;
     let (url, css) = parse_page(&first)?;
     let mut args = std::env::args().skip(1);
-    let (mut width, mut height, mut fps, mut audio) = (0, 0, 0, false);
+    let (mut width, mut height, mut fps, mut audio, mut own) = (0, 0, 0, false, false);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
@@ -103,6 +107,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--fps" => fps = value("--fps")?.parse().map_err(|_| "--fps: a number")?,
             "--audio" => audio = true,
+            "--own" => own = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -116,6 +121,7 @@ fn parse_args() -> Result<Args, String> {
         fps,
         css,
         audio,
+        own,
     })
 }
 
@@ -576,7 +582,7 @@ fn run(args: Args, out: Out) -> i32 {
     view.set_size_request(args.width as i32, args.height as i32);
     if args.audio {
         let audio_out = out.clone();
-        let registered = view.capture_audio(AUDIO_HANDLER, AUDIO_SCRIPT, move |message| {
+        let registered = view.receive_messages(AUDIO_HANDLER, Some(AUDIO_SCRIPT), move |message| {
             if let Some(decoded) = decode_audio(message) {
                 let record = match decoded.timing {
                     Some((resumed, end_us)) if !decoded.bytes.is_empty() => {
@@ -599,6 +605,33 @@ fn run(args: Args, out: Out) -> i32 {
         });
         if !registered {
             out.fail("WebKit could not register the page audio handler");
+            return 3;
+        }
+    }
+    let painting = args.own.then(|| {
+        Rc::new(Painting {
+            until: Cell::new(Instant::now()),
+            changed: Cell::new(true),
+        })
+    });
+    if let Some(painting) = painting.clone() {
+        let page_out = out.clone();
+        let registered = view.receive_messages(PAGE_HANDLER, None, move |message| {
+            if let Some(ms) = message
+                .strip_prefix("paint ")
+                .and_then(|ms| ms.trim().parse::<u32>().ok())
+            {
+                let until = Instant::now() + Duration::from_millis(ms.min(10_000).into());
+                painting.until.set(painting.until.get().max(until));
+                painting.changed.set(true);
+            } else if message.len() <= 4096 {
+                let mut record = Out::record(b"PAGE", message.len());
+                record.extend_from_slice(message.as_bytes());
+                page_out.send_wait(record);
+            }
+        });
+        if !registered {
+            out.fail("WebKit could not register the page's message handler");
             return 3;
         }
     }
@@ -625,6 +658,7 @@ fn run(args: Args, out: Out) -> i32 {
         warned: Cell::new(false),
         load_started: Cell::new(now),
         last_beat: Cell::new(now),
+        painting,
     });
     // WebKit's web process ending leaves a dead view that would never
     // draw again: say why and exit, and isocastd restarts the page.
@@ -752,8 +786,18 @@ struct Pacer {
     warned: Cell<bool>,
     /// When the page (re)started loading.
     load_started: Cell<Instant>,
-    /// When isocastd last heard the page is still loading.
+    /// When isocastd last heard the page is still loading, or still.
     last_beat: Cell<Instant>,
+    /// For Isocast's own pages; others may change at any time.
+    painting: Option<Rc<Painting>>,
+}
+
+/// When one of Isocast's own pages needs pictures taken: it says when what it
+/// draws changes, and a picture is taken after the last change.
+struct Painting {
+    until: Cell<Instant>,
+    /// Changed since a picture was last begun.
+    changed: Cell<bool>,
 }
 
 impl Pacer {
@@ -829,9 +873,21 @@ fn tick(
         }
         return true;
     }
-    if pacer.busy.replace(true) {
+    if pacer.busy.get() {
         return true;
     }
+    if let Some(painting) = &pacer.painting
+        && !painting.changed.replace(false)
+        && Instant::now() > painting.until.get()
+    {
+        // Nothing new to draw; isocastd hears that the page is alive.
+        if pacer.last_beat.get().elapsed() >= LOADING_BEAT {
+            pacer.last_beat.set(Instant::now());
+            out.send(Out::record(b"REDY", 0));
+        }
+        return true;
+    }
+    pacer.busy.set(true);
     // Video reference point: `Instant::now()` when `view.snapshot` is requested
     // minus half of WebKit's 60 Hz display paint interval, carried to `isocastd`
     // in `FRMT`'s `age_us` along with snapshot + texture download time.

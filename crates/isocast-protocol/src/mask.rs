@@ -540,7 +540,10 @@ fn check_animations(
     for (k, animation) in animations.iter().enumerate() {
         let path = format!("{path}.animations[{k}]");
         if animation.duration_ms == 0 {
-            issues.add(format!("{path}.duration_ms"), "must be at least 1 (ms)");
+            issues.add(
+                format!("{path}.duration_ms"),
+                format!("must be at least 1 (ms), got {}", animation.duration_ms),
+            );
         }
         if let Iterations::Count(count) = animation.iterations
             && crate::negative_or_nan(count)

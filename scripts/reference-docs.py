@@ -263,7 +263,7 @@ def mcp_doc(binary):
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ]
         stdin = "".join(json.dumps(r) + "\n" for r in requests)
-        result = subprocess.run([binary, "mcp"], input=stdin, capture_output=True,
+        result = subprocess.run([binary, "mcp", "--tools", "all"], input=stdin, capture_output=True,
                                 text=True, env=env, timeout=60, check=True)
     tools = next(json.loads(l)["result"]["tools"] for l in result.stdout.splitlines()
                  if l.strip() and json.loads(l).get("id") == 2)
@@ -274,12 +274,9 @@ def mcp_doc(binary):
         GENERATED,
         "",
         "`isocast mcp` serves Isocast to AI agents over MCP (stdin and stdout).",
-        "Each tool is a method of the same API the app and the CLI use. Add it to",
-        "a client, for example:",
-        "",
-        "```sh",
-        "claude mcp add isocast -- isocast mcp",
-        "```",
+        "By default it offers seven tools that cover everything; see",
+        "[Let an AI agent run Isocast](agents.md). With `isocast mcp --tools all`,",
+        "each method of the API the app and the CLI use is its own tool:",
         "",
         f"{len(tools)} tools. Arguments marked required must be given; ids, not names,",
         "address sources, scenes and clips. Errors name the field and list the",

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use isocast_engine::{
     AudioSink, BrowserAudioStamper as Stamper, BrowserAudioTiming, BrowserControl, BrowserPage,
-    CaptureFormat, FramePool as _, PageLocation, SAMPLE_RATE, Time, VideoSink,
+    CaptureFormat, FramePool as _, OwnPage, PageLocation, SAMPLE_RATE, Time, VideoSink,
 };
 
 use crate::frames::{Frame, FramePool};
@@ -65,7 +65,7 @@ pub(crate) mod protocol {
     /// Largest audio payload: over a second at the highest rate (the
     /// helper sends at most a second per record).
     pub const MAX_AUDIO: u32 = 2 << 20;
-    /// Largest failure reason.
+    /// Largest failure reason, and text from a page.
     pub const MAX_FAIL: u32 = 4 << 10;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -98,6 +98,10 @@ pub(crate) mod protocol {
         Fail {
             len: usize,
         },
+        /// Text one of Isocast's own pages posted follows, `len` bytes.
+        Page {
+            len: usize,
+        },
     }
 
     /// Read the next record's header (and, for a frame or audio, its first
@@ -124,7 +128,7 @@ pub(crate) mod protocol {
             b"REDY" => 0,
             b"AUDI" => 4 + MAX_AUDIO,
             b"AUDT" => 13 + MAX_AUDIO,
-            b"FAIL" => MAX_FAIL,
+            b"FAIL" | b"PAGE" => MAX_FAIL,
             _ => MAX_PAYLOAD,
         };
         if len > limit {
@@ -209,6 +213,7 @@ pub(crate) mod protocol {
                 }
             }
             b"FAIL" => Header::Fail { len: len as usize },
+            b"PAGE" => Header::Page { len: len as usize },
             tag => bail!(
                 "browser helper sent an unknown record {:?}",
                 String::from_utf8_lossy(tag)
@@ -457,6 +462,8 @@ struct Spec {
     page: String,
     width: u32,
     height: u32,
+    /// What hears one of Isocast's own pages.
+    own: Option<OwnPage>,
 }
 
 /// Bytes as lowercase hex (one word on the page line, whatever they hold).
@@ -490,11 +497,15 @@ impl Spec {
         if audio {
             args.push("--audio".into());
         }
+        if page.own.is_some() {
+            args.push("--own".into());
+        }
         Self {
             args,
             page: page_line,
             width: page.width,
             height: page.height,
+            own: page.own.clone(),
         }
     }
 }
@@ -1101,6 +1112,15 @@ fn read(
                         }
                         (sink.samples)(&samples, at);
                     }
+                }
+            }
+            protocol::Header::Page { len } => {
+                let mut text = vec![0; len];
+                reader
+                    .read_exact(&mut text)
+                    .context("reading the browser helper")?;
+                if let Some(own) = &spec.own {
+                    (own.0)(&String::from_utf8_lossy(&text));
                 }
             }
             protocol::Header::Fail { len } => {

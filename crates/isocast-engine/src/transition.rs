@@ -311,7 +311,7 @@ impl Transitions {
             pipelines,
             sampler,
             pictures: HashMap::new(),
-            blank: crate::filter::upload_image(gpu, 1, 1, &[0; 4]),
+            blank: crate::filter::upload_image(gpu, 1, 1, &[0; 4]).expect("1x1 blank"),
             shaders: ShaderCache::new(gpu, format),
             feedback: None,
             shader_run: None,
@@ -552,8 +552,16 @@ impl Transitions {
                 .as_ref()
                 .is_none_or(|fb| fb.began != began || fb.size != canvas);
             if needs_init {
-                let prev = canvas_texture(gpu, self.format, canvas);
-                let out = canvas_texture(gpu, self.format, canvas);
+                let Ok(prev) = canvas_texture(gpu, self.format, canvas) else {
+                    self.feedback = None;
+                    self.encode_blit(gpu, &mut encoder, after, target);
+                    return gpu.queue.submit([encoder.finish()]);
+                };
+                let Ok(out) = canvas_texture(gpu, self.format, canvas) else {
+                    self.feedback = None;
+                    self.encode_blit(gpu, &mut encoder, after, target);
+                    return gpu.queue.submit([encoder.finish()]);
+                };
                 // Frame 0: initialize `prev` to `before` (copy when COPY_SRC
                 // and same size, else blit so any TEXTURE_BINDING source works).
                 if before.usage().contains(wgpu::TextureUsages::COPY_SRC)
@@ -718,14 +726,25 @@ impl Transitions {
             .or_insert_with(|| {
                 let file = crate::record::expand_home(path);
                 match crate::picture::load(&file, None) {
-                    Ok(mut frames) if !frames.is_empty() => {
-                        let (picture, _) = frames.remove(0);
-                        Some(crate::filter::upload_image(
+                    Ok(mut loaded) if !loaded.frames.is_empty() => {
+                        if let Some(warning) = loaded.warning {
+                            isocast_diagnostics::diagnostic!("warn"; "isocastd: luma wipe {warning}");
+                        }
+                        let (picture, _) = loaded.frames.remove(0);
+                        match crate::filter::upload_image(
                             gpu,
                             picture.width,
                             picture.height,
                             &picture.rgba,
-                        ))
+                        ) {
+                            Ok(texture) => Some(texture),
+                            Err(err) => {
+                                isocast_diagnostics::diagnostic!("warn";
+                                    "isocastd: a luma wipe uses its pattern instead: {err:#}"
+                                );
+                                None
+                            }
+                        }
                     }
                     Ok(_) => None,
                     Err(err) => {

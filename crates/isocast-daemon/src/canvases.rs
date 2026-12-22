@@ -167,6 +167,8 @@ impl Daemon {
 
     fn apply_canvases(&self, revision: u64, setup: Setup) -> Result<Canvases, RpcError> {
         let applied = self.apply(ApplyParams {
+            message: None,
+            by: None,
             revision,
             change: Change::Setup(Box::new(setup)),
             live: false,
@@ -175,6 +177,64 @@ impl Daemon {
             revision: applied.revision,
             canvases: crate::canvas_statuses(&self.state.read()),
         })
+    }
+}
+
+/// Check the *current* outputs, even if a change also removes or relinks
+/// a canvas. For idle edits describe the fallback that apply/sync_canvas use.
+pub(super) fn check_scene_removal(
+    state: &crate::State,
+    setup: &Setup,
+    problems: &mut Vec<isocast_protocol::Issue>,
+    notes: &mut Vec<String>,
+) {
+    let Some(previous) = &state.setup else { return };
+    let remains = |id: &str| setup.scenes.iter().any(|s| s.id == id);
+    if previous
+        .scenes
+        .iter()
+        .map(|s| &s.id)
+        .eq(setup.scenes.iter().map(|s| &s.id))
+    {
+        return;
+    }
+    let fallback = state
+        .scene
+        .as_deref()
+        .filter(|id| remains(id))
+        .or_else(|| setup.scenes.first().map(|s| s.id.as_str()));
+    for canvas in previous.canvas_ids() {
+        let scene = if canvas.is_main() {
+            state.scene.clone()
+        } else {
+            crate::canvas_scene(state, canvas)
+        };
+        let Some(id) = scene.filter(|id| !remains(id)) else {
+            continue;
+        };
+        let name = previous
+            .scenes
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.name.as_deref())
+            .filter(|name| *name != id)
+            .map_or_else(|| id.clone(), |name| format!("{name} ({id})"));
+        if state.on_air() {
+            problems.push(isocast_protocol::Issue {
+                path: format!("scenes[{id}]"),
+                message: format!(
+                    "scene {name} is on air on the {canvas} canvas; switch to another scene first"
+                ),
+            });
+        } else if setup.has_canvas(canvas) {
+            let next = fallback.map_or_else(
+                || "no scene is selected".into(),
+                |id| format!("switched to scene {id}"),
+            );
+            notes.push(format!(
+                "Removed scene {name} from the {canvas} canvas; {next}."
+            ));
+        }
     }
 }
 

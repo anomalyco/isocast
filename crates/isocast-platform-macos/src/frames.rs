@@ -340,6 +340,16 @@ pub(crate) fn diagnostics() -> serde_json::Value {
 pub struct PixelBuffer(pub CFRetained<CVPixelBuffer>, Lease);
 
 impl PixelBuffer {
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_test(buffer: CFRetained<CVPixelBuffer>) -> Self {
+        let size = (
+            CVPixelBufferGetWidth(&buffer) as u32,
+            CVPixelBufferGetHeight(&buffer) as u32,
+        );
+        let budget = Budget::new("test", size, CVPixelBufferGetPixelFormatType(&buffer));
+        let lease = budget.acquire(None).expect("fresh test budget");
+        Self(buffer, lease)
+    }
     pub(crate) fn retain(&self, usage: FrameUse) -> Option<Self> {
         self.1
             .retain(usage)
@@ -535,6 +545,10 @@ impl FramePool {
     }
 
     fn with_format(width: u32, height: u32, pixel_format: u32) -> Result<Self> {
+        let max = isocast_protocol::MAX_PICTURE_DIMENSION;
+        if width == 0 || height == 0 || width > max || height > max {
+            bail!("frame pool size {width}×{height} is outside the 1..={max} px limit");
+        }
         let budget = Budget::new("pool", (width, height), pixel_format);
         let format = CFNumber::new_i32(pixel_format as i32);
         let width = CFNumber::new_i32(width as i32);

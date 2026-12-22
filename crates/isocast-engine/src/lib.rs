@@ -8,10 +8,12 @@ mod animate;
 mod audio_clock;
 mod audio_filter;
 pub mod capacity;
+mod chat;
 pub(crate) mod compiled;
 mod content;
 pub mod critical;
 pub mod data;
+pub mod device_match;
 pub mod doctor;
 pub(crate) mod draw_list;
 pub mod encoder_calibration;
@@ -52,6 +54,7 @@ use isocast_protocol::api::Machine;
 use isocast_protocol::devices::{Devices, PermissionKind, PermissionsReport};
 use isocast_protocol::{Canvas, Container, Encoder, SourceKind};
 
+pub use device_match::DeviceIdentity;
 pub use time::{BrowserAudioStamper, BrowserAudioTiming, Time};
 
 /// Something that works, but less well than it should, with how to fix it
@@ -136,6 +139,11 @@ pub trait RecordingOnly: Send + Sync {
 }
 pub trait RecordingGuard {}
 impl<T> RecordingGuard for T {}
+
+/// Keeps the system and display awake while an output is active
+/// ([`Platform::keep_awake`]). Dropping it releases the OS power assertion.
+pub trait AwakeGuard: Send {}
+impl<T: Send> AwakeGuard for T {}
 
 /// What the engine needs from the operating system. Cheap to clone into workers.
 pub trait Platform: Clone + Send + Sync + 'static {
@@ -227,6 +235,49 @@ pub trait Platform: Clone + Send + Sync + 'static {
     /// Everything that can be captured, and the permissions that gate it.
     /// Never triggers a permission prompt.
     fn devices(&self) -> anyhow::Result<Devices>;
+
+    /// Connected cameras' ids, names and model ids, for device matching and
+    /// USB port-change fallback. Defaults to [`Self::devices`]; platforms can
+    /// override it to skip unrelated discovery such as displays and windows.
+    fn camera_identities(&self) -> anyhow::Result<Vec<DeviceIdentity>> {
+        Ok(self
+            .devices()?
+            .cameras
+            .into_iter()
+            .map(|c| DeviceIdentity {
+                id: c.id,
+                name: c.name,
+                model: c.model,
+            })
+            .collect())
+    }
+
+    /// The system's current default microphone (`id` and display `name`), if
+    /// known without prompting or enumerating unrelated devices.
+    fn default_microphone(&self) -> Option<(String, String)> {
+        None
+    }
+
+    /// Connected microphones' ids, names and model ids, for device matching
+    /// and USB port-change fallback.
+    fn microphone_identities(&self) -> anyhow::Result<Vec<DeviceIdentity>> {
+        Ok(self
+            .devices()?
+            .microphones
+            .into_iter()
+            .map(|m| DeviceIdentity {
+                id: m.id,
+                name: m.name,
+                model: m.model,
+            })
+            .collect())
+    }
+
+    /// Fast connected-device summary for `overview` (may skip window listing
+    /// and detailed camera format tables). Defaults to [`Self::devices`].
+    fn overview_devices(&self) -> anyhow::Result<Devices> {
+        self.devices()
+    }
 
     /// The screen recording, camera and microphone permissions, with the
     /// next step for each that isn't granted. Never prompts.
@@ -451,6 +502,13 @@ pub trait Platform: Clone + Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Hold an OS power assertion keeping the system and display awake until
+    /// the returned guard is dropped (while streaming or recording). `reason`
+    /// describes the active output in OS power reports.
+    fn keep_awake(&self, _reason: &str) -> Option<Box<dyn AwakeGuard>> {
+        None
+    }
+
     fn retiring_video(&self) -> bool {
         false
     }
@@ -654,6 +712,12 @@ pub trait Platform: Clone + Send + Sync + 'static {
         sink: AudioSink,
     ) -> anyhow::Result<(Self::Capture, u32)>;
 
+    /// The microphone device (`id` and display `name`) opened by
+    /// [`Platform::capture_microphone`], if known.
+    fn microphone_device(&self, _capture: &Self::Capture) -> Option<(String, String)> {
+        None
+    }
+
     /// Start capturing what the computer plays, leaving out the apps
     /// `exclude` names. Returns its channel count. `exclude_own` leaves out
     /// what this process plays (monitoring), so it isn't recorded twice.
@@ -846,6 +910,39 @@ pub trait AudioEncoder: Send {
     fn delay(&self) -> u32;
 }
 
+/// What hears a page of Isocast's own (a chat's): it posts text to the
+/// `isocastPage` message handler (WebView2: `chrome.webview`), and the
+/// platform passes it here, at most [`OwnPage::MESSAGE`] bytes at a time.
+/// `paint MS` is for the platform instead: the page's picture changes for the
+/// next MS milliseconds, and otherwise not, so no pictures need taking.
+#[derive(Clone)]
+pub struct OwnPage(pub Arc<dyn Fn(&str) + Send + Sync>);
+
+impl OwnPage {
+    /// The longest message passed on.
+    pub const MESSAGE: usize = 4 << 10;
+
+    /// How long a `paint MS` message says the picture changes for.
+    pub fn paint(message: &str) -> Option<std::time::Duration> {
+        let ms: u32 = message.strip_prefix("paint ")?.trim().parse().ok()?;
+        Some(std::time::Duration::from_millis(ms.min(10_000).into()))
+    }
+}
+
+impl std::fmt::Debug for OwnPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnPage")
+    }
+}
+
+impl PartialEq for OwnPage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for OwnPage {}
+
 /// A web page to render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserPage<'a> {
@@ -859,6 +956,8 @@ pub struct BrowserPage<'a> {
     /// Session frame-grid epoch once started, so snapshot pacers can phase-align
     /// to recorder slots.
     pub epoch: Option<Arc<std::sync::OnceLock<Time>>>,
+    /// The page is Isocast's own, and what hears it.
+    pub own: Option<OwnPage>,
 }
 
 /// Control of a running browser source's page.
@@ -931,6 +1030,7 @@ pub fn content_size<P: Platform>(platform: &P, kind: &SourceKind) -> Option<(u32
     let first_frame = |path: &str, size: Option<(u32, u32)>| {
         let (picture, _) = picture::load(&expand_home(path), size)
             .ok()?
+            .frames
             .into_iter()
             .next()?;
         Some((picture.width, picture.height))
@@ -943,11 +1043,10 @@ pub fn content_size<P: Platform>(platform: &P, kind: &SourceKind) -> Option<(u32
             .or_else(|| first_frame(slides.files.first()?, None)),
         SourceKind::Text(settings) => {
             let text = match &settings.file {
-                Some(file) => std::fs::read_to_string(expand_home(file)).ok()?,
+                Some(file) => text::read_file_bounded(&expand_home(file)).ok()?.0,
                 None => settings.text.clone().unwrap_or_default(),
             };
-            let picture = text::render(settings, text.trim_end());
-            Some((picture.width, picture.height))
+            Some(text::size(settings, text.trim_end()))
         }
         SourceKind::Media(media) => {
             platform

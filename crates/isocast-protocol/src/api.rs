@@ -13,6 +13,12 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub use crate::agent::{
+    ApplyChecked, ApplyCheckedParams, ContactSheet, Overview, OverviewAudioOutput, OverviewCamera,
+    OverviewCanvas, OverviewDevices, OverviewDisplay, OverviewMicrophone, OverviewOutputs,
+    OverviewRecording, OverviewScene, OverviewSceneItem, OverviewSource, OverviewStream, Problem,
+    ProblemSeverity,
+};
 use crate::change::{Change, Difference};
 use crate::data::{DataDeleteParams, DataGetParams, DataSetParams, DataStatus};
 use crate::library::{
@@ -52,6 +58,16 @@ pub enum Method {
     /// Make a change, if the live setup is still at `revision` and the
     /// result has no problems. Returns [`Applied`].
     Apply(Box<ApplyParams>),
+    /// List setup versions, newest first, optionally filtered by collection.
+    HistoryList(Option<crate::history::HistoryListParams>),
+    /// Compare two setup versions or one version with the live setup.
+    HistoryDiff(crate::history::HistoryDiffParams),
+    /// Restore a version as a new change. Can preview or limit the change to specific ids.
+    HistoryRestore(crate::history::HistoryRestoreParams),
+    /// Save a named version of the live setup that is never pruned.
+    HistoryCheckpoint(crate::history::HistoryCheckpointParams),
+    /// Step back through this collection's edits, skipping checkpoints and prior undo actions.
+    HistoryUndo(Option<crate::history::HistoryUndoParams>),
     /// Turn this connection into a stream of [`Event`] notifications until
     /// it closes. Returns [`Live`] first. Its params are optional and pick
     /// the kinds of events sent (`{"except": ["levels"]}` for all but the
@@ -536,6 +552,29 @@ pub enum Method {
     /// Install or repair the signed DirectShow camera for the current
     /// Windows user. Local only. The camera must be stopped and stays off.
     VirtualCameraInstall,
+    /// The templates `template_apply` can make a stream setup from, with the
+    /// scenes and options of each. Returns
+    /// [`Templates`](crate::template::Templates).
+    TemplateList,
+    /// Make a whole stream setup from a template and this machine's devices:
+    /// `stream-starter` has Starting soon, Live (screen with camera), Camera,
+    /// Be right back and Ending, with optional Twitch chat, music and
+    /// countdown, laid out for the canvas and for the vertical and other
+    /// canvases there are. It becomes a new scene collection, or is added to
+    /// the current one without changing anything there (`target: "merge"`).
+    /// A missing device never fails it: `missing` says what stands in.
+    /// `dry_run` changes nothing and returns the setup. Returns
+    /// [`TemplateApplied`](crate::template::TemplateApplied).
+    TemplateApply(Box<crate::template::TemplateApplyParams>),
+    /// Compact snapshot of everything set up, what is running, connected
+    /// devices, permissions, outputs, audio levels and actionable problems.
+    /// Returns [`Overview`].
+    Overview,
+    /// Apply a change, wait event-driven until every touched source is
+    /// running or failed, check problems and return a labelled contact sheet
+    /// of changed scenes (all scenes if the canvas changed). Returns
+    /// [`ApplyChecked`].
+    ApplyChecked(Box<ApplyCheckedParams>),
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -673,6 +712,15 @@ pub struct Streaming {
     /// Every destination of the live setup, the main one first.
     #[serde(default)]
     pub destinations: Vec<StreamStatus>,
+    /// Destination ids that failed to start while another destination went live
+    /// or is connecting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
+    /// Non-blocking warnings about the stream start: failed or reconnecting
+    /// destinations, on-air sources that have failed or are waiting, no audible
+    /// source in the mix, template placeholders, or a single-colour program.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// A stream destination to add or change. Absent fields are left as they
@@ -824,7 +872,7 @@ pub struct StopParams {
     pub session: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DoctorParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -915,6 +963,12 @@ pub struct Switched {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct ApplyParams {
+    /// Why the setup changed, for history (at most 500 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Client label for history (at most 80 characters). The engine records origin separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
     /// The revision the change was planned against.
     pub revision: u64,
     #[serde(flatten)]
@@ -1154,6 +1208,10 @@ pub struct SetupFile {
     /// would lose it unless a later change saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_error: Option<String>,
+    /// History couldn't be saved. Includes the path and reason; clears
+    /// once the daemon has written outstanding changes in order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_error: Option<String>,
     /// What happened to the files when isocastd started, like the setup
     /// file of an older Isocast being taken in as a collection and profile.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1205,6 +1263,9 @@ pub struct Plan {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Applied {
+    /// History id of the new version, when available. A live gesture gets one when it settles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     /// The new live revision.
     pub revision: u64,
     pub changes: Vec<Difference>,
@@ -1218,6 +1279,9 @@ pub enum Event {
     /// The live setup changed.
     SetupChanged {
         revision: u64,
+        /// History id of the new version, when available. A live gesture gets one when it settles.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
         /// The client on another computer that changed it (its name).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
@@ -1805,6 +1869,10 @@ pub struct Status {
     pub diagnostics: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interrupted: Vec<crate::manifest::InterruptedRecording>,
+    /// Streams that were live when the previous engine exited abnormally;
+    /// cleared on the next `stream_start`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_streams: Vec<crate::stream::InterruptedStream>,
     /// Camera output state (installation is explicit, never automatic).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_camera: Option<crate::virtual_camera::VirtualCameraStatus>,
@@ -2185,12 +2253,60 @@ pub mod known_folder {
 }
 
 /// A JSON-RPC request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Request {
     pub jsonrpc: String,
     pub id: u64,
+    /// Optional client label (up to 80 characters, e.g. `app`, `cli`,
+    /// `mcp:<client>`), recorded as the author of any setup change made by
+    /// this request. Older daemons ignore unknown envelope fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
     #[serde(flatten)]
     pub method: Method,
+}
+
+impl<'de> Deserialize<'de> for Request {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawRequest {
+            jsonrpc: String,
+            id: u64,
+            #[serde(default)]
+            by: Option<String>,
+            #[serde(flatten)]
+            method: Method,
+        }
+
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        match serde_json::from_value::<RawRequest>(value.clone()) {
+            Ok(raw) => Ok(Self {
+                jsonrpc: raw.jsonrpc,
+                id: raw.id,
+                by: raw.by,
+                method: raw.method,
+            }),
+            Err(first_err) => {
+                // Missing or null `params` means `{}` for every method that
+                // accepts a params object (e.g. `doctor`, `start`, `snapshot`).
+                if let Some(obj) = value.as_object_mut()
+                    && obj.get("params").is_none_or(serde_json::Value::is_null)
+                    && obj.get("method").is_some_and(serde_json::Value::is_string)
+                {
+                    obj.insert("params".into(), serde_json::json!({}));
+                    if let Ok(raw) = serde_json::from_value::<RawRequest>(value) {
+                        return Ok(Self {
+                            jsonrpc: raw.jsonrpc,
+                            id: raw.id,
+                            by: raw.by,
+                            method: raw.method,
+                        });
+                    }
+                }
+                Err(serde::de::Error::custom(first_err))
+            }
+        }
+    }
 }
 
 impl Request {
@@ -2198,8 +2314,15 @@ impl Request {
         Self {
             jsonrpc: "2.0".into(),
             id,
+            by: None,
             method,
         }
+    }
+
+    /// Attach a top-level client author label (`by`) to this request envelope.
+    pub fn with_by(mut self, by: Option<String>) -> Self {
+        self.by = by;
+        self
     }
 
     /// What is wrong with a request line that didn't parse, naming the
@@ -2213,6 +2336,8 @@ impl Request {
         struct Envelope {
             jsonrpc: String,
             id: u64,
+            #[serde(default)]
+            by: Option<String>,
         }
         if let Err(err) = crate::located::from_value::<Envelope>(&request) {
             return Some(err);
@@ -2222,14 +2347,11 @@ impl Request {
         // A method without params alone; then with them, the tag first so
         // serde reads them as it goes rather than buffering them.
         let alone = serde_json::json!({ "method": method });
+        let alone_res = serde_json::from_value::<Method>(alone.clone());
         let takes_params =
             serde_json::from_value::<Method>(serde_json::json!({ "method": method, "params": {} }))
                 .is_ok();
-        if let (Ok(_), Some(_), false) = (
-            serde_json::from_value::<Method>(alone.clone()),
-            params,
-            takes_params,
-        ) {
+        if let (Ok(_), Some(_), false) = (&alone_res, params, takes_params) {
             return Some(crate::located::Located {
                 path: "params".into(),
                 message: format!("`{}` takes no params", method.as_str().unwrap_or_default()),
@@ -2247,6 +2369,12 @@ impl Request {
         let mut full = alone;
         if let Some(params) = params {
             full["params"] = params.clone();
+        } else if let Err(err) = &alone_res
+            && !err.to_string().starts_with("unknown variant")
+        {
+            // Missing `params` means `{}` so required-field errors name the
+            // missing field instead of "missing field `params`".
+            full["params"] = serde_json::json!({});
         }
         crate::located::from_value::<Method>(&full)
             .err()
@@ -3679,7 +3807,7 @@ pub struct ScreenPicked {
     pub after_recording: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotParams {
     /// A source id in the live setup (the recording's, while recording), or
@@ -3714,6 +3842,10 @@ pub struct Snapshot {
     pub height: u32,
     /// The PNG file, base64-encoded.
     pub png_base64: String,
+    /// Sources omitted from a scene snapshot and why (e.g. permission not asked,
+    /// source failed, no frames delivered).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[cfg(test)]
@@ -3947,6 +4079,76 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&event).unwrap()["type"],
             event.kind().name()
+        );
+    }
+
+    #[test]
+    fn request_envelope_by_roundtrips_and_skips_when_absent() {
+        let plain = Request::new(1, Method::Status);
+        let v = serde_json::to_value(&plain).unwrap();
+        assert!(v.get("by").is_none(), "{v}");
+
+        let stamped = Request::new(2, Method::Status).with_by(Some("mcp:opencode".into()));
+        let s = serde_json::to_string(&stamped).unwrap();
+        let parsed: Request = serde_json::from_str(&s).unwrap();
+        assert_eq!(parsed.by.as_deref(), Some("mcp:opencode"));
+        assert_eq!(parsed.method, Method::Status);
+
+        // Older daemons (without `by` on `Request`) ignore unknown top-level envelope fields.
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct LegacyRequest {
+            jsonrpc: String,
+            id: u64,
+            #[serde(flatten)]
+            method: Method,
+        }
+        let legacy: LegacyRequest = serde_json::from_str(&s).unwrap();
+        assert_eq!(legacy.method, Method::Status);
+
+        let with_params = Request::new(
+            3,
+            Method::Get(Some(GetParams {
+                resolved: true,
+                ..Default::default()
+            })),
+        )
+        .with_by(Some("cli".into()));
+        let sp = serde_json::to_string(&with_params).unwrap();
+        let legacy_p: LegacyRequest = serde_json::from_str(&sp).unwrap();
+        assert_eq!(legacy_p.method, with_params.method);
+    }
+
+    #[test]
+    fn missing_params_defaults_to_empty_object_for_all_param_methods() {
+        let doc: Request =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"doctor"}"#).unwrap();
+        assert_eq!(doc.method, Method::Doctor(Box::default()));
+
+        let start: Request =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":2,"method":"start"}"#).unwrap();
+        assert_eq!(start.method, Method::Start(Box::default()));
+
+        let snap: Request =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":3,"method":"snapshot","params":null}"#)
+                .unwrap();
+        assert_eq!(snap.method, Method::Snapshot(SnapshotParams::default()));
+
+        // Unit methods still reject explicit `params: {}`.
+        let bad_status = r#"{"jsonrpc":"2.0","id":4,"method":"status","params":{}}"#;
+        assert!(serde_json::from_str::<Request>(bad_status).is_err());
+        assert_eq!(
+            Request::located_error(bad_status).unwrap().message,
+            "`status` takes no params"
+        );
+
+        // Required-field methods without params name the missing field instead of `params`.
+        let bad_tmpl = r#"{"jsonrpc":"2.0","id":5,"method":"template_apply"}"#;
+        assert!(serde_json::from_str::<Request>(bad_tmpl).is_err());
+        let loc = Request::located_error(bad_tmpl).unwrap();
+        assert!(
+            loc.message.contains("template"),
+            "expected missing field `template`, got {loc}"
         );
     }
 }

@@ -2304,8 +2304,9 @@ fn effect(uv: vec2<f32>) -> vec4<f32> {
         let invert = cache
             .compile_source_sync(&gpu, ShaderKind::Filter, "invert.wgsl", invert_src)
             .expect("invert compiles");
-        let input = crate::filter::upload_image(&gpu, 4, 4, &[40, 100, 200, 255].repeat(16));
-        let target = crate::scene::canvas_texture(&gpu, format, (4, 4));
+        let input =
+            crate::filter::upload_image(&gpu, 4, 4, &[40, 100, 200, 255].repeat(16)).unwrap();
+        let target = crate::scene::canvas_texture(&gpu, format, (4, 4)).unwrap();
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         cache.encode_filter(
             &gpu,
@@ -2426,9 +2427,9 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
         };
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut transitions = crate::transition::Transitions::new(&gpu, format);
-        let red = crate::filter::upload_image(&gpu, 8, 8, &[255, 0, 0, 255].repeat(64));
-        let blue = crate::filter::upload_image(&gpu, 8, 8, &[0, 0, 255, 255].repeat(64));
-        let target = crate::scene::canvas_texture(&gpu, format, (8, 8));
+        let red = crate::filter::upload_image(&gpu, 8, 8, &[255, 0, 0, 255].repeat(64)).unwrap();
+        let blue = crate::filter::upload_image(&gpu, 8, 8, &[0, 0, 255, 255].repeat(64)).unwrap();
+        let target = crate::scene::canvas_texture(&gpu, format, (8, 8)).unwrap();
 
         // 1. Run echo_zoom.wgsl (uses `prev` automatically even when feedback = false!).
         let echo_kind = TransitionKind::Shader(isocast_protocol::ShaderTransition {
@@ -2571,8 +2572,8 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
         let compiled = cache
             .compile_source_sync(&gpu, ShaderKind::Filter, "nested_infinite.wgsl", nested)
             .expect("nested guarded loop compiles");
-        let input = crate::filter::upload_image(&gpu, 4, 4, &[10, 20, 30, 255].repeat(16));
-        let target = crate::scene::canvas_texture(&gpu, format, (4, 4));
+        let input = crate::filter::upload_image(&gpu, 4, 4, &[10, 20, 30, 255].repeat(16)).unwrap();
+        let target = crate::scene::canvas_texture(&gpu, format, (4, 4)).unwrap();
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         cache.encode_filter(
             &gpu,

@@ -70,6 +70,22 @@ pub fn capture_camera(
     canvas: &Canvas,
     sink: VideoSink<PixelBuffer>,
 ) -> Result<(CameraCapture, CaptureFormat)> {
+    // On macOS, AVCaptureSession::startRunning() can succeed with 0 frames
+    // when camera authorization is still NotDetermined; refuse to report the
+    // camera as running until macOS has actually granted access.
+    if let Ok(perms) = crate::devices::permissions()
+        && !matches!(
+            perms.camera,
+            isocast_protocol::devices::Permission::Granted
+                | isocast_protocol::devices::Permission::Unknown
+        )
+    {
+        bail!(
+            "camera permission is {} (run `isocast permissions --request camera` or allow Camera \
+             access in System Settings → Privacy & Security → Camera)",
+            perms.camera.label()
+        );
+    }
     allow_device_screens();
     let device = find_camera(query)?;
     let name = unsafe { device.localizedName() }.to_string();

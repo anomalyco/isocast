@@ -47,7 +47,8 @@ pub fn doctor_writing<P: Platform>(
         .map(|s| s.sources.iter().map(|source| &source.kind).collect())
         .unwrap_or_default();
     let uses = |f: fn(&SourceKind) -> bool| kinds.iter().any(|kind| f(kind));
-    match platform.permissions() {
+    let permissions = platform.permissions();
+    match &permissions {
         Ok(report) => {
             // System and app audio use system audio recording where it's
             // granted, else screen recording; neither alone is required.
@@ -88,7 +89,18 @@ pub fn doctor_writing<P: Platform>(
                     (Permission::Granted, _) => {
                         check(&name, CheckStatus::Ok, "granted".into(), None)
                     }
-                    (Permission::NotDetermined, _) => check(
+                    (Permission::NotDetermined, true) => check(
+                        &name,
+                        CheckStatus::Problem,
+                        isocast_protocol::platform_text::select_linux(
+                            "not asked yet and the setup needs it; allow it before recording",
+                            "not checked yet and the setup needs it; review Windows privacy access for desktop apps",
+                            "not checked yet and the setup needs it",
+                        )
+                        .into(),
+                        fix,
+                    ),
+                    (Permission::NotDetermined, false) => check(
                         &name,
                         CheckStatus::Warning,
                         isocast_protocol::platform_text::select_linux(
@@ -146,7 +158,8 @@ pub fn doctor_writing<P: Platform>(
     }
 
     // Browser sources that would run degraded (Linux: no WebKit sandbox).
-    if (setup.is_none() || uses(|kind| matches!(kind, SourceKind::Browser(_))))
+    if (setup.is_none()
+        || uses(|kind| matches!(kind, SourceKind::Browser(_) | SourceKind::Chat(_))))
         && let Some(warning) = platform.browser_warning()
     {
         checks.push(check(
@@ -213,7 +226,7 @@ pub fn doctor_writing<P: Platform>(
         };
     };
 
-    let issues = setup.validate();
+    let issues = setup.validate_loaded();
     if issues.is_empty() {
         checks.push(check("setup", CheckStatus::Ok, "valid".into(), None));
     } else {
@@ -288,6 +301,9 @@ pub fn doctor_writing<P: Platform>(
     }
     let mut checked: Vec<&str> = Vec::new();
     let mut formats: Vec<Delivers> = Vec::new();
+    let camera_ids = platform.camera_identities().ok();
+    let mic_ids = platform.microphone_identities().ok();
+    let mut device_claims = crate::device_match::DeviceClaims::default();
     for (id, required) in needed
         .iter()
         .map(|id| (*id, true))
@@ -322,13 +338,77 @@ pub fn doctor_writing<P: Platform>(
             // Pictures, pages and media aren't devices to look for.
             _ => continue,
         }
-        match platform.probe_with_monitoring(
-            &source.id,
-            &source.kind,
-            &setup.canvas,
-            setup.monitors(),
-        ) {
-            Ok(Some(probe)) => {
+        let resolved: anyhow::Result<(Option<SourceKind>, Option<String>)> = match &source.kind {
+            SourceKind::Camera(cam) => match &camera_ids {
+                Some(candidates) => crate::device_match::resolve(
+                    crate::device_match::DeviceKind::Camera,
+                    &source.id,
+                    &cam.device,
+                    cam.device_name.as_deref(),
+                    cam.device_model.as_deref(),
+                    candidates,
+                    setup,
+                    Some(&device_claims),
+                )
+                .map(|res| match res {
+                    crate::device_match::Resolution::Matched { device_id, warning } => {
+                        device_claims.claim(
+                            crate::device_match::DeviceKind::Camera,
+                            &source.id,
+                            device_id.clone(),
+                        );
+                        if warning.is_some() {
+                            let mut patched = cam.clone();
+                            patched.device = device_id;
+                            (Some(SourceKind::Camera(patched)), warning)
+                        } else {
+                            (None, None)
+                        }
+                    }
+                    crate::device_match::Resolution::Passthrough => (None, None),
+                }),
+                None => Ok((None, None)),
+            },
+            SourceKind::Microphone(mic) => match &mic_ids {
+                Some(candidates) => crate::device_match::resolve(
+                    crate::device_match::DeviceKind::Microphone,
+                    &source.id,
+                    &mic.device,
+                    mic.device_name.as_deref(),
+                    mic.device_model.as_deref(),
+                    candidates,
+                    setup,
+                    Some(&device_claims),
+                )
+                .map(|res| match res {
+                    crate::device_match::Resolution::Matched { device_id, warning } => {
+                        device_claims.claim(
+                            crate::device_match::DeviceKind::Microphone,
+                            &source.id,
+                            device_id.clone(),
+                        );
+                        if warning.is_some() {
+                            let mut patched = mic.clone();
+                            patched.device = device_id;
+                            (Some(SourceKind::Microphone(patched)), warning)
+                        } else {
+                            (None, None)
+                        }
+                    }
+                    crate::device_match::Resolution::Passthrough => (None, None),
+                }),
+                None => Ok((None, None)),
+            },
+            _ => Ok((None, None)),
+        };
+        let probe_result = resolved.and_then(|(patched, fallback_warning)| {
+            let kind = patched.as_ref().unwrap_or(&source.kind);
+            platform
+                .probe_with_monitoring(&source.id, kind, &setup.canvas, setup.monitors())
+                .map(|probe| (probe, fallback_warning))
+        });
+        match probe_result {
+            Ok((Some(probe), fallback_warning)) => {
                 let detail = match (probe.video, probe.channels) {
                     (Some(f), _) => {
                         formats.push((id, Some((f.width, f.height, f.fps)), None));
@@ -340,11 +420,38 @@ pub fn doctor_writing<P: Platform>(
                     }
                     (None, None) => probe.device,
                 };
-                if let SourceKind::SystemAudio(s) = &source.kind
-                    && let Some(warning) = platform
+                let warning = fallback_warning.or_else(|| match &source.kind {
+                    SourceKind::SystemAudio(s) => platform
                         .system_audio_mode(&s.exclude, setup.monitors())
-                        .and_then(|m| m.warning)
+                        .and_then(|m| m.warning),
+                    _ => None,
+                });
+                if let Some((perm_kind, perm_state, perm_fix)) = permissions
+                    .as_ref()
+                    .ok()
+                    .and_then(|report| missing_permission(&source.kind, report))
                 {
+                    let status = if required {
+                        CheckStatus::Problem
+                    } else {
+                        CheckStatus::Warning
+                    };
+                    let suffix = if required {
+                        "; the recording needs it, so it won't start"
+                    } else {
+                        ""
+                    };
+                    checks.push(check(
+                        &name,
+                        status,
+                        format!(
+                            "{detail}; waiting for {} permission ({}){suffix}",
+                            perm_kind.label(),
+                            perm_state.label()
+                        ),
+                        perm_fix,
+                    ));
+                } else if let Some(warning) = warning {
                     checks.push(check(
                         &name,
                         CheckStatus::Warning,
@@ -355,7 +462,7 @@ pub fn doctor_writing<P: Platform>(
                     checks.push(check(&name, CheckStatus::Ok, detail, None));
                 }
             }
-            Ok(None) => {}
+            Ok((None, _)) => {}
             Err(err) if required => checks.push(check(
                 &name,
                 CheckStatus::Problem,
@@ -580,6 +687,42 @@ fn guarded_files(setup: &Setup, home: &str) -> Vec<String> {
         }
     }
     guarded
+}
+
+/// The permission a device source still lacks, if its state is neither
+/// `Granted` nor `Unknown`.
+fn missing_permission<'a>(
+    kind: &SourceKind,
+    report: &'a isocast_protocol::devices::PermissionsReport,
+) -> Option<(PermissionKind, Permission, Option<&'a str>)> {
+    let needed = match kind {
+        SourceKind::Camera(_) => Some(PermissionKind::Camera),
+        SourceKind::Microphone(_) => Some(PermissionKind::Microphone),
+        SourceKind::Display(_) | SourceKind::Window(_) | SourceKind::Application(_) => {
+            Some(PermissionKind::ScreenRecording)
+        }
+        SourceKind::SystemAudio(_) | SourceKind::ApplicationAudio(_) => {
+            let either = |k| {
+                matches!(
+                    report.permissions.get(k),
+                    Permission::Granted | Permission::Unknown
+                )
+            };
+            (!either(PermissionKind::ScreenRecording) && !either(PermissionKind::SystemAudio))
+                .then_some(PermissionKind::SystemAudio)
+        }
+        _ => None,
+    }?;
+    let state = report.permissions.get(needed);
+    if matches!(state, Permission::Granted | Permission::Unknown) {
+        return None;
+    }
+    let fix = report
+        .details
+        .iter()
+        .find(|d| d.permission == needed)
+        .and_then(|d| d.next_step.as_deref());
+    Some((needed, state, fix))
 }
 
 /// `folder`, or its nearest parent that exists.

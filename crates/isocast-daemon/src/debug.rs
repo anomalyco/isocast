@@ -146,6 +146,8 @@ pub(crate) fn set(daemon: &Daemon, params: DebugSetParams) -> Result<DeveloperSt
             break;
         }
         match daemon.apply(ApplyParams {
+            message: None,
+            by: None,
             revision,
             change: Change::Patch(json!({ "developer": wanted })),
             live: false,

@@ -1,5 +1,5 @@
 Name:           isocast
-Version:        0.0.11
+Version:        0.0.12
 Release:        1%{?dist}
 Summary:        Screen and camera recorder with per-source recording
 License:        MIT OR Apache-2.0
