@@ -217,6 +217,9 @@ struct SetAudioParams {
     source: String,
     /// Downmix stereo to mono before balance in the program and monitoring.
     mono: Option<bool>,
+    /// Exclude this source from Twitch VODs. Enable on at least one
+    /// source before starting the stream. Live and recording mixes stay intact.
+    leave_out_of_vod: Option<bool>,
     /// Volume change in the program mix, in dB (-60 to 24; 0 is as
     /// captured).
     gain_db: Option<f64>,
@@ -2173,8 +2176,9 @@ impl Isocast {
         description = "Change an audio source's program mix in the live setup: gain, mute, \
                        sync offset, balance and monitoring (hearing it through the setup's \
                        audio.monitoring_device). A running recording follows all but the \
-                       offset at once. Each source's level, and the monitor's, is in \
-                       get_status while recording.",
+                       offset at once. Exclude at least one source before going live to \
+                       change Twitch VOD routing during the stream. Source and monitor \
+                       levels are in get_status while recording.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2191,6 +2195,7 @@ impl Isocast {
             let mut client = Client::connect_or_launch()?;
             let change = crate::client::AudioChange {
                 mono: params.mono,
+                leave_out_of_vod: params.leave_out_of_vod,
                 gain_db: params.gain_db,
                 muted: params.muted,
                 offset_ms: params.offset_ms,

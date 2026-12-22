@@ -629,12 +629,12 @@ impl<F: Clone> Mixer<F> {
         // Stop may compute at most MIX_DELAY of audio ahead of live delivery.
         // Only recordings get that tail early; a concurrent stream must not
         // receive a burst when another output stops. Keep the same PTS/order.
-        type Pending<F> = VecDeque<(Time, Time, Arc<[f32]>, Arc<Routes<F>>)>;
+        type Pending<F> = VecDeque<(Time, Time, Arc<[f32]>, Option<Arc<[f32]>>, Arc<Routes<F>>)>;
         let mut pending = Pending::new();
         let deliver_pending = |pending: &mut Pending<F>, now| {
             while pending.front().is_some_and(|(due, ..)| *due <= now) {
-                let (_, pts, samples, outputs) = pending.pop_front().expect("checked");
-                outputs.audio_live(&samples, pts);
+                let (_, pts, samples, vod, outputs) = pending.pop_front().expect("checked");
+                outputs.audio_to(&samples, vod.as_ref(), pts, Some(false));
             }
         };
         loop {
@@ -647,7 +647,7 @@ impl<F: Clone> Mixer<F> {
             if !pending.is_empty() {
                 deliver_pending(&mut pending, platform.now());
             }
-            if out >= last && pending.iter().all(|(_, _, _, outputs)| outputs.is_empty()) {
+            if out >= last && pending.iter().all(|(.., outputs)| outputs.is_empty()) {
                 break;
             }
             match self.packets.recv_timeout(Duration::from_millis(5)) {
@@ -655,6 +655,7 @@ impl<F: Clone> Mixer<F> {
                     track,
                     samples,
                     pts,
+                    ..
                 }) => {
                     if let Some(input) = self.inputs.get_mut(track) {
                         input.push(&samples, pts.ticks_since(epoch, SAMPLE_RATE));
@@ -710,10 +711,21 @@ impl<F: Clone> Mixer<F> {
                     }
                 }
                 self.gate(pts);
-                let mut samples = self.mix(out, count);
-                plan.stinger.lock().mix(pts, &mut samples, true);
+                let want_vod = control.is_some_and(|c| c.vod_outputs.load(Ordering::Acquire) != 0);
+                let (mut samples, mut vod) = self.mix_tracks(out, count, want_vod);
+                {
+                    let mut stinger = plan.stinger.lock();
+                    if let Some(vod) = &mut vod {
+                        stinger.mix(pts, vod, false);
+                    }
+                    stinger.mix(pts, &mut samples, true);
+                }
                 self.meter.add(&samples);
                 let samples: Arc<[f32]> = samples.into();
+                // Only a mixer that evaluated exclusions can declare these
+                // identical. A late subscriber must never reuse queued live
+                // PCM from before it requested an alternate mix.
+                let vod = want_vod.then(|| vod.map_or_else(|| samples.clone(), Arc::from));
                 for outputs in &plan.outputs {
                     if now < due + MIX_DELAY {
                         if outputs.audio_recordings(&samples, pts) {
@@ -721,11 +733,12 @@ impl<F: Clone> Mixer<F> {
                                 due + MIX_DELAY,
                                 pts,
                                 samples.clone(),
+                                vod.clone(),
                                 outputs.clone(),
                             ));
                         }
                     } else {
-                        outputs.audio(&samples, pts);
+                        outputs.audio_to(&samples, vod.as_ref(), pts, None);
                     }
                 }
                 out += count as i64;
@@ -762,6 +775,7 @@ impl<F: Clone> Mixer<F> {
                     track,
                     samples,
                     pts,
+                    ..
                 }) => {
                     if let Some(input) = self.inputs.get_mut(track) {
                         input.push(&samples, pts.ticks_since(epoch, SAMPLE_RATE));
@@ -848,6 +862,7 @@ impl<F: Clone> Mixer<F> {
             let packet = Packet::Audio {
                 track: 0,
                 samples: samples.into(),
+                vod: None,
                 pts,
             };
             *out = until;
@@ -861,8 +876,21 @@ impl<F: Clone> Mixer<F> {
 
     /// `count` stereo frames of the mix from session sample `at`.
     fn mix(&mut self, at: i64, count: usize) -> Vec<f32> {
+        self.mix_tracks(at, count, false).0
+    }
+
+    /// Run DSP and sidechains once. Fork at the first audible exclusion,
+    /// preserving summation order (and avoiding cancellation by subtraction).
+    /// No alternate buffer means the two mixes are identical.
+    fn mix_tracks(
+        &mut self,
+        at: i64,
+        count: usize,
+        want_vod: bool,
+    ) -> (Vec<f32>, Option<Vec<f32>>) {
         self.filter(at, count);
         let mut mixed = vec![0.0f32; count * 2];
+        let mut vod = None;
         for input in &mut self.inputs {
             // Sources monitored only, or only heard as sidechains, are not
             // mixed.
@@ -871,6 +899,13 @@ impl<F: Clone> Mixer<F> {
                 false => [0.0; 2],
             };
             if gains != [0.0; 2] {
+                let archive = if want_vod && input.settings.leave_out_of_vod {
+                    vod.get_or_insert_with(|| mixed.clone());
+                    None
+                } else {
+                    vod.as_deref_mut()
+                };
+                let mut archive = archive.map(|samples| samples.as_chunks_mut::<2>().0);
                 for (i, frame) in mixed.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let index = at + i as i64 - input.start;
                     if let Some([left, right]) = usize::try_from(index)
@@ -883,14 +918,19 @@ impl<F: Clone> Mixer<F> {
                         } else {
                             (*left, *right)
                         };
-                        frame[0] += left * gains[0];
-                        frame[1] += right * gains[1];
+                        let (left, right) = (left * gains[0], right * gains[1]);
+                        frame[0] += left;
+                        frame[1] += right;
+                        if let Some(other) = &mut archive {
+                            other[i][0] += left;
+                            other[i][1] += right;
+                        }
                     }
                 }
             }
             input.release(at + count as i64);
         }
-        mixed
+        (mixed, vod)
     }
 
     /// Run every input's filters on its `count` frames from session sample
@@ -1052,6 +1092,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vod_uses_the_same_filtered_samples_and_keeps_excluded_sidechains_live() {
+        let marked = AudioSettings {
+            leave_out_of_vod: true,
+            ..Default::default()
+        };
+        let mut mix = mixer(vec![
+            ("music".into(), 1, marked),
+            (
+                "game".into(),
+                1,
+                AudioSettings {
+                    gain_db: -6.,
+                    ..Default::default()
+                },
+            ),
+            ("mic".into(), 1, marked),
+        ]);
+        let key = mix.add_key("key".into(), 1, marked);
+        mix.set_filters(live_filters(
+            r#"[
+            {"id":"music", "kind":"tone"},
+            {"id":"game", "kind":"tone", "audio_filters":[
+                {"kind":"compressor", "ratio":32, "threshold_db":-36,
+                 "attack_ms":1, "release_ms":1, "sidechain_source":"key"}]},
+            {"id":"mic", "kind":"tone"}, {"id":"key", "kind":"tone"}
+        ]"#,
+        ));
+        for (input, level) in mix.inputs.iter_mut().zip([0.25, 0.5, 0.125, 0.5]) {
+            input.push(&[level; 4800], 0);
+        }
+        assert!(!mix.inputs[key].mixed);
+        for block in 0..10 {
+            // Off-air inputs don't leak. Switching the last mark off
+            // reuses the live PCM; switching it on needs no DSP restart.
+            mix.inputs[0].settings.leave_out_of_vod = block != 7;
+            mix.inputs[2].off_air = block >= 6;
+            let (live, vod) = mix.mix_tracks(block * 480, 480, true);
+            if block == 7 {
+                assert!(vod.is_none());
+                assert!((0.25..0.27).contains(&live[959]));
+                continue;
+            }
+            let vod = vod.unwrap();
+            assert_eq!(live.len(), vod.len());
+            let excluded = if block >= 6 { 0.25 } else { 0.375 };
+            for (a, b) in live.iter().zip(&vod) {
+                assert!((a - b - excluded).abs() < 1e-6);
+            }
+            // Without the sidechain the game would be about 0.25.
+            if block >= 4 {
+                assert!((0.001..0.02).contains(&vod[959]));
+            }
+        }
+    }
+
     /// Every source's audio filters from `sources` (setup JSON).
     fn live_filters(sources: &str) -> Arc<LiveAudioFilters> {
         let setup = isocast_protocol::Setup::from_json(&format!(
@@ -1136,6 +1232,7 @@ mod tests {
                     track,
                     samples,
                     pts,
+                    ..
                 } => {
                     assert_eq!(track, 0);
                     (pts, samples.to_vec())

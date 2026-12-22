@@ -954,6 +954,10 @@ pub struct AudioSettings {
     /// Independent of ISO routing and mute.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow_scene: bool,
+    /// Exclude this source from Twitch's VOD audio track. Live audio and
+    /// recordings are unchanged. Enable on at least one source before going live.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave_out_of_vod: bool,
     /// Downmix stereo to mono in the program and monitoring, before balance:
     /// (left + right) / 2 in both channels. Raw ISO audio stays as captured.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2251,6 +2255,12 @@ impl From<located::Located> for LoadError {
 }
 
 impl Setup {
+    /// Reserve Twitch's second track even for a currently muted or off-air
+    /// source: its routing can change without a new RTMP connection.
+    pub fn wants_vod_audio(&self) -> bool {
+        self.sources.iter().any(|s| s.audio.leave_out_of_vod)
+    }
+
     /// Parse a setup from TOML.
     pub fn from_toml(text: &str) -> Result<Self, LoadError> {
         Ok(toml::from_str(text)?)
@@ -4137,6 +4147,21 @@ iso = { enabled = false, encoder = { codec = "hevc", quality = 70 } }
         ))
         .unwrap();
         setup.validate()
+    }
+
+    #[test]
+    fn vod_exclusion_is_opt_in_and_round_trips() {
+        let mut settings: AudioSettings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.leave_out_of_vod);
+        let before = serde_json::to_value(settings).unwrap();
+        assert!(before.get("leave_out_of_vod").is_none());
+        settings.leave_out_of_vod = true;
+        let saved = serde_json::to_value(settings).unwrap();
+        assert_eq!(saved["leave_out_of_vod"], true);
+        assert_eq!(
+            serde_json::from_value::<AudioSettings>(saved).unwrap(),
+            settings
+        );
     }
 
     #[test]

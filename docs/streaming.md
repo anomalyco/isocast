@@ -61,6 +61,35 @@ fails with "No route to host"; the error says where to turn it on (System Settin
 Network). Isocast can't read that setting, so `isocast permissions` doesn't
 list it (#57).
 
+## Leaving music out of Twitch VODs
+
+Set `audio.leave_out_of_vod = true` on each audio source to exclude, or
+use `isocast audio music --leave-out-of-vod` for a source named `music`
+(MCP: `set_audio` with `leave_out_of_vod: true`). The default is false.
+Keep music on its own source: any music also captured by a mic or desktop
+source stays in that source's mix.
+
+Start the Twitch stream with at least one exclusion, even if that source
+is muted or off air. This reserves a second stereo AAC track on the same
+RTMP(S) connection. Each track uses `audio_bitrate_kbps` (320 kb/s total
+at the default). After startup, `isocast audio music --leave-out-of-vod false`
+puts music back in the archive mix. Re-enable the flag to exclude it again.
+The second track stays open until stop. If the first exclusion is added
+after a single-track start, the change takes effect at the next stream
+start. Reconnecting preserves the original track layout.
+
+The live mix, local recordings, replay and other services keep their
+normal audio. The archive mix follows the same canvas, filters and levels.
+An excluded source can still duck another source through its sidechain.
+
+Check `isocast stream status --json` for each destination. `vod_track: true`
+means Isocast is sending track 1 alongside the usual live track 0. Twitch
+doesn't confirm archive selection over RTMP. Check a short saved broadcast
+with cleared audio before relying on the separation. `vod_warning` and
+`warning` events flag missing support, unconfirmed negotiation, encoder
+or send failures, and exclusions waiting for restart. A non-Twitch
+destination with exclusions reports that it gets the full live mix.
+
 ## Several destinations at once
 
 The `[stream]` section is the main destination (id `main`). More go in

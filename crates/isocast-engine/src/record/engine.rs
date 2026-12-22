@@ -320,20 +320,22 @@ impl<F: Clone> Routes<F> {
     /// Send a chunk of audio to every output, filtered for those that
     /// filter it (placed back by the filters' delay, so it stays in sync).
     pub(crate) fn audio(&self, samples: &Arc<[f32]>, pts: Time) {
-        self.audio_to(samples, pts, None);
+        self.audio_to(samples, None, pts, None);
     }
 
     /// Deliver a stopping recording's tail; report whether live taps need
     /// the same block later, at its original jitter-buffer deadline.
     pub(super) fn audio_recordings(&self, samples: &Arc<[f32]>, pts: Time) -> bool {
-        self.audio_to(samples, pts, Some(true))
+        self.audio_to(samples, None, pts, Some(true))
     }
 
-    pub(super) fn audio_live(&self, samples: &Arc<[f32]>, pts: Time) {
-        self.audio_to(samples, pts, Some(false));
-    }
-
-    fn audio_to(&self, samples: &Arc<[f32]>, pts: Time, recording: Option<bool>) -> bool {
+    pub(super) fn audio_to(
+        &self,
+        samples: &Arc<[f32]>,
+        vod: Option<&Arc<[f32]>>,
+        pts: Time,
+        recording: Option<bool>,
+    ) -> bool {
         let mut live = false;
         for route in self.list.lock().iter_mut() {
             live |= !route.recording_audio;
@@ -347,6 +349,11 @@ impl<F: Clone> Routes<F> {
                 None => Packet::Audio {
                     track: route.track,
                     samples: samples.clone(),
+                    vod: if route.output.is_recording() {
+                        None
+                    } else {
+                        vod.cloned()
+                    },
                     pts,
                 },
                 Some(stage) => {
@@ -355,6 +362,7 @@ impl<F: Clone> Routes<F> {
                     Packet::Audio {
                         track: route.track,
                         samples: filtered.into(),
+                        vod: None,
                         pts: Time::from_nanos(pts.as_nanos() - delay),
                     }
                 }
@@ -6592,7 +6600,7 @@ mod tests {
         assert!(routes.audio_recordings(&samples, at));
         assert!(matches!(recorded.try_recv(), Ok(Packet::Audio { .. })));
         assert!(streamed.try_recv().is_err());
-        routes.audio_live(&samples, at);
+        routes.audio_to(&samples, None, at, Some(false));
         assert!(matches!(streamed.try_recv(), Ok(Packet::Audio { .. })));
         assert!(recorded.try_recv().is_err());
 

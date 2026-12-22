@@ -17,6 +17,8 @@ pub struct AudioChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mono: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub leave_out_of_vod: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gain_db: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
@@ -48,8 +50,8 @@ pub fn set_audio(client: &mut Client, source: &str, change: &AudioChange) -> Res
     let settings = serde_json::to_value(change)?;
     if settings.as_object().is_none_or(|fields| fields.is_empty()) {
         bail!(
-            "nothing to change: give mono/stereo, a gain, mute or unmute, an offset, a balance or a \
-             monitoring type"
+            "nothing to change: give mono/stereo, a gain, mute or unmute, an offset, a balance, a \
+             monitoring type or a Twitch VOD setting"
         );
     }
     let patch = serde_json::json!({ "sources": [{ "id": source, "audio": settings }] });

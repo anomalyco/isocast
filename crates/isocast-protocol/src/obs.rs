@@ -1978,6 +1978,7 @@ impl<'a, 'v> Importer<'a, 'v> {
         };
         AudioSettings {
             follow_scene,
+            leave_out_of_vod: false,
             // OBS_SOURCE_FLAG_FORCE_MONO (Advanced Audio Properties' Mono).
             mono: int(obs.json, "flags").unwrap_or(0) & 2 != 0,
             iso: None,

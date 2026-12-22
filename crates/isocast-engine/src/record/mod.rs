@@ -177,6 +177,9 @@ pub struct SessionControl {
     frames: Mutex<Frames>,
     /// Each audio source's mix settings, which can change while recording.
     audio: Mutex<BTreeMap<String, AudioSettings>>,
+    /// Live Twitch outputs that reserved an archive track at stream start.
+    pub(crate) vod_outputs: AtomicU32,
+    pub(crate) vod_requested: AtomicBool,
     /// How balance pans sources, which can change while recording.
     pan_law: Mutex<PanLaw>,
     /// The browser sources' pages, by source id.
@@ -780,6 +783,8 @@ impl SessionControl {
         for source in setup.sources.iter().filter(|s| s.kind.has_audio()) {
             audio.insert(source.id.clone(), source.audio);
         }
+        self.vod_requested
+            .store(setup.wants_vod_audio(), Ordering::Release);
         *self.pan_law.lock() = setup.audio.pan_law;
         self.audio_filters.set(setup);
     }
@@ -1057,6 +1062,9 @@ pub enum Packet<F> {
     Audio {
         track: usize,
         samples: Arc<[f32]>,
+        /// Twitch archive PCM on the same clock, sharing the live buffer
+        /// when identical. A lost chunk costs both mixes together.
+        vod: Option<Arc<[f32]>>,
         pts: Time,
     },
     /// An ISO file's frame for `pts` that encoder admission left out

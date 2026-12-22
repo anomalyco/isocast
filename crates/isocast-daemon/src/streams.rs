@@ -138,6 +138,20 @@ impl Output {
     }
 }
 
+/// Use the running destination's actual service and connection layout:
+/// an edit to the setup's stream settings only applies on the next start.
+pub(crate) fn vod_notes(state: &State, setup: &isocast_protocol::Setup, notes: &mut Vec<String>) {
+    if setup.wants_vod_audio() {
+        for (id, output) in &state.streams {
+            if let Output::Running(stream) = output
+                && let Some(note) = stream.vod_note()
+            {
+                notes.push(format!("{id}: {note}"));
+            }
+        }
+    }
+}
+
 /// Losses already warned about, per destination.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Reported {
@@ -398,11 +412,23 @@ impl Daemon {
                 .insert(slot_id.clone(), crate::callers::by());
             let daemon = Arc::downgrade(self);
             let attributed = slot_id.clone();
+            let last_vod = parking_lot::Mutex::new(None);
             let on_change: OnChange = Box::new(move |status| {
                 if let Some(daemon) = daemon.upgrade() {
                     let mut stream = status.clone();
                     stream.canvas = canvas;
                     let by = daemon.stream_by.lock().get(&attributed).cloned().flatten();
+                    let changed = {
+                        let mut last = last_vod.lock();
+                        let changed = *last != stream.vod_warning;
+                        *last = stream.vod_warning.clone();
+                        changed
+                    };
+                    if changed && let Some(warning) = &stream.vod_warning {
+                        daemon.publish(Event::Warning {
+                            message: format!("{attributed}: {warning}"),
+                        });
+                    }
                     daemon.publish(Event::Stream { stream, by });
                 }
             });

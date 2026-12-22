@@ -5623,6 +5623,7 @@ fn plan(
                 isocast_protocol::hotkeys::describe(&issues)
             ));
         }
+        streams::vod_notes(state, setup, &mut notes);
         let (plugin_problems, plugin_notes) = plugins.check_kinds(setup);
         problems.extend(plugin_problems.into_iter().map(|mut issue| {
             setup.identify_source_issue(&mut issue);

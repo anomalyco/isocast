@@ -1354,6 +1354,7 @@ How an audio source sounds in the program mix, and its sync offset. ISO files ke
 | `follow_scene` | boolean | Hear this source only while a visible item of it is on air on the output's canvas. Off by default: the source plays in every scene. Independent of ISO routing and mute. |
 | `gain_db` | number | Volume change in the program mix, in dB (0 keeps it as captured). Default `0.0`. |
 | `iso` | boolean (optional) | Include this source's own sound in its ISO. Absent follows the ISO audio policy; false is an explicit opt-out, true an explicit opt-in. |
+| `leave_out_of_vod` | boolean | Exclude this source from Twitch's VOD audio track. Live audio and recordings are unchanged. Enable on at least one source before going live. |
 | `monitor` | [Monitoring](#monitoring) | Whether it is heard through the monitoring device (`audio.monitoring_device`) while recording, after gain, mute and balance. Default `"off"`. |
 | `mono` | boolean | Downmix stereo to mono in the program and monitoring, before balance: (left + right) / 2 in both channels. Raw ISO audio stays as captured. |
 | `muted` | boolean | Left out of the program mix. Default `false`. |

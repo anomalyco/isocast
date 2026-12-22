@@ -860,6 +860,7 @@ pub struct StreamStatus {
     /// a governor override); the intended bitrate remains in the setup.
     #[serde(default)]
     pub target_video_kbps: u32,
+    /// Combined target of the audio tracks sent to this destination.
     #[serde(default)]
     pub target_audio_kbps: u32,
     #[serde(default)]
@@ -883,6 +884,13 @@ pub struct StreamStatus {
     /// Clears once the rate recovers or the connection stops being live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_warning: Option<String>,
+    /// This destination is sending a second AAC track for Twitch. This
+    /// cannot confirm which track the service actually archives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vod_track: bool,
+    /// A requested VOD exclusion is unavailable or unconfirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vod_warning: Option<String>,
     /// How backed up sending is: 0 when the connection keeps up, 1 when
     /// frames are being dropped.
     #[serde(default)]
@@ -944,6 +952,8 @@ impl StreamStatus {
             outage_seconds: 0.0,
             audio_dropouts: 0,
             bitrate_warning: None,
+            vod_track: false,
+            vod_warning: None,
             congestion: 0.0,
             reconnects: 0,
             bytes_sent: 0,

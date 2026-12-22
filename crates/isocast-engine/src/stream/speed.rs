@@ -77,7 +77,7 @@ pub fn upload_test(
     cap_kbps: u32,
     stop: &AtomicBool,
 ) -> Result<Measured> {
-    let mut connection = Connection::publish(server, key, CONNECT_TIMEOUT, stop)?;
+    let mut connection = Connection::publish(server, key, CONNECT_TIMEOUT, stop, false)?;
     let result = send(&mut connection, seconds, cap_kbps);
     connection.close(key);
     result

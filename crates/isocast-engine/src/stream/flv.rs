@@ -76,6 +76,18 @@ pub(crate) fn aac_frame(frame: &[u8], channels: u32) -> Vec<u8> {
     body
 }
 
+/// Enhanced RTMP v2 ExAudioTagHeader + ExAudioTagBody: Multitrack,
+/// OneTrack, SequenceStart/CodedFrames, AAC, track ID 1. The live AAC
+/// stays in its original implicit track 0 form. See veovera.org/docs/
+/// enhanced/enhanced-rtmp-v2.pdf, "Extended AudioTagHeader".
+pub(super) fn vod_aac(sequence: bool, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(7 + payload.len());
+    body.extend_from_slice(&[0x95, u8::from(!sequence)]);
+    body.extend_from_slice(b"mp4a\x01");
+    body.extend_from_slice(payload);
+    body
+}
+
 fn aac_flags(channels: u32) -> u8 {
     if channels == 1 { AAC_MONO } else { AAC_STEREO }
 }
@@ -103,9 +115,9 @@ pub(crate) struct Metadata {
 }
 
 /// The data message that describes the stream to the server.
-pub(crate) fn metadata(meta: &Metadata) -> Vec<u8> {
+pub(crate) fn metadata(meta: &Metadata, vod: bool) -> Vec<u8> {
     let number = |n: u32| Amf::Number(f64::from(n));
-    let properties = vec![
+    let mut properties = vec![
         ("duration".to_string(), Amf::Number(0.0)),
         ("fileSize".to_string(), Amf::Number(0.0)),
         ("width".to_string(), number(meta.width)),
@@ -124,6 +136,15 @@ pub(crate) fn metadata(meta: &Metadata) -> Vec<u8> {
             Amf::String(format!("Isocast {}", env!("CARGO_PKG_VERSION"))),
         ),
     ];
+    if vod {
+        let track = Amf::object(&[
+            ("audiocodecid", number(u32::from_be_bytes(*b"mp4a"))),
+            ("audiodatarate", number(meta.audio_kbps)),
+            ("samplerate", number(meta.sample_rate)),
+            ("channels", number(meta.channels)),
+        ]);
+        properties.push(("audioTrackIdInfoMap".into(), Amf::object(&[("1", track)])));
+    }
     super::amf::encode(&[
         Amf::string("@setDataFrame"),
         Amf::string("onMetaData"),
@@ -169,6 +190,33 @@ mod tests {
         assert_eq!(audio_specific_config(48_000, 2), [0x11, 0x90]);
         assert_eq!(audio_specific_config(44_100, 1), [0x12, 0x08]);
         assert_eq!(aac_sequence_header(&[0x11, 0x90], 2), [0xaf, 0, 0x11, 0x90]);
+    }
+
+    #[test]
+    fn archive_is_enhanced_aac_track_one_and_live_stays_legacy() {
+        assert_eq!(aac_frame(&[4, 5], 2), [0xaf, 1, 4, 5]);
+        assert_eq!(vod_aac(true, &[0x11, 0x90]), b"\x95\x00mp4a\x01\x11\x90");
+        assert_eq!(vod_aac(false, &[4, 5]), b"\x95\x01mp4a\x01\x04\x05");
+        let meta = Metadata {
+            width: 640,
+            height: 360,
+            fps: 30,
+            video_kbps: 1200,
+            audio_kbps: 160,
+            sample_rate: 48000,
+            channels: 2,
+        };
+        let mut both = super::super::amf::decode(&metadata(&meta, true)).unwrap();
+        let Amf::EcmaArray(fields) = &mut both[2] else {
+            panic!()
+        };
+        let (name, tracks) = fields.pop().unwrap();
+        assert_eq!(name, "audioTrackIdInfoMap");
+        assert_eq!(
+            tracks.get("1").unwrap().get("channels"),
+            Some(&Amf::Number(2.))
+        );
+        assert_eq!(super::super::amf::encode(&both), metadata(&meta, false));
     }
 
     #[test]

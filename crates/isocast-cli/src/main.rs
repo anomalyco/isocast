@@ -498,10 +498,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Change an audio source's program mix in the live setup: gain in dB,
-    /// mute, sync offset in ms (positive is later), balance (-1 left to 1
-    /// right) and monitoring (hearing it through `audio.monitoring_device`).
-    /// A running recording follows all but the offset at once.
+    /// Change a source's audio in the live setup. A running recording
+    /// follows all but the sync offset at once. To change Twitch VOD
+    /// routing live, exclude at least one source before stream start.
     Audio {
         source: String,
         /// Downmix to mono (before balance) in the program and monitor.
@@ -510,20 +509,29 @@ enum Command {
         /// Keep the source's stereo channels in the program and monitor.
         #[arg(long)]
         stereo: bool,
+        /// Exclude from Twitch VODs. Set false to include.
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        leave_out_of_vod: Option<bool>,
+        /// Program gain in dB (-60 to 24).
         #[arg(long, allow_hyphen_values = true)]
         gain: Option<f64>,
+        /// Mute in the program and monitor.
         #[arg(long, conflicts_with = "unmute")]
         mute: bool,
+        /// Restore the source at its configured gain.
         #[arg(long)]
         unmute: bool,
+        /// Sync offset in milliseconds (positive is later).
         #[arg(long, allow_hyphen_values = true)]
         offset: Option<i32>,
+        /// Balance from -1 (left) to 1 (right).
         #[arg(long, allow_hyphen_values = true)]
         balance: Option<f64>,
         /// off, monitor_only (heard, left out of the program mix) or
         /// monitor_and_output.
         #[arg(long, value_parser = parse_monitoring)]
         monitor: Option<isocast_protocol::Monitoring>,
+        /// Print the applied revision and any notes as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -1752,6 +1760,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Audio {
             source,
             mono,
+            leave_out_of_vod,
             stereo,
             gain,
             mute,
@@ -1763,6 +1772,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let change = client::AudioChange {
                 mono: (mono || stereo).then_some(mono),
+                leave_out_of_vod,
                 gain_db: gain,
                 muted: (mute || unmute).then_some(mute),
                 offset_ms: offset,
@@ -5041,6 +5051,12 @@ fn print_stream_lines(stream: &StreamStatus) {
     }
     if let Some(problem) = &stream.key_problem {
         println!("  {problem}");
+    }
+    if stream.vod_track {
+        println!("  Sending a separate Twitch VOD audio track.");
+    }
+    if let Some(warning) = &stream.vod_warning {
+        println!("  warning: {warning}");
     }
     if let Some(warning) = &stream.bitrate_warning {
         println!("  warning: {warning}");

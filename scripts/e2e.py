@@ -116,6 +116,7 @@ SCENARIOS = (
     "split",
     "scenes",
     "stream",
+    "vod_audio",
     "webrtc",
     "nle",
     "data",
@@ -1752,6 +1753,85 @@ def scenario_stream(e, cfg, evidence):
             f"keyframe interval is not two seconds: {keyframes}")
     ffmpeg("-xerror", "-i", output, "-f", "null", "-")
     evidence.update(kbps=rates, keyframes=keyframes, stream=final)
+
+
+def scenario_vod_audio(e, cfg, evidence):
+    """Receive both AAC streams over one loopback connection, including after a reconnect."""
+    if not evidence["capabilities"]["h264"] and not LINUX:
+        raise Skip("no H.264 stream encoder")
+    version = re.search(rb"libavformat\s+(\d+)", ffmpeg("-version").stdout)
+    if version and int(version[1]) < 62:
+        raise Skip("needs an FFmpeg 8+ Enhanced RTMP audio demuxer")
+    cfg = setup(e.root, "h264", width=640, height=360, fps=30)
+    cfg["sources"][-1]["frequency"] = 440
+    cfg["sources"].append({"id": "music", "kind": "tone", "frequency": 980})
+    cfg["recording"]["program"]["audio"].append("music")
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        server = f"rtmp://127.0.0.1:{reservation.getsockname()[1]}/live"
+    cfg["stream"] = {"service": "twitch", "server": server, "video_bitrate_kbps": 1200,
+                     "audio_bitrate_kbps": 160, "reconnect": {"delay_seconds": 2}}
+    e.apply(cfg)
+    e.rpc("engine", {"running": True})
+    watch = Watch(e, ["warning"])
+    try:
+        for phase in ("original", "interrupt", "reconnected"):
+            output = e.root / f"{phase}.mka"
+            with open(e.root / f"{phase}.log", "wb") as log:
+                listener = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "warning", "-listen", "1",
+                                             "-i", server + "/e2e", "-map", "0:a", "-c", "copy", str(output)],
+                                            stdout=log, stderr=log)
+                try:
+                    time.sleep(0.5)
+                    require(listener.poll() is None, f"{phase}: RTMP listener failed to start")
+                    if phase == "original":
+                        status = e.rpc("stream_start")
+                        require(not status.get("vod_track") and not status.get("vod_warning"), status)
+                        cfg["sources"][-1]["audio"] = {"leave_out_of_vod": True}
+                        notes = e.apply(cfg).get("notes", [])
+                        require(any("next stream start" in note for note in notes), notes)
+                        until(lambda: any("IS going into the VOD" in w["message"] for w in watch.of("warning")),
+                              5, "archive warning event")
+                        status = e.rpc("status")["stream"]
+                        require("IS going into the VOD" in status.get("vod_warning", ""), status)
+                        time.sleep(2)
+                    elif phase == "interrupt":
+                        status = e.rpc("stream_start")
+                        require(status.get("vod_track"), status)
+                        until(lambda: e.rpc("status")["stream"]["frames_sent"] > 10, 10, "live stream")
+                        # Closing the listener forces a new RTMP session and fresh AAC headers.
+                        continue
+                    else:
+                        until(lambda: e.rpc("status")["stream"]["reconnects"] >= 1, 15, "RTMP reconnect")
+                        time.sleep(3.5)
+                        status = e.rpc("status")["stream"]
+                        require(status.get("vod_track") and status["target_audio_kbps"] == 320, status)
+                        cfg["sources"][-1]["audio"]["leave_out_of_vod"] = False
+                        e.apply(cfg)
+                        time.sleep(3.5)
+                    e.rpc("stream_stop")
+                    listener.wait(timeout=10)
+                finally:
+                    if listener.poll() is None:
+                        listener.kill()
+                        listener.wait(timeout=5)
+            packets = json.loads(command(["ffprobe", "-v", "error", "-show_packets", "-of", "json",
+                                          output]).stdout)["packets"]
+            pts = {}
+            for packet in packets:
+                pts.setdefault(packet["stream_index"], []).append(float(packet["pts_time"]))
+            if phase == "original":
+                require(len(pts) == 1, "first live edit changed a single-track connection")
+                continue
+            require(len(pts) == 2 and pts[0] == pts[1] and len(pts[0]) > 200, "unpaired archive timestamps")
+            voice, music = 440, 980
+            live, vod = [tone_amplitudes(output, i, (voice, music), start=0.5) for i in range(2)]
+            restored = tone_amplitudes(output, 1, (voice, music), start=pts[1][-1] - 2.25)
+            evidence.update(packets=len(pts[0]), live=live, vod=vod, restored=restored)
+            require(min(*live.values(), vod[voice], *restored.values()) > 0.01, evidence)
+            require(vod[music] < live[music] * 0.01, evidence)
+    finally:
+        watch.close()
 
 
 def scenario_vertical(e, cfg, evidence):

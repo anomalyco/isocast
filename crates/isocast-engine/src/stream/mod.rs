@@ -32,12 +32,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use chrono::{Local, SecondsFormat};
 use isocast_protocol::CanvasId;
-use isocast_protocol::stream::ServerUrl;
+use isocast_protocol::stream::{ServerUrl, StreamService};
 use parking_lot::{Condvar, Mutex};
 
 pub use isocast_protocol::stream::{StreamSettings, StreamState, StreamStatus};
 
-use crate::record::Engine;
+use crate::record::{Engine, SessionControl};
 use crate::{AudioEncoder, LiveAudioSpec, LiveVideoSpec, Platform, SAMPLE_RATE, Time};
 use encoder::{EncoderSpec, Sink, Subscription};
 use queue::{Kind, Media, SendQueue};
@@ -237,7 +237,86 @@ pub(crate) fn warm_vertical<P: Platform>(
     out
 }
 
-/// Called on the stream's threads whenever its state or bitrate warning changes.
+/// A connection's audio layout is fixed at connect. Source routing is
+/// live, so a reserved track follows the live mix if all marks are removed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Vod {
+    Off,
+    Sending,
+    Unconfirmed,
+    Refused,
+    EncodeFailed,
+    SendFailed,
+}
+
+impl Vod {
+    fn connection(reserved: bool, support: Option<bool>) -> Self {
+        match (reserved, support) {
+            (false, _) => Self::Off,
+            (true, Some(true)) => Self::Sending,
+            (true, None) => Self::Unconfirmed,
+            (true, Some(false)) => Self::Refused,
+        }
+    }
+
+    fn sends(self) -> bool {
+        matches!(self, Self::Sending | Self::Unconfirmed)
+    }
+
+    fn warning(self, service: StreamService) -> Option<&'static str> {
+        Some(match self {
+            Self::Off if service != StreamService::Twitch => {
+                "leave_out_of_vod only works on Twitch. This destination gets the full live mix."
+            }
+            Self::Off => {
+                "Music IS going into the VOD. The first exclusion takes effect at the next stream start."
+            }
+            Self::Sending => return None,
+            Self::Unconfirmed => {
+                "The server did not confirm multitrack AAC. Sending both tracks; assume music IS going into the VOD until you check the archive."
+            }
+            Self::Refused => {
+                "Music IS going into the VOD. The server refused multitrack AAC; only the live mix is being sent."
+            }
+            Self::EncodeFailed => {
+                "Music IS going into the VOD. The separate Twitch AAC encoder failed; only the live mix is being sent."
+            }
+            Self::SendFailed => {
+                "The Twitch VOD track could not be sent. Assume music IS going into the VOD until the stream reconnects."
+            }
+        })
+    }
+}
+
+/// One per connection, so reconnects repeat both sequence headers.
+struct AudioPublisher {
+    vod: Vod,
+    sent_config: bool,
+}
+
+impl AudioPublisher {
+    fn send(&mut self, media: &Media, mut send: impl FnMut(&[u8]) -> Result<()>) -> Result<u64> {
+        if self.vod.sends() && media.vod.is_none() {
+            self.vod = Vod::EncodeFailed;
+        }
+        let archive = media.vod.as_deref().filter(|_| self.vod.sends());
+        if !self.sent_config {
+            let config = flv::audio_specific_config(SAMPLE_RATE, CHANNELS);
+            send(&flv::aac_sequence_header(&config, CHANNELS))?;
+            if archive.is_some() {
+                send(&flv::vod_aac(true, &config)).inspect_err(|_| self.vod = Vod::SendFailed)?;
+            }
+            self.sent_config = true;
+        }
+        send(&flv::aac_frame(&media.data, CHANNELS))?;
+        if let Some(frame) = archive {
+            send(&flv::vod_aac(false, frame)).inspect_err(|_| self.vod = Vod::SendFailed)?;
+        }
+        Ok((media.data.len() + archive.map_or(0, <[u8]>::len)) as u64)
+    }
+}
+
+/// Called on the stream's threads whenever its state or warnings change.
 pub type OnChange = Box<dyn Fn(&StreamStatus) + Send + Sync>;
 
 /// A running stream. Dropping it stops it.
@@ -247,6 +326,10 @@ pub struct Stream {
 }
 
 struct Shared {
+    control: Arc<SessionControl>,
+    vod_reserved: bool,
+    /// Per AAC track. Status totals the tracks this destination sends.
+    audio_kbps: u32,
     stop: AtomicBool,
     queue: Mutex<SendQueue>,
     queued: Condvar,
@@ -270,6 +353,32 @@ struct Shared {
 }
 
 impl Shared {
+    /// The send thread owns the connection state. A settings change can
+    /// make an existing warning relevant again without changing the wire.
+    fn update_vod(&self, vod: Vod, requested: bool) {
+        let mut status = self.status.lock();
+        if !status.is_active() {
+            return;
+        }
+        let warning = if requested {
+            vod.warning(status.service)
+        } else {
+            None
+        };
+        if status.vod_track == vod.sends() && status.vod_warning.as_deref() == warning {
+            return;
+        }
+        status.vod_track = vod.sends();
+        status.target_audio_kbps = self.audio_kbps * if vod.sends() { 2 } else { 1 };
+        status.vod_warning = warning.map(str::to_owned);
+        if status.state == StreamState::Live {
+            self.snapshot(&mut status);
+            let update = status.clone();
+            drop(status);
+            (self.on_change)(&update);
+        }
+    }
+
     fn fail(&self, message: String) {
         self.stop.store(true, Ordering::SeqCst);
         // Only stream-private state is discarded; recording routes are separate.
@@ -345,6 +454,10 @@ impl Shared {
             status.last_error = error;
             if state != StreamState::Live {
                 status.bitrate_warning = None;
+                status.vod_track = false;
+                if state == StreamState::Offline {
+                    status.vod_warning = None;
+                }
                 status.congestion = 0.0;
                 status.video_kbps = 0.0;
                 status.audio_kbps = 0.0;
@@ -405,6 +518,20 @@ pub fn redact(text: &str, key: &str) -> String {
 }
 
 impl Stream {
+    /// What a first or subsequent exclusion would mean on this running
+    /// stream. Used by plan/apply before changing the setup.
+    pub fn vod_note(&self) -> Option<String> {
+        let status = self.shared.status.lock();
+        if !status.is_active() {
+            return None;
+        }
+        if self.shared.vod_reserved {
+            status.vod_warning.clone()
+        } else {
+            Vod::Off.warning(status.service).map(str::to_owned)
+        }
+    }
+
     pub fn fail(&self, message: String) {
         self.shared.fail(message);
     }
@@ -504,6 +631,9 @@ pub fn start_canvas<P: Platform>(
     (status.width, status.height, status.fps) = (spec.width, spec.height, spec.fps);
     status.since = Some(now());
     let shared = Arc::new(Shared {
+        control: engine.control().clone(),
+        vod_reserved: settings.service == StreamService::Twitch && engine.setup().wants_vod_audio(),
+        audio_kbps: settings.audio_bitrate_kbps,
         stop: AtomicBool::new(false),
         queue: Mutex::new(SendQueue::default()),
         queued: Condvar::new(),
@@ -535,10 +665,16 @@ pub fn start_canvas<P: Platform>(
             .name("stream send".into())
             .spawn(move || {
                 platform.real_time_thread();
+                if shared.vod_reserved {
+                    shared.control.vod_outputs.fetch_add(1, Ordering::AcqRel);
+                }
                 if let Err(message) = isocast_diagnostics::contain("stream sender", || {
                     send(&shared, &spec, &server, &key)
                 }) {
                     shared.fail(message);
+                }
+                if shared.vod_reserved {
+                    shared.control.vod_outputs.fetch_sub(1, Ordering::AcqRel);
                 }
                 // The encoder stops with the stream, unless another output
                 // uses it.
@@ -559,6 +695,10 @@ pub fn start_canvas<P: Platform>(
 }
 
 impl Sink for Shared {
+    fn wants_vod(&self) -> bool {
+        self.vod_reserved
+    }
+
     fn missed(&self, frames: u64) {
         self.queue.lock().dropped(frames);
     }
@@ -589,74 +729,124 @@ impl Sink for Shared {
     }
 }
 
-/// The audio fed to the AAC encoder, kept continuous, and the times of the
-/// frames it makes.
-pub(crate) struct AudioTrack {
-    /// The time of the first sample.
+/// Both AAC encoders get the same gap fill and overlap trim. Pair their
+/// frames before interleaving: a send queue can only admit, discard or
+/// rebase them together. Replay and single-track outputs use only `data`.
+struct AudioTrack<E> {
+    live: E,
+    /// None while no subscriber needs it. Latch an error rather than
+    /// repeatedly creating an encoder on the realtime thread.
+    vod: Option<Result<E, ()>>,
     start: Option<Time>,
-    /// Samples per channel fed so far.
     fed: i64,
-    /// AAC frames made so far.
     frames: i64,
-    /// The encoder's delay, in samples.
-    delay: i64,
 }
 
-impl AudioTrack {
-    pub(crate) fn new(delay: u32) -> Self {
+impl<E: AudioEncoder> AudioTrack<E> {
+    fn new(live: E) -> Self {
         Self {
+            live,
+            vod: None,
             start: None,
             fed: 0,
             frames: 0,
-            delay: i64::from(delay),
         }
     }
 
-    /// Add stereo samples captured at `pts`: small jitter is ignored, gaps
-    /// become silence and overlaps are trimmed, like file tracks.
-    pub(crate) fn add<E: AudioEncoder>(
+    /// A Twitch subscriber can join an encoder already serving replay or
+    /// another destination. Prime just the outstanding PCM and a few AAC
+    /// frames of history with silence. The next keyframe gate discards
+    /// this pre-roll, and no prior live audio enters the archive.
+    fn join(&self, mut encoder: E) -> Result<E> {
+        anyhow::ensure!(encoder.delay() == self.live.delay(), "different AAC delays");
+        let discard = self.frames.min(4);
+        let samples = self.fed - (self.frames - discard) * AAC_FRAME;
+        anyhow::ensure!(
+            (0..=16 * AAC_FRAME).contains(&samples),
+            "unexpected AAC latency"
+        );
+        if samples != 0 {
+            let silence = vec![0.; samples as usize * CHANNELS as usize];
+            let warm = encoder.encode(&silence)?;
+            anyhow::ensure!(warm.len() as i64 == discard, "AAC priming mismatch");
+        }
+        Ok(encoder)
+    }
+
+    fn add(
         &mut self,
-        samples: &[f32],
+        mut samples: &[f32],
+        mut vod: Option<&[f32]>,
         pts: Time,
-        encoder: &mut E,
+        create: impl FnOnce() -> Result<E>,
         order: &mut Interleaver,
     ) -> Result<()> {
+        if vod.is_none() {
+            self.vod = None;
+        } else if self.vod.is_none() {
+            self.vod = Some(create().and_then(|encoder| self.join(encoder)).map_err(|err| {
+                isocast_diagnostics::diagnostic!("warn"; "could not start Twitch VOD AAC: {err:#}");
+            }));
+        }
         let start = *self.start.get_or_insert(pts);
         let at = pts.ticks_since(start, SAMPLE_RATE);
-        let mut samples = samples;
         if at > self.fed + AUDIO_JITTER {
             // A long encoder stall must not allocate the whole silence gap.
             let silence = [0.0; AAC_FRAME as usize * CHANNELS as usize];
             while self.fed < at {
                 let frames = (at - self.fed).min(AAC_FRAME) as usize;
-                self.feed(&silence[..frames * CHANNELS as usize], encoder, order)?;
+                let chunk = &silence[..frames * CHANNELS as usize];
+                self.feed(chunk, Some(chunk), order)?;
             }
         } else if at < self.fed - AUDIO_JITTER {
             let skip = ((self.fed - at) as usize * CHANNELS as usize).min(samples.len());
             samples = &samples[skip..];
+            vod = vod.map(|v| &v[skip..]);
         }
         if !samples.is_empty() {
-            self.feed(samples, encoder, order)?;
+            self.feed(samples, vod, order)?;
         }
         Ok(())
     }
 
-    fn feed<E: AudioEncoder>(
+    fn feed(
         &mut self,
         samples: &[f32],
-        encoder: &mut E,
+        vod: Option<&[f32]>,
         order: &mut Interleaver,
     ) -> Result<()> {
         let start = self.start.expect("started");
-        for frame in encoder.encode(samples)? {
+        let live = self.live.encode(samples)?;
+        let mut archive = Vec::new();
+        if let (Some(Ok(encoder)), Some(vod)) = (&mut self.vod, vod) {
+            match encoder.encode(vod) {
+                Ok(frames)
+                    if frames.len() == live.len() && frames.iter().all(|f| !f.is_empty()) =>
+                {
+                    archive = frames;
+                }
+                failure => {
+                    // The sender reports the missing paired frame in status
+                    // and as an event. Keep live and other subscribers going.
+                    let why = failure
+                        .err()
+                        .map_or_else(|| "AAC frame mismatch".into(), |e| format!("{e:#}"));
+                    isocast_diagnostics::diagnostic!("warn"; "Twitch VOD AAC failed: {why}");
+                    self.vod = Some(Err(()));
+                }
+            }
+        }
+        let mut archive = archive.into_iter();
+        for frame in live {
             // Frame n holds the audio from sample n·1024 − delay.
-            let first = self.frames * AAC_FRAME - self.delay;
+            let first = self.frames * AAC_FRAME - i64::from(self.live.delay());
             let ts =
                 Time::from_nanos(start.as_nanos() + first * 1_000_000_000 / i64::from(SAMPLE_RATE));
             order.push(Media {
                 ts,
                 kind: Kind::Audio,
                 data: frame,
+                vod: archive.next().map(Into::into),
                 config: None,
             });
             self.frames += 1;
@@ -732,8 +922,14 @@ fn send(shared: &Shared, spec: &StreamSpec, server: &ServerUrl, key: &str) {
         if shared.stopping() {
             break Ok(());
         }
-        let result = rtmp::Connection::publish(server, key, CONNECT_TIMEOUT, &shared.stop)
-            .with_context(|| format!("could not stream to {server}"));
+        let result = rtmp::Connection::publish(
+            server,
+            key,
+            CONNECT_TIMEOUT,
+            &shared.stop,
+            shared.vod_reserved,
+        )
+        .with_context(|| format!("could not stream to {server}"));
         let error = match result {
             Ok(mut connection) => {
                 if shared.stopping() || program_ended(shared) {
@@ -742,7 +938,6 @@ fn send(shared: &Shared, spec: &StreamSpec, server: &ServerUrl, key: &str) {
                 was_live = true;
                 shared.queue.lock().restart();
                 shared.request_keyframe();
-                shared.set_state(StreamState::Live, None);
                 let connected = Instant::now();
                 *shared.socket.lock() = connection.socket().ok();
                 attempts = 0;
@@ -837,20 +1032,28 @@ fn program_ended(shared: &Shared) -> bool {
 /// connection fails.
 fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec) -> Result<()> {
     let settings = &spec.settings;
-    connection.send_metadata(&flv::metadata(&flv::Metadata {
-        width: spec.width,
-        height: spec.height,
-        fps: spec.fps,
-        // What the encoder makes now; a later retune isn't re-announced.
-        video_kbps: shared.video_kbps(),
-        audio_kbps: settings.audio_bitrate_kbps,
-        sample_rate: SAMPLE_RATE,
-        channels: CHANNELS,
-    }))?;
-    let audio_config = flv::audio_specific_config(SAMPLE_RATE, CHANNELS);
+    let mut audio = AudioPublisher {
+        vod: Vod::connection(shared.vod_reserved, connection.multitrack),
+        sent_config: false,
+    };
+    let mut requested = shared.control.vod_requested.load(Ordering::Acquire);
+    shared.update_vod(audio.vod, requested);
+    shared.set_state(StreamState::Live, None);
+    connection.send_metadata(&flv::metadata(
+        &flv::Metadata {
+            width: spec.width,
+            height: spec.height,
+            fps: spec.fps,
+            // What the encoder makes now; a later retune isn't re-announced.
+            video_kbps: shared.video_kbps(),
+            audio_kbps: settings.audio_bitrate_kbps,
+            sample_rate: SAMPLE_RATE,
+            channels: CHANNELS,
+        },
+        audio.vod.sends(),
+    ))?;
     let mut base: Option<Time> = None;
     let mut sent_config: Option<Arc<Vec<u8>>> = None;
-    let mut sent_audio_config = false;
     let mut next_poll = Instant::now() + POLL_INTERVAL;
     let mut rate = Rate {
         total: Some(shared.bytes_sent.load(Ordering::Relaxed)),
@@ -910,15 +1113,12 @@ fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec
                     }
                 }
                 Kind::Audio => {
-                    if !sent_audio_config {
-                        connection.send_audio(
-                            timestamp,
-                            &flv::aac_sequence_header(&audio_config, CHANNELS),
-                        )?;
-                        sent_audio_config = true;
+                    let before = audio.vod;
+                    let sent = audio.send(&media, |body| connection.send_audio(timestamp, body));
+                    if before != audio.vod && !shared.stopping() {
+                        shared.update_vod(audio.vod, requested);
                     }
-                    connection.send_audio(timestamp, &flv::aac_frame(&media.data, CHANNELS))?;
-                    rate.audio += media.data.len() as u64;
+                    rate.audio += sent?;
                 }
             }
         }
@@ -928,6 +1128,11 @@ fn publish(connection: &mut rtmp::Connection, shared: &Shared, spec: &StreamSpec
         counted = connection.bytes_sent;
         if Instant::now() >= next_poll {
             next_poll = Instant::now() + POLL_INTERVAL;
+            let now_requested = shared.control.vod_requested.load(Ordering::Acquire);
+            if now_requested != requested {
+                requested = now_requested;
+                shared.update_vod(audio.vod, requested);
+            }
             connection.poll()?;
         }
         if rate.since.elapsed() >= RATE_INTERVAL {
@@ -1020,7 +1225,173 @@ mod tests {
             ts: Time::from_nanos(ms * 1_000_000),
             kind,
             data: Vec::new(),
+            vod: None,
             config: None,
+        }
+    }
+
+    #[test]
+    fn vod_reconnect_repeats_both_headers_while_other_outputs_stay_byte_identical() {
+        let mut packet = media(10, Kind::Audio);
+        packet.data = vec![31, 32];
+        packet.vod = Some(Arc::from([45, 46]));
+        let publish = |reserved: bool| {
+            let mut audio = AudioPublisher {
+                vod: Vod::connection(reserved, Some(true)),
+                sent_config: false,
+            };
+            let mut sent = Vec::new();
+            for _ in 0..2 {
+                let bytes = audio
+                    .send(&packet, |body| {
+                        sent.push(body.to_vec());
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(bytes, if reserved { 4 } else { 2 });
+            }
+            sent
+        };
+        let legacy = vec![
+            vec![0xaf, 0, 0x11, 0x90],
+            vec![0xaf, 1, 31, 32],
+            vec![0xaf, 1, 31, 32],
+        ];
+        assert_eq!(publish(false), legacy);
+        let both = publish(true);
+        assert_eq!(both, publish(true));
+        assert_eq!(both.len(), 6);
+        assert_eq!(
+            [&both[0], &both[2], &both[4]],
+            [&legacy[0], &legacy[1], &legacy[2]]
+        );
+        assert_eq!(both[1], b"\x95\x00mp4a\x01\x11\x90");
+        assert_eq!(both[3], b"\x95\x01mp4a\x01\x2d\x2e");
+        assert_eq!(both[5], both[3]);
+    }
+
+    #[test]
+    fn vod_failures_warn_and_never_substitute_live_aac_for_missing_archive_audio() {
+        let warning = |vod: Vod| vod.warning(StreamService::Twitch).unwrap();
+        assert!(warning(Vod::Off).contains("next stream start"));
+        assert!(
+            Vod::Off
+                .warning(StreamService::Custom)
+                .unwrap()
+                .contains("only works on Twitch")
+        );
+        assert!(warning(Vod::connection(true, None)).contains("did not confirm"));
+        let mut packet = media(10, Kind::Audio);
+        packet.data = vec![7];
+        for support in [Some(true), Some(false)] {
+            let mut audio = AudioPublisher {
+                vod: Vod::connection(true, support),
+                sent_config: false,
+            };
+            let mut sent = Vec::new();
+            audio
+                .send(&packet, |body| {
+                    sent.push(body.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(sent, [vec![0xaf, 0, 0x11, 0x90], vec![0xaf, 1, 7]]);
+            assert!(warning(audio.vod).contains("IS going into the VOD"));
+            assert_eq!(
+                audio.vod,
+                if support == Some(false) {
+                    Vod::Refused
+                } else {
+                    Vod::EncodeFailed
+                }
+            );
+        }
+        packet.vod = Some(Arc::from([9]));
+        let mut audio = AudioPublisher {
+            vod: Vod::Sending,
+            sent_config: false,
+        };
+        assert!(
+            audio
+                .send(&packet, |body| {
+                    anyhow::ensure!(body[0] != 0x95, "lost the VOD track");
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(audio.vod, Vod::SendFailed);
+        assert!(warning(audio.vod).contains("IS going into the VOD"));
+    }
+
+    #[test]
+    fn vod_and_live_share_frame_boundaries_through_gaps_overlaps_and_a_late_join() {
+        // Encode each stereo frame as its first channel, one byte per
+        // sample, so the exact offsets and gaps are observable.
+        #[derive(Default)]
+        struct Pcm(VecDeque<u8>);
+        impl AudioEncoder for Pcm {
+            fn delay(&self) -> u32 {
+                128
+            }
+            fn encode(&mut self, samples: &[f32]) -> Result<Vec<Vec<u8>>> {
+                self.0.extend(samples.iter().step_by(2).map(|s| *s as u8));
+                let mut out = Vec::new();
+                while self.0.len() >= 1024 {
+                    out.push(self.0.drain(..1024).collect());
+                }
+                Ok(out)
+            }
+        }
+        let mut track = AudioTrack::new(Pcm::default());
+        let mut order = Interleaver::default();
+        let epoch = Time::from_nanos(100_000_000);
+        track
+            .add(
+                &[1.; 2 * 6000],
+                None,
+                epoch,
+                || panic!("unused encoder"),
+                &mut order,
+            )
+            .unwrap();
+        for (at, count, value) in [(6000, 1200, 2), (8400, 1600, 4), (9600, 1664, 6)] {
+            track
+                .add(
+                    &vec![value as f32; 2 * count],
+                    Some(&vec![(value + 1) as f32; 2 * count]),
+                    epoch.add_ticks(at, SAMPLE_RATE),
+                    || Ok(Pcm::default()),
+                    &mut order,
+                )
+                .unwrap();
+        }
+        assert_eq!(order.audio.len(), 11);
+        for (i, packet) in order.audio.iter().enumerate() {
+            assert_eq!(
+                packet.ts.ticks_since(epoch, SAMPLE_RATE),
+                i as i64 * 1024 - 128
+            );
+            if i < 5 {
+                assert!(packet.vod.is_none());
+                continue;
+            }
+            for (j, (&live, &vod)) in packet
+                .data
+                .iter()
+                .zip(packet.vod.as_deref().unwrap())
+                .enumerate()
+            {
+                assert_eq!(
+                    (live, vod),
+                    match i * 1024 + j {
+                        ..6000 => (1, 0),
+                        6000..7200 => (2, 3),
+                        7200..8400 => (0, 0),
+                        8400..10000 => (4, 5),
+                        _ => (6, 7),
+                    }
+                );
+            }
         }
     }
 

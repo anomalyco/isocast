@@ -650,12 +650,13 @@ Save the replay buffer: write the last recording.replay.seconds of the program, 
 
 ## set_audio
 
-Change an audio source's program mix in the live setup: gain, mute, sync offset, balance and monitoring (hearing it through the setup's audio.monitoring_device). A running recording follows all but the offset at once. Each source's level, and the monitor's, is in get_status while recording.
+Change an audio source's program mix in the live setup: gain, mute, sync offset, balance and monitoring (hearing it through the setup's audio.monitoring_device). A running recording follows all but the offset at once. Exclude at least one source before going live to change Twitch VOD routing during the stream. Source and monitor levels are in get_status while recording.
 
 | Argument | Type | Description |
 |---|---|---|
 | `balance` | number (optional) | Where it sits between left (-1) and right (1) in the program mix; 0 is the centre. |
 | `gain_db` | number (optional) | Volume change in the program mix, in dB (-60 to 24; 0 is as captured). |
+| `leave_out_of_vod` | boolean (optional) | Exclude this source from Twitch VODs. Enable on at least one source before starting the stream. Live and recording mixes stay intact. |
 | `monitor` | Monitoring | Hear it through the setup's monitoring device: "monitor_only" (heard, but left out of the program mix), "monitor_and_output", or "off". |
 | `mono` | boolean (optional) | Downmix stereo to mono before balance in the program and monitoring. |
 | `muted` | boolean (optional) | Leave it out of the program mix (true) or put it back (false). |

@@ -198,7 +198,7 @@ Commands:
   capacity     Predict, instantly and without benchmarking, whether a setup's files (the live setup's, at its sources' live formats, if none is given) fit this Mac's video encoders, from measured per-chip data, and list the closest changes that fit as patches for `plan` and `apply`. `tune` measures instead. Runs in isocastd
   optimize     Optimize the live setup for recording, streaming or both, like OBS's Auto-Configuration Wizard: recording favours quality and ISO files; streaming sets the service and a bitrate from the upload speed (tested unless --upload-kbps is given; a custom server only with `isocast stream speed-test`). Then `tune` benchmarks this Mac and steps down where it can't keep up. Prints a one-line summary and the changes; --apply makes them. Runs in isocastd
   snapshot     Save one frame as a PNG: of a video source (an id of the live setup, or a quick source like `screen` or `camera:NAME`), of --scene ID, of --preview, or with none of them the program (while recording, the exact frame it recorded last). Runs in isocastd
-  audio        Change an audio source's program mix in the live setup: gain in dB, mute, sync offset in ms (positive is later), balance (-1 left to 1 right) and monitoring (hearing it through `audio.monitoring_device`). A running recording follows all but the offset at once
+  audio        Change a source's audio in the live setup. A running recording follows all but the sync offset at once. To change Twitch VOD routing live, exclude at least one source before stream start
   iso-audio    Choose the audio sources an ISO file carries, in the live setup: `isocast iso-audio camera mic` gives the camera's ISO file the mic only, --none no audio, --default back to recording.iso.audio (or, without it, the source's own sound). Without a source, list each video source's ISO tracks
   restart      Restart isocastd, for example after granting it screen recording permission. Refused, atomically by isocastd, while it records, streams, exports or feeds the virtual camera
   permissions  Show the screen recording, camera, microphone and system audio recording permissions and what to do about each that isn't granted; with --request, ask macOS for the ones not decided yet (its prompts appear; --request camera asks for that one only) and wait up to a minute for the answers; with --open, open the System Settings pane where one is turned on
@@ -1599,7 +1599,7 @@ Options:
 ## isocast audio
 
 ```text
-Change an audio source's program mix in the live setup: gain in dB, mute, sync offset in ms (positive is later), balance (-1 left to 1 right) and monitoring (hearing it through `audio.monitoring_device`). A running recording follows all but the offset at once
+Change a source's audio in the live setup. A running recording follows all but the sync offset at once. To change Twitch VOD routing live, exclude at least one source before stream start
 
 Usage: isocast audio [OPTIONS] <SOURCE>
 
@@ -1607,17 +1607,18 @@ Arguments:
   <SOURCE>  
 
 Options:
-      --engine <ENGINE>    Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
-      --mono               Downmix to mono (before balance) in the program and monitor
-      --stereo             Keep the source's stereo channels in the program and monitor
-      --gain <GAIN>        
-      --mute               
-      --unmute             
-      --offset <OFFSET>    
-      --balance <BALANCE>  
-      --monitor <MONITOR>  off, monitor_only (heard, left out of the program mix) or monitor_and_output
-      --json               
-  -h, --help               Print help
+      --engine <ENGINE>            Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --mono                       Downmix to mono (before balance) in the program and monitor
+      --stereo                     Keep the source's stereo channels in the program and monitor
+      --leave-out-of-vod [<BOOL>]  Exclude from Twitch VODs. Set false to include [possible values: true, false]
+      --gain <GAIN>                Program gain in dB (-60 to 24)
+      --mute                       Mute in the program and monitor
+      --unmute                     Restore the source at its configured gain
+      --offset <OFFSET>            Sync offset in milliseconds (positive is later)
+      --balance <BALANCE>          Balance from -1 (left) to 1 (right)
+      --monitor <MONITOR>          off, monitor_only (heard, left out of the program mix) or monitor_and_output
+      --json                       Print the applied revision and any notes as JSON
+  -h, --help                       Print help
 ```
 
 ## isocast iso-audio
