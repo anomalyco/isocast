@@ -3,7 +3,7 @@
 # checks that what moves follows the pointer, every frame, without
 # glitches (docs/motion-testing.md).
 #
-#   scripts/motion.sh [--headless|--window] [--suite FILE] [--scenario NAME]
+#   scripts/motion.sh [--headless|--window|--live] [--suite FILE] [--scenario NAME]
 #                     [--variant idle|recording] [--clock lockstep|realtime]
 #                     [--out DIR] [--bin DIR] [--frames] [--no-timing]
 #                     [--dump-frames N,M,…]
@@ -18,6 +18,10 @@
 # --window runs the same suite in a real window on a test Mac (macOS
 # events, the window recorded at 60 fps): scripts/motion/window.py, which
 # this script hands its arguments to.
+#
+# --live [--bin DIR] [--out DIR] checks that the shipping app keeps up with
+# its display while a preview runs (scripts/motion/live.py). Run it on a
+# test Mac before a release is tagged (docs/releasing.md).
 set -eu
 export ISOCAST_CALIBRATION=off
 
@@ -34,6 +38,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
     --headless) mode=headless ;;
     --window) mode=window ;;
+    --live) mode=live ;;
     --suite) suite="$2"; shift ;;
     --scenario) scenario="$2"; shift ;;
     --variant) variant="$2"; shift ;;
@@ -43,20 +48,27 @@ while [ $# -gt 0 ]; do
     --frames) extra="$extra --frames" ;;
     --no-timing) extra="$extra --no-timing" ;;
     --dump-frames) extra="$extra --dump-frames $2"; shift ;;
-    -h | --help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "motion.sh: unknown option $1 (see --help)" >&2; exit 1 ;;
     esac
     shift
 done
 
+# tomllib: Python 3.11 or newer (the test Macs' Homebrew one).
+py=python3
+for p in /opt/homebrew/bin/python3 /opt/homebrew/bin/python3.1[1-9]; do
+    [ -x "$p" ] && py="$p" && break
+done
+if [ "$mode" = live ]; then
+    set -- --bin "$bin"
+    [ -n "$out" ] && set -- "$@" --out "$out"
+    exec "$py" "$here/motion/live.py" "$@"
+fi
 if [ "$mode" = window ]; then
     set -- --suite "$suite" --bin "$bin"
     [ -n "$scenario" ] && set -- "$@" --scenario "$scenario"
     [ -n "$variant" ] && set -- "$@" --variant "$variant"
     [ -n "$out" ] && set -- "$@" --out "$out"
-    # tomllib: Python 3.11 or newer (the test Macs' Homebrew one).
-    py=python3
-    [ -x /opt/homebrew/bin/python3 ] && py=/opt/homebrew/bin/python3
     exec "$py" "$here/motion/window.py" "$@"
 fi
 

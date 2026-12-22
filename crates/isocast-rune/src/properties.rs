@@ -357,7 +357,8 @@ fn preview(s: &App) -> El {
             Some(r) if r.needs_pick => Some("Choose a screen or window to start capture."),
             Some(r) if r.state == SourceRun::Failed => Some("Source unavailable"),
             _ if s.feeds.has_picture(&target) => None,
-            _ => Some(s.feeds.error(&target).unwrap_or("Waiting for video…")),
+            _ => (s.feeds.error(&target))
+                .or_else(|| s.feeds.is_late(&target).then_some("Waiting for video…")),
         };
         let height = (s.height * 0.23).clamp(90., 200.);
         let picture = match note {

@@ -552,6 +552,8 @@ pub(super) struct Tap {
     law: PanLaw,
     microphone: bool,
     heard: bool,
+    scene_gain: Vec<f32>,
+    scaled: Vec<f32>,
 }
 
 impl Tap {
@@ -572,6 +574,8 @@ impl Tap {
             law,
             microphone,
             heard: false,
+            scene_gain: Vec::new(),
+            scaled: Vec::new(),
         }
     }
 
@@ -582,7 +586,7 @@ impl Tap {
         control: Option<&SessionControl>,
         samples: &[f32],
         captured: Time,
-        on_air: impl FnOnce() -> bool,
+        on_air: impl FnOnce(&mut [f32]) -> bool,
     ) {
         if let Some(control) = control {
             if let Some(settings) = control.audio_settings(&self.id) {
@@ -590,8 +594,13 @@ impl Tap {
             }
             self.law = control.pan_law();
         }
-        let heard =
-            self.settings.monitor != Monitoring::Off && (!self.settings.follow_scene || on_air());
+        let channels = self.channels.max(1);
+        self.scene_gain.clear();
+        let heard = self.settings.monitor != Monitoring::Off
+            && (!self.settings.follow_scene || {
+                self.scene_gain.resize(samples.len() / channels, 0.0);
+                on_air(&mut self.scene_gain)
+            });
         let monitor = self.monitor.lock().clone();
         // The setup changed the device: stop playing through the old one.
         if let Some(old) = self.playing.take_if(|old| !Arc::ptr_eq(old, &monitor)) {
@@ -605,6 +614,17 @@ impl Tap {
                 );
             }
             let gains = self.settings.gains(self.law);
+            // A capture chunk can straddle a switch. Scale a private
+            // copy only during ramps; ISO and mixer inputs stay raw.
+            let samples = if self.scene_gain.iter().any(|&gain| gain != 1.0) {
+                self.scaled.clear();
+                for (frame, gain) in samples.chunks_exact(channels).zip(&self.scene_gain) {
+                    self.scaled.extend(frame.iter().map(|sample| sample * gain));
+                }
+                &self.scaled[..]
+            } else {
+                samples
+            };
             monitor.push(
                 &self.id,
                 samples,

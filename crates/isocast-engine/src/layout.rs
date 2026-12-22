@@ -20,7 +20,7 @@ use isocast_protocol::layout::{
     JustifyContent, LayoutDisplay, Length, LengthValue, Overflow, Position, TrackMax, TrackMin,
     TrackSize,
 };
-use isocast_protocol::{Content, Fit, Layout, Rect, Scene, SceneItem, Setup, SourceKind};
+use isocast_protocol::{CanvasId, Content, Fit, Layout, Rect, Scene, SceneItem, Setup, SourceKind};
 use taffy::prelude::{
     AvailableSpace, Dimension, LengthPercentage, LengthPercentageAuto, NodeId as TaffyNode, Size,
     Style, TaffyTree,
@@ -422,31 +422,38 @@ pub fn follow_source_sizes(
         }
     }
     let sizes = setup.clone();
+    let main = (sizes.canvas.width, sizes.canvas.height);
+    let size_of = |id: &str| {
+        let source = sizes.source(id)?;
+        settings_size(&source.kind, main).or_else(|| {
+            live.iter()
+                .find(|(key, _)| key == id)
+                .map(|(_, size)| *size)
+        })
+    };
     for scene in &mut setup.scenes {
         let old = previous.scenes.iter().find(|s| s.id == scene.id);
-        walk(
-            old.map_or(&[], |s| s.items.as_slice()),
-            &mut scene.items,
-            previous,
-            &sizes,
-            live,
-            new_items,
-        );
-        native_rects(
-            &mut scene.items,
-            (sizes.canvas.width, sizes.canvas.height),
-            &|id| {
-                let source = sizes.source(id)?;
-                settings_size(&source.kind, (sizes.canvas.width, sizes.canvas.height)).or_else(
-                    || {
-                        live.iter()
-                            .find(|(key, _)| key == id)
-                            .map(|(_, size)| *size)
-                    },
-                )
-            },
-            &mut Vec::new(),
-        );
+        let follow = |canvas: CanvasId, items: &mut [SceneItem]| {
+            let before = old.and_then(|old| match canvas {
+                canvas if canvas.is_main() => Some(&old.items),
+                canvas => old.arrangement(canvas).map(|layout| &layout.items),
+            });
+            let before = before.map_or(&[][..], |items| items);
+            walk(before, items, previous, &sizes, live, new_items);
+            let size = sizes
+                .extra_canvas(canvas)
+                .map_or(main, |canvas| (canvas.width, canvas.height));
+            native_rects(items, size, &size_of, &mut Vec::new());
+        };
+        follow(CanvasId::Main, &mut scene.items);
+        if let Some(layout) = &mut scene.vertical {
+            follow(CanvasId::Vertical, &mut layout.items);
+        }
+        for (id, layout) in &mut scene.canvases {
+            if let Ok(canvas) = CanvasId::parse(id) {
+                follow(canvas, &mut layout.items);
+            }
+        }
     }
 }
 

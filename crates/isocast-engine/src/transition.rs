@@ -413,7 +413,9 @@ impl Transitions {
                 "shift"
             }
             TransitionKind::Slide(slide) => {
-                let t = slide.easing.apply(p);
+                // A spring or Bézier may overshoot. Beyond either edge
+                // neither canvas covers the exposed strip.
+                let t = slide.easing.apply(p).clamp(0.0, 1.0);
                 let way = direction(slide.direction);
                 // Both move: the old one out, the next one in behind it.
                 params[0] = [
@@ -646,7 +648,7 @@ impl Transitions {
         gpu.queue.submit([encoder.finish()])
     }
 
-    fn encode_blit(
+    pub(crate) fn encode_blit(
         &self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
@@ -772,7 +774,7 @@ fn direction(direction: Direction) -> [f32; 2] {
 
 /// The `shift` pass's parameters for a swipe `p` of the way through.
 fn swipe_params(swipe: &Swipe, p: f32) -> [[f32; 4]; PARAMS] {
-    let t = swipe.easing.apply(p);
+    let t = swipe.easing.apply(p).clamp(0.0, 1.0);
     let way = direction(swipe.direction);
     let mut params = [[0.0; 4]; PARAMS];
     if swipe.swipe_in {

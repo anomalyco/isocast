@@ -588,7 +588,7 @@ See what is happening, as a PNG image: the program by default (while recording, 
 | Argument | Type | Description |
 |---|---|---|
 | `preview` | boolean | Or, with neither, the scene in preview. |
-| `scene` | string (optional) | Or a scene id. With neither, the program (while recording, exactly the frame it recorded last). |
+| `scene` | string (optional) | Or a scene id ("vertical-scene:ID" for its vertical layout). With neither, the program (while recording, exactly the frame it recorded last). |
 | `source` | string (optional) | A source id in the live setup, or a quick source like "screen", "display:NAME", "camera:NAME" or "test-pattern". |
 | `width` | integer (optional) | Scale the picture down to at most this many pixels wide (default 1280). |
 

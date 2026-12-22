@@ -1625,6 +1625,10 @@ def scenario_scenes(e, cfg, evidence):
     cfg["scenes"] = [{"id": name, "name": name, "items": [{"source": name,
                        "rect": {"x": 0, "y": 0, "width": width, "height": height}}]}
                      for name in ("black", "white")]
+    # Identical sets of inputs (none) on both sides exercise frame reuse.
+    cfg["scenes"] += [{"id": name, "items": [{"id": "sheet", "style": {"background": color},
+                       "rect": {"x": 0, "y": 0, "width": width, "height": height}}]}
+                      for name, color in (("light", "#ffffff"), ("dark", "#000000"))]
     cfg["recording"]["iso"]["sources"] = []
     e.apply(cfg)
     start = e.rpc("start", {})
@@ -1635,6 +1639,18 @@ def scenario_scenes(e, cfg, evidence):
         time.sleep(1)
         switches.append(e.rpc("switch_scene", {"scene": scene, "transition": transition}))
     time.sleep(1)
+    e.rpc("switch_scene", {"scene": "light", "transition": {"kind": "cut"}})
+    time.sleep(0.2)
+    steps = e.rpc("switch_scene", {"scene": "dark", "transition": {
+        "kind": "slide", "duration_ms": 400, "easing": {"steps": 4}}})
+    time.sleep(0.6)
+    first = e.rpc("switch_scene", {"scene": "light", "transition": {"kind": "fade", "duration_ms": 1200}})
+    time.sleep(0.25)
+    again = e.rpc("switch_scene", {"scene": "black", "transition": {"kind": "fade", "duration_ms": 400}})
+    time.sleep(0.6)
+    burst = [e.rpc("switch_scene", {"scene": scene, "transition": {"kind": "fade", "duration_ms": 2000}})
+             for scene in ("light", "dark") * 4]
+    time.sleep(0.25)
     e.rpc("stop")
     path = Path(start["manifest"])
     manifest = read_json(path)
@@ -1661,6 +1677,22 @@ def scenario_scenes(e, cfg, evidence):
         require(any(s["scene"] == switch["scene"] and abs(s["time_seconds"] - t) < 0.001
                     for s in manifest["scenes"]), "scene change absent from manifest")
     evidence["switches"] = switches
+    # The last in-flight step is only 75% across. The next frame must be
+    # the destination, even if there is nothing else to redraw.
+    left = at(steps["time_seconds"] + 0.5)
+    require(left < 8, f"static scene stuck on the last transition frame: luma {left}")
+    # Interrupting a fade must not flash its unfinished destination.
+    t = again["time_seconds"]
+    require(t - first["time_seconds"] < 0.9, "second switch arrived too late to test interruption")
+    before, after = at(t - 1 / fps), at(t + 1 / fps)
+    require(abs(after - before) < 40, f"interrupted fade jumped from {before} to {after} at {t}")
+    require(at(t + 0.5) < 8, "interrupted fade did not reach the final scene")
+    # Several switches can fall between two frame ticks. White can only
+    # build at 255 levels per two seconds, even across repeated requests.
+    begin, end = burst[0]["time_seconds"], burst[-1]["time_seconds"]
+    for pts, y in values:
+        if begin <= pts <= end + 0.15:
+            require(y <= 8 + 255 * (pts - begin) / 2, f"rapid fades flashed luma {y} at {pts}")
 
 
 def scenario_scene_sound(e, cfg, evidence):

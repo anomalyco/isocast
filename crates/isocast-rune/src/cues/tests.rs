@@ -33,6 +33,17 @@ fn waiting_cues_count_down_and_can_be_held_and_cancelled() {
     desk.shows("Claude");
     desk.shows("1:30");
     desk.shows("1:01:40");
+    let ticks = |desk: &mut Desk, seconds: f64| {
+        let mut changed = false;
+        desk.rt.update(|s, tx| {
+            s.now += seconds;
+            changed = super::poll(s, s.now, tx);
+        });
+        changed
+    };
+    // Drawn again for another second, not for each picture that comes.
+    assert!(!ticks(&mut desk, 0.) && !ticks(&mut desk, 0.));
+    assert!(ticks(&mut desk, 1.) && !ticks(&mut desk, 0.));
     desk.wait(30.5);
     desk.shows("1:00");
 

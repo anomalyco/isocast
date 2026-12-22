@@ -432,26 +432,80 @@ impl SceneAudio {
         })
     }
 
-    /// Resolve at the block's timestamp, not at delivery (200 ms later).
-    /// Both sides of a transition are on air, but a shared source is
-    /// still a single mixer input.
-    fn audible(&self, at: Time) -> impl Fn(&str) -> bool + '_ {
-        let covered = self.clock.cover.covers(at);
-        let air = (!covered).then(|| self.clock.on_air(at)).flatten();
-        let scene = match covered {
-            true => self.cover.as_deref(),
-            false => air.as_ref().map(|a| &*a.scene).or(self.first.as_deref()),
-        };
-        let current = scene.and_then(|id| self.shown.get(id));
-        let previous = air
-            .as_ref()
-            .and_then(|a| a.from.as_ref())
-            .and_then(|from| self.shown.get(&*from.scene));
-        move |id| {
-            !self.scoped.contains(id)
-                || current.is_some_and(|s| s.contains(id))
-                || previous.is_some_and(|s| s.contains(id))
+    /// Resolve at capture time, not at delivery (200 ms later). Walk back
+    /// only through overlapping switches, then ramp each source once from
+    /// its actual gain at each switch. A shared source stays at unity.
+    fn gains(&self, id: &str, at: Time, out: &mut [f32]) -> bool {
+        if !self.scoped.contains(id) {
+            out.fill(1.0);
+            return true;
         }
+        let shown = |scene: &str| self.shown.get(scene).is_some_and(|s| s.contains(id));
+        let until = self.clock.cover.until();
+        if at < until {
+            let heard = self.cover.as_deref().is_some_and(shown);
+            out.fill(f32::from(u8::from(heard)));
+            return heard;
+        }
+        let state = self.clock.state.lock();
+        // A cut has no picture overlap. Taper the last few milliseconds
+        // before it and the first few after it, on each source's own
+        // side of the cut. Never extend a microphone past its scene.
+        let end = at.add_ticks((out.len() + FADE_SAMPLES) as u64, SAMPLE_RATE);
+        let duration = |change: &isocast_protocol::Transition| {
+            if change.is_cut() {
+                FADE_SAMPLES as i64
+            } else {
+                i64::from(change.duration_ms) * i64::from(SAMPLE_RATE) / 1000
+            }
+        };
+        let changes = &state.scenes[..state.scenes.partition_point(|(t, ..)| *t < end)];
+        let mut first = changes.len().saturating_sub(1);
+        let mut limit = at;
+        while first > 0 {
+            let (began, _, change) = &changes[first];
+            if *began <= limit
+                && (*began < until || limit.ticks_since(*began, SAMPLE_RATE) >= duration(change))
+            {
+                break;
+            }
+            limit = limit.min(*began);
+            first -= 1;
+        }
+        let initial = changes
+            .get(first)
+            .filter(|(t, ..)| *t <= at)
+            .map(|(_, scene, _)| scene.as_ref())
+            .or(self.first.as_deref());
+        let mut level = f32::from(u8::from(initial.is_some_and(shown)));
+        out.fill(level);
+        if changes.len() <= first + 1 && changes.last().is_none_or(|(t, ..)| *t <= at) {
+            return level > 0.0;
+        }
+        for (i, (began, scene, change)) in changes.iter().enumerate().skip(first) {
+            let start = began.ticks_since(at, SAMPLE_RATE);
+            let next = changes.get(i + 1);
+            let stop = next.map_or(out.len() as i64, |(t, ..)| t.ticks_since(at, SAMPLE_RATE));
+            let leaving = next.is_some_and(|(_, scene, change)| change.is_cut() && !shown(scene));
+            let target = f32::from(u8::from(shown(scene)));
+            let length = duration(change);
+            if i == first || *began < until || (change.is_cut() && target == 0.0) || length == 0 {
+                level = target;
+            }
+            let gain = |sample: i64| {
+                let p = (sample - start).min(length) as f32 / length.max(1) as f32;
+                level + p * (target - level)
+            };
+            for sample in start.max(0)..stop.min(out.len() as i64) {
+                let mut value = gain(sample);
+                if leaving {
+                    value *= (stop - sample).min(FADE_SAMPLES as i64) as f32 / FADE_SAMPLES as f32;
+                }
+                out[sample as usize] = value;
+            }
+            level = gain(stop);
+        }
+        out.iter().any(|&s| s > 0.0)
     }
 }
 
@@ -525,22 +579,36 @@ impl<F: Clone> ProgramAudio<F> {
             .clone()
     }
 
-    pub(super) fn audible(&self, id: &str, pts: Time) -> bool {
-        self.at(pts)
-            .scenes
-            .as_ref()
-            .is_none_or(|scenes| scenes.audible(pts)(id))
+    /// Local monitoring gets capture chunks of varying sizes. Keep the
+    /// on-air part even when the first sample of a ramp is silent.
+    pub(super) fn monitor_gains(&self, id: &str, pts: Time, gains: &mut [f32]) -> bool {
+        if let Some(scenes) = &self.at(pts).scenes {
+            scenes.gains(id, pts, gains)
+        } else {
+            gains.fill(1.0);
+            true
+        }
     }
 
     pub(super) fn source_gap(&self, id: &str, until: Time, duration: Duration) {
-        let plan = self.at(until - duration);
-        if plan
-            .scenes
-            .as_ref()
-            .is_none_or(|scenes| scenes.audible(until - duration)(id))
-        {
-            for routes in &plan.outputs {
-                routes.source_gap(until, duration);
+        // A loss can span several blocks, even a whole scene. Forward
+        // the original marker once if any missing sample was on air.
+        let from = until - duration;
+        let frames = until.ticks_since(from, SAMPLE_RATE).max(0) as u64;
+        let mut gains = [0.0; AUDIO_CHUNK as usize];
+        for offset in (0..frames).step_by(gains.len()) {
+            let pts = from.add_ticks(offset, SAMPLE_RATE);
+            let plan = self.at(pts);
+            let count = (frames - offset).min(AUDIO_CHUNK) as usize;
+            if plan
+                .scenes
+                .as_ref()
+                .is_none_or(|scenes| scenes.gains(id, pts, &mut gains[..count]))
+            {
+                for routes in &plan.outputs {
+                    routes.source_gap(until, duration);
+                }
+                break;
             }
         }
     }
@@ -570,6 +638,7 @@ struct Input {
     /// have a stamp, including before the first mute.
     mic_cut: Option<i64>,
     off_air: bool,
+    scene_gain: Vec<f32>,
     frames: VecDeque<[f32; 2]>,
     start: i64,
     /// Its audio filters, run on its frames just before they are mixed.
@@ -592,6 +661,7 @@ impl Input {
             settings,
             mic_cut: None,
             off_air: false,
+            scene_gain: Vec::new(),
             frames: VecDeque::new(),
             start: 0,
             chain: AudioChain::new((channels as usize).clamp(1, 2)),
@@ -874,7 +944,6 @@ impl<F: Clone> Mixer<F> {
         // Stamp before any gate read: a racing Cover invalidates this block.
         let generation = plan.cover.times();
         {
-            let audible = plan.scenes.as_ref().map(|scenes| scenes.audible(pts));
             // Check the original capture stamp even after a complete On/Off
             // between blocks. Offsets can change after capture.
             let cut = plan.cover.last_mute();
@@ -882,8 +951,12 @@ impl<F: Clone> Mixer<F> {
                 if input.mic_cut.is_some() {
                     input.sync_cut(Some(cut));
                 }
-                input.off_air = audible.as_ref().is_some_and(|heard| !heard(&input.id))
-                    || (input.mic_cut.is_some() && plan.cover.mutes(pts));
+                input.scene_gain.clear();
+                let heard = plan.scenes.as_ref().is_none_or(|scenes| {
+                    input.scene_gain.resize(AUDIO_CHUNK as usize, 0.0);
+                    scenes.gains(&input.id, pts, &mut input.scene_gain)
+                });
+                input.off_air = !heard || (input.mic_cut.is_some() && plan.cover.mutes(pts));
             }
         }
         if plan.cover.covers(pts) {
@@ -1226,9 +1299,9 @@ impl<F: Clone> Mixer<F> {
                         };
                         // Ramp only real samples of this reader, after DSP.
                         // A late join must not spend its fade on missing PCM.
-                        let mut ramp = 1.0;
+                        let mut ramp = input.scene_gain.get(i).copied().unwrap_or(1.0);
                         if input.fade_in > 0 {
-                            ramp = 1.0 - input.fade_in as f32 / FADE_SAMPLES as f32;
+                            ramp *= 1.0 - input.fade_in as f32 / FADE_SAMPLES as f32;
                             input.fade_in -= 1;
                         }
                         if input.track.is_none() {
@@ -1705,7 +1778,7 @@ mod tests {
             "sources": [
                 {"id": "global", "kind": "tone"},
                 {"id": "voice", "kind": "tone", "audio": {"follow_scene": true}},
-                {"id": "music", "kind": "tone", "audio": {"follow_scene": true}}
+                {"id": "music", "kind": "tone", "audio": {"follow_scene": true, "monitor": "monitor_and_output"}}
             ],
             "scenes": [
                 {"id": "one", "items": [{"source": "voice"}, {"source": "voice", "id": "copy"}]},
@@ -1725,7 +1798,7 @@ mod tests {
                 .collect(),
         );
         for (input, value) in mixer.inputs.iter_mut().zip([0.125, 0.25, 0.5]) {
-            input.push(&[value; 5 * 480], 0);
+            input.push(&[value; 8 * 480], 0);
         }
         let clock = Arc::new(SessionControl::default());
         clock
@@ -1737,22 +1810,78 @@ mod tests {
         clock
             .switch_scene(at_ms(30), "blank".into(), Transition::fade(10))
             .unwrap();
+        clock
+            .switch_scene(at_ms(50), "two".into(), Transition::fade(20))
+            .unwrap();
+        clock
+            .switch_scene(at_ms(55), "one".into(), Transition::fade(10))
+            .unwrap();
+        clock
+            .switch_scene(at_ms(75), "two".into(), Transition::default())
+            .unwrap();
         mixer
             .program
             .publish(&setup, clock.clone(), Vec::new(), EPOCH);
         setup.scenes[1].items[0].visible = false;
         mixer.program.publish(&setup, clock, Vec::new(), at_ms(20));
+        // The monitor keeps the first chunk of a fade or cut, but
+        // must not play a chunk's off-air prefix.
+        let mut gains = [0.0; 480];
+        assert!(!mixer.program.monitor_gains("music", EPOCH, &mut gains));
+        assert!(mixer.program.monitor_gains("music", at_ms(10), &mut gains));
+        assert_eq!(gains[0], 0.0);
+        assert_eq!(gains[240], 0.5);
+        assert!(!mixer.program.monitor_gains("music", at_ms(40), &mut gains));
+        assert!(mixer.program.monitor_gains("music", at_ms(75), &mut gains));
+        assert_eq!(gains[0], 0.0);
+        assert_eq!(gains[240], 1.0);
+        assert!(mixer.program.monitor_gains("music", at_ms(70), &mut gains));
+        assert!(gains[..=240].iter().all(|&g| g == 0.0));
+        assert!(gains[241] > 0.0);
         let (tx, rx) = sync_channel(5);
         let mut out = 0;
         assert!(mixer.monitor_due(at_ms(50), EPOCH, &mut out, &tx));
         // Two placements and both sides of a fade still mix voice once.
-        // The edit applies at 20 ms. Music remains until the fade out
-        // finishes, then the blank scene keeps just the global audio.
+        // Only music ramps, sample by sample. The edit at 20 ms takes
+        // voice off air; the blank scene keeps just the global audio.
         let blocks = sent(&rx);
         assert_eq!(blocks.len(), 5);
-        for ((_, samples), expected) in blocks.iter().zip([0.375, 0.875, 0.625, 0.625, 0.125]) {
-            assert!(samples.iter().all(|s| *s == expected));
+        for (block, (_, samples)) in blocks.iter().enumerate() {
+            for (i, frame) in samples.as_chunks::<2>().0.iter().enumerate() {
+                let p = i as f32 / 480.0;
+                let expected = [0.375, 0.375 + 0.5 * p, 0.625, 0.625 - 0.5 * p, 0.125][block];
+                assert!(
+                    frame.iter().all(|s| (s - expected).abs() < 1e-6),
+                    "block {block}, frame {i}: {frame:?}, expected {expected}"
+                );
+            }
         }
+        // Interrupt the music a quarter of the way in, mid-block. Fade
+        // from that level to voice without ever jumping to full music.
+        assert!(mixer.monitor_due(at_ms(70), EPOCH, &mut out, &tx));
+        let blocks = sent(&rx);
+        assert_eq!(blocks.len(), 2);
+        for (i, frame) in blocks
+            .iter()
+            .flat_map(|(_, b)| b.as_chunks::<2>().0)
+            .enumerate()
+        {
+            let t = i as f32 / 480.0;
+            let expected = 0.125 + 0.25 * t.min(0.5) + 0.125 * (t - 0.5).clamp(0.0, 1.0);
+            assert!(
+                frame.iter().all(|s| (s - expected).abs() < 1e-6),
+                "retarget frame {i}: {frame:?}, expected {expected}"
+            );
+        }
+        // A cut between nonzero samples must not click. Voice must be
+        // gone and new music still at zero on the cut sample.
+        assert!(mixer.monitor_due(at_ms(80), EPOCH, &mut out, &tx));
+        let blocks = sent(&rx);
+        let cut = &blocks[0].1;
+        assert_eq!(cut[0], 0.375);
+        assert_eq!(cut[240 * 2], 0.125);
+        assert!((cut[479 * 2] - 0.625).abs() < 0.005);
+        assert!(cut.windows(3).all(|w| (w[2] - w[0]).abs() < 0.005));
     }
 
     #[test]

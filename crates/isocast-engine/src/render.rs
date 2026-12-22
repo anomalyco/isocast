@@ -1394,6 +1394,24 @@ fn views_group(
 /// `target` back and encode it as a PNG.
 pub(crate) fn read_png(
     gpu: &Gpu,
+    encoder: wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+) -> Result<Vec<u8>> {
+    let rgb = read_rgb(gpu, encoder, target)?;
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, target.width(), target.height());
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&rgb)?;
+    writer.finish()?;
+    Ok(png)
+}
+
+/// Submit `encoder` and read `target` back, three bytes a pixel.
+pub(crate) fn read_rgb(
+    gpu: &Gpu,
     mut encoder: wgpu::CommandEncoder,
     target: &wgpu::Texture,
 ) -> Result<Vec<u8>> {
@@ -1449,16 +1467,7 @@ pub(crate) fn read_png(
     }
     drop(mapped);
     buffer.unmap();
-
-    let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(&rgb)?;
-    writer.finish()?;
-    Ok(png)
+    Ok(rgb)
 }
 
 /// Where a `picture`-sized picture goes in an item of `size` pixels,

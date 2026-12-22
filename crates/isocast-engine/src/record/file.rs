@@ -1578,12 +1578,46 @@ mod tests {
     #[test]
     fn explicit_loss_counts_on_sparse_and_mixed_files_only_inside_the_take() {
         use super::super::engine::Routes;
+        use isocast_protocol::{Setup, Transition};
         use std::sync::mpsc::sync_channel;
-        let epoch = at(960);
+        use std::time::Duration;
+        let at_ms = |ms| ZERO + Duration::from_millis(ms);
+        let epoch = at_ms(20);
         let web = Arc::<Routes<()>>::default();
         let program = Arc::<super::super::mix::ProgramAudio<()>>::default();
         let (tx, _rx) = sync_channel(1);
-        web.add_mix_input(tx, 0, true, "web", Arc::default(), program.clone());
+        let setup = Setup::from_json(
+            r#"{
+                "version": 1, "name": "t", "canvas": {"width": 64, "height": 64, "fps": 30},
+                "sources": [{"id": "web", "kind": "browser", "file": "page.html", "control_audio": true,
+                             "audio": {"follow_scene": true}}],
+                "scenes": [{"id": "blank"}, {"id": "show", "items": [
+                    {"source": "web", "rect": {"x": 0, "y": 0, "width": 64, "height": 64}}
+                ]}],
+                "recording": {"folder": ".", "program": {"encoder": {"codec": "hevc"}, "audio": ["web"]}}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(setup.validate(), Vec::new());
+        let control = Arc::new(super::super::SessionControl::default());
+        control.set_audio(&setup);
+        control
+            .switch_scene(ZERO, "blank".into(), Transition::default())
+            .unwrap();
+        // The 150 ms loss starts exactly on the incoming fade's zero
+        // sample. The mixed file must count it just as the ISO does.
+        control
+            .switch_scene(epoch, "show".into(), Transition::fade(300))
+            .unwrap();
+        // Then the source is off air except for 205..210 ms, entirely
+        // inside a later loss whose first and last blocks are silent.
+        for (ms, scene) in [(170, "blank"), (205, "show"), (210, "blank")] {
+            control
+                .switch_scene(at_ms(ms), scene.into(), Transition::default())
+                .unwrap();
+        }
+        program.publish(&setup, control.clone(), Vec::new(), ZERO);
+        web.add_mix_input(tx, 0, true, "web", control, program.clone());
         let mut files = Vec::new();
         for (kind, route) in [("browser", &web), ("program", &program.routes)] {
             let mut plan = plan(kind, epoch);
@@ -1599,18 +1633,30 @@ mod tests {
             let clock = Arc::new(RecordingClock::new(epoch, [30].into_iter()));
             files.push((OpenFile::new(Count::default(), plan, clock), rx));
         }
-        web.source_gap(epoch, std::time::Duration::from_millis(10));
-        web.source_gap(at(8160), std::time::Duration::from_millis(150));
+        for (from, until) in [(10, 20), (20, 170), (170, 185), (185, 220)] {
+            web.source_gap(at_ms(until), Duration::from_millis(until - from));
+        }
         for (mut file, rx) in files {
             let end = epoch.add_ticks(6, 30);
             file.video(Some(&()), epoch, end).unwrap();
+            let sparse = file.tracks[0].timing.sparse;
+            let mut losses = Vec::new();
             for packet in rx.try_iter() {
                 let Packet::AudioGap { track, from, until } = packet else {
                     panic!("expected a gap")
                 };
+                losses.push(until.ticks_since(ZERO, 1000));
                 file.source_gap(track, from, until);
             }
-            assert_eq!(file.finish(end, Ok(())).unwrap().audio_dropouts, 1);
+            if sparse {
+                assert_eq!(losses, [170, 185, 220]);
+            } else {
+                assert_eq!(losses, [170, 220]);
+            }
+            assert_eq!(
+                file.finish(end, Ok(())).unwrap().audio_dropouts,
+                losses.len() as u64
+            );
         }
     }
     const ZERO: Time = Time::from_nanos(0);

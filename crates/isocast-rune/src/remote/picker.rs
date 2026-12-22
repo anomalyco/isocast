@@ -560,7 +560,7 @@ pub(super) fn pairing(s: &App) -> Option<El> {
                 .input_mode(InputMode::Numeric)
                 .autofocus()
                 .on_submit(|s: &mut App, _| advance(s));
-            let hint = "On the engine, open Settings → Remote → Pair a Computer. Enter its one-time code within 2 minutes.";
+            let hint = "On the engine, open Settings › Remote Engines › Pair a Computer. Enter its one-time code within 2 minutes.";
             body = body
                 .child(kit::mono(&p.address).wrap_anywhere())
                 .child(note(hint))

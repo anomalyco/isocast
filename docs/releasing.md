@@ -495,7 +495,22 @@ an Apple ID app-specific password. Rotate it once the hosted run works:
    read from the tag, so they can't be added after tagging without
    re-tagging: `python3 scripts/release-finalize.py --check-notes X.Y.Z`
    checks them, and preflight refuses a tag without them.
-2. In the **public snapshot checkout**, tag the matching version and push
+2. **Check that the window keeps up, before tagging.** Build the release
+   commit and run it on a test Mac with a desktop session, on a real monitor
+   if there is one:
+
+   ```sh
+   scripts/remote-build.sh build --to DIR isocastd isocast isocast-rune
+   scripts/motion.sh --live --bin DIR --out DIR/live
+   ```
+
+   It opens the app for about 40 seconds with an engine of its own and exits 3
+   with the numbers when the preview, a dialog, a scene switch, the meters or a
+   hover falls behind the display. **Don't tag while it fails.** Keep the table
+   it prints with the release's notes to Ryan. It can't run in the Release
+   workflow: a hosted runner has no real display
+   ([motion testing](motion-testing.md#live-window-before-every-release)).
+3. In the **public snapshot checkout**, tag the matching version and push
    only that tag. For example, after updating Cargo.toml to `0.0.2`:
 
    ```sh
@@ -506,11 +521,11 @@ an Apple ID app-specific password. Rotate it once the hosted run works:
      git push origin v0.0.2
    ```
 
-3. In **Actions → Release**, review the tag/commit and approve the waiting
+4. In **Actions → Release**, review the tag/commit and approve the waiting
    **release** environment job. The version must match Cargo.toml exactly;
    a malformed/missing tag or mismatch fails in preflight, before the
    approval and before any secret is read.
-4. Inspect the job summary's draft link, checksum and results. Download the
+5. Inspect the job summary's draft link, checksum and results. Download the
    DMG for the final human check. Publication is manual, outside the workflow.
    The Mac job needs no Linux job. For a combined release, wait for the four
    `.deb` install tests and approve the separate Linux attachment job. It adds
@@ -521,7 +536,7 @@ an Apple ID app-specific password. Rotate it once the hosted run works:
    the draft unpublished and rerun the failed jobs; the Mac draft need not be
    rebuilt. A Mac-only publication requires **no** Linux assets, never a partial
    set. Never publish while a job might still upload.
-5. **README once-over, before publishing (every release).** The README is
+6. **README once-over, before publishing (every release).** The README is
    the landing page for people looking for an OBS alternative, so when the
    release goes live it must describe exactly what this version ships:
    - every feature it lists as available is in this version's DMG; this
@@ -534,7 +549,7 @@ an Apple ID app-specific password. Rotate it once the hosted run works:
      still true; every image link resolves and has alt text.
    Commit it as `README: <version>` (or "README checked for <version>, no
    changes"), publish the snapshot, and only then publish the release.
-6. **After publishing, bump the website's version and redeploy.** The site
+7. **After publishing, bump the website's version and redeploy.** The site
    names the version in one place: `data-version` on the meta line in
    `website/public/index.html`. The Download buttons and the Linux
    section's links are built from it

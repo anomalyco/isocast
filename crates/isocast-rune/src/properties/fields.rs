@@ -197,8 +197,8 @@ pub(super) fn properties(s: &App) -> El {
                 options.push((json!(10), "10-bit".into()));
             }
             body = body.child(section("Recording")).child(line(
-                "ISO colour depth",
-                choice(s, "depth", "ISO colour depth", depth, options, |s, v| {
+                "ISO color depth",
+                choice(s, "depth", "ISO color depth", depth, options, |s, v| {
                     let value = if v.is_null() {
                         Value::Null
                     } else {

@@ -349,10 +349,27 @@ pub struct ApplyCheckedParams {
     pub dry_run: bool,
 }
 
+/// Something a viewer would trip over in a scene a change touched, measured
+/// on its picture. Never a refusal: the change is applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LookNote {
+    /// The item, by ids (like `scenes.live.items.title`).
+    #[serde(rename = "where")]
+    pub location: String,
+    pub what: String,
+    /// A concrete way out of it.
+    pub fix: String,
+}
+
+/// The most [`LookNote`]s one reply has: the worst ones.
+pub const MAX_LOOK_NOTES: usize = 3;
+
 /// A labelled PNG grid showing one or more scenes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ContactSheet {
-    /// Scene ids shown in the contact sheet, left-to-right, top-to-bottom.
+    /// Scene ids shown in the contact sheet, left-to-right, top-to-bottom;
+    /// another canvas's arrangement of one is `vertical-scene:ID` (or
+    /// `<canvas>-scene:ID`), as `snapshot` takes it.
     pub scenes: Vec<String>,
     pub width: u32,
     pub height: u32,
@@ -394,6 +411,11 @@ pub struct ApplyChecked {
     /// Problems that are new or concern sources touched by this change.
     #[serde(default)]
     pub problems: Vec<Problem>,
+    /// What a viewer would trip over in what this change touched (text too
+    /// small, cut off, covered or faint; pictures out of shape), at most
+    /// three. Nothing is refused for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub look: Vec<LookNote>,
     /// Problems that existed before this change and are now resolved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved_problems: Vec<Problem>,

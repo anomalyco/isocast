@@ -3526,8 +3526,8 @@ impl<F: Clone + Send + 'static> AudioRun<F> {
                                     }
                                 }
                                 meter.lock().add(&samples, microphone.then_some((captured, frame_samples)));
-                                tap.play(&platform, Some(&control), &samples, captured, || {
-                                    fault_inner.main.program_audio.audible(&id, pts)
+                                tap.play(&platform, Some(&control), &samples, captured, |gains| {
+                                    fault_inner.main.program_audio.monitor_gains(&id, pts, gains)
                                 });
                                 // Decide on the capture clock, before the mix
                                 // can buffer speech under an offset that may

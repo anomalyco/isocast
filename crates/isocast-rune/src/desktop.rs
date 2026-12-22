@@ -3,17 +3,17 @@ mod layout;
 mod menus;
 mod quit;
 
-pub(crate) use layout::below_stage;
 pub use layout::{Layout, PreviewPrefs};
-pub(crate) use layout::{path as prefs_path, read_prefs, write_prefs};
+pub(crate) use layout::{lines, path as prefs_path, read_prefs, stage_height, write_prefs};
+pub(crate) use menus::menu_actions;
 pub use menus::{key, menus};
 pub use quit::Quit;
 
-use rune::{Color, Cx, El, col, row};
+use rune::{Color, Cx, El, Transition, col, row};
 
 use crate::{
     App, alerts, canvas, controls, cues, daemon::Link, diagnostics, history, hotkeys, kit, library,
-    mixer, projectors, properties, remote, scenes, settings, shows, sources, wizard,
+    mixer, palette, projectors, properties, remote, scenes, settings, shows, sources, wizard,
 };
 
 pub fn open_panel(s: &mut App, panel: &str) {
@@ -35,6 +35,8 @@ pub fn open_panel(s: &mut App, panel: &str) {
         _ => {
             if let Some(id) = panel.strip_prefix("properties:") {
                 properties::open(s, id);
+            } else if let Some(id) = panel.strip_prefix("settings:") {
+                settings::open_at(s, id);
             } else {
                 s.error(format!("Unknown panel: {panel}"));
             }
@@ -77,7 +79,6 @@ fn dialog(s: &App) -> Option<El> {
         "history" => history::dialog(s),
         "cues" => cues::dialog(s),
         "shows" => shows::dialog(s),
-        "hotkeys" => hotkeys::dialog(s),
         "diagnostics" => diagnostics::dialog(s),
         _ => None,
     }
@@ -100,7 +101,11 @@ fn connection(s: &App) -> El {
     if !s.session.link_error.is_empty() {
         pane = pane.child(kit::muted(&s.session.link_error).w(460.).wrap());
     }
-    pane.child(kit::button("choose-engine", "Engines…", remote::open))
+    pane.child(kit::button(
+        "choose-engine",
+        "Remote Engines…",
+        remote::open,
+    ))
 }
 
 fn workspace(s: &App, cx: &mut Cx<App>) -> El {
@@ -111,7 +116,7 @@ fn workspace(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.connected() {
         if s.session.setup.is_some() {
-            body = body.child(
+            body = body.child(palette::behind_monitors(s, || {
                 col()
                     .key("stage")
                     .w_full()
@@ -119,14 +124,16 @@ fn workspace(s: &App, cx: &mut Cx<App>) -> El {
                     .grow(1.)
                     .clip_soft(0.)
                     .fill(kit::stage())
-                    .child(canvas::view(s, cx)),
-            );
+                    .child(canvas::view(s, cx))
+            }));
+            s.lines.set(layout::lines(s));
             body = body.children(alerts::strip(s)).children(cues::strip(s));
             if s.layout.transport {
-                body = body.child(controls::bar(s));
+                body = body.child(palette::behind_rest(s, "transport", || controls::bar(s)));
             }
-            if let Some(strip) = layout::docks(s, width, height) {
-                body = body.child(strip);
+            if s.layout.visible.contains(&true) {
+                let docks = || layout::docks(s, width, height);
+                body = body.child(palette::behind_rest(s, "docks", docks));
             }
             if s.layout.status {
                 body = body.child(controls::status(s));
@@ -153,10 +160,16 @@ fn workspace(s: &App, cx: &mut Cx<App>) -> El {
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
-    s.kit.scope(cx, |cx| window(s, cx))
+    // Every letter typed is a new scope, and lays out what is in it again.
+    if palette::is_open(s) {
+        window(s, cx)
+    } else {
+        s.kit.scope(cx, |cx| window(s, cx))
+    }
 }
 
 fn window(s: &App, cx: &mut Cx<App>) -> El {
+    s.palette.drawing();
     let mut root = if projectors::active(s) {
         projectors::view(s, cx)
     } else {
@@ -171,9 +184,13 @@ fn window(s: &App, cx: &mut Cx<App>) -> El {
         } else {
             &s.dialog
         };
+        // It comes and goes with the scrim. A sheet that follows another one
+        // takes its place at once: two half-seen sheets can't be read.
         let surface = card
             .key(format!("dialog-{id}"))
             .role("dialog")
+            .transition(Transition::none())
+            .animated_changes()
             .modal(false, App::close_dialog);
         root = root.child(
             col()
@@ -185,6 +202,10 @@ fn window(s: &App, cx: &mut Cx<App>) -> El {
                 .fill(Color::BLACK.alpha(0.56))
                 .child(surface),
         );
+    }
+    if !projectors::active(s) {
+        let search = |cx: &mut Cx<App>| cx.provide(&cover, |_| palette::view(s));
+        root = root.children(s.kit.scope(cx, search));
     }
     if let Some(notice) = &s.notice {
         let color = if notice.error {
@@ -204,13 +225,15 @@ fn window(s: &App, cx: &mut Cx<App>) -> El {
         let above = if sheet || projectors::active(s) || !s.connected() {
             34.
         } else {
-            layout::below_stage(s) + 10.
+            layout::below_stage(s, s.height) + 10.
         };
         let side = Some(16.);
         let (left, right) = if sheet { (side, None) } else { (None, side) };
         let banner = row()
-            .key("notice")
+            // A sheet sends it to the other side: another place, not a trip.
+            .key(if sheet { "notice:sheet" } else { "notice" })
             .role("status")
+            .instant_changes()
             .pin(left, None, right, Some(above))
             .max_w(520.)
             .center_y()
@@ -233,13 +256,14 @@ fn window(s: &App, cx: &mut Cx<App>) -> El {
     root.on_layout(|s: &mut App, [_, _, w, h]| {
         s.width = w;
         s.height = h;
+        s.palette.changed(true);
     })
 }
 
 pub fn save(s: &mut App, _: &mut rune::Tx) {
     if !s.headless
         && !projectors::active(s)
-        && let Err(e) = s.layout.save()
+        && let Err(e) = s.layout.save().and_then(|()| s.palette.save())
     {
         eprintln!("Cannot save window layout: {e}");
     }
@@ -248,7 +272,8 @@ pub fn save(s: &mut App, _: &mut rune::Tx) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{Chrome, ChromeInsets, Env, Runtime};
+    use crate::desk::Desk;
+    use rune::{Chrome, ChromeInsets, Env, Key, Mods, Runtime};
 
     fn connected_app(projector: Option<&str>, studio: bool) -> App {
         let mut app = App::new(projector, true, None, 0);
@@ -283,6 +308,25 @@ mod tests {
     }
 
     #[test]
+    fn the_transport_repeats_only_a_hidden_controls_dock() {
+        for docked in [true, false] {
+            let mut app = connected_app(None, false);
+            app.layout.visible[4] = docked;
+            let mut rt = Runtime::new(app, view, (1280., 800.), Env::new(true, 1.));
+            settle(&mut rt);
+            assert_eq!(rt.presented("controls-record").is_some(), docked);
+            for key in ["stream", "record", "studio"] {
+                let shown = rt.presented(&format!("transport-{key}")).is_some();
+                assert_eq!(shown, !docked, "{key}");
+            }
+            // Nothing is being recorded.
+            for key in ["pause", "split", "marker"] {
+                assert!(rt.presented(&format!("transport-{key}")).is_none(), "{key}");
+            }
+        }
+    }
+
+    #[test]
     fn stage_header_clears_window_controls_without_shifting_the_scene_title() {
         let inset = Chrome::DEFAULT.titlebar_inset();
         assert!(inset > 0.);
@@ -309,6 +353,17 @@ mod tests {
             let fmt_ltr = rt.presented("canvas:editor:format").unwrap().0;
             let name_ltr = rt.presented("canvas:editor:name").unwrap().0;
             let view_ltr = rt.presented("canvas:view").unwrap().0;
+            // All of it on the buttons' centre line, and on the row's without them.
+            // Elsewhere the menu bar is above the row.
+            if cfg!(target_os = "macos") {
+                let line = crate::canvas::LIGHTS.1 + Chrome::TRAFFIC_LIGHT / 2.;
+                for r in [fmt_ltr, name_ltr, view_ltr] {
+                    assert!((r[1] + r[3] / 2. - line).abs() <= 0.5, "{w}x{h}: {r:?}");
+                }
+                for r in [fmt0, name0, view0] {
+                    assert!((r[1] + r[3] / 2. - 14.).abs() <= 0.5, "{w}x{h}: {r:?}");
+                }
+            }
             assert!(
                 (fmt_ltr[0] - (inset + 14.)).abs() <= 0.5,
                 "{w}x{h} LTR: {fmt_ltr:?}"
@@ -465,6 +520,856 @@ mod tests {
         assert_eq!(rt.presented("controls").unwrap().0, controls);
         let (rx, ry) = rt.find("controls-record").unwrap();
         assert!(rx > controls[0] && rx < 960. && ry > controls[1] && ry < 620.);
+    }
+
+    #[test]
+    fn every_setting_can_be_opened_marked_and_reached() {
+        use crate::desk::Desk;
+        let mut desk = Desk::new();
+        let entries = settings::entries(&desk.rt.state);
+        assert!(entries.len() > 40);
+        for entry in &entries {
+            desk.rt.update(|s, _| settings::open_at(s, entry.id));
+            desk.settle();
+            desk.settle();
+            let row = format!("settings/row/{}", entry.id);
+            let id = entry.id;
+            if desk.rt.state.dialog != "settings" {
+                assert!(
+                    ["remote", "diagnostics", "controls:camera"].contains(&&*desk.rt.state.dialog)
+                );
+                desk.rt.update(|s, _| s.close_dialog());
+                continue;
+            }
+            desk.shows(entry.page);
+            let [_, y, _, h] = desk
+                .rt
+                .presented(&row)
+                .unwrap_or_else(|| panic!("no row: {id}"))
+                .0;
+            let [_, top, _, height] = desk
+                .rt
+                .presented(&format!("settings/page/{}", entry.page))
+                .unwrap()
+                .0;
+            assert!(y + h > top && y < top + height, "{id} is out of view");
+            desk.rt.update(|s, _| s.close_dialog());
+            desk.settle();
+        }
+    }
+
+    fn search(desk: &mut Desk, text: &str) {
+        desk.press(Key::Command('k'), Mods::CMD, false);
+        desk.typing(text);
+    }
+
+    fn enter(desk: &mut Desk) {
+        desk.press(Key::Enter, Mods::NONE, false);
+    }
+
+    fn focused(desk: &Desk) -> Option<String> {
+        let all = desk.rt.elements();
+        all.into_iter().find(|e| e.focused).and_then(|e| e.key)
+    }
+
+    #[test]
+    fn search_finds_things_by_the_words_people_use() {
+        let mut desk = Desk::new();
+        desk.setup["sources"][0] = serde_json::json!({"id": "camera", "name": "Logi 4K", "kind": "camera", "device": "Logi"});
+        desk.changed("renamed");
+        desk.wait(1.);
+        assert_eq!(desk.rt.state.session.revision, desk.revision);
+        for (typed, first) in [
+            ("go live", "Start Streaming"),
+            ("start rec", "Start Recording"),
+            ("strec", "Start Recording"),
+            ("sr", "Start Recording"),
+            ("recrod", "Start Recording"),
+            ("stert streming", "Start Streaming"),
+            ("brb", "Switch to Be Right Back"),
+            ("br", "Switch to Be Right Back"),
+            ("b", "Switch to Be Right Back"),
+            ("be right", "Switch to Be Right Back"),
+            ("intro", "Switch to Intro"),
+            ("bitrate", "Video bitrate"),
+            ("fps", "Frame rate"),
+            ("import from obs", "Profiles and Scene Collections…"),
+            ("preferences", "Settings…"),
+            ("webcam", "Select Logi 4K"),
+            ("chapters", "Past Shows…"),
+            ("panic", "Cover"),
+            ("save clip", "Save Replay"),
+            ("podcast", "Switch to Scene Collection Podcast"),
+            ("fade", "Set Transition to Fade"),
+            ("multiview", "Projectors and Multiview…"),
+            ("sl", "Select Slides"),
+            ("mute mic", "Mute Mic"),
+            ("mu", "Mute Mic"),
+            ("int", "Switch to Intro"),
+            // One vague word never goes live.
+            ("stream", "Stream Details…"),
+            ("start", "Start Recording"),
+            ("start stream", "Start Streaming"),
+        ] {
+            search(&mut desk, typed);
+            let (rows, chosen) = palette::found(&desk.rt.state);
+            assert!(!rows.is_empty(), "{typed}: nothing");
+            assert_eq!(
+                rows[0].0,
+                first,
+                "{typed}: {:#?}",
+                &rows[..rows.len().min(6)]
+            );
+            assert_eq!(chosen.as_deref(), Some(first), "{typed}");
+            desk.press(Key::Escape, Mods::NONE, false);
+            assert!(!palette::is_open(&desk.rt.state));
+        }
+        // Near misses only show when nothing was typed right.
+        search(&mut desk, "intro");
+        let (rows, _) = palette::found(&desk.rt.state);
+        assert!(
+            rows.iter().all(|(name, _)| name.contains("Intro")),
+            "{rows:#?}"
+        );
+        desk.press(Key::Escape, Mods::NONE, false);
+        // Nor does a name hold it up that could be typed in endless ways:
+        // trying them all, this wouldn't come to an end.
+        desk.setup["scenes"][1]["name"] = serde_json::json!("ab ".repeat(30).trim());
+        desk.changed("long");
+        desk.wait(1.);
+        search(&mut desk, "aaaaaaaaaaaaaaaaaaaaz");
+        assert!(palette::found(&desk.rt.state).0.is_empty());
+        desk.press(Key::Escape, Mods::NONE, false);
+        search(&mut desk, "zzxq");
+        assert!(palette::found(&desk.rt.state).0.is_empty());
+        desk.shows("No results");
+        desk.calls.clear();
+        enter(&mut desk);
+        assert!(palette::is_open(&desk.rt.state) && desk.calls.is_empty());
+    }
+
+    /// Every row is a thing to do, never a switch: what it says is what Enter
+    /// does, and what is so already it leaves alone.
+    #[test]
+    fn search_never_does_the_opposite_of_what_its_row_says() {
+        let mut desk = Desk::new();
+        let mute = |on: bool| serde_json::json!({"muted": on});
+        search(&mut desk, "mute mic");
+        // Someone mutes it first. The row that is chosen still says Mute.
+        desk.setup["sources"][3]["audio"] = mute(true);
+        desk.changed("agent");
+        desk.wait(1.);
+        let muted = ("Mute Mic".to_owned(), "Muted".to_owned());
+        let (rows, chosen) = palette::found(&desk.rt.state);
+        assert_eq!(chosen.as_deref(), Some("Mute Mic"));
+        assert_eq!(rows.last(), Some(&muted));
+        desk.calls.clear();
+        enter(&mut desk);
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+        assert!(palette::is_open(&desk.rt.state));
+        desk.press(Key::Escape, Mods::NONE, false);
+        // Typed when it is so already, Enter doesn't take the next best.
+        search(&mut desk, "mute mic");
+        let (rows, chosen) = palette::found(&desk.rt.state);
+        assert!(rows.len() > 1 && rows.last() == Some(&muted), "{rows:#?}");
+        assert_eq!(chosen, None);
+        enter(&mut desk);
+        assert!(desk.calls.is_empty() && palette::is_open(&desk.rt.state));
+        desk.press(Key::Escape, Mods::NONE, false);
+
+        search(&mut desk, "unmute mic");
+        assert_eq!(
+            palette::found(&desk.rt.state).1.as_deref(),
+            Some("Unmute Mic")
+        );
+        enter(&mut desk);
+        let (_, params) = desk.asks("apply");
+        let patch = &params["patch"]["sources"][0];
+        assert_eq!(
+            *patch,
+            serde_json::json!({"id": "mic", "audio": mute(false)})
+        );
+        assert!(!palette::is_open(&desk.rt.state));
+
+        // A take that a hotkey starts meanwhile isn't stopped by a row that
+        // says Start.
+        let mut desk = Desk::new();
+        search(&mut desk, "start recording");
+        desk.status["state"] = serde_json::json!("recording");
+        desk.wait(4.);
+        let (rows, chosen) = palette::found(&desk.rt.state);
+        assert!(rows.contains(&("Start Recording".into(), "Recording".into())));
+        assert_eq!(chosen.as_deref(), Some("Start Recording"));
+        enter(&mut desk);
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+        // Nor does a vague word end the take that is running.
+        desk.press(Key::Escape, Mods::NONE, false);
+        search(&mut desk, "rec");
+        let (rows, chosen) = palette::found(&desk.rt.state);
+        assert_eq!(chosen.as_deref(), Some("Recording Details…"), "{rows:#?}");
+        // And "go live" on air doesn't end the stream.
+        desk.press(Key::Escape, Mods::NONE, false);
+        desk.status["stream"] = serde_json::json!({
+            "id": "main", "service": "twitch", "server": "rtmp://127.0.0.1/live",
+            "state": "live", "enabled": true, "key_set": true
+        });
+        desk.wait(4.);
+        search(&mut desk, "go live");
+        let (rows, _) = palette::found(&desk.rt.state);
+        assert!(rows.contains(&("Start Streaming".into(), "Live".into())));
+        assert!(rows[0].0 != "Stop Streaming", "{rows:#?}");
+        enter(&mut desk);
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+    }
+
+    /// Rows that put the show on air or end some of it.
+    const CAREFUL: [&str; 8] = [
+        "Start Streaming",
+        "Stop Streaming",
+        "Stop Recording",
+        "Cancel Start",
+        "Pause Recording",
+        "Stop Replay Buffer",
+        "Stop Virtual Camera",
+        "Uncover",
+    ];
+
+    fn on_air(desk: &mut Desk, covered: bool) {
+        desk.status["state"] = serde_json::json!("recording");
+        desk.status["stream"] = serde_json::json!({
+            "id": "main", "service": "twitch", "server": "rtmp://127.0.0.1/live",
+            "state": "live", "enabled": true, "key_set": true
+        });
+        if covered {
+            desk.status["cover"] =
+                serde_json::json!({"on": true, "scene": "brb", "muted": ["mic"]});
+        }
+        desk.wait(4.);
+        desk.wait(4.);
+    }
+
+    #[test]
+    fn of_equal_answers_what_is_done_live_comes_first_and_what_is_so_already_last() {
+        let mut desk = Desk::new();
+        desk.setup["sources"].as_array_mut().unwrap().push(
+            serde_json::json!({"id": "music", "name": "Music", "kind": "tone", "frequency": 440}),
+        );
+        desk.changed("music");
+        desk.wait(1.);
+        let names = |desk: &mut Desk, text: &str| {
+            search(desk, text);
+            let (rows, chosen) = palette::found(&desk.rt.state);
+            desk.press(Key::Escape, Mods::NONE, false);
+            let names: Vec<_> = rows.into_iter().map(|(name, _)| name).collect();
+            (names, chosen)
+        };
+        let (rows, chosen) = names(&mut desk, "mu");
+        assert_eq!(rows[..3], ["Mute Music", "Mute Mic", "Music Properties…"]);
+        assert_eq!(chosen.as_deref(), Some("Mute Music"));
+        let at = |rows: &[String], name: &str| rows.iter().position(|row| row == name).unwrap();
+        let setting = at(&rows, "Mute microphones while covered");
+        assert!(at(&rows, "Music Properties…") < setting, "{rows:#?}");
+        assert_eq!(rows.last().unwrap(), "Unmute Music");
+        // The one that shows the source comes before the one that sets it up.
+        let (rows, _) = names(&mut desk, "sl");
+        assert_eq!(
+            rows[..3],
+            ["Select Slides", "Hide Slides", "Slides Properties…"]
+        );
+
+        // A bare name never shows or hides by itself what viewers see, not even
+        // when there is nothing left to select.
+        desk.rt.update(|s, _| s.select("camera-inset"));
+        for (verb, other) in [("Hide", "show"), ("Show", "hide")] {
+            let (rows, chosen) = names(&mut desk, "camera");
+            assert_eq!(rows[0], format!("{verb} Camera"));
+            assert_eq!(chosen, None, "{rows:#?}");
+            search(&mut desk, "camera");
+            desk.calls.clear();
+            enter(&mut desk);
+            assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+            desk.press(Key::Escape, Mods::NONE, false);
+            // Its verb does, once it can.
+            let (_, chosen) = names(&mut desk, &format!("{verb} cam"));
+            assert_eq!(chosen, Some(format!("{verb} Camera")));
+            let (_, chosen) = names(&mut desk, &format!("{other} cam"));
+            assert_ne!(chosen, Some(format!("{verb} Camera")));
+
+            let items = desk.setup["scenes"][0]["items"].as_array_mut().unwrap();
+            let camera = items.iter_mut().find(|item| item["id"] == "camera-inset");
+            camera.unwrap()["visible"] = serde_json::json!(false);
+            desk.changed("hidden");
+            desk.wait(1.);
+        }
+
+        // Already on it: Enter doesn't take something else that answers.
+        desk.status["scene"] = serde_json::json!("brb");
+        desk.wait(4.);
+        let (rows, chosen) = names(&mut desk, "be right");
+        assert_eq!(rows.last().unwrap(), "Switch to Be Right Back");
+        assert!(rows.len() > 1 && chosen.is_none(), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_vague_word_never_comes_first_to_going_live_or_ending_something() {
+        for (live, covered) in [(false, false), (true, false), (true, true)] {
+            let mut desk = Desk::new();
+            if live {
+                on_air(&mut desk, covered);
+            }
+            for word in [
+                "streaming",
+                "recording",
+                "start",
+                "stop",
+                "pause",
+                "end",
+                "live",
+                "uncove",
+                "virtual",
+                "replay",
+                "buffer",
+            ] {
+                for end in 1..=word.len() {
+                    let typed = &word[..end];
+                    search(&mut desk, typed);
+                    let (rows, chosen) = palette::found(&desk.rt.state);
+                    let careful = |name: &str| CAREFUL.contains(&name);
+                    assert!(
+                        !chosen.as_deref().is_some_and(careful),
+                        "{typed}: {chosen:?}"
+                    );
+                    // First only when nothing else answers.
+                    if rows.first().is_some_and(|(name, _)| careful(name)) {
+                        assert_eq!(chosen, None, "{typed}: {rows:#?}");
+                        let state = |at: &str| !matches!(at, "Controls");
+                        let others = rows
+                            .iter()
+                            .filter(|(name, at)| !careful(name) && !state(at));
+                        assert_eq!(others.count(), 0, "{typed}: {rows:#?}");
+                    }
+                    desk.press(Key::Escape, Mods::NONE, false);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_typed_lists_scenes_before_outputs_and_never_a_stop_near_the_top() {
+        let mut desk = Desk::new();
+        search(&mut desk, "");
+        let first = |desk: &Desk, n: usize| {
+            let (rows, chosen) = palette::found(&desk.rt.state);
+            assert_eq!(chosen, None);
+            let names = rows.into_iter().take(n).map(|(name, _)| name);
+            names.collect::<Vec<_>>()
+        };
+        let scenes = [
+            "Switch to Main",
+            "Switch to Intro",
+            "Switch to Be Right Back",
+        ];
+        let rows = first(&desk, 5);
+        assert_eq!(rows[0], "Cover");
+        assert_eq!(rows[1..4], scenes);
+        assert_eq!(rows[4], "Start Streaming");
+        desk.press(Key::Escape, Mods::NONE, false);
+
+        // Whatever the arrows choose is in sight, clear of the fading end.
+        search(&mut desk, "");
+        let in_sight = |desk: &Desk| {
+            let chosen = palette::chosen_row(&desk.rt.state).unwrap();
+            let at = |key: &str| desk.rt.presented(key).expect(key).0;
+            let (row, view) = (at(&chosen), at("palette:view"));
+            row[1] >= view[1] - 0.5 && row[1] + row[3] <= view[1] + view[3] + 0.5
+        };
+        for _ in 0..30 {
+            desk.key(Key::Down);
+            desk.wait(0.1);
+            assert!(in_sight(&desk));
+        }
+        for _ in 0..31 {
+            desk.key(Key::Up);
+            desk.wait(0.1);
+            assert!(in_sight(&desk));
+        }
+        desk.press(Key::Escape, Mods::NONE, false);
+
+        // Used a moment ago or not, and with one scene to go to or none.
+        for used in [
+            "output/record/marker",
+            "output/record/pause",
+            "output/stream/run",
+            "output/record/run",
+        ] {
+            palette::used(&mut desk.rt.state, used);
+        }
+        desk.setup["scenes"].as_array_mut().unwrap().truncate(1);
+        desk.changed("one scene");
+        desk.status["scene"] = serde_json::json!("main");
+        on_air(&mut desk, false);
+        search(&mut desk, "");
+        let rows = first(&desk, usize::MAX);
+        let ends = [
+            "Stop Streaming",
+            "Stop Recording",
+            "Pause Recording",
+            "Split into a New Take",
+            "Add Marker",
+        ];
+        assert_eq!(rows[0], "Cover");
+        let at = |name: &str| rows.iter().position(|row| row == name);
+        assert!(at("Stop Recording").is_some() && at("Add Marker").is_some());
+        for name in ends {
+            assert!(at(name).is_none_or(|at| at >= 5), "{name}: {rows:#?}");
+        }
+    }
+
+    #[test]
+    fn search_keeps_the_chosen_item_while_the_list_changes_under_it() {
+        let mut desk = Desk::new();
+        search(&mut desk, "switch");
+        desk.key(Key::Down);
+        let chosen = |desk: &Desk| palette::found(&desk.rt.state).1;
+        assert_eq!(chosen(&desk).as_deref(), Some("Switch to Intro"));
+        // An agent puts scenes before it, and it stays chosen as typing goes
+        // on too.
+        for name in ["Aux", "Bee", "Cat"] {
+            let scene = serde_json::json!({"id": name.to_lowercase(), "name": name, "items": []});
+            desk.setup["scenes"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, scene);
+        }
+        desk.changed("agent");
+        desk.wait(1.);
+        let (rows, _) = palette::found(&desk.rt.state);
+        assert_eq!(rows[0].0, "Switch to Cat");
+        assert_eq!(chosen(&desk).as_deref(), Some("Switch to Intro"));
+        desk.typing(" t");
+        assert_eq!(chosen(&desk).as_deref(), Some("Switch to Intro"));
+
+        // The scene goes away: nothing is chosen, and Enter does nothing.
+        let scenes = desk.setup["scenes"].as_array_mut().unwrap();
+        scenes.retain(|scene| scene["id"] != "intro");
+        desk.changed("agent");
+        desk.wait(1.);
+        assert_eq!(chosen(&desk), None);
+        desk.calls.clear();
+        enter(&mut desk);
+        assert!(desk.calls.is_empty() && palette::is_open(&desk.rt.state));
+        // The arrows go on from where it was.
+        desk.key(Key::Down);
+        assert_eq!(chosen(&desk).as_deref(), Some("Switch to Be Right Back"));
+        enter(&mut desk);
+        let (_, params) = desk.asks("switch_scene");
+        assert_eq!(params["scene"], "brb");
+    }
+
+    #[test]
+    fn a_second_enter_or_a_held_one_goes_nowhere() {
+        // Focus was on a button that acts on Return.
+        let mut desk = Desk::new();
+        desk.rt.update(|_, tx| tx.focus("controls-stream", true));
+        desk.settle();
+        assert_eq!(focused(&desk).as_deref(), Some("controls-stream"));
+        search(&mut desk, "switch to intro");
+        enter(&mut desk);
+        let (_, params) = desk.asks("switch_scene");
+        assert_eq!(params["scene"], "intro");
+        assert_eq!(focused(&desk).as_deref(), Some("controls-stream"));
+        enter(&mut desk);
+        desk.wait(1.);
+        // Still the same press, held.
+        desk.press(Key::Enter, Mods::NONE, true);
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+
+        // What it opened doesn't get the second one either: Add Scene would
+        // put an empty scene on air.
+        let mut desk = Desk::new();
+        search(&mut desk, "add scene");
+        enter(&mut desk);
+        assert_eq!(desk.rt.state.dialog, "scenes:add");
+        enter(&mut desk);
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+        assert_eq!(desk.rt.state.dialog, "scenes:add");
+        desk.wait(0.5);
+        assert_eq!(focused(&desk).as_deref(), Some("scenes:name"));
+        enter(&mut desk);
+        desk.asks("apply");
+
+        // Nor the second click of a double-click.
+        let mut desk = Desk::new();
+        search(&mut desk, "switch to intro");
+        desk.click("palette:row:scene/intro/show/air");
+        desk.asks("switch_scene");
+        assert!(desk.rt.presented("palette:settling").is_some());
+        desk.wait(0.5);
+        desk.wait(0.5);
+        assert!(desk.rt.presented("palette:settling").is_none());
+
+        // With nothing typed, nothing is chosen.
+        search(&mut desk, "");
+        enter(&mut desk);
+        assert!(desk.calls.is_empty() && palette::is_open(&desk.rt.state));
+    }
+
+    #[test]
+    fn search_asks_what_its_buttons_ask_and_leaves_sheets_alone() {
+        let mut desk = Desk::new();
+        desk.rt.update(|s, _| s.select("camera-inset"));
+        search(&mut desk, "delete source");
+        enter(&mut desk);
+        assert!(desk.rt.state.confirmation.is_some() && desk.calls.is_empty());
+        // Not over a question, nor over a sheet with unsaved changes in it.
+        desk.press(Key::Command('k'), Mods::CMD, false);
+        assert!(!palette::is_open(&desk.rt.state));
+        desk.click("cancel");
+        desk.rt.update(|s, _| settings::open(s));
+        desk.press(Key::Command('k'), Mods::CMD, false);
+        assert!(!palette::is_open(&desk.rt.state));
+        assert_eq!(desk.rt.state.dialog, "settings");
+        // There it goes to the search that Settings has.
+        let find = command('k');
+        desk.rt.update(|s, tx| assert!(key(s, &find, tx)));
+        desk.settle();
+        assert_eq!(focused(&desk).as_deref(), Some("settings/search"));
+        desk.rt.update(|s, _| s.close_dialog());
+        desk.settle();
+        // A question about closing the window comes first.
+        search(&mut desk, "sta");
+        desk.status["state"] = serde_json::json!("recording");
+        desk.wait(4.);
+        desk.rt.update(|s, _| assert!(!s.can_leave()));
+        desk.settle();
+        assert!(!palette::is_open(&desk.rt.state));
+        desk.rt.update(|s, _| s.close_dialog());
+        desk.settle();
+        assert!(!palette::is_open(&desk.rt.state));
+        // Never in a projector.
+        let mut viewer = connected_app(Some("program"), false);
+        palette::open(&mut viewer);
+        assert!(!palette::is_open(&viewer) && palette::view(&viewer).is_empty());
+    }
+
+    #[test]
+    fn a_scenes_own_hotkey_still_works_while_searching() {
+        let mut desk = Desk::new();
+        desk.setup["hotkeys"] = serde_json::json!({
+            "intro": {"keys": "ctrl+f9", "action": "scene.switch", "args": {"scene": "intro"}},
+            "plain": {"keys": "numpad_1", "action": "scene.switch", "args": {"scene": "brb"}}
+        });
+        desk.changed("hotkeys");
+        desk.wait(1.);
+        search(&mut desk, "switch to");
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::NONE
+        };
+        let pressed = |desk: &mut Desk, key: Key, mods: Mods| {
+            let event = rune::KeyEvent { key, mods };
+            let mut taken = false;
+            desk.rt.update(|s, tx| taken = hotkeys::key(s, &event, tx));
+            taken
+        };
+        desk.calls.clear();
+        assert!(pressed(&mut desk, Key::Function(9), ctrl));
+        // A digit is for the words being typed.
+        assert!(!pressed(&mut desk, Key::Text("1".into()), Mods::NONE));
+        desk.settle();
+        let (_, params) = desk.asks("hotkeys_input");
+        assert_eq!(params["keys"], "ctrl+f9");
+        desk.event(
+            serde_json::json!({"type": "scene_changed", "scene": "intro", "transition": null}),
+        );
+        let (rows, chosen) = palette::found(&desk.rt.state);
+        assert!(
+            rows.contains(&("Switch to Intro".into(), "On air".into())),
+            "{rows:?}"
+        );
+        assert_eq!(chosen.as_deref(), Some("Switch to Main"));
+        assert!(palette::is_open(&desk.rt.state));
+    }
+
+    #[test]
+    fn search_waits_for_an_input_method_and_keeps_the_caret_through_a_stray_click() {
+        let mut desk = Desk::new();
+        desk.setup["scenes"][1]["name"] = serde_json::json!("開始");
+        desk.changed("renamed");
+        desk.wait(1.);
+        search(&mut desk, "");
+        let before = palette::found(&desk.rt.state).0;
+        desk.rt
+            .ime(rune::Ime::Preedit("かいし".into(), Some((9, 9)), vec![]));
+        desk.settle();
+        // Not words yet, and its Enter only accepts them.
+        assert_eq!(palette::found(&desk.rt.state).0, before);
+        desk.calls.clear();
+        desk.key(Key::Enter);
+        desk.key(Key::Down);
+        assert_eq!(palette::found(&desk.rt.state), (before, None));
+        desk.rt.ime(rune::Ime::Commit("開".into()));
+        desk.settle();
+        let (_, chosen) = palette::found(&desk.rt.state);
+        assert_eq!(chosen.as_deref(), Some("Switch to 開始"));
+        assert!(desk.calls.is_empty());
+        desk.press(Key::Escape, Mods::NONE, false);
+
+        search(&mut desk, "unmute mic");
+        desk.click("palette:row:source/mic/mute/Unmute");
+        assert!(desk.calls.is_empty() && palette::is_open(&desk.rt.state));
+        assert_eq!(focused(&desk).as_deref(), Some("palette:field"));
+    }
+
+    #[test]
+    fn what_was_used_lately_comes_first_and_the_list_stays_small() {
+        let mut desk = Desk::new();
+        for text in ["mute mic", "switch to intro", "status bar", "mute mic"] {
+            search(&mut desk, text);
+            enter(&mut desk);
+            desk.wait(1.);
+            while let Some((id, _, _)) = desk.calls.pop() {
+                desk.refuse(id, -32000, "not now");
+            }
+            desk.wait(5.);
+        }
+        search(&mut desk, "");
+        let (rows, chosen) = palette::found(&desk.rt.state);
+        let first: Vec<_> = rows[..3].iter().map(|(name, _)| name.as_str()).collect();
+        // By what they are about: the bar is hidden now, so it can be shown.
+        assert_eq!(first, ["Mute Mic", "Show Status Bar", "Switch to Intro"]);
+        assert_eq!(chosen, None);
+        for n in 0..20 {
+            palette::used(&mut desk.rt.state, &format!("scene/{n}/show"));
+        }
+        assert_eq!(palette::remembered(&desk.rt.state).len(), 8);
+    }
+
+    #[test]
+    fn search_reads_out_and_hands_focus_back() {
+        let mut desk = Desk::sized((960., 620.));
+        desk.rt.update(|_, tx| tx.focus("scene:intro", true));
+        desk.settle();
+        search(&mut desk, "mute");
+        assert_eq!(focused(&desk).as_deref(), Some("palette:field"));
+        // Up at once, not faded in.
+        let all = desk.rt.elements();
+        let opacity = |key: &str| {
+            let one = all.iter().find(|e| e.key.as_deref() == Some(key));
+            one.unwrap().opacity
+        };
+        assert_eq!(opacity("palette:surface"), 1.);
+        // The field, how many answers there are and which one is chosen.
+        let tree = desk.rt.accessibility_json().to_string();
+        let row = "palette:row:source/mic/mute/Mute";
+        let count = palette::found(&desk.rt.state).0.len();
+        for said in [
+            "\"role\":\"editable-combo-box\"".to_owned(),
+            format!("\"activeDescendant\":\"{row}\""),
+            "\"name\":\"Mute Mic, Audio Mixer\"".into(),
+            format!("{count} results"),
+        ] {
+            assert!(tree.contains(&said), "{said}: {tree}");
+        }
+        // Behind it is out of reach.
+        assert!(!tree.contains("Start Streaming"));
+        // All of it fits the smallest window.
+        let surface = desk.rt.presented("palette:surface").unwrap().0;
+        assert!(
+            surface[0] >= 0. && surface[1] + surface[3] <= 620.,
+            "{surface:?}"
+        );
+        desk.press(Key::Escape, Mods::NONE, false);
+        assert_eq!(focused(&desk).as_deref(), Some("scene:intro"));
+        // Holding the shortcut opens it once.
+        desk.press(Key::Command('k'), Mods::CMD, false);
+        desk.press(Key::Command('k'), Mods::CMD, true);
+        assert!(palette::is_open(&desk.rt.state));
+        desk.press(Key::Command('k'), Mods::CMD, false);
+        assert!(!palette::is_open(&desk.rt.state));
+    }
+
+    fn command(c: char) -> rune::KeyEvent {
+        rune::KeyEvent {
+            key: rune::Key::Command(c),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn settings_with(typed: &str) -> crate::desk::Desk {
+        let mut desk = crate::desk::Desk::new();
+        desk.rt.update(|s, _| settings::open(s));
+        desk.settle();
+        desk.rt.update(|s, tx| assert!(key(s, &command('f'), tx)));
+        desk.settle();
+        desk.rt.paste(typed);
+        desk.settle();
+        // What the pages found have to say: devices and permissions.
+        for method in ["devices", "permissions"] {
+            let (id, _) = desk.asks(method);
+            desk.refuse(id, -32000, "none here");
+        }
+        desk
+    }
+
+    #[test]
+    fn a_search_in_settings_finds_rows_on_every_page_and_edits_the_draft() {
+        let mut desk = settings_with("audio bitrate");
+        desk.shows("Audio bitrate (kb/s)");
+        desk.hides("Recording path");
+        desk.click("settings/stream/audio/5");
+        desk.click("settings/ok");
+        let (_, params) = desk.asks("apply");
+        assert_eq!(
+            params["patch"],
+            serde_json::json!({"stream": {"audio_bitrate_kbps": 256}})
+        );
+
+        // OBS's names, a source's name, a hotkey, and a window of its own.
+        for (typed, found) in [
+            ("filename formatting", "ISO file name"),
+            ("iso slides", "Slides"),
+            ("push to talk", "Push to talk: “Mic”"),
+            ("h264", "H.264"),
+            ("remote access", "Let other computers control this one"),
+            ("webcam", "Virtual camera output"),
+        ] {
+            let desk = settings_with(typed);
+            desk.shows(found);
+            desk.hides("Recording path");
+            desk.hides("Nothing in Settings");
+        }
+        settings_with("qwerty").shows("Nothing in Settings matches “qwerty”.");
+    }
+
+    #[test]
+    fn escape_ends_the_search_before_it_closes_settings_and_a_heading_goes_to_its_page() {
+        let mut desk = settings_with("keyframe");
+        desk.shows("Keyframe interval");
+        desk.key(rune::Key::Escape);
+        desk.shows("Recording path");
+        assert_eq!(desk.rt.state.dialog, "settings");
+
+        let mut desk = settings_with("keyframe");
+        desk.click("settings/found/0");
+        desk.shows("Destinations");
+        let row = desk.rt.presented("settings/row/stream/keyframe").unwrap().0;
+        let page = desk.rt.presented("settings/page/Stream").unwrap().0;
+        assert!(row[1] >= page[1] && row[1] + row[3] <= page[1] + page[3]);
+        // Its control has the focus: typing replaces nothing else.
+        assert_eq!(
+            desk.rt.presented_focus_key(),
+            Some("settings/stream/keyframe")
+        );
+    }
+
+    #[test]
+    fn tab_goes_from_the_search_through_the_pages_to_the_rows_and_buttons() {
+        let mut desk = settings_with("replay time");
+        let mut order = vec![];
+        for _ in 0..14 {
+            desk.key(rune::Key::Tab);
+            order.extend(desk.rt.presented_focus_key().map(str::to_owned));
+        }
+        let expected = [
+            "settings/search/clear",
+            "settings/tab/Recording",
+            "settings/tab/Video",
+            "settings/tab/Audio",
+            "settings/tab/Stream",
+            "settings/tab/Cover",
+            "settings/tab/General",
+            "settings/tab/Hotkeys",
+            "settings/tab/Advanced",
+            "settings/open/Remote Engines",
+            "settings/open/Diagnostics",
+            "settings/found/0",
+            "settings/replay/time",
+            "settings/cancel",
+        ];
+        assert_eq!(order, expected);
+        // Enter in the search skips the pages.
+        desk.click("settings/search");
+        desk.key(rune::Key::Enter);
+        assert_eq!(desk.rt.presented_focus_key(), Some("settings/found/0"));
+    }
+
+    #[test]
+    fn unfinished_input_from_a_search_survives_and_ok_goes_back_to_it() {
+        let mut desk = settings_with("video bitrate");
+        desk.click("settings/stream/kbps");
+        desk.rt.paste("x");
+        desk.settle();
+        desk.click("settings/tab/Advanced");
+        desk.shows("Stream: Video bitrate: enter a number from 200 to 50000.");
+        desk.click("settings/ok");
+        assert!(desk.calls.is_empty());
+        desk.shows("Destinations");
+        assert_eq!(desk.rt.presented_focus_key(), Some("settings/stream/kbps"));
+        desk.click("settings/reset-input");
+        desk.click("settings/ok");
+        assert!(desk.calls.is_empty());
+        assert!(desk.rt.state.dialog.is_empty());
+    }
+
+    #[test]
+    fn hotkeys_are_a_page_of_settings_and_keep_the_draft() {
+        let mut desk = crate::desk::Desk::new();
+        desk.rt.update(|s, _| settings::open_at(s, "cover/mute"));
+        desk.settle();
+        desk.click("settings/cover/mute");
+        desk.click("settings/tab/Hotkeys");
+        desk.shows("Cover or uncover");
+        desk.click("hotkeys:record:recording.toggle:{}");
+        desk.shows("Press the keys");
+        desk.key(rune::Key::Function(13));
+        let (id, params) = desk.asks("hotkeys_set");
+        assert_eq!(
+            params["patch"],
+            serde_json::json!({"recording-toggle": {
+                "keys": "f13", "action": "recording.toggle", "args": {}
+            }})
+        );
+        desk.refuse(id, -32000, "taken by the system");
+        desk.shows("taken by the system");
+        // The change on the other page is still waiting for OK.
+        desk.click("settings/ok");
+        let (_, params) = desk.asks("apply");
+        assert_eq!(
+            params["patch"],
+            serde_json::json!({"cover": {"mute": false}})
+        );
+    }
+
+    #[test]
+    fn a_retry_delay_left_alone_stays_automatic() {
+        let mut desk = crate::desk::Desk::new();
+        desk.rt
+            .update(|s, _| settings::open_at(s, "reconnect/delay"));
+        desk.settle();
+        desk.rt.paste("5");
+        desk.settle();
+        desk.click("settings/apply");
+        let (_, params) = desk.asks("apply");
+        assert_eq!(
+            params["patch"],
+            serde_json::json!({"stream": {"reconnect": {"delay_seconds": 5}}})
+        );
+    }
+
+    #[test]
+    fn going_live_without_a_destination_opens_the_stream_page() {
+        let mut desk = crate::desk::Desk::new();
+        desk.setup["stream"] = serde_json::Value::Null;
+        desk.changed("v1");
+        desk.rt.update(|s, _| controls::stream(s));
+        desk.settle();
+        desk.shows("Stream to");
+        desk.click("settings/stream/new/1");
+        desk.shows("YouTube · Main");
     }
 
     #[test]

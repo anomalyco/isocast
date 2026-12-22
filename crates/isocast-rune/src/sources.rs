@@ -7,6 +7,7 @@ mod items;
 
 use std::collections::HashSet;
 
+use crate::palette::Item;
 use crate::{App, engine, kit, model, properties, scenes};
 use isocast_protocol::{
     CanvasId, Scene, SceneItem, Setup,
@@ -146,6 +147,131 @@ fn finish(s: &mut App, change: Value, selection: Option<String>, source: Option<
     });
 }
 
+/// For Search: what the rows of the scene being edited do, and every source's
+/// properties.
+pub fn actions(s: &App, out: &mut Vec<Item>) {
+    const HERE: &str = "Sources";
+    fn walk<'a>(
+        list: &'a [SceneItem],
+        prefix: &str,
+        place: &str,
+        setup: &Setup,
+        each: &mut dyn FnMut(&'a SceneItem, &str, String, &str),
+    ) {
+        for item in list.iter().rev() {
+            let Some(key) = item.key() else { continue };
+            let path = items::path_in(prefix, key);
+            let label = model::item_label(setup, item);
+            walk(&item.children, &path, &label, setup, each);
+            each(item, &path, label, place);
+        }
+    }
+    let Some(whole) = s.session.setup.as_deref() else {
+        return;
+    };
+    if let (Some((setup, scene)), Some((canvas, _))) = (current(s), scope(s)) {
+        let now = selected(s);
+        let mut each = |item: &SceneItem, path: &str, name: String, place: &str| {
+            let subject = format!("item/{canvas}/{}/{path}", scene.id);
+            let key = item.key().unwrap_or_default();
+            let bound = vec![("scene", scene.id.clone()), ("item", key.to_owned())];
+            let target = path.to_owned();
+            out.push(
+                Item::new(
+                    format!("{subject}/select/do"),
+                    format!("Select {name}"),
+                    place.to_owned(),
+                    move |s| select(s, &target, Mods::NONE),
+                )
+                .live()
+                .about(1)
+                .also(kind_words(setup, item))
+                .unless(now == Some(path), "Selected"),
+            );
+            for (visible, verb, already) in [(true, "Show", "Shown"), (false, "Hide", "Hidden")] {
+                let target = path.to_owned();
+                let keys: &'static [&'static str] = if visible {
+                    &["item.show", "item.toggle"]
+                } else {
+                    &["item.hide", "item.toggle"]
+                };
+                out.push(
+                    Item::new(
+                        format!("{subject}/visible/{verb}"),
+                        format!("{verb} {name}"),
+                        place.to_owned(),
+                        move |s| items::toggle(s, &target, "visible"),
+                    )
+                    .live()
+                    .by_verb()
+                    .about(1)
+                    .also(kind_words(setup, item))
+                    .bound_to(keys, bound.clone())
+                    .unless(item.visible == visible, already),
+                );
+            }
+        };
+        walk(&scene.items, "", HERE, setup, &mut each);
+    }
+    for src in &whole.sources {
+        let id = src.id.clone();
+        out.push(
+            Item::new(
+                format!("source/{id}/properties/open"),
+                format!("{} Properties…", model::source_name(src)),
+                HERE,
+                move |s| open_properties(s, &id),
+            )
+            .properties()
+            .also(words_for(src.kind.label())),
+        );
+    }
+}
+
+/// With its row selected when the scene being edited shows it, as from there.
+fn open_properties(s: &mut App, id: &str) {
+    fn find(list: &[SceneItem], prefix: &str, id: &str) -> Option<String> {
+        list.iter().rev().find_map(|item| {
+            let path = items::path_in(prefix, item.key()?);
+            if item.source.as_deref() == Some(id) {
+                return Some(path);
+            }
+            find(&item.children, &path, id)
+        })
+    }
+    match current(s).and_then(|(_, scene)| find(&scene.items, "", id)) {
+        Some(path) => actions::properties(s, &path),
+        None => properties::open(s, id),
+    }
+}
+
+fn kind_words(setup: &Setup, item: &SceneItem) -> &'static [&'static str] {
+    let source = item.source.as_ref().and_then(|id| setup.source(id));
+    source.map_or(&[], |src| words_for(src.kind.label()))
+}
+
+/// What people call a source of this kind, whatever its name.
+pub(crate) fn words_for(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "display" => &["display capture", "screen", "monitor", "desktop"],
+        "window" => &["window capture", "game capture"],
+        "application" => &["application capture", "app", "game capture"],
+        "camera" => &["video capture device", "webcam", "camera", "facecam"],
+        "microphone" => &["audio input capture", "microphone", "mic"],
+        "system_audio" => &["audio output capture", "desktop audio", "system audio"],
+        "application_audio" => &["application audio capture", "app audio"],
+        "image" => &["image", "picture", "logo", "overlay"],
+        "slideshow" => &["image slide show", "slideshow"],
+        "media" => &["media source", "video file", "music"],
+        "text" => &["text", "title", "countdown", "timer", "clock"],
+        "browser" => &["browser source", "web page", "alerts", "overlay"],
+        "chat" => &["chat"],
+        "color" => &["color source", "colour", "background"],
+        "test_pattern" => &["test pattern", "bars"],
+        "tone" => &["tone", "beep"],
+        _ => &[],
+    }
+}
 pub fn dialog(s: &App) -> Option<El> {
     Some(match s.dialog.as_str() {
         "sources" | "sources:add" => create::picker(s),
@@ -389,7 +515,7 @@ fn row_events(face: El, path: &str, index: usize, count: usize) -> El {
     })
     .on_drag({
         let path = path.to_owned();
-        move |s: &mut App, drag, _| match drag.phase {
+        move |s: &mut App, drag, tx| match drag.phase {
             Phase::Down => s.sources.drop_at = None,
             Phase::Move => {
                 s.sources.drop_at =
@@ -397,6 +523,7 @@ fn row_events(face: El, path: &str, index: usize, count: usize) -> El {
             }
             Phase::Up => {
                 if s.sources.drop_at.take().is_some() && !drag.cancelled() {
+                    tx.animated();
                     drop_at(s, &path, scenes::drop_index(index, drag.y, count));
                 }
             }

@@ -1,5 +1,6 @@
 //! Rune owns one state per window. Worker replies enter only at the poll
 //! boundary, before the view for that frame is built.
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -8,9 +9,15 @@ use rune::{Tx, Waker};
 
 use crate::{
     alerts, canvas, client, controls, cover, cues, daemon::Link, desktop, diagnostics, engine,
-    history, hotkeys, library, mixer, preview, projectors, properties, remote, scenes,
+    history, hotkeys, library, mixer, palette, preview, projectors, properties, remote, scenes,
     session::Session, settings, shows, sources, wizard,
 };
+
+/// Ask for a wake this soon to draw at the next refresh. Due before it at 60
+/// and 120 Hz, a timer keeps Rune from stopping the display's clock, which then
+/// wakes the app once a refresh. Never ask for "now" instead: where no display
+/// paces the window, that turns the loop as fast as it can.
+pub const NEXT_REFRESH: f64 = 0.008;
 
 pub struct Confirmation {
     pub title: String,
@@ -79,6 +86,7 @@ pub struct App {
     pub settings: settings::State,
     pub remote: remote::State,
     pub library: library::State,
+    pub palette: palette::State,
     pub history: history::State,
     pub shows: shows::State,
     pub hotkeys: hotkeys::State,
@@ -92,6 +100,11 @@ pub struct App {
     pub menu: Option<usize>,
     pub exit: bool,
     pub quit: desktop::Quit,
+    /// Something came, went or moved that nobody pressed for here: it moves
+    /// as it would after a press. Rune lands such changes at once otherwise.
+    pub animate: bool,
+    /// The room the lines under the program took when last drawn.
+    pub lines: Cell<f32>,
     clear_focus: bool,
     welcome_checked: bool,
     initial_panel: Option<String>,
@@ -112,6 +125,7 @@ impl App {
         projectors::init(&mut state, projector.map(str::to_owned));
         if !headless && projector.is_none() {
             state.layout = desktop::Layout::load();
+            state.palette = palette::State::load();
         }
         state
     }
@@ -161,8 +175,13 @@ impl App {
         });
     }
 
+    fn notify(&mut self, notice: Notice) {
+        self.notice = Some(notice);
+        self.animate = true;
+    }
+
     pub fn toast(&mut self, message: impl Into<String>) {
-        self.notice = Some(Notice {
+        self.notify(Notice {
             message: message.into(),
             error: false,
             until: self.now + 4.,
@@ -186,7 +205,7 @@ impl App {
         revision: Option<u64>,
         run: Rc<dyn Fn(&mut App)>,
     ) {
-        self.notice = Some(Notice {
+        self.notify(Notice {
             message: message.into(),
             error: false,
             until: self.now + 8.,
@@ -199,7 +218,7 @@ impl App {
     }
 
     pub fn error(&mut self, message: impl Into<String>) {
-        self.notice = Some(Notice {
+        self.notify(Notice {
             message: message.into(),
             error: true,
             until: self.now + 8.,
@@ -234,13 +253,15 @@ fn pump(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         changed |= crate::update_host::poll(s, tx);
     }
     mixer::poll(s, tx);
-    cover::poll(s);
+    changed |= cover::poll(s);
+    changed |= canvas::poll(s);
     changed |= cues::poll(s, now, tx);
     changed |= history::poll(s, now, tx);
     shows::poll(s, now, tx);
     changed |= remote::poll(s, now, tx);
     changed |= hotkeys::poll(s, now, tx);
     changed |= wizard::poll(s, now, tx);
+    changed |= palette::poll(s, now, tx);
     changed |= projectors::poll(s, now, tx);
     if s.connected()
         && !projectors::active(s)
@@ -269,12 +290,21 @@ fn pump(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         }
         monitors
     };
-    s.feeds.sync(&targets);
-    changed | s.feeds.poll()
+    s.feeds.sync(&targets, now);
+    if changed {
+        s.palette.changed(true);
+    }
+    let pictures = s.feeds.poll(now, tx);
+    if pictures {
+        s.palette.changed(false);
+    }
+    changed | pictures
 }
 
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.now = now;
+    let state = |s: &App| (s.session.studio, controls::recording(s));
+    let before = state(s);
     let mut changed = pump(s, now, tx);
     if let Some(wakes) = s.first_frame.take() {
         // A snapshot's virtual clock advances without waiting for isocastd.
@@ -302,13 +332,24 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if std::mem::take(&mut s.clear_focus) {
         tx.blur();
     }
+    if settings::poll(s, now, tx) {
+        s.palette.changed(true);
+        changed = true;
+    }
     if let Some(notice) = &s.notice {
         if now >= notice.until {
             s.notice = None;
+            s.animate = true;
             changed = true;
         } else {
             tx.wake_after(Duration::from_secs_f64(notice.until - now));
         }
+    }
+    if changed {
+        s.animate |= s.lines.get() != desktop::lines(s) || state(s) != before;
+    }
+    if std::mem::take(&mut s.animate) {
+        tx.animated();
     }
     if s.exit {
         tx.quit();

@@ -81,3 +81,33 @@ fn a_streams_clock_ticks_every_second_between_the_engines_answers() {
     desk.shows("RECONNECTING 00:01:06");
     desk.shows("next try in 2 s");
 }
+
+#[test]
+fn the_selected_source_is_named_in_one_frame() {
+    let mut desk = Desk::new();
+    desk.status["scene"] = json!("main");
+    desk.wait(4.);
+    let words = |desk: &Desk| -> Vec<String> {
+        let words: Vec<_> = desk
+            .rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.path.contains("transport:source") && e.text.is_some())
+            .collect();
+        for e in &words {
+            assert!(!e.exiting && e.opacity == 1., "half there: {:?}", e.text);
+            let off = (0..4).map(|i| (e.rect[i] - e.target[i]).abs());
+            assert!(off.fold(0., f32::max) < 0.5, "on its way: {:?}", e.text);
+        }
+        words.into_iter().filter_map(|e| e.text).collect()
+    };
+    assert_eq!(words(&desk), ["No source selected"]);
+    desk.rt.update(|s, _| s.select("camera-inset"));
+    desk.rt.frame(1. / 60.);
+    let named = words(&desk);
+    assert!(named.iter().any(|w| w == "Properties"), "{named:?}");
+    assert!(!named.iter().any(|w| w.contains("No source")), "{named:?}");
+    desk.rt.update(|s, _| s.select(""));
+    desk.rt.frame(1. / 60.);
+    assert_eq!(words(&desk), ["No source selected"]);
+}

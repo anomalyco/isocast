@@ -1,27 +1,28 @@
 //! Settings owns a local draft. Only Apply and OK edit the setup; stream keys
-//! have their own explicit save/remove commands and never enter a setup.
+//! and hotkeys have their own commands and are saved at once.
+mod advanced;
+mod audio;
 mod cover;
+mod entries;
+mod general;
 mod output;
 mod patch;
+mod rows;
+mod search;
 mod stream;
 mod video;
 
 use std::collections::BTreeMap;
-use std::ops::RangeInclusive;
 use std::rc::Rc;
-use std::str::FromStr;
 
-use isocast_protocol::api::{Method, RequestPermissionsParams};
-use isocast_protocol::devices::{PermissionAction, PermissionKind, PermissionsReport};
-use isocast_protocol::hello::EngineOs;
-use isocast_protocol::mic_watch::{
-    AudioAlertsSettings, DEFAULT_DEAD_MIC_SECONDS, DEFAULT_SILENT_PROGRAM_SECONDS,
-    MAX_ALERT_SECONDS,
-};
-use isocast_protocol::{CanvasId, PanLaw, Setup, SourceKind};
-use rune::{El, ScrollSpec, col, el, row};
+use isocast_protocol::devices::PermissionsReport;
+use isocast_protocol::{CanvasId, Setup};
+use rune::{El, Key, KeyEvent, ScrollSpec, Spring, Tx, WakeKey, col, el, row};
 
-use crate::{App, desktop::PreviewPrefs, engine, kit, model};
+use crate::{App, desktop::PreviewPrefs, engine, hotkeys, kit, model};
+pub use entries::entries;
+pub use entries::open_at;
+pub(crate) use rows::{Group, Row, at, band};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
@@ -32,11 +33,19 @@ enum Page {
     Stream,
     Cover,
     General,
+    Hotkeys,
     Advanced,
 }
 
+/// The pages as the list shows them, with a gap between the groups.
+const PAGES: [&[Page]; 3] = [
+    &[Page::Output, Page::Video, Page::Audio],
+    &[Page::Stream, Page::Cover],
+    &[Page::General, Page::Hotkeys, Page::Advanced],
+];
+
 impl Page {
-    fn name(self) -> &'static str {
+    const fn name(self) -> &'static str {
         match self {
             Self::Output => "Recording",
             Self::Video => "Video",
@@ -44,22 +53,50 @@ impl Page {
             Self::Stream => "Stream",
             Self::Cover => "Cover",
             Self::General => "General",
+            Self::Hotkeys => "Hotkeys",
             Self::Advanced => "Advanced",
         }
     }
+
+    fn all() -> impl Iterator<Item = Self> {
+        PAGES.into_iter().flatten().copied()
+    }
 }
 
+/// A window of its own that Settings leads to.
 #[derive(Clone, Copy)]
 struct Link {
     name: &'static str,
     open: fn(&mut App),
 }
 
+const REMOTE: Link = Link {
+    name: "Remote Engines",
+    open: crate::remote::open,
+};
+const DIAGNOSTICS: Link = Link {
+    name: "Diagnostics",
+    open: crate::diagnostics::open,
+};
+const CAMERA: Link = Link {
+    name: "Virtual Camera",
+    open: crate::controls::camera_settings,
+};
+const WIZARD: Link = Link {
+    name: "Auto-Configuration Wizard",
+    open: crate::wizard::open,
+};
+const PERMISSIONS: Link = Link {
+    name: "Permissions",
+    open: |s| s.open_dialog("wizard:permissions", ""),
+};
+
 #[derive(Default)]
 pub struct State {
     generation: u64,
     library: Option<(String, String)>,
     page: Page,
+    query: String,
     draft: Option<Draft>,
     applying: bool,
     error: String,
@@ -68,16 +105,32 @@ pub struct State {
     checking: bool,
 }
 
+/// The setting `open_at` was asked for: brought into view once, then marked
+/// until `until`.
+struct Mark {
+    id: &'static str,
+    until: Option<f64>,
+}
+
+const MARKED_SECONDS: f64 = 1.6;
+
+/// Unfinished input. It must survive rendering without putting e.g. a blank
+/// width or an out-of-range quality into the engine's typed data.
+struct Invalid {
+    raw: String,
+    message: String,
+    id: &'static str,
+}
+
 struct Draft {
+    mark: Option<Mark>,
     base: Rc<Setup>,
     original_preview: PreviewPrefs,
     updates: bool,
     original_updates: bool,
     preview: PreviewPrefs,
     setup: Setup,
-    // Unfinished input must survive rendering without putting e.g. a blank
-    // width or an out-of-range quality into the engine's typed data.
-    invalid: BTreeMap<String, (String, String, Page)>,
+    invalid: BTreeMap<String, Invalid>,
     device_picker: Option<String>,
     canvas: Option<CanvasId>,
     broadcast: stream::Editor,
@@ -87,6 +140,7 @@ impl Draft {
     fn new(base: Rc<Setup>, preview: PreviewPrefs) -> Self {
         let updates = crate::update::automatic();
         Self {
+            mark: None,
             original_preview: preview,
             updates,
             original_updates: updates,
@@ -120,6 +174,111 @@ pub fn open(s: &mut App) {
         ..State::default()
     };
     s.open_dialog("settings", "");
+}
+
+fn open_page(s: &mut App, to: Page, id: Option<&'static str>) {
+    if s.dialog != "settings" || s.settings.draft.is_none() {
+        open(s);
+    }
+    page(s, to);
+    if let Some(d) = &mut s.settings.draft {
+        let id = id.map(|id| visible_row(d, id));
+        d.mark = id.map(|id| Mark { id, until: None });
+    }
+}
+
+/// Where a canvas is streamed to.
+pub fn open_stream(s: &mut App, canvas: CanvasId) {
+    open(s);
+    if let Some(d) = &mut s.settings.draft {
+        d.broadcast.select_canvas(canvas);
+    }
+    open_at(s, "stream/destinations");
+}
+
+/// An extra canvas's size, frame rate and recording.
+pub fn open_canvas(s: &mut App, canvas: Option<CanvasId>) {
+    open(s);
+    if let Some(d) = &mut s.settings.draft
+        && canvas.is_some()
+    {
+        d.canvas = canvas;
+    }
+    open_at(s, "video/canvases");
+}
+
+/// Whether hotkeys are on screen to be read and set.
+pub fn shows_hotkeys(s: &App) -> bool {
+    let st = &s.settings;
+    s.dialog == "settings"
+        && st.draft.is_some()
+        && (matches!(st.page, Page::Hotkeys | Page::Cover) || !st.query.is_empty())
+}
+
+/// A setting that another one switches off has no row: that one stands for it.
+fn visible_row(d: &Draft, id: &'static str) -> &'static str {
+    let recording = &d.setup.recording;
+    match id {
+        _ if id.starts_with("program/") && !recording.program.enabled => "program",
+        _ if id.starts_with("iso/") && !recording.iso.enabled => "iso",
+        "program/quality" if !output::variable(recording.program.encoder.codec) => {
+            "program/encoder"
+        }
+        "iso/quality" if !output::variable(recording.iso.encoder.codec) => "iso/encoder",
+        "program/depth" if !output::variable(recording.program.encoder.codec) => "program/format",
+        "iso/depth" if !output::variable(recording.iso.encoder.codec) => "iso/format",
+        "recording/quality"
+            if !output::program_quality(recording) && !output::iso_quality(recording) =>
+        {
+            visible_row(d, "program/encoder")
+        }
+        _ if id.starts_with("stream/") => stream::visible_row(d, id),
+        _ if id.starts_with("reconnect/")
+            && !d.setup.stream.as_ref().is_some_and(|x| x.reconnect.enabled) =>
+        {
+            "reconnect"
+        }
+        _ => id,
+    }
+}
+
+pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    const WAKE: WakeKey = WakeKey::new(u64::from_be_bytes(*b"isomark1"));
+    let page = s.settings.page.name();
+    let open = s.dialog == "settings";
+    let Some(d) = s.settings.draft.as_mut().filter(|_| open) else {
+        return false;
+    };
+    let Some(mark) = &mut d.mark else {
+        return false;
+    };
+    let Some(until) = mark.until else {
+        let row = format!("settings/row/{}", mark.id);
+        tx.scroll_center_in_instant(format!("settings/page/{page}"), row.clone());
+        tx.focus(row, tx.focus_visible());
+        let until = now + MARKED_SECONDS;
+        mark.until = Some(until);
+        tx.wake_at_key(WAKE, until);
+        return true;
+    };
+    if now >= until {
+        d.mark = None;
+        tx.animated();
+        tx.color_motion(Spring::new(0.4, 0.0));
+        return true;
+    }
+    tx.wake_at_key(WAKE, until);
+    false
+}
+
+/// ⌘F goes to the search.
+pub fn key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
+    let open = s.dialog == "settings" && s.settings.draft.is_some() && s.confirmation.is_none();
+    let find = open && (e.is_command('f') || crate::palette::is_shortcut(e));
+    if find {
+        tx.focus("settings/search", true);
+    }
+    find
 }
 
 fn library(s: &App) -> Option<(&str, &str)> {
@@ -172,19 +331,36 @@ fn leave(s: &mut App, link: Link) {
 }
 
 fn page(s: &mut App, page: Page) {
-    if s.settings.applying || s.settings.page == page {
+    let st = &mut s.settings;
+    if st.applying || (st.page == page && st.query.is_empty()) {
         return;
     }
-    s.settings.leaving = None;
-    s.settings.page = page;
+    st.leaving = None;
+    st.query.clear();
+    st.page = page;
+    if let Some(d) = &mut st.draft {
+        d.mark = None;
+    }
     if page == Page::Audio {
         s.load_devices();
     }
-    if page == Page::General && s.settings.permissions.is_none() {
-        permissions(s, Method::Permissions);
+    if page == Page::General {
+        general::check(s);
     }
 }
 
+fn search(s: &mut App, text: String) {
+    let starts = s.settings.query.is_empty();
+    s.settings.query = text;
+    s.settings.leaving = None;
+    if starts && !s.settings.query.is_empty() {
+        // The rows of these pages say what the engine told them.
+        if s.session.devices.is_none() {
+            s.load_devices();
+        }
+        general::check(s);
+    }
+}
 fn apply(s: &mut App, close: bool) {
     let Some(d) = s.settings.draft.as_ref() else {
         return cancel(s);
@@ -193,12 +369,12 @@ fn apply(s: &mut App, close: bool) {
         return;
     }
     if d.broadcast.has_input() {
-        page(s, Page::Stream);
+        open_page(s, Page::Stream, Some("stream/key"));
         s.settings.error = "Save the stream key or clear the key field first.".into();
         return;
     }
-    if let Some(invalid_page) = d.invalid.values().next().map(|v| v.2) {
-        page(s, invalid_page);
+    if let Some(id) = d.invalid.values().next().map(|invalid| invalid.id) {
+        open_at(s, id);
         return;
     }
     if !d.dirty() {
@@ -274,6 +450,44 @@ fn apply(s: &mut App, close: bool) {
     });
 }
 
+fn groups(s: &App, d: &Draft, page: Page) -> Vec<Group> {
+    match page {
+        Page::Output => output::groups(s, d),
+        Page::Video => video::groups(s, d),
+        Page::Audio => audio::groups(s, d),
+        Page::Stream => stream::groups(s, d),
+        Page::Cover => cover::groups(s, d),
+        Page::General => general::groups(s, d),
+        Page::Hotkeys => hotkeys::groups(s),
+        Page::Advanced => advanced::groups(s, d),
+    }
+}
+
+fn content(s: &App, d: &Draft) -> El {
+    let (key, content) = if let Some(query) = search::Query::new(&s.settings.query) {
+        // A new list for every word typed starts at its top, at once.
+        let key = format!("settings/found/{}", s.settings.query);
+        (key, search::view(s, d, &query))
+    } else {
+        let page = s.settings.page;
+        let marked = d.mark.as_ref().map(|mark| mark.id);
+        (
+            format!("settings/page/{}", page.name()),
+            rows::stack(groups(s, d, page), marked, |_, group| {
+                kit::title(&group.title)
+            }),
+        )
+    };
+    col()
+        .key(key)
+        .h(0.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(12.0)
+        .child(content.px(24.0).pt(12.0).pb(20.0))
+}
+
 pub fn dialog(s: &App) -> Option<El> {
     if s.dialog != "settings" {
         return None;
@@ -283,18 +497,10 @@ pub fn dialog(s: &App) -> Option<El> {
     let mut main = col().w(0.0).grow(1.0).min_w(0.0).min_h(0.0);
     let mut footer = row().w_full().center_y().justify_end().gap(8.0);
     if let Some(d) = &st.draft {
-        let body = match st.page {
-            Page::Output => output::view(d),
-            Page::Video => video::view(s, d),
-            Page::Audio => audio(s, d),
-            Page::Stream => stream::view(s, d),
-            Page::Cover => cover::view(s, d),
-            Page::General => general(s, d),
-            Page::Advanced => advanced(s, d),
-        };
-        if let Some((key, (_, message, invalid_page))) = d.invalid.first_key_value() {
+        if let Some((key, invalid)) = d.invalid.first_key_value() {
             let key = key.clone();
-            let label = format!("{}: {message}", invalid_page.name());
+            let page = entries::page_of(invalid.id).name();
+            let label = format!("{page}: {}", invalid.message);
             main = main.child(
                 row()
                     .px(24.0)
@@ -329,16 +535,7 @@ pub fn dialog(s: &App) -> Option<El> {
                     ),
             );
         }
-        main = main.child(
-            col()
-                .key(format!("settings/page/{}", st.page.name()))
-                .h(0.0)
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .scroll_edge_fade(12.0)
-                .child(body.px(24.0).pt(12.0).pb(20.0).gap(10.0).min_w(0.0)),
-        );
+        main = main.child(content(s, d));
         if let Some(link) = st.leaving {
             footer = footer
                 .child(kit::label(format!("Discard changes and open {}?", link.name)).grow(1.0))
@@ -407,10 +604,34 @@ pub fn dialog(s: &App) -> Option<El> {
     )
 }
 
+fn search_field(st: &State) -> El {
+    let field = kit::field("settings/search", &st.query, "Search", search)
+        .label("Search settings")
+        .pl(30.0)
+        .on_input_key(|s: &mut App, e, tx| match e.key {
+            Key::Escape if !s.settings.query.is_empty() => {
+                search(s, String::new());
+                true
+            }
+            Key::Enter | Key::Down if !s.settings.query.is_empty() => {
+                tx.focus(format!("settings/found/{}", s.settings.query), true);
+                true
+            }
+            _ => false,
+        });
+    let glyph = kit::glyph("search", kit::dim()).absolute(9.0, 6.0).inert();
+    let clear = (!st.query.is_empty()).then(|| {
+        kit::icon("settings/search/clear", "x", "Clear search", |s| {
+            search(s, String::new())
+        })
+        .pin(None, Some(2.0), Some(2.0), None)
+    });
+    row().child(field).child(glyph).children(clear)
+}
+
 fn rail(st: &State) -> El {
-    let heading = |title| row().h(26.0).px(10.0).center_y().child(kit::muted(title));
     let tab = |p: Page| {
-        let active = p == st.page;
+        let active = p == st.page && st.query.is_empty();
         row()
             .key(format!("settings/tab/{}", p.name()))
             .h(30.0)
@@ -437,8 +658,8 @@ fn rail(st: &State) -> El {
             .on_press(move |s: &mut App| page(s, p))
             .child(kit::label(p.name()).color(if active { kit::accent() } else { kit::ink() }))
     };
-    let link = |name: &'static str, open: fn(&mut App)| {
-        let link = Link { name, open };
+    let link = |link: Link| {
+        let name = link.name;
         kit::quiet(
             format!("settings/open/{name}"),
             format!("{name}…"),
@@ -448,24 +669,15 @@ fn rail(st: &State) -> El {
         .justify_start()
         .px(10.0)
     };
-    let mut list = col().gap(2.0).px(8.0).py(10.0);
+    let part = || col().gap(2.0);
+    let mut list = col().gap(12.0).px(8.0).py(10.0);
     if st.draft.is_some() {
-        list = list
-            .child(heading("Recording"))
-            .child(tab(Page::Output))
-            .child(tab(Page::Video))
-            .child(tab(Page::Audio))
-            .child(heading("Broadcast"))
-            .child(tab(Page::Stream))
-            .child(tab(Page::Cover))
-            .child(heading("System"))
-            .child(tab(Page::General))
-            .child(link("Hotkeys", crate::hotkeys::open))
-            .child(tab(Page::Advanced));
+        list.push_child(search_field(st));
+        for pages in PAGES {
+            list.push_child(part().children(pages.iter().map(|&p| tab(p))));
+        }
     }
-    list = list
-        .child(link("Remote", crate::remote::open))
-        .child(link("Diagnostics", crate::diagnostics::open));
+    list.push_child(part().child(link(REMOTE)).child(link(DIAGNOSTICS)));
     col()
         .key("settings/rail")
         .w(200.0)
@@ -475,55 +687,6 @@ fn rail(st: &State) -> El {
         .role("navigation")
         .label("Settings pages")
         .child(list)
-}
-
-// Console inspector rows: compact bands one pixel apart, with the controls
-// on the right and the group title above, as in the desktop sheets.
-fn group(title: &str, rows: impl IntoIterator<Item = El>) -> El {
-    group_with(title, None, rows)
-}
-
-fn group_with(title: &str, action: Option<El>, rows: impl IntoIterator<Item = El>) -> El {
-    col()
-        .min_w(0.0)
-        .child(
-            row()
-                .min_h(32.0)
-                .center_y()
-                .justify_between()
-                .child(kit::title(title))
-                .children(action),
-        )
-        .child(col().min_w(0.0).gap(1.0).clip_rounded(6.0).children(rows))
-}
-
-fn band() -> El {
-    row()
-        .min_h(32.0)
-        .min_w(0.0)
-        .px(10.0)
-        .py(3.0)
-        .center_y()
-        .gap(8.0)
-        .fill(kit::control())
-}
-
-fn setting(label: &str, control: El) -> El {
-    band()
-        .child(kit::muted(label).w(146.0).wrap_anywhere())
-        .child(
-            row()
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .justify_end()
-                .center_y()
-                .child(control),
-        )
-}
-
-fn hint(text: impl Into<String>) -> El {
-    kit::muted(text).wrap_anywhere().pt(6.0)
 }
 
 fn edit(s: &mut App, f: impl FnOnce(&mut Draft)) {
@@ -546,692 +709,4 @@ fn change(s: &mut App, f: impl FnOnce(&mut Draft)) {
             f(d);
         }
     });
-}
-
-fn toggle(
-    key: &str,
-    label: impl Into<String>,
-    on: bool,
-    set: impl Fn(&mut Draft, bool) + 'static,
-) -> El {
-    band().child(
-        kit::toggle(format!("settings/{key}"), label, on, move |s| {
-            change(s, |d| set(d, !on))
-        })
-        .min_w(0.0)
-        .shrink(),
-    )
-}
-
-fn choice(
-    key: impl Into<String>,
-    name: impl Into<String>,
-    selected: bool,
-    action: impl Fn(&mut App) + 'static,
-) -> El {
-    let key: String = key.into();
-    let name = name.into();
-    row()
-        .key(key)
-        .min_h(25.0)
-        .max_w_frac(1.0)
-        .px(8.0)
-        .center_y()
-        .radius(5.0)
-        .fill(if selected {
-            kit::selected()
-        } else {
-            kit::inset()
-        })
-        .hover_fill(if selected {
-            kit::selected()
-        } else {
-            kit::hover()
-        })
-        .role("button")
-        .label(name.clone())
-        .checked(selected)
-        .focusable(true)
-        .tab_always(true)
-        .press_on_return()
-        .focus_ring(1.0, -1.0, kit::accent())
-        .on_press(action)
-        .child(
-            kit::label(name)
-                .color(if selected { kit::accent() } else { kit::ink() })
-                .truncate(),
-        )
-}
-
-fn choices<T: Copy + PartialEq + 'static, L: Into<String>>(
-    key: &str,
-    selected: Option<T>,
-    options: impl IntoIterator<Item = (T, L)>,
-    set: impl Fn(&mut Draft, T) + 'static,
-) -> El {
-    let set = Rc::new(set);
-    row()
-        .min_w(0.0)
-        .shrink()
-        .flex_wrap()
-        .justify_end()
-        .gap(3.0)
-        .children(options.into_iter().enumerate().map(|(i, (value, name))| {
-            let set = set.clone();
-            choice(
-                format!("settings/{key}/{i}"),
-                name,
-                Some(value) == selected,
-                move |s| change(s, |d| set(d, value)),
-            )
-        }))
-}
-
-fn number<T>(
-    d: &Draft,
-    key: &str,
-    label: &str,
-    value: T,
-    bounds: RangeInclusive<T>,
-    set: impl Fn(&mut Draft, T) + 'static,
-) -> El
-where
-    T: FromStr + PartialOrd + std::fmt::Display + 'static,
-{
-    let key = key.to_string();
-    let raw = d
-        .invalid
-        .get(&key)
-        .map_or_else(|| value.to_string(), |(raw, _, _)| raw.clone());
-    let message = format!(
-        "{label}: enter a number from {} to {}.",
-        bounds.start(),
-        bounds.end()
-    );
-    let bad = d.invalid.contains_key(&key);
-    let input = kit::field(format!("settings/{key}"), &raw, label, move |s, text| {
-        let page = s.settings.page;
-        edit(s, |d| {
-            if let Ok(n) = text.trim().parse::<T>()
-                && bounds.contains(&n)
-                && !text.ends_with('.')
-            {
-                d.invalid.remove(&key);
-                set(d, n);
-            } else {
-                d.invalid.insert(key.clone(), (text, message.clone(), page));
-            }
-        })
-    })
-    .label(label);
-    let input = if bad {
-        input.border(1.0, kit::danger_color())
-    } else {
-        input
-    };
-    row().w(88.0).child(input)
-}
-
-fn units(input: El, unit: &str) -> El {
-    row()
-        .center_y()
-        .gap(6.0)
-        .child(input)
-        .child(kit::muted(unit))
-}
-
-fn size(width: El, height: El) -> El {
-    row()
-        .center_y()
-        .gap(6.0)
-        .child(width)
-        .child(kit::muted("×"))
-        .child(height)
-        .child(kit::muted("px"))
-}
-
-fn general(s: &App, d: &Draft) -> El {
-    let mut setup = vec![setting(
-        "Name",
-        kit::field("settings/name", &d.setup.name, "Setup name", |s, text| {
-            edit(s, |d| d.setup.name = text)
-        })
-        .label("Setup name"),
-    )];
-    let status = s.session.status.as_ref();
-    if let Some(file) = status.and_then(|x| x.setup_file.as_ref()) {
-        setup.push(setting(
-            "Kept in",
-            kit::mono(file.path.display().to_string()).truncate_middle(),
-        ));
-    }
-    setup.push(setting(
-        "Configuration",
-        kit::button("settings/wizard", "Setup Wizard…", |s| {
-            leave(
-                s,
-                Link {
-                    name: "Setup Wizard",
-                    open: crate::wizard::open,
-                },
-            )
-        }),
-    ));
-    let mut page = col().child(group("Setup", setup)).child(group(
-        "Preview",
-        vec![
-            toggle(
-                "snapping",
-                "Snap sources to edges and center",
-                d.preview.snapping,
-                |d, on| d.preview.snapping = on,
-            ),
-            setting(
-                "Snap distance (pt)",
-                number(
-                    d,
-                    "snap-distance",
-                    "Snap distance",
-                    d.preview.distance,
-                    1..=40,
-                    |d, n| d.preview.distance = n,
-                )
-                .w(70.),
-            ),
-            setting(
-                "Frame rate",
-                choices(
-                    "preview-rate",
-                    Some(d.preview.limit_fps),
-                    [(false, "Match canvas"), (true, "Up to 30 fps")],
-                    |d, limit| d.preview.limit_fps = limit,
-                ),
-            ),
-        ],
-    ));
-    if crate::update::available() {
-        let mut rows = vec![setting(
-            "Isocast",
-            kit::button("settings/check-updates", "Check for Updates…", |_| {
-                crate::update::check_now()
-            }),
-        )];
-        if crate::update::automatic_available() {
-            rows.push(toggle(
-                "auto-updates",
-                "Check for updates automatically",
-                d.updates,
-                |d, on| d.updates = on,
-            ));
-        }
-        page = page.child(group("Updates", rows));
-    }
-    if engine::os() == EngineOs::Macos {
-        let profile = status.and_then(|x| x.machine_profile.as_ref());
-        let running = profile.is_some_and(|x| x.running);
-        let mut rows = vec![
-            band().child(
-                kit::muted(profile.map_or("Not calibrated", |p| p.summary.as_str()))
-                    .wrap_anywhere()
-                    .shrink()
-                    .grow(1.0),
-            ),
-        ];
-        if engine::is_local() {
-            rows.push(setting(
-                "Silent self-test",
-                kit::button(
-                    "settings/calibrate",
-                    if running {
-                        "Cancel Calibration"
-                    } else {
-                        "Calibrate"
-                    },
-                    move |s| {
-                        s.send(if running {
-                            Method::MachineCancel
-                        } else {
-                            Method::MachineCalibrate
-                        });
-                    },
-                ),
-            ));
-        }
-        page = page.child(group("Machine Profile", rows));
-    }
-    let mut rows = vec![];
-    if let Some(report) = &s.settings.permissions {
-        for detail in &report.details {
-            let kind = detail.permission;
-            let label = match kind {
-                PermissionKind::ScreenRecording => "Screen recording",
-                PermissionKind::SystemAudio => "System audio",
-                PermissionKind::Camera => "Camera",
-                PermissionKind::Microphone => "Microphone",
-            };
-            let mut right = row()
-                .center_y()
-                .gap(8.0)
-                .child(kit::label(detail.state.label()));
-            if engine::is_local() && !s.settings.checking {
-                let key = format!("settings/access/{}", kind.label());
-                right = match detail.action {
-                    PermissionAction::Request => {
-                        right.child(kit::button(key, "Request…", move |s| {
-                            permissions(
-                                s,
-                                Method::RequestPermissions(Some(RequestPermissionsParams {
-                                    permission: Some(kind),
-                                })),
-                            )
-                        }))
-                    }
-                    PermissionAction::OpenSettings if engine::os() != EngineOs::Linux => right
-                        .child(kit::button(key, "Open Settings…", move |s| {
-                            s.send(Method::OpenPermissionSettings { permission: kind })
-                        })),
-                    _ => right,
-                };
-            }
-            rows.push(setting(label, right));
-            if let Some(step) = &detail.next_step {
-                rows.push(
-                    band().child(kit::muted(step.as_str()).wrap_anywhere().shrink().grow(1.0)),
-                );
-            }
-        }
-    }
-    let action = if s.settings.checking {
-        kit::muted("Checking…")
-    } else {
-        kit::quiet("settings/access/check", "Check Access", |s| {
-            permissions(s, Method::Permissions)
-        })
-    };
-    page.child(group_with("Permissions", Some(action), rows))
-}
-
-fn permissions(s: &mut App, method: Method) {
-    if s.settings.checking {
-        return;
-    }
-    s.settings.checking = true;
-    s.settings.error.clear();
-    let generation = s.settings.generation;
-    s.call(method, move |s, result| {
-        if !current(s, generation) {
-            return;
-        }
-        s.settings.checking = false;
-        match result {
-            Ok(v) => match serde_json::from_value(v) {
-                Ok(report) => s.settings.permissions = Some(report),
-                Err(_) => {
-                    s.settings.error = "Couldn’t read the engine’s permissions report.".into()
-                }
-            },
-            Err(err) => s.settings.error = err.message,
-        }
-    });
-}
-
-fn audio(s: &App, d: &Draft) -> El {
-    let devices = s.session.devices.as_ref();
-    let mut inputs = vec![];
-    for source in &d.setup.sources {
-        if let SourceKind::Microphone(mic) = &source.kind {
-            inputs.push(device(
-                d,
-                Some(&source.id),
-                model::source_name(source),
-                &mic.device,
-                devices
-                    .into_iter()
-                    .flat_map(|v| &v.microphones)
-                    .map(|m| (m.id.as_str(), m.name.as_str(), m.default)),
-            ));
-        }
-    }
-    if inputs.is_empty() {
-        inputs.push(band().child(kit::muted(
-            "Add an Audio Input Capture in Sources to choose a microphone.",
-        )));
-    }
-    let audio = &d.setup.audio;
-    let alerts = audio.alerts;
-    let after = |key: &str, label: &str, seconds: u32, set: fn(&mut AudioAlertsSettings, u32)| {
-        row()
-            .center_y()
-            .gap(6.0)
-            .child(kit::muted("after"))
-            .child(units(
-                number(
-                    d,
-                    key,
-                    label,
-                    seconds,
-                    1..=MAX_ALERT_SECONDS,
-                    move |d, n| set(&mut d.setup.audio.alerts, n),
-                )
-                .w(64.0),
-                "s",
-            ))
-    };
-    let timed = |line: El, seconds: u32, field: El| {
-        if seconds > 0 {
-            line.justify_between().child(field)
-        } else {
-            line
-        }
-    };
-    let warn = group(
-        "Warn Me When",
-        [
-            toggle(
-                "alerts/talking",
-                "I talk into a muted mic",
-                alerts.talking_while_muted,
-                |d, on| d.setup.audio.alerts.talking_while_muted = on,
-            ),
-            timed(
-                toggle(
-                    "alerts/dead",
-                    "A mic has no sound at all",
-                    alerts.dead_mic_seconds > 0,
-                    |d, on| {
-                        d.setup.audio.alerts.dead_mic_seconds =
-                            if on { DEFAULT_DEAD_MIC_SECONDS } else { 0 }
-                    },
-                ),
-                alerts.dead_mic_seconds,
-                after(
-                    "alerts/dead-after",
-                    "Seconds without sound from a mic",
-                    alerts.dead_mic_seconds,
-                    |alerts, n| alerts.dead_mic_seconds = n,
-                ),
-            ),
-            timed(
-                toggle(
-                    "alerts/silent",
-                    "Viewers hear nothing",
-                    alerts.silent_program_seconds > 0,
-                    |d, on| {
-                        d.setup.audio.alerts.silent_program_seconds = if on {
-                            DEFAULT_SILENT_PROGRAM_SECONDS
-                        } else {
-                            0
-                        }
-                    },
-                ),
-                alerts.silent_program_seconds,
-                after(
-                    "alerts/silent-after",
-                    "Seconds of silence",
-                    alerts.silent_program_seconds,
-                    |alerts, n| alerts.silent_program_seconds = n,
-                ),
-            ),
-        ],
-    )
-    .child(hint("Only while you stream or record."));
-    col()
-        .child(group_with(
-            "Audio Devices",
-            Some(kit::quiet("settings/refresh", "Refresh Devices", |s| {
-                s.load_devices()
-            })),
-            inputs,
-        ))
-        .child(
-            group(
-                "Monitoring and Balance",
-                [
-                    device(
-                        d,
-                        None,
-                        "Monitoring device",
-                        &audio.monitoring_device,
-                        devices
-                            .into_iter()
-                            .flat_map(|v| &v.audio_outputs)
-                            .map(|m| (m.id.as_str(), m.name.as_str(), m.default)),
-                    ),
-                    setting(
-                        "Balance law",
-                        choices(
-                            "pan",
-                            Some(audio.pan_law),
-                            [
-                                (PanLaw::Sine, "Sine"),
-                                (PanLaw::Square, "Constant power"),
-                                (PanLaw::Linear, "Linear"),
-                            ],
-                            |d, value| d.setup.audio.pan_law = value,
-                        ),
-                    ),
-                ],
-            )
-            .child(hint(match audio.pan_law {
-                PanLaw::Sine => "At half balance, the quieter side drops by 5.3 dB.",
-                PanLaw::Square => "At half balance, the quieter side drops by 3 dB.",
-                PanLaw::Linear => "At half balance, the quieter side drops by 6 dB.",
-            })),
-        )
-        .child(warn)
-}
-
-fn device<'a>(
-    d: &Draft,
-    source: Option<&str>,
-    label: &str,
-    current: &str,
-    devices: impl Iterator<Item = (&'a str, &'a str, bool)>,
-) -> El {
-    let key = source.map_or_else(|| "monitor".into(), |id| format!("mic/{id}"));
-    let open = d.device_picker.as_deref() == Some(key.as_str());
-    let mut options = vec![("default", "System default".to_owned())];
-    for (id, name, default) in devices {
-        if default {
-            options[0].1 = format!("System default · {name}");
-        }
-        options.push((id, name.to_string()));
-    }
-    let selected = options
-        .iter()
-        .find(|(id, name)| *id == current || name == current);
-    let text = selected.map_or_else(
-        || format!("{current} · unavailable"),
-        |(_, name)| name.clone(),
-    );
-    let id = key.clone();
-    let row = setting(
-        label,
-        choice(
-            format!("settings/{key}"),
-            format!("{text}  ▾"),
-            open,
-            move |s| {
-                edit(s, |d| {
-                    d.device_picker = (!open).then(|| id.clone());
-                })
-            },
-        )
-        .grow(1.0)
-        .shrink()
-        .justify_between()
-        .label(format!("{label}: {text}")),
-    );
-    let mut picker = col().gap(1.0).child(row);
-    if open {
-        for (id, name) in options {
-            let active = id == current || name == current;
-            let key = format!("settings/{key}/{id}");
-            let source = source.map(str::to_owned);
-            let id = id.to_owned();
-            picker = picker.child(
-                choice(key, name, active, move |s| {
-                    change(s, |d| {
-                        if let Some(source) = &source {
-                            if let Some(mic) = d.setup.sources.iter_mut().find(|m| &m.id == source)
-                                && let SourceKind::Microphone(mic) = &mut mic.kind
-                            {
-                                mic.device = id.clone();
-                            }
-                        } else {
-                            d.setup.audio.monitoring_device = id.clone();
-                        }
-                        d.device_picker = None;
-                    })
-                })
-                .h(28.0)
-                .ml(154.0),
-            );
-        }
-    }
-    picker
-}
-
-fn advanced(s: &App, d: &Draft) -> El {
-    let mut reconnect = vec![];
-    if let Some(stream) = &d.setup.stream {
-        let r = &stream.reconnect;
-        reconnect.push(toggle(
-            "reconnect",
-            "Reconnect automatically",
-            r.enabled,
-            |d, on| {
-                if let Some(stream) = &mut d.setup.stream {
-                    stream.reconnect.enabled = on;
-                }
-            },
-        ));
-        if r.enabled {
-            reconnect.push(setting(
-                "Retry delay",
-                units(
-                    number(
-                        d,
-                        "retry-delay",
-                        "Retry delay",
-                        r.delay_seconds.unwrap_or(2),
-                        1..=300,
-                        |d, v| {
-                            if let Some(stream) = &mut d.setup.stream {
-                                stream.reconnect.delay_seconds = Some(v);
-                            }
-                        },
-                    ),
-                    "s",
-                ),
-            ));
-            reconnect.push(setting(
-                "Maximum retries",
-                number(
-                    d,
-                    "retries",
-                    "Maximum retries",
-                    r.max_retries.unwrap_or(25),
-                    0..=1000,
-                    |d, v| {
-                        if let Some(stream) = &mut d.setup.stream {
-                            stream.reconnect.max_retries = Some(v);
-                        }
-                    },
-                ),
-            ));
-        }
-    } else {
-        reconnect.push(band().child(kit::muted("Set up a stream on the main canvas first.")));
-    }
-    let g = &d.setup.governor;
-    let mut quality = vec![toggle(
-        "governor",
-        "Adjust automatically under load",
-        g.enabled,
-        |d, on| d.setup.governor.enabled = on,
-    )];
-    let pin = |name: &str, path: String| {
-        let key = format!("pin/{path}");
-        toggle(&key, name, g.pinned(&path), move |d, on| {
-            let pins = &mut d.setup.governor.pins;
-            pins.retain(|p| p != &path);
-            if on {
-                pins.push(path.clone());
-            }
-        })
-    };
-    if g.enabled {
-        quality.push(pin("Keep preview refresh rate", "preview.fps".into()));
-        if !d.setup.extra_canvas_ids().is_empty() {
-            quality.push(pin("Keep extra canvas frame rates", "vertical.fps".into()));
-        }
-        if d.setup.stream.is_some() {
-            quality.push(pin(
-                "Keep stream bitrate",
-                "stream.video_bitrate_kbps".into(),
-            ));
-        }
-        quality.push(toggle(
-            "thin",
-            "Allow ISO frame thinning",
-            g.allow_iso_thinning,
-            |d, on| d.setup.governor.allow_iso_thinning = on,
-        ));
-        if g.allow_iso_thinning {
-            quality.push(pin("Keep all ISO frame rates", "recording.iso.fps".into()));
-            if d.setup.recording.iso.enabled && !g.pinned("recording.iso.fps") {
-                for id in &d.setup.recording.iso.sources {
-                    if let Some(source) = d.setup.source(id) {
-                        quality.push(pin(
-                            &format!("Keep {} frame rate", model::source_name(source)),
-                            format!("recording.iso.sources.{id}.fps"),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    let mut auto = group("Automatic Quality", quality);
-    if g.enabled {
-        auto = auto.child(hint(
-            "Frame thinning skips frames in the ISO files. Skipped frames can’t be recovered.",
-        ));
-        if let Some(now) = s
-            .session
-            .status
-            .as_ref()
-            .and_then(|x| x.governor.as_ref())
-            .filter(|x| !x.reason.is_empty())
-        {
-            auto = auto.child(hint(format!("Now: {}", now.reason)));
-        }
-    }
-    let mut content = col().child(group("Main Stream", reconnect)).child(auto);
-    if engine::is_local() {
-        let dev = d.setup.developer;
-        let mut rows = vec![toggle(
-            "developer",
-            "Developer mode",
-            dev.enabled,
-            |d, on| d.setup.developer.enabled = on,
-        )];
-        if dev.enabled {
-            let hours = [dev.auto_off_hours, d.base.developer.auto_off_hours]
-                .into_iter()
-                .find(|h| *h > 0)
-                .unwrap_or(isocast_protocol::developer::DEFAULT_AUTO_OFF_HOURS);
-            let unit = if hours == 1 { "hour" } else { "hours" };
-            rows.push(toggle(
-                "auto-off",
-                format!("Turn off after {hours} {unit}"),
-                dev.auto_off_hours > 0,
-                move |d, on| d.setup.developer.auto_off_hours = if on { hours } else { 0 },
-            ));
-        }
-        content = content.child(group("Developer", rows).child(hint(
-            "Logs engine calls, debug messages and frame timing on this computer.",
-        )));
-    }
-    content
 }

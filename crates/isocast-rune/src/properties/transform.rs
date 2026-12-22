@@ -581,11 +581,11 @@ fn appearance(s: &App, mut body: El, d: &SceneItem) -> El {
                 )),
             ))
             .child(line(
-                "Border colour",
+                "Border color",
                 fields::color(
                     s,
                     "border-color",
-                    "Border colour",
+                    "Border color",
                     &b.color.0,
                     false,
                     |s, v| {
@@ -669,11 +669,11 @@ fn appearance(s: &App, mut body: El, d: &SceneItem) -> El {
                 )),
             ))
             .child(line(
-                "Shadow colour",
+                "Shadow color",
                 fields::color(
                     s,
                     "shadow-color",
-                    "Shadow colour",
+                    "Shadow color",
                     &shadow.color.0,
                     false,
                     |s, v| {

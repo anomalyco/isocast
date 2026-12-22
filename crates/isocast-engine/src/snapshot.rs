@@ -13,8 +13,9 @@ use crate::content::{Contents, Sizer};
 use crate::data::DataStore;
 use crate::draw_list::DrawList;
 use crate::filter::{Filters, MaskKey};
-use crate::gpu::{FrameImporter, Gpu};
+use crate::gpu::{FrameImporter, Gpu, GpuFrame};
 use crate::layout::{Layouter, settings_size};
+use crate::look;
 use crate::render::{Affine, Layer, Renderer, read_png};
 use crate::source::{self, Timeline};
 
@@ -98,24 +99,69 @@ impl<P: Platform> Graphics<P> {
         max_width: Option<u32>,
         data: &DataStore,
     ) -> Result<(Vec<u8>, u32, u32)> {
+        let imported = self.import(frames)?;
+        let mut drawing = self.drawing();
+        let (encoder, target) = drawing.scene(setup, scene, &imported, max_width, data)?;
+        let png = read_png(drawing.gpu, encoder, &target)?;
+        Ok((png, target.width(), target.height()))
+    }
+
+    /// What a viewer would trip over in `setup`'s `scene`, drawn from
+    /// `frames` like [`Self::scene_png`]; nothing when it is fine. Without
+    /// `draw`, only what can be told without drawing it.
+    pub fn look(
+        &mut self,
+        setup: &Setup,
+        scene: &Scene,
+        frames: &[(String, P::Frame)],
+        data: &DataStore,
+        draw: bool,
+    ) -> Result<Vec<look::Finding>> {
+        let imported = self.import(frames)?;
+        look::look(&mut self.drawing(), setup, scene, &imported, data, draw)
+    }
+
+    fn import(&mut self, frames: &[(String, P::Frame)]) -> Result<Vec<(String, GpuFrame)>> {
+        frames
+            .iter()
+            .map(|(id, frame)| Ok((id.clone(), self.importer.import(frame)?)))
+            .collect()
+    }
+
+    fn drawing(&mut self) -> Drawing<'_> {
+        Drawing {
+            now: self.clock.now(),
+            gpu: &self.gpu,
+            renderer: &self.renderer,
+            filters: &mut self.filters,
+        }
+    }
+}
+
+/// What draws a scene, whatever the platform.
+pub(crate) struct Drawing<'a> {
+    pub(crate) gpu: &'a Gpu,
+    pub(crate) renderer: &'a Renderer,
+    pub(crate) filters: &'a mut Filters,
+    pub(crate) now: crate::Time,
+}
+
+impl Drawing<'_> {
+    /// `scene` drawn from `imported`, scaled down to at most `max_width`
+    /// pixels wide, ready to be read back.
+    pub(crate) fn scene(
+        &mut self,
+        setup: &Setup,
+        scene: &Scene,
+        imported: &[(String, GpuFrame)],
+        max_width: Option<u32>,
+        data: &DataStore,
+    ) -> Result<(wgpu::CommandEncoder, wgpu::Texture)> {
         let canvas = (setup.canvas.width, setup.canvas.height);
         let (width, height) = fit(canvas.0, canvas.1, max_width);
         let scale = width as f32 / canvas.0 as f32;
-        let mut imported = Vec::with_capacity(frames.len());
-        for (id, frame) in frames {
-            imported.push((id.as_str(), self.importer.import(frame)?));
-        }
         let filters_of = |id: &str| setup.source(id).map_or(&[][..], |s| &s.filters[..]);
-        // Laid out with the pictures' sizes after their filters, as the
-        // program does.
-        let size_of = |id: &str| {
-            imported
-                .iter()
-                .find(|(source, _)| *source == id)
-                .map(|(_, frame)| (frame.width, frame.height))
-                .or_else(|| settings_size(&setup.source(id)?.kind, canvas))
-                .map(|size| crate::filter::output_size(filters_of(id), size))
-        };
+        let size_of = |id: &str| picture_size(setup, imported, id);
         let mut ids = NodeIds::default();
         let mut scenes = setup.scenes.clone();
         let mut contents = Contents::default();
@@ -147,14 +193,14 @@ impl<P: Platform> Graphics<P> {
         // Animations as they are when the scene comes on air (each at the
         // start of its clock).
         let start = crate::Time::from_nanos(0);
-        let mut list = DrawList::new(&self.gpu, &self.renderer, compiled.clone(), start);
+        let mut list = DrawList::new(self.gpu, self.renderer, compiled.clone(), start);
         list.animate(index, start, start, start);
         // Through their filters, what masks others (#115) before what it
         // masks; scenes that mask are drawn from the pictures before them.
         self.filters.use_masks(false);
         self.filters.use_masks(true);
         self.filters.adopt_scenes(&compiled.scenes, None);
-        let ids: Vec<&str> = imported.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<&str> = imported.iter().map(|(id, _)| id.as_str()).collect();
         let masking: Vec<&str> = ids
             .iter()
             .flat_map(|id| setup.masks_of(id))
@@ -163,7 +209,7 @@ impl<P: Platform> Graphics<P> {
                 isocast_protocol::MaskRef::Scene(_) => None,
             })
             .collect();
-        let now = self.clock.now();
+        let now = self.now;
         for id in mask_order(setup, &ids) {
             let Some((_, frame)) = imported.iter().find(|(source, _)| *source == id) else {
                 continue;
@@ -179,19 +225,19 @@ impl<P: Platform> Graphics<P> {
                 let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
                 list.upload(&mut encoder);
                 let canvas = list.encode_canvas(
-                    &self.gpu,
-                    &self.renderer,
+                    self.gpu,
+                    self.renderer,
                     &mut encoder,
                     at,
-                    &mut self.filters,
+                    self.filters,
                     now,
                 );
                 self.gpu.queue.submit([encoder.finish()]);
                 if let Some(canvas) = canvas {
                     let key = MaskKey::Scene(scene.to_string());
                     self.filters.set_mask(
-                        &self.gpu,
-                        &self.renderer,
+                        self.gpu,
+                        self.renderer,
                         key,
                         &canvas,
                         Some((setup.canvas.width, setup.canvas.height)),
@@ -200,8 +246,8 @@ impl<P: Platform> Graphics<P> {
                 }
             }
             let frame = self.filters.apply(
-                &self.gpu,
-                &self.renderer,
+                self.gpu,
+                self.renderer,
                 id,
                 frame.clone(),
                 filters_of(id),
@@ -210,30 +256,45 @@ impl<P: Platform> Graphics<P> {
             if masking.contains(&id) {
                 let key = MaskKey::Source(id.to_string());
                 self.filters
-                    .set_mask(&self.gpu, &self.renderer, key, &frame, None, None);
+                    .set_mask(self.gpu, self.renderer, key, &frame, None, None);
             }
             if let Some(source) = compiled.source_index(id) {
-                let group = self.renderer.frame_group(&self.gpu, &frame);
+                let group = self.renderer.frame_group(self.gpu, &frame);
                 list.set_picture(source, Some((&frame, group)));
             }
         }
         list.animate(index, start, start, start);
-        let target = self.renderer.png_target(&self.gpu, width, height)?;
+        let target = self.renderer.png_target(self.gpu, width, height)?;
         let view = target.create_view(&Default::default());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         list.upload(&mut encoder);
         list.encode(
-            &self.gpu,
-            &self.renderer,
+            self.gpu,
+            self.renderer,
             &mut encoder,
             index,
             &view,
-            &mut self.filters,
+            self.filters,
             now,
         );
-        let png = read_png(&self.gpu, encoder, &target)?;
-        Ok((png, width, height))
+        Ok((encoder, target))
     }
+}
+
+/// The size of source `id`'s picture after its filters: its frame's, or what
+/// its settings say. Layout uses it as the program does.
+pub(crate) fn picture_size(
+    setup: &Setup,
+    imported: &[(String, GpuFrame)],
+    id: &str,
+) -> Option<(u32, u32)> {
+    let source = setup.source(id)?;
+    imported
+        .iter()
+        .find(|(source, _)| source == id)
+        .map(|(_, frame)| (frame.width, frame.height))
+        .or_else(|| settings_size(&source.kind, (setup.canvas.width, setup.canvas.height)))
+        .map(|size| crate::filter::output_size(&source.filters, size))
 }
 
 /// `ids` in an order where what a source's masks show comes before it.
@@ -263,7 +324,7 @@ fn mask_order<'a>(setup: &'a Setup, ids: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// `width`×`height` scaled down to at most `max_width` wide.
-fn fit(width: u32, height: u32, max_width: Option<u32>) -> (u32, u32) {
+pub(crate) fn fit(width: u32, height: u32, max_width: Option<u32>) -> (u32, u32) {
     match max_width {
         Some(max) if max < width => {
             let scaled =
@@ -650,7 +711,6 @@ mod tests {
     use isocast_protocol::{Canvas, Setup, SourceKind};
 
     use super::*;
-    use crate::gpu::{FrameImporter, Gpu, GpuFrame};
     use crate::{
         AudioEncoder, AudioRender, AudioSink, BrowserControl, BrowserPage, CameraRequest,
         CaptureFormat, FileWriter, Finished, FramePool, MediaInfo, MediaPart, MediaReader,

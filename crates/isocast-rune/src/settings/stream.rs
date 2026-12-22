@@ -11,10 +11,8 @@ use isocast_protocol::stream::{
 use isocast_protocol::{CanvasId, Setup};
 use serde_json::json;
 
-use super::{
-    App, Draft, El, band, change, choices, col, current, edit, engine, group, group_with, hint,
-    kit, model, number, row, setting, size, toggle, units,
-};
+use super::rows::{Field, bands, choice, choices, number, setting, size, toggle, units};
+use super::{App, Draft, El, Group, Row, at, band, change, current, edit, engine, kit, model, row};
 
 const SERVICES: [(StreamService, &str); 5] = [
     (StreamService::Twitch, "Twitch"),
@@ -28,7 +26,6 @@ const SERVICES: [(StreamService, &str); 5] = [
 pub(super) struct Editor {
     pub(super) canvas: CanvasId,
     destination: String,
-    adding: bool,
     // Only transient, newly typed input. Never populate this from the setup,
     // the result of a call, or a value returned by status.
     key: String,
@@ -63,7 +60,6 @@ impl Editor {
 
     fn select(&mut self, id: &str) {
         self.destination = id.to_string();
-        self.adding = false;
         self.clear_input();
     }
 
@@ -105,6 +101,30 @@ fn slot(setup: &mut Setup, canvas: CanvasId) -> Option<&mut Option<StreamSetting
         Some(&mut setup.stream)
     } else {
         setup.extra_canvas_mut(canvas).map(|c| &mut c.stream)
+    }
+}
+
+pub(super) fn of(setup: &mut Setup, canvas: CanvasId) -> Option<&mut StreamSettings> {
+    slot(setup, canvas)?.as_mut()
+}
+
+/// Which row to show for `id` while its own isn't there.
+pub(super) fn visible_row(d: &Draft, id: &'static str) -> &'static str {
+    let editor = &d.broadcast;
+    let Some(stream) = d.setup.stream_of(editor.canvas) else {
+        return "stream/destinations";
+    };
+    let main = editor.destination.is_empty() || editor.destination == MAIN_DESTINATION;
+    let server = stream
+        .resolve_canvas(editor.canvas)
+        .iter()
+        .find(|x| x.id == editor.destination || (main && x.id == MAIN_DESTINATION))
+        .is_some_and(|x| server_ok(&x.settings));
+    match id {
+        "stream/own" if main => "stream/destinations",
+        "stream/key" if !server => "stream/server",
+        "stream/canvas" if d.setup.extra_canvas_ids().is_empty() => "stream/destinations",
+        _ => id,
     }
 }
 
@@ -307,244 +327,212 @@ fn key_row(d: &Draft, dest: &Destination, saved: bool) -> El {
     setting("Stream key", controls)
 }
 
-pub(super) fn view(s: &App, d: &Draft) -> El {
-    let editor = &d.broadcast;
-    let canvas = editor.canvas;
-    let mut body = col();
+pub(super) fn groups(s: &App, d: &Draft) -> Vec<Group> {
+    let canvas = d.broadcast.canvas;
+    let mut rows = vec![];
     if !d.setup.extra_canvas_ids().is_empty() {
         let canvases = d
             .setup
             .canvas_ids()
             .into_iter()
             .map(|id| (id, model::canvas_label(&d.setup, id)));
-        body = body.child(group(
-            "Canvas",
-            [setting(
-                "Streams of",
-                choices("stream/canvas", Some(canvas), canvases, |d, v| {
-                    if d.broadcast.canvas != v {
-                        d.broadcast.select_canvas(v);
-                    }
-                }),
-            )],
-        ));
-    }
-    let stream = d.setup.stream_of(canvas);
-    if stream.is_none() || editor.adding {
-        let back = editor.adding.then(|| {
-            kit::quiet("settings/stream/back", "Back", |s| {
-                edit(s, |d| d.broadcast.adding = false)
-            })
+        let canvases = choices("stream/canvas", Some(canvas), canvases, |d, v| {
+            if d.broadcast.canvas != v {
+                d.broadcast.select_canvas(v);
+            }
         });
-        return body.child(
-            group_with(
-                if editor.adding {
-                    "Add Destination"
-                } else {
-                    "Stream"
-                },
-                back,
-                [setting(
-                    "Service",
-                    choices("stream/new", None, SERVICES, add),
-                )],
-            )
-            .child(hint(
-                "Choose a service or enter a custom RTMP or RTMPS server.",
-            )),
-        );
+        rows.push(at("stream/canvas", setting("Canvas", canvases)));
     }
-    let Some(stream) = stream else {
-        return body;
+    let services = || choices("stream/new", None, SERVICES, add);
+    let Some(stream) = d.setup.stream_of(canvas) else {
+        let first = setting("Stream to", services());
+        rows.push(at("stream/destinations", first));
+        return vec![Group::new("Destinations", rows)];
     };
     let statuses = statuses(s, canvas);
     let live = statuses.iter().any(StreamStatus::is_active);
-    if live {
-        body = body.child(hint(
-            "Changes take effect the next time you start streaming.",
-        ));
-    }
     let destinations = stream.resolve_canvas(canvas);
-    let mut rows = vec![];
     for dest in &destinations {
-        let id = dest.id.clone();
-        let selected =
-            editor.destination == id || (editor.destination.is_empty() && id == MAIN_DESTINATION);
-        let status = statuses.iter().find(|x| x.id == id);
-        let saved = editor.saved(dest, status);
-        let state = match status.map(|x| x.state) {
-            Some(StreamState::Live) => "Live",
-            Some(StreamState::Connecting) => "Connecting",
-            Some(StreamState::Reconnecting) => "Reconnecting",
-            Some(StreamState::Failed) => "Failed",
-            _ if saved => "Key saved",
-            _ => "No key",
-        };
-        let service = dest.settings.service;
-        let label = SERVICES
-            .iter()
-            .find(|(v, _)| *v == service)
-            .map_or(service.id(), |(_, label)| *label);
-        let name = if id == MAIN_DESTINATION {
-            format!("{label} · Main")
-        } else {
-            format!("{label} · {id}")
-        };
-        let mut line = band()
-            .child(
-                super::choice(
-                    format!("settings/stream/destination/{id}"),
-                    &name,
-                    selected,
-                    move |s| {
-                        if !selected {
-                            change(s, |d| d.broadcast.select(&id));
-                        }
-                    },
-                )
-                .grow(1.0)
-                .shrink(),
-            )
-            .child(
-                kit::muted(state).color(if status.is_some_and(StreamStatus::is_active) {
-                    kit::onair()
-                } else {
-                    kit::dim()
-                }),
-            );
-        let id = dest.id.clone();
-        let on = dest.enabled;
-        line = line.child(
-            kit::toggle(
-                format!("settings/stream/enable/{id}"),
-                "Enabled",
-                on,
-                move |s| {
-                    change(s, |d| {
-                        if let Some(stream) = stream_mut(d) {
-                            if id == MAIN_DESTINATION {
-                                stream.enabled = !on;
-                            } else if let Some(extra) =
-                                stream.destinations.iter_mut().find(|x| x.id == id)
-                            {
-                                extra.enabled = !on;
-                            }
-                        }
-                    })
-                },
-            )
-            .label(format!("Stream to {name}")),
-        );
-        rows.push(line);
-        if !selected {
-            continue;
-        }
-        rows.push(setting(
-            "Service",
-            choices("stream/service", Some(service), SERVICES, set_service),
-        ));
-        let server = dest.settings.server.as_deref().unwrap_or_default();
-        let placeholder = service.default_server().unwrap_or("rtmps://host/app");
-        let on_server = |s: &mut App, text: String| {
-            edit(s, |d| {
-                let next = text.trim();
-                if let Some((_, server)) = selected_fields(d) {
-                    *server = (!next.is_empty()).then(|| next.to_owned());
-                    d.broadcast.clear_input();
+        rows.extend(destination(d, stream, dest, statuses));
+    }
+    if destinations.len() < MAX_DESTINATIONS {
+        let more = setting("Add a destination", services());
+        rows.push(at("stream/destinations", more).lead());
+    }
+    let mut places = Group::new("Destinations", rows).hint(format!(
+        "Stream keys are saved in the {} at once.",
+        engine::words().credential_store
+    ));
+    if live {
+        places = places.hint("Other changes take effect the next time you start streaming.");
+    }
+    let mut groups = vec![places, output(d, stream)];
+    if !live {
+        let remove = kit::quiet("settings/stream/off", "Remove Stream Setup", |s| {
+            change(s, |d| {
+                if let Some(slot) = slot(&mut d.setup, d.broadcast.canvas) {
+                    *slot = None;
+                }
+                d.broadcast.select(MAIN_DESTINATION);
+            })
+        });
+        let remove = band().justify_end().child(remove);
+        groups[1].push(at("stream/remove", remove));
+    }
+    groups
+}
+
+fn destination(
+    d: &Draft,
+    stream: &StreamSettings,
+    dest: &Destination,
+    statuses: &[StreamStatus],
+) -> Vec<Row> {
+    let editor = &d.broadcast;
+    let id = dest.id.clone();
+    let selected =
+        editor.destination == id || (editor.destination.is_empty() && id == MAIN_DESTINATION);
+    let status = statuses.iter().find(|x| x.id == id);
+    let saved = editor.saved(dest, status);
+    let state = match status.map(|x| x.state) {
+        Some(StreamState::Live) => "Live",
+        Some(StreamState::Connecting) => "Connecting",
+        Some(StreamState::Reconnecting) => "Reconnecting",
+        Some(StreamState::Failed) => "Failed",
+        _ if saved => "Key saved",
+        _ => "No key",
+    };
+    let service = dest.settings.service;
+    let label = SERVICES
+        .iter()
+        .find(|(v, _)| *v == service)
+        .map_or(service.id(), |(_, label)| *label);
+    let name = if id == MAIN_DESTINATION {
+        format!("{label} · Main")
+    } else if id == service.id() {
+        label.to_owned()
+    } else {
+        format!("{label} · {id}")
+    };
+    let select = choice(
+        format!("settings/stream/destination/{id}"),
+        &name,
+        selected,
+        move |s| {
+            if !selected {
+                change(s, |d| d.broadcast.select(&id));
+            }
+        },
+    )
+    .grow(1.0)
+    .shrink();
+    let state = kit::muted(state).color(if status.is_some_and(StreamStatus::is_active) {
+        kit::onair()
+    } else {
+        kit::dim()
+    });
+    let id = dest.id.clone();
+    let on = dest.enabled;
+    let enable = kit::toggle(
+        format!("settings/stream/enable/{id}"),
+        "Enabled",
+        on,
+        move |s| {
+            change(s, |d| {
+                if let Some(stream) = stream_mut(d) {
+                    if id == MAIN_DESTINATION {
+                        stream.enabled = !on;
+                    } else if let Some(extra) = stream.destinations.iter_mut().find(|x| x.id == id)
+                    {
+                        extra.enabled = !on;
+                    }
                 }
             })
-        };
-        let field = if dest.settings.pasted_key().is_some() {
-            kit::password("settings/stream/server", server, placeholder, on_server)
-        } else {
-            kit::field("settings/stream/server", server, placeholder, on_server)
-        };
-        rows.push(setting("Server", field.label("Ingest server without key")));
-        if server_ok(&dest.settings) {
-            rows.push(key_row(d, dest, saved));
-            if let Some(problem) = status
-                .filter(|x| {
-                    canvas_key_account(canvas, &x.id, x.service, Some(&x.server))
-                        == dest.key_account
-                })
-                .and_then(|x| x.key_problem.as_deref())
-                && !editor.saved.contains_key(&dest.key_account)
-            {
-                rows.push(
-                    band().child(
-                        kit::label(problem)
-                            .color(kit::danger_color())
-                            .wrap()
-                            .shrink()
-                            .grow(1.0),
-                    ),
-                );
+        },
+    )
+    .label(format!("Stream to {name}"));
+    let line = band().child(select).child(state).child(enable);
+    let mut rows = vec![at("stream/destinations", line).named(name).lead()];
+    if !selected {
+        return rows;
+    }
+    let services = choices("stream/service", Some(service), SERVICES, set_service);
+    rows.push(at("stream/service", setting("Service", services)));
+    let server = dest.settings.server.as_deref().unwrap_or_default();
+    let placeholder = service.default_server().unwrap_or("rtmps://host/app");
+    let on_server = |s: &mut App, text: String| {
+        edit(s, |d| {
+            let next = text.trim();
+            if let Some((_, server)) = selected_fields(d) {
+                *server = (!next.is_empty()).then(|| next.to_owned());
+                d.broadcast.clear_input();
             }
-        } else {
-            let why = if service.requires_tls() {
-                "Enter an RTMPS server without the stream key."
-            } else {
-                "Enter an RTMP or RTMPS server without the stream key."
-            };
-            rows.push(
+        })
+    };
+    let field = if dest.settings.pasted_key().is_some() {
+        kit::password("settings/stream/server", server, placeholder, on_server)
+    } else {
+        kit::field("settings/stream/server", server, placeholder, on_server)
+    };
+    let server = setting("Server", field.label("Ingest server without key"));
+    if server_ok(&dest.settings) {
+        rows.push(at("stream/server", server));
+        let mut key = vec![key_row(d, dest, saved)];
+        if let Some(problem) = status
+            .filter(|x| {
+                canvas_key_account(editor.canvas, &x.id, x.service, Some(&x.server))
+                    == dest.key_account
+            })
+            .and_then(|x| x.key_problem.as_deref())
+            && !editor.saved.contains_key(&dest.key_account)
+        {
+            key.push(
                 band().child(
-                    kit::label(why)
-                        .color(kit::accent())
+                    kit::label(problem)
+                        .color(kit::danger_color())
                         .wrap()
                         .shrink()
                         .grow(1.0),
                 ),
             );
         }
-        if let Some(extra) = stream.destinations.iter().find(|x| x.id == dest.id) {
-            rows.extend(overrides(d, extra));
-            if !status.is_some_and(StreamStatus::is_active) {
-                let id = dest.id.clone();
-                rows.push(band().justify_end().child(kit::quiet(
-                    "settings/stream/remove",
-                    "Remove Destination",
-                    move |s| {
-                        change(s, |d| {
-                            if let Some(stream) = stream_mut(d) {
-                                stream.destinations.retain(|x| x.id != id);
-                                d.broadcast.select(MAIN_DESTINATION);
-                            }
-                        })
-                    },
-                )));
-            }
+        rows.push(at("stream/key", bands(key)));
+    } else {
+        let why = if service.requires_tls() {
+            "Enter an RTMPS server without the stream key."
+        } else {
+            "Enter an RTMP or RTMPS server without the stream key."
+        };
+        let why = band().child(
+            kit::label(why)
+                .color(kit::accent())
+                .wrap()
+                .shrink()
+                .grow(1.0),
+        );
+        rows.push(at("stream/server", bands([server, why])));
+    }
+    if let Some(extra) = stream.destinations.iter().find(|x| x.id == dest.id) {
+        let mut own = overrides(d, extra);
+        if !status.is_some_and(StreamStatus::is_active) {
+            let id = dest.id.clone();
+            own.push(band().justify_end().child(kit::quiet(
+                "settings/stream/remove",
+                "Remove Destination",
+                move |s| {
+                    change(s, |d| {
+                        if let Some(stream) = stream_mut(d) {
+                            stream.destinations.retain(|x| x.id != id);
+                            d.broadcast.select(MAIN_DESTINATION);
+                        }
+                    })
+                },
+            )));
         }
+        rows.push(at("stream/own", bands(own)));
     }
-    let add = (destinations.len() < MAX_DESTINATIONS).then(|| {
-        kit::quiet("settings/stream/add", "Add Destination…", |s| {
-            change(s, |d| {
-                d.broadcast.adding = true;
-                d.broadcast.clear_input();
-            })
-        })
-    });
-    body = body.child(group_with("Destinations", add, rows).child(hint(format!(
-        "Save Key and Remove update the engine’s {} immediately.",
-        engine::words().credential_store
-    ))));
-    body = body.child(output(d, stream));
-    if !live {
-        body = body.child(row().justify_end().child(kit::quiet(
-            "settings/stream/off",
-            "Turn Off Streaming",
-            |s| {
-                change(s, |d| {
-                    if let Some(slot) = slot(&mut d.setup, d.broadcast.canvas) {
-                        *slot = None;
-                    }
-                    d.broadcast.select(MAIN_DESTINATION);
-                })
-            },
-        )));
-    }
-    body
+    rows
 }
-
 fn overrides(d: &Draft, extra: &StreamDestination) -> Vec<El> {
     let mut rows = vec![toggle(
         "stream/own-bitrate",
@@ -566,8 +554,7 @@ fn overrides(d: &Draft, extra: &StreamDestination) -> Vec<El> {
             units(
                 number(
                     d,
-                    "stream/own-rate",
-                    "Destination bitrate",
+                    Field("stream/own", "stream/own-rate", "Destination bitrate"),
                     kbps,
                     200..=50_000,
                     |d, v| {
@@ -584,85 +571,75 @@ fn overrides(d: &Draft, extra: &StreamDestination) -> Vec<El> {
     rows
 }
 
-fn output(d: &Draft, stream: &StreamSettings) -> El {
-    let mut rows = vec![
-        setting(
-            "Video bitrate",
-            units(
-                number(
-                    d,
-                    "stream/kbps",
-                    "Video bitrate",
-                    stream.video_bitrate_kbps,
-                    200..=50_000,
-                    |d, v| {
-                        if let Some(stream) = stream_mut(d) {
-                            stream.video_bitrate_kbps = v;
-                        }
-                    },
-                ),
-                "kb/s",
+fn output(d: &Draft, stream: &StreamSettings) -> Group {
+    let bitrate = number(
+        d,
+        Field("stream/bitrate", "stream/kbps", "Video bitrate"),
+        stream.video_bitrate_kbps,
+        200..=50_000,
+        |d, v| {
+            if let Some(stream) = stream_mut(d) {
+                stream.video_bitrate_kbps = v;
+            }
+        },
+    );
+    let control = choices(
+        "stream/control",
+        Some(stream.rate_control()),
+        [
+            (RateControl::Constant, "Constant (CBR)"),
+            (RateControl::Average, "Average"),
+        ],
+        |d, v| {
+            if let Some(stream) = stream_mut(d) {
+                stream.rate_control = Some(v);
+            }
+        },
+    );
+    let audio = choices(
+        "stream/audio",
+        Some(stream.audio_bitrate_kbps),
+        AUDIO_BITRATES.map(|v| (v, v.to_string())),
+        |d, v| {
+            if let Some(stream) = stream_mut(d) {
+                stream.audio_bitrate_kbps = v;
+            }
+        },
+    );
+    let keyframe = number(
+        d,
+        Field("stream/keyframe", "stream/keyframe", "Keyframe interval"),
+        stream.keyframe_interval_seconds,
+        1..=10,
+        |d, v| {
+            if let Some(stream) = stream_mut(d) {
+                stream.keyframe_interval_seconds = v;
+            }
+        },
+    );
+    let size = resolution(d, false, stream.width, stream.height);
+    let group = Group::new(
+        "Output",
+        [
+            at(
+                "stream/bitrate",
+                setting("Video bitrate", units(bitrate, "kb/s")),
             ),
-        ),
-        setting(
-            "Rate control",
-            choices(
-                "stream/control",
-                Some(stream.rate_control()),
-                [
-                    (RateControl::Constant, "Constant (CBR)"),
-                    (RateControl::Average, "Average"),
-                ],
-                |d, v| {
-                    if let Some(stream) = stream_mut(d) {
-                        stream.rate_control = Some(v);
-                    }
-                },
+            at("stream/rate-control", setting("Rate control", control)),
+            at("stream/audio", setting("Audio bitrate (kb/s)", audio)),
+            at(
+                "stream/keyframe",
+                setting("Keyframe interval", units(keyframe, "s")),
             ),
-        ),
-        setting(
-            "Audio bitrate (kb/s)",
-            choices(
-                "stream/audio",
-                Some(stream.audio_bitrate_kbps),
-                AUDIO_BITRATES.map(|v| (v, v.to_string())),
-                |d, v| {
-                    if let Some(stream) = stream_mut(d) {
-                        stream.audio_bitrate_kbps = v;
-                    }
-                },
-            ),
-        ),
-        setting(
-            "Keyframe interval",
-            units(
-                number(
-                    d,
-                    "stream/keyframe",
-                    "Keyframe interval",
-                    stream.keyframe_interval_seconds,
-                    1..=10,
-                    |d, v| {
-                        if let Some(stream) = stream_mut(d) {
-                            stream.keyframe_interval_seconds = v;
-                        }
-                    },
-                ),
-                "s",
-            ),
-        ),
-    ];
-    rows.extend(resolution(d, false, stream.width, stream.height));
-    let mut output = group("Stream Output", rows);
-    if let Some(canvas) = d.setup.canvas_of(d.broadcast.canvas) {
-        let (w, h) = stream.output_size((canvas.width, canvas.height));
-        output = output.child(hint(format!(
-            "Default output: {w}×{h} · H.264 video and AAC audio."
-        )));
-    }
-    output
+            at("stream/size", bands(size)),
+        ],
+    );
+    let Some(canvas) = d.setup.canvas_of(d.broadcast.canvas) else {
+        return group;
+    };
+    let (w, h) = stream.output_size((canvas.width, canvas.height));
+    group.hint(format!("Sends {w}×{h}, H.264 video and AAC audio."))
 }
-
 fn dimensions(d: &mut Draft, extra: bool) -> Option<(&mut Option<u32>, &mut Option<u32>)> {
     if extra {
         let dest = extra_mut(d)?;
@@ -674,10 +651,10 @@ fn dimensions(d: &mut Draft, extra: bool) -> Option<(&mut Option<u32>, &mut Opti
 }
 
 fn resolution(d: &Draft, extra: bool, width: Option<u32>, height: Option<u32>) -> Vec<El> {
-    let key = if extra {
-        "stream/override"
+    let (id, key) = if extra {
+        ("stream/own", "stream/override")
     } else {
-        "stream/output"
+        ("stream/size", "stream/output")
     };
     let name = if extra {
         "Use a separate resolution"
@@ -701,8 +678,7 @@ fn resolution(d: &Draft, extra: bool, width: Option<u32>, height: Option<u32>) -
             size(
                 number(
                     d,
-                    &format!("{key}/width"),
-                    "Stream width",
+                    Field(id, &format!("{key}/width"), "Stream width"),
                     width,
                     16..=4096,
                     move |d, v| {
@@ -713,8 +689,7 @@ fn resolution(d: &Draft, extra: bool, width: Option<u32>, height: Option<u32>) -
                 ),
                 number(
                     d,
-                    &format!("{key}/height"),
-                    "Stream height",
+                    Field(id, &format!("{key}/height"), "Stream height"),
                     height,
                     16..=4096,
                     move |d, v| {

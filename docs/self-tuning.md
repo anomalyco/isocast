@@ -89,7 +89,8 @@ cancelled/failed runs never overwrite a useful profile. No profile is sent.
 `machine_calibrate` and `machine_profile` on the one method table serve CLI
 `isocast machine calibrate|show|cancel`, MCP and the app. Calibration returns
 promptly with state; status reports progress, age, coverage and fallback
-reason. Settings shows the same summary and offers recalibration/cancel.
+reason. Settings › Advanced › Machine Profile shows the same summary and
+offers recalibration/cancel.
 
 Capacity estimates, their suggestions and ISO admission must use the same
 model. Prefer qualified measured service costs for covered workloads;

@@ -1010,9 +1010,14 @@ impl SessionControl {
             let duration = Duration::from_millis(transition.duration_ms.into());
             let progress = at.saturating_since(*switched).as_secs_f64() / duration.as_secs_f64();
             if progress < 1.0 {
-                let (_, previous, _) = &state.scenes[index - 1];
+                let (then, previous, prior) = &state.scenes[index - 1];
                 on_air.from = Some(Changing {
                     scene: previous.clone(),
+                    interrupted: index > 1
+                        && !prior.is_cut()
+                        && self.cover.lets_finish(*then)
+                        && switched.saturating_since(*then)
+                            < Duration::from_millis(prior.duration_ms.into()),
                     transition: transition.clone(),
                     progress: progress as f32,
                     began: *switched,
@@ -1099,6 +1104,8 @@ pub(super) struct OnAir {
 pub(super) struct Changing {
     /// The scene it changes from.
     pub scene: Arc<str>,
+    /// The prior switch was still running, possibly between frame ticks.
+    pub interrupted: bool,
     pub transition: Transition,
     /// How far it has got, 0 to 1.
     pub progress: f32,

@@ -18,6 +18,7 @@ mod hotkeys;
 mod kit;
 mod library;
 mod mixer;
+mod palette;
 #[cfg(target_os = "macos")]
 #[path = "../../isocast-ui/src/ns_string.rs"]
 mod platform;
@@ -177,9 +178,13 @@ fn main() -> Result<()> {
         .settle_ready(std::time::Duration::from_secs(6), App::capture_ready)
         .compositor(preview::VideoCompositor::default())
         .on_key_capture(|s, event, tx| {
-            s.quit == desktop::Quit::Idle && s.menu.is_none() && hotkeys::key(s, event, tx)
+            palette::key_first(s, event, tx.key_repeat(), tx.clock())
+                || s.quit == desktop::Quit::Idle && s.menu.is_none() && hotkeys::key(s, event, tx)
         })
-        .on_key_up_capture(hotkeys::key_up)
+        .on_key_up_capture(|s, event, tx| {
+            palette::key_up(s, event);
+            hotkeys::key_up(s, event, tx)
+        })
         .on_modifiers(hotkeys::modifiers)
         .on_focus(hotkeys::focus)
         .media_keys()
@@ -203,7 +208,10 @@ fn main() -> Result<()> {
         window = window.on_frame_drawn(|rt| rt.state.feeds.drawn());
     }
     if projector.is_none() {
-        window = desktop::menus(window);
+        window = desktop::menus(window).chrome(rune::Chrome {
+            traffic_lights: Some(canvas::LIGHTS),
+            ..rune::Chrome::DEFAULT
+        });
     } else {
         window = window.on_placement(projectors::placement);
     }

@@ -233,6 +233,19 @@ fn a_failure_to_read_history_can_be_retried() {
     desk.settle();
     let (id, _) = desk.asks("history_list");
     desk.hides("Reading history…");
+    // Drawn again once when it takes long, not at every poll until it's there.
+    let mut again = |after: f64| {
+        let mut changed = false;
+        desk.rt.update(|s, tx| {
+            let now = s.now + after;
+            changed = super::poll(s, now, tx);
+        });
+        changed
+    };
+    assert_eq!(
+        [0.1, 0.3, 0.35, 0.4].map(&mut again),
+        [false, true, false, false]
+    );
     desk.wait(0.5);
     desk.shows("Reading history…");
     desk.refuse(id, RpcError::FAILED, "disk unavailable");

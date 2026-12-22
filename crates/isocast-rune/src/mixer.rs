@@ -18,6 +18,7 @@ use rune::{Cursor, El, Phase, Shape, TextStyle, col, el, row};
 use serde_json::{Value, json};
 
 use crate::controls::warning;
+use crate::palette::Item;
 use crate::{App, kit, model};
 
 #[derive(Default)]
@@ -112,6 +113,44 @@ fn toggle_mute(s: &mut App, id: &str) {
     if let Some(src) = source(s, id) {
         let muted = !src.audio.muted;
         change_mix(s, None, Some((id, muted)));
+    }
+}
+
+/// For Search. Mute and Unmute are two things: neither ever does the other.
+pub fn actions(s: &App, out: &mut Vec<Item>) {
+    const HERE: &str = "Audio Mixer";
+    let Some(setup) = s.session.setup.as_deref() else {
+        return;
+    };
+    for src in setup.sources.iter().filter(|src| src.kind.has_audio()) {
+        let id = &src.id;
+        let muted = src.audio.muted;
+        let loud = if crate::cover::mutes(s, id) {
+            "Muted by cover"
+        } else {
+            "Not muted"
+        };
+        for (on, verb, already) in [(true, "Mute", "Muted"), (false, "Unmute", loud)] {
+            let target = id.clone();
+            let keys: &'static [&'static str] = if on {
+                &["audio.mute", "audio.toggle"]
+            } else {
+                &["audio.unmute", "audio.toggle"]
+            };
+            out.push(
+                Item::new(
+                    format!("source/{id}/mute/{verb}"),
+                    format!("{verb} {}", model::source_name(src)),
+                    HERE,
+                    move |s| toggle_mute(s, &target),
+                )
+                .live()
+                .about(1)
+                .also(crate::sources::words_for(src.kind.label()))
+                .bound_to(keys, vec![("source", id.clone())])
+                .unless(muted == on, already),
+            );
+        }
     }
 }
 
@@ -576,7 +615,7 @@ pub fn dock(s: &App) -> El {
         "mixer:advanced",
         "sliders",
         "Advanced Audio Properties",
-        |s| s.open_dialog("mixer", ""),
+        open,
     );
     let mut tools = row().center_y().gap(3.).child(if has_audio {
         advanced
@@ -608,6 +647,11 @@ pub fn dock(s: &App) -> El {
         .child(el().grow(1.))
         .child(master(s, "mixer:master").grow(1.).max_w(120.).min_w(32.));
     kit::dock("Audio Mixer", list, footer)
+}
+
+/// Every audio source's levels, sync and tracks.
+pub fn open(s: &mut App) {
+    s.open_dialog("mixer", "");
 }
 
 pub fn dialog(s: &App) -> Option<El> {

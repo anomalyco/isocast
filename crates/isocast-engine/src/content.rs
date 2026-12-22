@@ -128,7 +128,7 @@ impl Contents {
 
     /// The text `settings` show now: their text, their file's, or their
     /// data key's value.
-    fn text(&mut self, settings: &TextSource, data: &DataStore) -> String {
+    pub(crate) fn text(&mut self, settings: &TextSource, data: &DataStore) -> String {
         if let Some(text) = &settings.text {
             return text.clone();
         }

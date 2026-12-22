@@ -149,8 +149,8 @@ same setup fields the CLI and MCP change:
 
 | Where | Field | Values |
 |---|---|---|
-| Settings → Recording → ISO Recording → **Screen / ISO Colour Depth** | `recording.iso.encoder.bit_depth` | `8`, `10`; left out is 8 (10 at `incredible` HEVC) |
-| A video source's Properties → **ISO Colour Depth** | `sources[].encoder.bit_depth` | `8`, `10`; left out follows the row above ("Follow Recording Settings") |
+| Settings → Recording → ISO Recording → **Color depth** | `recording.iso.encoder.bit_depth` | `8`, `10`; left out is 8 (10 at `incredible` HEVC) |
+| A video source's Properties → **ISO color depth** | `sources[].encoder.bit_depth` | `8`, `10`; left out follows the row above ("Follow Recording Settings") |
 
 `recording.iso.encoder.bit_depth` is every ISO file's depth, cameras and
 media included, unless a source sets its own; while ISO recording is enabled,
@@ -176,10 +176,10 @@ The same change through the CLI or MCP (`plan_change`, then
 `apply_change` with the same `patch`):
 
 ```sh
-# Every ISO file 10-bit (Settings → Recording → Screen / ISO Colour Depth):
+# Every ISO file 10-bit (Settings → Recording → ISO Recording → Color depth):
 isocast plan --patch '{"recording":{"iso":{"encoder":{"bit_depth":10}}}}' --json
 isocast apply --revision N --patch '{"recording":{"iso":{"encoder":{"bit_depth":10}}}}' --json
-# Only the screen source "screen" 10-bit (its Properties → ISO Colour Depth):
+# Only the screen source "screen" 10-bit (its Properties → ISO color depth):
 isocast apply --revision N --patch '{"sources":[{"id":"screen","encoder":{"bit_depth":10}}]}' --json
 # Back to following the recording settings:
 isocast apply --revision N --patch '{"sources":[{"id":"screen","encoder":null}]}' --json

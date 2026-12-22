@@ -13,18 +13,19 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use isocast_engine::Platform;
+use isocast_engine::look::Finding;
 use isocast_engine::record::needed_source_ids;
 use isocast_engine::space;
 use isocast_protocol::agent::{
-    DEFAULT_WAIT_SECONDS, MAX_BY_CHARS, MAX_MESSAGE_CHARS, MAX_WAIT_SECONDS,
+    DEFAULT_WAIT_SECONDS, MAX_BY_CHARS, MAX_LOOK_NOTES, MAX_MESSAGE_CHARS, MAX_WAIT_SECONDS,
     collect_setup_value_problems_against, starter_setup_for_patch,
 };
 use isocast_protocol::api::{
     ApplyChecked, ApplyCheckedParams, ApplyParams, AudioLevel, ContactSheet, Current, EngineInfo,
-    EngineState, LoadWarning, Overview, OverviewAudioOutput, OverviewCamera, OverviewCanvas,
-    OverviewDevices, OverviewDisplay, OverviewMicrophone, OverviewOutputs, OverviewRecording,
-    OverviewScene, OverviewSceneItem, OverviewSource, OverviewStream, Problem, ProblemSeverity,
-    RpcError, SetupFile, SourceRun, SourceStatus,
+    EngineState, LoadWarning, LookNote, Overview, OverviewAudioOutput, OverviewCamera,
+    OverviewCanvas, OverviewDevices, OverviewDisplay, OverviewMicrophone, OverviewOutputs,
+    OverviewRecording, OverviewScene, OverviewSceneItem, OverviewSource, OverviewStream, Problem,
+    ProblemSeverity, RpcError, SetupFile, SourceRun, SourceStatus,
 };
 use isocast_protocol::change::{Change, merge_patch, missing_removals};
 use isocast_protocol::devices::{
@@ -32,7 +33,9 @@ use isocast_protocol::devices::{
     PermissionsReport,
 };
 use isocast_protocol::stream::{StreamState, StreamStatus};
-use isocast_protocol::{ContentKind, PROGRAM, Scene, SceneItem, Setup, Source, SourceKind};
+use isocast_protocol::{
+    CanvasId, ContentKind, PROGRAM, Scene, SceneItem, Setup, Source, SourceKind,
+};
 
 use crate::{
     Daemon, LiveEngine, SessionControl, canvas_statuses, expand_home, free_bytes, init, native,
@@ -368,6 +371,7 @@ impl Daemon {
                 sources: Vec::new(),
                 levels: Vec::new(),
                 problems: Vec::new(),
+                look: Vec::new(),
                 resolved_problems: Vec::new(),
                 other_problems_count: 0,
                 timed_out: false,
@@ -428,6 +432,7 @@ impl Daemon {
                             sources: Vec::new(),
                             levels: Vec::new(),
                             problems,
+                            look: Vec::new(),
                             resolved_problems,
                             other_problems_count,
                             timed_out: false,
@@ -489,6 +494,7 @@ impl Daemon {
         let mut input = self.collect_overview_input();
         let current_rev = input.revision;
         let superseded = current_rev > applied.revision;
+        let mut look = Vec::new();
         let (sources, levels, problems, resolved_problems, other_problems_count, contact_sheet) =
             if superseded {
                 let who = self
@@ -537,47 +543,16 @@ impl Daemon {
                     &touched,
                 );
 
-                let contact_sheet = if params.pictures {
-                    let scenes = changed_scenes(old_setup.as_ref(), &new_setup, &touched);
-                    if scenes.is_empty() {
-                        None
-                    } else {
-                        let control = self.state.read().control();
-                        match self.render_contact_sheet(
-                            &new_setup,
-                            &scenes,
-                            on_air.as_deref(),
-                            control.as_deref(),
-                        ) {
-                            Ok(sheet) => {
-                                let after_rev = self.state.read().revision;
-                                if after_rev > applied.revision {
-                                    let who = self
-                                        .latest_history_author()
-                                        .unwrap_or_else(|| "another caller".into());
-                                    applied.notes.push(format!(
-                                        "setup moved to revision {after_rev} (by {who}) while \
-                                         rendering pictures for revision {}; call overview for \
-                                         the current live state",
-                                        applied.revision
-                                    ));
-                                    None
-                                } else {
-                                    Some(sheet)
-                                }
-                            }
-                            Err(err) => {
-                                isocast_diagnostics::diagnostic!(
-                                    "warn";
-                                    "apply_checked: contact sheet failed: {err:#}"
-                                );
-                                None
-                            }
-                        }
-                    }
-                } else {
-                    None
-                };
+                let contact_sheet = self.check_pictures(
+                    old_setup.as_ref(),
+                    &new_setup,
+                    &touched,
+                    on_air.as_deref(),
+                    params.pictures,
+                    applied.revision,
+                    &mut applied.notes,
+                    &mut look,
+                );
 
                 (
                     sources,
@@ -598,6 +573,7 @@ impl Daemon {
             sources,
             levels,
             problems,
+            look,
             resolved_problems,
             other_problems_count,
             timed_out,
@@ -668,6 +644,7 @@ impl Daemon {
             sources,
             levels,
             problems,
+            look: Vec::new(),
             resolved_problems: Vec::new(),
             other_problems_count: 0,
             timed_out: false,
@@ -675,10 +652,6 @@ impl Daemon {
         })
     }
 
-    /// Render one labelled contact sheet PNG for `scene_ids`, reusing frames
-    /// from the running engine where available and opening off-air sources
-    /// briefly the way `snapshot --scene` does without disturbing what is on
-    /// air.
     fn latest_history_author(&self) -> Option<String> {
         self.history_list(isocast_protocol::history::HistoryListParams {
             limit: Some(1),
@@ -689,44 +662,100 @@ impl Daemon {
         .map(|v| v.by)
     }
 
-    fn render_contact_sheet(
+    /// Draw what a change touched: the contact sheet it returns (if
+    /// `pictures`) and, in `look`, what a viewer would trip over. Both are
+    /// extras: without them the change is as good as it was.
+    #[allow(clippy::too_many_arguments)]
+    fn check_pictures(
+        &self,
+        old: Option<&Setup>,
+        new: &Setup,
+        touched: &[String],
+        on_air: Option<&str>,
+        pictures: bool,
+        revision: u64,
+        notes: &mut Vec<String>,
+        look: &mut Vec<LookNote>,
+    ) -> Option<ContactSheet> {
+        let scenes = changed_pictures(old, new, touched);
+        if scenes.is_empty() {
+            return None;
+        }
+        let control = self.state.read().control();
+        let drawn = self.draw_scenes(new, &scenes, on_air, control.as_deref(), pictures);
+        let moved_to = self.state.read().revision;
+        if moved_to > revision {
+            let who = self
+                .latest_history_author()
+                .unwrap_or_else(|| "another caller".into());
+            notes.push(format!(
+                "setup moved to revision {moved_to} (by {who}) while rendering pictures for \
+                 revision {revision}; call overview for the current live state"
+            ));
+            return None;
+        }
+        match drawn {
+            Ok((sheet, findings)) => {
+                *look = look_notes(old, new, touched, findings);
+                sheet
+            }
+            Err(err) => {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "apply_checked: contact sheet failed: {err:#}"
+                );
+                None
+            }
+        }
+    }
+
+    /// `scenes` drawn as one labelled contact sheet (if `pictures`), and what
+    /// a viewer would trip over in each. Frames come from the running engine
+    /// where it has them; other sources are opened briefly, as `snapshot`
+    /// does, without disturbing what is on air. Without pictures none is
+    /// opened and nothing is drawn: only what the layout tells is.
+    fn draw_scenes(
         &self,
         setup: &Setup,
-        scene_ids: &[String],
+        scenes: &[Pictured],
         on_air: Option<&str>,
         control: Option<&SessionControl>,
-    ) -> anyhow::Result<ContactSheet> {
+        pictures: bool,
+    ) -> anyhow::Result<(Option<ContactSheet>, Vec<LookedAt>)> {
         // Cap tile count (prioritizing on-air scene first) so large setups
         // cannot allocate unbounded memory; list omitted scene ids by name.
         let cap = isocast_engine::snapshot::MAX_CONTACT_SHEET_SCENES;
-        let (selected, omitted): (Vec<&String>, Vec<&str>) = if scene_ids.len() > cap {
-            let mut ordered: Vec<&String> = Vec::with_capacity(scene_ids.len());
-            if let Some(oa) = on_air
-                && let Some(found) = scene_ids.iter().find(|id| id.as_str() == oa)
+        let is_on_air = |(canvas, id): &Pictured| canvas.is_main() && on_air == Some(id.as_str());
+        let mut selected: Vec<&Pictured> = scenes.iter().collect();
+        if scenes.len() > cap {
+            selected.sort_by_key(|scene| !is_on_air(scene));
+        }
+        let omitted = selected.split_off(selected.len().min(cap));
+
+        // Each canvas's view of the setup, once.
+        let mut views: Vec<(CanvasId, Setup)> = Vec::new();
+        for (canvas, _) in &selected {
+            if !views.iter().any(|(known, _)| known == canvas)
+                && let Some(view) = setup.for_canvas(*canvas)
             {
-                ordered.push(found);
+                views.push((*canvas, view));
             }
-            for id in scene_ids {
-                if !ordered.contains(&id) {
-                    ordered.push(id);
-                }
-            }
-            let omitted = ordered[cap..].iter().map(|s| s.as_str()).collect();
-            ordered.truncate(cap);
-            (ordered, omitted)
-        } else {
-            (scene_ids.iter().collect(), Vec::new())
-        };
+        }
+        let drawn: Vec<(&Pictured, &Setup, &Scene)> = selected
+            .iter()
+            .filter_map(|&pictured| {
+                let (_, view) = views.iter().find(|(canvas, _)| *canvas == pictured.0)?;
+                let scene = view.scenes.iter().find(|s| s.id == pictured.1)?;
+                Some((pictured, view, scene))
+            })
+            .collect();
 
         // Collect the union of video and mask sources across selected scenes
         // so each off-air source is opened at most once.
         let mut all_sources: Vec<String> = Vec::new();
-        for id in &selected {
-            let Some(scene) = setup.scenes.iter().find(|s| &s.id == *id) else {
-                continue;
-            };
-            let shown = scene.video_sources(&setup.scenes);
-            let masks = setup.mask_needs(&shown);
+        for (_, view, scene) in &drawn {
+            let shown = scene.video_sources(&view.scenes);
+            let masks = view.mask_needs(&shown);
             for src in shown.into_iter().chain(masks) {
                 if !all_sources.iter().any(|existing| existing == src) {
                     all_sources.push(src.to_string());
@@ -734,66 +763,75 @@ impl Daemon {
             }
         }
 
-        let (gathered, mut notes) =
-            self.gather_scene_frames_with_notes(setup, &all_sources, control);
+        let (gathered, mut notes) = if pictures {
+            self.gather_scene_frames_with_notes(setup, &all_sources, control)
+        } else {
+            (newest_frames(&all_sources, control), Vec::new())
+        };
         if !omitted.is_empty() {
             notes.push(format!(
                 "contact sheet shows {} of {} changed scenes; omitted scenes: {}",
-                selected.len(),
-                scene_ids.len(),
-                omitted.join(", ")
+                drawn.len(),
+                scenes.len(),
+                omitted
+                    .iter()
+                    .map(|scene| pictured_id(scene))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
 
-        let tile_width = isocast_engine::snapshot::contact_sheet_tile_max_width(
-            setup.canvas.width,
-            setup.canvas.height,
-            selected.len(),
-        );
-
-        let mut tiles: Vec<(String, bool, Vec<u8>)> = Vec::with_capacity(selected.len());
-        let mut rendered_ids: Vec<String> = Vec::with_capacity(selected.len());
+        let mut tiles: Vec<(String, bool, Vec<u8>)> = Vec::with_capacity(drawn.len());
+        let mut findings = Vec::new();
         with_graphics(|graphics| {
-            for id in &selected {
-                let id = *id;
-                let Some(scene) = setup.scenes.iter().find(|s| &s.id == id) else {
-                    continue;
-                };
-                let (png, _, _) = graphics.scene_png(
-                    setup,
-                    scene,
-                    &gathered,
-                    Some(tile_width),
-                    &self.data.store,
-                )?;
-                let is_on_air = on_air == Some(scene.id.as_str());
-                let base_label = match scene
-                    .name
-                    .as_deref()
-                    .filter(|n| !n.is_empty() && *n != scene.id)
-                {
-                    Some(name) => format!("{name} ({})", scene.id),
-                    None => scene.id.clone(),
-                };
-                let label = if is_on_air {
-                    format!("{base_label}  [ON AIR]")
-                } else {
-                    base_label
-                };
-                tiles.push((label, is_on_air, png));
-                rendered_ids.push(scene.id.clone());
+            for (pictured, view, scene) in &drawn {
+                if pictures {
+                    let tile_width = isocast_engine::snapshot::contact_sheet_tile_max_width(
+                        view.canvas.width,
+                        view.canvas.height,
+                        drawn.len(),
+                    );
+                    let (png, _, _) = graphics.scene_png(
+                        view,
+                        scene,
+                        &gathered,
+                        Some(tile_width),
+                        &self.data.store,
+                    )?;
+                    let mut label = match scene
+                        .name
+                        .as_deref()
+                        .filter(|n| !n.is_empty() && *n != scene.id)
+                    {
+                        Some(name) => format!("{name} ({})", scene.id),
+                        None => scene.id.clone(),
+                    };
+                    if !pictured.0.is_main() {
+                        label.push_str(&format!(", {}", pictured.0));
+                    }
+                    if is_on_air(pictured) {
+                        label.push_str("  [ON AIR]");
+                    }
+                    tiles.push((label, is_on_air(pictured), png));
+                }
+                let found = graphics.look(view, scene, &gathered, &self.data.store, pictures)?;
+                findings.push(((*pictured).clone(), found));
             }
             Ok(())
         })?;
+        if !pictures {
+            return Ok((None, findings));
+        }
 
         let (png, width, height) = isocast_engine::snapshot::compose_contact_sheet(&tiles)?;
-        Ok(ContactSheet {
-            scenes: rendered_ids,
+        let sheet = ContactSheet {
+            scenes: drawn.iter().map(|(scene, ..)| pictured_id(scene)).collect(),
             width,
             height,
             png_base64: base64::engine::general_purpose::STANDARD.encode(png),
             notes,
-        })
+        };
+        Ok((Some(sheet), findings))
     }
 
     /// Gather available frames for `sources` without failing the whole scene
@@ -2661,7 +2699,8 @@ pub(crate) fn changed_scenes(
     let mut out = Vec::new();
     for scene in &new.scenes {
         let prev = old.scenes.iter().find(|s| s.id == scene.id);
-        let direct_change = prev != Some(scene);
+        // How other canvases arrange it doesn't show here.
+        let direct_change = prev.map(own_arrangement) != Some(own_arrangement(scene));
         let uses_touched_source = if touched_set.is_empty() {
             false
         } else {
@@ -2693,6 +2732,178 @@ pub(crate) fn changed_scenes(
         .iter()
         .filter(|s| changed_set.contains(&s.id))
         .map(|s| s.id.clone())
+        .collect()
+}
+
+/// `scene` without its arrangements for other canvases.
+fn own_arrangement(scene: &Scene) -> Scene {
+    Scene {
+        vertical: None,
+        canvases: Default::default(),
+        ..scene.clone()
+    }
+}
+
+/// A scene as a canvas shows it.
+pub(crate) type Pictured = (CanvasId, String);
+
+/// One, and what a viewer would trip over in it.
+type LookedAt = (Pictured, Vec<Finding>);
+
+/// What `snapshot` calls it.
+fn pictured_id((canvas, scene): &Pictured) -> String {
+    match canvas {
+        canvas if canvas.is_main() => scene.clone(),
+        canvas => format!("{}{scene}", canvas.scene_prefix()),
+    }
+}
+
+/// [`changed_scenes`] on the main canvas, then the changed arrangements for
+/// each other one (scenes that only follow the main canvas aren't drawn
+/// again).
+pub(crate) fn changed_pictures(
+    old: Option<&Setup>,
+    new: &Setup,
+    touched: &[String],
+) -> Vec<Pictured> {
+    let main = changed_scenes(old, new, touched);
+    let mut out: Vec<Pictured> = main.into_iter().map(|id| (CanvasId::Main, id)).collect();
+    for canvas in new.extra_canvas_ids() {
+        let arranged = |id: &str| {
+            new.scenes
+                .iter()
+                .any(|scene| scene.id == id && scene.arrangement(canvas).is_some())
+        };
+        let Some(view) = new.for_canvas(canvas) else {
+            continue;
+        };
+        let before = old.and_then(|old| old.for_canvas(canvas));
+        let changed = changed_scenes(before.as_ref(), &view, touched);
+        out.extend(
+            changed
+                .into_iter()
+                .filter(|id| arranged(id))
+                .map(|id| (canvas, id)),
+        );
+    }
+    out
+}
+
+/// The items of `new` that aren't as they were in `old`, or show a touched
+/// source, by their ids from the scene down. All inside a changed item
+/// changed with it.
+fn changed_items(old: Option<&Scene>, new: &Scene, touched: &[String]) -> HashSet<Vec<String>> {
+    fn alone(item: &SceneItem) -> SceneItem {
+        SceneItem {
+            children: Vec::new(),
+            ..item.clone()
+        }
+    }
+    fn walk(
+        old: &[SceneItem],
+        new: &[SceneItem],
+        (changed, touched): (bool, &[String]),
+        key: &mut Vec<String>,
+        out: &mut HashSet<Vec<String>>,
+    ) {
+        for (index, item) in new.iter().enumerate() {
+            let before = match item.key() {
+                Some(id) => old.iter().find(|old| old.key() == Some(id)),
+                None => old.get(index).filter(|old| old.key().is_none()),
+            };
+            let shows = |id: &Option<String>| id.as_ref().is_some_and(|id| touched.contains(id));
+            let changed =
+                changed || shows(&item.source) || before.map(alone).as_ref() != Some(&alone(item));
+            key.push(match item.key() {
+                Some(id) => id.to_string(),
+                None => format!("#{index}"),
+            });
+            if changed {
+                out.insert(key.clone());
+            }
+            let children = before.map_or(&[][..], |before| &before.children);
+            walk(children, &item.children, (changed, touched), key, out);
+            key.pop();
+        }
+    }
+    let mut out = HashSet::new();
+    let laid_out_anew = old.is_none_or(|old| old.layout != new.layout);
+    let before = old.map_or(&[][..], |old| &old.items);
+    let all = (laid_out_anew, touched);
+    walk(before, &new.items, all, &mut Vec::new(), &mut out);
+    out
+}
+
+/// The worst of `findings` that this change could have caused, as notes.
+fn look_notes(
+    old: Option<&Setup>,
+    new: &Setup,
+    touched: &[String],
+    findings: Vec<LookedAt>,
+) -> Vec<LookNote> {
+    let mut notes: Vec<(u8, LookNote)> = Vec::new();
+    for ((canvas, id), found) in findings {
+        if found.is_empty() {
+            continue;
+        }
+        let scene = |setup: &Setup| {
+            let view = setup.for_canvas(canvas)?;
+            view.scenes.into_iter().find(|scene| scene.id == id)
+        };
+        let Some(now) = scene(new) else { continue };
+        let changed = changed_items(old.and_then(scene).as_ref(), &now, touched);
+        let items = match canvas {
+            canvas if canvas.is_main() => format!("scenes.{id}.items"),
+            canvas if canvas.is_vertical() => format!("scenes.{id}.vertical.items"),
+            canvas => format!("scenes.{id}.canvases.{canvas}.items"),
+        };
+        let first = notes.len();
+        let mut same: Vec<Vec<String>> = Vec::new();
+        for finding in found {
+            if !finding.about.iter().any(|item| changed.contains(item)) {
+                continue;
+            }
+            // The same fix for several items of a scene is one note.
+            if let Some(at) = notes[first..]
+                .iter()
+                .position(|(rank, note)| *rank == finding.rank && note.fix == finding.fix)
+            {
+                same[at].push(format!("{:?}", finding.item.join("/")));
+                continue;
+            }
+            let note = LookNote {
+                location: format!("{items}.{}", finding.item.join(".children.")),
+                what: finding.what,
+                fix: finding.fix,
+            };
+            notes.push((finding.rank, note));
+            same.push(Vec::new());
+        }
+        for ((_, note), others) in notes[first..].iter_mut().zip(same) {
+            if !others.is_empty() {
+                note.what
+                    .push_str(&format!("; the same goes for {}", others.join(", ")));
+            }
+        }
+    }
+    notes.sort_by_key(|(rank, _)| *rank);
+    notes.truncate(MAX_LOOK_NOTES);
+    notes.into_iter().map(|(_, note)| note).collect()
+}
+
+/// The frames a running engine has of `sources`, without waiting for any.
+fn newest_frames(
+    sources: &[String],
+    control: Option<&SessionControl>,
+) -> Vec<(String, crate::platform::Frame)> {
+    sources
+        .iter()
+        .filter_map(|id| {
+            let frame = control?.newest_frame::<crate::platform::Frame>(id)?;
+            let frame =
+                crate::NativePlatform::retain_frame(&frame, isocast_engine::FrameUse::Auxiliary)?;
+            Some((id.clone(), frame))
+        })
         .collect()
 }
 
@@ -3527,6 +3738,12 @@ mod tests {
             .unwrap();
         assert_eq!(auto.fit, isocast_protocol::Fit::ScaleDown);
         assert_eq!(filled.fit, isocast_protocol::Fit::Stretch);
+        let tall = |daemon: &Daemon| {
+            let setup = daemon.state.read().setup.clone().unwrap();
+            let vertical = setup.scenes[0].vertical.clone()?;
+            Some(vertical.items[0].fit)
+        };
+        assert_eq!(tall(&daemon), None);
 
         // Unrelated text edit does NOT repeat unchanged muted-tone problem; counts it instead.
         let r2 = daemon
@@ -3534,11 +3751,15 @@ mod tests {
                 revision: None,
                 setup: None,
                 patch: Some(serde_json::json!({
+                    "vertical": { "width": 1080, "height": 1920, "fps": 30 },
                     "scenes": [{
                         "id": "main",
                         "items": [
                             { "id": "auto-text", "content": { "kind": "text", "text": "Updated", "size": 48 } }
-                        ]
+                        ],
+                        "vertical": { "items": [
+                            { "id": "tall-text", "content": { "kind": "text", "text": "Hi", "size": 48 }, "rect": { "x": 60, "y": 400, "width": 800, "height": 120 } }
+                        ] }
                     }]
                 })),
                 message: None,
@@ -3548,6 +3769,7 @@ mod tests {
                 dry_run: false,
             })
             .unwrap();
+        assert_eq!(tall(&daemon), Some(isocast_protocol::Fit::ScaleDown));
         assert!(
             r2.problems
                 .iter()
@@ -4172,10 +4394,15 @@ audio = ["beep"]
             "recording": { "folder": "/tmp/isocast-tall-test", "program": { "enabled": true, "encoder": { "codec": "hevc" } } }
         }))
         .unwrap();
-        let ids: Vec<String> = setup.scenes.iter().map(|s| s.id.clone()).collect();
-        let sheet = daemon
-            .render_contact_sheet(&setup, &ids, Some("scene-19"), None)
+        let ids: Vec<Pictured> = setup
+            .scenes
+            .iter()
+            .map(|s| (CanvasId::Main, s.id.clone()))
+            .collect();
+        let (sheet, _) = daemon
+            .draw_scenes(&setup, &ids, Some("scene-19"), None, true)
             .expect("tall 20-scene contact sheet must render cleanly within bounds");
+        let sheet = sheet.unwrap();
 
         assert_eq!(
             sheet.scenes.len(),
@@ -4200,5 +4427,255 @@ audio = ["beep"]
         for omitted in ["scene-15", "scene-16", "scene-17", "scene-18"] {
             assert!(note.contains(omitted), "missing {omitted} in {note}");
         }
+    }
+
+    fn page(items: serde_json::Value) -> serde_json::Value {
+        let mut all = vec![serde_json::json!({
+            "id": "page", "rect": { "x": 0, "y": 0, "width": 1920, "height": 1080 },
+            "style": { "background": "#121212" }
+        })];
+        all.extend(items.as_array().unwrap().iter().cloned());
+        serde_json::json!({
+            "version": 1, "name": "Look",
+            "canvas": { "width": 1920, "height": 1080, "fps": 30 },
+            "vertical": { "width": 1080, "height": 1920, "fps": 30 },
+            "sources": [{ "id": "bars", "kind": "test_pattern", "width": 640, "height": 360 }],
+            "scenes": [{ "id": "s", "items": all }],
+            "recording": { "folder": "/tmp/isocast-look-test", "program": { "encoder": { "codec": "hevc" } } }
+        })
+    }
+
+    fn line(id: &str, x: i32, y: i32, more: serde_json::Value) -> serde_json::Value {
+        let mut content = serde_json::json!({
+            "kind": "text", "text": "Typography", "size": 80, "color": "#f2f2f2"
+        });
+        for (key, value) in more.as_object().unwrap() {
+            content[key] = value.clone();
+        }
+        let place = serde_json::json!({ "position": "absolute", "left": x, "top": y });
+        serde_json::json!({ "id": id, "layout": place, "content": content })
+    }
+
+    fn panel(id: &str, [x, y, width, height]: [i32; 4]) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "rect": { "x": x, "y": y, "width": width, "height": height },
+            "style": { "background": "#ff6b4a" }
+        })
+    }
+
+    #[test]
+    fn a_look_names_the_item_and_the_fix_and_says_nothing_about_a_good_scene() {
+        use serde_json::json;
+        let plain = || json!({});
+        let bars = |fit: &str| json!({ "source": "bars", "fit": fit, "rect": { "x": 100, "y": 100, "width": 500, "height": 500 } });
+        let picture = |id: &str, [x, y, width, height]: [i32; 4]| json!({ "id": id, "source": "bars", "fit": "cover", "rect": { "x": x, "y": y, "width": width, "height": height } });
+        let cases = [
+            // Good ones first: a line, a name on a panel, a picture in shape.
+            (json!([line("t", 48, 900, plain())]), ""),
+            (
+                json!([
+                    bars("cover"),
+                    panel("p", [48, 880, 520, 130]),
+                    line("t", 80, 900, json!({ "color": "#121212" }))
+                ]),
+                "",
+            ),
+            (json!([bars("contain")]), ""),
+            // A camera beside a screen, inside one, and square in a corner.
+            (
+                json!([
+                    picture("a", [48, 135, 1440, 810]),
+                    picture("b", [1512, 135, 360, 203]),
+                    picture("c", [1088, 655, 400, 290])
+                ]),
+                "",
+            ),
+            (
+                json!([
+                    picture("a", [0, 0, 1920, 1080]),
+                    picture("b", [1400, 762, 480, 270])
+                ]),
+                "",
+            ),
+            // An outline does what a panel does.
+            (
+                json!([
+                    panel("p", [0, 0, 1900, 1000]),
+                    line(
+                        "t",
+                        80,
+                        300,
+                        json!({ "color": "#ff7a5c", "outline": { "width": 6, "color": "#000000" } })
+                    )
+                ]),
+                "",
+            ),
+            (
+                json!([line("t", 48, 900, json!({ "size": 20 }))]),
+                "t: its text is 20 px high, about 7 pt on a phone",
+            ),
+            (
+                json!([line("t", 48, 900, json!({ "color": "#333333" }))]),
+                "t: only 1.5:1 contrast with what is behind it",
+            ),
+            (
+                json!([
+                    line("t", 48, 500, plain()),
+                    panel("p", [200, 480, 600, 200])
+                ]),
+                "t: \"p\" covers",
+            ),
+            (
+                json!([line("t", 48, 500, json!({ "line_height": 0.8 }))]),
+                "t: its own box cuts the letters off",
+            ),
+            (json!([line("t", 1700, 500, plain())]), "t: the text runs"),
+            (
+                json!([bars("stretch")]),
+                "bars: the picture is stretched 78% taller",
+            ),
+            (
+                json!([
+                    picture("a", [48, 135, 1440, 810]),
+                    picture("b", [40, 770, 480, 270])
+                ]),
+                "b: it hangs over the edge of \"a\" and covers 7% of it",
+            ),
+            (
+                json!([
+                    picture("a", [0, 0, 1920, 1080]),
+                    picture("b", [1398, 731, 503, 283])
+                ]),
+                "b: it is 19 px from the right edge and 66 from the bottom",
+            ),
+            (
+                json!([
+                    panel("a", [100, 100, 400, 300]),
+                    panel("b", [600, 104, 400, 300])
+                ]),
+                "b: its top edge is 4 px from lining up with \"a\"",
+            ),
+            (
+                json!([
+                    line("a", 48, 100, plain()),
+                    line("b", 48, 300, json!({ "font": "Menlo" })),
+                    line("c", 48, 500, json!({ "font": "Futura Bold" }))
+                ]),
+                "c: the scene mixes 3 typefaces: Helvetica Neue, Menlo, Futura Bold",
+            ),
+        ];
+        let daemon = Arc::new(Daemon::default());
+        for (items, expected) in cases {
+            let setup = Setup::from_value(page(items.clone())).unwrap();
+            let scene = [(CanvasId::Main, "s".to_string())];
+            let (_, found) = daemon
+                .draw_scenes(&setup, &scene, None, None, true)
+                .unwrap();
+            let said: Vec<String> = found[0]
+                .1
+                .iter()
+                .map(|f| format!("{}: {}", f.item.join("/"), f.what))
+                .collect();
+            match expected {
+                "" => assert_eq!(said, [""; 0], "{items}"),
+                expected => {
+                    assert_eq!(said.len(), 1, "{said:?}: {items}");
+                    assert!(said[0].starts_with(expected), "{said:?}: {items}");
+                    assert!(!found[0].1[0].fix.is_empty());
+                }
+            }
+        }
+        let said = |items: serde_json::Value, pictures: bool| {
+            let setup = Setup::from_value(page(items)).unwrap();
+            let scene = [(CanvasId::Main, "s".to_string())];
+            let drawn = daemon.draw_scenes(&setup, &scene, None, None, pictures);
+            drawn.unwrap().1.remove(0).1.len()
+        };
+        // Without pictures nothing is drawn to measure contrast on.
+        let faint = json!([line("t", 48, 900, json!({ "color": "#333333" }))]);
+        assert_eq!([said(faint.clone(), true), said(faint, false)], [1, 0]);
+        let small = json!([line("t", 48, 900, json!({ "size": 20 }))]);
+        assert_eq!(said(small, false), 1);
+        // Only so many boxes are compared: the last one is 4 px out of line.
+        let grid = |boxes: i32| {
+            let mut all: Vec<_> = (0..boxes)
+                .map(|n| {
+                    panel(
+                        &format!("p{n}"),
+                        [20 + n % 25 * 75, 20 + n / 25 * 85, 60, 60],
+                    )
+                })
+                .collect();
+            all.push(panel("last", [24, 1030, 60, 40]));
+            json!(all)
+        };
+        assert_eq!([said(grid(299), false), said(grid(300), false)], [1, 0]);
+    }
+
+    #[test]
+    fn apply_checked_looks_only_at_what_it_changed_vertical_layouts_included() {
+        use serde_json::json;
+        let daemon = Arc::new(Daemon::default());
+        daemon.roots.seed_for_test("/tmp/isocast-look-test");
+        let apply = |patch: serde_json::Value, pictures: bool| {
+            daemon
+                .apply_checked(ApplyCheckedParams {
+                    revision: None,
+                    setup: None,
+                    patch: Some(patch),
+                    message: None,
+                    by: Some("mcp:test".into()),
+                    wait_seconds: Some(2.0),
+                    pictures,
+                    dry_run: false,
+                })
+                .unwrap()
+        };
+        let small = |id: &str, y| line(id, 48, y, json!({ "size": 20 }));
+        let first = apply(page(json!([small("a", 100), small("b", 300)])), true);
+        // One fix for two texts is one note.
+        assert_eq!(first.look.len(), 1, "{:?}", first.look);
+        assert_eq!(first.look[0].location, "scenes.s.items.a");
+        assert!(first.look[0].what.ends_with("the same goes for \"b\""));
+
+        // The person's small texts are theirs: only the new one is named,
+        // with pictures or without.
+        let more = json!({ "scenes": [{ "id": "s", "items": [small("c", 500)] }] });
+        let second = apply(more, false);
+        assert!(second.contact_sheet.is_none());
+        assert_eq!(second.look.len(), 1, "{:?}", second.look);
+        assert_eq!(second.look[0].location, "scenes.s.items.c");
+        assert!(!second.look[0].what.contains("same goes"));
+        let fine = json!({ "scenes": [{ "id": "s", "items": [line("d", 48, 800, json!({}))] }] });
+        assert_eq!(apply(fine, true).look, []);
+
+        // A vertical layout is drawn and looked at on its own canvas, and
+        // phone apps cover its lower third.
+        let low = line("name", 60, 1500, json!({}));
+        let tall = json!({ "scenes": [{ "id": "s", "vertical": { "items": [low] } }] });
+        let third = apply(tall, true);
+        assert_eq!(third.contact_sheet.unwrap().scenes, ["vertical-scene:s"]);
+        assert_eq!(third.look.len(), 1, "{:?}", third.look);
+        assert_eq!(third.look[0].location, "scenes.s.vertical.items.name");
+        assert!(third.look[0].fix.contains("between 270 and 1250 px"));
+        let picture = daemon
+            .snapshot(isocast_protocol::api::SnapshotParams {
+                scene: Some("vertical-scene:s".into()),
+                width: Some(540),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!((picture.width, picture.height), (540, 960));
+
+        // However much is wrong, three notes at most.
+        let mess = json!({ "scenes": [{ "id": "mess", "items": [
+            small("a", 100),
+            line("b", 48, 300, json!({ "line_height": 0.8 })),
+            line("c", 1700, 500, json!({})),
+            line("d", 48, 700, json!({ "color": "#050505" })),
+            { "source": "bars", "fit": "stretch", "rect": { "x": 900, "y": 700, "width": 300, "height": 300 } }
+        ] }] });
+        assert_eq!(apply(mess, true).look.len(), MAX_LOOK_NOTES);
+        daemon.stop_engine();
     }
 }

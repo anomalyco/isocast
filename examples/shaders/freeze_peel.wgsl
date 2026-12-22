@@ -20,11 +20,12 @@ fn transition(uv: vec2<f32>) -> vec4<f32> {
     let sheen = select(params.sheen, 0.28, params.sheen <= 0.0);
 
     let dir = normalize(vec2<f32>(cos(angle), sin(angle)));
-    let max_proj = abs(dir.x) + abs(dir.y);
+    let min_proj = min(dir.x, 0.0) + min(dir.y, 0.0);
+    let max_proj = max(dir.x, 0.0) + max(dir.y, 0.0);
     let proj = dot(uv, dir);
 
-    // Sweep the peel line cleanly across the entire frame plus cylinder width.
-    let line = mix(max_proj + radius * 1.5, -radius * 2.0, p);
+    // Include the crease on the first frame and the full cast shadow on the last.
+    let line = mix(max_proj + radius * 0.6, min_proj - radius * 2.35, p);
     let dist = proj - line;
 
     let live_after = sample_after(uv);

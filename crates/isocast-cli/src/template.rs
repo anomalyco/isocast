@@ -36,7 +36,8 @@ pub struct ApplyArgs {
     /// Your name or handle, as viewers should read it.
     #[arg(long)]
     handle: Option<String>,
-    /// The colour of the handle and the countdown: #rgb or #rrggbb.
+    /// The channel's colour, #rgb or #rrggbb: it fills Starting soon, Be
+    /// right back and Ending, near-black without.
     #[arg(long)]
     accent: Option<String>,
     /// The display: "main" (the default), or an id or name from

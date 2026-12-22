@@ -561,7 +561,7 @@ pub(super) fn view(s: &App) -> El {
     let mut body = col().gap(16.0);
     if !local {
         body = body.child(note(
-            "Change pairing and folder access on the engine’s computer in Settings → Remote.",
+            "Change pairing and folder access on the engine’s computer in Remote Engines.",
         ));
     }
     if !s.connected() {

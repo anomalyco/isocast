@@ -181,6 +181,7 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
 - [`isocast engines`](#isocast-engines)
 - [`isocast mcp`](#isocast-mcp)
   - [`isocast mcp install`](#isocast-mcp-install)
+  - [`isocast mcp uninstall`](#isocast-mcp-uninstall)
 
 ## isocast
 
@@ -1066,7 +1067,7 @@ Options:
       --engine <ENGINE>          Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
       --title <TITLE>            What the stream is about, shown under your handle
       --handle <HANDLE>          Your name or handle, as viewers should read it
-      --accent <ACCENT>          The colour of the handle and the countdown: #rgb or #rrggbb
+      --accent <ACCENT>          The channel's colour, #rgb or #rrggbb: it fills Starting soon, Be right back and Ending, near-black without
       --screen <SCREEN>          The display: "main" (the default), or an id or name from `isocast devices`
       --camera <CAMERA>          The camera: an id, a name or part of one, or "none". The best real camera if absent
       --microphone <MICROPHONE>  The microphone: "default" (the default), an id, a name or part of one, or "none"
@@ -3234,8 +3235,9 @@ Serve the control API to agents over MCP on stdin/stdout, or install it into an 
 Usage: isocast mcp [OPTIONS] [COMMAND]
 
 Commands:
-  install  Install (or print) the Isocast MCP config entry for an AI client using this binary's absolute path, preserving comments and existing settings
-  help     Print this message or the help of the given subcommand(s)
+  install    Install (or print) the Isocast MCP config entry for an AI client using this binary's absolute path, preserving comments and existing settings
+  uninstall  Take Isocast's MCP config entry and its skill out of an AI client again. A skill file you changed stays
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
       --engine <ENGINE>
@@ -3267,5 +3269,21 @@ Arguments:
 Options:
       --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
       --print            Print the config snippet without writing any file
+      --no-skill         Don't add the scene design skill (OpenCode and Claude Code)
+  -h, --help             Print help
+```
+
+## isocast mcp uninstall
+
+```text
+Take Isocast's MCP config entry and its skill out of an AI client again. A skill file you changed stays
+
+Usage: isocast mcp uninstall [OPTIONS] <CLIENT>
+
+Arguments:
+  <CLIENT>  Client to take it out of [possible values: opencode, claude, cursor, codex]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
   -h, --help             Print help
 ```

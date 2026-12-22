@@ -24,6 +24,7 @@ pub mod governor;
 pub mod gpu;
 pub mod hotkeys;
 pub mod layout;
+pub mod look;
 pub mod machine_profile;
 mod mask;
 mod pacing;

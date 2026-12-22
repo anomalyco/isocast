@@ -2395,8 +2395,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         },
         Command::Mcp { tools, command } => match command {
             None => mcp::run(tools).map(|()| ExitCode::SUCCESS),
-            Some(mcp::McpCommand::Install { client, print }) => {
-                let outcome = mcp::install::run(client, print)?;
+            Some(mcp::McpCommand::Install {
+                client,
+                print,
+                no_skill,
+            }) => {
+                let outcome = mcp::install::run(client, print, !no_skill)?;
                 if print {
                     println!("{}", outcome.snippet);
                 } else {
@@ -2405,10 +2409,42 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         outcome.client.label(),
                         outcome.path.display()
                     );
+                    print_skill(outcome.skill.as_ref());
                 }
                 Ok(ExitCode::SUCCESS)
             }
+            Some(mcp::McpCommand::Uninstall { client }) => {
+                let outcome = mcp::install::uninstall(client)?;
+                println!(
+                    "{} {}",
+                    if outcome.removed {
+                        format!("Took Isocast MCP for {} out of", outcome.client.label())
+                    } else {
+                        format!("No Isocast MCP for {} in", outcome.client.label())
+                    },
+                    outcome.path.display()
+                );
+                print_skill(outcome.skill.as_ref());
+                Ok(ExitCode::SUCCESS)
+            }
         },
+    }
+}
+
+fn print_skill(skill: Option<&mcp::install::Skill>) {
+    use mcp::install::Skill;
+    match skill {
+        None => {}
+        Some(Skill::Written(path)) => {
+            println!("Added the scene design skill at {}", path.display());
+        }
+        Some(Skill::Kept(path)) => {
+            println!(
+                "Left {} as it is: it isn't the one Isocast wrote",
+                path.display()
+            );
+        }
+        Some(Skill::Removed(path)) => println!("Removed the skill {}", path.display()),
     }
 }
 
@@ -4423,6 +4459,12 @@ fn apply_checked(
             ProblemSeverity::Warning => "WARN",
         };
         println!("  [{tag}] {}: {} — fix: {}", p.location, p.what, p.fix);
+    }
+    for note in &result.look {
+        println!(
+            "  [LOOK] {}: {} — fix: {}",
+            note.location, note.what, note.fix
+        );
     }
     if let Some(sheet) = &result.contact_sheet {
         println!(

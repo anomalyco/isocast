@@ -73,6 +73,9 @@ impl App {
             self.client.edit_at = None;
         }
         let was_loaded = s.loaded;
+        // This window's own edits are shown already, so what is new here was
+        // done elsewhere. Another collection is another show: it just opens.
+        self.animate |= was_loaded && !switched && s.confirmed != setup;
         s.confirm(setup, live.revision);
         s.loaded = true;
         self.recompute();
