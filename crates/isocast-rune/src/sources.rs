@@ -245,6 +245,26 @@ fn open_properties(s: &mut App, id: &str) {
     }
 }
 
+/// The display source to hide apps in: the selected one, or the first.
+pub fn screen(s: &App) -> Option<&str> {
+    let sources = &s.session.setup.as_deref()?.sources;
+    let screens = || {
+        let all = sources.iter();
+        all.filter(|src| matches!(src.kind, isocast_protocol::SourceKind::Display(_)))
+    };
+    let chosen = selected(s).and_then(|path| item_at(s, path)?.source.as_deref());
+    let chosen = chosen.and_then(|id| screens().find(|src| src.id == id));
+    chosen
+        .or_else(|| screens().next())
+        .map(|src| src.id.as_str())
+}
+
+pub fn screen_properties(s: &mut App) {
+    if let Some(id) = screen(s).map(str::to_owned) {
+        open_properties(s, &id);
+    }
+}
+
 fn kind_words(setup: &Setup, item: &SceneItem) -> &'static [&'static str] {
     let source = item.source.as_ref().and_then(|id| setup.source(id));
     source.map_or(&[], |src| words_for(src.kind.label()))

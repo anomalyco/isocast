@@ -1017,29 +1017,36 @@ impl<F: Clone> Mixer<F> {
             if out >= last && pending.iter().all(|(.., outputs)| outputs.is_empty()) {
                 break;
             }
-            let packet = self.packets.recv_timeout(Duration::from_millis(5));
-            // A new reader is connected only after its edit was sent.
-            // Check here so even its very first packet finds its track.
-            while let Ok(edit) = edits.try_recv() {
-                self.edit_inputs(edit);
+            let received = self.packets.recv_timeout(Duration::from_millis(5));
+            if matches!(received, Err(RecvTimeoutError::Disconnected)) {
+                // Every source has stopped: mix silence until the end.
+                std::thread::sleep(Duration::from_millis(5));
             }
-            match packet {
-                Ok(Packet::Audio {
+            // After a stall, several blocks can already be due. Collect the
+            // queued PCM before rendering any of them, or the second block
+            // onward can be silence even though its samples arrived in time.
+            // Bound the drain and only catch up to this instant: new arrivals
+            // get another turn before we render later blocks.
+            let now = platform.now();
+            let mut first = received.ok();
+            for _ in 0..super::MIX_QUEUE_DEPTH {
+                let packet = first.take().or_else(|| self.packets.try_recv().ok());
+                // A new reader is connected only after its edit was sent.
+                // Check after each receive so its first packet finds its track.
+                while let Ok(edit) = edits.try_recv() {
+                    self.edit_inputs(edit);
+                }
+                let Some(packet) = packet else { break };
+                if let Packet::Audio {
                     track,
                     samples,
                     pts,
                     mic_cut,
                     ..
-                }) => {
-                    if let Some(input) = self.inputs.iter_mut().find(|i| i.track == Some(track)) {
-                        input.push_raw(&samples, pts.ticks_since(epoch, SAMPLE_RATE), mic_cut);
-                    }
-                }
-                Ok(Packet::Video { .. } | Packet::Skipped { .. } | Packet::AudioGap { .. })
-                | Err(RecvTimeoutError::Timeout) => {}
-                // Every source has stopped: mix silence until the end.
-                Err(RecvTimeoutError::Disconnected) => {
-                    std::thread::sleep(Duration::from_millis(5));
+                } = packet
+                    && let Some(input) = self.inputs.iter_mut().find(|i| i.track == Some(track))
+                {
+                    input.push_raw(&samples, pts.ticks_since(epoch, SAMPLE_RATE), mic_cut);
                 }
             }
             if let Some(control) = control {
@@ -1058,7 +1065,6 @@ impl<F: Clone> Mixer<F> {
                 let due = epoch.add_ticks(until as u64, SAMPLE_RATE);
                 let pts = epoch.add_ticks(out as u64, SAMPLE_RATE);
                 let plan = self.program.at(pts);
-                let now = platform.now();
                 // Flush older live blocks before publishing any newer one,
                 // including after a scheduler stall while receiving input.
                 deliver_pending(&mut pending, now);

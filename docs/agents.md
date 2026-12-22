@@ -65,12 +65,13 @@ isocast history restore VERSION      # go back to it, as a new version
 isocast history checkpoint "Friday"  # keep the setup as it is now
 ```
 
-While you're live or recording, undo and restore leave a muted source muted,
-and no change can remove the scene that's on air.
+While you're live or recording, undo and restore leave a muted source muted and
+a [hidden app](streaming.md#hide-apps-from-a-screen) hidden, and no change can
+remove the scene that's on air.
 
 ## Before you hand it over
 
-- Through the default tools, an agent can't open the engine to other computers, add plugins or publish a bug report; `isocast mcp --tools all` has them.
+- Through the default tools, an agent can't open the engine to other computers, add plugins, publish a bug report or, while you're live or recording, show an app you hid; `isocast mcp --tools all` has them. It can hide one at any time.
 - The agent is told to start a recording or a stream only when you ask. Your
   agent app decides whether it must check with you first, so keep approval
   on for `call` and `run` if you want that.

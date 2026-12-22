@@ -467,6 +467,7 @@ pub fn result(method: &str, g: &mut SchemaGenerator) -> Option<(String, Schema)>
         // Null, then the connection closes.
         "whep_close" => of::<()>(g),
         "screen_pick" => of::<api::ScreenPicked>(g),
+        "hide_app" | "unhide_app" => of::<api::HiddenApps>(g),
         "show_list" => of::<crate::show_log::ShowList>(g),
         "show_get" => of::<crate::show_log::ShowSummary>(g),
         "show_chapters" => of::<crate::show_log::ShowChapters>(g),

@@ -51,6 +51,7 @@ pub mod js;
 pub mod search;
 
 use clap::{Subcommand, ValueEnum};
+use isocast_protocol::api::{HiddenApps, HideAppParams, UnhideAppParams};
 use isocast_protocol::cover::{CoverParams, Covered};
 use isocast_protocol::remote::{
     RemoteEnableParams, RemoteIdentity, RemotePairWindow, RemotePeer, RemoteRevokeParams,
@@ -2470,6 +2471,48 @@ impl Isocast {
         Parameters(Strict(params)): Parameters<Strict<CoverParams>>,
     ) -> Result<Json<Covered>, String> {
         self.call(Method::Cover(params)).await
+    }
+
+    #[tool(
+        description = "Leave an app out of display sources (macOS), like Messages, Slack or a \
+                       password manager: the person still sees it on their screen, but preview, \
+                       program, streams, recordings and the source's own file don't. app is its \
+                       bundle id (get_devices lists running apps'), name or .app path; it needn't \
+                       be running. source is a display source's id, every one without it. Safe at \
+                       any time, also on air: nothing restarts, and the source holds its last \
+                       picture (its warning says so) until the app is gone from it. Notification \
+                       banners, the Dock and the menu bar still show, and so does a secret in an \
+                       app that isn't hidden: for that, cover. Windows and Linux refuse it.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn hide_app(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<HideAppParams>>,
+    ) -> Result<Json<HiddenApps>, String> {
+        self.call(Method::HideApp(params)).await
+    }
+
+    #[tool(
+        description = "Show a hidden app in display sources again (app: its bundle id or name; \
+                       source: a display source's id, every one that hides it without). Ask the \
+                       person first: they hid it so viewers wouldn't see it. The only way while \
+                       recording, streaming or on the virtual camera, when apply_change refuses \
+                       it and undo keeps the app hidden.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn unhide_app(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<UnhideAppParams>>,
+    ) -> Result<Json<HiddenApps>, String> {
+        self.call(Method::UnhideApp(params)).await
     }
 
     #[tool(

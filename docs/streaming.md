@@ -356,6 +356,74 @@ What it can't do:
 - **Mute other sound.** Desktop and application audio stay in the mix, unless
   they follow a scene.
 
+## Hide apps from a screen
+
+On a Mac, a screen source can leave apps out, like Messages or a password
+manager. You still see them; preview, program, streams, recordings and the
+screen's own ISO file don't. In the app it's **Hide apps** in the source's
+Properties. From the CLI:
+
+```sh
+isocast app hide Messages              # in every screen source, or --source ID
+isocast app hide com.example.notes     # it needn't be running, or installed
+isocast app list
+isocast app show Messages
+```
+
+```toml
+[[sources]]
+id = "screen"
+kind = "display"
+hidden_apps = [{ id = "com.apple.MobileSMS", name = "Messages" }]
+```
+
+The bundle id decides; the name is for you. Ids that go on from it count too,
+so Chrome's web apps go with Chrome, and so does what runs from inside the
+app. The methods are `hide_app` and `unhide_app`.
+
+**When a hidden app opens.** macOS leaves out running apps, with every window
+they open later, but not one that starts afterwards. So each picture is held
+back until Isocast has seen what is running. If a hidden app has just started,
+the source keeps its last picture until macOS has confirmed a capture without
+that app: about half a second for a small app. If that can't be done, the
+source stays on its last picture, tries again and says so; it never falls back
+to the whole screen. Changing the list works the same way and never restarts a
+recording. If you hide an app that is on the screen and it can't be left out
+within two seconds, the source goes black instead, until it can.
+
+**While you record, stream or use the virtual camera**, anyone may add an app,
+agents too. Only a person takes one off, in Properties or with `isocast app
+show`: a patch that would is refused, undo and restore keep the app hidden,
+and a screen source added meanwhile starts with it hidden.
+
+What still shows:
+
+- **Its notification banners**, which are Notification Center's. Hide that too.
+- **Its icon in the Dock**, a minimized window's thumbnail there, and its name
+  in the menu bar while it is in front.
+- **Its menu bar icon** on macOS 26 and later, where Control Center draws them.
+- **Anything it put elsewhere**: a link in a browser, a file on the desktop.
+  A password manager's pop-up in a browser is the browser's window, so hiding
+  the password manager doesn't hide it. Use Cover for a secret in an app you
+  didn't hide.
+- **The app on another screen source.** Each one hides its own list.
+
+Its menus, sheets, pop-ups and Open and Save dialogs are its own windows and
+go with it. **Its sound isn't changed**: system audio still has it unless
+`exclude` on that source leaves it out, and an application audio source of it
+goes on.
+
+A window or application source of the same app shows it as before. While you're
+on air only you can add one, in the app or with `isocast`; agents and plugins
+have to have the app shown first. Windows and
+Linux can't leave an app out of a screen, so they refuse the setting. A setup
+from a Mac opens there with its list kept and a warning on the source that
+those apps would show.
+
+An app that opens, draws and quits again within a tenth of a second could be
+missed. Checking takes about 1 ms for each picture while something is hidden,
+and nothing otherwise.
+
 ## Twitch chat
 
 A `chat` source shows a channel's chat over a transparent background:

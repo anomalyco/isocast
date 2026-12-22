@@ -19,6 +19,7 @@ publisher alone does not register a camera.
 | OBS source | Isocast `kind` | Status / task |
 |---|---|---|
 | macOS Screen Capture: display | `display` | done (1.3) |
+| macOS Screen Capture: chosen apps left out | `display` with `hidden_apps` | done, macOS only; OBS can only hide itself |
 | macOS Screen Capture: window | `window` | done (4.6) |
 | macOS Screen Capture: application | `application` | done (4.6) |
 | Display Capture, Window Capture (pre-macOS 13) | same as above | covered by ScreenCaptureKit |

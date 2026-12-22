@@ -82,6 +82,10 @@ const CAMERA: Link = Link {
     name: "Virtual Camera",
     open: crate::controls::camera_settings,
 };
+const SCREEN: Link = Link {
+    name: "Source Properties",
+    open: crate::sources::screen_properties,
+};
 const WIZARD: Link = Link {
     name: "Auto-Configuration Wizard",
     open: crate::wizard::open,

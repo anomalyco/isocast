@@ -1224,8 +1224,13 @@ ObjC.import('Foundation');
       workletInstance.process([[q, q]]);
     }
   }
-  // 10 quanta (1280 frames = 1 full chunk + 256 partial frames) before suspend.
-  step(10);
+  // WebKit can issue a silent quantum 43 ms before regular processing.
+  // Keep all 128 samples, without making that quantum the clock origin.
+  const quiet = new Float32Array(128);
+  clockMs -= 40;
+  workletInstance.process([[quiet, quiet]]);
+  clockMs += 43;
+  step(9); // 1280 frames: 1 full chunk + 256 partial frames before suspend.
   // suspend() sends 'pause', flushing the 256-frame partial, THEN 9 more
   // pre-suspend quanta (1 full 1024-frame chunk + 128 partial frames) still
   // run before the audio thread actually halts for 75 ms.
@@ -1309,6 +1314,7 @@ ObjC.import('Foundation');
         // is post-resume #2 (late 'pause', Resumed), chunks 7..9 are the 128-frame tail
         // flushed at the 35 ms hiccup and the 128-frame hiccup quantum flushed on suspend
         // (both Continuous), and chunk 9 is post-resume #3 (Resumed).
+        assert_eq!(decoded_runs[0].1, 1024);
         assert_eq!(decoded_runs[0].3, 1_000_074_000);
         let flags: Vec<bool> = decoded_runs.iter().map(|r| r.0).collect();
         assert_eq!(

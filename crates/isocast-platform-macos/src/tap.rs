@@ -370,7 +370,7 @@ fn processes() -> Vec<Process> {
 
 /// The process macOS holds responsible for `pid` (the app that launched a
 /// helper or XPC service), or `pid` itself.
-fn responsible(pid: i32) -> i32 {
+pub(crate) fn responsible(pid: i32) -> i32 {
     unsafe extern "C" {
         // libSystem; not in public headers, but stable since macOS 10.14
         // (permissions.rs uses its sibling the same way).

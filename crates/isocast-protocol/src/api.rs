@@ -553,6 +553,18 @@ pub enum Method {
     /// Returns [`ScreenPicked`]. Only on this machine; refused where
     /// `devices` lists screens and windows instead (macOS, Windows).
     ScreenPick(ScreenPickParams),
+    /// Leave an app out of a display source's picture (macOS): add it to
+    /// the source's `hidden_apps`. It applies at once, also while
+    /// recording or streaming, without restarting anything; the source
+    /// holds its last picture until the app is gone from it. The app needn't
+    /// be running. Returns [`HiddenApps`].
+    HideApp(HideAppParams),
+    /// Show a hidden app in a display source again: remove it from the
+    /// source's `hidden_apps`. While anything records, streams or goes to
+    /// the virtual camera this is the only way to, and it is for a person
+    /// to decide: `apply` refuses it, and undoing or restoring a version
+    /// keeps the app hidden. Returns [`HiddenApps`].
+    UnhideApp(UnhideAppParams),
     /// Install or repair the signed DirectShow camera for the current
     /// Windows user. Local only. The camera must be stopped and stays off.
     VirtualCameraInstall,
@@ -3247,6 +3259,16 @@ pub struct SourceStatus {
     pub channels: Option<u32>,
 }
 
+/// How the `warning` of a display source starts while it holds its last
+/// picture because a hidden app isn't left out of a new one yet.
+pub const HOLDING_PICTURE: &str = "holding the last picture";
+
+/// The same after a few seconds, when something keeps it from being left out.
+pub const STILL_HOLDING_PICTURE: &str = "still holding the last picture";
+
+/// The same once black took the place of a last picture that shows the app.
+pub const SHOWING_BLACK: &str = "showing black";
+
 /// The `warning` of a source that is open but sends no pictures.
 pub const NO_VIDEO_FRAMES: &str =
     "no video frames received for 5 s; check the source or device connection";
@@ -3964,6 +3986,45 @@ pub struct OverloadedFile {
     pub dropped_frames: u64,
     /// Of the pictures due so far.
     pub percent: f64,
+}
+
+/// An app to leave out of display sources.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HideAppParams {
+    /// Its bundle id (`com.apple.MobileSMS`), its name, or the path of its
+    /// `.app`.
+    pub app: String,
+    /// The display source's id; every display source if left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// A hidden app to show again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnhideAppParams {
+    /// Its bundle id or name, as the source lists it.
+    pub app: String,
+    /// The display source's id; every display source that lists it if left
+    /// out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// What the display sources leave out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HiddenApps {
+    pub revision: u64,
+    pub sources: Vec<SourceHiddenApps>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SourceHiddenApps {
+    pub source: String,
+    pub hidden_apps: Vec<crate::HiddenApp>,
 }
 
 /// The source `screen_pick` chooses for.

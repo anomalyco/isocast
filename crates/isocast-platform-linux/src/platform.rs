@@ -281,6 +281,7 @@ impl Platform for LinuxPlatform {
                 ScreenTarget::Display {
                     display: &display.display,
                     source: id,
+                    hidden: &[],
                 },
                 canvas,
             ))),

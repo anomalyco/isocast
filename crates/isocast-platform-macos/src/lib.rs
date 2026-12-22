@@ -27,6 +27,7 @@ mod devices;
 pub mod diagnostics;
 mod frames;
 mod gpu;
+mod hidden;
 pub mod hotkeys;
 mod jpeg;
 mod keychain;
@@ -452,6 +453,27 @@ impl Platform for MacPlatform {
         if let Capture::Display(display) = capture {
             display.refresh();
         }
+    }
+
+    fn hides_apps(&self) -> bool {
+        true
+    }
+
+    fn hide_apps(&self, capture: &Capture, apps: &[isocast_protocol::HiddenApp]) {
+        if let Capture::Display(display) = capture {
+            display.hide(apps);
+        }
+    }
+
+    fn capture_note(&self, capture: &Capture) -> Option<String> {
+        match capture {
+            Capture::Display(display) => display.note(),
+            _ => None,
+        }
+    }
+
+    fn find_app(&self, query: &str) -> anyhow::Result<isocast_protocol::HiddenApp> {
+        hidden::find_app(query)
     }
 
     fn capture_camera(

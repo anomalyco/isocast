@@ -116,8 +116,10 @@ REPO = Path(__file__).resolve().parent.parent
 SCENARIOS = (
     "setup",
     "history_live",
+    "hidden_apps",
     "record",
     "iso_split_failure",
+    "iso_stall",
     "video_recovery",
     "iso",
     "split",
@@ -165,7 +167,9 @@ SCENARIOS = (
     "win_monitor",
     "win_browser",
 )
-if sys.platform == "win32":
+if sys.platform == "darwin":
+    SCENARIOS += ("iso_gpu_stall",)
+elif sys.platform == "win32":
     SCENARIOS += (
         "win_program_cut",
         "win_idle_gpu_replacement",
@@ -1445,6 +1449,71 @@ def scenario_history_live(e, cfg, evidence):
         watch.close()
 
 
+def scenario_hidden_apps(e, cfg, evidence):
+    """Hiding an app in a screen source, and who may show it again.
+
+    No scene shows the screen source, so no screen is ever captured: what the
+    pictures hold is scripts/hidden-apps-proof.py's to say.
+    """
+    secret = {"id": "com.example.secret", "name": "Secret"}
+
+    def listed(source="screen"):
+        found = next(s for s in e.rpc("get")["setup"]["sources"] if s["id"] == source)
+        return [app["id"] for app in found.get("hidden_apps", [])]
+
+    def patch(sources):
+        return e.rpc("apply", {"revision": e.rpc("get")["revision"], "patch": {"sources": sources}})
+
+    def refused(call, *words):
+        try:
+            call()
+        except RpcError as err:
+            require(all(w in str(err) for w in words), str(err))
+        else:
+            raise Failure(f"allowed, not refused with {words}")
+
+    cfg["sources"].append({"id": "screen", "name": "Desk", "kind": "display"})
+    e.apply(cfg)
+    refused(lambda: e.rpc("unhide_app", {"app": "x"}), "isn't hidden")
+    from_mac = dict(cfg, sources=[dict(s, hidden_apps=[secret]) if s["id"] == "screen" else s for s in cfg["sources"]])
+    if sys.platform != "darwin":
+        refused(lambda: e.rpc("hide_app", {"app": secret["id"]}), "on a Mac only")
+        refused(lambda: patch([{"id": "screen", "hidden_apps": [secret]}]), "sources.screen.hidden_apps", "on a Mac only")
+        opened = e.apply(from_mac)
+        require(any("Secret would show here" in n for n in opened["notes"]), opened)
+        require(e.rpc("devices").get("apps", []) == [], "listed apps to hide")
+        patch([{"id": "screen", "name": "Still editable"}])
+        evidence["note"] = opened["notes"]
+        return
+
+    path = e.rpc("start", {})["manifest"]
+    try:
+        hidden = e.rpc("hide_app", {"app": secret["id"], "source": "screen"})
+        require(hidden["sources"] == [{"source": "screen", "hidden_apps": [{"id": secret["id"]}]}], hidden)
+        for change in ([], None, [{"id": secret["id"], "remove": True}]):
+            refused(lambda: patch([{"id": "screen", "hidden_apps": change}]), "com.example.secret stays hidden", "unhide_app")
+        for source in ("window", "screen"):
+            shows = [{"id": source, "kind": "window", "app": secret["id"]}]
+            refused(lambda: patch(shows), f"sources.{source}.app", "Show the app first")
+        kept = "com.example.secret stays hidden in Desk"
+        undo = e.rpc("history_undo")
+        require(kept in undo["notes"] and listed() == [secret["id"]], undo)
+        require(kept in e.apply(cfg)["notes"] and listed() == [secret["id"]], "a whole setup showed it again")
+        patch([{"id": "screen", "remove": True}])
+        again = patch([{"id": "other", "kind": "display"}])
+        require(listed("other") == [secret["id"]], again)
+        patch([{"id": "other", "name": "Renamed"}])
+        e.rpc("unhide_app", {"app": "COM.example.secret"})
+        require(listed("other") == [], "a person couldn't show it again")
+        e.rpc("hide_app", {"app": secret["id"]})
+    finally:
+        e.rpc("stop")
+    evidence["take"] = check_take(Path(path), finished(path), evidence=evidence)
+    require(all(s["source"] != "screen" for s in e.rpc("status").get("sources", [])), "opened the screen")
+    patch([{"id": "other", "hidden_apps": []}])
+    require(listed("other") == [], "off air it is an ordinary setting")
+
+
 def scenario_record(e, cfg, evidence):
     e.apply(cfg)
     path, manifest = take(e)
@@ -1569,6 +1638,211 @@ def scenario_iso_split_failure(e, cfg, evidence):
             require(frames[f["source"]] == f["frames"] > 0, f)
         require(set(frames) == ({"bars2", "program"} if path == second else {"bars", "bars2", "program"}), frames)
         evidence["frames"].append(frames)
+
+
+def scenario_iso_stall(e, cfg, evidence):
+    """An ISO conversion returns no pictures and no error. Sound still flows."""
+    e.stop()
+    e.env.update(ISOCAST_TEST_ISO_TIMEOUT="bars", ISOCAST_TEST_ISO_NO_PICTURE="1")
+    e.start()
+    cfg = setup(e.root, codec=cfg["recording"]["program"]["encoder"]["codec"], iso=True,
+                width=320, height=180, fps=30)
+    cfg["recording"]["folder"] = str(e.root / "fault-recordings")
+    e.apply(cfg)
+    watch = Watch(e, ["warning", "take_finished", "stopped"], stop_after="stopped")
+    try:
+        transient = Path(e.rpc("start", {})["manifest"])
+
+        def frames():
+            live = e.rpc("status").get("live") or {}
+            return {f["source"]: f["frames"] for f in live.get("files", [])}
+
+        def writing():
+            counts = frames()
+            return counts if len(counts) == 3 and min(counts.values()) >= 5 else None
+
+        until(writing, description="all three files writing")
+        e.rpc("debug_set", {"enabled": True})
+        time.sleep(5)
+        frozen = frames()["bars"]
+        e.rpc("debug_set", {"enabled": False})
+        until(lambda: frames().get("bars", 0) > frozen + 15, 4, "same ISO writing after five seconds")
+
+        # Pause and cut during a second short gap, before any new picture.
+        e.rpc("debug_set", {"enabled": True})
+        time.sleep(2.2)
+        started = time.monotonic()
+        e.rpc("pause", timeout=2)
+        e.rpc("resume", timeout=2)
+        first = Path(e.rpc("split", timeout=2)["manifest"])
+        t = until(lambda: finished(transient), 3, "cut during ISO grace")
+        until(lambda: not e.rpc("status")["live"]["handover"], 1, "handover without the ISO")
+        evidence["pause_and_cut_ms"] = round(1000 * (time.monotonic() - started))
+        e.rpc("debug_set", {"enabled": False})
+        require(t["status"] == "complete" and not t["errors"] and len(t["pauses"]) == 1, t)
+        kept, = [f for f in t["files"] if f["source"] == "bars"]
+        require(kept["frames"] > frozen + 15 and kept["dropped_frames"] >= 140, kept)
+        evidence["transient_drops"] = kept["dropped_frames"]
+        check_file(transient.parent / kept["path"], kept["duration_seconds"], 30,
+                   dropped=kept["dropped_frames"], repeated=kept.get("repeated_frames") or 0)
+        before = until(writing, description="all three files writing after the cut")
+        armed = time.monotonic()
+        e.rpc("debug_set", {"enabled": True})
+        warning = until(lambda: next((v["message"] for v in watch.of("warning")
+                                      if "bars: recording output stopped" in v["message"]), None),
+                        14, "named ISO stall warning without a split")
+        evidence["warning_ms"] = round(1000 * (time.monotonic() - armed))
+        require(evidence["warning_ms"] >= 9900, evidence)
+        require(warning in e.rpc("status")["engine"]["worker_errors"], warning)
+
+        def sealed():
+            m = read_json(first)
+            require(m["status"] == "recording", m)
+            return next((f for f in m["files"] if f["source"] == "bars"
+                         and f.get("duration_seconds") and warning in m["errors"]), None)
+
+        short = until(sealed, 5, "playable ISO in the live manifest")
+        # Decode it while the session is still recording. Waiting until
+        # Split or Stop here would miss an abandoned writer.
+        movie = first.parent / short["path"]
+        require(check_file(movie, short["duration_seconds"], 30, dropped=short["dropped_frames"],
+                           repeated=short.get("repeated_frames") or 0)["frames"] == short["frames"], short)
+        until(lambda: any(f["source"] == "bars" and f.get("output_active") is False
+                          for f in e.rpc("status")["live"]["files"]), 3, "stopped ISO in live status")
+        after = frames()
+        require(all(after[s] > before[s] for s in ("program", "bars2")), (before, after))
+        require([v["take"] for v in watch.of("take_finished")] == [1], watch.events)
+        e.rpc("debug_set", {"enabled": False})
+        second = Path(e.rpc("split")["manifest"])
+        a = until(lambda: finished(first), 6, "first manifest before Stop")
+        until(writing, description="reopened ISO and healthy siblings")
+        until(lambda: not e.rpc("status")["live"]["handover"], 4, "split completed")
+        e.rpc("pause")
+        e.rpc("resume")
+        e.rpc("debug_set", {"enabled": True})
+        time.sleep(2.2)
+        started = time.monotonic()
+        e.rpc("stop", timeout=4)
+        evidence["stop_ms"] = round(1000 * (time.monotonic() - started))
+        b = until(lambda: finished(second), description="recovered take")
+    finally:
+        watch.close()
+    require(a["status"] == "failed" and b["status"] == "complete", (a, b))
+    saved, = [f for f in a["files"] if f["source"] == "bars"]
+    require(saved["duration_seconds"] == short["duration_seconds"] < a["duration_seconds"], saved)
+    require(saved["dropped_frames"] > short["dropped_frames"], saved)
+    incident, = a["video_recovery"]["incidents"]
+    require((incident["owner_id"], incident["state"]) == ("bars", "ended_early"), incident)
+    recovered, = [f for f in b["files"] if f["source"] == "bars"]
+    require(second.parent / recovered["path"] != movie, recovered)
+    evidence["recovered"] = check_file(second.parent / recovered["path"], recovered["duration_seconds"], 30,
+                                       dropped=recovered["dropped_frames"], repeated=recovered.get("repeated_frames") or 0)
+
+    # With no program, sibling ISO or audio, a stalled movie must still
+    # leave a live session that can resume recording at the next cut.
+    e.rpc("debug_set", {"enabled": False})
+    cfg["recording"]["program"]["enabled"] = False
+    cfg["recording"]["iso"].update(sources=["bars"], audio=[])
+    e.apply(cfg)
+    only = Path(e.rpc("start", {})["manifest"])
+    until(lambda: frames().get("bars", 0) >= 5, description="ISO-only recording")
+    e.rpc("debug_set", {"enabled": True})
+    until(lambda: any(f.get("output_active") is False for f in
+                      (e.rpc("status").get("live") or {}).get("files", [])),
+          14, "only ISO retired without ending the recording")
+    until(lambda: read_json(only)["errors"], 4, "ISO-only failure in the live manifest")
+    require(e.rpc("status")["state"] == "recording" and read_json(only)["status"] == "recording", only)
+    e.rpc("debug_set", {"enabled": False})
+    retry = Path(e.rpc("split", timeout=2)["manifest"])
+    failed = until(lambda: finished(only), 4, "ISO-only cut after retirement")
+    require(failed["status"] == "failed", failed)
+    until(lambda: frames().get("bars", 0) >= 15, 4, "only ISO restarted at split")
+    e.rpc("stop", timeout=4)
+    final = until(lambda: finished(retry), description="ISO-only Stop")
+    require(final["status"] == "complete" and not final["errors"], final)
+    saved, = final["files"]
+    evidence["iso_only"] = check_file(retry.parent / saved["path"], saved["duration_seconds"], 30,
+                                      audio=False, dropped=saved["dropped_frames"],
+                                      repeated=saved.get("repeated_frames") or 0)
+
+
+def scenario_iso_gpu_stall(e, cfg, evidence):
+    """Hold actual completion callbacks past the watchdog, as on a busy Mac."""
+    if not evidence["capabilities"]["h264"]:
+        raise Skip("no hardware H.264 encoder for the loopback stream")
+    cfg = setup(e.root, codec=cfg["recording"]["program"]["encoder"]["codec"], iso=True,
+                width=640, height=360, fps=30)
+    cfg["recording"]["folder"] = str(e.root / "fault-recordings")
+    cfg["developer"] = {"enabled": True, "auto_off_hours": 0}
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    cfg["stream"] = {"service": "custom", "server": f"rtmp://127.0.0.1:{port}/live",
+                     "video_bitrate_kbps": 2000, "audio_bitrate_kbps": 160,
+                     "width": 640, "height": 360, "keyframe_interval_seconds": 2}
+    # The GPU reads its fault settings once when the device is created.
+    e.apply(cfg)
+    e.rpc("debug_set", {"enabled": True})
+    e.stop()
+    e.env["ISOCAST_GPU_FAULT"] = "stall:4:1.45"
+    e.start()
+    listener, received = cover_listener(e, "held-gpu", port)
+    try:
+        e.rpc("engine", {"running": True})
+        first = Path(e.rpc("start", {})["manifest"])
+
+        def writing():
+            live = e.rpc("status").get("live") or {}
+            files = live.get("files") or []
+            return len(files) == 3 and min(f["frames"] for f in files) >= 10
+
+        until(writing, description="program and both ISOs before the hold")
+        e.rpc("stream_start")
+
+        def stopped_isos():
+            messages = e.rpc("status")["engine"].get("worker_errors") or []
+            return {msg.split(":", 1)[0] for msg in messages
+                    if "recording output stopped" in msg and "within one second" in msg}
+
+        until(stopped_isos, 12, "a named ISO completion timeout")
+
+        def progress():
+            status = e.rpc("status")
+            require(status["state"] == "recording" and status["stream"]["state"] == "live", status["state"])
+            program = next(f for f in status["live"]["files"] if f["source"] == "program")
+            return program["frames"], status["stream"]["frames_sent"]
+
+        baseline = progress()
+        until(lambda: all(b > a for a, b in zip(baseline, progress())), 8, "program and stream after the hold")
+        # The two ISO clocks can report on different service ticks.
+        evidence["affected"] = sorted(stopped_isos())
+        second = Path(e.rpc("split")["manifest"])
+        a = until(lambda: finished(first), 6, "failed take finalized during the recording")
+        until(writing, 6, "both ISO stages restored")
+        until(lambda: not e.rpc("status")["live"]["handover"], 4, "recovered take ready")
+        e.rpc("pause")
+        e.rpc("resume")
+        stream = e.rpc("stream_stop")
+        e.rpc("stop")
+        listener.wait(timeout=10)
+    finally:
+        if listener.poll() is None:
+            listener.kill()
+            listener.wait(timeout=5)
+    b = until(lambda: finished(second), description="healthy last take")
+    require(a["status"] == "failed" and b["status"] == "complete" and not b["errors"], (a, b))
+    require({i["owner_id"] for i in a["video_recovery"]["incidents"] if i["scope"] == "output"}
+            == set(evidence["affected"]), a)
+    program = next(f for f in a["files"] if f["source"] == "program")
+    require(program["dropped_frames"] > 0 and program["audio_dropouts"] == 0, program)
+    require(stream["frames_sent"] > baseline[1] and stream["audio_dropouts"] == 0, stream)
+    for path, m in ((first, a), (second, b)):
+        require({f["source"] for f in m["files"]} == {"bars", "bars2", "program"}, m)
+        for f in m["files"]:
+            require(f["frames"] > 0, f)
+            ffmpeg("-xerror", "-i", path.parent / f["path"], "-map", "0:v", "-map", "0:a", "-f", "null", "-")
+    ffmpeg("-xerror", "-i", received, "-map", "0:v", "-map", "0:a", "-f", "null", "-")
+    evidence.update(sent=stream["frames_sent"], program_drops=program["dropped_frames"])
 
 
 def scenario_iso(e, cfg, evidence):
@@ -2493,12 +2767,14 @@ def cover_setup(root, codec, width, height, fps, ports=()):
     audio.append("mark")
     cfg["sources"].append({"id": "mark", "kind": "tone", "frequency": COVER_TONES["mark"]})
     if not LINUX:
+        # Half speed stretches a decoded buffer past the mixer's delay on
+        # macOS. Double the input pitch to keep the same continuous tone.
         music = root / "music.mov"
         ffmpeg("-f", "lavfi", "-i", "color=black:s=64x64:r=10:d=60", "-f", "lavfi",
-               "-i", f"sine=frequency={COVER_TONES['music']}:sample_rate={RATE}:duration=60",
+               "-i", f"sine=frequency={2 * COVER_TONES['music']}:sample_rate={RATE}:duration=60",
                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-y", music)
         audio.append("music")
-        cfg["sources"].append({"id": "music", "kind": "media", "files": [str(music)], "loop": True})
+        cfg["sources"].append({"id": "music", "kind": "media", "files": [str(music)], "loop": True, "speed": 0.5})
     cfg["scenes"] = [{"id": name, "items": [
         {"id": "top", "source": f"{name}-color", "rect": at(0, 1)},
         {"source": "bars", "rect": at(1, 2)}, {"source": "late", "rect": at(3, 1)}]}
@@ -2677,14 +2953,14 @@ def scenario_cover(e, cfg, evidence):
         e.rpc("apply", {"revision": e.rpc("get")["revision"], "patch": muted})
         status = e.rpc("status")
         require(status["cover"]["on"] and status["scene"] == "third" and status["vertical_scene"] == "live", status)
-        # 50 ms into a beep, over two seconds on. A hosted runner can wake
-        # after the 100 ms beep has ended: aim at the next one then.
+        # Send Off inside the 100 ms beep. A single long sleep can
+        # consistently overshoot the same window on every beat.
+        def during_beep():
+            now = host_ns()
+            return now if 2e7 <= (now - beat) % 1e9 < 7e7 else None
+
         time.sleep(2)
-        while True:
-            time.sleep((beat - host_ns()) % 1e9 / 1e9 + 0.05)
-            off_called = host_ns()
-            if (off_called - beat) % 1e9 < 7e7:
-                break
+        off_called = until(during_beep, 3, "middle of the next microphone beep", interval=0.01)
         off = e.rpc("cover", {"on": False})
         require(off["changed"] and not off["cover"]["on"] and not off["cover"].get("muted"), off)
         time.sleep(2)
@@ -2710,7 +2986,6 @@ def scenario_cover(e, cfg, evidence):
     call, back, uncall = ((t - zero) / 1e9 for t in (called, returned, off_called))
     measured = evidence["cover"] = {"shown_after_ms": on["shown_after_ms"], "call_ms": (returned - called) / 1e6}
     evidence["files"] = []
-    cuts = {}
     for source, vertical in (("program", False), ("vertical-program", True)):
         record = next(f for f in manifest["files"] if f["source"] == source)
         require(record["audio_dropouts"] == 0, f"{source}: lost sound")
@@ -2721,7 +2996,6 @@ def scenario_cover(e, cfg, evidence):
         frames = [(at + offset, kind, picture) for at, kind, picture in cover_frames(file, vertical)]
         first, last = cover_run(source, frames, vertical)
         cut, end = frames[first][0], frames[last + 1][0]
-        cuts[source] = (cut, end)
         measured[source] = {"cut_after_call_ms": (cut - call) * 1e3, "frames_covered": last - first + 1,
                             "uncovered_after_call_ms": (end - uncall) * 1e3}
         require(cut <= back and abs(cut - call) <= slack, f"{source}: covered from {cut:.3f} s, called at {call:.3f}, "
@@ -2752,7 +3026,10 @@ def scenario_cover(e, cfg, evidence):
             times = [i / 100 + shift for i in heard]
             covered = [t for t in times if call - 0.15 < t < uncall - 0.03]
             if name == "music":
-                require(min(levels[20:-20]) > loud * 0.5, f"{source}: the music was cut too")
+                quietest = min(levels[20:-20])
+                measured[source]["music_min"] = quietest
+                require(loud > 0.08 and quietest > loud * 0.5,
+                        f"{source}: the music was cut too (min {quietest:.4f}, median {loud:.4f})")
                 continue
             require(not covered, f"{source}: {name} is in the mix while covered, at {covered[:5]}")
             quiet_from = max(t for t in times if t < uncall - 0.03) + 0.01
@@ -2768,12 +3045,16 @@ def scenario_cover(e, cfg, evidence):
                 require(later and uncall - 0.025 <= later[0] <= uncall + latest,
                         f"{source}: {name} came back at {later[:1]}, not {uncall:.3f}")
                 measured[source][f"{name}_back_after_call_ms"] = (later[0] - uncall) * 1e3
+    if streams:
+        show = e.rpc("show_get")
+        starts = {c["id"]: c["start_offset_seconds"] for c in show["clocks"]}
     for (_, file), (source, vertical), sent in zip(listeners, (("program", False), ("vertical-program", True)), final):
         require(sent["state"] == "offline" and not sent.get("last_error"), sent)
         frames = cover_frames(file, vertical)
         first, last = cover_run(f"{source}'s stream", frames, vertical)
-        # The two share the canvas's first covered frame, so its clock.
-        shift = cuts[source][0] - frames[first][0]
+        # Under load the file and RTMP can miss different pictures at the
+        # cut. Use the actual RTMP timestamp zero for each canvas.
+        shift = starts["vertical:main" if vertical else "main"] - starts["take-1"]
         newest = frames[first - 1][0] + shift
         measured[f"{source} stream"] = {"last_uncovered_after_call_ms": (newest - call) * 1e3,
                                         "never_sent_ms": (frames[first][0] - frames[first - 1][0] - frame) * 1e3,
@@ -2829,17 +3110,27 @@ def check_cover_offset(e, beat, evidence):
         e.rpc("cover", {"on": False})
     path = Path(started["manifest"])
     manifest = until(lambda: finished(path), description="covered sync edit")
+    pulse_at = (pulse - manifest["host_time_ns"]) / 1e9
+    span, = manifest["covers"]
+    # The whole private beep must have been captured before On and its
+    # delayed playback window must be open after Off.
+    require(pulse_at + 0.1 < span["start_seconds"] and span["end_seconds"] < pulse_at + 1.45,
+            f"cover missed the queued beep at {pulse_at:.3f} s: {span}")
+    # A slow edit or wake can leave the next beep muted. Use the first
+    # whole second clear of Off by a 10 ms mix block and a measurement bin.
+    fresh_at = math.ceil(span["end_seconds"] - pulse_at + 0.02)
     for name in ("program", "vertical-program"):
         file, record = manifest_file(path, manifest, name)
         levels = cover_sound(file)["mark"]
-        t = (pulse - manifest["host_time_ns"]) / 1e9 - (record.get("start_offset_seconds") or 0)
+        t = pulse_at - (record.get("start_offset_seconds") or 0)
 
         def peak(at):
             i = round((t + at) * 100)
             return max(levels[i - 5:i + 15])
 
-        before, fresh, private = peak(-0.5), peak(1), peak(1.5)
-        evidence["cover"][name]["sync_edit"] = {"before": before, "fresh": fresh, "queued": private}
+        before, fresh, private = peak(-0.5), peak(fresh_at), peak(1.5)
+        evidence["cover"][name]["sync_edit"] = {"before": before, "fresh": fresh, "fresh_at": fresh_at,
+                                                 "queued": private}
         require(min(before, fresh) > 0.2, f"{name}: a control beep was lost: {before}, {fresh}")
         require(private < min(before, fresh) * 0.1, f"{name}: pre-cut beep escaped after sync edit: {private}")
 
@@ -3896,6 +4187,9 @@ class Watch:
                                        "params": {"kinds": kinds}}) + "\n").encode())
         self.reader = self.sock.makefile("rb")
         require("result" in json.loads(self.reader.readline(16 * 1024 * 1024)), "watch refused")
+        # The RPC deadline bounds the handshake. A valid subscription can
+        # be quiet until the next change; the worker bounds the whole case.
+        self.sock.settimeout(None)
         self.thread = threading.Thread(target=self.read, daemon=True)
         self.thread.start()
 
@@ -3911,6 +4205,10 @@ class Watch:
         return [event for event in self.events if event["type"] == kind]
 
     def close(self):
+        if not WINDOWS:
+            # makefile() keeps the socket alive while the reader is blocked.
+            with contextlib.suppress(OSError):
+                self.sock.shutdown(socket.SHUT_RDWR)
         self.sock.close()
 
 
@@ -9110,21 +9408,7 @@ def scenario_browser_audio_gap(e, cfg, evidence):
         raise Skip("needs the Linux browser helper next to isocastd")
     page = e.root / "gap.html"
 
-    def render(loss):
-        # Mimic the lost Web Audio quanta in #203: callbacks keep arriving,
-        # but 21 successive buffers each lack 10 ms of samples. This leaves
-        # 60 ms above one resync and 90 ms below two, despite arrival jitter.
-        page.write_text("""<body style='background:green'><script>
-let last = Math.round(performance.now() * 48), tick = 0;
-setInterval(() => {
-  const end = Math.round(performance.now() * 48);
-  const frames = Math.min(end-last, 48000) - (tick >= 10 && tick < 31 ? LOSS : 0);
-  last = end; tick++;
-  if (frames > 0) webkit.messageHandlers.isocastAudio.postMessage('48000:' + btoa(String.fromCharCode(0).repeat(8*frames)));
-}, 40);
-</script>""".replace("LOSS", str(loss)))
-
-    render(0)
+    page.write_text("<body style='background:green'>")
     cfg["canvas"].update(width=320, height=180, fps=30)
     cfg["sources"] = [{"id": "web", "kind": "browser", "file": str(page), "width": 320,
                        "height": 180, "fps": 30, "control_audio": True}]
@@ -9135,14 +9419,59 @@ setInterval(() => {
     # Start straight from cold: the engine, not a client-side snapshot loop,
     # waits for the first Windows web source to paint before arming the ISO.
     started = e.rpc("start", {}, timeout=60 if WINDOWS else 30)
-    time.sleep(1)
-    render(480)
+
+    def writing():
+        files = (e.rpc("status").get("live") or {}).get("files", [])
+        return files if len(files) == 2 and all(f["frames"] for f in files) else None
+
+    # A cold web view can still have no ISO picture a second after Start.
+    # Don't lose the stimulus off the front of its file, or credit an earlier
+    # program-only loss to the browser.
+    files = until(writing, 10, "both browser and program files writing")
+    before = {f["source"]: f["audio_dropouts"] for f in files}
+    require(before == {"program": 0, "web": 0}, f"audio lost before browser gap: {before}")
+
+    # Exercise the continuous timestamps sent by audio.js. Ten successive
+    # 40 ms buffers lack 16 ms each (#203). A late timer delivers a batch
+    # with the same sample times; it can't turn the loss into a page pause.
+    page.write_text("""<body style='background:green'><script>
+function tone(ms) {
+  const samples = new Float32Array(2 * ms * 48);
+  for (let i = 0; i < samples.length / 2; i++)
+    samples[2*i] = samples[2*i+1] = 0.4 * Math.sin(2 * Math.PI * i / 48);
+  return btoa(String.fromCharCode(...new Uint8Array(samples.buffer)));
+}
+const full = tone(40), short = tone(24);
+let tick = 0, at = Date.now();
+function send() {
+  while (tick < 24 && at <= Date.now()) {
+    const pcm = tick >= 10 && tick < 20 ? short : full;
+    at += 40;
+    webkit.messageHandlers.isocastAudio.postMessage('48000@' + (at * 1000) + ':' + pcm);
+    tick++;
+  }
+  if (tick < 24) setTimeout(send, at - Date.now());
+}
+send();
+</script>""")
     e.rpc("refresh_browser", {"source": "web"})
+    reported = None
+
     def losses():
+        nonlocal reported
         live = e.rpc("status").get("live") or {}
         counts = {f["source"]: f["audio_dropouts"] for f in live.get("files", [])}
-        return counts if counts == {"program": 1, "web": 1} else None
-    evidence["live_dropouts"] = until(losses, 10, "one reported gap on the browser ISO and program")
+        evidence["live_dropouts"] = counts
+        require(all(n <= 1 for n in counts.values()), f"extra audio loss during browser gap: {counts}")
+        if counts != {"program": 1, "web": 1}:
+            return False
+        # The gap marker precedes the resumed audio. Retain the tone on
+        # both sides even if status saw the marker immediately.
+        if reported is None:
+            reported = live["elapsed_seconds"]
+        return live["elapsed_seconds"] >= reported + 0.25
+
+    until(losses, 10, "one reported gap on the browser ISO and program")
     stop = e.rpc("stop")
     stopped = {f["source"]: f["audio_dropouts"] for f in stop["files"]}
     require(stopped == evidence["live_dropouts"], f"stop disagrees with live dropouts: {stopped}")
@@ -9152,10 +9481,30 @@ setInterval(() => {
     require(counts == evidence["live_dropouts"], f"manifest disagrees with live dropouts: {counts}")
     evidence["manifest_dropouts"] = counts
 
+    def interior_holes(file, min_s):
+        # Exclude silence at recorder startup and shutdown.
+        last = None
+        holes = []
+        for i, sample in enumerate(pcm(file)):
+            if abs(sample) > 0.02:
+                if last is not None and i - last > RATE * min_s:
+                    holes.append((round(last / RATE, 3), round((i - last) / RATE, 3)))
+                last = i
+        return holes
+
+    evidence["gap_s"] = {}
+    for source in ("web", "program"):
+        file, _ = manifest_file(Path(started["manifest"]), manifest, source)
+        # A 1 kHz tone crosses the threshold every half millisecond.
+        # Catch even one missing 10 ms mix block between real samples.
+        holes = interior_holes(file, 0.005)
+        evidence["gap_s"][source] = holes
+        require(len(holes) == 1 and 0.14 < holes[0][1] < 0.18,
+                f"{source}: expected one 160 ms gap between tones, got {holes}")
+
     # A second take exercises the injected tap, not synthetic PCM. Leave
     # one short hole on suspend and one during a close -> secondary handoff.
     # Both must survive in the recording, not disappear into a stitched run.
-    render(0)
     started = e.rpc("start", {})
     page.write_text("""<body style='background:green'><script>
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -9182,15 +9531,7 @@ function tone() {
     for source in ("web", "program"):
         file, entry = manifest_file(path, manifest, source)
         require(entry["audio_dropouts"] == 0, f"{source}: lifecycle counted as a dropout")
-        samples = pcm(file)
-        # Interior quiet runs only: exclude recorder startup and shutdown.
-        last = None
-        holes = []
-        for i, sample in enumerate(samples):
-            if abs(sample) > 0.02:
-                if last is not None and i - last > RATE * 0.04:
-                    holes.append((round(last / RATE, 3), round((i - last) / RATE, 3)))
-                last = i
+        holes = interior_holes(file, 0.04)
         require(len(holes) == 2 and all(0.04 < duration < 0.2 for _, duration in holes)
                 and 0.8 < holes[1][0] - holes[0][0] < 1.4,
                 f"{source}: expected distinct suspend and handoff holes, got {holes}")

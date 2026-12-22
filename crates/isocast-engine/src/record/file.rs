@@ -34,10 +34,15 @@ impl AudioTiming {
         Self {
             sparse: source
                 .is_some_and(|s| matches!(s.kind, SourceKind::Media(_) | SourceKind::Browser(_))),
+            // Count lateness from when the track can deliver. The program
+            // mix has no source of its own and intentionally trails video.
             wait: SPLIT_AUDIO_WAIT
-                + std::time::Duration::from_millis(
-                    source.map_or(0, |s| (-i64::from(s.audio.offset_ms)).max(0)) as u64,
-                ),
+                + match source {
+                    None => super::mix::MIX_DELAY,
+                    Some(s) => std::time::Duration::from_millis(
+                        (-i64::from(s.audio.offset_ms)).max(0) as u64,
+                    ),
+                },
         }
     }
 }
@@ -111,6 +116,38 @@ pub(super) struct Done {
     pub result: Result<FileReport>,
 }
 
+#[derive(Clone)]
+pub(super) enum IsoFault {
+    EmptyDraws,
+    Conversion(String),
+}
+
+/// A run of failed attempts in saved time. Successful and deliberately
+/// skipped ticks both break the run. A suspension isn't ten seconds of
+/// attempts either.
+#[derive(Default)]
+pub(super) struct IsoStallTimer {
+    since: Option<Time>,
+    last: Option<Time>,
+}
+
+impl IsoStallTimer {
+    pub(super) fn update(&mut self, missed: Option<Time>) -> bool {
+        let Some(at) = missed else {
+            *self = Self::default();
+            return false;
+        };
+        if self
+            .last
+            .replace(at)
+            .is_some_and(|last| at.saturating_since(last) > super::ISO_STALL_TIMEOUT)
+        {
+            self.since = None;
+        }
+        at >= *self.since.get_or_insert(at) + super::ISO_STALL_TIMEOUT
+    }
+}
+
 /// From which frame time an ISO file's frame clock must send every picture,
 /// whatever admission says (see `IsoOutput`): a file starts on a picture,
 /// and so does the next take's at a split. Nanoseconds, the earlier of two
@@ -128,6 +165,9 @@ pub(super) struct IsoDemand {
     /// Keep the cut visible to a failed clock even after the writer
     /// settled the handoff without a picture.
     last_split: AtomicI64,
+    /// Host time of the last tick lost to a full queue or writer wake
+    /// after suspension. Neither is an input that can satisfy a commit.
+    heartbeat: AtomicI64,
 }
 
 impl Default for IsoDemand {
@@ -136,11 +176,27 @@ impl Default for IsoDemand {
             writer: AtomicI64::new(i64::MIN),
             split: AtomicI64::new(i64::MAX),
             last_split: AtomicI64::new(i64::MIN),
+            heartbeat: AtomicI64::new(i64::MIN),
         }
     }
 }
 
 impl IsoDemand {
+    pub(super) fn deliver<F>(&self, tx: &super::tap::Sender<F>, packet: Packet<F>, tick: Time) {
+        if let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(packet) {
+            self.heartbeat.fetch_max(tick.as_nanos(), Ordering::Relaxed);
+        }
+    }
+
+    fn writer_pass(&self, previous: &mut Time, now: Time) {
+        if now.saturating_since(*previous) > super::ISO_STALL_TIMEOUT {
+            // Several audio packets can precede the first post-wake picture.
+            // Start a fresh interval; skipping just one check is insufficient.
+            self.heartbeat.fetch_max(now.as_nanos(), Ordering::Relaxed);
+        }
+        *previous = now;
+    }
+
     pub(super) fn from(&self) -> i64 {
         self.writer
             .load(Ordering::Acquire)
@@ -182,7 +238,7 @@ pub(super) fn write_files<W: FileWriter>(
     writer: W,
     plan: Arc<FilePlan>,
     index: usize,
-    packets: Receiver<Packet<W::Frame>>,
+    packets: super::tap::Packets<W::Frame>,
     splits: SplitReceiver<W>,
     done: Sender<Done>,
     shared: &Shared,
@@ -191,7 +247,7 @@ pub(super) fn write_files<W: FileWriter>(
     source: Option<Arc<FrameSlot<W::Frame>>>,
     wanted: Arc<IsoDemand>,
     now: impl Fn() -> Time,
-    faults: Receiver<(Time, String)>,
+    faults: Receiver<(Time, IsoFault)>,
     warn: impl Fn(String),
 ) where
     W::Frame: Clone,
@@ -252,7 +308,12 @@ pub(super) fn write_files<W: FileWriter>(
             }
         };
         let mut take = 0;
-        let mut file = OpenFile::new(writer, plan, clock.clone());
+        let fps = plan.spec.video.fps;
+        let iso = !super::is_program(&plan);
+        // None while the failed movie is being finalized. The packet
+        // worker stays subscribed for the next take, without holding the
+        // old encoder or depending on another picture to make progress.
+        let mut active = Some(OpenFile::new(writer, plan, clock.clone()));
         let mut next: Option<(Time, usize, OpenFile<W>)> = None;
         // The file a split ended, kept open for its audio up to the split,
         // which can arrive after the next take's first frame.
@@ -265,6 +326,7 @@ pub(super) fn write_files<W: FileWriter>(
             // still arrive (queued here, or on their way from its frame
             // clock, which delivers each frame a frame after it is due).
             let mut draining: Option<std::time::Instant> = None;
+            let mut previous_pass = shared.epoch;
             loop {
                 // No audio is required: a dead clock must still hear about
                 // a split, and a closing file must finish on a quiet queue.
@@ -288,10 +350,13 @@ pub(super) fn write_files<W: FileWriter>(
                     draining = Some(
                         std::time::Instant::now()
                             + DRAIN_AFTER_STOP
-                            + std::time::Duration::from_secs(3) / file.fps(),
+                            + std::time::Duration::from_secs(3) / fps,
                     );
                 }
-                file.lost_packets += missed_audio.swap(0, Ordering::Relaxed);
+                let lost = missed_audio.swap(0, Ordering::Relaxed);
+                if let Some(file) = &mut active {
+                    file.lost_packets += lost;
+                }
                 if next.is_none()
                     && draining.is_none()
                     && let Some(split) = splits.try_recv()
@@ -311,6 +376,10 @@ pub(super) fn write_files<W: FileWriter>(
                 if fault.is_none() {
                     fault = faults.try_recv().ok();
                 }
+                let wall = now();
+                if iso {
+                    wanted.writer_pass(&mut previous_pass, wall);
+                }
                 let progress = match &packet {
                     Some(Packet::AudioGap { until, .. }) => *until,
                     Some(
@@ -318,14 +387,46 @@ pub(super) fn write_files<W: FileWriter>(
                         | Packet::Video { pts, .. }
                         | Packet::Skipped { pts },
                     ) => *pts,
-                    None => now(),
+                    None => wall,
                 };
-                if let Some((_, reason)) = fault.take_if(|(tick, _)| {
+                if let Some((tick, reason)) = fault.take_if(|(tick, _)| {
                     *tick <= progress && next.as_ref().is_none_or(|(at, ..)| *tick < *at)
-                }) && failure.is_ok()
+                }) && let Some(file) = &active
+                    && failure.is_ok()
+                    && tick >= from
                 {
-                    failure =
-                        Err(file.stopped(&warn, VideoFaultKind::CompositorFailed, anyhow!(reason)));
+                    let error = match reason {
+                        IsoFault::EmptyDraws => {
+                            file.stall("ISO conversion stopped producing pictures")
+                        }
+                        IsoFault::Conversion(message) => anyhow!(message),
+                    };
+                    failure = Err(file.stopped(&warn, VideoFaultKind::CompositorFailed, error));
+                }
+                // An ISO clock can go quiet without returning an error.
+                // Check both packet time and wall time: queued pictures
+                // behind a slow write must still get their turn. A live
+                // skip is a heartbeat, including during a governor hold.
+                let limit = next.as_ref().map_or(end, |(at, ..)| end.min(*at));
+                if iso
+                    && failure.is_ok()
+                    && fault.is_none()
+                    && draining.is_none()
+                    && !matches!(packet, Some(Packet::Video { .. } | Packet::Skipped { .. }))
+                    && let Some(file) = &active
+                    && file.clock_stalled(progress.min(limit), wall, &wanted, source.as_deref())
+                {
+                    failure = Err(file.stopped(
+                        &warn,
+                        VideoFaultKind::CompositorFailed,
+                        file.stall("ISO clock stopped delivering pictures"),
+                    ));
+                }
+                if iso
+                    && failure.is_err()
+                    && let Some(file) = active.take()
+                {
+                    finish(file, limit, take, std::mem::replace(&mut failure, Ok(())));
                 }
                 // A failed file can never supply the picture that normally
                 // switches writers. Nor can a clock that fails on the first
@@ -334,31 +435,45 @@ pub(super) fn write_files<W: FileWriter>(
                 if let Some((at, ..)) = next
                     && at < end
                     && progress >= at
-                    && (failure.is_err()
+                    && (active.is_none()
+                        || failure.is_err()
                         || fault.is_some()
-                        || (progress >= at + super::STALL_AFTER
-                            && !matches!(packet, Some(Packet::Video { .. }))
-                            && now() >= at + super::STALL_AFTER))
+                        || (!matches!(packet, Some(Packet::Video { .. }))
+                            && ((iso
+                                && active
+                                    .as_ref()
+                                    .and_then(|f| f.newest_input)
+                                    .is_some_and(|last| last < at - super::STALL_AFTER)
+                                && wall >= at)
+                                || (progress >= at + super::STALL_AFTER
+                                    && wall >= at + super::STALL_AFTER))))
                 {
                     let (_, next_take, new) = next.take().expect("checked");
-                    if failure.is_ok()
-                        && fault.is_none()
-                        && file
-                            .newest_input
-                            .is_none_or(|last| last < at - super::STALL_AFTER)
-                    {
-                        failure = Err(file.stopped(
-                            &warn,
-                            VideoFaultKind::CompositorFailed,
-                            anyhow!("video stalled before the split"),
-                        ));
+                    if let Some(old) = active.take() {
+                        // A split ends this movie normally even during the
+                        // ISO grace period. Account for its missing tail.
+                        if (!iso || old.start.is_none())
+                            && failure.is_ok()
+                            && fault.is_none()
+                            && old
+                                .newest_input
+                                .is_none_or(|last| last < at - super::STALL_AFTER)
+                        {
+                            failure = Err(old.stopped(
+                                &warn,
+                                VideoFaultKind::CompositorFailed,
+                                anyhow!("video stalled before the split"),
+                            ));
+                        }
+                        let ended =
+                            close_at_split(old, at, take, std::mem::replace(&mut failure, Ok(())));
+                        if let Some(c) = closing.replace(ended) {
+                            finish(c.file, c.at, c.take, c.failure);
+                        }
+                    } else {
+                        clock.recovery.output_split(&new.plan.source, at);
                     }
-                    let old = std::mem::replace(&mut file, new);
-                    let ended =
-                        close_at_split(old, at, take, std::mem::replace(&mut failure, Ok(())));
-                    if let Some(c) = closing.replace(ended) {
-                        finish(c.file, c.at, c.take, c.failure);
-                    }
+                    active = Some(new);
                     take = next_take;
                     from = at;
                     wanted.writer.store(i64::MIN, Ordering::Release);
@@ -389,17 +504,34 @@ pub(super) fn write_files<W: FileWriter>(
                 if disconnected {
                     break;
                 }
-                if failure.is_err() || (packet.is_none() && !file.writer.monitors_device()) {
+                let Some(file) = &mut active else {
+                    if end != Time::MAX
+                        && now() >= end
+                        && next.as_ref().is_none_or(|(at, ..)| *at >= end)
+                    {
+                        break;
+                    }
+                    continue;
+                };
+                if failure.is_err()
+                    || (packet.is_none()
+                        && !(file.writer.monitors_device() || iso && file.crash_safe))
+                {
                     continue;
                 }
                 if let Err(err) = file.writer.poll_device() {
                     failure = Err(file.stopped(&warn, VideoFaultKind::WriterFailed, err));
                     continue;
                 }
-                let Some(packet) = packet else { continue };
                 let (result, newest) = match packet {
-                    Packet::Video { pts, .. } | Packet::Skipped { pts } if pts < from => continue,
-                    Packet::AudioGap { track, from, until } => {
+                    // No audio track may be present to advance the usual
+                    // pause commit deadline during a gap in pictures.
+                    None if iso && file.crash_safe => (Ok(()), wall),
+                    None => continue,
+                    Some(Packet::Video { pts, .. } | Packet::Skipped { pts }) if pts < from => {
+                        continue;
+                    }
+                    Some(Packet::AudioGap { track, from, until }) => {
                         if let Some(c) = &mut closing {
                             c.file.source_gap(track, from, until.min(c.at).min(end));
                         }
@@ -410,7 +542,7 @@ pub(super) fn write_files<W: FileWriter>(
                         }
                         (Ok(()), until)
                     }
-                    Packet::Video { frame, pts, .. } => {
+                    Some(Packet::Video { frame, pts, .. }) => {
                         // A split the session ends before stays pending, and is
                         // cancelled below.
                         if let Some((at, ..)) = next
@@ -421,7 +553,7 @@ pub(super) fn write_files<W: FileWriter>(
                             // This picture starts the take; `from` below
                             // stops asking for every one.
                             wanted.split_settled(at);
-                            let old = std::mem::replace(&mut file, new);
+                            let old = std::mem::replace(file, new);
                             let ended = close_at_split(old, at, take, Ok(()));
                             // A split within the previous one's closing window
                             // finishes that file now (its sessions then end as
@@ -430,6 +562,7 @@ pub(super) fn write_files<W: FileWriter>(
                                 finish(c.file, c.at, c.take, c.failure);
                             }
                             take = next_take;
+                            from = at;
                         }
                         (file.video(Some(&frame), pts, end), pts)
                     }
@@ -437,7 +570,7 @@ pub(super) fn write_files<W: FileWriter>(
                     // like a frame the encoder refused. A pending take starts
                     // on a picture, never on a skipped tick (from the split
                     // on, `wanted` asks for every picture).
-                    Packet::Skipped { pts } => {
+                    Some(Packet::Skipped { pts }) => {
                         let switching = next
                             .as_ref()
                             .is_some_and(|(at, ..)| pts >= *at && *at < end);
@@ -448,12 +581,12 @@ pub(super) fn write_files<W: FileWriter>(
                         };
                         (result, pts)
                     }
-                    Packet::Audio {
+                    Some(Packet::Audio {
                         track,
                         samples,
                         pts,
                         ..
-                    } => {
+                    }) => {
                         // Audio before a split goes to the current file; the next
                         // file holds what it gets until its first frame and trims
                         // it.
@@ -547,7 +680,8 @@ pub(super) fn write_files<W: FileWriter>(
         if let Err(message) = written {
             failure = Err(anyhow!(message));
         }
-        if failure.is_ok()
+        if let Some(file) = &active
+            && failure.is_ok()
             && let Some(reason) = source.as_ref().and_then(|slot| slot.stopped())
         {
             if super::is_program(&file.plan) {
@@ -583,6 +717,7 @@ pub(super) fn write_files<W: FileWriter>(
                 result: Err(anyhow!("the recording ended before this take started")),
             });
         }
+        let Some(mut file) = active else { return };
         file.lost_packets += missed_audio.swap(0, Ordering::Relaxed);
         if let Some(edge) = source.as_ref().and_then(|slot| slot.screen_edge.get()) {
             let edge = edge.lock();
@@ -626,6 +761,7 @@ struct OpenFile<W: FileWriter> {
     crash_safe: bool,
     /// Latest video delivery on the uncut clock, paused or not.
     newest_input: Option<Time>,
+    refusals: IsoStallTimer,
     /// Developer mode's timing trace (see trace.rs), and the age of the
     /// frame being appended.
     trace: Arc<crate::trace::OutputTrace>,
@@ -678,11 +814,43 @@ impl<W: FileWriter> OpenFile<W> {
             lost_packets: 0,
             crash_safe,
             newest_input: None,
+            refusals: IsoStallTimer::default(),
         }
     }
 
     fn fps(&self) -> u32 {
         self.plan.spec.video.fps
+    }
+
+    fn clock_stalled(
+        &self,
+        progress: Time,
+        now: Time,
+        wanted: &IsoDemand,
+        source: Option<&FrameSlot<W::Frame>>,
+    ) -> bool {
+        let Some(last) = self.newest_input else {
+            return false;
+        };
+        let last = last.max(Time::from_nanos(wanted.heartbeat.load(Ordering::Relaxed)));
+        let timeout = super::ISO_STALL_TIMEOUT.max(std::time::Duration::from_secs(3) / self.fps());
+        if progress < last + timeout || self.writer.monitors_device() {
+            return false;
+        }
+        // Screen capture and native device recovery have their own
+        // deadlines. Let them reopen without retiring this output.
+        if let Some(edge) = source.and_then(|s| s.screen_edge.get())
+            && edge.lock().first.is_none()
+        {
+            return false;
+        }
+        let cuts = self.clock.state.read();
+        cuts.map(now.min(progress)) >= cuts.map(last) + timeout
+    }
+
+    fn stall(&self, reason: &'static str) -> anyhow::Error {
+        self.plan.stalled.store(true, Ordering::Relaxed);
+        anyhow!(reason)
     }
 
     /// Retire just this file. It cannot promise a later pause commit, but
@@ -702,10 +870,15 @@ impl<W: FileWriter> OpenFile<W> {
     }
 
     fn note_output_end(&self, kind: VideoFaultKind, reason: &str) {
-        let from = self.newest_input.map_or_else(
-            || Time::from_nanos(self.plan.epoch.load(Ordering::Acquire)),
-            |at| at.add_ticks(1, self.fps()),
-        );
+        // On sustained refusals the first missing picture predates the
+        // warning. The encoder sees saved time; the ledger takes host time.
+        let from = match self.refusals.since {
+            Some(at) => self.clock.state.read().host_time(at),
+            None => self.newest_input.map_or_else(
+                || Time::from_nanos(self.plan.epoch.load(Ordering::Acquire)),
+                |at| at.add_ticks(1, self.fps()),
+            ),
+        };
         let recovery = &self.clock.recovery;
         if let Some(id) = recovery.interrupted(
             (
@@ -743,6 +916,9 @@ impl<W: FileWriter> OpenFile<W> {
         let cuts = clock.state.read();
         clock.inspected(pts.add_ticks(1, self.fps()));
         if cuts.paused(pts) {
+            if frame.is_none() {
+                self.refusals.update(None);
+            }
             return Ok(());
         }
         let (pts, end) = (cuts.map(pts), cuts.map(end));
@@ -824,7 +1000,13 @@ impl<W: FileWriter> OpenFile<W> {
         // Published after the count, so live status never sees a frame
         // that is still being appended as dropped.
         self.plan.newest.store(pts.as_nanos(), Ordering::Release);
-        appended?;
+        let refused = !appended? && frame.is_some();
+        if !super::is_program(&self.plan)
+            && !self.writer.monitors_device()
+            && self.refusals.update(refused.then_some(pts))
+        {
+            return Err(self.stall("ISO writer stopped accepting pictures"));
+        }
         // A silent/off-air source still has a clocked ISO picture. Fill behind
         // that clock instead of bursting minutes of silence into the bounded
         // encoder queue on reactivation or Stop. Work on the pause-mapped
@@ -1213,6 +1395,7 @@ mod tests {
     #[derive(Default)]
     struct Strict {
         last: Option<Time>,
+        refusing: bool,
     }
 
     impl FileWriter for Strict {
@@ -1223,6 +1406,9 @@ mod tests {
         }
 
         fn append_video(&mut self, _: &(), pts: Time) -> Result<bool> {
+            if self.refusing {
+                return Ok(false);
+            }
             self.last = Some(pts);
             Ok(true)
         }
@@ -1263,6 +1449,7 @@ mod tests {
             commit_at: AtomicI64::new(i64::MIN),
             commit_done: AtomicU64::new(0),
             stopped: Default::default(),
+            stalled: AtomicBool::new(false),
             failed_report: Mutex::new(None),
             encoder: Mutex::new(None),
             audio: Vec::new(),
@@ -1280,6 +1467,90 @@ mod tests {
                 created: std::time::SystemTime::UNIX_EPOCH,
             },
         })
+    }
+
+    #[test]
+    fn sustained_writer_refusals_stop_only_the_iso_and_one_acceptance_resets_the_timer() {
+        let at = |seconds: i64| Time::from_nanos(seconds * 1_000_000_000);
+        for kind in ["bars", "program"] {
+            let clock = Arc::new(RecordingClock::new(at(10), [30].into_iter()));
+            let mut file = OpenFile::new(Strict::default(), plan(kind, at(10)), clock);
+            // One acceptance after five seconds, then a governor skip
+            // between refusals ten seconds apart. Both reset the timer.
+            for t in 10..=36 {
+                file.writer.refusing = t != 10 && t != 16;
+                file.video((t != 26).then_some(&()), at(t), Time::MAX)
+                    .unwrap();
+            }
+            let result = file.video(Some(&()), at(37), Time::MAX);
+            if kind == "bars" {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("stopped accepting")
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(file.frames, 2);
+            assert_eq!(file.plan.stalled.load(Ordering::Relaxed), kind == "bars");
+        }
+    }
+
+    #[test]
+    fn iso_silence_excludes_pauses_skipped_ticks_and_a_backlogged_queue() {
+        let at = |seconds: i64| Time::from_nanos(seconds * 1_000_000_000);
+        let clock = Arc::new(RecordingClock::new(at(10), [30].into_iter()));
+        let mut file = OpenFile::new(Strict::default(), plan("bars", at(10)), clock.clone());
+        let demand = IsoDemand::default();
+        file.video(Some(&()), at(10), Time::MAX).unwrap();
+        clock.change(true, at(11), None).unwrap();
+        assert!(!file.clock_stalled(at(25), at(25), &demand, None));
+        clock.change(false, at(25), None).unwrap();
+        // Admission can deliberately leave out every picture while the
+        // program catches up. The ISO clock is still delivering ticks.
+        for t in 26..=32 {
+            file.video(None, at(t), Time::MAX).unwrap();
+            assert!(!file.clock_stalled(at(t), at(t), &demand, None));
+        }
+        assert!(!file.clock_stalled(at(41), at(50), &demand, None));
+        assert!(!file.clock_stalled(at(50), at(41), &demand, None));
+        assert!(file.clock_stalled(at(42), at(42), &demand, None));
+
+        // Full video queue, then audio overtakes the undeliverable tick.
+        let (tx, _rx) = super::super::tap::recording::<()>(1);
+        for _ in 0..super::super::QUEUE_DEPTH {
+            tx.try_send(Packet::Skipped { pts: at(32) }).unwrap();
+        }
+        demand.deliver(
+            &tx,
+            Packet::Video {
+                frame: (),
+                pts: at(43),
+                cover: 0,
+            },
+            at(43),
+        );
+        assert!(!file.clock_stalled(at(44), at(44), &demand, None));
+        assert!(file.clock_stalled(at(53), at(53), &demand, None));
+
+        // Resume into several audio packets. Only ten more seconds of
+        // silence should retire the ISO.
+        let mut previous = at(44);
+        for t in 60..=70 {
+            demand.writer_pass(&mut previous, at(t));
+            assert_eq!(file.clock_stalled(at(t), at(t), &demand, None), t == 70);
+        }
+
+        // The conversion clock uses the same saved-time rule: one
+        // governor skip breaks a run of empty draws, as does suspension.
+        let mut empty_draws = IsoStallTimer::default();
+        for t in 0..20 {
+            assert!(!empty_draws.update((t != 9).then(|| at(t))));
+        }
+        assert!(!empty_draws.update(Some(at(40))));
+        assert!(empty_draws.update(Some(at(50))));
     }
 
     #[test]
@@ -1576,6 +1847,30 @@ mod tests {
     }
 
     #[test]
+    fn program_padding_accounts_for_the_mixers_delivery_delay() {
+        let mut plan = plan("program", ZERO);
+        let p = Arc::get_mut(&mut plan).unwrap();
+        p.audio.push("program".into());
+        p.audio_timing.push(AudioTiming::new(None));
+        p.spec.audio.push(crate::AudioTrackSpec { channels: 2 });
+        let clock = Arc::new(RecordingClock::new(ZERO, [30].into_iter()));
+        let mut file = OpenFile::new(Count::default(), plan, clock);
+        let end = ZERO.add_ticks(30, 30);
+        file.video(Some(&()), ZERO, end).unwrap();
+        // At 600 ms the first block, due after mixing, is only 390 ms
+        // late. Committing silence now would irreversibly lose it.
+        file.video(Some(&()), ZERO.add_ticks(18, 30), end).unwrap();
+        let samples: Arc<[f32]> = vec![0.25; 960].into();
+        file.audio(0, &samples, ZERO, end).unwrap();
+        assert_eq!(file.writer.0, 960);
+        assert_eq!(file.tracks[0].dropouts, 0);
+        // A genuinely late block still loses to bounded padding and counts.
+        file.video(Some(&()), ZERO.add_ticks(24, 30), end).unwrap();
+        file.audio(0, &samples, at(480), end).unwrap();
+        assert_eq!(file.finish(end, Ok(())).unwrap().audio_dropouts, 1);
+    }
+
+    #[test]
     fn explicit_loss_counts_on_sparse_and_mixed_files_only_inside_the_take() {
         use super::super::engine::Routes;
         use isocast_protocol::{Setup, Transition};
@@ -1604,14 +1899,14 @@ mod tests {
         control
             .switch_scene(ZERO, "blank".into(), Transition::default())
             .unwrap();
-        // The 150 ms loss starts exactly on the incoming fade's zero
-        // sample. The mixed file must count it just as the ISO does.
+        // After 600 ms of queued packets, a 150 ms loss starts on the
+        // fade's zero sample. Both program and ISO must count it.
         control
-            .switch_scene(epoch, "show".into(), Transition::fade(300))
+            .switch_scene(at_ms(620), "show".into(), Transition::fade(300))
             .unwrap();
-        // Then the source is off air except for 205..210 ms, entirely
+        // Then the source is off air except for 805..810 ms, entirely
         // inside a later loss whose first and last blocks are silent.
-        for (ms, scene) in [(170, "blank"), (205, "show"), (210, "blank")] {
+        for (ms, scene) in [(770, "blank"), (805, "show"), (810, "blank")] {
             control
                 .switch_scene(at_ms(ms), scene.into(), Transition::default())
                 .unwrap();
@@ -1628,30 +1923,53 @@ mod tests {
                 ..AudioTiming::new(None)
             });
             p.spec.audio.push(crate::AudioTrackSpec { channels: 2 });
-            let (tx, rx) = sync_channel(4);
+            let (tx, rx) = super::super::tap::recording(1);
+            let pictures = Routes::default();
+            pictures.add(tx.clone(), 0, epoch, None);
             route.add_file_audio(tx, 0, epoch, None, Arc::default(), &plan);
+            // Hold the writer for 600 ms at 30 fps. Its 18 pictures and
+            // 60 audio blocks must leave room for the loss markers.
+            let samples: Arc<[f32]> = vec![0.25; 960].into();
+            for i in 0..60 {
+                if i * 3 % 10 < 3 {
+                    pictures.video(&(), epoch.add_ticks(i * 3 / 10, 30), None);
+                }
+                route.audio(&samples, epoch.add_ticks(i, 100), None);
+            }
             let clock = Arc::new(RecordingClock::new(epoch, [30].into_iter()));
             files.push((OpenFile::new(Count::default(), plan, clock), rx));
         }
-        for (from, until) in [(10, 20), (20, 170), (170, 185), (185, 220)] {
+        for (from, until) in [(10, 20), (620, 770), (770, 785), (785, 820)] {
             web.source_gap(at_ms(until), Duration::from_millis(until - from));
         }
         for (mut file, rx) in files {
-            let end = epoch.add_ticks(6, 30);
-            file.video(Some(&()), epoch, end).unwrap();
-            let sparse = file.tracks[0].timing.sparse;
+            let end = epoch.add_ticks(24, 30);
+            let mut audio = 0;
             let mut losses = Vec::new();
-            for packet in rx.try_iter() {
-                let Packet::AudioGap { track, from, until } = packet else {
-                    panic!("expected a gap")
-                };
-                losses.push(until.ticks_since(ZERO, 1000));
-                file.source_gap(track, from, until);
+            while let Ok(packet) = rx.recv_timeout(Duration::ZERO) {
+                match packet {
+                    Packet::AudioGap { track, from, until } => {
+                        losses.push(until.ticks_since(ZERO, 1000));
+                        file.source_gap(track, from, until);
+                    }
+                    Packet::Audio {
+                        track,
+                        samples,
+                        pts,
+                        ..
+                    } => {
+                        file.audio(track, &samples, pts, end).unwrap();
+                        audio += 1;
+                    }
+                    Packet::Video { frame, pts, .. } => file.video(Some(&frame), pts, end).unwrap(),
+                    Packet::Skipped { .. } => panic!("no skipped pictures"),
+                }
             }
-            if sparse {
-                assert_eq!(losses, [170, 185, 220]);
+            assert_eq!((file.frames, audio), (18, 60));
+            if file.tracks[0].timing.sparse {
+                assert_eq!(losses, [770, 785, 820]);
             } else {
-                assert_eq!(losses, [170, 220]);
+                assert_eq!(losses, [770, 820]);
             }
             assert_eq!(
                 file.finish(end, Ok(())).unwrap().audio_dropouts,

@@ -100,6 +100,7 @@ mod data;
 mod debug;
 mod diagnostics;
 mod governor;
+mod hidden_apps;
 mod history;
 mod hotkeys;
 #[cfg(windows)]
@@ -1380,6 +1381,8 @@ struct State {
     stream_reported: streams::ReportedMap,
     /// Temporary push-key overrides, never persisted.
     hotkey_holds: HashMap<String, (String, bool)>,
+    /// Apps hidden in a source that went while someone was watching.
+    hidden_while_watched: Vec<isocast_protocol::HiddenApp>,
 }
 
 impl State {
@@ -2503,6 +2506,8 @@ impl Daemon {
             Method::CanvasAdd(params) => self.canvas_add(*params).and_then(to_json),
             Method::CanvasSet(params) => self.canvas_set(*params).and_then(to_json),
             Method::CanvasRemove { canvas } => self.canvas_remove(canvas).and_then(to_json),
+            Method::HideApp(params) => self.hide_app(params).and_then(to_json),
+            Method::UnhideApp(params) => self.unhide_app(params).and_then(to_json),
             Method::VirtualCameraStart => self.virtual_camera_start().and_then(to_json),
             Method::VirtualCameraStop => to_json(self.virtual_camera_stop()),
             Method::VirtualCameraStatus => to_json(self.virtual_camera_status()),
@@ -2931,6 +2936,7 @@ impl Daemon {
         }
         if let Some(restore) = &mut restore {
             restore.protect_mutes(&state, &mut params.change);
+            restore.keep_hidden(&state, &mut params.change);
         }
         let old_for_shaders = state.setup.clone();
         let mut check_shader =
@@ -2966,9 +2972,9 @@ impl Daemon {
             });
         }
         let dry_run = restore.as_ref().is_some_and(|r| r.dry_run);
-        let protected = restore.as_ref().is_some_and(|r| !r.kept_muted.is_empty());
+        let protected = restore.as_ref().is_some_and(|r| !r.kept.is_empty());
         if let Some(restore) = &restore {
-            plan.notes.extend(restore.kept_muted.iter().cloned());
+            plan.notes.extend(restore.kept.iter().cloned());
         }
         let edit = history::Edit {
             by: params.by,
@@ -3067,6 +3073,7 @@ impl Daemon {
                 })?;
         }
         let removes_window = removes_a_window(state.setup.as_ref(), plan.setup.as_ref());
+        state.remember_hidden();
         state.setup = plan.setup;
         // A local caller's recordings folder is one set on this machine: a
         // folder root for network callers (decision 26). Nobody else's is.
@@ -6414,6 +6421,8 @@ fn plan_with_identities(
                     notes.push("hotkeys omitted: kept the current profile's bindings; use hotkeys_set to change or clear them".into());
                 }
             }
+            // An app's undo sends the whole setup from before, too.
+            notes.extend(hidden_apps::keep(state, &mut setup));
             (to_json(setup)?, Vec::new())
         }
         Change::Patch(_) if state.setup.is_none() => {
@@ -6514,7 +6523,11 @@ fn plan_with_identities(
                     changes = diff(&current, &to_json(&setup)?);
                 }
             }
+            if hidden_apps::carry(state, &mut setup, &mut notes) {
+                changes = diff(&current, &to_json(&setup)?);
+            }
             let mut problems = setup.validate_apply(state.setup.as_ref());
+            hidden_apps::check(state, &setup, new_items, &mut problems, &mut notes);
             canvases::check_scene_removal(state, &setup, &mut problems, &mut notes);
             if let Some(message) = relative_folder(&setup.recording.folder) {
                 problems.push(Issue {
@@ -7502,6 +7515,7 @@ impl PickTarget {
             PickTarget::Display(display) => ScreenTarget::Display {
                 display,
                 source: id,
+                hidden: &[],
             },
             PickTarget::Window { source, app, title } => ScreenTarget::Window {
                 app,

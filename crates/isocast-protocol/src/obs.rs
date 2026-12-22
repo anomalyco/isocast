@@ -2017,6 +2017,7 @@ impl<'a, 'v> Importer<'a, 'v> {
                     _ => SourceKind::Display(DisplaySource {
                         display: self.display(&label, s),
                         cursor,
+                        hidden_apps: Vec::new(),
                     }),
                 }
             }
@@ -2030,6 +2031,7 @@ impl<'a, 'v> Importer<'a, 'v> {
                 SourceKind::Display(DisplaySource {
                     display: "main".into(),
                     cursor: flag(s, "show_cursor").unwrap_or(true),
+                    hidden_apps: Vec::new(),
                 })
             }
             "window_capture" => self.window_capture(&label, s)?,
@@ -2045,6 +2047,7 @@ impl<'a, 'v> Importer<'a, 'v> {
                     cursor: flag(s, "capture_cursor")
                         .or(flag(s, "show_cursor"))
                         .unwrap_or(true),
+                    hidden_apps: Vec::new(),
                 })
             }
             "macos-avcapture" | "macos-avcapture-fast" | "av_capture_input" => {

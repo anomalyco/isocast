@@ -143,6 +143,8 @@ pub fn build(ctx: &Context, fields: &[Field], value: &Map<String, Value>) -> Vec
             !(matches!(ctx.kind, "camera" | "microphone")
                 && matches!(f.name.as_str(), "device_name" | "device_model"))
         })
+        // Isocast's own app and `isocast app` change these.
+        .filter(|f| !(ctx.kind == "display" && f.name == "hidden_apps"))
         // The desktop's dialog chooses the window itself, not by its title.
         .filter(|f| !(dev::picked_in_dialog() && ctx.kind == "window" && f.name == "title"))
         .collect();

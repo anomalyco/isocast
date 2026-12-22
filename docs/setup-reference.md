@@ -1529,6 +1529,16 @@ A whole display (OBS's macOS Screen Capture, display mode).
 |---|---|---|
 | `cursor` | boolean | Show the mouse pointer. Default `true`. |
 | `display` | string | "main", or a display's name or id from `isocast devices`. Default `"main"`. |
+| `hidden_apps` | list of [HiddenApp](#hiddenapp) | Apps left out of the picture (macOS): you still see them on this screen, but preview, program, streams, recordings and this source's own file don't. One that isn't running is left out once it opens. Its sound isn't changed (`system_audio.exclude` does that). Notification banners, the Dock and the menu bar aren't the app's own windows, so they still show. Add one at any time; while something records or streams, only a person removes one (`unhide_app`). |
+
+## HiddenApp
+
+An app a display source leaves out of its picture.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (required) | string | Its bundle id, like `com.apple.MobileSMS`. Apps whose id goes on from it (`com.google.Chrome.app.…`, a web app) are left out too. |
+| `name` | string | Its name, for people; the id decides what is left out. |
 
 ## WindowSource
 

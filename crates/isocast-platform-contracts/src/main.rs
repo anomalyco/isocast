@@ -133,6 +133,7 @@ fn capture<P: Platform>(platform: &P) -> Result<Value> {
         ScreenTarget::Display {
             display: "main",
             source: "screen",
+            hidden: &[],
         },
         30,
         false,

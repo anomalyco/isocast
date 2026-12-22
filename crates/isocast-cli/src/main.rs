@@ -31,6 +31,7 @@ mod cue;
 mod data;
 mod debug;
 mod engines;
+mod hidden_apps;
 mod history;
 mod hotkeys;
 mod library;
@@ -731,6 +732,12 @@ enum Command {
     Cover {
         #[command(subcommand)]
         command: cover::Command,
+    },
+    /// Leave chosen apps out of a display source, like Messages or a
+    /// password manager (macOS).
+    App {
+        #[command(subcommand)]
+        command: hidden_apps::Command,
     },
     /// The replay buffer: keep the last seconds of the program in memory,
     /// and save them to a file on demand.
@@ -2157,6 +2164,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Vcam { command } => virtual_camera::run(command),
         Command::Projector { command } => projector::run(command),
         Command::Cover { command } => cover::run(command),
+        Command::App { command } => hidden_apps::run(command),
         Command::Replay { command } => replay::run(command),
         Command::Websocket { command } => websocket::run(command),
         Command::Roots { command } => roots::run(command),
@@ -5704,6 +5712,12 @@ fn devices(json: bool) -> Result<ExitCode> {
                 print!("  binary {binary}");
             }
             println!();
+        }
+    }
+    if !devices.apps.is_empty() {
+        println!("Running apps a display source can hide (`isocast app hide`)");
+        for app in &devices.apps {
+            println!("  {}  {}", app.label(), app.id);
         }
     }
     let p = &devices.permissions;

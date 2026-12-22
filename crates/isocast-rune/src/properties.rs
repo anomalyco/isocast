@@ -1,9 +1,9 @@
 //! Source-wide settings and filter chains, and the selected occurrence's placement.
 //! Keep edits local until Apply: closing the sheet (including Escape) never needs a
 //! compensating edit, and a file or mask can be configured before it goes live.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
-use isocast_protocol::api::SourceRun;
+use isocast_protocol::api::{Method, SourceRun};
 use rune::{El, col, el, row};
 use serde_json::{Map, Value, json};
 
@@ -12,6 +12,7 @@ use crate::{App, kit, model};
 mod devices;
 mod fields;
 mod filters;
+mod hidden;
 #[path = "../../isocast-ui/src/form/schema.rs"]
 mod schema;
 pub(crate) use schema::humanize;
@@ -108,6 +109,8 @@ impl State {
                             && !matches!(
                                 (kind.as_str(), f.name.as_str()),
                                 (_, "name" | "audio" | "filters" | "audio_filters")
+                                    // Not something to show again in passing.
+                                    | ("display", hidden::FIELD)
                                     | ("text", "text" | "file" | "data" | "countdown_seconds")
                                     | ("browser", "url" | "file")
                             )
@@ -244,6 +247,12 @@ fn patch(s: &App) -> Result<Value, String> {
                 changed.insert(list.into(), filters::patch(&p.original[list], &draft[list]));
             }
         }
+        if changed.remove(hidden::FIELD).is_some() {
+            let added = hidden::added(&p.original, &draft);
+            if !added.is_empty() {
+                changed.insert(hidden::FIELD.into(), json!(added));
+            }
+        }
         if !changed.is_empty() {
             changed.insert("id".into(), json!(s.arg));
             patch["sources"] = json!([changed]);
@@ -287,7 +296,8 @@ fn apply(s: &mut App, close: bool) {
             crate::cues::set_after_countdown(s, &id, scene);
         }
     };
-    if patch == json!({}) {
+    let calls = hidden::calls(&s.properties, &s.arg);
+    if patch == json!({}) && calls.is_empty() {
         set_cue(s);
         s.properties.cue = None;
         if close {
@@ -305,6 +315,11 @@ fn apply(s: &mut App, close: bool) {
     let id = s.arg.clone();
     s.properties.saving = true;
     s.properties.error.clear();
+    if patch == json!({}) {
+        set_cue(s);
+        s.properties.cue = None;
+        return finish(s, calls.into(), close);
+    }
     s.edit_then(patch, move |s, ok| {
         // It may be the change that made it a countdown.
         if ok {
@@ -313,12 +328,45 @@ fn apply(s: &mut App, close: bool) {
         if s.dialog != "properties" || s.arg != id || s.properties.generation != generation {
             return;
         }
+        if ok && !calls.is_empty() {
+            return finish(s, calls.into(), close);
+        }
         s.properties.saving = false;
         if ok {
             if close {
                 s.close_dialog();
             } else {
                 reload(s);
+            }
+        }
+    });
+}
+
+/// What a patch can't do, one call after the other.
+fn finish(s: &mut App, mut calls: VecDeque<Method>, close: bool) {
+    let Some(next) = calls.pop_front() else {
+        if close {
+            return s.close_dialog();
+        }
+        // The setup may not have been read again yet; the answers have.
+        let hidden = s.properties.source[hidden::FIELD].clone();
+        reload(s);
+        hidden::set(&mut s.properties, hidden);
+        return;
+    };
+    let (generation, id) = (s.properties.generation, s.arg.clone());
+    s.call(next, move |s, reply| {
+        if s.dialog != "properties" || s.arg != id || s.properties.generation != generation {
+            return;
+        }
+        match reply {
+            Ok(answer) => {
+                hidden::answered(&mut s.properties, &id, answer);
+                finish(s, calls, close);
+            }
+            Err(error) => {
+                s.properties.saving = false;
+                s.properties.error = error.message;
             }
         }
     });

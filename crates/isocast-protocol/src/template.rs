@@ -637,6 +637,7 @@ impl Built {
         let kind = SourceKind::Display(DisplaySource {
             display: query,
             cursor: true,
+            hidden_apps: Vec::new(),
         });
         self.add("screen", "Screen", kind, display.name.clone());
         self.iso.push("screen".into());
@@ -1620,6 +1621,7 @@ mod tests {
             }],
             audio_outputs: Vec::new(),
             audio_apps: Vec::new(),
+            apps: Vec::new(),
             permissions: Permissions {
                 screen_recording: Permission::Granted,
                 camera: Permission::Granted,

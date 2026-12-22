@@ -193,6 +193,7 @@ pub fn init(devices: &Devices, options: &InitOptions) -> Result<Initialized, Str
             SourceKind::Display(DisplaySource {
                 display: query,
                 cursor: true,
+                hidden_apps: Vec::new(),
             })
         }
         Some(_) => {
@@ -813,6 +814,7 @@ mod tests {
             }],
             audio_outputs: Vec::new(),
             audio_apps: Vec::new(),
+            apps: Vec::new(),
             permissions: Permissions {
                 screen_recording: permission,
                 camera: permission,

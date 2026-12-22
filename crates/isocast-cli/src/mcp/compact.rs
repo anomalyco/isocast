@@ -978,8 +978,9 @@ pub(crate) fn check_undo_ownership(
     ))
 }
 
-/// Methods that decide who or what may control the engine, or publish
-/// something. With `--tools all` each is its own tool, with its own approval;
+/// Methods that decide who or what may control the engine, publish
+/// something, or show viewers an app someone hid from them. (While nothing
+/// records or streams, `apply` can take one off the list too.) With `--tools all` each is its own tool, with its own approval;
 /// behind `call` and `run`, one approval would cover them all.
 const PERSON_ONLY: &[&str] = &[
     "remote_enable",
@@ -989,6 +990,7 @@ const PERSON_ONLY: &[&str] = &[
     "folder_roots_set",
     "plugin_add",
     "plugin_set_enabled",
+    "unhide_app",
 ];
 
 fn check_agent_may_call(method: &str, params: Option<&Value>) -> Result<(), String> {

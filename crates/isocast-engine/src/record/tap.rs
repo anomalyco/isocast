@@ -1,6 +1,6 @@
-//! A live output's raw packets. Video has its own budget: a slow encoder
-//! must lose old stream pictures, not pin the compositor's entire pool or
-//! consume the audio stall reserve.
+//! An output's raw packets in delivery order. Pictures and sound have
+//! independent budgets: a stalled video encoder must leave room for audio.
+//! Live taps evict old pictures, files keep the ones already accepted.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -18,19 +18,25 @@ use super::Packet;
 pub(crate) const VIDEO_DEPTH: usize = 8;
 
 pub(super) enum Output<F> {
-    Recording(SyncSender<Packet<F>>),
-    Live(Sender<F>),
+    Direct(SyncSender<Packet<F>>),
+    Queued(Sender<F>),
 }
 
 impl<F> From<SyncSender<Packet<F>>> for Output<F> {
     fn from(tx: SyncSender<Packet<F>>) -> Self {
-        Self::Recording(tx)
+        Self::Direct(tx)
+    }
+}
+
+impl<F> From<Sender<F>> for Output<F> {
+    fn from(tx: Sender<F>) -> Self {
+        Self::Queued(tx)
     }
 }
 
 impl<F> Output<F> {
     pub(super) fn is_recording(&self) -> bool {
-        matches!(self, Self::Recording(_))
+        !matches!(self, Self::Queued(tx) if tx.0.live_misses.is_some())
     }
 
     pub(super) fn video(
@@ -47,9 +53,10 @@ impl<F> Output<F> {
         };
         let mut kept = retain(frame, usage);
         if kept.is_none()
-            && let Self::Live(tx) = self
+            && let Self::Queued(tx) = self
+            && let Some(missed) = &tx.0.live_misses
         {
-            tx.evict_video();
+            tx.evict_video(missed);
             kept = retain(frame, usage);
         }
         match kept {
@@ -60,8 +67,8 @@ impl<F> Output<F> {
 
     pub(super) fn try_send(&self, packet: Packet<F>) -> Result<(), TrySendError<Packet<F>>> {
         match self {
-            Self::Recording(tx) => tx.try_send(packet),
-            Self::Live(tx) => tx.send(packet),
+            Self::Direct(tx) => tx.try_send(packet),
+            Self::Queued(tx) => tx.try_send(packet),
         }
     }
 }
@@ -77,12 +84,13 @@ struct State<F> {
 struct Queue<F> {
     state: Mutex<State<F>>,
     ready: Condvar,
+    video_depth: usize,
     audio_depth: usize,
-    missed_video: Arc<AtomicU64>,
+    // Only live taps can replace an older picture with a newer one.
+    live_misses: Option<Arc<AtomicU64>>,
 }
 
-/// The bounded packets of a program tap, oldest first. Audio keeps its
-/// own stall reserve; video evicts its oldest picture when its budget fills.
+/// The bounded packets of an output, oldest first.
 pub struct Packets<F>(Arc<Queue<F>>);
 
 pub(super) struct Sender<F>(Arc<Queue<F>>);
@@ -91,17 +99,34 @@ pub(super) fn channel<F>(
     audio_depth: usize,
     missed_video: Arc<AtomicU64>,
 ) -> (Sender<F>, Packets<F>) {
+    queue(audio_depth, Some(missed_video))
+}
+
+pub(super) fn recording<F>(tracks: usize) -> (Sender<F>, Packets<F>) {
+    // At 30 fps, 64 shared slots used to run out after 490 ms with
+    // one 10 ms mix track. Reserve one second of those blocks per track.
+    let blocks = super::SAMPLE_RATE as usize / super::AUDIO_CHUNK as usize;
+    queue(blocks * tracks, None)
+}
+
+fn queue<F>(audio_depth: usize, live_misses: Option<Arc<AtomicU64>>) -> (Sender<F>, Packets<F>) {
+    let video_depth = if live_misses.is_some() {
+        VIDEO_DEPTH
+    } else {
+        super::QUEUE_DEPTH
+    };
     let queue = Arc::new(Queue {
         state: Mutex::new(State {
-            packets: VecDeque::with_capacity(audio_depth.saturating_add(VIDEO_DEPTH)),
+            packets: VecDeque::with_capacity(audio_depth.saturating_add(video_depth)),
             video: 0,
             audio: 0,
             senders: 1,
             receiving: true,
         }),
         ready: Condvar::new(),
+        video_depth,
         audio_depth,
-        missed_video,
+        live_misses,
     });
     (Sender(queue.clone()), Packets(queue))
 }
@@ -114,7 +139,7 @@ impl<F> Clone for Sender<F> {
 }
 
 impl<F> Sender<F> {
-    fn evict_video(&self) {
+    fn evict_video(&self, missed: &AtomicU64) {
         let mut state = self.0.state.lock();
         let evicted = state
             .packets
@@ -123,21 +148,27 @@ impl<F> Sender<F> {
             .and_then(|index| state.packets.remove(index));
         if evicted.is_some() {
             state.video -= 1;
-            self.0.missed_video.fetch_add(1, Ordering::Relaxed);
+            missed.fetch_add(1, Ordering::Relaxed);
         }
         drop(state);
         drop(evicted);
     }
 
-    fn send(&self, packet: Packet<F>) -> Result<(), TrySendError<Packet<F>>> {
+    pub(super) fn try_send(&self, packet: Packet<F>) -> Result<(), TrySendError<Packet<F>>> {
         let mut state = self.0.state.lock();
         if !state.receiving {
             return Err(TrySendError::Disconnected(packet));
         }
         let mut evicted = None;
         match &packet {
-            Packet::Video { .. } => {
-                if state.video == VIDEO_DEPTH {
+            Packet::Skipped { .. } | Packet::AudioGap { .. } if self.0.live_misses.is_some() => {
+                return Ok(());
+            }
+            Packet::Video { .. } | Packet::Skipped { .. } => {
+                if state.video == self.0.video_depth {
+                    let Some(missed) = &self.0.live_misses else {
+                        return Err(TrySendError::Full(packet));
+                    };
                     let index = state
                         .packets
                         .iter()
@@ -145,18 +176,16 @@ impl<F> Sender<F> {
                         .expect("the counted video packet is queued");
                     evicted = state.packets.remove(index);
                     state.video -= 1;
-                    self.0.missed_video.fetch_add(1, Ordering::Relaxed);
+                    missed.fetch_add(1, Ordering::Relaxed);
                 }
                 state.video += 1;
             }
-            Packet::Audio { .. } => {
+            Packet::Audio { .. } | Packet::AudioGap { .. } => {
                 if state.audio == self.0.audio_depth {
                     return Err(TrySendError::Full(packet));
                 }
                 state.audio += 1;
             }
-            // Only ISO files get skipped ticks, never a program tap.
-            Packet::Skipped { .. } | Packet::AudioGap { .. } => return Ok(()),
         }
         state.packets.push_back(packet);
         drop(state);
@@ -185,9 +214,8 @@ impl<F> Packets<F> {
         );
         if let Some(packet) = state.packets.pop_front() {
             match &packet {
-                Packet::Video { .. } => state.video -= 1,
-                Packet::Audio { .. } => state.audio -= 1,
-                Packet::Skipped { .. } | Packet::AudioGap { .. } => {}
+                Packet::Video { .. } | Packet::Skipped { .. } => state.video -= 1,
+                Packet::Audio { .. } | Packet::AudioGap { .. } => state.audio -= 1,
             }
             Ok(packet)
         } else if state.senders == 0 {

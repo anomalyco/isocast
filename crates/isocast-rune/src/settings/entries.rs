@@ -2,7 +2,7 @@
 //! command palette both read this list.
 use isocast_protocol::hello::EngineOs;
 
-use super::{App, CAMERA, DIAGNOSTICS, Link, Page, REMOTE, engine, open_page};
+use super::{App, CAMERA, DIAGNOSTICS, Link, Page, REMOTE, SCREEN, engine, open_page};
 
 /// Somewhere a setting is changed.
 #[derive(Clone, Copy)]
@@ -459,6 +459,22 @@ const ENTRIES: &[Entry] = &[
         &["connect", "pair", "network"],
     ),
     window(
+        SCREEN,
+        "screen/hide-apps",
+        "Hide apps from the screen",
+        &[
+            "exclude",
+            "leave out",
+            "privacy",
+            "private",
+            "messages",
+            "notifications",
+            "password",
+            "window",
+            "display capture",
+        ],
+    ),
+    window(
         CAMERA,
         "camera",
         "Virtual camera output",
@@ -492,6 +508,9 @@ fn offered(s: &App, entry: &Entry) -> bool {
     match entry.id {
         "general/updates" => crate::update::automatic_available(),
         "advanced/calibration" => engine::os() == EngineOs::Macos,
+        "screen/hide-apps" => {
+            engine::os() == EngineOs::Macos && crate::sources::screen(s).is_some()
+        }
         "developer" => engine::is_local(),
         "stream/canvas" => setup.is_some_and(|setup| !setup.extra_canvas_ids().is_empty()),
         "stream/own" => setup
