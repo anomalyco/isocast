@@ -1193,6 +1193,167 @@ def scenario_setup(e, cfg, evidence):
             errors.append(err.error)
     require(e.rpc("get")["setup"]["canvas"]["width"] == cfg["canvas"]["width"], "invalid apply changed state")
     evidence["field_errors"] = errors
+    check_history(e, cfg, evidence)
+
+
+def check_history(e, cfg, evidence):
+    """Exercise the real writer, apply path, shutdown and startup together."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def versions():
+        return e.rpc("history_list")["versions"]
+
+    def patch(value, **params):
+        return e.rpc("apply", {"revision": e.rpc("get")["revision"], "patch": value, **params})
+
+    def refused(method, params, field):
+        before = e.rpc("get")["revision"]
+        try:
+            e.rpc(method, params)
+            raise Failure(f"{method} should have refused {field}")
+        except RpcError as err:
+            require(field in str(err), f"{field} missing from {err}")
+        require(e.rpc("get")["revision"] == before, f"refused {method} changed the setup")
+
+    first, = versions()
+    at = first["id"]
+    watch = Watch(e, ["setup_changed"])
+    checkpoint = e.rpc("history_checkpoint", {"name": "Before edits"})["version"]
+    root = e.root / "setup" / "history"
+    require(len(list((root / "objects").iterdir())) == 1, "identical setup stored twice")
+    moved = patch({"scenes": [{"id": "main", "items": [{"source": "bars", "rect": {"x": 6}}]}]},
+                  by="setup-test", message="Align picture")
+    changes = e.rpc("history_diff", {"from": at, "to": moved["version"]})["changes"]
+    require(changes == [{"path": "scenes[main].items[bars].rect.x", "before": 0, "after": 6}], changes)
+    require(versions()[0]["by"] == "setup-test" and versions()[0]["origin"] == "local", "lost attribution")
+    refused("history_restore", {"version": at, "revision": 0}, "revision")
+    refused("history_restore", {"version": at, "only": {}}, "only")
+    patch({"name": "Second edit"})
+    e.rpc("history_undo")
+    require(e.rpc("get")["setup"]["name"] == cfg["name"], "first undo missed the name")
+    e.rpc("history_undo", {"steps": 1})
+    require(not e.rpc("history_diff", {"from": at})["changes"], "second undo bounced forward")
+    refused("history_undo", {}, "no earlier")
+    refused("apply", {"revision": e.rpc("get")["revision"], "patch": {}, "by": "x" * 81}, "by")
+    refused("apply", {"revision": e.rpc("get")["revision"], "patch": {}, "message": "x" * 501}, "message")
+
+    removed = copy.deepcopy(cfg)
+    removed["sources"] = [s for s in cfg["sources"] if s["id"] != "bars"]
+    removed["recording"]["iso"]["sources"] = ["bars2"]
+    removed["scenes"][0]["items"][0]["source"] = "bars2"
+    e.apply(removed)
+    refused("history_restore", {"version": checkpoint, "only": {"scenes": ["main"]}}, "bars")
+    restore = {"version": at, "only": {"sources": ["bars"]}}
+    preview = e.rpc("history_restore", dict(restore, dry_run=True))
+    require(not preview["applied"] and preview["version"] is None and
+            len(e.rpc("get")["setup"]["sources"]) == 2, "dry run mutated setup")
+    saved = e.rpc("history_restore", restore)
+    require(saved["applied"] and saved["changes"] == preview["changes"], "restore disagrees with preview")
+    require(versions()[0]["restored_from"] == at and len(e.rpc("get")["setup"]["sources"]) == 3,
+            "deleted source was not restored")
+    e.rpc("history_restore", {"version": at})
+    require(not e.rpc("history_diff", {"from": at})["changes"], "whole restore lost a field")
+
+    e.rpc("hotkeys_set", {"bindings": {"go": {"keys": "f17", "action": "scene.switch", "args": {"scene": "main"}}}})
+    require("go" in e.rpc("get")["setup"]["hotkeys"], "binding not applied")
+    e.rpc("history_undo")
+    require(not e.rpc("get")["setup"].get("hotkeys") and not e.rpc("history_diff", {"from": at})["changes"],
+            "undo did not restore the initial empty bindings")
+
+    count = len(versions())
+    for gain in range(1, 7):
+        step = patch({"sources": [{"id": "tone", "audio": {"gain_db": gain}}]}, live=True)
+        require(not step.get("version"), "live step published a version")
+    until(lambda: len(versions()) > count, description="settled gesture")
+    require(len(versions()) == count + 1 and versions()[0]["revision"] == step["revision"],
+            "gesture needs one version at the last revision")
+    require("gain 0 → 6 dB" in versions()[0]["summary"][0], "missing effective gain change")
+    settled = versions()[0]["id"]
+    until(lambda: any(event.get("version") == settled for event in watch.events),
+          description="gesture version event")
+    require([event["version"] for event in watch.events if event.get("version")] ==
+            [v["id"] for v in reversed(versions()[:-1])], "missing or duplicate version event")
+    watch.close()
+
+    # A journal write can fail after apply returns. The next undo must land
+    # on the last saved version, without stepping past it.
+    warnings = Watch(e, ["warning"])
+    last = versions()[0]["id"]
+    (root / "objects").rename(root / "held")
+    try:
+        patch({"name": "Missing from history"})
+        until(lambda: any("history" in event["message"].lower() for event in warnings.events),
+              description="nonfatal history warning")
+        require(e.rpc("get")["setup"]["name"] == "Missing from history", "history failure blocked apply")
+    finally:
+        (root / "held").rename(root / "objects")
+        warnings.close()
+    e.rpc("history_undo")
+    require(not e.rpc("history_diff", {"from": last})["changes"], "undo skipped the last good version")
+
+    def concurrent(i):
+        for _ in range(20):
+            try:
+                return patch({"name": f"Concurrent {i}"})["revision"]
+            except RpcError as error:
+                if error.error["code"] != -32001:
+                    raise
+        raise Failure("could not apply after concurrent edit")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        revisions = sorted(pool.map(concurrent, range(8)), reverse=True)
+    require([v["revision"] for v in versions()[:8]] == revisions, "lost or reordered concurrent edits")
+    page = e.rpc("history_list", {"limit": 2, "before": versions()[0]["id"], "collection": first["collection"]})
+    require(page["more"] and page["versions"] == versions()[1:3], "incorrect page boundary")
+
+    secrets = ["fakeURLUser", "fakeURLPass", "fakeOverlayID", "fakeQueryToken", "fakeNoteKey", "fakeFragment"]
+    url = f"https://{secrets[0]}:{secrets[1]}@overlay.invalid/{secrets[2]}?token={secrets[3]}#{secrets[5]}"
+    private = patch({"sources": [{"id": "web", "kind": "browser", "url": url}]},
+                    message=f"stream_key={secrets[4]}", by=e.env["ISOCAST_STREAM_KEY"])["version"]
+    require(versions()[0]["by"] == "[redacted]", "known credential persisted as an author")
+    diff = e.rpc("history_diff", {"from": at})
+    e.rpc("history_checkpoint", {"name": "Private source", "note": f"Bearer {secrets[4]}"})
+    e.stop()
+    log = root / "versions.jsonl"
+    for path in root.rglob("*"):
+        if not WINDOWS:
+            require(path.stat().st_mode & 0o077 == 0, f"history permissions: {path.name}")
+        if path.is_file():
+            contents = path.read_bytes()
+            require(all(s.encode() not in contents and s not in str(diff) for s in secrets),
+                    f"private field in {path.name} or diff")
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    # Damage only this isolated scenario's history, never the live setup.
+    (root / "objects" / rows[2]["object"]).unlink()
+    with log.open("ab") as out:
+        out.write(b'{"torn":')
+    e.start()
+    require(len(versions()) == len(rows), "torn line created a spurious version or lost history")
+    refused("history_diff", {"from": moved["version"]}, "unavailable")
+    patch({"name": "After recovery"})
+    e.rpc("history_restore", {"version": private})
+    require(next(s for s in e.rpc("get")["setup"]["sources"] if s["id"] == "web")["url"] == url,
+            "restore overwrote an unchanged private URL")
+    e.stop()
+    require(len([json.loads(line) for line in log.read_text().splitlines()]) == len(rows) + 2,
+            "log failed to recover after a torn line")
+    # A hand edit while the daemon was down becomes one undoable version.
+    collection = root.parent / "collections" / f"{first['collection']}.toml"
+    original = collection.read_text()
+    edited = re.sub(r'^name = .*$', 'name = "Manual edit"', original, count=1, flags=re.MULTILINE)
+    require(edited != original, "expected a collection name to edit")
+    collection.write_text(edited)
+    e.start()
+    require(len(versions()) == len(rows) + 3 and e.rpc("get")["setup"]["name"] == "Manual edit",
+            "startup missed the hand edit")
+    e.rpc("history_undo")
+    require(not e.rpc("history_diff", {"from": private})["changes"], "could not undo the hand edit")
+    patch({"sources": [{"id": "web", "remove": True}]})
+    refused("history_restore", {"version": private}, "private data")
+    e.rpc("library_create", {"kind": "collection", "id": "alternate", "name": "Alternate", "switch": True})
+    refused("history_restore", {"version": at}, first["collection"])
+    require(versions()[0]["collection"] == "alternate", "no switch version")
+    evidence["history"] = {"versions": len(versions()), "concurrent": len(revisions), "gesture_steps": 6}
 
 
 def scenario_record(e, cfg, evidence):

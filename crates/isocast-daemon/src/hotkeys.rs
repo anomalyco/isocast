@@ -572,6 +572,8 @@ impl Daemon {
         // a whole-map replacement explicitly removed.
         setup.hotkeys = bindings.into();
         self.apply(ApplyParams {
+            message: None,
+            by: None,
             revision: params.revision.unwrap_or(revision),
             change: Change::Setup(Box::new(setup)),
             live: false,
@@ -684,6 +686,8 @@ impl Daemon {
     fn hotkey_patch(&self, patch: Value) -> Result<(), RpcError> {
         let revision = self.state.lock().revision;
         self.apply(ApplyParams {
+            message: None,
+            by: None,
             revision,
             change: Change::Patch(patch),
             live: false,

@@ -198,11 +198,18 @@ fn strip_nulls(value: &Value) -> Value {
 /// Every difference between two documents, in document order.
 pub fn diff(old: &Value, new: &Value) -> Vec<Difference> {
     let mut out = Vec::new();
-    diff_into(old, new, String::new(), &mut out);
+    diff_into(old, new, String::new(), &mut out, false);
     out
 }
 
-fn diff_into(old: &Value, new: &Value, path: String, out: &mut Vec<Difference>) {
+/// Like `diff`, with list ids in brackets to distinguish them from field names.
+pub fn indexed_diff(old: &Value, new: &Value) -> Vec<Difference> {
+    let mut out = Vec::new();
+    diff_into(old, new, String::new(), &mut out, true);
+    out
+}
+
+fn diff_into(old: &Value, new: &Value, path: String, out: &mut Vec<Difference>, indexed: bool) {
     let join = |key: &str| {
         if path.is_empty() {
             key.to_string()
@@ -214,7 +221,7 @@ fn diff_into(old: &Value, new: &Value, path: String, out: &mut Vec<Difference>) 
         (Value::Object(a), Value::Object(b)) => {
             for (key, value) in a {
                 match b.get(key) {
-                    Some(other) => diff_into(value, other, join(key), out),
+                    Some(other) => diff_into(value, other, join(key), out, indexed),
                     None => out.push(removed(join(key), value)),
                 }
             }
@@ -229,15 +236,22 @@ fn diff_into(old: &Value, new: &Value, path: String, out: &mut Vec<Difference>) 
                 (keyed(a) || keyed(b)) && (a.is_empty() || keyed(a)) && (b.is_empty() || keyed(b));
             if identified {
                 let id = |item: &Value| item_key(item).unwrap_or_default().to_string();
+                let entry = |item: &Value| {
+                    if indexed {
+                        format!("{path}[{}]", id(item))
+                    } else {
+                        join(&id(item))
+                    }
+                };
                 for item in a {
                     match b.iter().find(|other| item_key(other) == item_key(item)) {
-                        Some(other) => diff_into(item, other, join(&id(item)), out),
-                        None => out.push(removed(join(&id(item)), item)),
+                        Some(other) => diff_into(item, other, entry(item), out, indexed),
+                        None => out.push(removed(entry(item), item)),
                     }
                 }
                 for item in b {
                     if !a.iter().any(|other| item_key(other) == item_key(item)) {
-                        out.push(added(join(&id(item)), item));
+                        out.push(added(entry(item), item));
                     }
                 }
                 // Order matters too (which scene comes first, which item is

@@ -28,6 +28,7 @@ mod client;
 mod data;
 mod debug;
 mod engines;
+mod history;
 mod hotkeys;
 mod library;
 mod mcp;
@@ -117,6 +118,16 @@ enum MachineCommand {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List setup versions, compare them, save a checkpoint or restore one.
+    History(history::HistoryArgs),
+    /// Undo the last change in this collection, or N changes.
+    Undo {
+        /// Number of edits to undo (default 1).
+        steps: Option<usize>,
+        /// Print the engine's JSON result.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remote-control settings, pairing and client identities.
     Remote(remote::RemoteArgs),
     /// Read a bounded page from a redacted report preview.
@@ -609,6 +620,9 @@ enum Command {
     /// Make a change to the live setup, if it is still at --revision (from
     /// `plan` or `get`; 0 when there is no live setup yet).
     Apply {
+        /// Why this setup changed (at most 500 characters).
+        #[arg(short, long)]
+        message: Option<String>,
         file: Option<PathBuf>,
         #[arg(long)]
         patch: Option<String>,
@@ -1480,6 +1494,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
     }
     isocast_client::Engine::select(target)?;
     match cli.command {
+        Command::History(args) => history::run(args),
+        Command::Undo { steps, json } => history::undo(steps, json),
         Command::Remote(args) => {
             remote::run(args)?;
             Ok(ExitCode::SUCCESS)
@@ -1950,12 +1966,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Plan { file, patch, json } => plan(file.as_deref(), patch.as_deref(), json),
         Command::Apply {
+            message,
             file,
             patch,
             revision,
             live,
             json,
-        } => apply(file.as_deref(), patch.as_deref(), revision, live, json),
+        } => apply(
+            file.as_deref(),
+            patch.as_deref(),
+            revision,
+            live,
+            message,
+            json,
+        ),
         Command::Watch {
             levels,
             kinds,
@@ -4052,11 +4076,14 @@ fn apply(
     patch: Option<&str>,
     revision: u64,
     live: bool,
+    message: Option<String>,
     json: bool,
 ) -> Result<ExitCode> {
     let change = change(file, patch)?;
     let applied: Applied =
         Client::connect_or_launch()?.call(Method::Apply(Box::new(ApplyParams {
+            message,
+            by: Some("cli".into()),
             revision,
             change,
             live,
@@ -4070,6 +4097,9 @@ fn apply(
         println!("note: {note}");
     }
     println!("Live setup is now at revision {}.", applied.revision);
+    if let Some(version) = applied.version {
+        println!("Version {version}");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -4505,9 +4535,16 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
                 continue;
             }
             match event {
-                Event::SetupChanged { revision, by } => println!(
-                    "setup changed: revision {revision}{}",
-                    by.map(|by| format!(" (by {by})")).unwrap_or_default()
+                Event::SetupChanged {
+                    revision,
+                    by,
+                    version,
+                } => println!(
+                    "setup changed: revision {revision}{}{}",
+                    by.map(|by| format!(" (by {by})")).unwrap_or_default(),
+                    version
+                        .map(|id| format!(" (version {id})"))
+                        .unwrap_or_default()
                 ),
                 Event::Started {
                     files,

@@ -113,6 +113,8 @@ struct GetSetupParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ApplyChangeParams {
+    /// Reason for this setup change, shown in history (up to 500 characters).
+    message: Option<String>,
     /// The revision from plan_change or get_setup (0 when there is no live
     /// setup yet). The change is refused if the live setup has moved on.
     revision: u64,
@@ -2052,11 +2054,68 @@ impl Isocast {
     ) -> Result<Json<Applied>, String> {
         let change = to_change(params.change)?;
         self.call(Method::Apply(Box::new(ApplyParams {
+            message: params.message,
+            by: Some("mcp".into()),
             revision: params.revision,
             change,
             live: params.live,
         })))
         .await
+    }
+
+    #[tool(
+        description = "List setup versions, newest first. Use before to page back.",
+        annotations(read_only_hint = true)
+    )]
+    async fn history_list(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::history::HistoryListParams>,
+    ) -> Result<Json<isocast_protocol::history::HistoryList>, String> {
+        self.call(Method::HistoryList(Some(p))).await
+    }
+
+    #[tool(
+        description = "Compare setup versions, or a version with the live setup.",
+        annotations(read_only_hint = true)
+    )]
+    async fn history_diff(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::history::HistoryDiffParams>,
+    ) -> Result<Json<isocast_protocol::history::HistoryDiff>, String> {
+        self.call(Method::HistoryDiff(p)).await
+    }
+
+    #[tool(
+        description = "Restore a setup version, optionally only selected sources and scenes. Use dry_run to preview.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    async fn history_restore(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::history::HistoryRestoreParams>,
+    ) -> Result<Json<isocast_protocol::history::HistoryRestored>, String> {
+        self.call(Method::HistoryRestore(p)).await
+    }
+
+    #[tool(
+        description = "Name and permanently retain the live setup.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn history_checkpoint(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::history::HistoryCheckpointParams>,
+    ) -> Result<Json<isocast_protocol::history::HistoryCheckpoint>, String> {
+        self.call(Method::HistoryCheckpoint(p)).await
+    }
+
+    #[tool(
+        description = "Undo one or more edits to this collection as a new change.",
+        annotations(read_only_hint = false, destructive_hint = true)
+    )]
+    async fn history_undo(
+        &self,
+        Parameters(p): Parameters<isocast_protocol::history::HistoryUndoParams>,
+    ) -> Result<Json<isocast_protocol::history::HistoryRestored>, String> {
+        self.call(Method::HistoryUndo(Some(p))).await
     }
 
     #[tool(

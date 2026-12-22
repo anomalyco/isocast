@@ -21,6 +21,7 @@ pub mod fs;
 pub mod governor;
 pub mod h264;
 pub mod hello;
+pub mod history;
 pub mod hotkeys;
 pub mod init;
 pub mod layout;

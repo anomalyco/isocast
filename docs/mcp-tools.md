@@ -10,7 +10,7 @@ a client, for example:
 claude mcp add isocast -- isocast mcp
 ```
 
-106 tools. Arguments marked required must be given; ids, not names,
+111 tools. Arguments marked required must be given; ids, not names,
 address sources, scenes and clips. Errors name the field and list the
 valid options.
 
@@ -40,6 +40,7 @@ Make a change to the live setup, atomically, if it is still at `revision` and th
 | Argument | Type | Description |
 |---|---|---|
 | `live` | boolean | One step of a gesture (many changes a second, e.g. moving a source smoothly): applied at once and saved to disk a moment after the last step instead of before replying. |
+| `message` | string (optional) | Reason for this setup change, shown in history (up to 500 characters). |
 | `patch` | any | Or a JSON merge patch on the live setup. Lists of items with ids (sources and scenes by "id", scene items by "id" or else "source") merge by id: {"sources":[{"id":"facecam","device":"Capture Card"}]} changes one field, {"sources":[{"id":"iphone","remove":true}]} removes a source. |
 | `revision` (required) | integer | The revision from plan_change or get_setup (0 when there is no live setup yet). The change is refused if the live setup has moved on. |
 | `setup` | object (optional) | A whole new setup to replace the live one (the shape get_setup returns; get_setup_schema has its JSON Schema). |
@@ -289,6 +290,53 @@ Whether Isocast is idle or recording, with live frame and drop counters, the fil
 ## gpu_adapter
 
 Select/return the daemon's graphics adapter without starting capture: Windows DX12 LUID [low, high], or null on other platforms. Shared-preview clients must use this adapter.
+
+## history_checkpoint
+
+Name and permanently retain the live setup.
+
+| Argument | Type | Description |
+|---|---|---|
+| `name` (required) | string | Label for the permanent checkpoint (1–80 characters). |
+| `note` | string (optional) | Why this setup is worth keeping (up to 500 characters). |
+
+## history_diff
+
+Compare setup versions, or a version with the live setup.
+
+| Argument | Type | Description |
+|---|---|---|
+| `from` (required) | string | Starting version id. |
+| `to` | string (optional) | Ending version id; omit for the live setup. |
+
+## history_list
+
+List setup versions, newest first. Use before to page back.
+
+| Argument | Type | Description |
+|---|---|---|
+| `before` | string (optional) | Continue before this version id, exclusive. |
+| `collection` | string (optional) | Only this collection id; defaults to the whole library. |
+| `limit` | integer (optional) | Maximum versions to return (1–2000; default 50). |
+
+## history_restore
+
+Restore a setup version, optionally only selected sources and scenes. Use dry_run to preview.
+
+| Argument | Type | Description |
+|---|---|---|
+| `dry_run` | boolean | Check the result and show changes without applying them. |
+| `only` | HistoryOnly | Restore just these ids, including their absence in that version. |
+| `revision` | integer (optional) | Refuse if the live revision has changed. |
+| `version` (required) | string | Version id in the current collection. |
+
+## history_undo
+
+Undo one or more edits to this collection as a new change.
+
+| Argument | Type | Description |
+|---|---|---|
+| `steps` | integer (optional) | How many changes to step back in this collection. Defaults to one. |
 
 ## hotkeys_actions
 

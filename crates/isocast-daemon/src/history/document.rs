@@ -1,0 +1,302 @@
+//! Only this projection may be hashed, stored, or returned in a history diff.
+//! Stream keys and websocket passwords live outside Setup. Browser sources,
+//! custom servers, plugin settings and free text may still carry credentials.
+
+use anyhow::{Context, Result, bail};
+use isocast_diagnostics::redact::{Redactor, sensitive};
+use isocast_protocol::change::indexed_diff;
+use isocast_protocol::history::{HistoryChange, HistoryDiff, HistoryOnly};
+use isocast_protocol::{AudioSettings, Setup};
+use serde_json::{Value, json};
+
+const MASK: &str = "[redacted]";
+
+pub(super) fn project(setup: &Setup) -> Result<Value> {
+    let mut value = serde_json::to_value(setup)?;
+    // An explicit {} clears bindings on apply, while omission preserves
+    // them. Once live, both empty representations mean no bindings.
+    if let Some(fields) = value.as_object_mut()
+        && fields
+            .get("hotkeys")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.is_empty())
+    {
+        fields.remove("hotkeys");
+    }
+    scrub(&mut value, &mut Redactor::default());
+    Ok(value)
+}
+
+/// Known ingest applications contain no key. Retain these so undoing a
+/// destination removal also restores its server. Other RTMP and overlay
+/// paths can themselves be capabilities. Parse URL fields as a whole:
+/// credentials can contain delimiters that would end a URL in prose.
+fn safe_url(raw: &str, redactor: &mut Redactor) -> String {
+    let Ok(url) = url::Url::parse(raw) else {
+        return MASK.into();
+    };
+    let clean = url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    if clean
+        && matches!(url.scheme(), "rtmp" | "rtmps")
+        && matches!(url.path(), "/app" | "/live" | "/live2" | "/rtmp")
+        && let Some(host) = raw.strip_suffix(url.path())
+        && !host.contains('@')
+        && redactor.credentials(host) == host
+    {
+        return raw.into();
+    }
+    if !clean || (url.scheme() != "file" && !matches!(url.path(), "" | "/")) {
+        let public = &url[url::Position::BeforeHost..url::Position::AfterPort];
+        return format!("{}://{}/{MASK}", url.scheme(), redactor.credentials(public));
+    }
+    redactor.credentials(raw)
+}
+
+fn scrub(value: &mut Value, redactor: &mut Redactor) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if sensitive(key) {
+                    *value = Value::String(MASK.into());
+                } else if matches!(key.as_str(), "url" | "server")
+                    && let Value::String(text) = value
+                {
+                    *text = safe_url(text, redactor);
+                } else {
+                    scrub(value, redactor);
+                }
+            }
+        }
+        Value::Array(values) => {
+            for item in values {
+                scrub(item, redactor);
+            }
+        }
+        Value::String(text) => {
+            let safe = redactor.credentials(text);
+            if safe != *text {
+                // Even a stripped query, fragment or userinfo with no remaining
+                // path needs a marker: never silently load a stripped URL.
+                *text = if safe.contains(MASK) {
+                    safe
+                } else {
+                    format!("{safe}{MASK}")
+                };
+            }
+        }
+        _ => {}
+    }
+}
+
+fn key(item: &Value) -> Option<&str> {
+    ["id", "source", "scene", "kind"]
+        .iter()
+        .find_map(|k| item[*k].as_str())
+}
+
+/// Keep a private value only from the same field of the same live item.
+/// Never send a literal placeholder to an engine, or transplant a credential
+/// to another source just because two arrays now have the same length.
+fn keep_private(target: &mut Value, public: &Value, live: &Value, path: &str) -> Result<()> {
+    if target == public {
+        *target = live.clone();
+        return Ok(());
+    }
+    match target {
+        Value::Object(map) => {
+            for (field, item) in map {
+                keep_private(
+                    item,
+                    &public[field.as_str()],
+                    &live[field.as_str()],
+                    &format!("{path}.{field}"),
+                )?;
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter_mut().enumerate() {
+                let at = if let Some(id) = key(item) {
+                    public
+                        .as_array()
+                        .and_then(|values| values.iter().position(|v| key(v) == Some(id)))
+                } else {
+                    Some(i)
+                };
+                let (safe, raw) =
+                    at.map_or((&Value::Null, &Value::Null), |j| (&public[j], &live[j]));
+                keep_private(item, safe, raw, &format!("{path}[{i}]"))?;
+            }
+        }
+        Value::String(text) if text.contains(MASK) => {
+            bail!(
+                "{path}: this version omits private data; configure this field first or restore only other sources or scenes"
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn restore(live: &Setup, snapshot: Value, only: Option<HistoryOnly>) -> Result<Setup> {
+    let public = project(live)?;
+    let mut target = if let Some(only) = only {
+        if only.sources.is_empty() && only.scenes.is_empty() {
+            bail!("only: give at least one source or scene id");
+        }
+        let mut selected = public.clone();
+        for (field, ids) in [("sources", only.sources), ("scenes", only.scenes)] {
+            let entries = selected[field]
+                .as_array_mut()
+                .context("expected a setup list")?;
+            let saved = snapshot[field]
+                .as_array()
+                .context("missing list in setup version")?;
+            for id in ids {
+                let position = entries.iter().position(|v| v["id"] == id);
+                match (position, saved.iter().find(|v| v["id"] == id)) {
+                    (Some(i), Some(value)) => entries[i] = value.clone(),
+                    (None, Some(value)) => entries.push(value.clone()),
+                    (Some(i), None) => {
+                        entries.remove(i);
+                    }
+                    (None, None) => {
+                        bail!("only.{field}: no {id:?} in either the live setup or that version")
+                    }
+                }
+            }
+        }
+        selected
+    } else {
+        snapshot
+    };
+    keep_private(&mut target, &public, &serde_json::to_value(live)?, "setup")?;
+    // Whole-setup apply treats omitted bindings as "preserve". Restoring a
+    // snapshot from before the first binding needs an explicit clear.
+    if target.get("hotkeys").is_none() && !live.hotkeys.is_absent() {
+        target["hotkeys"] = json!({});
+    }
+    let setup = Setup::from_value(target)?;
+    // Check the exact selection before plan() can repair a removed camera target.
+    if let Some(issue) = setup.validate().first() {
+        bail!("{}: {}; nothing was restored", issue.path, issue.message);
+    }
+    Ok(setup)
+}
+
+pub(super) fn compare(mut before: Value, mut after: Value) -> HistoryDiff {
+    // A source at unity omits the entire audio object. Diff against its
+    // effective defaults so the first gain change reads "0 → 6 dB".
+    // Only expand a default when its counterpart has explicit settings.
+    // Whole-source additions and removals retain their actual wire shape.
+    let audio_ids = |value: &Value| -> std::collections::HashSet<String> {
+        value["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s.get("audio").is_some())
+            .filter_map(|s| s["id"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let (old_audio, new_audio) = (audio_ids(&before), audio_ids(&after));
+    for (setup, other) in [(&mut before, new_audio), (&mut after, old_audio)] {
+        for source in setup["sources"].as_array_mut().into_iter().flatten() {
+            if source.get("audio").is_none()
+                && source["id"].as_str().is_some_and(|id| other.contains(id))
+            {
+                source["audio"] = json!(AudioSettings::default());
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    let mut summary = Vec::new();
+    for diff in indexed_diff(&before, &after) {
+        let change = HistoryChange {
+            path: diff.path,
+            before: diff.from.unwrap_or_default(),
+            after: diff.to.unwrap_or_default(),
+        };
+        if summary.len() < 8 {
+            summary.push(describe(&change, &before, &after));
+        }
+        changes.push(change);
+    }
+    if changes.len() > summary.len() {
+        summary.push(format!("{} more changes", changes.len() - summary.len()));
+    }
+    HistoryDiff { changes, summary }
+}
+
+fn short(s: &str) -> String {
+    let mut chars = s.chars();
+    let mut out: String = chars
+        .by_ref()
+        .take(100)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::Bool(b) => Some(if *b { "on" } else { "off" }.into()),
+        Value::Number(n) => Some(n.to_string().trim_end_matches(".0").into()),
+        Value::String(s) => Some(short(s)),
+        _ => None,
+    }
+}
+
+fn describe(change: &HistoryChange, before: &Value, after: &Value) -> String {
+    let mut label = String::new();
+    let mut field = change.path.as_str();
+    for (list, kind) in [
+        ("scenes", "scene"),
+        ("sources", "source"),
+        ("canvases", "canvas"),
+    ] {
+        let Some((id, rest)) = field
+            .strip_prefix(list)
+            .and_then(|s| s.strip_prefix('['))
+            .and_then(|s| s.split_once(']'))
+        else {
+            continue;
+        };
+        let name = [after, before].into_iter().find_map(|setup| {
+            setup[list].as_array()?.iter().find(|v| v["id"] == id)?["name"].as_str()
+        });
+        label = match name {
+            Some(name) if name != id => format!("{} ({id})", short(name)),
+            _ => id.to_owned(),
+        };
+        if rest.is_empty() {
+            let verb = if change.before.is_null() {
+                "Added"
+            } else {
+                "Removed"
+            };
+            return format!("{verb} {kind} {label}");
+        }
+        label.push_str(": ");
+        field = rest.trim_start_matches('.');
+        break;
+    }
+    let (field, suffix) = match field {
+        "audio.gain_db" => ("gain", " dB"),
+        "audio.muted" => ("mute", ""),
+        "audio.offset_ms" => ("sync offset", " ms"),
+        _ => (field, ""),
+    };
+    let what = format!("{label}{}", short(&field.replace('_', " ")));
+    match (scalar(&change.before), scalar(&change.after)) {
+        (Some(a), Some(b)) => format!("{what} {a} → {b}{suffix}"),
+        (_, Some(b)) => format!("{what}: {b}{suffix}"),
+        _ if change.after.is_null() => format!("Removed {what}"),
+        _ if change.before.is_null() => format!("Added {what}"),
+        _ => format!("Changed {what}"),
+    }
+}

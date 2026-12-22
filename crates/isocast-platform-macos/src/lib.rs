@@ -560,6 +560,19 @@ pub(crate) fn hard_links_possible_fd(file: &std::fs::File) -> bool {
     )
 }
 
+/// Order a private journal write before its index entry without flushing
+/// the entire drive's cache on every edit. The journal also uses full
+/// syncs at checkpoints, after a burst and on shutdown.
+pub fn journal_barrier(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the borrowed File keeps this descriptor open for the call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == -1 {
+        // Other filesystems may not implement barrier fsync.
+        return file.sync_all();
+    }
+    Ok(())
+}
+
 /// Write 4 KB at the start of `probe` and fsync it, timed. Plain fsync,
 /// not F_FULLFSYNC (what Rust's `sync_data` does here), which would flush
 /// the drive's whole cache and slow the recording it measures.

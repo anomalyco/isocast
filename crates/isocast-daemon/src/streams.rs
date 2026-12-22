@@ -1228,6 +1228,8 @@ impl Daemon {
         id: Option<String>,
     ) -> Result<StreamDestinations, RpcError> {
         let applied = self.apply(ApplyParams {
+            message: None,
+            by: None,
             revision,
             change: Change::Setup(Box::new(setup)),
             live: false,

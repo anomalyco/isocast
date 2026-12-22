@@ -54,6 +54,8 @@ pub fn set_audio(client: &mut Client, source: &str, change: &AudioChange) -> Res
     }
     let patch = serde_json::json!({ "sources": [{ "id": source, "audio": settings }] });
     client.call(Method::Apply(Box::new(ApplyParams {
+        message: None,
+        by: Some("cli".into()),
         revision: live.revision,
         change: Change::Patch(patch),
         live: false,
@@ -168,6 +170,8 @@ pub fn set_iso_audio(
         "recording": { "iso": { "source_audio": { source: audio } } }
     });
     client.call(Method::Apply(Box::new(ApplyParams {
+        message: None,
+        by: Some("cli".into()),
         revision: live.revision,
         change: Change::Patch(patch),
         live: false,

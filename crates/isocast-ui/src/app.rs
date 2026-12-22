@@ -1101,6 +1101,8 @@ impl App {
                 s.most_in_flight = s.most_in_flight.max(s.inflight.len());
                 s.last_sent = Some(crate::clock::now());
                 ApplyParams {
+                    message: None,
+                    by: Some("app".into()),
                     revision,
                     change,
                     live,

@@ -181,6 +181,11 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         | Method::Get(_)
         | Method::Plan(_)
         | Method::Apply(_)
+        | Method::HistoryList(_)
+        | Method::HistoryDiff(_)
+        | Method::HistoryRestore(_)
+        | Method::HistoryCheckpoint(_)
+        | Method::HistoryUndo(_)
         | Method::Watch(_)
         | Method::Start(_)
         | Method::Stop(_)
@@ -320,6 +325,11 @@ mod tests {
         }
         for json in [
             r#"{"method":"status"}"#,
+            r#"{"method":"history_list"}"#,
+            r#"{"method":"history_diff","params":{"from":"a"}}"#,
+            r#"{"method":"history_checkpoint","params":{"name":"saved"}}"#,
+            r#"{"method":"history_restore","params":{"version":"a"}}"#,
+            r#"{"method":"history_undo"}"#,
             r#"{"method":"virtual_camera_status"}"#,
             r#"{"method":"virtual_camera_start"}"#,
             r#"{"method":"virtual_camera_stop"}"#,

@@ -208,6 +208,8 @@ fn apply(s: &mut App) {
     // recommended setup onto a newer edit, even during a pending reload.
     let revision = opt.revision;
     let params = ApplyParams {
+        message: None,
+        by: Some("app".into()),
         revision,
         change: Change::Setup(Box::new(result.setup.clone())),
         live: false,

@@ -52,6 +52,16 @@ pub enum Method {
     /// Make a change, if the live setup is still at `revision` and the
     /// result has no problems. Returns [`Applied`].
     Apply(Box<ApplyParams>),
+    /// List setup versions, newest first, optionally filtered by collection.
+    HistoryList(Option<crate::history::HistoryListParams>),
+    /// Compare two setup versions or one version with the live setup.
+    HistoryDiff(crate::history::HistoryDiffParams),
+    /// Restore a version as a new change. Can preview or limit the change to specific ids.
+    HistoryRestore(crate::history::HistoryRestoreParams),
+    /// Save a named version of the live setup that is never pruned.
+    HistoryCheckpoint(crate::history::HistoryCheckpointParams),
+    /// Step back through this collection's edits, skipping checkpoints and prior undo actions.
+    HistoryUndo(Option<crate::history::HistoryUndoParams>),
     /// Turn this connection into a stream of [`Event`] notifications until
     /// it closes. Returns [`Live`] first. Its params are optional and pick
     /// the kinds of events sent (`{"except": ["levels"]}` for all but the
@@ -915,6 +925,12 @@ pub struct Switched {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct ApplyParams {
+    /// Why the setup changed, for history (at most 500 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Client label for history (at most 80 characters). The engine records origin separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
     /// The revision the change was planned against.
     pub revision: u64,
     #[serde(flatten)]
@@ -1205,6 +1221,9 @@ pub struct Plan {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Applied {
+    /// History id of the new version, when available. A live gesture gets one when it settles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     /// The new live revision.
     pub revision: u64,
     pub changes: Vec<Difference>,
@@ -1218,6 +1237,9 @@ pub enum Event {
     /// The live setup changed.
     SetupChanged {
         revision: u64,
+        /// History id of the new version, when available. A live gesture gets one when it settles.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
         /// The client on another computer that changed it (its name).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,

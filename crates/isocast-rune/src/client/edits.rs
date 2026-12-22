@@ -257,6 +257,8 @@ impl App {
             };
             let revision = s.inflight.back().map_or(s.revision, |(_, base)| base + 1);
             let params = ApplyParams {
+                message: None,
+                by: Some("app".into()),
                 revision,
                 change,
                 live: edit.pipelines(),

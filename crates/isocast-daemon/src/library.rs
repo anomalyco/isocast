@@ -592,6 +592,8 @@ impl Daemon {
             // other, saved with it.
             let at = self.state.lock().revision;
             let applied = self.apply(ApplyParams {
+                message: None,
+                by: None,
                 revision: at,
                 change: Change::Patch(serde_json::json!({ "name": name })),
                 live: false,
@@ -843,6 +845,7 @@ impl Daemon {
         let written = state
             .file
             .set_current((&collection_id, &profile_id), (&names.0, &names.1));
+        let version = self.history.switched(&state, &mut notes);
         // Each collection remembers its own on-air and Studio preview ids.
         let mut on_air = None;
         if collection_changed || state.scene != view.scene {
@@ -885,6 +888,7 @@ impl Daemon {
             notes.extend(self.data.load_collection(&file));
         }
         self.publish(Event::SetupChanged {
+            version,
             revision,
             by: crate::callers::by(),
         });

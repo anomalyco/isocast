@@ -289,6 +289,20 @@ fn params(variant: &Value, schemas: &Map<String, Value>) -> (Vec<Value>, Option<
             shapes = list.iter().map(&resolve).collect();
         }
     }
+    // A flattened choice (apply: setup or patch) also has shared fields,
+    // e.g. revision and history labels. Use the specific branch schemas
+    // first, then the shared properties; only top-level requirements apply
+    // to every alternative.
+    if choice && body.get("properties").is_some() {
+        shapes.push(body.clone());
+    }
+    let required: BTreeSet<&str> = body
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     let mut descriptors = Vec::new();
     let mut seen = BTreeSet::new();
     let mut complete = true;
@@ -297,13 +311,6 @@ fn params(variant: &Value, schemas: &Map<String, Value>) -> (Vec<Value>, Option<
             complete = false;
             continue;
         };
-        let required: BTreeSet<&str> = shape
-            .get("required")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
         for (key, node) in props {
             if !seen.insert(key.clone()) {
                 continue;
@@ -314,7 +321,7 @@ fn params(variant: &Value, schemas: &Map<String, Value>) -> (Vec<Value>, Option<
                 d.insert("description".into(), text.clone());
             }
             d.insert("schema".into(), node.clone());
-            if !optional && !choice && required.contains(key.as_str()) {
+            if !optional && required.contains(key.as_str()) {
                 d.insert("required".into(), json!(true));
             }
             descriptors.push(Value::Object(d));
@@ -358,6 +365,10 @@ pub fn result(method: &str, g: &mut SchemaGenerator) -> Option<(String, Schema)>
         "get" | "watch" => of::<api::Live>(g),
         "plan" => of::<api::Plan>(g),
         "apply" => of::<api::Applied>(g),
+        "history_list" => of::<crate::history::HistoryList>(g),
+        "history_diff" => of::<crate::history::HistoryDiff>(g),
+        "history_restore" | "history_undo" => of::<crate::history::HistoryRestored>(g),
+        "history_checkpoint" => of::<crate::history::HistoryCheckpoint>(g),
         "start" | "split" => of::<api::Started>(g),
         "stop" => of::<api::Report>(g),
         "request_stop" => of::<api::StopAccepted>(g),
@@ -590,6 +601,16 @@ mod tests {
         let plan = method("plan");
         assert!(!plan["params"].as_array().unwrap().is_empty());
         assert!(plan.get("x-isocast-params").is_some());
+        let apply = method("apply");
+        let args = apply["params"].as_array().unwrap();
+        for name in ["setup", "patch", "live", "by", "message", "revision"] {
+            let arg = args.iter().find(|arg| arg["name"] == name).unwrap();
+            assert_eq!(
+                arg["required"].as_bool().unwrap_or(false),
+                name == "revision",
+                "{name}"
+            );
+        }
         // Streams say what follows the result.
         assert!(method("watch")["x-isocast-stream"]["server"]["$ref"].is_string());
         // Tuples become draft-07 `items` arrays.

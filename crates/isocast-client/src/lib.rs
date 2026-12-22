@@ -704,7 +704,27 @@ impl Client {
     pub fn call<T: DeserializeOwned>(&mut self, method: Method) -> Result<T> {
         let status = matches!(method, Method::Status);
         let id = self.next_id();
-        let mut result = self.request(&Request::new(id, method))?;
+        let mut request = Request::new(id, method);
+        let mut result = match (self.request(&request), &mut request.method) {
+            // Older engines reject these fields while parsing, before dispatch.
+            // Never replay a change on a transport failure or an apply error.
+            (Err(err), Method::Apply(params))
+                if (params.by.is_some() || params.message.is_some())
+                    && err.downcast_ref::<DaemonError>().is_some_and(|e| {
+                        e.code() == RpcError::INVALID_PARAMS
+                            && ["by", "message"].iter().any(|field| {
+                                e.0.message
+                                    .starts_with(&format!("params.{field}: unknown field "))
+                            })
+                    }) =>
+            {
+                params.by = None;
+                params.message = None;
+                request.id = self.next_id();
+                self.request(&request)?
+            }
+            (other, _) => other?,
+        };
         // A running (older) daemon cannot report a client-side handoff
         // decision. Carry it in the existing diagnostics object for CLI
         // status --json and MCP get_status without changing the wire schema.

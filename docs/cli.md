@@ -7,6 +7,12 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
 
 ## Commands
 
+- [`isocast history`](#isocast-history)
+  - [`isocast history show`](#isocast-history-show)
+  - [`isocast history diff`](#isocast-history-diff)
+  - [`isocast history restore`](#isocast-history-restore)
+  - [`isocast history checkpoint`](#isocast-history-checkpoint)
+- [`isocast undo`](#isocast-undo)
 - [`isocast remote`](#isocast-remote)
   - [`isocast remote status`](#isocast-remote-status)
   - [`isocast remote enable`](#isocast-remote-enable)
@@ -165,6 +171,8 @@ Isocast: scene-based recording with per-source ISO files, controlled from the co
 Usage: isocast [OPTIONS] <COMMAND>
 
 Commands:
+  history      List setup versions, compare them, save a checkpoint or restore one
+  undo         Undo the last change in this collection, or N changes
   remote       Remote-control settings, pairing and client identities
   report-file  Read a bounded page from a redacted report preview
   report       Create a private, redacted bug-report zip. Nothing is uploaded unless you pass --submit
@@ -230,6 +238,114 @@ Options:
   -V, --version          Print version
 
 Getting started: `isocast permissions` shows what macOS allows, `isocast setup init --apply` makes a setup from this Mac's devices, `isocast frame` saves a picture of the program, `isocast start --seconds 10` records a test, and `isocast status` shows how it went. Agents: `isocast mcp`.
+```
+
+## isocast history
+
+```text
+List setup versions, compare them, save a checkpoint or restore one
+
+Usage: isocast history [OPTIONS] [COMMAND]
+
+Commands:
+  show        Show a version's author, time, message and summary
+  diff        Compare two versions, or one with the live setup
+  restore     Apply an old version as a new change in the current collection
+  checkpoint  Save a named version that will never be pruned
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --engine <ENGINE>          Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --limit <LIMIT>            List at most this many versions (default 50)
+      --before <BEFORE>          Continue the list before this version id
+      --collection <COLLECTION>  List versions of this collection id
+      --json                     Print the engine's JSON result
+  -h, --help                     Print help
+```
+
+## isocast history show
+
+```text
+Show a version's author, time, message and summary
+
+Usage: isocast history show [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Version id from the history list
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print the engine's JSON result
+  -h, --help             Print help
+```
+
+## isocast history diff
+
+```text
+Compare two versions, or one with the live setup
+
+Usage: isocast history diff [OPTIONS] <FROM> [TO]
+
+Arguments:
+  <FROM>  Starting version id
+  [TO]    Ending version id (default: live setup)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print the engine's JSON result
+  -h, --help             Print help
+```
+
+## isocast history restore
+
+```text
+Apply an old version as a new change in the current collection
+
+Usage: isocast history restore [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Version id in this collection
+
+Options:
+      --engine <ENGINE>      Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --only <KIND:ID>       Restore just source:ID or scene:ID. Repeat to select several
+      --dry-run              Check the restore and show changes without applying them
+      --revision <REVISION>  Refuse if the live revision has changed
+      --json                 Print the engine's JSON result
+  -h, --help                 Print help
+```
+
+## isocast history checkpoint
+
+```text
+Save a named version that will never be pruned
+
+Usage: isocast history checkpoint [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Checkpoint name (1 to 80 characters)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --note <NOTE>      Why this setup is worth keeping
+      --json             Print the engine's JSON result
+  -h, --help             Print help
+```
+
+## isocast undo
+
+```text
+Undo the last change in this collection, or N changes
+
+Usage: isocast undo [OPTIONS] [STEPS]
+
+Arguments:
+  [STEPS]  Number of edits to undo (default 1)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print the engine's JSON result
+  -h, --help             Print help
 ```
 
 ## isocast remote
@@ -1710,6 +1826,7 @@ Arguments:
 
 Options:
       --engine <ENGINE>      Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+  -m, --message <MESSAGE>    Why this setup changed (at most 500 characters)
       --patch <PATCH>        
       --revision <REVISION>  
       --live                 One step of a gesture: apply at once and save to disk a moment later (for scripts sending many changes a second)

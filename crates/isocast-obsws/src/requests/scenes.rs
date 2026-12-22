@@ -92,6 +92,8 @@ fn edit(
     let reply = change(&mut setup)?;
     if setup.scenes != old.scenes {
         *apply = Some(ApplyParams {
+            message: None,
+            by: None,
             revision: world.revision,
             change: Change::Setup(Box::new(setup)),
             live: false,

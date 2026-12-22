@@ -167,6 +167,8 @@ impl Daemon {
 
     fn apply_canvases(&self, revision: u64, setup: Setup) -> Result<Canvases, RpcError> {
         let applied = self.apply(ApplyParams {
+            message: None,
+            by: None,
             revision,
             change: Change::Setup(Box::new(setup)),
             live: false,

@@ -97,6 +97,7 @@ mod data;
 mod debug;
 mod diagnostics;
 mod governor;
+mod history;
 mod hotkeys;
 #[cfg(windows)]
 mod isolated;
@@ -288,6 +289,7 @@ fn main() -> ExitCode {
                 PARENT_OWNED.store(true, Ordering::SeqCst);
             }
             daemon.load_setup();
+            daemon.start_history();
             daemon.load_machine();
             daemon.recover_recordings();
             #[cfg(windows)]
@@ -1060,8 +1062,9 @@ struct Daemon {
     saved: Mutex<HashMap<PathBuf, u64>>,
     /// The newest live change not yet saved (revision, setup, files), for
     /// the saver thread; signalled when it changes.
-    live_save: Mutex<Option<(u64, Setup, store::Target)>>,
+    live_save: Mutex<Option<(u64, Arc<Setup>, store::Target)>>,
     live_saved: Condvar,
+    history: history::History,
     /// Connections watching events.
     watchers: Mutex<Vec<Watcher>>,
     /// isocastd's processor use, for `status`.
@@ -1760,6 +1763,7 @@ impl Daemon {
         let _ = self.stream_stop(Default::default());
         self.stop_engine();
         self.flush_live_save();
+        self.history.stop();
         self.data.flush();
         // After the recording's end went out: OBS clients hear ExitStarted
         // and a close, not a dropped socket.
@@ -1921,6 +1925,11 @@ impl Daemon {
                 plan(&state, *change, &self.plugins, Some(&mut check_shader)).and_then(to_json)
             }
             Method::Apply(params) => self.apply(*params).and_then(to_json),
+            Method::HistoryList(params) => self.history_list(params.unwrap_or_default()).and_then(to_json),
+            Method::HistoryDiff(params) => self.history_diff(params).and_then(to_json),
+            Method::HistoryRestore(params) => self.history_restore(params).and_then(to_json),
+            Method::HistoryCheckpoint(params) => self.history_checkpoint(params).and_then(to_json),
+            Method::HistoryUndo(params) => self.history_undo(params.unwrap_or_default()).and_then(to_json),
             Method::Split => self
                 .split_take()
                 .map(|split| Started {
@@ -2403,6 +2412,15 @@ impl Daemon {
     }
 
     fn apply(&self, params: ApplyParams) -> Result<Applied, RpcError> {
+        self.apply_inner(params, None).map(|(applied, _)| applied)
+    }
+
+    fn apply_inner(
+        &self,
+        params: ApplyParams,
+        restore: Option<history::Restore>,
+    ) -> Result<(Applied, Option<Arc<Setup>>), RpcError> {
+        history::check_labels(params.by.as_deref(), params.message.as_deref())?;
         // A network caller's change is checked first, outside the lock
         // (it may look a browser source's host up): developer settings,
         // files, URLs and folders (decision 25). The change is then made
@@ -2474,11 +2492,15 @@ impl Daemon {
         // Nothing changes: no new revision, so other clients' plans stay
         // valid, and nothing to save or announce.
         if plan.changes.is_empty() {
-            return Ok(Applied {
-                revision: state.revision,
-                changes: Vec::new(),
-                notes: plan.notes,
-            });
+            return Ok((
+                Applied {
+                    version: None,
+                    revision: state.revision,
+                    changes: Vec::new(),
+                    notes: plan.notes,
+                },
+                None,
+            ));
         }
         // A plugin may only move `recording.folder` to a recordings folder
         // there is already, nor plant a hotkey that records elsewhere
@@ -2509,6 +2531,17 @@ impl Daemon {
         {
             roots::normalize_browser_urls(setup);
         }
+        if restore.as_ref().is_some_and(|r| r.dry_run) {
+            return Ok((
+                Applied {
+                    version: None,
+                    revision: state.revision,
+                    changes: plan.changes,
+                    notes: plan.notes,
+                },
+                plan.setup.map(Arc::new),
+            ));
+        }
         // A network caller moving a destination clears its key before
         // anything else changes; refused (engine untouched) if it can't.
         let cleared = self.clear_moved_keys(state.setup.as_ref(), plan.setup.as_ref())?;
@@ -2537,10 +2570,28 @@ impl Daemon {
         // a while, and status, switches and frames shouldn't wait for it.
         let (prepared, target) = state.file.prepare();
         notes.extend(prepared);
-        let to_save = match (&state.setup, target) {
-            (Some(setup), Some(target)) => Some((setup.clone(), target)),
-            _ => None,
-        };
+        // Queue in revision order, even when another apply wins the race
+        // to save the live files. Both writers share this immutable copy.
+        let setup = state.setup.as_ref().map(|s| Arc::new(s.clone()));
+        let version = setup.as_ref().and_then(|setup| {
+            self.history.changed(
+                &state,
+                setup.clone(),
+                history::Edit {
+                    by: params.by,
+                    message: params.message,
+                    live: params.live,
+                    restore,
+                },
+                &mut notes,
+            )
+        });
+        let mut to_save = setup.clone().zip(target);
+        let deferred = params.live && to_save.is_some();
+        if deferred && let Some((setup, target)) = to_save.take() {
+            *self.live_save.lock() = Some((state.revision, setup, target));
+            self.live_saved.notify_all();
+        }
         if !state
             .scene_ids()
             .contains(&state.scene.clone().unwrap_or_default())
@@ -2567,6 +2618,7 @@ impl Daemon {
             self.forget_unused_windows();
         }
         self.publish(Event::SetupChanged {
+            version: version.clone(),
             revision,
             by: callers::by(),
         });
@@ -2576,28 +2628,24 @@ impl Daemon {
         for event in vertical_events {
             self.publish(event);
         }
-        if let Some((setup, target)) = to_save {
-            if params.live {
-                // Saved by the saver thread once the gesture pauses.
-                *self.live_save.lock() = Some((revision, setup, target));
-                self.live_saved.notify_all();
-                return Ok(Applied {
-                    revision,
-                    changes: plan.changes,
-                    notes,
-                });
+        if !deferred {
+            if let Some((setup, target)) = to_save {
+                notes.extend(self.save(revision, &setup, &target));
             }
-            notes.extend(self.save(revision, &setup, &target));
+            if let Some(message) = self.state.lock().file.info().save_error {
+                self.publish(Event::Warning { message });
+            }
+            self.follow_collection();
         }
-        if let Some(message) = self.state.lock().file.info().save_error {
-            self.publish(Event::Warning { message });
-        }
-        self.follow_collection();
-        Ok(Applied {
-            revision,
-            changes: plan.changes,
-            notes,
-        })
+        Ok((
+            Applied {
+                version,
+                revision,
+                changes: plan.changes,
+                notes,
+            },
+            setup,
+        ))
     }
 
     /// Write `setup` (at `revision`) to the collection and profile files of
@@ -2690,6 +2738,8 @@ impl Daemon {
         }
         let revision = self.state.lock().revision;
         let mut applied = self.apply(ApplyParams {
+            message: Some("Initialized setup".into()),
+            by: None,
             revision,
             change: Change::Setup(Box::new(made.setup.clone())),
             live: false,
@@ -3823,6 +3873,8 @@ impl Daemon {
                 (state.revision, replaced.map(|live| live.name.clone()))
             };
             let applied = self.apply(ApplyParams {
+                message: None,
+                by: None,
                 revision,
                 change: Change::Setup(Box::new(setup)),
                 live: false,
