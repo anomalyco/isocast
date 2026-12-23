@@ -35,6 +35,8 @@ pub struct State {
     starting_record: bool,
     starting_stream: bool,
     streams_left: usize,
+    /// Which press the stream calls on their way are for.
+    stream_press: u64,
     starting_replay: bool,
     starting_camera: bool,
     installing_camera: bool,
@@ -122,7 +124,7 @@ fn record_label(s: &App) -> &'static str {
 
 /// Shared by the dock, transport and keyboard shortcuts.
 pub fn record(s: &mut App) {
-    if !can_record(s) {
+    if s.pressed_twice("record") || !can_record(s) {
         return;
     }
     let Some(status) = s.session.status.as_mut() else {
@@ -230,7 +232,7 @@ fn can_split(s: &App) -> bool {
 }
 
 fn pause(s: &mut App) {
-    if !can_pause(s) {
+    if s.pressed_twice("pause") || !can_pause(s) {
         return;
     }
     let resume = live(s).is_some_and(|x| x.paused);
@@ -382,12 +384,25 @@ pub(crate) fn programs(s: &App) -> Vec<CanvasId> {
 fn can_stream(s: &App) -> bool {
     s.connected()
         && s.session.status.is_some()
-        && !s.session.busy_stream
-        && !s.session.busy_canvas_stream
+        && (seen_early(s) || !s.session.busy_stream && !s.session.busy_canvas_stream)
         && (s.session.setup.is_some() || stream_on(s))
 }
 
+/// Viewers see the program although going live isn't finished: another
+/// service is still being reached. It can be stopped already.
+fn seen_early(s: &App) -> bool {
+    let live = |x: &StreamStatus| x.state == StreamState::Live;
+    s.session.busy_stream
+        && s.controls.starting_stream
+        && (s.session.streams.iter().any(live)
+            || s.session.stream.as_ref().is_some_and(live)
+            || extra_streams(s).any(|(_, streams)| streams.iter().any(live)))
+}
+
 fn stream_label(s: &App) -> &'static str {
+    if seen_early(s) {
+        return "Stop Streaming";
+    }
     if s.session.busy_stream || s.session.busy_canvas_stream {
         return if s.controls.starting_stream {
             "Connecting…"
@@ -404,7 +419,7 @@ fn stream_label(s: &App) -> &'static str {
 }
 
 pub fn stream(s: &mut App) {
-    if !can_stream(s) {
+    if s.pressed_twice("stream") || !can_stream(s) {
         return;
     }
     let start = !stream_on(s);
@@ -469,6 +484,8 @@ pub fn stream(s: &mut App) {
     }
     s.controls.starting_stream = start;
     s.controls.streams_left = canvases.len();
+    s.controls.stream_press += 1;
+    let press = s.controls.stream_press;
     s.session.busy_stream = true;
     s.session.busy_canvas_stream = canvases.iter().any(|id| !id.is_main());
     for id in canvases {
@@ -483,6 +500,10 @@ pub fn stream(s: &mut App) {
         };
         let before = destinations(s, id).to_vec();
         request::<Streaming>(s, method, move |s, result| {
+            // Stopped before it had finished starting.
+            if press != s.controls.stream_press {
+                return;
+            }
             if start && let Ok(reply) = &result {
                 started_notes(s, &reply.notes);
             }
@@ -554,7 +575,7 @@ fn replay_on(s: &App) -> bool {
 }
 
 fn replay(s: &mut App) {
-    if !ready(s) || s.session.busy_replay || s.session.saving_replay {
+    if s.pressed_twice("replay") || !ready(s) || s.session.busy_replay || s.session.saving_replay {
         return;
     }
     let start = !replay_on(s);

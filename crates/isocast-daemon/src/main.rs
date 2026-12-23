@@ -3147,6 +3147,7 @@ impl Daemon {
             self.live_saved.notify_all();
         }
         let mut on_air = None;
+        let mut staged = None;
         if !state
             .scene_ids()
             .contains(&state.scene.clone().unwrap_or_default())
@@ -3165,10 +3166,16 @@ impl Daemon {
             .as_ref()
             .is_some_and(|preview| !state.scene_ids().contains(preview))
         {
-            state.preview = None;
+            // Studio Mode goes on, as it does in another collection: without a
+            // preview the next scene chosen would go straight on air.
+            state.preview = state.scene.clone();
             if let Some(engine) = &state.engine {
-                engine.set_preview(None);
+                engine.set_preview(state.preview.clone());
             }
+            staged = Some(match state.preview.clone() {
+                Some(scene) => Event::PreviewChanged { scene },
+                None => Event::PreviewCleared,
+            });
         }
         let vertical_events = sync_canvases(&mut state, &vertical_before, false);
         self.show_log.record_setup(&state, self.cover.on());
@@ -3198,7 +3205,7 @@ impl Daemon {
                 transition: None,
             });
         }
-        for event in vertical_events {
+        for event in staged.into_iter().chain(vertical_events) {
             self.publish(event);
         }
         if !deferred {
@@ -6168,7 +6175,7 @@ fn sync_canvases(state: &mut State, before: &[(CanvasId, bool)], reset: bool) ->
 ///   collection): it starts from the main canvas's current scene and
 ///   preview, never from choices it had before;
 /// - staying unlinked: its choices stay, unless the setup lost their scenes
-///   (then the main scene, and no preview).
+///   (then the main scene, and in preview the one it has on air).
 ///
 /// Called with the state held, as the main canvas's scene and preview are
 /// updated; returns the events to publish once it is released.
@@ -6244,7 +6251,11 @@ fn sync_canvas(
                 .get(&canvas)
                 .is_some_and(|scene| !ids.contains(scene));
             if fresh || preview_gone {
-                let preview = if fresh { state.preview.clone() } else { None };
+                let preview = if fresh {
+                    state.preview.clone()
+                } else {
+                    state.canvas_scenes.get(&canvas).cloned()
+                };
                 match &preview {
                     Some(scene) => state.canvas_previews.insert(canvas, scene.clone()),
                     None => state.canvas_previews.remove(&canvas),
@@ -7723,6 +7734,45 @@ mod tests {
         assert!(daemon.state.try_read().is_none()); // no new live demand before freeze
         drop(guard);
         assert!(daemon.state.try_read().is_some());
+    }
+
+    #[test]
+    fn removing_the_scene_in_preview_leaves_studio_mode_on() {
+        let root =
+            std::env::temp_dir().join(format!("isocast-studio-{}", callers::session_token(0)));
+        let daemon = Arc::new(Daemon::default());
+        let scene = |id: &str| serde_json::json!({ "id": id, "name": id, "items": [] });
+        let mut setup = serde_json::to_value(Setup::quick(&["tone".into()]).unwrap()).unwrap();
+        setup["scenes"] = serde_json::json!([scene("one"), scene("two"), scene("three")]);
+        setup["vertical"] = serde_json::json!({ "follow_main": false });
+        setup["recording"]["folder"] = root.to_str().into();
+        {
+            let mut state = daemon.state.lock();
+            state.file = store::Store::new(root.join("setup.toml"));
+            state.setup = Some(serde_json::from_value(setup).unwrap());
+            state.scene = Some("one".into());
+            state.preview = Some("two".into());
+            state.canvas_scenes = [(CanvasId::Vertical, "three".into())].into();
+            state.canvas_previews = [(CanvasId::Vertical, "two".into())].into();
+        }
+        let revision = daemon.state.read().revision;
+        let patch = serde_json::json!({ "scenes": [{ "id": "two", "remove": true }] });
+        daemon
+            .apply(ApplyParams {
+                message: None,
+                by: None,
+                revision,
+                change: Change::Patch(patch),
+                live: false,
+            })
+            .unwrap();
+        // With nothing in preview, the next scene chosen would go on air.
+        let state = daemon.state.read();
+        assert_eq!(state.preview.as_deref(), Some("one"));
+        let vertical = state.canvas_previews.get(&CanvasId::Vertical);
+        assert_eq!(vertical.map(String::as_str), Some("three"));
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

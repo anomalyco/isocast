@@ -198,7 +198,7 @@ fn missing_removals_into(document: &Value, patch: &Value, path: &str, out: &mut 
 
 /// What identifies an item of a list: its `id`, or for scene items without
 /// one, its `source`.
-fn item_key(item: &Value) -> Option<&str> {
+pub fn item_key(item: &Value) -> Option<&str> {
     item.get("id")
         .and_then(Value::as_str)
         .or_else(|| item.get("source").and_then(Value::as_str))

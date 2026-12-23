@@ -55,6 +55,14 @@ impl Desk {
         desk
     }
 
+    /// The connection goes, as `gone` says, and is back at once.
+    pub fn reconnect(&mut self, gone: Update) {
+        self.send(gone);
+        self.send(Update::Link(Link::Connected, String::new()));
+        let live = serde_json::from_value(self.live()).unwrap();
+        self.send(Update::Watching(Box::new(live)));
+    }
+
     fn live(&self) -> Value {
         json!({
             "revision": self.revision,

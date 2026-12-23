@@ -60,6 +60,14 @@ impl App {
         let Some(preview) = s.staged().cloned() else {
             return;
         };
+        // The scene that went off air is staged now. The end of a
+        // double-click, or Return held down, would put it straight back.
+        let back = s.taken_off.as_ref() == Some(&(canvas, preview.clone()));
+        if self.pressed_twice("take") && back {
+            return;
+        }
+        let s = &mut self.session;
+        s.taken_off = s.on_air().map(|scene| (canvas, scene.clone()));
         if canvas.is_main() {
             s.preview = s.scene.replace(preview);
         } else if let Some(old) = s.canvas_scenes.insert(canvas, preview) {

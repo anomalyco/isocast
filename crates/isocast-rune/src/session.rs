@@ -8,6 +8,8 @@
 //! This is plain data; `App` (app.rs) changes it, sends the calls and tells
 //! the areas what changed ([`Changed`]).
 
+mod undo;
+
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -167,8 +169,11 @@ pub struct Session {
     pub applies_stale: u64,
     pub(crate) last_sent: Option<Instant>,
     pub(crate) waiting: bool,
-    undo: Vec<Option<Value>>,
-    redo: Vec<Option<Value>>,
+    undo: Vec<undo::Step>,
+    redo: Vec<undo::Step>,
+    /// The step the newest change here is, while nobody else has made one:
+    /// whether it is the last of `redo`, or of `undo`.
+    newest: Option<bool>,
     last_undo: Option<(String, Instant)>,
     pub status: Option<Status>,
     /// The stream as one: the only destination's status, or every
@@ -197,6 +202,8 @@ pub struct Session {
     /// The scene in each extra canvas's own preview (Studio Mode).
     pub canvas_previews: HashMap<CanvasId, String>,
     pub preview: Option<String>,
+    /// What this window's last take took off air, and from which canvas.
+    pub(crate) taken_off: Option<(CanvasId, String)>,
     pub studio: bool,
     pub selection: Option<Selection>,
     /// The extra canvas chosen for the canvas monitor beside the others
@@ -550,14 +557,47 @@ impl Session {
             _ => false,
         };
         self.last_undo = key.map(|k| (k.to_string(), now));
-        if same || self.shown.is_none() {
+        let Some(before) = self.shown.clone().filter(|_| !same) else {
             return;
-        }
-        self.undo.push(self.shown.clone());
+        };
+        self.undo.push(undo::Step {
+            before,
+            after: None,
+        });
         if self.undo.len() > 100 {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// The change `remember` was for is in the setup shown now.
+    pub(crate) fn remembered(&mut self) {
+        self.newest = Some(false);
+        self.completed();
+    }
+
+    /// The engine finished the newest change its own way: what it made of it
+    /// is part of that change.
+    pub(crate) fn completed(&mut self) {
+        let step = match self.newest {
+            Some(true) => self.redo.last_mut(),
+            Some(false) => self.undo.last_mut(),
+            None => None,
+        };
+        if let Some(step) = step {
+            step.after.clone_from(&self.shown);
+        }
+    }
+
+    /// The setup changed elsewhere. That is no part of a gesture here, but
+    /// this window may have asked for it another way (a restored version).
+    pub(crate) fn changed_elsewhere(&mut self) {
+        self.last_undo = None;
+        if self.undo.last().is_some_and(|step| step.after.is_none()) {
+            self.remembered();
+        } else {
+            self.newest = None;
+        }
     }
 
     /// Forget the undo history (the live setup became another scene
@@ -568,18 +608,23 @@ impl Session {
         self.last_undo = None;
     }
 
-    /// The setup to go back to, if any (and remember where it came from).
-    pub(crate) fn take_undo(&mut self) -> Option<Value> {
-        let previous = self.undo.pop()??;
-        self.redo.push(self.shown.clone());
+    /// The setup without the last change made here, or with the last one
+    /// taken back made again.
+    pub(crate) fn step(&mut self, redo: bool) -> Option<Value> {
+        let now = self.shown.clone()?;
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        // One that changes nothing any more is no step.
+        let next = std::iter::from_fn(|| from.pop()).find_map(|step| step.taken_back(&now))?;
+        to.push(undo::Step {
+            before: now,
+            after: Some(next.clone()),
+        });
         self.last_undo = None;
-        Some(previous)
-    }
-
-    pub(crate) fn take_redo(&mut self) -> Option<Value> {
-        let next = self.redo.pop()??;
-        self.undo.push(self.shown.clone());
-        self.last_undo = None;
+        self.newest = Some(!redo);
         Some(next)
     }
 }

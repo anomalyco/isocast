@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use isocast_protocol::api::{Applied, ApplyParams, Live, Method};
 use isocast_protocol::change::{Change, merge_patch};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::daemon::{CallError, Link};
-use crate::session::{Edit, EditChange, EditOptions, Session};
+use crate::session::{Edit, EditChange, EditOptions};
 use crate::{App, model};
 
 const PIPELINE: usize = 2;
@@ -76,9 +76,17 @@ impl App {
         // This window's own edits are shown already, so what is new here was
         // done elsewhere. Another collection is another show: it just opens.
         self.animate |= was_loaded && !switched && s.confirmed != setup;
+        let before = (s.revision, s.confirmed_setup());
         s.confirm(setup, live.revision);
         s.loaded = true;
         self.recompute();
+        if before.1 != self.session.confirmed_setup() {
+            if before.0 == self.session.revision {
+                self.session.completed();
+            } else {
+                self.session.changed_elsewhere();
+            }
+        }
         if switched {
             for done in std::mem::take(&mut self.client.completions) {
                 done(self, false);
@@ -151,7 +159,8 @@ impl App {
         };
         self.client.reload_at = None;
         s.last_refusal = None;
-        if !options.not_undoable {
+        let undoable = !options.not_undoable;
+        if undoable {
             s.remember(options.key.as_deref());
         }
         if options.key.is_some()
@@ -172,46 +181,72 @@ impl App {
             });
         }
         self.recompute();
+        if undoable {
+            self.session.remembered();
+        }
         self.pump();
     }
 
     pub fn undo(&mut self) {
-        self.step_history(Session::take_undo);
+        self.step_history(false);
     }
 
     pub fn redo(&mut self) {
-        self.step_history(Session::take_redo);
+        self.step_history(true);
     }
 
-    fn step_history(&mut self, take: fn(&mut Session) -> Option<Value>) {
+    fn step_history(&mut self, redo: bool) {
         if !self.connected() {
             return;
         }
-        while let Some(mut setup) = take(&mut self.session) {
-            // A history step must never toggle developer mode.
-            let now = self.session.setup_json();
-            if let Some(map) = setup.as_object_mut() {
-                if let Some(dev) = now.and_then(|v| v.get("developer")) {
-                    map.insert("developer".into(), dev.clone());
-                } else {
-                    map.remove("developer");
-                }
-            }
-            if now != Some(&setup) {
-                // "Restored…" with its own Undo is no longer so.
-                if self.notice.as_ref().is_some_and(|n| n.offers()) {
-                    self.notice = None;
-                }
-                self.enqueue(
-                    EditChange::Setup(setup),
-                    EditOptions {
-                        not_undoable: true,
-                        ..EditOptions::default()
-                    },
-                );
-                break;
+        let Some(mut setup) = self.session.step(redo) else {
+            return;
+        };
+        let kept = self.keep_muted(&mut setup);
+        // A history step must never toggle developer mode.
+        let now = self.session.setup_json();
+        if let Some(map) = setup.as_object_mut() {
+            if let Some(dev) = now.and_then(|v| v.get("developer")) {
+                map.insert("developer".into(), dev.clone());
+            } else {
+                map.remove("developer");
             }
         }
+        // "Restored…" with its own Undo is no longer so.
+        if self.notice.as_ref().is_some_and(|n| n.offers()) {
+            self.notice = None;
+        }
+        self.enqueue(
+            EditChange::Setup(setup),
+            EditOptions {
+                not_undoable: true,
+                ..EditOptions::default()
+            },
+        );
+        if !kept.is_empty() {
+            self.toast(format!("{}.", kept.join(". ")));
+        }
+    }
+
+    /// While people hear them, a step in history never unmutes a source: the
+    /// engine's own undo doesn't either. Returns what it says about each.
+    fn keep_muted(&self, setup: &mut Value) -> Vec<String> {
+        let on_air = crate::controls::recording(self) || crate::controls::stream_on(self);
+        let (Some(now), Some(sources)) = (&self.session.setup, setup["sources"].as_array_mut())
+        else {
+            return Vec::new();
+        };
+        let mut kept = Vec::new();
+        for source in sources.iter_mut().filter(|_| on_air) {
+            let id = source["id"].as_str().unwrap_or_default();
+            if let Some(muted) = now.source(id).filter(|src| src.audio.muted)
+                && source["audio"]["muted"] != true
+            {
+                kept.push(format!("{} stays muted", model::source_name(muted)));
+                *source = merge_patch(source, &json!({"audio": {"muted": true}}));
+            }
+        }
+        kept
     }
 
     pub(super) fn pump(&mut self) {

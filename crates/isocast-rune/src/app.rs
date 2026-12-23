@@ -1,6 +1,7 @@
 //! Rune owns one state per window. Worker replies enter only at the poll
 //! boundary, before the view for that frame is built.
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -8,9 +9,9 @@ use std::time::{Duration, Instant};
 use rune::{Tx, Waker};
 
 use crate::{
-    alerts, canvas, client, controls, cover, cues, daemon::Link, desktop, diagnostics, engine,
-    history, hotkeys, library, mixer, palette, preview, projectors, properties, remote, scenes,
-    session::Session, settings, shows, sources, wizard,
+    alerts, canvas, client, clock, controls, cover, cues, daemon::Link, desktop, diagnostics,
+    engine, history, hotkeys, library, mixer, palette, preview, projectors, properties, remote,
+    scenes, session::Session, settings, shows, sources, wizard,
 };
 
 /// Ask for a wake this soon to draw at the next refresh. Due before it at 60
@@ -31,6 +32,9 @@ pub struct Notice {
     until: f64,
     offer: Option<Offer>,
 }
+
+/// A press this soon after the last one is the end of a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// A notice's one button.
 #[derive(Clone)]
@@ -101,12 +105,13 @@ pub struct App {
     pub menu: Option<usize>,
     pub exit: bool,
     pub quit: desktop::Quit,
+    /// When each button that does the opposite the next time was last pressed.
+    pressed: HashMap<&'static str, Instant>,
     /// Something came, went or moved that nobody pressed for here: it moves
     /// as it would after a press. Rune lands such changes at once otherwise.
     pub animate: bool,
     /// The room the lines under the program took when last drawn.
     pub lines: Cell<f32>,
-    clear_focus: bool,
     welcome_checked: bool,
     initial_panel: Option<String>,
     initial_wait: Duration,
@@ -136,13 +141,20 @@ impl App {
         !self.dialog.is_empty() || self.confirmation.is_some() || self.quit != desktop::Quit::Idle
     }
 
+    /// The end of a double-click on `button`, which would undo what its start
+    /// did: stop and start again, so that a show just ended is live once more.
+    pub fn pressed_twice(&mut self, button: &'static str) -> bool {
+        let now = clock::now();
+        let last = self.pressed.insert(button, now);
+        last.is_some_and(|at| now - at < DOUBLE_CLICK)
+    }
+
     pub fn connected(&self) -> bool {
         self.session.link == Some(Link::Connected) && self.session.loaded
     }
 
     pub fn open_dialog(&mut self, kind: &str, arg: impl Into<String>) {
         self.menu = None;
-        self.clear_focus = true;
         self.kit = Default::default();
         self.dialog = kind.to_owned();
         self.arg = arg.into();
@@ -159,7 +171,6 @@ impl App {
             self.dialog.clear();
             self.arg.clear();
         }
-        self.clear_focus = true;
     }
 
     pub fn confirm(
@@ -336,9 +347,6 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             changed |= pump(s, now, tx);
         }
         changed |= pump(s, now, tx);
-    }
-    if std::mem::take(&mut s.clear_focus) {
-        tx.blur();
     }
     if settings::poll(s, now, tx) {
         s.palette.changed(true);

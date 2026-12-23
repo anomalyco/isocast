@@ -3,6 +3,8 @@
 
 mod edits;
 mod scenes;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +57,15 @@ pub struct ClientState {
     reload_at: Option<f64>,
     last_edit_at: Option<f64>,
     edit_at: Option<f64>,
+    /// What was running when the connection went, until the engine says what
+    /// runs now.
+    running: Running,
+}
+
+#[derive(Default)]
+struct Running {
+    stream: bool,
+    recording: bool,
 }
 
 impl Default for ClientState {
@@ -75,6 +86,7 @@ impl Default for ClientState {
             reload_at: None,
             last_edit_at: None,
             edit_at: None,
+            running: Running::default(),
         }
     }
 }
@@ -385,6 +397,8 @@ impl App {
         self.client.edit_at = None;
         self.client.reload_at = None;
         self.client.status_at = None;
+        self.client.running.stream |= crate::controls::stream_on(self);
+        self.client.running.recording |= crate::controls::recording(self);
         self.session.loaded = false;
         cover::disconnected(self);
         self.zoom = Default::default();
@@ -503,7 +517,35 @@ impl App {
             crate::zoom::read(app, zoomed, asked);
             app.prune_selection();
             diagnostics::status_changed(app);
+            app.say_what_ended();
         });
+    }
+
+    /// What was running when the engine went away and isn't any more. It may
+    /// be back so soon that nothing else says viewers see nothing.
+    fn say_what_ended(&mut self) {
+        let was = std::mem::take(&mut self.client.running);
+        let stream = was.stream && !crate::controls::stream_on(self);
+        let recording = was.recording
+            && self
+                .session
+                .status
+                .as_ref()
+                .is_some_and(|x| x.state == EngineState::Idle);
+        let ended = match (stream, recording) {
+            (true, true) => "Your stream and recording ended",
+            (true, false) => "Your stream ended",
+            (false, true) => "Your recording ended",
+            (false, false) => return,
+        };
+        let more = if recording {
+            " See Diagnostics › Recovery."
+        } else {
+            ""
+        };
+        self.error(format!(
+            "{ended}: the engine stopped or couldn’t be reached.{more}"
+        ));
     }
 
     pub fn load_devices(&mut self) {
