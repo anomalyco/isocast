@@ -266,6 +266,8 @@ fn corner(desk: &Desk, monitor: &str, [across, down]: Point) -> Point {
 }
 
 const PROGRAM: &str = "canvas:program";
+/// How far the handle that turns a mask is from it.
+const KNOB: f32 = 22.;
 
 #[test]
 fn items_in_the_picture_follow_the_pointer_and_stay() {
@@ -318,6 +320,120 @@ fn items_in_the_picture_follow_the_pointer_and_stay() {
             );
         }
     }
+}
+
+/// The camera with a mask of half its size in its middle, being edited.
+fn masked() -> Desk {
+    let mut desk = open();
+    desk.change(|setup| {
+        setup["sources"][0]["filters"] = json!([
+            {"id": "round", "kind": "shape_mask", "shape": "circle", "width": 0.5, "height": 0.5}
+        ]);
+    });
+    desk.rt.update(|s, _| {
+        s.layout.preview.snapping = false;
+        crate::canvas::edit_mask(s, "camera-inset", "round");
+    });
+    desk.settle();
+    desk.shows("Editing mask: Camera");
+    desk
+}
+
+/// A number of that mask, as the window has it.
+fn mask(desk: &Desk, field: &str) -> f32 {
+    let shown = desk.rt.state.session.setup_json().unwrap();
+    let filter = &shown["sources"][0]["filters"][0];
+    let usual = if field == "rotation" { 0. } else { 0.5 };
+    filter[field].as_f64().unwrap_or(usual) as f32
+}
+
+/// A point of the mask, from its middle in halves of its size.
+fn mask_point(desk: &Desk, [across, down]: Point) -> Point {
+    let x = mask(desk, "x") + mask(desk, "width") / 2. * across;
+    let y = mask(desk, "y") + mask(desk, "height") / 2. * down;
+    corner(desk, PROGRAM, [x, y])
+}
+
+#[test]
+fn a_mask_and_its_handles_follow_the_pointer_and_stay() {
+    let ratio = 270. / 480.;
+    for (part, side, by) in [
+        ("The mask", [0., 0.], [-20., 14.]),
+        ("The mask’s right edge", [1., 0.], [16., 0.]),
+        ("The mask’s bottom edge", [0., 1.], [0., 12.]),
+        (
+            "The mask’s bottom right corner",
+            [1., 1.],
+            [16., 16. * ratio],
+        ),
+    ] {
+        let at = |desk: &Desk| {
+            let [x, y] = mask_point(desk, side);
+            // An edge moves one way only.
+            [
+                if by[0] == 0. { 0. } else { x },
+                if by[1] == 0. { 0. } else { y },
+            ]
+        };
+        let grab = mask_point(&masked(), side);
+        let name = format!("{part} on the camera, a normal setup, 1280×800");
+        check(
+            &masked,
+            Thing {
+                name,
+                grab,
+                by,
+                waits: true,
+                at: &at,
+            },
+        );
+    }
+}
+
+#[test]
+fn a_mask_turns_with_the_pointer_and_stays() {
+    let mut desk = masked();
+    let middle = mask_point(&desk, [0., 0.]);
+    // The handle that turns it is straight above it.
+    let top = mask_point(&desk, [0., -1.]);
+    let grab = [top[0], top[1] - KNOB];
+    let far = middle[1] - grab[1];
+    let around = |degrees: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        [middle[0] + far * sin, middle[1] - far * cos]
+    };
+    let what = "The mask’s turning handle, a normal setup, 1280×800";
+    desk.hold(grab);
+    assert_eq!(
+        mask(&desk, "rotation"),
+        0.,
+        "{what}: turns when it is pressed"
+    );
+    for degrees in [10, 25, 50, 80, 130, 100, 70] {
+        let degrees = degrees as f32;
+        desk.take(around(degrees));
+        let off = (mask(&desk, "rotation") - degrees).abs();
+        assert!(off <= 2., "{what}: {off}° from the pointer at {degrees}°");
+    }
+    desk.let_go(around(70.));
+    let turn = |desk: &Desk| [mask(desk, "rotation"), 0.];
+    assert!(
+        (turn(&desk)[0] - 70.).abs() <= 2.,
+        "{what}: ends at {}°",
+        turn(&desk)[0]
+    );
+    desk.is_free(what, &turn);
+
+    let mut desk = masked();
+    desk.hold(grab);
+    desk.take(around(60.));
+    desk.escape();
+    desk.let_go(around(60.));
+    assert_eq!(
+        mask(&desk, "rotation"),
+        0.,
+        "{what}: Escape leaves it turned"
+    );
 }
 
 #[test]

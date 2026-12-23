@@ -198,3 +198,74 @@ fn only_a_whole_screen_on_a_mac_offers_to_zoom_to_the_mouse() {
         desk.rt.update(|s, _| s.close_dialog());
     }
 }
+
+/// The end of a double-click must not undo what its start did, however fast
+/// the engine is: a stream just ended would be live again.
+#[test]
+fn a_double_click_on_an_output_does_one_thing() {
+    let live = |state: &str| {
+        json!({"id": "main", "service": "custom", "server": "rtmp://127.0.0.1/live",
+            "state": state, "enabled": true, "key_set": true})
+    };
+    let mut desk = Desk::new();
+    desk.status["stream"] = live("live");
+    desk.status["state"] = json!("recording");
+    desk.wait(4.);
+    desk.calls.clear();
+    desk.click("controls-stream");
+    let (id, _) = desk.asks("stream_stop");
+    desk.status["stream"] = live("offline");
+    desk.answer(id, live("offline"));
+    desk.wait(4.);
+    desk.shows("Start Streaming");
+    desk.click("controls-stream");
+    assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+
+    desk.click("controls-record");
+    let (id, _) = desk.asks("request_stop");
+    desk.status["state"] = json!("idle");
+    desk.answer(id, json!({"session_id": 1, "finalizing": false}));
+    desk.wait(4.);
+    desk.click("controls-record");
+    assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    desk.click("controls-record");
+    desk.asks("start");
+}
+
+/// Going live is finished once every service has answered, which one that is
+/// down takes ten seconds over. Viewers of the others see the program by then.
+#[test]
+fn a_stream_can_be_stopped_while_another_service_is_still_being_reached() {
+    let one = |id: &str, state: &str| {
+        json!({"id": id, "service": "custom", "server": "rtmp://127.0.0.1/live",
+            "state": state, "enabled": true, "key_set": true})
+    };
+    let mut desk = Desk::new();
+    desk.setup["stream"] = json!({"service": "custom", "server": "rtmp://127.0.0.1/live"});
+    desk.status["stream"] = one("main", "offline");
+    desk.changed("a stream");
+    desk.wait(4.);
+    desk.calls.clear();
+    desk.click("controls-stream");
+    let (start, _) = desk.asks("stream_start");
+    // Nobody sees anything yet: there is nothing to stop.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    desk.click("controls-stream");
+    assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+
+    desk.event(json!({"type": "stream", "stream": one("main", "live")}));
+    desk.settle();
+    desk.shows("Stop Streaming");
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    desk.click("controls-stream");
+    let (stop, _) = desk.asks("stream_stop");
+    // The start gives up because of it: that is no news.
+    desk.refuse(start, -32000, "the stream was stopped before it went live");
+    desk.status["stream"] = one("main", "offline");
+    desk.answer(stop, one("main", "offline"));
+    desk.wait(1.);
+    desk.hides("Couldn’t start streaming");
+    desk.shows("Start Streaming");
+}

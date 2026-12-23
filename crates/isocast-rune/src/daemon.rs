@@ -1,6 +1,7 @@
 //! The link to isocastd, through `isocast-client` as the CLI uses it: a
 //! worker thread that makes calls in order (any method of the API, by
-//! [`Method`]), and a watcher thread that follows the daemon's events and
+//! [`Method`]; the ones that can take long don't hold up the rest), and a
+//! watcher thread that follows the daemon's events and
 //! reconnects when it goes away. Nothing here knows what the calls mean;
 //! replies and events go back to the window's thread as [`Update`]s, where
 //! `App` hands each reply to the closure that asked for it.
@@ -164,7 +165,11 @@ pub fn start(deliver: impl Fn(Update) + Send + Clone + 'static) -> Sender<Reques
     let worker_deliver = deliver.clone();
     thread::Builder::new()
         .name("isocastd calls".into())
-        .spawn(move || worker(rx, worker_deliver))
+        .spawn(move || {
+            worker(rx, move |request, line| {
+                answer(request, line, &worker_deliver)
+            })
+        })
         .expect("spawn a thread");
     thread::Builder::new()
         .name("isocastd events".into())
@@ -174,92 +179,135 @@ pub fn start(deliver: impl Fn(Update) + Send + Clone + 'static) -> Sender<Reques
 }
 
 /// A worker with a connection of its own, for a call that can't wait behind
-/// another (`cover`): stopping a recording can hold the first for minutes.
+/// anything asked before it (`cover`).
 #[allow(dead_code)] // The Rune app's.
-pub fn start_urgent(deliver: impl Fn(Update) + Send + 'static) -> Sender<Request> {
+pub fn start_urgent(deliver: impl Fn(Update) + Send + Clone + 'static) -> Sender<Request> {
     let (tx, rx) = channel();
     thread::Builder::new()
         .name("isocastd urgent calls".into())
-        .spawn(move || worker(rx, deliver))
+        .spawn(move || worker(rx, move |request, line| answer(request, line, &deliver)))
         .expect("spawn a thread");
     tx
 }
 
-fn worker(rx: Receiver<Request>, deliver: impl Fn(Update)) {
-    let mut client: Option<(Client, u64)> = None;
+/// A worker's connection, and the link's generation it was made in.
+type Line = Option<(Client, u64)>;
+
+fn worker<L: Default>(
+    rx: Receiver<Request>,
+    answer: impl Fn(Request, &mut L) + Send + Clone + 'static,
+) {
+    let mut line = L::default();
     while let Ok(request) = rx.recv() {
-        // Offline previews live in this process. Never regenerate one for
-        // Send (or retry a send whose reply may have been lost).
-        if crate::engine::is_local()
-            && let Method::BugReport(params) = &request.method
-            && let Some(id) = params
-                .preview_id
-                .as_deref()
-                .and_then(|id| id.strip_prefix("app-"))
-        {
-            let mut params = params.clone();
-            params.preview_id = Some(id.into());
-            deliver(Update::Reply {
-                id: request.id,
-                result: offline_report(&params),
-            });
-            continue;
+        if takes_long(&request.method) {
+            // What was asked before it is done; what comes next, a scene
+            // switch or a mute, can't wait for it.
+            let answer = answer.clone();
+            thread::spawn(move || answer(request, &mut L::default()));
+        } else {
+            answer(request, &mut line);
         }
-        let generation = LINK_GENERATION.load(Ordering::SeqCst);
-        let connection = match client.take() {
-            Some((c, at)) if at == generation => Ok(c),
-            _ => connect(),
-        };
-        let mut c = match connection {
-            Ok(c) => c,
-            Err(error) => {
-                if crate::engine::is_local()
-                    && let Method::BugReport(params) = &request.method
-                    && !params.submit
-                    && params.preview_id.is_none()
-                {
-                    deliver(Update::Reply {
-                        id: request.id,
-                        result: offline_report(params),
-                    });
-                    continue;
-                }
-                deliver(Update::Reply {
-                    id: request.id,
-                    result: Err(CallError {
-                        message: format!("Can't reach isocastd: {error:#}"),
-                        code: None,
-                    }),
-                });
-                continue;
-            }
-        };
-        let result: anyhow::Result<Value> = c.call(request.method);
-        let result = match result {
-            Ok(value) => {
-                client = Some((c, generation));
-                Ok(value)
-            }
-            Err(error) => match error.downcast_ref::<DaemonError>() {
-                // The daemon refused: the connection is still good.
-                Some(refusal) => {
-                    client = Some((c, generation));
-                    Err(CallError {
-                        message: refusal.0.message.clone(),
-                        code: Some(refusal.code()),
-                    })
-                }
-                None => Err(CallError {
-                    message: format!("Lost isocastd: {error:#}"),
-                    code: None,
-                }),
-            },
-        };
+    }
+}
+
+/// Calls the engine answers once a network, a disk, a device or a person has:
+/// going live waits for every service, a stop for the files to be finished.
+fn takes_long(method: &Method) -> bool {
+    matches!(
+        method,
+        Method::Start(_)
+            | Method::Stop(_)
+            | Method::StreamStart(_)
+            | Method::StreamStop(_)
+            | Method::ReplayStart(_)
+            | Method::ReplayStop(_)
+            | Method::ReplaySave(_)
+            | Method::VirtualCameraStart
+            | Method::VirtualCameraStop
+            | Method::VirtualCameraInstall
+            | Method::VirtualCameraRemove
+            | Method::ScreenPick(_)
+            | Method::RequestPermissions(_)
+            | Method::Doctor(_)
+            | Method::SpeedTest(_)
+            | Method::Optimize(_)
+            | Method::MachineCalibrate
+            | Method::BugReport(_)
+    )
+}
+
+fn answer(request: Request, client: &mut Line, deliver: &impl Fn(Update)) {
+    // Offline previews live in this process. Never regenerate one for
+    // Send (or retry a send whose reply may have been lost).
+    if crate::engine::is_local()
+        && let Method::BugReport(params) = &request.method
+        && let Some(id) = params
+            .preview_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix("app-"))
+    {
+        let mut params = params.clone();
+        params.preview_id = Some(id.into());
         deliver(Update::Reply {
             id: request.id,
-            result,
+            result: offline_report(&params),
         });
+        return;
     }
+    let generation = LINK_GENERATION.load(Ordering::SeqCst);
+    let connection = match client.take() {
+        Some((c, at)) if at == generation => Ok(c),
+        _ => connect(),
+    };
+    let mut c = match connection {
+        Ok(c) => c,
+        Err(error) => {
+            if crate::engine::is_local()
+                && let Method::BugReport(params) = &request.method
+                && !params.submit
+                && params.preview_id.is_none()
+            {
+                deliver(Update::Reply {
+                    id: request.id,
+                    result: offline_report(params),
+                });
+                return;
+            }
+            deliver(Update::Reply {
+                id: request.id,
+                result: Err(CallError {
+                    message: format!("Can't reach isocastd: {error:#}"),
+                    code: None,
+                }),
+            });
+            return;
+        }
+    };
+    let result: anyhow::Result<Value> = c.call(request.method);
+    let result = match result {
+        Ok(value) => {
+            *client = Some((c, generation));
+            Ok(value)
+        }
+        Err(error) => match error.downcast_ref::<DaemonError>() {
+            // The daemon refused: the connection is still good.
+            Some(refusal) => {
+                *client = Some((c, generation));
+                Err(CallError {
+                    message: refusal.0.message.clone(),
+                    code: Some(refusal.code()),
+                })
+            }
+            None => Err(CallError {
+                message: format!("Lost isocastd: {error:#}"),
+                code: None,
+            }),
+        },
+    };
+    deliver(Update::Reply {
+        id: request.id,
+        result,
+    });
 }
 
 fn offline_report(
@@ -365,5 +413,44 @@ fn watcher(deliver: impl Fn(Update)) {
         }
         thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_call_holds_up_nothing_but_waits_for_what_came_before() {
+        let (asks, rx) = channel();
+        let (tell, told) = channel();
+        let (go, gate) = channel::<()>();
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+        thread::spawn(move || {
+            worker(rx, move |request: Request, _: &mut ()| {
+                match request.method {
+                    Method::StreamStart(_) => gate.lock().unwrap().recv().unwrap(),
+                    Method::Library => thread::sleep(Duration::from_millis(50)),
+                    _ => {}
+                }
+                tell.send(request.id).unwrap();
+            })
+        });
+        for (id, method) in [
+            Method::Library,
+            Method::StreamStart(None),
+            Method::Status,
+            Method::CueList,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = id as u64;
+            asks.send(Request { id, method }).unwrap();
+        }
+        let next = || told.recv_timeout(Duration::from_secs(5)).ok();
+        assert_eq!([next(), next(), next()], [Some(0), Some(2), Some(3)]);
+        go.send(()).unwrap();
+        assert_eq!(next(), Some(1));
     }
 }

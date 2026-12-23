@@ -1146,6 +1146,39 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_dialog_hands_focus_back() {
+        let mut desk = Desk::new();
+        // All of what the window does between frames.
+        let poll = |desk: &mut Desk| {
+            desk.rt.update(|s, tx| {
+                crate::app::poll(s, s.now, tx);
+            });
+            desk.wait(0.5);
+        };
+        desk.rt.update(|_, tx| tx.focus("scene:intro", true));
+        desk.settle();
+        for opens in [Key::Delete, Key::Function(2)] {
+            desk.key(opens.clone());
+            poll(&mut desk);
+            assert!(desk.rt.state.busy_with_dialog(), "{opens:?}");
+            assert_ne!(focused(&desk).as_deref(), Some("scene:intro"));
+            desk.key(Key::Escape);
+            poll(&mut desk);
+            assert!(!desk.rt.state.busy_with_dialog(), "{opens:?}");
+            assert_eq!(focused(&desk).as_deref(), Some("scene:intro"), "{opens:?}");
+        }
+        // Held Return answers no question, let alone asks the next one.
+        desk.rt.update(|_, tx| tx.focus("scenes:remove", true));
+        desk.settle();
+        enter(&mut desk);
+        for _ in 0..20 {
+            desk.wait(0.1);
+            desk.press(Key::Enter, Mods::NONE, true);
+        }
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+    }
+
+    #[test]
     fn search_reads_out_and_hands_focus_back() {
         let mut desk = Desk::sized((960., 620.));
         desk.rt.update(|_, tx| tx.focus("scene:intro", true));

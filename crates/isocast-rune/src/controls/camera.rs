@@ -71,7 +71,7 @@ pub(crate) fn open(s: &mut App) {
 }
 
 fn toggle(s: &mut App) {
-    if !can_toggle(s) {
+    if s.pressed_twice("camera") || !can_toggle(s) {
         return;
     }
     let start = !on(s);
