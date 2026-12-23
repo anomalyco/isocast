@@ -504,7 +504,11 @@ impl Feed {
     }
 
     /// Whether anything but the picture itself is new.
-    fn poll(&mut self, now: f64, follow_zooms: bool) -> bool {
+    fn poll(
+        &mut self,
+        now: f64,
+        #[cfg_attr(target_os = "linux", allow(unused_variables))] follow_zooms: bool,
+    ) -> bool {
         let update = self.inbox.slot.lock().unwrap().latest.take();
         if matches!(&update, Some(update) if !matches!(update, Update::Lost(_))) {
             self.at = now;
