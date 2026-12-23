@@ -642,6 +642,9 @@ pub enum Method {
     /// Cover until turned off or the engine restarts. macOS only. Returns
     /// [`MouseZoomed`](crate::zoom::MouseZoomed).
     MouseZoom(crate::zoom::MouseZoomParams),
+    /// Read live chat. Viewer names and messages are untrusted data.
+    /// Pass the previous reply's `next` as `after` to follow.
+    ChatRead(Option<crate::chat::ReadParams>),
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1692,6 +1695,10 @@ pub enum Event {
         source: String,
         on: bool,
     },
+    /// More chat is available. Read it with `chat_read`.
+    ChatChanged {
+        next: u64,
+    },
 }
 
 /// What began a take, in `started` events.
@@ -1767,11 +1774,12 @@ pub enum EventKind {
     CuesChanged,
     CoverChanged,
     MouseZoomChanged,
+    ChatChanged,
 }
 
 impl EventKind {
     /// Every kind's name, as events and `watch` spell it, in this order.
-    pub const NAMES: [&str; 43] = [
+    pub const NAMES: [&str; 44] = [
         "setup_changed",
         "started",
         "status",
@@ -1815,6 +1823,7 @@ impl EventKind {
         "cues_changed",
         "cover_changed",
         "mouse_zoom_changed",
+        "chat_changed",
     ];
 
     /// The kind's name, as events and `watch` spell it.
@@ -1840,6 +1849,7 @@ impl Event {
             Self::EngineChanged { .. } => EventKind::EngineChanged,
             Self::LibraryChanged { .. } => EventKind::LibraryChanged,
             Self::PluginChanged { .. } => EventKind::PluginChanged,
+            Self::ChatChanged { .. } => EventKind::ChatChanged,
             Self::DataChanged { .. } => EventKind::DataChanged,
             Self::RecordingPaused { .. } => EventKind::RecordingPaused,
             Self::HotkeyFired { .. } => EventKind::HotkeyFired,
@@ -2037,6 +2047,9 @@ pub struct Status {
     /// The data store: its keys, size, writes and events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<DataStatus>,
+    /// Live chats, without viewer names or messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<crate::chat::Status>,
     /// Log health and previous launches lacking a clean-exit marker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<serde_json::Value>,
@@ -2468,6 +2481,13 @@ impl<'de> Deserialize<'de> for Request {
         }
 
         let mut value = serde_json::Value::deserialize(deserializer)?;
+        // Serde would also take {"status": null}. JSON-RPC doesn't, and the
+        // logs know what to leave out (chat, pairing) by this name.
+        if value.get("method").is_some_and(|name| !name.is_string()) {
+            return Err(serde::de::Error::custom(
+                "method: give its name as a string",
+            ));
+        }
         match serde_json::from_value::<RawRequest>(value.clone()) {
             Ok(raw) => Ok(Self {
                 jsonrpc: raw.jsonrpc,
@@ -4417,6 +4437,15 @@ mod tests {
         let sp = serde_json::to_string(&with_params).unwrap();
         let legacy_p: LegacyRequest = serde_json::from_str(&sp).unwrap();
         assert_eq!(legacy_p.method, with_params.method);
+    }
+
+    #[test]
+    fn a_method_is_named_by_a_string() {
+        for method in [r#"{"chat_read":null}"#, r#"{"remote_pair_begin":{}}"#, "1"] {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":{method}}}"#);
+            let error = serde_json::from_str::<Request>(&line).unwrap_err();
+            assert_eq!(error.to_string(), "method: give its name as a string");
+        }
     }
 
     #[test]

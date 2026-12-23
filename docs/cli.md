@@ -5,6 +5,9 @@
 Every command that prints data takes `--json`. The same methods are on
 the API and in MCP ([mcp-tools.md](mcp-tools.md)).
 
+To read public Twitch chat, run `isocast chat add twitch CHANNEL`, then
+`isocast chat --follow`. Add `--json` for one entry per line. See [Chat](chat.md).
+
 ## Commands
 
 - [`isocast show`](#isocast-show)
@@ -77,6 +80,9 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
   - [`isocast plugin remove`](#isocast-plugin-remove)
   - [`isocast plugin enable`](#isocast-plugin-enable)
   - [`isocast plugin disable`](#isocast-plugin-disable)
+- [`isocast chat`](#isocast-chat)
+  - [`isocast chat add`](#isocast-chat-add)
+  - [`isocast chat remove`](#isocast-chat-remove)
 - [`isocast data`](#isocast-data)
   - [`isocast data get`](#isocast-data-get)
   - [`isocast data set`](#isocast-data-set)
@@ -212,6 +218,7 @@ Commands:
   collection   Scene collections, as in OBS: named sets of scenes, sources, transitions and the canvas size, swapped as a whole. The one in use is the live setup's (with the profile in use)
   profile      Profiles, as in OBS: named frame rate, recording, stream and audio settings, swapped as a whole. The one in use is the live setup's (with the scene collection in use)
   plugin       Plugins: folders with an isocast-plugin.toml, installed from a local folder. A plugin's process runs sandboxed and may only call the methods it was granted
+  chat         Read live chat. Add a channel with `chat add twitch CHANNEL`. Use --follow to keep reading and --after to resume from next
   data         The data store: values by key (like `score.home`) that text in scenes shows (`data = "score.home"` on a text source or text content), set by you, scripts, agents and plugins without changing the setup
   project      Recording projects: a folder per recording session (`<date> <time> Untitled` in the recordings folder) with every take's files and manifests, and takes as projects for Final Cut Pro, Premiere Pro or DaVinci Resolve (`project export-nle`)
   devices      List displays, windows, cameras, microphones and audio outputs (for monitoring), with their ids and formats, and the permissions recording them needs
@@ -1512,6 +1519,61 @@ Arguments:
 Options:
       --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
       --json             
+  -h, --help             Print help
+```
+
+## isocast chat
+
+```text
+Read live chat. Add a channel with `chat add twitch CHANNEL`. Use --follow to keep reading and --after to resume from next
+
+Usage: isocast chat [OPTIONS] [COMMAND]
+
+Commands:
+  add     Read a public Twitch channel without signing in
+  remove  Stop reading a channel and clear its messages
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --follow           Keep reading. With --json, print one entry per line, and {"type":"missed"} when older messages must be dropped
+      --site <SITE>      Only read this site (twitch)
+      --after <SEQ>      Resume from a previous reply's next, or an entry's seq
+      --json             Print JSON
+  -h, --help             Print help
+```
+
+## isocast chat add
+
+```text
+Read a public Twitch channel without signing in
+
+Usage: isocast chat add [OPTIONS] <SITE> <CHANNEL>
+
+Arguments:
+  <SITE>     twitch
+  <CHANNEL>  Twitch login or channel URL
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print JSON
+  -h, --help             Print help
+```
+
+## isocast chat remove
+
+```text
+Stop reading a channel and clear its messages
+
+Usage: isocast chat remove [OPTIONS] <SITE> <CHANNEL>
+
+Arguments:
+  <SITE>     twitch
+  <CHANNEL>  Twitch login or channel URL
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print JSON
   -h, --help             Print help
 ```
 
@@ -3333,10 +3395,11 @@ Options:
           Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
 
       --tools <TOOLS>
-          Tool set to serve: `compact` (default, 7 tools under 25 KB) or `all` (every individual tool)
+          Tool set: `compact` (default), `all` (individual tools) or `chat` (only read_chat)
 
           Possible values:
           - compact: Default small tool set (overview, apply, snapshot, history, search, call, run)
+          - chat:    Only read_chat, for an agent watching chat unattended
           - all:     Legacy full list of every individual engine tool
           
           [default: compact]

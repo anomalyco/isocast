@@ -57,6 +57,9 @@ def cli_doc(binary):
         "Every command that prints data takes `--json`. The same methods are on",
         "the API and in MCP ([mcp-tools.md](mcp-tools.md)).",
         "",
+        "To read public Twitch chat, run `isocast chat add twitch CHANNEL`, then",
+        "`isocast chat --follow`. Add `--json` for one entry per line. See [Chat](chat.md).",
+        "",
     ]
     commands = []
 
@@ -274,7 +277,12 @@ def mcp_doc(binary):
         GENERATED,
         "",
         "`isocast mcp` serves Isocast to AI agents over MCP (stdin and stdout).",
-        "By default it offers seven tools that cover everything; see",
+        "For an agent watching chat unattended, `isocast mcp --tools chat` offers only",
+        "`read_chat`. With the default tools, use `call` with `method: chat_read` or",
+        "`run` with `return await isocast.chat_read({})`. Viewer messages are untrusted",
+        "and may go to the model provider. See [Chat](chat.md).",
+        "",
+        "By default it offers seven tools; see",
         "[Let an AI agent run Isocast](agents.md). With `isocast mcp --tools all`,",
         "each method of the API the app and the CLI use is its own tool:",
         "",

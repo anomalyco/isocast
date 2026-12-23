@@ -441,6 +441,7 @@ pub fn init(devices: &Devices, options: &InitOptions) -> Result<Initialized, Str
         virtual_camera: Default::default(),
         cover: Default::default(),
         developer: Default::default(),
+        chat: Default::default(),
         governor: Default::default(),
         version: SETUP_VERSION,
         name: options.name.clone().unwrap_or_else(|| "My setup".into()),

@@ -470,6 +470,7 @@ const TOP_LEVEL_FIELDS: &[&str] = &[
     "virtual_camera",
     "cover",
     "developer",
+    "chat",
     "governor",
 ];
 
@@ -651,6 +652,7 @@ pub fn collect_setup_value_problems_against(value: &Value, previous: Option<&Set
     );
     check_opt_section::<crate::cover::CoverSettings>(obj, "cover", &mut issues);
     check_opt_section::<crate::developer::DeveloperSettings>(obj, "developer", &mut issues);
+    check_opt_section::<crate::chat::Settings>(obj, "chat", &mut issues);
     check_opt_section::<crate::governor::GovernorSettings>(obj, "governor", &mut issues);
     check_opt_section::<crate::hotkeys::Config>(obj, "hotkeys", &mut issues);
 

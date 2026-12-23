@@ -94,6 +94,7 @@ use platform::{NativePlatform, native};
 mod agent;
 mod callers;
 mod canvases;
+mod chat;
 mod cover;
 mod cues;
 mod data;
@@ -339,6 +340,7 @@ fn main() -> ExitCode {
             daemon.load_cover(cover::path());
             daemon.load_setup();
             daemon.resume_on_air(on_air::path());
+            daemon.configure_chat();
             daemon.start_history();
             daemon.load_machine();
             daemon.recover_recordings();
@@ -754,7 +756,7 @@ fn handle(
             Ok(request) => {
                 let shutdown = request.method == Method::Shutdown;
                 let if_idle = request.method == Method::ShutdownIfIdle;
-                let response = daemon.call(request);
+                let response = daemon.call_connected(request, Some(&writer));
                 if shutdown || (if_idle && response.error.is_none()) {
                     daemon.graceful_shutdown();
                     writeln!(writer, "{}", serde_json::to_string(&response)?)?;
@@ -1274,6 +1276,7 @@ struct Daemon {
     plugins: plugins::Registry,
     /// The data store bound text shows (`data_*`).
     data: data::Data,
+    chat: chat::Chat,
     /// Whether viewers see the cover (`cover`), for every engine it starts.
     cover: cover::Runtime,
     /// What is on air, kept for the engine after a crash.
@@ -2124,6 +2127,7 @@ impl Daemon {
     /// idle engine teardown already under way. Hold the guard to the end.
     fn begin_shutdown(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.chat.stop();
         self.shutdown_lock.lock()
     }
 
@@ -2192,7 +2196,15 @@ impl Daemon {
         None
     }
 
-    fn call(self: &Arc<Self>, mut request: Request) -> Response {
+    fn call(self: &Arc<Self>, request: Request) -> Response {
+        self.call_connected(request, None)
+    }
+
+    fn call_connected(
+        self: &Arc<Self>,
+        mut request: Request,
+        connection: Option<&UnixStream>,
+    ) -> Response {
         let id = request.id;
         if let Err(error) = history::check_labels(request.by.as_deref(), None) {
             return Response::err(Some(id), error);
@@ -2607,6 +2619,7 @@ impl Daemon {
             Method::PluginAdd(params) => self.plugins.add(*params).and_then(to_json),
             Method::PluginRemove(target) => self.plugin_remove(&target).and_then(to_json),
             Method::PluginSetEnabled(params) => self.plugins.set_enabled(params).and_then(to_json),
+            Method::ChatRead(params) => self.chat_read(params.unwrap_or_default(), connection).and_then(to_json),
             Method::DataGet(params) => self
                 .data
                 .store
@@ -2683,6 +2696,7 @@ impl Daemon {
             *self.overview_devices_cache.lock() = None;
         }
         if matches!(event, Event::SetupChanged { .. }) {
+            self.configure_chat();
             self.refresh_hotkeys();
             // `recording.folder` may name a new recordings folder.
             self.plugins.refresh_sandboxes();
@@ -4347,6 +4361,7 @@ impl Daemon {
             vertical_preview: canvas_preview(&state, CanvasId::Vertical),
             vertical_streams: streams::canvas_statuses(&state, CanvasId::Vertical),
             cpu_percent: self.cpu.lock().read(),
+            chat: self.chat.status(),
             data: Some(self.data.status()),
             diagnostics: Some({
                 let mut health = isocast_diagnostics::health();
@@ -5624,7 +5639,7 @@ impl Daemon {
     }
 
     /// Check every second for a live engine nothing needs. Never returns.
-    fn stop_idle_engine(&self) {
+    fn stop_idle_engine(self: &Arc<Self>) {
         let mut checkpoint = std::time::Instant::now();
         loop {
             thread::sleep(Duration::from_secs(1));
@@ -5632,6 +5647,7 @@ impl Daemon {
                 self.show_log.heartbeat();
                 checkpoint = std::time::Instant::now();
             }
+            self.tick_chat(false);
             self.warn_stream_drops();
             self.warn_replay_drops();
             self.stop_idle_engine_now();

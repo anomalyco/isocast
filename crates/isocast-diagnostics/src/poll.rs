@@ -20,6 +20,7 @@ pub fn is_poll(method: &str) -> bool {
         method,
         "status"
             | "get"
+            | "chat_read"
             | "data_get"
             | "logs"
             | "frame"

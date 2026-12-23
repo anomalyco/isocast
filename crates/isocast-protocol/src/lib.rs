@@ -11,6 +11,7 @@ pub mod api;
 mod audio_filter;
 pub mod caller;
 pub mod change;
+pub mod chat;
 mod content;
 pub mod cover;
 pub mod cues;
@@ -117,6 +118,9 @@ pub struct Setup {
     /// part of a setup: `isocast stream key set` keeps it in the Keychain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<stream::StreamSettings>,
+    /// Live chats to read from this profile.
+    #[serde(default, skip_serializing_if = "chat::Settings::is_empty")]
+    pub chat: chat::Settings,
     /// A second, vertical canvas (for Shorts, Reels, TikTok) showing the
     /// same scenes, with its own recording and stream. Absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2660,6 +2664,7 @@ impl Setup {
             virtual_camera: Default::default(),
             cover: Default::default(),
             developer: Default::default(),
+            chat: Default::default(),
             governor: Default::default(),
         })
     }
@@ -3254,6 +3259,7 @@ impl Setup {
                  `isocast devices`",
             );
         }
+        self.chat.check(&mut issues);
         self.audio.alerts.check("audio.alerts", &mut issues);
         self.transition
             .check_with_keyframes("transition", &keyframes, &mut issues);

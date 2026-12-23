@@ -228,6 +228,8 @@ pub struct Profile {
     /// Keychain).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<StreamSettings>,
+    #[serde(default, skip_serializing_if = "crate::chat::Settings::is_empty")]
+    pub chat: crate::chat::Settings,
     /// How the vertical canvas is put out, when the scene collection has
     /// one: its frame rate, recording and stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,6 +423,7 @@ impl Setup {
             canvases: mut profile_canvases,
             hotkeys,
             developer,
+            chat,
             governor,
         } = profile;
         // The collection decides whether there is a vertical canvas; the
@@ -501,6 +504,7 @@ impl Setup {
             canvases,
             hotkeys,
             developer,
+            chat,
             governor,
         }
     }
@@ -552,6 +556,7 @@ impl Setup {
             canvases,
             hotkeys,
             developer,
+            chat,
             governor,
         } = self;
         let split = |VerticalCanvas {
@@ -645,6 +650,7 @@ impl Setup {
             canvases: profile_canvases,
             hotkeys,
             developer,
+            chat,
             governor,
         };
         (collection, profile)
@@ -654,6 +660,7 @@ impl Setup {
 /// The setup fields a profile holds; everything else (but `version`) is
 /// the scene collection's.
 const PROFILE_FIELDS: &[&str] = &[
+    "chat",
     "governor",
     "hotkeys",
     "canvas.fps",
@@ -773,6 +780,7 @@ impl Profile {
             canvases: Default::default(),
             hotkeys: Default::default(),
             developer: Default::default(),
+            chat: Default::default(),
             governor: Default::default(),
         }
     }

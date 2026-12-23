@@ -136,6 +136,8 @@ SCENARIOS = (
     "nle",
     "data",
     "plugin",
+    "chat_feed",
+    "chat_flood",
     "hotkeys",
     "mic_watch",
     "cues",
@@ -10350,6 +10352,7 @@ class FakeTwitch:
 
     def __init__(self):
         self.links, self.lock, self.sent, self.refuse = [], threading.Lock(), 0, False
+        self.pong = threading.Event()
         self.server = socket.create_server(("127.0.0.1", 0))
         self.address = f"ws://127.0.0.1:{self.server.getsockname()[1]}"
         threading.Thread(target=self._accept, daemon=True).start()
@@ -10393,6 +10396,10 @@ class FakeTwitch:
                 for line in text.split("\r\n"):
                     if line.startswith("NICK "):
                         self._send(link, f":tmi.twitch.tv 001 {line[5:]} :Welcome, GLHF!")
+                    elif line == "PONG :tmi.twitch.tv":
+                        self.pong.set()
+                    elif line.startswith("PING "):  # a quiet chat, asking if we're still here
+                        self._send(link, f":tmi.twitch.tv PONG tmi.twitch.tv {line[5:]}")
                     elif line == "JOIN #someone":
                         with self.lock:
                             self.links.append(link)
@@ -10430,6 +10437,343 @@ class FakeTwitch:
         for link in links:
             with contextlib.suppress(OSError):
                 link.shutdown(socket.SHUT_RDWR)
+
+
+def start_chat(e, cfg, twitch):
+    e.stop()
+    e.env["ISOCAST_TEST_TWITCH_CHAT"] = twitch.address
+    e.start()
+    cfg["chat"] = {"channels": [{"site": "twitch", "channel": "someone"}]}
+    e.apply(cfg)
+    status = e.rpc("status")["chat"]
+    require(not twitch.links and status["sites"][0]["state"] == "idle", status)
+    first = e.rpc("chat_read")
+    until(lambda: e.rpc("status")["chat"]["sites"][0]["state"] == "reading", 10, "Twitch join")
+    return first["next"]
+
+
+def chat_clients(e, marker, cursor):
+    """Exercise all three MCP servers and both CLI output modes."""
+    cli = os.environ.get("ISOCAST_E2E_CLI")
+    require(cli, "chat_feed needs --cli")
+    result = subprocess.run([cli, "chat", "--json", "--site", "twitch", "--after", str(cursor)],
+                            capture_output=True, env=e.env, check=True, timeout=10)
+    require(marker in json.loads(result.stdout)["entries"][0]["text"], "CLI lost the message")
+    with subprocess.Popen([cli, "chat", "--follow", "--after", str(cursor), "--json"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e.env) as follow:
+        try:
+            require(marker in json.loads(follow.stdout.readline())["text"], "expected an entry per line")
+        finally:
+            follow.terminate()
+
+    for mode in ("chat", "all", "compact"):
+        with subprocess.Popen([cli, "mcp", "--tools", mode], env=e.env, cwd=e.root,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=e.log) as server:
+            def send(method, params, number=None):
+                req = {"jsonrpc": "2.0", "method": method, "params": params}
+                if number is not None:
+                    req["id"] = number
+                server.stdin.write((json.dumps(req) + "\n").encode())
+                server.stdin.flush()
+                if number is not None:
+                    while True:
+                        reply = json.loads(server.stdout.readline())
+                        if reply.get("id") == number:
+                            return reply
+
+            try:
+                hello = send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                             "clientInfo": {"name": "chat-test", "version": "1"}}, 1)
+                require("chat" in hello["result"]["instructions"].lower(), f"{mode}: missing chat advice")
+                send("notifications/initialized", {})
+                tools = [t["name"] for t in send("tools/list", {}, 2)["result"]["tools"]]
+                if mode == "chat":
+                    require(tools == ["read_chat"], tools)
+                    denied = send("tools/call", {"name": "get_status", "arguments": {}}, 3)
+                    require("error" in denied or denied["result"].get("isError"), "chat served get_status")
+                calls = [("read_chat", {"sites": ["twitch"]})]
+                if mode == "compact":
+                    calls = [("call", {"method": "chat_read"}),
+                             ("run", {"code": "return await isocast.chat_read({})"})]
+                for i, (name, args) in enumerate(calls, 4):
+                    require(name in tools, f"{mode} missing {name}")
+                    answer = send("tools/call", {"name": name, "arguments": args}, i)
+                    require(marker in json.dumps(answer.get("result", {})), f"{mode}: {name} lost chat")
+            finally:
+                server.stdin.close()
+                server.wait(timeout=10)
+
+
+CHAT_PLUGIN = r"""
+import json, os, signal, socket
+from pathlib import Path
+data = Path(os.environ["ISOCAST_PLUGIN_DATA"])
+def call(method, params):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(os.environ["ISOCAST_SOCKET"])
+    s.sendall((json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params))+"\n").encode())
+    return s.makefile("rb")
+with call("chat_read", {}) as reader:
+    reply = json.loads(reader.readline())
+if os.environ["ISOCAST_PLUGIN_ID"] == "reader":
+    (data / "count").write_text(str(len(reply["result"]["entries"])))
+else:
+    with call("watch", {"kinds":["chat_changed"]}) as reader:
+        assert "result" in json.loads(reader.readline())
+        (data / "ready").write_text(reply["error"]["message"])
+        event = json.loads(reader.readline())["params"]
+        (data / "event").write_text(json.dumps(sorted(event)))
+# Exiting restarts the probe, and each reader restart renews chat demand.
+signal.pause()
+"""
+
+
+def chat_plugin(e, name, methods):
+    folder = e.root / name
+    folder.mkdir()
+    (folder / "probe.py").write_text(CHAT_PLUGIN)
+    (folder / "isocast-plugin.toml").write_text(
+        f'id = "{name}"\nname = "Chat probe"\nversion = "1.0.0"\napi = 1\n'
+        f'[permissions]\nmethods = {json.dumps(methods)}\n'
+        '[process]\ncommand = ["python3", "probe.py"]\nautostart = true\n')
+    e.rpc("plugin_add", {"path": str(folder), "grant": {"methods": methods}})
+    return e.root / "plugins" / name / "data"
+
+
+def scenario_chat_feed(e, cfg, evidence):
+    """The private feed never puts a viewer in an event, log or report."""
+    twitch = FakeTwitch()
+    watch = None
+    body, name = "ChatText" + os.urandom(6).hex(), "ChatName" + os.urandom(5).hex()
+
+    def private(value):
+        require(body not in value and name not in value, "leaked viewer text or name")
+
+    def read(after):
+        return e.rpc("chat_read", {"after": after, "wait_seconds": 3})
+
+    try:
+        initial = start_chat(e, cfg, twitch)
+        start = time.monotonic()
+        empty = e.rpc("chat_read", {"after": initial, "wait_seconds": 0.15})
+        require(not empty["entries"] and empty["next"] == initial and time.monotonic() - start >= .14,
+                "empty wait returned early or changed the cursor")
+        watch = Watch(e, ["chat_changed", "warning"])
+        e.rpc("debug_set", {"enabled": True})
+        if sys.platform == "darwin":
+            watcher = chat_plugin(e, "watcher", ["watch"])
+            until(lambda: (watcher / "ready").exists() and "chat_read" in (watcher / "ready").read_text(),
+                  15, "watch-only plugin denied chat_read")
+        # Neither bad input nor a PING should create chat or forward text.
+        twitch.raw(f"@id=m0;user-id=u :bad PRIVMSG #someone :{body}" + "x" * 16384)
+        twitch.raw(f"@msg-id=bad :tmi.twitch.tv NOTICE #someone :{name} {body}")
+        twitch.raw("PING :tmi.twitch.tv")
+        first = "m0"
+        twitch.raw(f"@id={first};user-id=u-1;display-name={name} :a!a@a PRIVMSG #someone :{body} \u202ehi\u2069")
+        early = read(initial)
+        require(len(early["entries"]) == 1 and early["entries"][0]["text"] == body + " hi"
+                and early["entries"][0]["author"]["name"] == name and "viewers" in early["note"], "bad first read")
+        # The log leaves chat out by the method's name: no other spelling works.
+        try:
+            e.rpc({"chat_read": None}, {"after": initial})
+            raise Failure("read chat with a method that isn't a string")
+        except RpcError as error:
+            require("method" in str(error), error)
+        require(twitch.pong.wait(2), "Twitch PING unanswered")
+        if sys.platform == "darwin":
+            until(lambda: (watcher / "event").exists() and (watcher / "event").read_text(),
+                  10, "watch-only plugin received event")
+            require(read_json(watcher / "event") == ["next", "type"], "watch sent more than a cursor")
+            reader = chat_plugin(e, "reader", ["chat_read"])
+            until(lambda: (reader / "count").exists() and (reader / "count").read_text() == "1",
+                  15, "plugin granted chat_read")
+            evidence["plugin_permissions"] = ["watch", "chat_read"]
+        chat_clients(e, body, initial)
+        private(json.dumps(e.rpc("status")))
+        private(json.dumps(e.rpc("overview")))
+        private(json.dumps(watch.events))
+        require(watch.of("chat_changed") and all(set(v) == {"next", "type"} for v in watch.of("chat_changed")),
+                "event leaked data or did not arrive")
+        archive = e.rpc("bug_report", {"out": str(e.root / "report"), "describe": "Chat feed"})["archive"]
+        with zipfile.ZipFile(archive) as report:
+            for path in report.namelist():
+                private(report.read(path).decode(errors="replace"))
+            evidence["archive_entries"] = len(report.namelist())
+
+        def removed(after, why, field, value):
+            page = read(after)
+            require(len(page["entries"]) == 1, f"early reader: {why} removal missing")
+            event = page["entries"][0]
+            require(event["type"] == "removed" and event["why"] == why and event[field] == value, event)
+            late = read(initial)
+            require(not late["missed"] and late["entries"][-1] == event, f"late reader missed {why}")
+            private(json.dumps(late))
+            evidence.setdefault("removed", []).append(why)
+            return page["next"]
+
+        twitch.raw(f"@target-msg-id={first} :tmi.twitch.tv CLEARMSG #someone :{body}")
+        cursor = removed(early["next"], "deleted", "ids", [first])
+        twitch.say("bob", "#ffffff", body)
+        cursor = read(cursor)["next"]
+        twitch.raw("@target-user-id=u-bob :tmi.twitch.tv CLEARCHAT #someone :bob")
+        cursor = removed(cursor, "user", "author", "u-bob")
+        twitch.say("ann", "#ffffff", body)
+        cursor = read(cursor)["next"]
+        twitch.raw(":tmi.twitch.tv CLEARCHAT #someone")
+        cursor = removed(cursor, "cleared", "all", True)
+        twitch.say("ann", "#ffffff", body)
+        cursor = read(cursor)["next"]
+        twitch.drop()
+        until(lambda: e.rpc("status")["chat"]["sites"][0]["state"] == "retrying", 5, "retrying")
+        cursor = removed(cursor, "gap", "all", True)
+        twitch.say("ann", "#ffffff", body)
+        cursor = read(cursor)["next"]
+        twitch.raw(":tmi.twitch.tv RECONNECT")
+        cursor = removed(cursor, "gap", "all", True)
+        if os.environ.get("ISOCAST_E2E_CHAT_IDLE") == "1":
+            # Keep it offline beyond the moderation deadline. A watch and status
+            # calls alone must not prolong demand for the connection.
+            twitch.say("bob", "#ffffff", body)
+            cursor = read(cursor)["next"]
+            twitch.refuse = True
+            start = time.monotonic()
+            twitch.drop()
+            until(lambda: e.rpc("status")["chat"]["sites"][0]["state"] == "retrying", 5, "lost chat")
+            until(lambda: e.rpc("status")["chat"]["sites"][0]["state"] == "idle", 64, "chat idled", 0.5)
+            evidence["idle_seconds"] = round(time.monotonic() - start, 1)
+            require(59 <= evidence["idle_seconds"] <= 63 and not twitch.links, "wrong idle timeout")
+            gaps = e.rpc("chat_read", {"after": cursor})["entries"]
+            require(len(gaps) == 1 and gaps[0].get("all") and gaps[0].get("why") == "gap",
+                    "expected a single clear during the outage")
+            require(29 <= (gaps[0]["seq"] - cursor) / 1e6 <= 32, "offline gap timing")
+            evidence["gap_seconds"] = round((gaps[0]["seq"] - cursor) / 1e6, 1)
+            twitch.refuse = False
+        cli = os.environ["ISOCAST_E2E_CLI"]
+        until(lambda: e.rpc("status")["chat"]["sites"][0]["state"] == "reading", 10, "reading before removal")
+        cursor = e.rpc("chat_read")["next"]
+        twitch.say("bob", "#ffffff", body)
+        cursor = read(cursor)["next"]
+        for action in ("remove", "add"):
+            subprocess.run([cli, "chat", action, "twitch", "Someone", "--json"], env=e.env,
+                           check=True, capture_output=True, timeout=10)
+            require(bool(e.rpc("get")["setup"].get("chat")) == (action == "add"), action)
+            if action == "remove":
+                removed(cursor, "gap", "all", True)
+                require("chat" not in e.rpc("status"), "still configured after removal")
+        until(lambda: e.rpc("status")["chat"]["sites"][0]["state"] == "reading", 10, "rejoined")
+        cursor = e.rpc("chat_read")["next"]
+        for bad in ({"sites": ["other"]}, {"limit": 0}, {"limit": 1001}, {"wait_seconds": 31}):
+            try:
+                e.rpc("chat_read", bad)
+                raise Failure(f"accepted {bad}")
+            except RpcError as error:
+                private(str(error))
+                require(next(iter(bad)) in str(error), error)
+        private(json.dumps(watch.events))
+        watch.close()
+        watch = None
+        with contextlib.ExitStack() as stack:
+            for i in range(32):
+                link = stack.enter_context(engine_connection(e.sock, 5))
+                link.sendall((json.dumps({"jsonrpc": "2.0", "id": i, "method": "chat_read",
+                                           "params": {"after": cursor, "wait_seconds": 30}}) + "\n").encode())
+            until(lambda: e.rpc("status")["chat"]["waiting"] == 32, 5, "32 readers waiting")
+            start = time.monotonic()
+            try:
+                e.rpc("chat_read", {"after": cursor, "wait_seconds": 1})
+                raise Failure("33rd wait allowed")
+            except RpcError as error:
+                require("32" in str(error), error)
+            require(e.rpc("get")["setup"]["chat"], "control stalled")
+            evidence["control_ms"] = round((time.monotonic() - start) * 1000, 1)
+            e.rpc("shutdown_if_idle", timeout=5)
+            e.process.wait(timeout=5)
+            evidence["shutdown_ms"] = round((time.monotonic() - start) * 1000, 1)
+        logs = [p for p in e.root.rglob("*") if p.is_file() and
+                (p.name == "log" or p.suffix in (".log", ".jsonl") or "logs" in p.parent.name)]
+        require(any("developer" in p.name for p in logs), "no developer log")
+        for log in logs:
+            private(log.read_bytes().decode(errors="replace"))
+        evidence["logs_checked"] = len(logs)
+        e.start()
+        after_restart = e.rpc("chat_read", {"after": cursor})
+        require(after_restart["missed"] and not after_restart["entries"], "old cursor survived restart")
+        require(after_restart["sites"][0]["channel"] == "someone", "profile lost its channel")
+        with subprocess.Popen([cli, "chat", "--follow", "--after", str(cursor), "--json"],
+                              stdout=subprocess.PIPE, env=e.env) as follow:
+            try:
+                require(json.loads(follow.stdout.readline()) == {"type": "missed"}, "a follower wasn't told it missed chat")
+            finally:
+                follow.terminate()
+    finally:
+        if watch:
+            watch.close()
+        twitch.close()
+
+
+def scenario_chat_flood(e, cfg, evidence):
+    """Full run: ISOCAST_E2E_CHAT_FLOOD=1 e2e.py --only chat_flood --timeout 900.
+    Use the same rates for a short recording in the everyday suite."""
+    full = os.environ.get("ISOCAST_E2E_CHAT_FLOOD") == "1"
+    stages = [(200, 600 if full else 3), (1000, 10 if full else 2)]
+    if full:
+        cfg = setup(e.root, evidence["capabilities"]["record_codec"], width=1280, height=720, fps=30)
+    twitch = FakeTwitch()
+    watch = None
+    try:
+        first = cursor = start_chat(e, cfg, twitch)
+        watch = Watch(e, ["chat_changed"])
+        received = peak_entries = peak_bytes = pages = 0
+
+        def read():
+            nonlocal cursor, received, peak_entries, peak_bytes, pages
+            page = e.rpc("chat_read", {"after": cursor, "limit": 1000})
+            pages += 1
+            require(not page["missed"], f"fast reader missed entries at {received}")
+            for message in page["entries"]:
+                received += 1
+                require(message.get("id") == f"m{received}" and message["seq"] > cursor,
+                        f"out of order at {received}")
+                cursor = message["seq"]
+            require(page["next"] == cursor, "reader skipped a message")
+            chat = e.rpc("status")["chat"]
+            peak_entries = max(peak_entries, chat["entries"])
+            peak_bytes = max(peak_bytes, chat["bytes"])
+            require(peak_entries <= 10000 and peak_bytes <= 16_000_000, chat)
+
+        path = Path(e.rpc("start", {})["manifest"])
+        evidence["stages"] = []
+        began = time.monotonic()
+        for rate, seconds in stages:
+            start = time.monotonic()
+            for i in range(rate * seconds):
+                delay = start + (i + 1) / rate - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                twitch.say(f"fan{i % 200}", "#FF8080", f"message {i} 🎥 " + "hello " * 32)
+                if (i + 1) % (rate // 2) == 0:
+                    read()
+            elapsed = time.monotonic() - start
+            evidence["stages"].append({"sent": rate * seconds, "seconds": round(elapsed, 3)})
+            require(abs(elapsed - seconds) < 0.5, "sender couldn't sustain the rate")
+        until(lambda: (read() or received == twitch.sent), 3, "fast reader caught up")
+        until(lambda: watch.events and watch.events[-1]["next"] == cursor, 3, "last chat notification")
+        events = list(watch.events)
+        require(len(events) <= 1 + (time.monotonic() - began) * 10, "too many chat notifications")
+        require(all(set(event) == {"next", "type"} for event in events), "chat content in watch")
+        require(all(b["next"] > a["next"] for a, b in zip(events, events[1:])), "stale chat notification")
+        evidence.update(received=received, reads=pages, events=len(events),
+                        peak_entries=peak_entries, peak_bytes=peak_bytes)
+        if full:
+            require(e.rpc("chat_read", {"after": first})["missed"], "slow reader missed no entries")
+        e.rpc("stop")
+        manifest = until(lambda: finished(path), 30, "chat recording finalized")
+        require(not full or manifest["files"][0]["dropped_frames"] == 0, "dropped program frames")
+        evidence["files"] = check_take(path, manifest, expected_sources=["program"], evidence=evidence)
+    finally:
+        if watch:
+            watch.close()
+        twitch.close()
 
 
 def scenario_chat(e, cfg, evidence):

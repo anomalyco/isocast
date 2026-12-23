@@ -30,7 +30,13 @@ impl ApiCall {
         if pairing && request.get("params").is_some() {
             request["params"] = json!("[pairing material omitted]");
         }
-        let request = Redactor::default().value(&request);
+        // Classify chat before redaction can change the method name:
+        // its response must never reach the payload logger.
+        let request = if request["method"] == "chat_read" {
+            json!({"method":"chat_read"})
+        } else {
+            Redactor::default().value(&request)
+        };
         Self {
             started: Instant::now(),
             request,
@@ -131,7 +137,7 @@ impl Drop for PeerClosed {
 }
 
 pub fn event(event: &Event) {
-    if matches!(event, Event::Levels { .. }) {
+    if matches!(event, Event::Levels { .. } | Event::ChatChanged { .. }) {
         return;
     }
     let fields = serde_json::to_value(event).unwrap_or_default();

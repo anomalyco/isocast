@@ -403,6 +403,7 @@ pub fn result(method: &str, g: &mut SchemaGenerator) -> Option<(String, Schema)>
         | "library_import" | "library_import_obs" => of::<library::LibraryChange>(g),
         "plugin_list" => of::<plugin::Plugins>(g),
         "plugin_add" | "plugin_remove" | "plugin_set_enabled" => of::<plugin::PluginChange>(g),
+        "chat_read" => of::<crate::chat::Read>(g),
         "data_get" => of::<data::DataValues>(g),
         "data_set" | "data_delete" => of::<data::DataRevision>(g),
         "bug_report" => of::<diagnostics::BugReport>(g),
