@@ -56,7 +56,7 @@ pub(super) struct Recovery {
     permit: Option<Arc<Permit>>,
     cancel: Arc<AtomicBool>,
     last_error: String,
-    pub priority: Option<PressureState>,
+    pub priority: Option<EncoderPressure>,
     pub intentional_drops: u64,
     #[cfg(debug_assertions)]
     inject: Option<(bool, u32)>,

@@ -382,6 +382,18 @@ impl H264Encoder {
 }
 
 impl H264Encoder {
+    fn update_idle_pressure(&mut self, failed: bool) {
+        let Some(priority) = &mut self.priority else {
+            return;
+        };
+        if failed {
+            priority.clear();
+        } else if priority.stale(self.fps) {
+            let drained = self.output.in_flight.load(Ordering::Relaxed) <= 2;
+            priority.release_if_stale(self.fps, drained);
+        }
+    }
+
     fn set(&self, key: &CFString, value: &CFType) -> Result<()> {
         let status = unsafe { VTSessionSetProperty(&self.session, key, Some(value)) };
         if status != 0 {
@@ -474,7 +486,7 @@ impl VideoEncoder for H264Encoder {
         if self.started && self.priority.as_mut().is_some_and(|p| !p.admit()) {
             self.output.dropped.fetch_add(1, Ordering::Relaxed);
             if let Some(priority) = &mut self.priority {
-                priority.set(false);
+                priority.clear();
             }
             return Ok(());
         }
@@ -556,6 +568,9 @@ impl VideoEncoder for H264Encoder {
             self.output.ready.notify_all();
         }
         if status != 0 {
+            if let Some(priority) = &mut self.priority {
+                priority.clear();
+            }
             self.output.last_os_status.store(status, Ordering::Relaxed);
             bail!("the H.264 encoder refused a frame (error {status})");
         }
@@ -563,17 +578,23 @@ impl VideoEncoder for H264Encoder {
     }
 
     fn receive(&mut self) -> Result<Option<EncodedVideo>> {
-        self.output.frames.lock().unwrap().pop_front().transpose()
+        let result = self.output.frames.lock().unwrap().pop_front().transpose();
+        self.update_idle_pressure(result.is_err());
+        result
     }
 
     fn receive_timeout(&mut self, timeout: Duration) -> Result<Option<EncodedVideo>> {
-        let frames = self.output.frames.lock().unwrap();
-        let (mut frames, _) = self
-            .output
-            .ready
-            .wait_timeout_while(frames, timeout, |frames| frames.is_empty())
-            .unwrap();
-        frames.pop_front().transpose()
+        let result = {
+            let frames = self.output.frames.lock().unwrap();
+            let (mut frames, _) = self
+                .output
+                .ready
+                .wait_timeout_while(frames, timeout, |frames| frames.is_empty())
+                .unwrap();
+            frames.pop_front().transpose()
+        };
+        self.update_idle_pressure(result.is_err());
+        result
     }
 
     fn dropped(&self) -> u64 {

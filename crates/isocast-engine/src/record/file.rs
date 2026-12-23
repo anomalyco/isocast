@@ -601,13 +601,10 @@ pub(super) fn write_files<W: FileWriter>(
                     }
                 };
                 // From when ISO admission must hand over every picture: a
-                // file starts on its first one, so any tick while it hasn't,
+                // file starts on its first accepted picture, so keep asking
+                // even if frame 0 set `start` and `append_video` returned false,
                 // and from a pending split's time until the next take's has.
-                let from = match &next {
-                    _ if file.start.is_none() => i64::MIN,
-                    Some((at, ..)) => at.as_nanos(),
-                    None => i64::MAX,
-                };
+                let from = file.demand_from(next.as_ref().map(|(at, ..)| *at));
                 wanted.writer.store(from, Ordering::Release);
                 file.plan.audio_dropouts.store(
                     file.lost_packets + file.tracks.iter().map(|t| t.dropouts).sum::<u64>(),
@@ -748,6 +745,8 @@ struct OpenFile<W: FileWriter> {
     /// Audio that arrived before the first frame.
     pending_audio: Vec<(usize, Arc<[f32]>, Time)>,
     frames: u64,
+    /// Whether the writer has actually accepted at least one video frame.
+    accepted_video: bool,
     /// Times of the latest frames written, to uncount any that the final end
     /// time (set a moment after they arrived) cuts off.
     recent: VecDeque<Time>,
@@ -808,6 +807,7 @@ impl<W: FileWriter> OpenFile<W> {
             start: None,
             pending_audio: Vec::new(),
             frames: 0,
+            accepted_video: false,
             recent: VecDeque::new(),
             last_video: None,
             clock,
@@ -820,6 +820,16 @@ impl<W: FileWriter> OpenFile<W> {
 
     fn fps(&self) -> u32 {
         self.plan.spec.video.fps
+    }
+
+    fn demand_from(&self, next_split: Option<Time>) -> i64 {
+        if self.start.is_none() || !self.accepted_video {
+            i64::MIN
+        } else if let Some(at) = next_split {
+            at.as_nanos()
+        } else {
+            i64::MAX
+        }
     }
 
     fn clock_stalled(
@@ -970,6 +980,7 @@ impl<W: FileWriter> OpenFile<W> {
         }
         if let Ok(true) = appended {
             self.frames += 1;
+            self.accepted_video = true;
             if self.recent.len() == 8 {
                 self.recent.pop_front();
             }
@@ -2179,5 +2190,32 @@ mod tests {
             file_end(epoch, split + std::time::Duration::from_micros(1), 30),
             epoch.add_ticks(61, 30)
         );
+    }
+
+    #[test]
+    fn refused_first_picture_keeps_iso_demand_until_one_is_accepted() {
+        let epoch = Time::from_nanos(1_000_000_000);
+        let clock = Arc::new(RecordingClock::new(epoch, std::iter::once(30)));
+        let mut file = OpenFile::new(
+            Strict {
+                last: None,
+                refusing: true,
+            },
+            plan("bars", epoch),
+            clock,
+        );
+        assert_eq!(file.demand_from(None), i64::MIN);
+        file.video(Some(&()), epoch, Time::MAX).unwrap();
+        assert!(file.start.is_some());
+        assert_eq!(file.frames, 0);
+        assert_eq!(file.demand_from(None), i64::MIN);
+
+        file.writer.refusing = false;
+        file.video(Some(&()), epoch.add_ticks(1, 30), Time::MAX)
+            .unwrap();
+        assert_eq!(file.frames, 1);
+        assert_eq!(file.demand_from(None), i64::MAX);
+        let split = epoch.add_ticks(30, 30);
+        assert_eq!(file.demand_from(Some(split)), split.as_nanos());
     }
 }

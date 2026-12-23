@@ -6810,8 +6810,13 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                     }
                 };
                 if let Some(generation) = control.take_changed() {
+                    // A newer pause supersedes an earlier pause's unfinished commit
+                    // barrier so its files still commit and clear pressure; non-pause
+                    // metadata updates share the same generation and do not reset it.
                     let barrier = clock.open_pause().filter(|_| {
-                        pending_commit.is_none()
+                        pending_commit
+                            .as_ref()
+                            .is_none_or(|(pending, ..)| *pending < generation)
                             && current
                                 .plans
                                 .iter()
