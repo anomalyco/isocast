@@ -233,6 +233,7 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         | Method::LibraryImport(_)
         | Method::LibraryImportObs(_)
         | Method::PluginList
+        | Method::ChatRead(_)
         | Method::DataGet(_)
         | Method::DataSet(_)
         | Method::DataDelete(_)

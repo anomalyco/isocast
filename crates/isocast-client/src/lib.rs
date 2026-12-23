@@ -416,6 +416,8 @@ fn remote_read_timeout(audit: &Value) -> Duration {
     let method = audit["method"].as_str().unwrap_or_default();
     let seconds = if matches!(method, "start" | "stop" | "request_stop") {
         180
+    } else if method == "chat_read" {
+        40 // Up to 30 s waiting for a message.
     } else if method == "apply_checked" {
         let wait = audit
             .pointer("/params/wait_seconds")

@@ -25,6 +25,7 @@ use isocast_protocol::{CanvasId, QUICK_SOURCES, Setup, Transition, counted};
 
 use crate::client::Client;
 
+mod chat;
 mod client;
 mod cover;
 mod cue;
@@ -243,6 +244,9 @@ enum Command {
         #[command(subcommand)]
         command: plugin::PluginCommand,
     },
+    /// Read live chat. Add a channel with `chat add twitch CHANNEL`.
+    /// Use --follow to keep reading and --after to resume from next.
+    Chat(chat::Chat),
     /// The data store: values by key (like `score.home`) that text in scenes
     /// shows (`data = "score.home"` on a text source or text content), set
     /// by you, scripts, agents and plugins without changing the setup.
@@ -933,8 +937,8 @@ enum Command {
     /// Serve the control API to agents over MCP on stdin/stdout, or install it
     /// into an MCP client (`isocast mcp install`).
     Mcp {
-        /// Tool set to serve: `compact` (default, 7 tools under 25 KB) or `all`
-        /// (every individual tool).
+        /// Tool set: `compact` (default), `all` (individual tools) or
+        /// `chat` (only read_chat).
         #[arg(long, value_enum, default_value_t = mcp::ToolMode::Compact)]
         tools: mcp::ToolMode,
         #[command(subcommand)]
@@ -1806,6 +1810,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::Template { command } => template::run(command),
         Command::Plugin { command } => plugin::run(command),
+        Command::Chat(args) => chat::run(args),
         Command::Data { command } => data::run(command),
         Command::Project { command } => project::run(command),
         Command::Hotkeys { command } => hotkeys::run(command),
@@ -3200,6 +3205,7 @@ fn status(json: bool, explicit_engine: bool) -> Result<ExitCode> {
             stream: None,
             streams: Vec::new(),
             cpu_percent: None,
+            chat: None,
             data: None,
             diagnostics: None,
             interrupted: Vec::new(),
@@ -5203,6 +5209,7 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
                         state.as_str().unwrap_or_default()
                     );
                 }
+                Event::ChatChanged { next } => println!("chat changed: {next}"),
                 Event::DataChanged { revision, keys } => {
                     println!("data changed (revision {revision}): {}", keys.join(", "));
                 }

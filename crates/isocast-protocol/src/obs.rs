@@ -909,6 +909,7 @@ fn profile_from(
     let profile = crate::library::Profile {
         hotkeys: shortcuts::profile(obs, &mut findings),
         developer: Default::default(),
+        chat: Default::default(),
         governor: Default::default(),
         version: SETUP_VERSION,
         name,
@@ -4202,6 +4203,7 @@ impl<'a, 'v> Importer<'a, 'v> {
             virtual_camera: Default::default(),
             cover: Default::default(),
             developer: Default::default(),
+            chat: Default::default(),
             governor: Default::default(),
             version: SETUP_VERSION,
             name: text(self.collection, "name")

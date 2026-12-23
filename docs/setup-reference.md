@@ -17,6 +17,7 @@ A complete session description.
 | `audio` | [AudioSetup](#audiosetup) | How sources' balance pans them, and where monitored sources play. |
 | `canvas` (required) | [Canvas](#canvas) | The composited output canvas. |
 | `canvases` | list of [VerticalCanvas](#verticalcanvas) | More canvases, each with its own id, size, frame rate, scene (or the main one's, laid out its own way), recording and streams, for streaming one show to several platforms in their own shapes (#84): `[[canvases]]` with an `id`, otherwise as `[vertical]`. |
+| `chat` | [ChatSettings](#chatsettings) | Live chats to read from this profile. |
 | `cover` | [CoverSettings](#coversettings) | What viewers see and hear while the program is covered (`isocast cover on`). |
 | `developer` | [DeveloperSettings](#developersettings) | Developer mode: verbose logs and timing traces (the profile's). |
 | `governor` | [GovernorSettings](#governorsettings) | |
@@ -192,6 +193,19 @@ Reconnecting after the connection to the server drops.
 | `delay_seconds` | integer (optional) | Fixed seconds to wait before each attempt. When omitted, gaps grow from 2 s up to 30 s with small jitter. |
 | `enabled` | boolean |  Default `true`. |
 | `max_retries` | integer (optional) | Attempts before giving up (the stream then shows `failed`). When omitted, a stream that has been live keeps retrying network errors for up to 2 hours of continuous outage. |
+
+## ChatSettings
+
+| Field | Type | Description |
+|---|---|---|
+| `channels` | list of [ChatChannel](#chatchannel) | Up to eight public Twitch channels. Default `[]`. |
+
+## ChatChannel
+
+| Field | Type | Description |
+|---|---|---|
+| `channel` (required) | string | Twitch login, without the #. |
+| `site` (required) | string | twitch |
 
 ## CoverSettings
 

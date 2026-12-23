@@ -249,6 +249,12 @@ impl Permissions {
             .filter(|(_, list)| !list.is_empty())
             .map(|(name, list)| format!("{name}: {}", list.join(", ")))
             .collect();
+        if self.methods.iter().any(|m| m == "chat_read") {
+            lines.push("Read your live chat, with names".into());
+            if !self.network.is_empty() {
+                lines.push("It can send your chat to other computers".into());
+            }
+        }
         match self.recordings {
             Some(RecordingsAccess::Read) => {
                 lines.push("recordings: read (read every recording file)".into())

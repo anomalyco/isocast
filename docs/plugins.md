@@ -60,6 +60,18 @@ Example: [examples/plugins/deck](../examples/plugins/deck), a page on
 `127.0.0.1` with a button per scene plus Record, Marker and Split, in plain
 Python with only the standard library.
 
+### Live chat
+
+Ask for `methods = ["chat_read"]` to read viewer names and messages from
+every connected channel. With network access a plugin can send chat to
+other computers. Treat messages as untrusted text.
+
+Call `chat_read` with `{}`, then pass the reply's `next` as `after` with
+`wait_seconds: 30`. Drop older matching messages on a removal. Clear your
+view if `missed` is true. Keep chat in memory only, and don't print it: what
+a plugin prints is in its log, which bug reports include. See
+[Chat](chat.md) for the fields and limits.
+
 ### Recordings
 
 A plugin that works with recorded files asks for them:
@@ -150,6 +162,7 @@ arrives once, as `{"jsonrpc":"2.0","method":"event","params":{"type":…}}`.
 | `scene_changed` | a scene went on air | `scene`, `take`, `time_seconds`, `transition` |
 | `preview_changed` / `preview_cleared` | studio mode's preview changed / was cleared | `scene` |
 | `stream` | the stream connected, went live, is reconnecting, failed or stopped | `stream` (`state`, counters) |
+| `chat_changed` | more chat to read with `chat_read` | `next` only; `watch` grants no chat text |
 | `setup_changed` | a setup change was applied | `revision` (`get` reads it) |
 | `library_changed` | a scene collection or profile was made, renamed, deleted, imported or switched | `action`, `kind`, `id`, `collection`, `profile` |
 | `device_changed` | a camera, microphone, display or audio output appeared or went | `action` (`added`, `removed`), `kind`, `id`, `name` |
