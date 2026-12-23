@@ -979,7 +979,7 @@ def main():
     p.add_argument("--daemon", type=Path, default=REPO / "target/release/isocastd")
     p.add_argument("--compare", type=Path, help="another isocastd to alternate with (the baseline)")
     p.add_argument("--cli", type=Path, default=REPO / "target/release/isocast")
-    p.add_argument("--app", type=Path, default=REPO / "target/release/isocast-ui",
+    p.add_argument("--app", type=Path, default=REPO / "target/release/isocast-rune",
                    help="the app, for scenarios with projectors (both builds use this one)")
     p.add_argument("--scenario", default="flagship", choices=SCENARIOS)
     p.add_argument("--runs", type=int, default=3)

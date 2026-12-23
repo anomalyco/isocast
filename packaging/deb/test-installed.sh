@@ -84,21 +84,17 @@ step "first run and per-user OpenH264 installation"
   work=$(mktemp -d)
   export ISOCAST_SOCKET="$work/engine.sock" ISOCAST_SETUP="$work/setup.toml" ISOCAST_CALIBRATION=off
   trap 'isocast engine shutdown >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
-  if [ "${ISOCAST_APP_TARGET:-isocast-rune}" = isocast-rune ]; then
-    isocast-ui --tree "$work/before.json" --size 1280x800 --scale 1 --wait-ms 3000
-    grep -F 'Welcome to Isocast' "$work/before.json"
-    grep -F 'OpenH264 Video Codec provided by Cisco Systems, Inc.' "$work/before.json"
-    grep -F 'Download OpenH264' "$work/before.json"
-  fi
+  isocast-ui --tree "$work/before.json" --size 1280x800 --scale 1 --wait-ms 3000
+  grep -F 'Welcome to Isocast' "$work/before.json"
+  grep -F 'OpenH264 Video Codec provided by Cisco Systems, Inc.' "$work/before.json"
+  grep -F 'Download OpenH264' "$work/before.json"
 
   isocast-openh264-install
-  if [ "${ISOCAST_APP_TARGET:-isocast-rune}" = isocast-rune ]; then
-    isocast-ui --tree "$work/after.json" --size 1280x800 --scale 1 --wait-ms 3000
-    grep -F 'Welcome to Isocast' "$work/after.json"
-    if grep -Fq 'Download OpenH264' "$work/after.json"; then
-      echo "the wizard still offers a codec that is already installed" >&2
-      exit 1
-    fi
+  isocast-ui --tree "$work/after.json" --size 1280x800 --scale 1 --wait-ms 3000
+  grep -F 'Welcome to Isocast' "$work/after.json"
+  if grep -Fq 'Download OpenH264' "$work/after.json"; then
+    echo "the wizard still offers a codec that is already installed" >&2
+    exit 1
   fi
 
   step "app snapshot (offscreen, no display server)"

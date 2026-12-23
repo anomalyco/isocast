@@ -27,7 +27,7 @@ scene-language.md (written when this was phase 4).
   not drawn at all.
 - **Layout (5.1)** is CSS flexbox, grid, block and absolute positioning
   (`px`, `%`, `auto`, `fr`, inset, aspect ratio, min/max sizes) through
-  `taffy` 0.10, which is already in the lock file through Slint. It runs
+  `taffy` 0.10. It runs
   when something changes, never per frame. `rect` keeps working and means
   "absolute, in pixels".
 - **Animation (5.2)** is keyframe sets (`@keyframes`), CSS `animation` on
@@ -1821,8 +1821,7 @@ source of the same size (CPU measured).
 3. **Repeat the last program frame when nothing changed.** Rejected:
    always redrawing (a static desktop or card would cost a full draw every
    tick for identical pixels).
-4. **Layout with taffy 0.10**, already locked through Slint, MIT, flexbox,
-   grid and block. Rejected: our own flexbox (years of edge cases), Yoga
+4. **Layout with taffy 0.10**, MIT, flexbox, grid and block. Rejected: our own flexbox (years of edge cases), Yoga
    (C++), morphorm (not CSS). Its `parse` feature is off (cssparser is
    MPL-2.0).
 5. **Layout runs on change, never per frame; layout changes animate as

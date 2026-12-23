@@ -8,7 +8,7 @@ variants. The deadline may skip diagnostic cells: the profile records each
 one and its reason. Live H.264 is diagnostic, not a fitted resource-pool model.
 Automatic runs belong only to the default daemon: setting `ISOCAST_SOCKET`
 or `ISOCAST_SETUP` disables them unless `ISOCAST_CALIBRATION=on` opts in.
-The snapshot, visual/layout, e2e, benchmark, stress, soak and motion harnesses
+The snapshot, e2e, benchmark, stress, soak and motion harnesses
 explicitly set `ISOCAST_CALIBRATION=off`; calibration must never silently
 compete with a different daemon's recording. Explicit `machine calibrate`
 still works, and intentionally exercises shared hardware.

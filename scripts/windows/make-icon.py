@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws crates/isocast-ui/windows/isocast.ico, the Windows app icon, from the
+"""Draws crates/isocast-rune/windows/isocast.ico, the Windows app icon, from the
 macOS icon's own design (crates/isocast-app/bundle/Isocast.icon): its
 gradient fill, and the copper dot with the bone and verdigris bars over it,
 scaled 1.25 as icon.json places them. Windows has no Liquid Glass, so the
@@ -14,7 +14,7 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / "crates/isocast-ui/windows/isocast.ico"
+OUT = ROOT / "crates/isocast-rune/windows/isocast.ico"
 SIZES = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]
 SS = 4  # supersampling
 N = 1024 * SS

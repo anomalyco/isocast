@@ -90,7 +90,7 @@ pub fn local_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter> {
 }
 
 /// Register the actual rendering queue before receiving Windows previews.
-/// Slint/Skia and the app must submit through this same queue. A frame must
+/// The app's renderer must submit through this same queue. A frame must
 /// remain alive until no future render will reference its image; its drop
 /// then fences already-submitted reads before handing the slot back.
 #[cfg(feature = "wgpu")]
@@ -630,9 +630,8 @@ impl SharedFrame {
     }
 
     /// The picture as an `Rgba8Unorm` texture of `device` (made once per
-    /// slot and device, then reused), with the usages Slint's
-    /// `Image::try_from(wgpu::Texture)` asks for (`TEXTURE_BINDING |
-    /// RENDER_ATTACHMENT`) and `COPY_SRC`. Don't draw into it.
+    /// slot and device, then reused), usable as `TEXTURE_BINDING |
+    /// RENDER_ATTACHMENT` and `COPY_SRC`. Don't draw into it.
     #[cfg(feature = "wgpu")]
     pub fn texture(&self, device: &wgpu::Device) -> Result<wgpu::Texture> {
         #[cfg(windows)]

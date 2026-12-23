@@ -52,22 +52,18 @@ CRT app-local; it needs no administrator prompt or machine-wide runtime.
 There is one Start menu shortcut and no service or PATH modification. WinGet
 distribution is later work, not a requirement to install the alpha.
 
-The Windows CI engine job builds debug binaries without debug symbols from the locked Cargo tree,
+The nightly **Packages** workflow builds debug binaries without debug symbols from the locked Cargo tree,
 packages them with that compiler, exercises install/daemon-launch/uninstall,
 and retains `windows-x64-unsigned` and `windows-x64-unsigned-next`. These are
 distinct compiled `X.Y.Z.1` and `X.Y.Z.2` qualification builds, with an explicit
 test-only public key and loopback feed. The private test key is not in GitHub
 or its artifacts. `payload/package.json` records the compiler, payload hashes
 and the actual executable's `--update-info` identity. This is a pinned recipe,
-**not yet a claim of bit-identical Rust builds across runner images**. The
-delegator runs it through `scripts/windows-ci.sh`; agents do not dispatch,
-push, upload releases or publish. Do not distribute qualification builds as
+**not yet a claim of bit-identical Rust builds across runner images**. Agents do
+not push, upload releases or publish. Do not distribute qualification builds as
 production releases. The signing/appcast stages refuse their test-only identity.
-The hosted UI is compiled separately at `-j 1`, with `ISOCAST_UI_NO_GALLERY=1`
-also retained for Clippy, tests and the second candidate, following the
-runner's measured memory limit. Installer/snapshot paths use `target/debug`.
-Native and production release builds retain the full gallery; the native
-package qualification uses release binaries, not this hosted debug recipe.
+The installer is packaged from `target/debug`; the native package
+qualification uses release binaries, not this hosted debug recipe.
 
 For an already-built Windows payload:
 
@@ -169,8 +165,8 @@ qualification only, `-AllowUnsignedTest` accepts a test-key build and produces
 Until Authenticode code signing (#121) is configured, the **Release** workflow
 builds an unsigned release-profile (`cargo build --release --locked`) Windows
 x64 installer on `windows-latest` with no `ISOCAST_WINDOWS_UPDATE_*` test
-overrides (production update key and feed, workspace version `X.Y.Z`, and
-`ISOCAST_UI_NO_GALLERY=1` with `-j 1` for the Slint UI memory budget), omits
+overrides (production update key and feed, workspace version `X.Y.Z`), all five
+programs in one command that prints its peak memory, omits
 the optional DirectShow/Media Foundation virtual camera DLLs (which require
 signed x86/x64 binaries), verifies silent install/launch/uninstall, and
 attaches `Isocast-X.Y.Z-windows-x64-setup.exe` and its `.sha256` checksum to
@@ -193,8 +189,8 @@ still required before W.7 is complete; source checks are not release sign-off.
 Native qualification (2026-10-18): test-key builds0.0.7.1 and0.0.7.2 passed
 non-admin clean-VM install/launch, upgrade, authenticated rollback, actual
 WinSparkle tamper refusal and valid installation, and state/recording-preserving
-uninstall. Windows automatically permits Slint's CPU/WARP adapter fallback
-when no hardware adapter is available; it does not force CPU rendering.
+uninstall. That was the Slint app, which fell back to a CPU/WARP adapter
+when no hardware adapter was available.
 This does not qualify capture/encoding or Authenticode/SmartScreen behavior.
 Hosted package qualification still depends on the Windows runner memory fix.
 Release-note generation explicitly reads UTF8 on Windows PowerShell5.1.
@@ -522,21 +518,28 @@ an Apple ID app-specific password. Rotate it once the hosted run works:
    ```
 
 4. In **Actions → Release**, review the tag/commit and approve the waiting
-   **release** environment job. The version must match Cargo.toml exactly;
+   **release** environment job. You can tag straight after the merge: the
+   build runs beside main's checks. The version must match Cargo.toml exactly;
    a malformed/missing tag or mismatch fails in preflight, before the
    approval and before any secret is read.
-5. Inspect the job summary's draft link, checksum and results. Download the
+5. **Wait for the `ready` job.** Until it passes, the draft is held: a
+   prerelease named `NOT READY: …`, which installed apps and the stable
+   channel ignore even if someone publishes it. The job lifts that once the
+   packages are attached and CI, Engine E2E and Windows are green on the tag's
+   commit, or on one with the identical tree; it waits up to three hours for
+   them. If it fails, fix what it names and re-run it. A workflow that never
+   ran on the commit (a newer merge replaced it) is started with
+   `gh workflow run ci.yml --ref vX.Y.Z` (or `e2e.yml`, `windows.yml`).
+   Never rename the draft or clear its prerelease flag by hand.
+6. Inspect the job summary's draft link, checksum and results. Download the
    DMG for the final human check. Publication is manual, outside the workflow.
-   The Mac job needs no Linux job. For a combined release, wait for the four
-   `.deb` install tests and approve the separate Linux attachment job. It adds
+   The attachment job (no second approval) adds
    four `.deb`s, two Debian 12-based tarballs and `SHA256SUMS` to the same
    draft. Download those seven together and require six OKs from `sha256sum
    -c SHA256SUMS` (on macOS, `shasum -a 256 -c SHA256SUMS`). The workflow installs
-   the tarball and decodes a synthetic take on Debian and Arch. If attachment fails, leave
-   the draft unpublished and rerun the failed jobs; the Mac draft need not be
-   rebuilt. A Mac-only publication requires **no** Linux assets, never a partial
-   set. Never publish while a job might still upload.
-6. **README once-over, before publishing (every release).** The README is
+   the tarball and decodes a synthetic take on Debian and Arch. If a package or its
+   attachment fails, rerun the failed jobs; the Mac draft need not be rebuilt.
+7. **README once-over, before publishing (every release).** The README is
    the landing page for people looking for an OBS alternative, so when the
    release goes live it must describe exactly what this version ships:
    - every feature it lists as available is in this version's DMG; this
@@ -549,7 +552,7 @@ an Apple ID app-specific password. Rotate it once the hosted run works:
      still true; every image link resolves and has alt text.
    Commit it as `README: <version>` (or "README checked for <version>, no
    changes"), publish the snapshot, and only then publish the release.
-7. **After publishing, bump the website's version and redeploy.** The site
+8. **After publishing, bump the website's version and redeploy.** The site
    names the version in one place: `data-version` on the meta line in
    `website/public/index.html`. The Download buttons and the Linux
    section's links are built from it
@@ -578,6 +581,34 @@ workflow is still updating assets. Once a version is published, a tag push
 or manual run for it stops in preflight (green, "nothing to build or
 draft"); if it is published while the job waits for approval, the job stops
 before importing secrets, and the finalizer refuses as a last resort.
+
+## Main's checks, nightly packages and caches
+
+CI, Engine E2E and Windows run on main after each merge, one run at a time:
+a newer merge replaces the run that waits, never the one that runs, so the
+newest commit always gets checked. `scripts/prs.sh --main` shows the result.
+**Packages** builds and install-tests the Debian, Ubuntu, Arch, Fedora and
+tarball packages and the Windows installer every night, and on demand
+(`gh workflow run packages.yml`). Release builds and install-tests what it
+ships itself, so a red night doesn't block a release, but expect it to fail
+the same way.
+
+GitHub keeps 10 GB of caches for free and evicts the least recently used
+above that. Only main writes them, and only these four Rust caches exist
+(upper bounds, December 2026):
+
+| Cache | Size |
+|---|---|
+| CI tests, also read by clippy (`check`) | 2.3 GB |
+| Engine E2E, also read by the nightly soak (`e2e`) | 1.0 GB |
+| Windows build, also read by its checks and the nightly installer | 2.1 GB |
+| Windows release qualification | 1.5 GB |
+| FFmpeg, DXC, OpenH264 and the portal backend | 0.2 GB |
+| **Total** | **7.1 GB** |
+
+Adding a Rust cache means dropping one: over the limit, they evict each other
+and every job builds cold. `CACHED` in `.github/scripts/ci_gate.py` lists
+the jobs that main keeps warm.
 
 ## Fix a published release's update notes
 
@@ -613,7 +644,8 @@ check (GitHub may cache the download for a few minutes).
 
 The workflow selects Xcode 26.3 from the hosted image (its default Xcode 16
 cannot compile the Icon Composer asset), installs stable Rust and Python
-3.12, and caches Rust/Homebrew separately from ordinary CI. If GitHub removes
+3.12, and caches Homebrew separately from ordinary CI. Rust builds are always
+cold: GitHub doesn't share caches between tags. If GitHub removes
 that Xcode version, update DEVELOPER_DIR to an installed Xcode 26+ version.
 Checked 2026-10-14: the `macos-15` arm64 image (20260907.0337.1) ships Xcode
 26.3 at `/Applications/Xcode_26.3.app` with 16.4 as default; the current

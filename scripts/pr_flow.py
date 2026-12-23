@@ -3,40 +3,42 @@
 
     scripts/pr.sh [--draft | --ready] [--report FILE] [--title T] [--hw H]
                   [--area A]… [--session ID] [--allow-workflow-changes]
-    scripts/prs.sh [--json]
+    scripts/prs.sh [--json | --main]
     scripts/merge-pr.sh [--dry-run] [--hw N=EVIDENCE]… [--notes REF] N [N…]
 
 Implementers commit on their agent/<lane> branch and run pr.sh: it publishes
 the branch merged with main as one scanned snapshot on ci/<lane> (ci.sh
 --merge-main --no-wait; the public repo never sees private history) and
 opens or updates the pull request ci/<lane> -> main, its description built
-from the lane's REPORT.md. CI runs from that push. The description carries
-a hidden marker with the lane's session id and branch, which prs.sh shows
-so a coordinator can route review comments back to the implementer.
+from the lane's REPORT.md. That push starts no hosted checks: scripts/gate.sh
+tests the branch merged with main on our own machines, and CI, Engine E2E and
+Windows run on main afterwards. For a risky Windows or Linux change, run the
+hosted checks first with scripts/windows-ci.sh or ci.sh --full. The description
+carries a hidden marker with the lane's session id and branch, which prs.sh
+shows so a coordinator can route review comments back to the implementer.
 
-merge-pr.sh lands pull requests into the local main (main stays
-local-first). Alone, a green snapshot of the current tip and main can land
-directly. A batch admits QA-approved PRs without waiting on their own CI;
-a relevant red snapshot or merge conflict skips only that PR. The candidate
-replaces their pending macOS runs; Windows stays running to identify bad PRs
-before a red candidate is split in
-halves and each half is landed the same way. Landing merges each branch
-with --no-ff and a message built from its PR, checks that the result is
-exactly the tree CI tested, runs `cargo check --workspace --all-targets
---locked` on a build host, fast-forwards main, publishes it
-(publish-snapshot.sh --push), comments with the published commit, closes
-the PR and deletes its ci/ branch. The merger writes the PRs' STATE notes
-as one docs-only commit and passes it as --notes: it rides in the same
-candidate and lands in the same publish, so main moves once per batch
-(a standalone commit on main would make every open PR stale).
+merge-pr.sh lands pull requests into the local main (main stays local-first),
+alone or as a batch of QA-approved ones; a conflict skips only that PR. It
+merges them onto main in a scratch worktree (--no-ff, messages built from the
+PRs) and runs the gate on exactly that tree, or reuses the evidence if the
+same tree already passed. A red batch is split in halves and each half is
+landed the same way. Green, it checks that the evidence is for this tree and
+covers every part, writes it into the merge messages, fast-forwards main,
+publishes it (publish-snapshot.sh --push), comments with the published commit,
+closes the PRs and deletes their ci/ branches. A gate that couldn't run is no
+verdict: nothing lands, nothing is refused, and the same command goes on.
+The merger writes the PRs' STATE notes as one docs-only commit and passes it
+as --notes: it is tested and lands with them, so main moves once per batch.
 
 After interruption, repeat the same merge-pr.sh command. Under $ISOCAST_CI_DIR
 (default /Volumes/IsocastBuild/ci), merge-<command hash>.json checkpoints the
-remaining groups, tips, candidate, run IDs and landing receipt. A restart checks
-live provenance and CI; the journal is not a green verdict. After main advances
-it retries only publication/PR closure, not the merge. Every command first
-finishes (or refuses) interrupted landings, even from other commands. A dry
-run reports such a journal without changing it. Pass skipped PRs again once fixed.
+remaining groups and the landing receipt, and gate/<tree>.json the evidence.
+After main advances a repeat retries only publication/PR closure, not the
+merge. Every command first finishes (or refuses) interrupted landings, even
+from other commands. A dry run reports such a journal without changing it.
+Pass skipped PRs again once fixed.
+
+prs.sh also says whether main itself is green (prs.sh --main: only that).
 
 REPORT.md (default /Volumes/IsocastBuild/<lane>/scratch/REPORT.md):
 
@@ -62,13 +64,10 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
-import uuid
 
 REPO = "anomalyco/isocast"
 REMOTE = f"https://github.com/{REPO}.git"
 WORKFLOWS = ("CI", "Engine E2E", "Windows")
-MACOS_WORKFLOWS = ("CI", "Engine E2E")
 HARDWARE = ("none", "windows-gpu", "mac", "linux-gpu")
 AREAS = ("engine", "ui", "plugins", "streaming", "ci", "release")
 MARKER = re.compile(r"<!--\s*isocast-pr\s+(\{.*?\})\s*-->", re.DOTALL)
@@ -185,7 +184,7 @@ def marker_of(body):
 def trailers_of(message):
     out = {"include": []}
     for line in (message or "").splitlines():
-        m = re.match(r"^Isocast-(Source|Include|Main|Tree|Dirty|CI):\s*(\S+)\s*$", line)
+        m = re.match(r"^Isocast-(Source|Include|Main|Tree|Dirty):\s*(\S+)\s*$", line)
         if m:
             key = m.group(1).lower()
             if key == "include":
@@ -201,42 +200,113 @@ def age(stamp):
     return f"{int(s // 60)}m" if s < 3600 else f"{s / 3600:.1f}h" if s < 172800 else f"{int(s // 86400)}d"
 
 
-# ------------------------------------------------------------ CI state ----
+# --------------------------------------------------------- main's checks ----
 
-def snapshot_runs(sha, branch):
-    """The newest push run of each workflow on a snapshot: name -> run dict."""
-    runs = gh_json("run", "list", "--repo", REPO, "--commit", sha, "--branch", branch, "--event", "push", "--limit", "50",
-                   "--json", "databaseId,workflowName,status,conclusion,headBranch,headSha,url,createdAt") or []
+# Two small queries: GitHub refuses one that asks for every commit's jobs.
+MAIN_QUERY = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { object(expression: "main") { ... on Commit {
+    history(first: 20) { nodes { oid messageHeadline committedDate
+      checkSuites(first: 25) { nodes { id status conclusion createdAt workflowRun { event url workflow { name } } } }
+    } } } } }
+}"""
+FAILED_JOBS_QUERY = """
+query($id: ID!) { node(id: $id) { ... on CheckSuite {
+  checkRuns(first: 20, filterBy: {conclusions: [FAILURE, TIMED_OUT, STARTUP_FAILURE]}) { nodes { name detailsUrl } } } }
+}"""
+RUNNING, SUPERSEDED = "running", "superseded"
+
+
+def commit_checks(commit, workflows=WORKFLOWS, events=("PUSH", "WORKFLOW_DISPATCH")):
+    """(green | red | running | superseded, [(workflow, red check suite)]) of a public main commit."""
     newest = {}
-    for r in sorted(runs, key=lambda r: (r["createdAt"], r["databaseId"])):
-        if r["headBranch"] == branch and r["headSha"] == sha:
-            newest[r["workflowName"]] = r
-    return newest
-
-
-def ci_state(runs, plan=None):
-    """Aggregate exact push runs. Skipped (including intentionally untriggered)
-    and cancelled workflows are no verdict. A plan never supplies a pass."""
-    marks, states = [], []
-    for w in WORKFLOWS:
-        r = runs.get(w)
-        if (r is None and plan == 'windows' and w in MACOS_WORKFLOWS) or (
-                r and r['status'] == 'completed' and r['conclusion'] == 'skipped'):
-            marks.append("–"); states.append("skipped")
-        elif r is None:
-            marks.append("·"); states.append("missing")
-        elif r["status"] != "completed":
-            marks.append("●"); states.append("pending")
-        elif r["conclusion"] == "success":
-            marks.append("✓"); states.append("green")
-        elif r["conclusion"] == "cancelled":
-            marks.append("○"); states.append("cancelled")
+    for s in sorted(commit["checkSuites"]["nodes"], key=lambda s: s["createdAt"]):
+        run = s["workflowRun"]
+        if run and run["event"].upper() in events and s["conclusion"] not in ("CANCELLED", "SKIPPED"):
+            newest[run["workflow"]["name"]] = s
+    states, red = [], []
+    for w in workflows:
+        s = newest.get(w)
+        if s is None:
+            states.append(SUPERSEDED)
+        elif s["status"] != "COMPLETED":
+            states.append(RUNNING)
+        elif s["conclusion"] == "SUCCESS":
+            states.append("green")
         else:
-            marks.append("✗"); states.append("red")
-    for s in ("red", "pending", "missing", "cancelled", "skipped"):
-        if s in states:
-            return s, "".join(marks)
-    return "green", "".join(marks)
+            states.append("red")
+            red.append((w, s))
+    return next((s for s in ("red", RUNNING, SUPERSEDED) if s in states), "green"), red
+
+
+def failed_jobs(red):
+    out = []
+    for workflow, suite in red:
+        data = gh_json("api", "graphql", "-F", f"id={suite['id']}", "-f", "query=" + FAILED_JOBS_QUERY)
+        jobs = data["data"]["node"]["checkRuns"]["nodes"] or [
+            {"name": suite["conclusion"].lower(), "detailsUrl": suite["workflowRun"]["url"]}]
+        out += [{"workflow": workflow, "job": j["name"], "url": j["detailsUrl"]} for j in jobs]
+    return out
+
+
+def main_status():
+    """Whether public main is green: the newest commit with a verdict decides.
+    Read through GraphQL, which has its own rate limit."""
+    owner, name = REPO.split("/")
+    data = gh_json("api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-f", "query=" + MAIN_QUERY)
+    commits = data["data"]["repository"]["object"]["history"]["nodes"]
+    seen = [(c, *commit_checks(c)) for c in commits]
+
+    def brief(c):
+        return {"commit": c["oid"], "title": c["messageHeadline"], "at": c["committedDate"]}
+
+    out = {"newest": brief(commits[0]), "newest_state": seen[0][1], "state": "unknown", "failed": []}
+    verdicts = [x for x in seen if x[1] in ("green", "red")]
+    if verdicts:
+        decided, out["state"], red = verdicts[0]
+        out["failed"] = failed_jobs(red)
+        out["decided_by"] = brief(decided)
+        since = decided
+        for c, state, _ in verdicts:
+            if state != out["state"]:
+                break
+            since = c
+        out["since"] = brief(since)
+        out["last_green"] = next((brief(c) for c, state, _ in verdicts if state == "green"), None)
+    nightly = [(c, *commit_checks(c, ("Packages",), ("SCHEDULE", "WORKFLOW_DISPATCH"))) for c in commits]
+    out["packages"] = next(({"state": state, "failed": failed_jobs(red), **brief(c)} for c, state, red in nightly
+                            if state in ("green", "red")), None)
+    return out
+
+
+def main_lines(m):
+    def at(c):
+        return f"{c['commit'][:12]} ({c['title'][:60]}, {age(c['at'])} ago)"
+    if m["state"] == "unknown":
+        lines = [f"main: no verdict yet; the newest is {at(m['newest'])}, {m['newest_state']}"]
+    else:
+        lines = [f"main: {m['state'].upper()} since {at(m['since'])}"]
+        lines += [f"  {f['workflow']}: {f['job']}: {f['url']}" for f in m["failed"]]
+        if m["state"] == "red":
+            lines.append(f"  last green: {at(m['last_green']) if m['last_green'] else 'none in the last 20 commits'}")
+        if m["newest"]["commit"] != m["decided_by"]["commit"]:
+            lines.append(f"  the newest, {at(m['newest'])}, is {m['newest_state']}")
+    if m["packages"]:
+        lines.append(f"nightly packages: {m['packages']['state'].upper()} on {at(m['packages'])}")
+        lines += [f"  {f['job']}: {f['url']}" for f in m["packages"]["failed"]]
+    return lines
+
+
+def say_main(out=log):
+    """Main's state, before other output. GitHub not answering is said, not fatal."""
+    try:
+        m = main_status()
+    except (Refused, KeyError, TypeError, IndexError) as e:
+        out(f"main: unknown (GitHub didn't answer: {str(e)[-200:]})")
+        return None
+    for line in main_lines(m):
+        out(line)
+    return m
 
 
 # ------------------------------------------------------------------ pr ----
@@ -244,7 +314,7 @@ def ci_state(runs, plan=None):
 def area_from_paths(paths):
     found = set()
     for p in paths:
-        if p.startswith(("crates/isocast-rune/", "crates/isocast-ui", "crates/isocast-app")):
+        if p.startswith(("crates/isocast-rune/", "crates/isocast-app", "assets/fonts/")):
             found.add("ui")
         elif p.startswith(("crates/isocast-plugin", "examples/plugins")):
             found.add("plugins")
@@ -324,7 +394,7 @@ def cmd_pr(a):
                   "## Commits", "", commits, "",
                   "## Snapshot", "",
                   f"`{snapshot[:12]}` on `ci/{lane}`: `{branch}` at `{source[:12]}`, containing main "
-                   f"`{(trail.get('main') or '')[:12]}`. Windows runs on lane pushes; the train tests all three workflows.", "",
+                  f"`{(trail.get('main') or '')[:12]}`. scripts/gate.sh tests it merged with main before it lands.", "",
                   "<!-- isocast-pr " + json.dumps({"session": session, "branch": branch, "lane": lane}) + " -->"]
         return "\n".join(parts) + "\n"
 
@@ -452,46 +522,53 @@ def qa_verdict(pr):
     return max(verdicts)[1] if verdicts else None
 
 
+def gate_state(main, tip):
+    """What the gate said about TIP merged with MAIN: green, red or -."""
+    tree = merge_tree(main, tip) if main and tip else None
+    evidence = tree and gate_module().read_evidence(tree)
+    if not evidence or evidence.get("partial"):
+        return "-"
+    return "green" if all(p["ok"] for p in evidence["parts"]) else "red"
+
+
 def cmd_prs(a):
+    if a.main:
+        m = say_main(print)
+        return {"green": 0, "red": 1}.get(m and m["state"], 2)
     owner, name = REPO.split("/")
     data = gh_json("api", "graphql", "-F", f"owner={owner}", "-F", f"name={name}", "-f", "query=" + PRS_QUERY)
     prs = data["data"]["repository"]["pullRequests"]["nodes"]
-    runs = gh_json("run", "list", "--repo", REPO, "--event", "push", "--limit", "400",
-                   "--json", "headSha,workflowName,status,conclusion,createdAt,url,databaseId,headBranch") or []
     main = rev("main")
     rows = []
     for pr in prs:
         pr["labels"] = pr["labels"]["nodes"]
         mk = marker_of(pr["body"]) or {}
         trail = trailers_of(head_commit(pr).get('message', '')) if head_commit(pr) else {}
-        newest = {}
-        for r in sorted((r for r in runs if r["headSha"] == pr["headRefOid"] and r['headBranch'] == pr['headRefName']),
-                        key=lambda r: (r['createdAt'], r['databaseId'])):
-            newest[r["workflowName"]] = r
-        state, marks = ci_state(newest, trail.get('ci'))
         review = qa_verdict(pr)
         hw = ",".join(l["name"][6:] for l in pr["labels"] if l["name"].startswith("needs:")) or "?"
         branch_tip = rev(mk["branch"]) if mk.get("branch") else None
+        tested = gate_state(main, branch_tip)
         fresh = "-" if not trail else (
             "stale" if trail.get("main") != main else
             "moved" if branch_tip and trail.get("source") != branch_tip else "ok")
-        rows.append({"number": pr["number"], "title": pr["title"], "draft": pr["isDraft"], "ci": state,
-                     "ci_marks": marks, "main": fresh, "review": review or "-", "hardware": hw,
+        rows.append({"number": pr["number"], "title": pr["title"], "draft": pr["isDraft"], "gate": tested,
+                     "main": fresh, "review": review or "-", "hardware": hw,
                      "age": age(pr["createdAt"]), "session": mk.get("session"), "branch": mk.get("branch"),
                      "url": pr["url"]})
     if a.json:
         print(json.dumps(rows, indent=2))
         return 0
+    say_main(print)
     if not rows:
         print("no open pull requests")
         return 0
-    print(f"{'#':>4}  {'CEW':3}  {'ci':7}  {'main':5}  {'review':8}  {'hw':11}  {'age':5}  "
+    print(f"{'#':>4}  {'gate':5}  {'main':5}  {'review':8}  {'hw':11}  {'age':5}  "
           f"{'session':30}  {'branch':24}  title")
     for r in rows:
-        print(f"{r['number']:>4}  {r['ci_marks']:3}  {r['ci']:7}  {r['main']:5}  {r['review']:8}  "
+        print(f"{r['number']:>4}  {r['gate']:5}  {r['main']:5}  {r['review']:8}  "
               f"{r['hardware']:11}  {r['age']:5}  {(r['session'] or '-'):30}  {(r['branch'] or '-'):24}  "
               f"{'[draft] ' if r['draft'] else ''}{r['title']}")
-    print("CEW: CI, Engine E2E, Windows (✓ green, ✗ red, ● running, ○ cancelled, – skipped, · none). main: ok, stale (older main), "
+    print("gate: scripts/gate.sh on the branch merged with current main (- not run). main: ok, stale (older main), "
           "moved (branch has commits since its snapshot).")
     return 0
 
@@ -552,19 +629,14 @@ def refresh(pr, snapshot=None):
         raise Refused(f"#{pr['number']}'s snapshot {snapshot[:12]} has no provenance trailers; run pr.sh again")
 
 
-def ci_wait_cmd(lane, snapshot, train):
-    required = [arg for name in WORKFLOWS for arg in ('--workflow', name)]
-    return [os.path.join(SCRIPTS, 'ci.sh'), '--wait', snapshot, '--train-lane' if train else '--lane', lane, *required]
-
-
-def ci_wait(lane, snapshot, lock=(), *, train=False):
-    """ci.sh --wait: True when every workflow passed on SNAPSHOT."""
-    log(f"merge: waiting for CI on {snapshot[:12]} (ci/{lane})")
-    return subprocess.run(ci_wait_cmd(lane, snapshot, train), pass_fds=lock).returncode == 0
-
-
-# Set by merge-pr --allow-workflow-changes: QA reviewed the PRs' .github/ changes.
-ALLOW_WORKFLOWS = []
+def gate_module(root=None):
+    """scripts/gate.py of the checkout at ROOT (default: this one)."""
+    import importlib.util
+    path = os.path.join(root or os.path.dirname(SCRIPTS), "scripts", "gate.py")
+    spec = importlib.util.spec_from_file_location("gate", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class Train(dict):
@@ -597,204 +669,44 @@ def remote_head(branch):
     return out.split()[0] if out else None
 
 
-def ci_publish(train, group, notes):
-    """Recover a push (even if killed before ci.sh wrote 'pushed'), or start one."""
-    tips = {str(pr['number']): pr['tip'] for pr in group}
-    source, *includes = tips.values()
-    if notes:
-        includes.append(notes)
-    base = rev('main')
-    inputs = [base, tips, notes]
-    lane = train.get('lane') or f"batch-{group[0]['number']}-{uuid.uuid4().hex[:12]}"
-    head = remote_head(f'ci/{lane}')
-    if train.get('inputs') != inputs or train['phase'] not in ('pushing', 'waiting'):
-        # Reuse one bare snapshot repo per train, including all its bisections.
-        train.save(phase='pushing', inputs=inputs, lane=lane, previous=head, candidate=None, run_ids={}, rerun=None)
-    snapshot = head if head != train['previous'] else None
-    if snapshot:
-        # The push can finish before the journal write. Accept only a commit
-        # minted in this train's local ci.sh repo, not arbitrary remote trailers.
-        local = os.path.join(CI_DIR, lane, 'public.git')
-        if train['candidate'] not in (None, snapshot) or not os.path.isdir(local) or rev(snapshot, cwd=local) != snapshot:
-            raise Refused(f"merge: ci/{lane} moved outside this train; refusing to reuse it")
-    cmd = [os.path.join(SCRIPTS, "ci.sh"), "--source", source, "--merge-main", "--train-lane", lane,
-           "--no-wait"] + ALLOW_WORKFLOWS
-    for inc in includes:
-        cmd += ["--include", inc]
-    if not snapshot:
-        log(f"merge: publishing ci/{lane}: {' '.join(cmd[1:])}")
-        if subprocess.run(cmd, pass_fds=train.lock).returncode:
-            return False, None
-        with open(os.path.join(CI_DIR, lane, 'pushed')) as f:
-            snapshot = f.read().strip()
-    msg = gh_json('api', f'repos/{REPO}/commits/{snapshot}', '--jq', '{m: .commit.message}')['m']
-    trail = trailers_of(msg)
-    if (trail.get('source') != source or trail['include'] != includes or trail.get('dirty') or
-            not trail.get('tree') or not trail.get('main')):
-        raise Refused(f"merge: {snapshot} does not match the candidate inputs")
-    train.save(phase='waiting', candidate=snapshot, inputs=[trail['main'], tips, notes])
-    superseded = group if len(train['numbers']) > 1 else []
-    for pr in superseded:
-        sha, branch = pr['snapshot'], pr['headRefName']
-        for name, r in snapshot_runs(sha, branch).items():
-            if name in MACOS_WORKFLOWS and r['headBranch'] == branch and r["status"] != "completed":
-                log(f"merge: cancelling {name} on superseded snapshot {sha[:12]} ({r['url']})")
-                gh("run", "cancel", str(r["databaseId"]), "--repo", REPO, check=False)
-    # ci.sh saves the exact run IDs once GitHub registers all three workflows.
-    # Keep its timeout, evidence collection and SHA/branch checks on resume.
-    ids_path = os.path.join(CI_DIR, lane, 'runs', snapshot, 'run-ids.txt')
-    with subprocess.Popen(ci_wait_cmd(lane, snapshot, train=True),
-                          pass_fds=train.lock) as waiter:
-        while True:
-            try:
-                code = waiter.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                code = None
-            if os.path.isfile(ids_path):
-                with open(ids_path) as f:
-                    ids = dict(zip(WORKFLOWS, f.read().split()))
-                if len(ids) == len(WORKFLOWS) and ids != train['run_ids']:
-                    train.save(run_ids=ids)
-            if code is not None:
-                return code == 0, snapshot
+def merge_all(wt, base, merges):
+    """Merge each (commit, message) onto BASE in WT with --no-ff; the merged commit."""
+    git('reset', '--quiet', '--hard', base, cwd=wt)
+    for commit, message in merges:
+        p = subprocess.run(['git', 'merge', '--quiet', '--no-ff', '-m', message, commit], cwd=wt,
+                           text=True, capture_output=True)
+        if p.returncode:
+            raise Refused(f"merge: {message.splitlines()[0]}: {commit[:12]} doesn't merge with main {base[:12]}: "
+                          f"{(p.stdout or p.stderr).strip()[-300:]}")
+    return rev('HEAD', cwd=wt)
 
 
-# Snapshot -> what failed first and passed on a re-run, for merge messages.
-RERUN_NOTES = {}
-
-# --known-flake: hosted jobs whose failure QA may accept when the PR's paths
-# can't affect them. job -> (workflow, job name prefix, ci_gate workflow, ci_gate job).
-FLAKE_JOBS = {
-    "e2e": ("Engine E2E", "e2e", "e2e", "e2e"),
-    "motion": ("CI", "motion suite", "ci", "motion"),
-}
-# PR number -> (job, exact failure line), from --known-flake.
-KNOWN_FLAKES = {}
-# Snapshot -> the accepted flakes, for land_tested and the merge message.
-FLAKE_NOTES = {}
-
-
-def ci_gate_module():
-    import importlib.util
-    path = os.path.join(SCRIPTS, "..", ".github", "scripts", "ci_gate.py")
-    spec = importlib.util.spec_from_file_location("ci_gate", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def paths_affecting(pr, job):
-    """The PR's changed paths that the CI gate says run JOB (empty: it can't affect it)."""
-    gate = ci_gate_module()
-    _, _, workflow, key = FLAKE_JOBS[job]
-    wants = gate.JOB_RULES[workflow][key][0]
-    base = git("merge-base", "main", pr["tip"])
-    paths = git("diff", "--name-only", "--no-renames", base, pr["tip"]).splitlines()
-    return [p for p in paths if gate.tags_of(p)[0] & wants]
-
-
-def parse_known_flakes(items, numbers):
-    for item in items:
-        n, _, rest = item.partition("=")
-        job, _, line = rest.partition(":")
-        job, line = job.strip(), line.strip()
-        if not n.isdigit() or int(n) not in numbers or job not in FLAKE_JOBS or not line:
-            raise Refused(f"merge: --known-flake takes N=JOB: EXACT FAILURE LINE with N among the PRs and JOB one of "
-                          f"{', '.join(FLAKE_JOBS)}, not {item!r}")
-        KNOWN_FLAKES[int(n)] = (job, line)
-
-
-def accepted_flake(snapshot, runs, prs, own=False):
-    """A note if every red workflow on SNAPSHOT is a known flake of one of PRS: only
-    its JOB failed, the failed log holds the given line, and no PR's paths can affect
-    the job. Otherwise None."""
-    flakes = [(pr, KNOWN_FLAKES[pr["number"]]) for pr in prs if pr["number"] in KNOWN_FLAKES]
-    red = {name: r for name, r in runs.items()
-           if r["status"] == "completed" and r["conclusion"] not in ("success", "cancelled", "skipped")}
-    if not red or not flakes:
+def run_gate(train, wt, tree, allow_changes):
+    """The gate on the tree checked out in WT: its evidence, or None if it is red.
+    No verdict, or evidence that doesn't prove this tree, is Refused."""
+    gate = gate_module(wt)
+    changed = git('diff', '--name-only', 'main', 'HEAD', '--', *gate.DEFINITION, cwd=wt).splitlines()
+    if changed and not allow_changes:
+        raise Refused(f"merge: the candidate changes what tests it ({', '.join(changed[:5])}); review that, "
+                      "then pass --allow-workflow-changes")
+    train.save(phase='testing', tree=tree)
+    log(f"merge: the gate on tree {tree[:12]}")
+    code = subprocess.run([os.path.join(wt, 'scripts/gate.sh'), '--here'], cwd=wt, pass_fds=train.lock).returncode
+    if code == gate.RED:
         return None
-    notes = []
-    for name, r in red.items():
-        match = None
-        for pr, (job, line) in flakes:
-            workflow, prefix, _, _ = FLAKE_JOBS[job]
-            if workflow != name:
-                continue
-            jobs = gh_json("api", f"repos/{REPO}/actions/runs/{r['databaseId']}/jobs?per_page=100")["jobs"]
-            failed = [j["name"] for j in jobs if j["conclusion"] not in ("success", "skipped", None)]
-            # One exact failure line may excuse one shard, not a second red shard.
-            if len(failed) != 1 or not failed[0].startswith(prefix):
-                continue
-            logs = run(["gh", "run", "view", str(r["databaseId"]), "--repo", REPO, "--log-failed"], check=False)
-            if line not in logs:
-                continue
-            affecting = [p for other in prs for p in paths_affecting(other, job)]
-            if affecting:
-                if own:
-                    return None
-                raise Refused(f"--known-flake {pr['number']}={job}: the batch's paths can affect {job} "
-                              f"({', '.join(affecting[:5])})")
-            match = f"{job}: \"{line}\" ({r['url']}); no merged path can affect {job}"
-            break
-        if not match:
-            return None
-        notes.append(match)
-    return "; ".join(notes)
+    if code != gate.GREEN:
+        raise Refused(f"merge: the gate gave no verdict on tree {tree[:12]}; nothing landed. Repeat this command")
+    evidence = gate.read_evidence(tree)
+    problem = gate.evidence_problem(evidence, tree, gate.names())
+    if problem:
+        raise Refused(f"merge: the evidence for tree {tree[:12]} proves nothing: {problem}")
+    return evidence
 
 
-def rerun_failed_once(train, snapshot):
-    """A red candidate's failed jobs, re-run once (far cheaper than bisecting
-    into fresh candidates): True if every workflow then passes. The first
-    failure goes into the merge message."""
-    lane = train['lane']
-    if train.get('rerun'):
-        return False
-    runs = snapshot_runs(snapshot, f'ci/{lane}')
-    failed = [(name, r) for name, r in runs.items()
-              if r["status"] == "completed" and r["conclusion"] not in ("success", "cancelled", "skipped")]
-    if not failed:
-        return False
-    train.save(rerun="; ".join(f"{name} failed first ({r['url']}), passed when its failed jobs were re-run"
-                               for name, r in failed))
-    for name, r in failed:
-        log(f"merge: {name} failed on {snapshot[:12]} ({r['url']}); re-running its failed jobs once")
-        gh("run", "rerun", str(r["databaseId"]), "--failed", "--repo", REPO, check=False)
-    # Wait until the re-runs show as running, so the wait below can't read the old verdict.
-    deadline = time.time() + 120
-    while time.time() < deadline:
-        now = snapshot_runs(snapshot, f'ci/{lane}')
-        if all(now.get(name, {}).get("status") != "completed" for name, _ in failed):
-            break
-        time.sleep(10)
-    if not ci_wait(lane, snapshot, train.lock, train=True):
-        log(f"merge: {snapshot[:12]} failed again after the re-run")
-        return False
-    RERUN_NOTES[snapshot] = train['rerun']
-    return True
-
-
-def green(pr, batch=False, lock=()):
-    """Is the snapshot admissible? Only an exact three-workflow pass also sets
-    own_green (eligible to land directly). No evidence requires a candidate."""
-    runs = snapshot_runs(pr["snapshot"], pr['headRefName'])
-    # A single PR with a full set of runs in flight can still use its own CI.
-    # Don't wait on absent Mac workflows. Re-read after waiting: a pending run
-    # can finish skipped, which isn't a failure (or proof for the fast path).
-    if not batch and ci_state(runs)[0] == 'pending' and all(
-            w in runs and runs[w]['conclusion'] not in ('cancelled', 'skipped') for w in WORKFLOWS):
-        ci_wait(pr['lane'], pr['snapshot'], lock)
-        runs = snapshot_runs(pr['snapshot'], pr['headRefName'])
-    state, marks = ci_state(runs, pr['trail'].get('ci'))
-    log(f"merge: #{pr['number']} snapshot {pr['snapshot'][:12]}: {state} {marks}")
-    pr["own_green"] = state == "green"
-    if state == 'red' and batch:
-        pr['red_reason'] = red_reason({w: runs[w] for w in WORKFLOWS if w in runs and ci_state({w: runs[w]})[0] == 'red'})
-    if state == "red" and pr["number"] in KNOWN_FLAKES:
-        note = accepted_flake(pr["snapshot"], runs, [pr], own=batch)
-        if note:
-            log(f"merge: #{pr['number']}: its own red run is a known flake ({note}); a candidate tests it")
-            return True
-    return state != 'red'
+def why_red(tree):
+    evidence = gate_module().read_evidence(tree) or {}
+    red = [f"{p['name']}: {p.get('failure', 'failed')}" for p in evidence.get('parts', []) if not p['ok']]
+    return '; '.join(red) or "the secret scan failed (above)"
 
 
 def main_worktree():
@@ -808,15 +720,9 @@ def main_worktree():
     return None
 
 
-def merge_message(pr, snapshot, runs, hw_evidence):
+def merge_message(pr, proof, hw_evidence):
     lines = [f"Merge {pr['marker']['branch']}: {pr['title']} (#{pr['number']})", "",
-             "What and why:", pr["what"], "", "Verified:", pr["verified"]]
-    lines += ["", f"CI green on snapshot {snapshot[:12]}: " +
-              ", ".join(f"{w} {runs[w]['url']}" for w in WORKFLOWS)]
-    if snapshot in RERUN_NOTES:
-        lines += [f"Re-run: {RERUN_NOTES[snapshot]}"]
-    if snapshot in FLAKE_NOTES:
-        lines += [f"Known flake accepted by QA: {FLAKE_NOTES[snapshot]}"]
+             "What and why:", pr["what"], "", "Verified:", pr["verified"], "", proof]
     if pr["hw"] != "none":
         lines += [f"Hardware ({pr['hw']}): {hw_evidence[pr['number']]}"]
     lines += ["", f"PR: {pr['url']}"]
@@ -840,23 +746,6 @@ class MergeLock:
 
     def __exit__(self, *exc):
         self.f.close()
-
-
-def workspace_check(wt):
-    """cargo check of the merged tree on a build host; waits while none is free."""
-    env = dict(os.environ, ISOCAST_LANE="merge-check")
-    cmd = [os.path.join(wt, "scripts", "remote-build.sh"), "cargo", "check", "--workspace", "--all-targets", "--locked"]
-    deadline = time.time() + 3600
-    while True:
-        log("merge: workspace check: " + " ".join(cmd[1:]))
-        code = subprocess.run(cmd, cwd=wt, env=env).returncode
-        if code == 0:
-            return
-        if code in (69, 75, 76) and time.time() < deadline:
-            log(f"merge: no build host free (exit {code}); retrying in a minute")
-            time.sleep(60)
-            continue
-        raise Refused(f"the workspace check failed on the merged tree (remote-build exit {code})")
 
 
 @contextlib.contextmanager
@@ -906,10 +795,10 @@ def published_landing(train, main):
         # this also works when a later publication included the private merge.
         with tempfile.TemporaryDirectory(dir=CI_DIR) as d:
             top = git('rev-parse', '--show-toplevel')  # git archive from scripts/ would export only that subtree
-            with subprocess.Popen(['git', 'archive', private], cwd=top, stdout=subprocess.PIPE) as archive:
-                unpack = subprocess.run(['tar', '-xf', '-'], cwd=d, stdin=archive.stdout)
-                archive.stdout.close()
-                if archive.wait() or unpack.returncode:
+            # Not a pipe: tar can stop reading before git writes the last padding, which kills git.
+            with tempfile.NamedTemporaryFile(dir=CI_DIR, suffix='.tar') as tar:
+                if (subprocess.run(['git', 'archive', '-o', tar.name, private], cwd=top).returncode
+                        or subprocess.run(['tar', '-xf', tar.name], cwd=d).returncode):
                     raise Refused(f'merge: could not verify public export of {private}')
             git('init', '-q', cwd=d)
             git('add', '--force', '-A', cwd=d)
@@ -932,7 +821,7 @@ def published_landing(train, main):
 def finish_landing(train, wt=None):
     """After the checked ff, publishing the same tree is idempotent. Never merge here."""
     receipt = train['receipt']
-    merged, snapshot = receipt['merged'], receipt['snapshot']
+    merged = receipt['merged']
     if wt is None:
         main = rev('main')
         published = published_landing(train, main)
@@ -958,7 +847,7 @@ def finish_landing(train, wt=None):
         if actual['state'] == 'OPEN':
             others = ', '.join(f"#{p['number']}" for p in receipt['prs'] if p != pr)
             comment = (f"Merged into main as `{merged[:12]}`" + (f" with {others}" if others else '') +
-                       f" and published as {url}.\n\nCI on snapshot `{snapshot[:12]}`: {receipt['links']}.")
+                       f" and published as {url}.\n\n{receipt['proof']}")
             # Close for the proven, published merge but preserve a newer branch.
             delete = ['--delete-branch'] if actual['headRefOid'] == pr['snapshot'] else []
             gh('pr', 'close', n, '--repo', REPO, '--comment', comment, *delete)
@@ -966,78 +855,55 @@ def finish_landing(train, wt=None):
         if pr['state_notes'] and not receipt['notes']:
             print(f"STATE notes from #{n} (apply to docs/STATE.md with the next batch's --notes):\n{pr['state_notes']}\n")
     print(f"merged {', '.join('#' + str(p['number']) for p in receipt['prs'])} -> {url}")
-    if snapshot == train.get('candidate'):
-        drop_candidate(train, snapshot)
-    train.save(phase='ready', queue=train['queue'][1:], notes=None, receipt=None, inputs=None,
+    train.save(phase='ready', queue=train['queue'][1:], notes=None, receipt=None,
                landed=train.get('landed', []) + [p['number'] for p in receipt['prs']])
 
 
-def land_tested(train, group, snapshot, trail, hw_evidence, dry_run, branch):
-    """Merge GROUP (green on SNAPSHOT, whose trailers are TRAIL) into main and publish.
+def land_tested(train, group, wt, base, evidence, hw_evidence):
+    """Merge GROUP, whose merge onto BASE is the tree EVIDENCE proves, into main and publish.
     The pending STATE-notes commit is merged last, in the same publish.
-    Returns False when main moved since the snapshot (the caller re-publishes)."""
-    notes_ref = train['notes']
-    if notes_ref and notes_ref not in trail.get("include", []) and notes_ref != trail.get("source"):
-        raise Refused(f"snapshot {snapshot[:12]} doesn't include the STATE notes {notes_ref[:12]}")
-    runs = snapshot_runs(snapshot, branch)
-    if ci_state(runs)[0] != "green":
-        if (snapshot not in FLAKE_NOTES or any(runs.get(w, {}).get('status') != 'completed' or
-                runs[w]['conclusion'] not in ('success', 'failure') for w in WORKFLOWS) or
-                not accepted_flake(snapshot, runs, group)):
-            raise Refused(f"snapshot {snapshot[:12]} isn't green on {', '.join(WORKFLOWS)}")
-    messages = [merge_message(pr, snapshot, runs, hw_evidence) for pr in group]
-    if dry_run:
-        for m in messages:
-            log("merge: dry run, would merge with:\n" + m)
-        return True
-    base = rev('main')
-    if trail.get('main') != base:
-        log(f"merge: main moved to {base[:12]} since snapshot {snapshot[:12]}; re-publishing")
+    Returns False when main moved meanwhile (the caller starts over)."""
+    notes_ref, tree = train['notes'], evidence['tree']
+    proof = gate_module(wt).describe(evidence)
+    numbers = ', '.join(f"#{pr['number']}" for pr in group)
+    merges = [(pr['tip'], merge_message(pr, proof, hw_evidence)) for pr in group]
+    if notes_ref:
+        merges.append((notes_ref, f"STATE notes for {numbers}\n\nApplied by the merger in the same publish "
+                                  f"(tested in tree {tree[:12]}).\n"))
+    merged = merge_all(wt, base, merges)
+    if merged == base:
+        raise Refused(f'merge: {numbers} already in main at {base[:12]}; refusing to land again')
+    if git('rev-parse', f'{merged}^{{tree}}') != tree:
+        raise Refused(f"the merge's tree isn't the tree the gate tested ({tree[:12]})")
+    batch = len(train['numbers']) > 1
+    for pr in group:
+        latest = load(pr['number'], batch)
+        if (any(pr[k] != latest[k] for k in ('tip', 'snapshot', 'hw')) or
+                (batch and not latest['approved'])):
+            raise Refused(f"merge: #{pr['number']} changed while being tested; repeat this command")
+    if len(group) == 1:
+        message = f"{group[0]['title']} (#{group[0]['number']})\n\n{group[0]['what']}\n"
+    else:
+        message = f"Merge {numbers}\n\n" + ''.join(f"- {p['title']} (#{p['number']})\n" for p in group)
+    if notes_ref:
+        message += '\nWith their STATE notes.\n'
+    scan_text(message, 'the public commit message')
+    mwt = main_worktree()
+    if mwt and git('status', '--porcelain', '--untracked-files=no', cwd=mwt):
+        raise Refused(f"the main checkout {mwt} has uncommitted changes; main is left at {base[:12]}")
+    if rev('main') != base:
         return False
-    with staging_tree(base) as wt:
-        for pr, msg in zip(group, messages):
-            git('merge', '--no-ff', '-m', msg, pr['tip'], cwd=wt)
-        numbers = ', '.join(f"#{pr['number']}" for pr in group)
-        if notes_ref:
-            git('merge', '--no-ff', '-m', f'STATE notes for {numbers}',
-                '-m', f'Applied by the merger in the same publish (tested in snapshot {snapshot[:12]}).',
-                notes_ref, cwd=wt)
-        merged = rev('HEAD', cwd=wt)
-        if merged == base:
-            raise Refused(f'merge: {numbers} already in main at {base[:12]}; refusing to land again')
-        tree = git('rev-parse', f'{merged}^{{tree}}')
-        if tree != trail['tree']:
-            raise Refused(f"the merge's tree {tree[:12]} isn't the tree CI tested ({trail['tree'][:12]})")
-        workspace_check(wt)
-        if rev('main') != base:
-            return False
-        batch = len(train['numbers']) > 1
-        for pr in group:
-            latest = load(pr['number'], batch)
-            if (any(pr[k] != latest[k] for k in ('tip', 'snapshot', 'hw')) or
-                    (batch and not latest['approved'])):
-                raise Refused(f"merge: #{pr['number']} changed while being tested; repeat this command")
-        if len(group) == 1:
-            message = f"{group[0]['title']} (#{group[0]['number']})\n\n{group[0]['what']}\n"
-        else:
-            message = f"Merge {numbers}\n\n" + ''.join(f"- {p['title']} (#{p['number']})\n" for p in group)
-        if notes_ref:
-            message += '\nWith their STATE notes.\n'
-        scan_text(message, 'the public commit message')
-        mwt = main_worktree()
-        if mwt and git('status', '--porcelain', '--untracked-files=no', cwd=mwt):
-            raise Refused(f"the main checkout {mwt} has uncommitted changes; main is left at {base[:12]}")
-        if rev('main') != base:
-            return False
-        train.save(phase='landing', receipt=dict(base=base, merged=merged, snapshot=snapshot, notes=notes_ref,
-                   message=message.strip(), prs=[{k: p[k] for k in ('number', 'snapshot', 'state_notes')} for p in group],
-                   links=', '.join(f"[{w}]({runs[w]['url']})" for w in WORKFLOWS)))
-        if mwt:
-            git('merge', '--ff-only', merged, cwd=mwt)
-        else:
-            git('update-ref', 'refs/heads/main', merged, base)
-        log(f"merge: main is now {merged[:12]}")
-        finish_landing(train, wt)
+    # The public half of the proof: no machine names.
+    public_proof = (f"Tested before merging, as the exact merged tree {tree[:12]}: "
+                    f"{', '.join(p['name'] for p in evidence['parts'])}. CI, Engine E2E and Windows run on main.")
+    train.save(phase='landing', receipt=dict(base=base, merged=merged, notes=notes_ref, message=message.strip(),
+               prs=[{k: p[k] for k in ('number', 'snapshot', 'state_notes')} for p in group], proof=public_proof))
+    if mwt:
+        git('merge', '--ff-only', merged, cwd=mwt)
+    else:
+        git('update-ref', 'refs/heads/main', merged, base)
+    log(f"merge: main is now {merged[:12]}")
+    finish_landing(train, wt)
     return True
 
 
@@ -1059,11 +925,6 @@ def admit(train, hw_evidence):
             skip(train, n, 'no QA: approved verdict')
             continue
         if batch:
-            # Once admitted, the candidate is the proof. Do not silently redo
-            # initial admission during a bisect/resume and evict unrelated reds.
-            if train.get('admitted', {}).get(str(n)) != pr['snapshot'] and not green(pr, batch=True):
-                skip(train, n, pr['red_reason'])
-                continue
             tip = pr['tip']
             base, head = prefixes[0][1], prefixes[-1][1]
             tree = merge_tree(base, tip)
@@ -1079,8 +940,6 @@ def admit(train, hw_evidence):
             prefixes.append((f'#{n}', git('commit-tree', tree, '-p', head, '-p', tip, '-m', 'train preflight')))
         if pr['hw'] != 'none' and n not in hw_evidence:
             raise Refused(f"#{n} needs {pr['hw']} hardware: qualify it with hw-batch, then pass --hw {n}=EVIDENCE")
-        if not batch and not green(pr, train['phase'] == 'waiting', train.lock):
-            raise Refused(f"#{n}: its snapshot isn't green; send it back to the implementer")
         group.append(pr)
     return group
 
@@ -1092,86 +951,31 @@ def skip(train, number, reason):
         train['refused'].append(message)
 
 
-def red_reason(runs):
-    return 'red: ' + ', '.join(f"{w} {r['url']}" for w, r in runs.items())
-
-
-def evict_red(train, group, candidate_runs):
-    failed = {w for w in WORKFLOWS if w in candidate_runs and ci_state({w: candidate_runs[w]})[0] == 'red'}
-    if not failed or len(train['numbers']) == 1:
-        return False
-    remaining = []
-    for p in group:
-        own = snapshot_runs(p['snapshot'], p['headRefName'])
-        matches = {w: r for w, r in own.items() if w in failed and ci_state({w: r})[0] == 'red'
-                   and not accepted_flake(p['snapshot'], {w: r}, [p], own=True)}
-        if matches:
-            skip(train, p['number'], red_reason(matches))
-        else:
-            remaining.append(p['number'])
-    if len(remaining) == len(group):
-        return False
-    train.save(phase='ready', inputs=None, queue=([remaining] if remaining else []) + train['queue'][1:])
-    return True
-
-
-def drop_candidate(train, snapshot):
-    branch = f"ci/{train['lane']}"
-    if remote_head(branch) == snapshot:
-        gh('api', '-X', 'DELETE', f'repos/{REPO}/git/refs/heads/{branch}', check=False)
-
-
-def land(train, group, hw_evidence, dry_run):
+def land(train, group, hw_evidence, dry_run, allow_changes):
     """Process one queue entry. Splits and completions checkpoint the rest atomically."""
     numbers = [p['number'] for p in group]
-    rest = train['queue'][1:]
-    pr = group[0]
-    if (len(train['numbers']) == 1 and not train['notes'] and pr['own_green'] and
-            pr['trail'].get('main') == rev('main') and train['phase'] == 'ready'):
-        return land_tested(train, group, pr['snapshot'], pr['trail'], hw_evidence, dry_run, pr['headRefName'])
+    rest, base = train['queue'][1:], rev('main')
     if dry_run:
         log(f"merge: dry run: would test {numbers} as one candidate" +
             (f" with STATE notes {train['notes'][:12]}" if train['notes'] else ''))
         return True
-    ok, snapshot = ci_publish(train, group, train['notes'])
-    if not snapshot:
-        raise Refused(f'merge: ci.sh could not publish {numbers}; see above')
-    lane = train['lane']
-    branch = f'ci/{lane}'
-    if not ok:
-        if evict_red(train, group, snapshot_runs(snapshot, branch)):
-            drop_candidate(train, snapshot)
-            return True
-        ok = rerun_failed_once(train, snapshot)
-    if not ok:
-        runs = snapshot_runs(snapshot, branch)
-        note = accepted_flake(snapshot, runs, group)
-        if note:
-            FLAKE_NOTES[snapshot] = note
-            ok = True
-        elif ci_state(runs)[0] != 'red':
-            if ci_state(runs)[0] in ('cancelled', 'skipped'):
-                train.save(phase='ready')
-            raise Refused(f'merge: {snapshot} has no final CI verdict; repeat this command')
-    if ok:
-        msg = gh_json('api', f'repos/{REPO}/commits/{snapshot}', '--jq', '{m: .commit.message}')['m']
-        if train.get('rerun') and snapshot not in FLAKE_NOTES:
-            RERUN_NOTES[snapshot] = train['rerun']
-        if not land_tested(train, group, snapshot, trailers_of(msg), hw_evidence, dry_run, branch):
-            return False
+    with staging_tree(base) as wt:
+        merges = [(pr['tip'], f"#{pr['number']}") for pr in group] + ([(train['notes'], 'STATE notes')] if train['notes'] else [])
+        tree = git('rev-parse', merge_all(wt, base, merges) + '^{tree}')
+        evidence = run_gate(train, wt, tree, allow_changes)
+        if evidence:
+            if rev('main') != base:
+                log(f"merge: main moved from {base[:12]} during the gate; testing on the new main")
+                return False
+            return land_tested(train, group, wt, base, evidence, hw_evidence)
+    if len(numbers) == 1:
+        train['refused'].append(f'#{numbers[0]}: red when merged with current main: {why_red(tree)}')
+        todo = []
     else:
-        if evict_red(train, group, runs):
-            drop_candidate(train, snapshot)
-            return True
-        if len(numbers) == 1:
-            train['refused'].append(f'#{numbers[0]}: red when merged with current main')
-            todo = []
-        else:
-            half = len(numbers) // 2
-            todo = [numbers[:half], numbers[half:]]
-            log(f'merge: the batch is red; bisecting {todo}')
-        train.save(phase='ready', inputs=None, queue=todo + rest)
-        drop_candidate(train, snapshot)
+        half = len(numbers) // 2
+        todo = [numbers[:half], numbers[half:]]
+        log(f'merge: the batch is red ({why_red(tree)}); bisecting {todo}')
+    train.save(phase='ready', queue=todo + rest)
     return True
 
 
@@ -1199,9 +1003,6 @@ def cmd_merge(a):
         if not n.isdigit() or not text.strip():
             raise Refused(f"merge: --hw takes N=EVIDENCE (what hw-batch ran and found), not {item!r}")
         hw_evidence[int(n)] = text.strip()
-    parse_known_flakes(a.known_flake, set(a.numbers))
-    if a.allow_workflow_changes:
-        ALLOW_WORKFLOWS.append("--allow-workflow-changes")
     with (contextlib.nullcontext() if a.dry_run else MergeLock()) as lock:
         key = hashlib.sha256(json.dumps(vars(a), sort_keys=True).encode()).hexdigest()[:24]
         path = os.path.join(CI_DIR, f'merge-{key}.json')
@@ -1214,18 +1015,21 @@ def cmd_merge(a):
             if prior['phase'] == 'landing' and rev('main') == prior['receipt']['base']:
                 if other != path:
                     raise Refused(f'merge: unfinished pre-fast-forward journal {other}; repeat its original command')
-                # Re-qualify before the ff using the original command's flags.
-                prior.save(phase='waiting' if prior.get('candidate') else 'ready', receipt=None)
+                # Before the ff: this command merges and checks again.
+                prior.save(phase='ready', receipt=None)
             else:
                 log(f'merge: finishing {other} ({prior["phase"]})')
                 finish_landing(prior)
+        m = say_main()
+        if m and m['state'] == 'red':
+            log("merge: main is red: land its fix first, and nothing else on top of it")
         train = Train(path, lock, a.numbers)
         if train['phase'] == 'new':
             train.save(phase='ready', queue=[train['numbers']], notes=state_notes_ref(a.notes) if a.notes else None)
         elif train['phase'] == 'done' and train['refused']:
             # Retry the outstanding subset after fixes, never PRs already landed.
             pending = [n for n in train['numbers'] if n not in train.get('landed', [])]
-            train.save(phase='ready', queue=[pending] if pending else [], refused=[], inputs=None, admitted={})
+            train.save(phase='ready', queue=[pending] if pending else [], refused=[])
         if train['notes'] and state_notes_ref(a.notes) != train['notes']:
             raise Refused('merge: --notes moved since this train started; pass its intended SHA')
         while train['queue']:
@@ -1234,10 +1038,8 @@ def cmd_merge(a):
                 if not group:
                     train.save(phase='ready', queue=train['queue'][1:])
                     break
-                train.save(queue=[[p['number'] for p in group]] + train['queue'][1:],
-                           tips={str(p['number']): p['tip'] for p in group},
-                           admitted={**train.get('admitted', {}), **{str(p['number']): p['snapshot'] for p in group}})
-                if land(train, group, hw_evidence, a.dry_run):
+                train.save(queue=[[p['number'] for p in group]] + train['queue'][1:])
+                if land(train, group, hw_evidence, a.dry_run, a.allow_workflow_changes):
                     if a.dry_run:
                         train.save(queue=train['queue'][1:])
                     break
@@ -1268,18 +1070,17 @@ def main():
     pr.add_argument("--dry-run", action="store_true", help="print the description; publish nothing")
     ls = sub.add_parser("prs", help="list open pull requests")
     ls.add_argument("--json", action="store_true")
+    ls.add_argument("--main", action="store_true",
+                    help="only whether main is green, since when, and what failed (exit 0 green, 1 red, 2 no verdict)")
     m = sub.add_parser("merge", help="land pull requests into main and publish")
     m.add_argument("numbers", nargs="+", type=int)
     m.add_argument("--hw", action="append", default=[], metavar="N=EVIDENCE",
                    help="hardware qualification evidence for a needs:<hw> PR")
-    m.add_argument("--known-flake", action="append", default=[], metavar="N=JOB: LINE",
-                   help="accept PR N's failure of a hosted JOB (e2e or motion) when the exact LINE is in the failed log "
-                        "and no merged path can affect JOB; written into the merge message")
     m.add_argument("--notes", metavar="REF",
                    help="a docs-only commit (the merger's STATE notes for these PRs), tested in the same candidate "
                         "and merged in the same publish, so main moves once per batch")
     m.add_argument("--allow-workflow-changes", action="store_true",
-                   help="the PRs change .github/ and QA reviewed it (passed to ci.sh when re-publishing)")
+                   help="the PRs change what tests them (.github/, the gate) and QA reviewed it")
     m.add_argument("--dry-run", action="store_true", help="check and say what would happen; change nothing")
     a = p.parse_args()
     try:

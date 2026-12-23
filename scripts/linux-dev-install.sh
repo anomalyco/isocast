@@ -5,18 +5,13 @@
 # from packaging/linux/install.sh or the .deb instead.
 #
 #   scripts/linux-dev-install.sh [debug|release]   (default: debug)
-#   ISOCAST_APP_TARGET=isocast-rune scripts/linux-dev-install.sh release
 #
 # Removing the file undoes it:
 #   rm ~/.local/share/applications/dev.isocast.Isocast.desktop
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 profile=${1:-debug}
-app=${ISOCAST_APP_TARGET:-isocast-ui}
-case "$app" in
-isocast-ui | isocast-rune) ;;
-*) echo "ISOCAST_APP_TARGET: choose isocast-ui or isocast-rune" >&2; exit 2 ;;
-esac
+. "$repo/scripts/native-app-target.sh"
 case "$profile" in
 debug | release) ;;
 *)
@@ -27,7 +22,7 @@ esac
 apps=${XDG_DATA_HOME:-$HOME/.local/share}/applications
 mkdir -p "$apps"
 # Exec quoted and escaped as packaging/linux/install.sh does.
-exec_path=$(printf '%s' "$repo/target/$profile/$app" | sed 's/[\\"`$]/\\\\&/g')
+exec_path=$(printf '%s' "$repo/target/$profile/$app_target" | sed 's/[\\"`$]/\\\\&/g')
 {
   grep -v '^Exec=' "$repo/packaging/linux/dev.isocast.Isocast.desktop"
   printf 'Exec="%s"\n' "$exec_path"

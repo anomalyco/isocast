@@ -1,11 +1,14 @@
 #!/bin/bash
-# Publish a scanned snapshot and wait for its hosted checks. Lane pushes run
-# Windows; train candidates and explicit --full snapshots also run CI and Engine E2E.
+# Publish a scanned snapshot of a lane, and run GitHub's checks on it if asked.
+# A plain lane push starts none: scripts/gate.sh is the check before a merge,
+# and CI, Engine E2E and Windows run on main after it. For a risky Windows or
+# Linux change, --windows runs the Windows workflow (Windows and Linux) on the
+# branch first; --full runs all three.
 #
 #   scripts/ci.sh [--dry-run] [--worktree | --source REF] [--include REF]…
-#                 [--merge-main] [--lane NAME] [--workflow NAME]…
-#                 [--full] [--allow-workflow-changes] [--no-wait]
-#   scripts/ci.sh --wait SNAPSHOT [--full] [--lane NAME] [--workflow NAME]…
+#                 [--merge-main] [--lane NAME] [--windows | --full]
+#                 [--workflow NAME]… [--allow-workflow-changes] [--no-wait]
+#   scripts/ci.sh --wait SNAPSHOT --windows | --full [--lane NAME] [--workflow NAME]…
 #
 #   --dry-run    build, check and scan the snapshot only (no commit or
 #                push); it stays in $ISOCAST_CI_DIR/<lane>/dry-run
@@ -18,23 +21,24 @@
 #   --include REF
 #                also merge these commits into the candidate (repeatable;
 #                a tree-only merge, in order, before main): one candidate
-#                for several branches (scripts/merge-pr.sh's batches)
+#                for several branches
 #   --merge-main publish the candidate merged with this repo's main (a
 #                tree-only merge; nothing changes here). Without it, a
 #                candidate that doesn't contain main is refused.
 #   --lane NAME  publish to ci/NAME (default: this branch's name after its
 #                last "/", e.g. agent/ci-green -> ci/ci-green). Names full
-#                and batch-* are reserved for opt-in and train refs.
-#   --full       opt into early macOS checks on ci/full/NAME, without
-#                replacing a PR head. Use --full again to --wait on that ref.
+#                and windows are reserved for the opt-in refs.
+#   --windows    publish to ci/windows/NAME and run the Windows workflow
+#   --full       publish to ci/full/NAME and run CI, Engine E2E and Windows.
+#                Neither replaces a PR head. Use the same flag to --wait.
 #   --workflow NAME
-#                wait for these workflows only (repeatable; default Windows,
-#                plus CI and Engine E2E for --full and batch-* lanes)
+#                wait for these workflows only (repeatable; default: all the
+#                ones the flag starts)
 #   --allow-workflow-changes
 #                publish even though the snapshot's .github/ differs from
 #                this repo's main (otherwise refused: a candidate's
 #                workflows run with the public repo's token and settings)
-#   --no-wait    push the snapshot and exit; CI runs from the push
+#   --no-wait    push the snapshot and exit; the checks run from the push
 #   --wait SNAPSHOT
 #                publish nothing: wait for the workflows on SNAPSHOT, a
 #                commit already on ci/<lane>, and judge them as above
@@ -67,8 +71,7 @@ worktree=0
 merge_main=0
 allow_workflows=0
 no_wait=0
-full=0
-train=0
+hosted=
 lane=
 source_ref=
 wait_for=
@@ -80,19 +83,20 @@ while [ $# -gt 0 ]; do
         --worktree) worktree=1; shift ;;
         --merge-main) merge_main=1; shift ;;
         --allow-workflow-changes) allow_workflows=1; shift ;;
-        --lane|--train-lane)
+        --lane)
             [ -n "${2:-}" ] && [ -z "$lane" ] || { echo "ci: specify one lane name" >&2; exit 2; }
-            [ "$1" != --train-lane ] || train=1
             lane="$2"; shift 2 ;;
         --workflow) [ $# -ge 2 ] || { echo "ci: --workflow needs a name" >&2; exit 2; }; workflows+=("$2"); shift 2 ;;
         --source) [ $# -ge 2 ] || { echo "ci: --source needs a commit" >&2; exit 2; }; source_ref="$2"; shift 2 ;;
         --include) [ $# -ge 2 ] || { echo "ci: --include needs a commit" >&2; exit 2; }; includes+=("$2"); shift 2 ;;
         --no-wait) no_wait=1; shift ;;
-        --full) full=1; shift ;;
+        --full|--windows)
+            [ -z "$hosted" ] || { echo "ci: choose --windows or --full" >&2; exit 2; }
+            hosted="${1#--}"; shift ;;
         --wait) [ $# -ge 2 ] || { echo "ci: --wait needs a snapshot commit" >&2; exit 2; }; wait_for="$2"; shift 2 ;;
-        -h|--help) sed -n 2,56p "$0"; exit 0 ;;
+        -h|--help) sed -n 2,63p "$0"; exit 0 ;;
         *) echo "ci: unknown option $1 (valid: --dry-run, --worktree, --source REF, --include REF, --merge-main," \
-                "--lane NAME, --workflow NAME, --full, --allow-workflow-changes, --no-wait, --wait SNAPSHOT)" >&2; exit 2 ;;
+                "--lane NAME, --windows, --full, --workflow NAME, --allow-workflow-changes, --no-wait, --wait SNAPSHOT)" >&2; exit 2 ;;
     esac
 done
 if [ -n "$source_ref" ] && [ "$worktree" = 1 ]; then
@@ -104,8 +108,12 @@ if [ -n "$wait_for" ]; then
     esac
     [ ${#wait_for} = 40 ] || { echo "ci: --wait needs a full 40-character snapshot id" >&2; exit 2; }
     [ "$dry_run$worktree$merge_main$no_wait" = 0000 ] && [ -z "$source_ref" ] && [ ${#includes[@]} = 0 ] || {
-        echo "ci: --wait only combines with --lane, --full and --workflow" >&2; exit 2;
+        echo "ci: --wait only combines with --lane, --windows, --full and --workflow" >&2; exit 2;
     }
+    [ -n "$hosted" ] || { echo "ci: --wait needs --windows or --full: a plain lane runs no checks" >&2; exit 2; }
+fi
+if [ ${#workflows[@]} -gt 0 ] && [ -z "$hosted" ]; then
+    echo "ci: --workflow needs --windows or --full: a plain lane runs no checks" >&2; exit 2
 fi
 if [ -z "$lane" ]; then
     if [ -n "$source_ref" ]; then
@@ -120,21 +128,16 @@ case "$lane" in
         echo "ci: --lane must be letters, digits, '.', '_' or '-', not starting or ending with '.' or '-'," \
              "not ending in .lock, and not main: '$lane'" >&2; exit 2 ;;
 esac
-if [ "$train" = 1 ]; then
-    if [ "$full" = 1 ] || ! [[ "$lane" =~ ^batch-[0-9]+-[0-9a-f]{12}$ ]]; then
-        echo "ci: --train-lane requires the train's batch-<PR>-<12 hex> name, without --full" >&2; exit 2
-    fi
-elif [[ "$lane" = full || "$lane" = batch-* ]]; then
-    echo "ci: lane '$lane' is reserved; choose a name other than full or batch-*" >&2; exit 2
+if [[ "$lane" = full || "$lane" = windows ]]; then
+    echo "ci: lane '$lane' is reserved; choose a name other than full or windows" >&2; exit 2
 fi
-[ "$full" = 0 ] || lane="full/$lane"
+[ -z "$hosted" ] || lane="$hosted/$lane"
 branch="ci/$lane"
-case "$lane" in
-    batch-*|full/*) plan=full ;;
-    *) plan=windows ;;
-esac
 if [ ${#workflows[@]} -eq 0 ]; then
-    if [ "$plan" = full ]; then workflows=("CI" "Engine E2E" "Windows"); else workflows=("Windows"); fi
+    case "$hosted" in
+        full) workflows=("CI" "Engine E2E" "Windows") ;;
+        windows) workflows=("Windows") ;;
+    esac
 fi
 scratch="${ISOCAST_CI_DIR:-/Volumes/IsocastBuild/ci}/$lane"
 g() { git -C "$here" "$@"; }
@@ -223,7 +226,6 @@ if [ "$merge_main" = 1 ] && [ -n "$main_ref" ] && ! g merge-base --is-ancestor "
     label="$label merged with main ${main_ref:0:12}"
 fi
 trailers="$trailers"$'\n'"Isocast-Main: $main_ref"$'\n'"Isocast-Tree: $export_tree"
-trailers="$trailers"$'\n'"Isocast-CI: $plan"
 [ "$dirty" = 0 ] || trailers="$trailers"$'\n'"Isocast-Dirty: yes"
 
 # Workflows run with the public repo's token and settings: a candidate may
@@ -247,7 +249,10 @@ fi
 # 2. Export it: export-ignore applies (attributes come from the tree).
 staging="$tmp/tree"
 mkdir "$staging"
-g archive "$export_tree" | tar -x -C "$staging"
+# Not a pipe: tar can stop reading before git writes the last padding, which kills git (exit 141).
+g archive -o "$tmp/tree.tar" "$export_tree"
+tar -xf "$tmp/tree.tar" -C "$staging"
+rm "$tmp/tree.tar"
 ignored="$tmp/export-ignored"
 g ls-tree -r -z --name-only "$export_tree" |
     g check-attr --source="$export_tree" --stdin -z export-ignore |
@@ -267,7 +272,7 @@ done <"$ignored"
 [ "$leaked" = 0 ] || exit 1
 echo "ci: $(wc -l <"$ignored" | tr -d ' ') export-ignored file(s) left out"
 "$here/scripts/publish-snapshot.sh" --scan-only "$staging"
-for w in "${workflows[@]}"; do
+for w in ${workflows[@]+"${workflows[@]}"}; do
     grep -lqx "name: $w" "$staging"/.github/workflows/*.yml 2>/dev/null || {
         echo "ci: the snapshot has no workflow named '$w'" >&2; exit 1;
     }
@@ -288,7 +293,8 @@ echo "ci: $label -> tree $tree on public main ${public_main:0:12} -> https://git
 if [ "$dry_run" = 1 ]; then
     rm -rf "${scratch:?}/dry-run"
     mkdir "$scratch/dry-run"
-    pg archive "$tree" | tar -x -C "$scratch/dry-run"
+    pg archive -o "$tmp/dry-run.tar" "$tree"
+    tar -xf "$tmp/dry-run.tar" -C "$scratch/dry-run"
     echo "ci: dry run passed; the snapshot is in $scratch/dry-run (no commit or push)"
     exit 0
 fi
@@ -308,8 +314,12 @@ snapshot="$(GIT_AUTHOR_NAME="$(g config user.name)" GIT_AUTHOR_EMAIL="$(g config
 pg -c push.followTags=false push --porcelain --no-follow-tags \
     "--force-with-lease=refs/heads/$branch:$expected" "$remote" "$snapshot:refs/heads/$branch"
 printf '%s\n' "$snapshot" >"$scratch/pushed"
+if [ -z "$hosted" ]; then
+    echo "ci: pushed $snapshot to $branch; it starts no checks (scripts/gate.sh, --windows or --full do)"
+    exit 0
+fi
 if [ "$no_wait" = 1 ]; then
-    echo "ci: pushed $snapshot to $branch; not waiting (CI runs from the push)"
+    echo "ci: pushed $snapshot to $branch; not waiting (${workflows[*]} run from the push)"
     exit 0
 fi
 else
@@ -382,6 +392,16 @@ while [ ${#pending[@]} -gt 0 ]; do
         read -r state conclusion running_s < <(python3 -c '
 import datetime, json, sys
 r = json.load(open(sys.argv[1]))
+# Name each failed job once, as soon as it fails. The wait goes on: only a
+# finished run is a verdict, and only then can its failed jobs be re-run.
+with open(sys.argv[2], "a+") as seen:
+    seen.seek(0)
+    known = seen.read().split()
+    for j in r.get("jobs") or []:
+        if j.get("conclusion") in ("failure", "timed_out", "startup_failure") and j["url"] not in known:
+            print("ci: failed job:", r["workflowName"], "/", j["name"] + ":", j["url"],
+                  "" if r["status"] == "completed" else "(the run is still going)", file=sys.stderr)
+            seen.write(j["url"] + "\n")
 # Only jobs still running: a re-run keeps the old start times of its completed jobs.
 starts = [j.get("startedAt") or "" for j in r.get("jobs") or [] if j.get("status") != "completed"]
 starts = [datetime.datetime.fromisoformat(t.replace("Z", "+00:00")) for t in starts
@@ -389,7 +409,7 @@ starts = [datetime.datetime.fromisoformat(t.replace("Z", "+00:00")) for t in sta
 age = -1  # no job has started yet
 if starts:
     age = int((datetime.datetime.now(datetime.timezone.utc) - min(starts)).total_seconds())
-print(r["status"], r["conclusion"] or "-", age)' "$result/$run.json")
+print(r["status"], r["conclusion"] or "-", age)' "$result/$run.json" "$tmp/failed-jobs")
         if [ "$state" = completed ]; then
             gh_retry "$result/$run-summary.txt" gh run view "$run" --repo "$repo" ||
                 echo "ci: couldn't save run $run's summary (its conclusion is in $run.json)" >&2

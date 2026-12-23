@@ -154,10 +154,10 @@ fn install_text_fonts(db: &mut cosmic_text::fontdb::Database) {
     const BUNDLED: &str = "Isocast bundled sans";
     let mut bundled = Database::new();
     let files: &[&[u8]] = &[
-        include_bytes!("../../isocast-ui/ui/fonts/MonaSans-Light.ttf"),
-        include_bytes!("../../isocast-ui/ui/fonts/MonaSans-Regular.ttf"),
-        include_bytes!("../../isocast-ui/ui/fonts/MonaSans-Medium.ttf"),
-        include_bytes!("../../isocast-ui/ui/fonts/MonaSans-SemiBold.ttf"),
+        include_bytes!("../../../assets/fonts/MonaSans-Light.ttf"),
+        include_bytes!("../../../assets/fonts/MonaSans-Regular.ttf"),
+        include_bytes!("../../../assets/fonts/MonaSans-Medium.ttf"),
+        include_bytes!("../../../assets/fonts/MonaSans-SemiBold.ttf"),
     ];
     for &bytes in files {
         bundled.load_font_source(Source::Binary(Arc::new(bytes)));
@@ -710,7 +710,7 @@ fn missing_text_families_shape_with_the_bundled_faces() {
     // Put an unrelated installed face first. A platform-dependent last-resort
     // match must not win, even when Mona lacks the exact weight requested.
     let mut db = Database::new();
-    db.load_font_data(include_bytes!("../../isocast-ui/ui/fonts/HubotSans-Medium.ttf").to_vec());
+    db.load_font_data(include_bytes!("../../../assets/fonts/HubotSans-Medium.ttf").to_vec());
     install_text_fonts(&mut db);
     let mut fs = FontSystem::new_with_locale_and_db("en-US".into(), db);
     let mut settings: TextSource = serde_json::from_str(r#"{"text":"Starting soon"}"#).unwrap();

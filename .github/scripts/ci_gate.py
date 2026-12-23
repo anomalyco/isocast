@@ -10,7 +10,7 @@ Each job gets a mode, written to $GITHUB_OUTPUT as `<job>=<mode>`:
   full   run everything
   docs   (check only) fmt, the reference-doc check and the scans
   warm   (main only) restore the Rust cache; build only if it missed, so
-         main keeps the caches every branch restores; run no tests
+         main keeps the caches other runs restore; run no tests
   skip   don't run
 
 1. Identical trees. On a push (main or ci/**), when another commit with the
@@ -43,7 +43,7 @@ import urllib.request
 WORKFLOW_FILES = {"CI": "ci.yml", "Engine E2E": "e2e.yml", "Windows": "windows.yml"}
 
 # Each pattern matches a whole path; the first match wins. Tags: all, docs, tooling, ui, render, shared, mac,
-# windows, linux, e2e, motion, contracts, release_tools.
+# windows, linux, e2e, contracts, release_tools.
 ENGINE_NOT_RENDER = (
     "audio_filter|capacity|critical|data|doctor|encoder_calibration|estimate|governor|hotkeys|"
     "machine_profile|project|time|trace|tune|wasm")
@@ -51,7 +51,8 @@ PATH_RULES = [
     (r"\.github/.*", {"all"}, "workflows and their scripts"),
     (r"(Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?|clippy\.toml|rustfmt\.toml|\.cargo/.*|vendor/.*)",
      {"all"}, "the build itself"),
-    (r"crates/isocast-(rune|ui|ui-interface)/.*", {"ui"}, "the app"),
+    (r"crates/isocast-rune/.*", {"ui"}, "the app"),
+    (r"assets/fonts/.*", {"ui", "render", "shared"}, "bundled fonts"),
     (r"crates/isocast-app/.*", {"ui", "mac"}, "the retired web app"),
     (r"crates/isocast-engine/src/(record|stream|replay)/.*", {"shared"}, "engine (not drawing)"),
     (rf"crates/isocast-engine/src/({ENGINE_NOT_RENDER})\.rs", {"shared"}, "engine (not drawing)"),
@@ -85,17 +86,17 @@ PATH_RULES = [
     (r"scripts/(windows-[^/]*|oracle-windows\.sh)", {"windows"}, "Windows scripts"),
     (r"scripts/(e2e\.py|pacing\.py|pacing-probe\.m)", {"e2e"}, "the e2e harness"),
     (r"scripts/(platform-contracts\.py|test_platform_contracts\.py)", {"contracts"}, "contract harness"),
-    (r"scripts/(motion\.sh|motion/.*)", {"motion"}, "the motion harness"),
     (r"scripts/screenshots/.*", {"ui"}, "app screenshots"),
-    (r"scripts/(visual[-_][^/]*|ui-screenshots\.sh|layout-audit.*)", {"ui"}, "app screenshot tools"),
     # The release asset checks run in the Windows workflow's portable job (ubuntu).
-    (r"scripts/release-finalize\.py", {"release_tools"}, "release tooling (tested by the portable job)"),
+    (r"scripts/(release-finalize\.py|tests/release_assets\.py)", {"release_tools"},
+     "release tooling (tested by the portable job)"),
     (r"scripts/(dmg/.*|sparkle/.*|release[^/]*|sign-dev\.sh|build-camera-extension\.sh|vcam-[^/]*|"
-     r"app-dev\.sh|ui-dev\.sh)", {"mac"}, "macOS packaging"),
+     r"app-dev\.sh)", {"mac"}, "macOS packaging"),
     (r"scripts/(reference-docs\.py|third-party-notices\.sh)", {"docs"}, "doc generators"),
     (r"scripts/(ci\.sh|pr\.sh|prs\.sh|merge-pr\.sh|pr_flow\.py|publish-snapshot\.sh|remote-build\.sh|"
      r"hw-batch\.py|testmac[^/]*|vm[^/]*\.sh|snapshot\.sh|soak\.py|stress\.py|kill-matrix\.py|bench\.py|"
-     r"weak-[^/]*|drag-lag\.py|obs-bench\.py)", {"tooling"}, "local tools (no CI job runs them)"),
+     r"weak-[^/]*|motion(\.sh|/.*)|obs-bench\.py)", {"tooling"}, "local tools (no CI job runs them)"),
+    (r"scripts/(gate\.py|gate\.sh|gate-hosts\.json|tests/(train_sim|gh_sim)\.py)", {"tooling"}, "the gate and the merge train"),
     (r"fuzz/.*", {"tooling"}, "fuzz workspace (not built by CI)"),
     (r"(docs|website|changelog)/.*", {"docs"}, "docs"),
     (r"[^/]+\.md", {"docs"}, "docs"),
@@ -106,9 +107,8 @@ PATH_RULES = [
 JOB_RULES = {
     "ci": {
         "portable": ({"all", "docs", "tooling", "ui", "render", "shared", "mac", "windows", "linux", "e2e",
-                      "motion", "contracts", "release_tools"}, "fmt, scans and the portable crates (ubuntu)"),
+                      "contracts", "release_tools"}, "fmt, scans and the portable crates (ubuntu)"),
         "check": ({"all", "ui", "render", "shared", "mac", "contracts"}, "clippy and tests on macOS"),
-        "motion": ({"all", "ui", "render", "motion"}, "the motion suite (UI, compositor, render)"),
     },
     "e2e": {
         "e2e": ({"all", "render", "shared", "mac", "e2e"}, "the engine end to end on macOS"),
@@ -119,33 +119,23 @@ JOB_RULES = {
         "linux": ({"all", "render", "shared", "linux", "e2e"}, "headless Linux daemon"),
         "linux_capture": ({"all", "render", "shared", "linux", "e2e"}, "Linux capture paths"),
         # The Linux desktop also builds the shared and rendering crates.
-        "linux_app": ({"all", "ui", "render", "shared", "linux"}, "Linux app and tarball"),
-        "linux_distro": ({"all", "ui", "render", "shared", "linux"}, "Arch and Fedora source builds and smoke tests"),
-        # Built from the same code as the app and tarball (Ubuntu's from the
-        # tarball itself), so the same changes need them.
-        "deb": ({"all", "ui", "render", "shared", "linux"}, "Linux .deb packages and their install tests"),
+        "linux_app": ({"all", "ui", "render", "shared", "linux"}, "Linux app"),
         "win_build": ({"all", "ui", "render", "shared", "windows", "e2e", "contracts"},
                       "Windows build, unit tests and contracts"),
         "win_release": ({"all", "render", "shared", "windows", "e2e"}, "Windows release qualification"),
         "win_recovery": ({"all", "render", "shared", "windows", "e2e"}, "Windows recording recovery"),
-        # The wording lives partly in the shared crates (isocast-cli's help);
-        # the installer runs the shared daemon and CLI. Both reuse the build.
-        "win_wording": ({"all", "ui", "shared", "windows"}, "Windows wording snapshots"),
-        "win_package": ({"all", "ui", "shared", "windows"}, "Windows installer and update packages"),
     },
 }
 # The jobs whose modes include `docs` (fmt, reference docs, scans).
 DOCS_MODE = {("ci", "check")}
-# Jobs with no Rust cache of their own (they run from the build job's
-# binaries): nothing to warm, so on main they skip instead.
-NO_CACHE = {("windows", "win_recovery"), ("windows", "win_wording"), ("windows", "win_package"),
-            # The Debian 12 build's cache is saved only by a full run on main.
-            ("windows", "deb"), ("windows", "linux_distro")}
+# The jobs that keep a Rust cache, the only ones worth warming on main. They
+# are what GitHub's free 10 GB has room for (docs/releasing.md, "Main's checks").
+CACHED = {("ci", "check"), ("e2e", "e2e"), ("windows", "win_build"), ("windows", "win_release")}
 
 
 def idle(workflow, job, on_main):
     """The mode of a job that needn't run: main warms caches."""
-    return "warm" if on_main and (workflow, job) not in NO_CACHE else "skip"
+    return "warm" if on_main and (workflow, job) in CACHED else "skip"
 
 
 def tags_of(path):
@@ -297,11 +287,6 @@ def plan(workflow, paths, on_main):
     return out
 
 
-def schedule_plan(workflow):
-    return {job: (("full", "weekly distro check") if job == "linux_distro" else ("skip", "not scheduled"))
-            for job in JOB_RULES[workflow]}
-
-
 def summary(workflow, header, modes, paths):
     lines = [f"### What runs ({workflow})", "", header, "", "| job | mode | why |", "|---|---|---|"]
     for job, (mode, why) in modes.items():
@@ -345,10 +330,7 @@ def main():
             match = identical_green(repo, sha, tree)
         except Exception as e:  # the API is down: decide by paths, never skip blindly
             print(f"::warning::identical-tree check failed ({e}); deciding by paths")
-    if event == "schedule" and workflow == "windows":
-        modes = schedule_plan(workflow)
-        header = "Weekly rolling-distribution check."
-    elif match:
+    if match:
         other, urls = match
         why = f"tree {tree[:12]} already passed as {other[:12]}"
         modes = {}

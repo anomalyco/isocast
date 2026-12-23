@@ -48,10 +48,9 @@ goes to the search there. What was used lately (8 at most) is
 
 # The web app (retired)
 
-Since N.3 (2026-10-13), Isocast.app is the Slint app, `crates/isocast-ui`
-(docs/design.md, src/areas/mod.rs). This page describes the web app it
-replaced. Its crate stays in the workspace, outside the default build,
-until Ryan has used the Slint app for the alpha week; build it with
+Since N.3 (2026-10-13) the app is native: a Slint one first, now
+`crates/isocast-rune`. The rest of this page describes the web app they
+replaced. Its crate stays in the workspace, outside the default build; build it with
 `ISOCAST_APP_TARGET=isocast-app scripts/app-dev.sh`.
 
 `crates/isocast-app` was the desktop app: a native macOS window whose whole
@@ -133,8 +132,8 @@ the CLI and MCP can't: every change goes through the daemon's methods
   JPEG bytes from the `frame` long poll, one request at a time, at most 30
   a second (204 when nothing new came), or PNG snapshots from daemons
   without `frame`. `/_schema.json` is the setup's JSON Schema, from which
-  source and filter settings forms are drawn. The native Slint app
-  (PLAN N) shows pictures without copying instead: `shared_frames`, GPU
+  source and filter settings forms are drawn. The native app
+  shows pictures without copying instead: `shared_frames`, GPU
   surfaces shared with the daemon (docs/shared-frames.md).
 
 ## Interface

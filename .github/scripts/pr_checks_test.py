@@ -13,7 +13,7 @@ TEMPLATE = open(
     encoding="utf-8",
 ).read()
 
-UI = ["crates/isocast-ui/ui/app.slint", "README.md"]
+UI = ["crates/isocast-rune/src/app.rs", "README.md"]
 ENGINE = ["crates/isocast-engine/src/lib.rs"]
 
 VERIFIED = """## How it was verified
@@ -41,7 +41,7 @@ class PrChecks(unittest.TestCase):
     def test_ui_paths(self):
         self.assertTrue(pr_checks.touches_ui(["crates/isocast-app/ui/app.js"]))
         self.assertFalse(pr_checks.touches_ui(["crates/isocast-app/src/main.rs"]))
-        self.assertFalse(pr_checks.touches_ui(["docs/crates/isocast-ui/x.md"]))
+        self.assertFalse(pr_checks.touches_ui(["docs/crates/isocast-rune/x.md"]))
 
     def test_markdown_image_counts(self):
         self.assertEqual(self.check(body(extra="![before](https://example.com/a.png)"), UI), [])
@@ -83,7 +83,7 @@ class PrChecks(unittest.TestCase):
     def test_filled_template_passes(self):
         filled = TEMPLATE.replace(
             "<!-- Commands you ran and what they printed",
-            "cargo test: ok. isocast-ui --snapshot before/after below.\n<!-- Commands you ran and what they printed",
+            "cargo test: ok. isocast-rune --snapshot before/after below.\n<!-- Commands you ran and what they printed",
         ).replace(
             "<!-- Required for any change to the app's interface",
             "![after](https://github.com/user-attachments/assets/abc)\n<!-- Required for any change to the app's interface",

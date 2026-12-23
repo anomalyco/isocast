@@ -34,10 +34,9 @@ function Assert-Signature([string]$Path) {
 }
 $BinDir = (Resolve-Path $BinDir).Path
 $CrtDir = (Resolve-Path $CrtDir).Path
-$appTarget = $env:ISOCAST_APP_TARGET
-if (-not $appTarget) { $appTarget = 'isocast-ui' }
-if ($appTarget -cnotin @('isocast-ui', 'isocast-rune')) { throw 'ISOCAST_APP_TARGET: choose isocast-ui or isocast-rune' }
-# Payload name -> Cargo binary. Both clients use the same installer shortcut.
+$appTarget = 'isocast-rune'
+# Payload name -> Cargo binary. The app is installed as isocast-ui.exe: the
+# shortcut, the updater and rollback all start it by that name.
 # isocastd starts the WGC/camera helper isocast-capture.exe and the browser
 # source helper isocast-browser.exe from its own folder.
 $executables = [ordered]@{
@@ -150,7 +149,7 @@ $metadata = [ordered]@{
 $metadata | ConvertTo-Json -Depth 4 | Set-Content "$payload\package.json" -Encoding UTF8
 # Ship the exact same signed-or-unsigned payload loose and in the installer.
 Compress-Archive -Path "$payload\*" -DestinationPath "$OutputDir\Isocast-$Version-windows-x64-portable.zip"
-$arguments = @("/DAppVersion=$Version", "/DPayloadDir=$payload", "/DOutputDir=$OutputDir", "/DIconFile=$repo\crates\isocast-ui\windows\isocast.ico")
+$arguments = @("/DAppVersion=$Version", "/DPayloadDir=$payload", "/DOutputDir=$OutputDir", "/DIconFile=$repo\crates\isocast-rune\windows\isocast.ico")
 if ($sign) {
     # Inno's $q/$f placeholders quote both executable and signing input. It
     # signs the generated uninstaller as well as Setup, before our final hash.

@@ -717,6 +717,42 @@ def attach_linux(output, version, dry_run=False):
     print(f'{tag}: verified all seven Linux assets; other asset IDs, sizes and digests unchanged. Draft only.')
 
 
+# A draft is held until --mark-ready: a prerelease named NOT READY. Publishing
+# one by accident ships nothing: installed apps and the stable channel follow
+# releases/latest, which never serves a prerelease.
+HOLD = "NOT READY: "
+
+
+def release_title(version):
+    return f"Isocast {version} Alpha"
+
+
+def mark_ready(version, commit, dry_run=False):
+    """Lift the hold from the draft for COMMIT, once its checks passed
+    (.github/scripts/release_ready.py) and every package is attached."""
+    require(re.fullmatch(SEMVER, version), "version must be X.Y.Z")
+    require(re.fullmatch("[0-9a-f]{40}", commit), "commit must be a full commit id")
+    tag = "v" + version
+    tagged = json.loads(command("gh", "api", f"repos/{REPO}/commits/refs/tags/{tag}", capture=True))["sha"]
+    require(tagged == commit, f"{tag} is now {tagged[:12]}, not the checked {commit[:12]}")
+    release = find_release(tag)
+    require(release and release["draft"], f"{tag} is missing or published; only a draft can be marked ready")
+    names = {a["name"] for a in release["assets"]}
+    mac = f"Isocast-{version}-arm64.dmg"
+    wanted = {mac, mac + ".sha256", "appcast.xml", "SHA256SUMS", *linux_packages(version)}
+    require(names in [wanted | windows for windows in windows_asset_sets(version)],
+            f"{tag}'s draft is incomplete or has unknown files: missing {sorted(wanted - names)}, has {sorted(names)}")
+    if dry_run:
+        print(f"Would mark {tag}'s draft ready.")
+        return
+    command("gh", "api", "--method", "PATCH", f"repos/{REPO}/releases/{release['id']}", "-f", "tag_name=" + tag,
+            "-F", "draft=true", "-F", "prerelease=false", "-f", "name=" + release_title(version), capture=True)
+    release = find_release(tag)
+    require(release and release["draft"] and not release["prerelease"] and release["name"] == release_title(version),
+            f"{tag}'s draft did not become ready; inspect it")
+    print(f"{tag}: ready to publish: {release['html_url']}")
+
+
 def draft_release(output, metadata, files, replace=False, verify_tag=False):
     tag = "v" + metadata["version"]
     notes = release_notes(metadata["version"])
@@ -745,7 +781,7 @@ def draft_release(output, metadata, files, replace=False, verify_tag=False):
     if release is None:
         flags = ["--verify-tag"] if verify_tag else []
         command("gh", "release", "create", tag, *files, "--draft", "--repo", REPO,
-                "--target", "main", "--title", f"Isocast {metadata['version']} Alpha", *flags,
+                "--target", "main", "--prerelease", "--title", HOLD + release_title(metadata["version"]), *flags,
                 "--notes", body)
         release = find_release(tag)
     require(release is not None and release["draft"], f"{tag} is absent or published; refusing to change it")
@@ -754,10 +790,13 @@ def draft_release(output, metadata, files, replace=False, verify_tag=False):
         # and never create a second draft when a tag already has one.
         require({a['name'] for a in release['assets']} <= {p.name for p in files} | set(keep),
                 'unknown draft assets; inspect before replacing the Mac files')
+        # New files haven't been checked: hold the draft again before they go up.
+        command("gh", "release", "edit", tag, "--repo", REPO, "--draft", "--prerelease",
+                "--title", HOLD + release_title(metadata["version"]), "--notes", body)
         command("gh", "release", "upload", tag, *files, "--repo", REPO, "--clobber")
-        command("gh", "release", "edit", tag, "--repo", REPO, "--draft", "--notes", body)
         release = find_release(tag)
         require(release is not None and release["draft"], "release is no longer a draft")
+    require(release["prerelease"] and release["name"].startswith(HOLD), f"{tag}'s draft isn't held; do not publish")
     assets = {a["name"]: a for a in release["assets"]}
     require(set(assets) == {p.name for p in files} | set(keep) and fingerprints(release, linux) == keep,
             'draft assets differ; Linux assets must survive a Mac refresh unchanged')
@@ -942,7 +981,13 @@ def main():
                         help="replace a published release's appcast.xml with one embedding its notes (CI)")
     parser.add_argument('--attach-linux', metavar='X.Y.Z', help='attach verified Linux packages to the existing draft')
     parser.add_argument('--attach-windows', metavar='X.Y.Z', help='attach the unsigned Windows installer to the existing draft')
+    parser.add_argument("--mark-ready", metavar="X.Y.Z", help="lift the hold from the complete, checked draft")
+    parser.add_argument("--commit", help="--mark-ready's checked commit")
     args = parser.parse_args()
+    if args.mark_ready:
+        require(args.commit, "--mark-ready needs --commit")
+        mark_ready(args.mark_ready, args.commit, args.dry_run)
+        return
     if args.check_notes:
         notes = release_notes(args.check_notes)
         print(f"{RELEASES}/{args.check_notes}.md: {len(notes.splitlines())} lines of release notes")
@@ -974,7 +1019,7 @@ def main():
     require(metadata.get("schema") == 1 and metadata.get("signing") == "developer-id",
             "requires a prepared Developer ID release, not an old/ad-hoc artifact")
     require(re.fullmatch(r"\d+\.\d+\.\d+", metadata["version"]), "invalid saved version")
-    require(metadata["app_target"] in ("isocast-ui", "isocast-rune", "isocast-app"), "invalid saved UI target")
+    require(metadata["app_target"] in ("isocast-rune", "isocast-app"), "invalid saved UI target")
     require(args.notarize or args.draft_release or args.verify_runtime, "choose a finalization operation")
     if args.draft_release:
         notes = release_notes(metadata["version"])  # Before notarizing: a draft needs them.

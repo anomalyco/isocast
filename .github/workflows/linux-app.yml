@@ -1,0 +1,131 @@
+name: Linux app
+
+# The Ubuntu desktop app: its build, checks and X11 capture, and the binaries
+# the Ubuntu .debs are made from. Windows calls it for main's checks, Packages
+# for the nightly and release packages.
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: 'The release commit to build (default: the commit that ran the caller)'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  linux-app:
+    # The Ubuntu desktop app against a local engine: x86_64 and arm64. Rendering runs on
+    # Mesa's software Vulkan here; a snapshot proves the window draws.
+    name: Linux app (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Pinned: these binaries become the ~ubuntu24.04 .debs (deb-ubuntu),
+          # whose Depends dpkg-shlibdeps reads on ubuntu-24.04.
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      ISOCAST_APP_TARGET: isocast-rune
+      XDG_RUNTIME_DIR: /tmp/isocast-runtime
+      # The OpenH264 load test fails, not skips, without the library.
+      ISOCAST_OPENH264_REQUIRED: 1
+      CFLAGS: -O2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+
+      - name: Linux build dependencies
+        timeout-minutes: 20
+        run: |
+          .github/scripts/apt-install.sh build-essential pkg-config libssl-dev libvulkan1 mesa-vulkan-drivers nasm cmake clang libclang-dev libfontconfig1-dev libfreetype-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libpipewire-0.3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libwebkitgtk-6.0-dev libgtk-4-dev
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      # Cisco's OpenH264 binary, as install.sh downloads it (pinned version
+      # and SHA-256; Isocast compiles none): the encoder and decoder tests
+      # and the e2e load it from ~/.local/lib/isocast.
+      - name: Cache Cisco's OpenH264
+        id: openh264
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.local/lib/isocast/libopenh264-2.6.0-*.so
+          key: openh264-2.6.0-${{ runner.arch }}
+
+      - name: Cisco's OpenH264
+        run: packaging/linux/install.sh --openh264
+
+      - name: Save Cisco's OpenH264 (main only)
+        if: ${{ github.ref == 'refs/heads/main' && steps.openh264.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.local/lib/isocast/libopenh264-2.6.0-*.so
+          key: openh264-2.6.0-${{ runner.arch }}
+
+      - name: Verify OpenH264 lookup and ELF sonames
+        run: cargo test --release --locked -p isocast-openh264 -- --include-ignored
+
+      - name: Build app, engine, CLI and browser helper
+        run: cargo build --release --locked -p "$ISOCAST_APP_TARGET" -p isocast-daemon -p isocast-cli -p isocast-browser -p isocast-media
+
+      - name: App checks
+        run: |
+          cargo clippy --release --locked --all-targets -p "$ISOCAST_APP_TARGET" -p isocast-protocol -p isocast-diagnostics -p isocast-browser -- -D warnings
+          cargo test --release --locked -p "$ISOCAST_APP_TARGET" -p isocast-protocol -p isocast-diagnostics -p isocast-browser
+
+      - name: X11 screen and window capture without a portal
+        run: |
+          # winit loads the X11 keyboard library at runtime; libxkbcommon-dev
+          # alone does not install it. The shipped .deb already depends on it.
+          .github/scripts/apt-install.sh xvfb xauth xdotool ffmpeg libxkbcommon-x11-0
+          bash scripts/linux-x11-capture-check.sh
+
+      - name: Synthetic take without GStreamer or PipeWire
+        run: |
+          codec=("$HOME"/.local/lib/isocast/libopenh264-*.so)
+          ISOCAST_OPENH264="${codec[0]}" bash scripts/linux-media-minimal.sh
+
+      - name: Rune snapshots against a local engine
+        run: |
+          work="$RUNNER_TEMP/linux-app"
+          mkdir -p "$work"
+          export ISOCAST_SOCKET="$work/rune.sock" ISOCAST_SETUP="$work/rune.toml" ISOCAST_CALIBRATION=off
+          trap 'target/release/isocast engine shutdown || true' EXIT
+          target/release/isocast apply --revision 0 packaging/linux/test-setup.toml
+          target/release/"$ISOCAST_APP_TARGET" --snapshot "$work/rune.png" --size 1280x800 --scale 1 --wait-ms 3000
+          target/release/"$ISOCAST_APP_TARGET" --snapshot "$work/rune-settings.png" --size 1280x800 --scale 1 --state settings
+          test -s "$work/rune.png"
+          test -s "$work/rune-settings.png"
+
+      - name: Stage Ubuntu binaries for dpkg-shlibdeps and pre-strip codec checks
+        run: |
+          target/release/"$ISOCAST_APP_TARGET" --version | grep -F '(Rune)'
+          tar -C target/release -cf ubuntu-binaries.tar isocast isocastd "$ISOCAST_APP_TARGET" isocast-media isocast-browser isocast-vst2
+
+      - name: Upload Ubuntu package inputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ubuntu-binaries-${{ matrix.arch }}
+          path: ubuntu-binaries.tar
+          retention-days: 1
+
+      - name: Upload snapshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-app-snapshots-${{ matrix.arch }}
+          path: ${{ runner.temp }}/linux-app/*.png
+          retention-days: 7

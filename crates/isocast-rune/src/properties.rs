@@ -13,7 +13,6 @@ mod devices;
 mod fields;
 mod filters;
 mod hidden;
-#[path = "../../isocast-ui/src/form/schema.rs"]
 mod schema;
 pub(crate) use schema::humanize;
 mod transform;

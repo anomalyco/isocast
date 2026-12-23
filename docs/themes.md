@@ -1,5 +1,10 @@
 # Themes (design)
 
+> **Written for the Slint app, which is gone.** The app is `isocast-rune`, and
+> nothing here is built in it. What a theme is and what Ryan chose still
+> stand; the files, the mechanism, the measurements and the slices are
+> Slint's and would need a new design.
+
 Status: design, 2026-10-13, revised the same day after a taste critique
 and a technical critique (section 14 lists what changed and which
 findings were rejected). Covers PLAN section T. Nothing here is built

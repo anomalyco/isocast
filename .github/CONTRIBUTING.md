@@ -41,7 +41,7 @@ Every pull request fills in the template's **How it was verified** section
 with the commands you ran and what they printed. CI fails a pull request
 when that section is empty.
 
-- **UI changes** (Rune, Slint or the web app's UI) need before and after
+- **UI changes** (the app's or the web app's UI) need before and after
   screenshots in the description. CI fails a UI pull request that has no
   image. See [Screenshots for UI changes](#screenshots-for-ui-changes).
 - **Recording and streaming changes** need the real `isocast` commands you
@@ -103,46 +103,19 @@ scripts/third-party-notices.sh
 
 ## Screenshots for UI changes
 
-For Rune, build each revision as above and capture the same view on both.
+Build each revision as above and capture the same view on both.
 For example, change the output name to `after.png` on your branch:
 
 ```sh
-ISOCAST_APP_TARGET=isocast-rune scripts/snapshot.sh --snapshot before.png --size 1440x900 --scale 2 --state studio
+scripts/snapshot.sh --snapshot before.png --size 1440x900 --scale 2 --state studio
 ```
 
-For Slint:
-
-```sh
-scripts/ui-screenshots.sh before/    # on main
-scripts/ui-screenshots.sh after/     # on your branch
-```
-
-This builds the app and draws its standard views offscreen against a
-throwaway engine with synthetic sources, as 1440x900 windows at 2x: the
-main window, Studio Mode, Properties, Settings and the audio mixer's menu.
-Nothing opens on screen, and your own setup isn't touched. The video area
-shows a stand-in test picture, so judge the interface around it. Drag the
-PNGs you need into the pull request.
-
-## Visual checks
-
-Pull requests that touch the Slint interface also get an automatic visual check.
-`.github/workflows/visual.yml` builds your branch and its merge base,
-draws every standard view at 1440x900 (2x), 1920x1080 (1x) and 900x600
-(2x) with `scripts/visual-shots.sh`, and compares them pixel by pixel. A
-bot comment then shows before, after and a diff (changed pixels in
-magenta) for each view that changed. A judge agent (Claude Sonnet 5.5,
-running in OpenCode with read-only access to the images and your interface
-diff, and nothing else) reviews each changed view for clipped text,
-overlap, missing controls, misalignment and broken colours. Its verdict
-sets the `isocast/visual-check` status: success when nothing changed or
-every change looks intended, failure on a likely regression, error when
-the check couldn't run. The judge is a reviewer, not the last word: if it
-flags something you did on purpose, say so in the pull request.
-
-Maintainers: make the check required under Settings → Branches → `main` →
-Require status checks to pass → `isocast/visual-check` (it appears in the
-list after it has reported once).
+This draws one view of the app offscreen against a throwaway engine with
+synthetic sources. Nothing opens on screen, and your own setup isn't
+touched. `--state` opens a panel first, such as `settings`, `library` or
+`properties:mic`. Live readouts (CPU, meters, the test pattern's frame
+counter) differ from run to run. Drag the PNGs you need into the pull
+request.
 
 ## How pull requests land
 

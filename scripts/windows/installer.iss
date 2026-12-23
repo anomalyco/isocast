@@ -27,7 +27,7 @@ DisableDirPage=yes
 UsePreviousAppDir=yes
 UninstallDisplayIcon={app}\isocast-ui.exe
 #ifdef IconFile
-; The installer's own icon: the app's (crates/isocast-ui/windows/isocast.ico).
+; The installer's own icon: the app's (crates/isocast-rune/windows/isocast.ico).
 SetupIconFile={#IconFile}
 #endif
 OutputDir={#OutputDir}

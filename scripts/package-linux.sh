@@ -6,7 +6,6 @@
 # binary on the user's computer.
 #
 #   scripts/package-linux.sh [BIN_DIR]
-#   ISOCAST_APP_TARGET=isocast-rune scripts/package-linux.sh target/release
 set -eu
 . scripts/native-app-target.sh
 bin=${1:-target/release}

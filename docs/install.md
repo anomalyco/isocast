@@ -103,7 +103,7 @@ The engine helper carries the virtual camera's system extension; the first
 **Start Virtual Camera** asks macOS to activate it, and **Remove Virtual
 Camera…** deactivates it (see `docs/virtual-camera.md`).
 
-The native Slint UI is the default, controlled by the one `app_target`
+The native app (`isocast-rune`) is the default, controlled by the one `app_target`
 assignment in `scripts/release.sh`. `ISOCAST_APP_TARGET=isocast-app` opts
 into the retired web UI explicitly, matching `scripts/app-dev.sh`.
 The three executables retain distinct names even on case-insensitive disks.

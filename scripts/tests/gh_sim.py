@@ -32,73 +32,25 @@ def is_open(n):
 
 
 def runs(sha, branch):
+    """Hosted runs exist only where a workflow's push filter starts them."""
+    kind = branch.split("/")[1]
     result = []
-    lane = branch.removeprefix("ci/")
-    batch = lane.startswith("batch-")
-    for i, w in enumerate(ws):
-        status = "completed"
-        conclusion = "success"
-        if not batch:
-            n = lane.removeprefix("p")
-            if n == "3" and w == "Windows":
-                conclusion = "failure"
-            if n in ("1", "2", "7") and is_open(n):
-                status = "in_progress"
-                conclusion = None
-            if n == "8":
-                continue
-            if n == "9":
-                conclusion = "cancelled"
-            if (root / f"cancel-{sha}-{i}").exists():
-                status = "completed"
-                conclusion = "cancelled"
-            if n == "7" and w == "Windows" and (root / "red").exists():
-                status = "completed"
-                conclusion = "failure"
-            if (root / "lightweight").exists() and w != "Windows" and not lane.startswith("full/"):
-                if w == "CI":
-                    continue  # branch-filtered: no push run at all
-                status, conclusion = "completed", "skipped"
-        else:
-            trail = bare("log", "-1", "--format=%B", sha)
-            if (root / "hold").exists():
-                status = "queued"
-                conclusion = None
-            elif (root / "cancel-candidate").exists() and w == "CI":
-                conclusion = "cancelled"
-            elif (root / "skip-candidate").exists() and w == "Engine E2E":
-                conclusion = "skipped"
-            elif db["7"]["tip"] in trail and w == "Windows" and (root / "late-failure").exists():
-                (root / "red").touch()
-                conclusion = "failure"
-            elif (
-                (root / "different-failures").exists()
-                and w == "CI"
-                and all(db[n]["tip"] in trail for n in ("1", "7"))
-            ):
-                (root / "red").touch()  # the PR fails Windows while the combination fails macOS
-                conclusion = "failure"
-            elif (
-                (root / "bad-combination").exists()
-                and all(db[n]["tip"] in trail for n in ("1", "2"))
-                and w == ("Engine E2E" if (root / "lightweight").exists() else "CI")
-            ):
-                conclusion = "failure"
-            elif (root / "flake").exists() and w == "Engine E2E":
-                conclusion = "failure"
+    for i, w in enumerate({"full": ws, "windows": ["Windows"]}.get(kind, [])):
+        conclusion = "failure" if (root / "hosted-red").exists() and w == "Windows" else "success"
         id = str(int(sha[:10], 16) * 4 + i)
-        (root / f"run-{id}").write_text(f"{sha} {branch} {i}")
+        (root / f"run-{id}").write_text(f"{sha} {branch} {w}")
         result.append(
             dict(
                 databaseId=int(id),
                 workflowName=w,
                 headBranch=branch,
                 headSha=sha,
-                status=status,
+                status="completed",
                 conclusion=conclusion,
                 createdAt="2026-01-01T00:00:00Z",
                 url="https://example.test/" + id,
-                jobs=[],
+                jobs=[dict(name=w + " job", status="completed", conclusion=conclusion, startedAt="",
+                           url=f"https://example.test/{id}/job/1")],
             )
         )
     return result
@@ -124,9 +76,7 @@ def pr_data(n):
         baseRefName="main",
         headRefName="ci/p" + n,
         headRefOid=sha,
-        labels=[
-            {"name": "needs:" + ("mac" if n in ("2", "3", "5") and (root / "need-hw").exists() else "none")}
-        ],
+        labels=[{"name": "needs:" + ("mac" if n in ("2", "5") and (root / "need-hw").exists() else "none")}],
         comments=[c],
         reviews=[],
     )
@@ -170,7 +120,28 @@ def graphql_pr(n):
     return pr
 
 
-if args[:2] == ["api", "graphql"]:
+if args[:2] == ["api", "graphql"] and any('expression: "main"' in s for s in args):
+    # One letter per commit, newest first: g(reen) r(ed) .(running) s(uperseded).
+    line = (root / "main-checks").read_text() if (root / "main-checks").exists() else "g"
+    if line == "down":
+        sys.exit("HTTP 502")
+
+    def suite(w, state):
+        status, conclusion = {"g": ("COMPLETED", "SUCCESS"), "r": ("COMPLETED", "FAILURE"),
+                              ".": ("IN_PROGRESS", None), "s": ("COMPLETED", "CANCELLED")}[state]
+        return dict(id="suite", status=status, conclusion=conclusion, createdAt="2026-01-01T00:00:00Z",
+                    workflowRun=dict(event="push", url="https://example.test/run", workflow=dict(name=w)))
+
+    commits = [
+        dict(oid=str(k) * 40, messageHeadline=f"commit {k}", committedDate="2026-01-01T00:00:00Z",
+             checkSuites=dict(nodes=[suite("CI", state), suite("Engine E2E", "s" if state == "s" else "g"),
+                                     suite("Windows", "s" if state == "s" else "g")]))
+        for k, state in enumerate(line)
+    ]
+    say({"data": {"repository": {"object": {"history": {"nodes": commits}}}}})
+elif args[:2] == ["api", "graphql"] and "id=suite" in args:
+    say({"data": {"node": {"checkRuns": {"nodes": [dict(name="tests", detailsUrl="https://example.test/job")]}}}})
+elif args[:2] == ["api", "graphql"]:
     n = next((s[2:] for s in args if s.startswith("n=")), None)
     result = (
         {"pullRequest": graphql_pr(n)}
@@ -191,58 +162,17 @@ elif args[0] == "api" and "/commits/" in args[1]:
     if (root / "wrong-tree").exists():
         msg = re.sub(r"Isocast-Tree: .*", "Isocast-Tree: " + "0" * 40, msg)
     say({"m": msg})
-elif args[0] == "api" and "/jobs?" in args[1]:
-    say({"jobs": [{"name": "e2e", "conclusion": "failure"}]})
 elif args[:2] == ["run", "list"]:
-    if "--commit" not in args:
-        say([r for n in db for r in runs(db[n]["sha"], f"ci/p{n}")])
-        sys.exit(0)
-    sha = val("--commit")
-    branch = val("--branch")
-    result = runs(sha, branch)
-    if "--jq" in args:
-        name = re.search(r'workflowName == "(.*?)"', val("--jq"))[1]
-        print(next(r["databaseId"] for r in result if r["workflowName"] == name))
+    name = re.search(r'workflowName == "(.*?)"', val("--jq"))[1]
+    for r in runs(val("--commit"), val("--branch")):
+        if r["workflowName"] == name:
+            print(r["databaseId"])
+elif args[:2] == ["run", "view"]:
+    sha, branch, w = (root / ("run-" + args[2])).read_text().split(" ", 2)
+    if "--json" in args:
+        say(next(r for r in runs(sha, branch) if r["workflowName"] == w))
     else:
-        once = root / ("rerunning-" + sha)
-        if once.exists():
-            workflow = once.read_text()
-            once.unlink()
-            for r in result:
-                if r["workflowName"] == workflow:
-                    r.update(status="in_progress", conclusion=None)
-        # Even a misbehaving API returning the same SHA on main must never cause its cancellation.
-        if (root / "older-runs").exists():
-            result += [
-                dict(r, databaseId=r["databaseId"] - 100, conclusion="failure", status="completed")
-                for r in result
-                if r["workflowName"] == "CI"
-            ]
-        say(
-            result
-            + [dict(r, headBranch="main", databaseId=-r["databaseId"]) for r in result]
-            + [
-                dict(
-                    r, headSha="0" * 40, status="completed", conclusion="failure", databaseId=-r["databaseId"]
-                )
-                for r in result
-            ]
-        )
-elif args[:2] in (["run", "view"], ["run", "cancel"], ["run", "rerun"]):
-    sha, branch, index = (root / ("run-" + args[2])).read_text().split()
-    w = ws[int(index)]
-    if args[1] == "view":
-        if "--json" in args:
-            say(next(r for r in runs(sha, branch) if r["workflowName"] == w))
-        else:
-            print("fixture failed on capacity")
-    else:
-        event(f"{args[1]} {branch} {w}")
-        assert args[1] != "cancel" or (branch.startswith("ci/p") and w != "Windows")
-        if args[1] == "cancel":
-            (root / f"cancel-{sha}-{index}").touch()
-        if args[1] == "rerun":
-            (root / ("rerunning-" + sha)).write_text(w)
+        print("fixture log")
 elif args[:2] == ["pr", "close"]:
     n = args[2]
     assert is_open(n)

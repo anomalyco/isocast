@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 root="$PWD"
-app_target="${ISOCAST_APP_TARGET:-isocast-ui}" # Native default; one-line UI switch.
+app_target="${ISOCAST_APP_TARGET:-isocast-rune}" # Native default; one-line UI switch.
 identity="${ISOCAST_SIGN_IDENTITY:-Developer ID Application: Ryan Vogel (9G68SMNHEU)}"
 keychain="${ISOCAST_SIGN_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
 target="${CARGO_TARGET_DIR:-$root/target}"
@@ -65,7 +65,7 @@ Developer ID builds embed the virtual camera extension and need its two Develope
 provisioning profiles: ISOCAST_ENGINE_PROFILE (dev.isocast.isocastd, System Extension
 capability) and ISOCAST_CAMERA_PROFILE (dev.isocast.isocastd.camera); defaults
 ~/.config/isocast-release-secrets/isocast-{engine,camera}.provisionprofile.
-ISOCAST_APP_TARGET selects isocast-ui (default), isocast-rune or isocast-app (retired web app).
+ISOCAST_APP_TARGET selects isocast-rune (default) or isocast-app (retired web app).
 Notarization uses the login keychain profile isocast-notary. Waits report progress
 every 20s; submission ids are saved for safe resume. Never publishes or pushes git.
 CI: ISOCAST_SIGN_KEYCHAIN/ISOCAST_SIGN_IDENTITY select the temporary signing key;
@@ -95,9 +95,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 case "$app_target" in
-    isocast-ui|isocast-rune) app_executable=isocast-ui ;;
+    isocast-rune) app_executable=isocast-ui ;;
     isocast-app) app_executable=isocast-app ;;
-    *) die 'ISOCAST_APP_TARGET: choose isocast-ui, isocast-rune or isocast-app' ;;
+    *) die 'ISOCAST_APP_TARGET: choose isocast-rune or isocast-app' ;;
 esac
 [ "$ad_hoc" = 0 ] || { [ "$draft:$notarize:$runtime" = 0:0:0 ] || die 'finalization refuses ad-hoc artifacts'; }
 [ "$(uname -s)/$(uname -m)" = Darwin/arm64 ] || die 'build on an Apple-silicon Mac'
@@ -256,7 +256,7 @@ usage={"NSCameraUsageDescription":"Isocast records cameras and capture cards int
        # of docs/remote-engines.md), declared as Local Network privacy asks.
        "NSBonjourServices":["_isocast._tcp"]}
 for source,dest,identifier,name,binary in [
-    ("crates/isocast-ui/Info.plist" if executable=="isocast-ui" else "crates/isocast-app/bundle/Info.plist",app,bundle_id,"Isocast",executable),
+    ("crates/isocast-rune/Info.plist" if executable=="isocast-ui" else "crates/isocast-app/bundle/Info.plist",app,bundle_id,"Isocast",executable),
     ("crates/isocast-daemon/Info.plist",engine,"dev.isocast.isocastd","Isocast Engine",engine_executable)]:
     p=plistlib.loads(Path(source).read_bytes())
     p.update(usage)

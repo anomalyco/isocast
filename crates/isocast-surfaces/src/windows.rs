@@ -733,7 +733,7 @@ pub fn retirement_failed() -> bool {
 }
 
 /// Called only after the caller has finished submitting every read of a frame.
-/// Signal the actual rendering queue (including Slint/Skia's native submits),
+/// Signal the actual rendering queue (including the app's native submits),
 /// not wgpu's presentation queue or only its last internal submission number.
 #[cfg(feature = "wgpu")]
 pub fn retire(queue: &wgpu::Queue, completion: Box<dyn FnOnce(bool) + Send>) -> Result<()> {
