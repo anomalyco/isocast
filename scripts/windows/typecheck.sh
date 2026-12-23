@@ -10,21 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 tools="$(mktemp -d "/tmp/isocast-typecheck.XXXXXX")"
 trap 'rm -rf "${tools:?}"' EXIT
-cat >"$tools/cc" <<'PY'
-#!/usr/bin/env python3
-import os, sys
-args = sys.argv[1:]
-if "-E" in args or "/E" in args:  # cc-rs asks which compiler this is
-    print("clang")
-    sys.exit(0)
-for i, arg in enumerate(args):
-    path = next((arg[len(p):] for p in ("-Fo", "/Fo", "-out:", "/out:", "-OUT:", "/OUT:") if arg.startswith(p)), None)
-    if arg == "-o":
-        path = args[i + 1]
-    if path:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        open(path, "wb").close()
-PY
+cp scripts/stand-in-cc.py "$tools/cc"
 printf '#!/bin/sh\nexit 0\n' >"$tools/cmake"
 chmod +x "$tools/cc" "$tools/cmake"
 target=x86_64_pc_windows_msvc

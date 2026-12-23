@@ -86,6 +86,7 @@ def parts():
              "cargo clippy --locked --all-targets -p isocast-platform-contracts -- -D warnings",
              what="lints, every crate"),
         Part("windows", "scripts", "scripts/windows/typecheck.sh", what="types and lints of the Windows code"),
+        Part("linux", "scripts", "scripts/linux/typecheck.sh", what="types and lints of the Linux app"),
         Part("test", "dev", "cargo test --locked --workspace", retry=True, what="every crate's tests"),
     ]
     e2e = "$PY scripts/e2e.py --hosted --daemon $TARGET/release/isocastd --work $OUT/e2e"
