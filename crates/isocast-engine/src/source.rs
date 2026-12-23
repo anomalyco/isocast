@@ -322,7 +322,11 @@ impl Timeline {
 
 /// The latest frames from a source, for frame clocks to choose from.
 pub(crate) struct FrameSlot<F> {
-    frames: Mutex<VecDeque<(F, Time)>>,
+    // Use `std::sync::Mutex` (os_unfair_lock on macOS) instead of `parking_lot`:
+    // shared between real-time clocks and default-QoS preview/capture threads,
+    // and `parking_lot` calls `sched_yield`/`swtch_pri(0)` on contention,
+    // depressing priority-46 threads to 0 for ~10 ms under full CPU load.
+    frames: std::sync::Mutex<VecDeque<(F, Time)>>,
     pub(crate) cover: Option<Arc<crate::cover::Cover>>,
     generation: AtomicU64,
     /// First delivered picture of this capture instance (not its open time).
@@ -333,7 +337,7 @@ pub(crate) struct FrameSlot<F> {
     /// The most frames kept.
     capacity: usize,
     /// Signalled when a frame arrives.
-    arrived: Condvar,
+    arrived: std::sync::Condvar,
     stopped: Mutex<Option<String>>,
     /// Some only for an actual screen/window/application capture, even
     /// while an ISO pins it across an edit. A compiled scene may outlive
@@ -376,13 +380,13 @@ impl<F: Clone> FrameSlot<F> {
     /// newest first, like the program's canvases.
     pub(crate) fn with_capacity(timeline: Arc<Timeline>, capacity: usize) -> Self {
         Self {
-            frames: Mutex::new(VecDeque::with_capacity(capacity)),
+            frames: std::sync::Mutex::new(VecDeque::with_capacity(capacity)),
             cover: None,
             generation: AtomicU64::new(u64::MAX),
             first_picture: OnceLock::new(),
             ahead: None,
             capacity: capacity.max(1),
-            arrived: Condvar::new(),
+            arrived: std::sync::Condvar::new(),
             stopped: Mutex::new(None),
             screen_running: None,
             screen_time_confirmed: |_| true,
@@ -432,7 +436,7 @@ impl<F: Clone> FrameSlot<F> {
         if self.timeline.start().is_some_and(|start| at >= start) {
             self.captured.fetch_add(1, Ordering::Relaxed);
         }
-        let mut frames = self.frames.lock();
+        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(gate) = &self.cover {
             if generation != gate.times() {
                 return;
@@ -462,12 +466,13 @@ impl<F: Clone> FrameSlot<F> {
     /// The newest frame captured at or after `from`, and when, waiting up
     /// to `timeout` for one to arrive; leaves it for the frame clock.
     pub(crate) fn wait_from(&self, from: Time, timeout: Duration) -> Option<(F, Time)> {
-        let mut frames = self.frames.lock();
-        self.arrived.wait_while_for(
-            &mut frames,
-            |frames| !self.current() || frames.back().is_none_or(|(_, at)| *at < from),
-            timeout,
-        );
+        let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let (frames, _) = self
+            .arrived
+            .wait_timeout_while(frames, timeout, |frames| {
+                !self.current() || frames.back().is_none_or(|(_, at)| *at < from)
+            })
+            .unwrap_or_else(|e| e.into_inner());
         frames
             .back()
             .filter(|(_, at)| *at >= from && self.current())
@@ -493,7 +498,7 @@ impl<F: Clone> FrameSlot<F> {
         if let Some(frame) = self.ahead_until(limit) {
             return Some(frame);
         }
-        let frames = self.frames.lock();
+        let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         let (frame, at) = frames.iter().rev().find(|(_, at)| *at <= limit)?;
         Some((frame.clone(), *at))
     }
@@ -504,7 +509,7 @@ impl<F: Clone> FrameSlot<F> {
         if let Some(frame) = self.ahead_until(until).filter(|(_, at)| *at >= from) {
             return Some(frame);
         }
-        let frames = self.frames.lock();
+        let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         let (frame, at) = frames
             .iter()
             .rev()
@@ -536,7 +541,7 @@ impl<F: Clone> FrameSlot<F> {
         // Same lock order as media delivery: invalidation and promotion
         // of a pending picture must not leave either store selectable.
         let mut ahead = self.ahead.as_ref().map(|ahead| ahead.lock());
-        let mut frames = self.frames.lock();
+        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         self.generation.store(u64::MAX, Ordering::SeqCst);
         frames.clear();
         if let Some(ahead) = ahead.as_mut() {
@@ -562,6 +567,7 @@ impl<F: Clone> FrameSlot<F> {
     pub(crate) fn newest_timed(&self) -> Option<(F, Time)> {
         self.frames
             .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .back()
             .filter(|_| self.current())
             .cloned()
@@ -578,7 +584,7 @@ impl<F: Clone> FrameSlot<F> {
                 None => self.newest_timed(),
             };
         }
-        let frames = self.frames.lock();
+        let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         if self.inactive_screen() {
             return None;
         }
@@ -614,6 +620,7 @@ impl<F: Clone> FrameSlot<F> {
                 || self
                     .frames
                     .try_lock()
+                    .ok()
                     .is_none_or(|frames| self.screen_picture(&frames, from, limit).is_none()))
     }
 
@@ -623,7 +630,11 @@ impl<F: Clone> FrameSlot<F> {
     }
 
     pub(crate) fn has_frame(&self) -> bool {
-        !self.frames.lock().is_empty()
+        !self
+            .frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     pub(crate) fn delivered(&self) -> u64 {

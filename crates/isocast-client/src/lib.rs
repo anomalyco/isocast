@@ -1245,6 +1245,21 @@ fn launch() -> Result<()> {
 /// whichever terminal or agent app started it, so they are granted once.
 #[cfg(target_os = "macos")]
 fn spawn_daemon(daemon: &Path, log: &Path) -> std::io::Result<()> {
+    // Launch bundled helpers through LaunchServices when possible so CLI, MCP
+    // and shell starts (including launchd Standard agents) land in macOS's app
+    // domain, where the engine can lift from TASK_NONUI_APPLICATION (31) to
+    // TASK_BACKGROUND_APPLICATION (46), without putting env vars in argv.
+    // Falls back to posix_spawn for unbundled binaries or headless sessions.
+    // LaunchServices starts in `/`, so keep posix_spawn whenever any path
+    // environment variable or the bundle/log path itself is relative.
+    if let Some(bundle) = app_bundle_root(daemon)
+        && bundle.is_absolute()
+        && log.is_absolute()
+        && !has_relative_path_env()
+        && launch_via_workspace(bundle, log)
+    {
+        return Ok(());
+    }
     let pid = spawn_daemon_with(daemon, log, None)?;
     // Reap it if it exits while this process is still running.
     std::thread::spawn(move || unsafe {
@@ -1252,6 +1267,79 @@ fn spawn_daemon(daemon: &Path, log: &Path) -> std::io::Result<()> {
         libc::waitpid(pid, &mut status, 0);
     });
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn app_bundle_root(daemon: &Path) -> Option<&Path> {
+    let macos = daemon
+        .parent()
+        .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("MacOS")))?;
+    let contents = macos
+        .parent()
+        .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("Contents")))?;
+    let bundle = contents.parent()?;
+    (bundle.extension() == Some(std::ffi::OsStr::new("app"))).then_some(bundle)
+}
+
+#[cfg(target_os = "macos")]
+fn has_relative_path_env() -> bool {
+    const PATH_VARS: &[&str] = &[
+        "ISOCAST_SOCKET",
+        "ISOCAST_SETUP",
+        "ISOCAST_LOG_DIR",
+        "ISOCAST_PLUGINS",
+        "ISOCAST_DAEMON",
+        "ISOCAST_DEV_APP",
+        "ISOCAST_TEST_SCREEN",
+        "ISOCAST_TEST_REPORT_CA",
+        "ISOCAST_VCAM_PROBE",
+        "ISOCAST_REMOTE_CLIENT",
+    ];
+    PATH_VARS.iter().any(|name| {
+        std::env::var_os(name)
+            .is_some_and(|value| !value.is_empty() && !Path::new(&value).is_absolute())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn launch_via_workspace(bundle: &Path, log: &Path) -> bool {
+    use block2::RcBlock;
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+    use objc2_foundation::{NSError, NSMutableDictionary, NSProcessInfo, NSString, NSURL};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (Some(path), Some(log_path)) = (bundle.to_str(), log.to_str()) else {
+        return false;
+    };
+    autoreleasepool(|_| {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+        let config = NSWorkspaceOpenConfiguration::configuration();
+        config.setActivates(false);
+        config.setHides(true);
+        config.setAddsToRecentItems(false);
+        config.setCreatesNewApplicationInstance(true);
+        config.setPromptsUserIfNeeded(false);
+        let env = NSMutableDictionary::dictionaryWithDictionary(
+            &NSProcessInfo::processInfo().environment(),
+        );
+        let key = NSString::from_str("ISOCAST_BOOTSTRAP_LOG");
+        let val = NSString::from_str(log_path);
+        env.insert(&*key, &val);
+        config.setEnvironment(&env);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handler = RcBlock::new(move |app: *mut NSRunningApplication, err: *mut NSError| {
+            let _ = tx.try_send(!app.is_null() && err.is_null());
+        });
+        NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
+            &url,
+            &config,
+            Some(&handler),
+        );
+        rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+    })
 }
 
 #[cfg(target_os = "macos")]

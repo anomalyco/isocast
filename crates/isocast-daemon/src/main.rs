@@ -267,6 +267,8 @@ fn run_option(mode: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    redirect_bootstrap_log();
     // Only the two launcher forms reach initialization; queries and mistakes
     // must never bind a socket, initialize logging or write a setup file.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -388,6 +390,44 @@ fn main() -> ExitCode {
             isocast_diagnostics::diagnostic!("error"; "isocastd: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// When launched through macOS LaunchServices (which cannot inherit stdout/stderr
+/// descriptors), point fds 1 and 2 at the caller's `isocastd.log` (append, 0600)
+/// before any diagnostics or threads start, then drop the variable so children
+/// never inherit it.
+#[cfg(target_os = "macos")]
+fn redirect_bootstrap_log() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const VAR: &str = "ISOCAST_BOOTSTRAP_LOG";
+    let Some(path) = std::env::var_os(VAR) else {
+        return;
+    };
+    // SAFETY: called at the very start of `main` before any thread is spawned.
+    unsafe { std::env::remove_var(VAR) };
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+    else {
+        return;
+    };
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is open and owned by `file`.
+    unsafe {
+        if fd != libc::STDOUT_FILENO {
+            let _ = libc::dup2(fd, libc::STDOUT_FILENO);
+        }
+        if fd != libc::STDERR_FILENO {
+            let _ = libc::dup2(fd, libc::STDERR_FILENO);
+        }
+    }
+    if fd == libc::STDOUT_FILENO || fd == libc::STDERR_FILENO {
+        std::mem::forget(file);
     }
 }
 

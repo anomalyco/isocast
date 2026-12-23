@@ -296,7 +296,7 @@ impl<P: Platform> Compositor<P> {
         #[cfg(windows)]
         let gpu = Gpu::for_compositor(platform)?;
         #[cfg(not(windows))]
-        let gpu = Gpu::for_platform(platform)?;
+        let gpu = Gpu::dedicated(platform)?;
         Self::with_gpu(platform, canvas, gpu)
     }
 

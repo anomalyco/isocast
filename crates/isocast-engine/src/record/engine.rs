@@ -882,7 +882,7 @@ struct CanvasOutput<P: Platform> {
     /// Program frames drawn per second over the last second (`f64` bits).
     program_fps: AtomicU64,
     /// What the compositor's recent ticks cost.
-    timings: Mutex<CompositorTimings>,
+    timings: std::sync::Mutex<CompositorTimings>,
     /// The program's shared H.264/AAC encoders (the stream's and the
     /// replay buffer's).
     encoders: crate::stream::encoder::Encoders,
@@ -1080,7 +1080,7 @@ impl<P: Platform> CanvasOutput<P> {
             cover_shown: AtomicU64::new(0),
             frames_missed: Arc::default(),
             program_fps: AtomicU64::new(0),
-            timings: Mutex::default(),
+            timings: std::sync::Mutex::default(),
             encoders: Default::default(),
         }
     }
@@ -1594,7 +1594,12 @@ impl<P: Platform> Engine<P> {
         let inner = &self.inner;
         let state = inner.state.read();
         let clocks = inner.timeline.clocks.info();
-        let mut compositor = inner.main.timings.lock().info();
+        let mut compositor = inner
+            .main
+            .timings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .info();
         if let Some(clock) = clocks.iter().find(|clock| clock.id == "program") {
             compositor.wake_lateness_us = clock.wake_lateness_us;
         }
@@ -1609,7 +1614,11 @@ impl<P: Platform> Engine<P> {
             .filter_map(|id| {
                 let vertical = state.setup.extra_canvas(id)?;
                 let output = inner.output(id)?;
-                let mut compositor = output.timings.lock().info();
+                let mut compositor = output
+                    .timings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .info();
                 if let Some(clock) = clocks.iter().find(|clock| clock.id == id.program()) {
                     compositor.wake_lateness_us = clock.wake_lateness_us;
                 }
@@ -4725,6 +4734,7 @@ fn run_program<P: Platform>(
                         output
                             .timings
                             .lock()
+                            .unwrap_or_else(|e| e.into_inner())
                             .gpu(if reused { Duration::ZERO } else { gpu_wait });
                     });
                 }
@@ -4746,7 +4756,11 @@ fn run_program<P: Platform>(
                     }
                 }
             }
-            output.timings.lock().draw_wall(draw_started.elapsed());
+            output
+                .timings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .draw_wall(draw_started.elapsed());
         } else if !monitored
             && !outputs
             && !protected_program_rates.any(now)
@@ -4819,7 +4833,11 @@ fn run_program<P: Platform>(
             (gave, cpu, platform.thread_cpu_time())
         {
             let spent = to.saturating_sub(from);
-            output.timings.lock().tick(spent, reused, draws, animated);
+            output
+                .timings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tick(spent, reused, draws, animated);
         }
         // Pictures of another size than layout took them to be: the scenes
         // are laid out again, and adopted at a coming tick.
@@ -5330,7 +5348,9 @@ impl<P: Platform> IsoRunner<P> {
     /// the source's frames show it is needed.
     fn stage(&mut self, platform: &P, gpu: &IsoGpu) -> Result<&mut IsoFrames<P>> {
         if self.stage.is_none() {
-            let gpu = {
+            let gpu = if !platform.shares_gpu() {
+                Gpu::dedicated(platform)?
+            } else {
                 let mut gpu = gpu.lock();
                 if gpu.as_ref().is_some_and(Gpu::is_lost) {
                     *gpu = None;
@@ -6332,6 +6352,12 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
     }
     let (writers, admission_notes) = create_writers(platform, plans, &writer_inputs)?;
 
+    // Keep the short epoch -> manifest -> spawn handoff ahead of default-QoS
+    // load so writer and ISO threads are running before `START_DELAY` elapses;
+    // dropped immediately after spawning so the take loop and finalizing stay
+    // at normal priority (and Windows/Linux are unchanged).
+    let handoff = platform.recording_handoff();
+
     // The recording starts on a program frame, at least a moment from now
     // so every file is ready for it.
     let engine_epoch = inner.epoch().expect("the engine clock has started");
@@ -6572,6 +6598,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                 scope.spawn(move || run_iso(platform, runner, iso_gpu, shared, iso_clock))
             })
             .collect();
+        drop(handoff);
 
         let mut all_started = false;
         let mut handover = false;

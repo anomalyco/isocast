@@ -178,6 +178,15 @@ pub trait Platform: Clone + Send + Sync + 'static {
         None
     }
 
+    /// Whether hot GPU pipelines (program, each ISO stage, shared preview
+    /// feeds) share one process-wide `wgpu` device singleton. Back ends that
+    /// exchange frames via cross-device shared surfaces (such as macOS
+    /// `IOSurface`s) can return `false` so unrelated outputs do not contend on
+    /// `wgpu-core`'s internal `parking_lot` queue and registry locks.
+    fn shares_gpu(&self) -> bool {
+        true
+    }
+
     /// Adapter identity clients must select before opening shared previews.
     /// Windows returns its capture/compositor LUID (low, high); platforms
     /// without an explicit adapter-selection contract return None.
@@ -498,6 +507,13 @@ pub trait Platform: Clone + Send + Sync + 'static {
     /// Windows distinguishes MMCSS audio from above-normal video workers.
     fn audio_thread(&self) {
         self.real_time_thread();
+    }
+
+    /// Temporarily raise the calling recording-coordinator thread across the
+    /// short `epoch -> manifest -> spawn` handoff and restore it when the
+    /// returned guard drops. No-op on platforms that return `None`.
+    fn recording_handoff(&self) -> Option<Box<dyn std::any::Any>> {
+        None
     }
 
     /// Optional OS policy held only while a recording is being prepared,

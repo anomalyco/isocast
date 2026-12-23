@@ -366,7 +366,15 @@ impl Platform for MacPlatform {
         Some(frames::diagnostics())
     }
 
+    fn shares_gpu(&self) -> bool {
+        false
+    }
+
     fn keep_awake(&self, reason: &str) -> Option<Box<dyn isocast_engine::AwakeGuard>> {
+        // Re-apply when recording or streaming starts in case an output begins
+        // before `run_main_queue` sets the activation policy, or macOS later
+        // restores `TASK_NONUI_APPLICATION`.
+        lift_nonui_task_role();
         power::SleepAssertion::hold(reason)
             .map(|guard| Box::new(guard) as Box<dyn isocast_engine::AwakeGuard>)
     }
@@ -376,6 +384,10 @@ impl Platform for MacPlatform {
         unsafe {
             libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
         }
+    }
+
+    fn recording_handoff(&self) -> Option<Box<dyn std::any::Any>> {
+        raise_qos_scoped()
     }
 
     fn calibration_priority(&self) -> Option<&'static str> {
@@ -768,6 +780,37 @@ fn lift_nonui_task_role() {
             );
         }
     }
+}
+
+struct RestoreQos {
+    class: libc::qos_class_t,
+    relative: libc::c_int,
+}
+
+impl Drop for RestoreQos {
+    fn drop(&mut self) {
+        // SAFETY: restores the calling thread's own previously saved QoS class.
+        unsafe {
+            libc::pthread_set_qos_class_self_np(self.class, self.relative);
+        }
+    }
+}
+
+fn raise_qos_scoped() -> Option<Box<dyn std::any::Any>> {
+    let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+    let mut relative = 0;
+    // SAFETY: reads and sets only the calling thread's own QoS class.
+    unsafe {
+        if libc::pthread_get_qos_class_np(libc::pthread_self(), &raw mut class, &raw mut relative)
+            != 0
+            || class as u32 == libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
+            || libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
+                != 0
+        {
+            return None;
+        }
+    }
+    Some(Box::new(RestoreQos { class, relative }))
 }
 
 /// A serial dispatch queue at `QOS_CLASS_USER_INTERACTIVE` so live capture
