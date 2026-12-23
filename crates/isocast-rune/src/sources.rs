@@ -799,7 +799,10 @@ pub fn dock(s: &App) -> El {
         .grow(1.)
         .padding(6.)
         .scroll(Default::default())
-        .on_layout(|s: &mut App, [_, _, width, _]| s.sources.narrow = width < 220.)
+        .on_layout(|s: &mut App, [_, _, width, _]| {
+            s.sources.narrow = width < 220.;
+            s.palette.changed(true);
+        })
         .on_background_press(|s: &mut App| select(s, "", Mods::NONE))
         .on_secondary_press(|s: &mut App, _, _| {
             if current(s).is_some() {

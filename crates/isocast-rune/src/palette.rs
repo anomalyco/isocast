@@ -742,14 +742,7 @@ fn line(item: &Item, chosen: bool, keys: Option<String>) -> El {
                 .min_w(0.)
                 .truncate_fade(),
         )
-        .child(
-            kit::muted(place)
-                .opacity(faded)
-                .grow(1.)
-                .shrink_by(4.)
-                .min_w(0.)
-                .truncate_fade(),
-        )
+        .child(kit::muted(place).opacity(faded).grow(1.).shrink_by(0.))
         .children(keys.map(|keys| kit::muted(keys).opacity(faded).shrink_by(0.)));
     let line = if chosen {
         line.fill(kit::selected())

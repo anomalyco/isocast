@@ -4,6 +4,8 @@
 mod alerts;
 mod app;
 mod canvas;
+#[cfg(test)]
+mod checks;
 mod client;
 mod compositor;
 mod controls;
