@@ -54,6 +54,7 @@ pub mod temporal;
 mod transition;
 pub mod virtual_camera;
 pub mod websocket;
+pub mod zoom;
 
 pub use animation::*;
 pub use audio_filter::*;
@@ -920,6 +921,11 @@ pub struct Source {
     /// `temporal` (`delay_ms`, `freeze`, or `speed != 1.0`).
     #[serde(default, skip_serializing_if = "temporal::is_zero_u32")]
     pub history_frames: u32,
+    /// For display and application sources: how `mouse_zoom` (a method, a
+    /// hotkey, the app's Zoom to Mouse) enlarges it around the pointer.
+    /// Left out, twice as large, following.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_zoom: Option<zoom::MouseZoom>,
     /// Fields its kind doesn't have, kept for validation to report.
     #[serde(flatten)]
     #[schemars(skip)]
@@ -938,6 +944,7 @@ const SOURCE_FIELDS: &[&str] = &[
     "audio_filters",
     "encoder",
     "history_frames",
+    "mouse_zoom",
 ];
 
 /// A video source's own ISO file encoding, over `recording.iso.encoder`.
@@ -2587,6 +2594,7 @@ impl Setup {
                 audio_filters: Vec::new(),
                 encoder: SourceEncoder::default(),
                 history_frames: 0,
+                mouse_zoom: None,
                 unknown: UnknownFields::new(),
             });
         }
@@ -3110,6 +3118,7 @@ impl Setup {
                     );
                 }
             }
+            zoom::check(&format!("sources[{i}]"), source, &mut issues);
             if !source.filters.is_empty() && !source.kind.has_video() {
                 issues.add(
                     format!("sources[{i}].filters"),

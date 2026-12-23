@@ -1,0 +1,258 @@
+//! The pointer's path over the screens that can zoom to the mouse, kept
+//! with each take as `<name>.pointer.jsonl` so the zoom can be changed
+//! afterwards.
+//!
+//! Lines are only ever appended, each whole and about half a second long
+//! ([`PointerPath`]): a crash loses what the last one would have held, as it
+//! does of the pictures, and never what came before. It can't fail or hold
+//! up a recording: a file that can't be written is reported once and left.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use isocast_protocol::manifest::PointerPath;
+
+use super::Take;
+use super::pause::RecordingClock;
+use crate::Time;
+use crate::zoom::{Click, PointerSample, Zooms};
+
+/// How much of the path one line holds.
+const EVERY: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+pub(super) struct PointerLog {
+    /// What was written of each source's path: up to when, and the last
+    /// take that has it.
+    written: BTreeMap<String, (Time, Option<Time>)>,
+    next: Option<Time>,
+    /// The current take's file, and that take's start.
+    file: Option<(Time, std::fs::File)>,
+    failed: bool,
+}
+
+impl PointerLog {
+    /// Read the pointers of `zooms` a take keeps, and write what is due.
+    /// Returns whether a take has a file it hadn't before.
+    pub fn poll(
+        &mut self,
+        now: Time,
+        zooms: &Zooms,
+        takes: &mut [Take],
+        clock: &RecordingClock,
+    ) -> Result<bool> {
+        if self.failed {
+            return Ok(false);
+        }
+        for (_, pointer, clicks) in zooms.tracked() {
+            pointer.want(clicks);
+        }
+        if self.next.is_some_and(|next| now < next) {
+            return Ok(false);
+        }
+        self.next = Some(now + EVERY);
+        self.write(now, zooms, takes, clock)
+    }
+
+    /// Write the paths up to `until`, or as far as they are known.
+    pub fn write(
+        &mut self,
+        until: Time,
+        zooms: &Zooms,
+        takes: &mut [Take],
+        clock: &RecordingClock,
+    ) -> Result<bool> {
+        let mut began = false;
+        for (source, pointer, clicks) in zooms.tracked() {
+            let first = Time::from_nanos(i64::MIN);
+            let (from, mut has) = self.written.get(&source).copied().unwrap_or((first, None));
+            let until = until.min(pointer.known_until());
+            if until <= from {
+                continue;
+            }
+            let samples = pointer.since(from);
+            let clicks = match clicks {
+                true => pointer.clicks_since(from),
+                false => Vec::new(),
+            };
+            for take in takes.iter_mut().filter(|take| take.epoch <= until) {
+                let end = take
+                    .end
+                    .unwrap_or(Time::MAX)
+                    .min(until + Duration::from_nanos(1));
+                if end <= from {
+                    continue;
+                }
+                let new = has != Some(take.epoch);
+                let cuts = clock.state.read();
+                let start = cuts.map(take.epoch);
+                let seconds = |at| round(cuts.map(at).saturating_since(start).as_secs_f64());
+                let line = path(
+                    &source,
+                    if new {
+                        take.epoch
+                    } else {
+                        from.max(take.epoch)
+                    },
+                    new,
+                    end,
+                    &samples,
+                    &clicks,
+                    seconds,
+                );
+                drop(cuts);
+                has = Some(take.epoch);
+                if !line.points.is_empty() || !line.clicks.is_empty() {
+                    self.append(take, &line)
+                        .inspect_err(|_| self.failed = true)?;
+                    began |= new;
+                }
+            }
+            self.written.insert(source, (until, has));
+        }
+        Ok(began)
+    }
+
+    fn append(&mut self, take: &mut Take, line: &PointerPath) -> Result<()> {
+        if self.file.as_ref().is_none_or(|(of, _)| *of != take.epoch) {
+            let (name, file) = create(&take.manifest_path)?;
+            take.pointer = Some(name);
+            self.file = Some((take.epoch, file));
+        }
+        let (_, file) = self.file.as_mut().expect("opened above");
+        let mut line = serde_json::to_vec(line)?;
+        line.push(b'\n');
+        file.write_all(&line).with_context(|| {
+            let name = take.pointer.as_deref().unwrap_or_default();
+            format!("could not add to the pointer's path {name}")
+        })
+    }
+}
+
+/// A new file for the take whose manifest is at `manifest`; never one that
+/// is there already.
+fn create(manifest: &Path) -> Result<(String, std::fs::File)> {
+    let name = manifest.file_name().unwrap_or_default().to_string_lossy();
+    let stem = name.strip_suffix(".session.json").unwrap_or(&name);
+    let mut n = 1;
+    loop {
+        let name = match n {
+            1 => format!("{stem}.pointer.jsonl"),
+            n => format!("{stem} ({n}).pointer.jsonl"),
+        };
+        let path = manifest.with_file_name(&name);
+        match std::fs::File::options()
+            .append(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((name, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("could not create the pointer's path {name}"));
+            }
+        }
+    }
+}
+
+/// `source`'s path after `from` and before `end`, `starting` with where the
+/// pointer was at `from`. A pause is one moment: only where the pointer was
+/// at its end counts.
+fn path(
+    source: &str,
+    from: Time,
+    starting: bool,
+    end: Time,
+    samples: &[PointerSample],
+    clicks: &[Click],
+    seconds: impl Fn(Time) -> f64,
+) -> PointerPath {
+    let mut points: Vec<(f64, Option<f64>, Option<f64>)> = Vec::new();
+    let mut add = |at: Time, position: Option<[f64; 2]>| {
+        let [x, y] = position.map_or([None; 2], |p| p.map(|v| Some(round(v))));
+        let point = (seconds(at), x, y);
+        match points.last_mut() {
+            Some(last) if last.0 == point.0 => *last = point,
+            _ => points.push(point),
+        }
+    };
+    if starting && let Some(sample) = samples.iter().rev().find(|sample| sample.at <= from) {
+        add(from, sample.position);
+    }
+    for sample in samples.iter().filter(|s| s.at > from && s.at < end) {
+        add(sample.at, sample.position);
+    }
+    PointerPath {
+        source: source.to_owned(),
+        points,
+        clicks: clicks
+            .iter()
+            .filter(|click| click.at > from && click.at < end)
+            .map(|click| {
+                let [x, y] = click.position.map(round);
+                (seconds(click.at), x, y)
+            })
+            .collect(),
+    }
+}
+
+/// Millionths: a microsecond, and under a hundredth of a pixel at 5K.
+pub(super) fn round(value: f64) -> f64 {
+    (value * 1e6).round() / 1e6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_take_starts_where_the_pointer_is_and_a_pause_is_one_moment() {
+        let at = |seconds: f64| Time::from_nanos((seconds * 1e9) as i64);
+        let sample = |seconds: f64, position| PointerSample {
+            at: at(seconds),
+            position,
+        };
+        let samples = [
+            sample(1.0, Some([0.1, 0.2])),
+            sample(9.0, Some([0.3, 0.4])),
+            sample(11.0, None),
+            sample(12.5, Some([0.5, 0.5])),
+            sample(13.0, Some([0.6, 0.6])),
+            sample(15.0, Some([0.7, 0.123456789])),
+            sample(20.0, Some([0.8, 0.8])),
+        ];
+        let clicks = [8.0, 14.5].map(|seconds| Click {
+            at: at(seconds),
+            position: [0.6, 0.6],
+        });
+        // The take starts at 10 s and pauses from 12 s to 14 s.
+        let seconds = |t: Time| {
+            let t = t.as_nanos() as f64 / 1e9 - 10.0;
+            round(if t > 4.0 { t - 2.0 } else { t.min(2.0) })
+        };
+        let line = path(
+            "screen",
+            at(10.0),
+            true,
+            at(20.0),
+            &samples,
+            &clicks,
+            seconds,
+        );
+        let expected = [
+            (0.0, Some(0.3), Some(0.4)),
+            (1.0, None, None),
+            (2.0, Some(0.6), Some(0.6)),
+            (3.0, Some(0.7), Some(0.123457)),
+        ];
+        assert_eq!(line.points, expected);
+        assert_eq!(line.clicks, [(2.5, 0.6, 0.6)]);
+        // What follows has no start of its own.
+        let line = path("screen", at(20.5), false, at(21.0), &samples, &[], seconds);
+        assert!(line.points.is_empty());
+    }
+}

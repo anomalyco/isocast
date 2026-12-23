@@ -139,6 +139,7 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
   - [`isocast cover on`](#isocast-cover-on)
   - [`isocast cover off`](#isocast-cover-off)
   - [`isocast cover status`](#isocast-cover-status)
+- [`isocast zoom`](#isocast-zoom)
 - [`isocast app`](#isocast-app)
   - [`isocast app hide`](#isocast-app-hide)
   - [`isocast app show`](#isocast-app-show)
@@ -245,6 +246,7 @@ Commands:
   canvas       Canvases besides the main one (#84): the vertical canvas and `[[canvases]]`, each with its own size, frame rate, scene (or the main one's), recording and stream destinations
   screen       Choose screens and windows in the desktop's sharing dialog, where they can't be listed (Linux)
   cover        Hide everything viewers see at once and mute the microphones, and put it all back: a panic button for every stream, recording and canvas
+  zoom         Zoom a screen source to the mouse, or back out: its picture grows around the pointer and follows it wherever the source is shown. Its own ISO file stays whole (macOS)
   app          Leave chosen apps out of a display source, like Messages or a password manager (macOS)
   replay       The replay buffer: keep the last seconds of the program in memory, and save them to a file on demand
   websocket    The obs-websocket v5 server, so OBS tools (Stream Deck, Touch Portal, Streamer.bot, scripts) drive Isocast. Off until enabled
@@ -2589,6 +2591,23 @@ Options:
 Whether it is covered, since when and why, and what viewers see
 
 Usage: isocast cover status [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print JSON
+  -h, --help             Print help
+```
+
+## isocast zoom
+
+```text
+Zoom a screen source to the mouse, or back out: its picture grows around the pointer and follows it wherever the source is shown. Its own ISO file stays whole (macOS)
+
+Usage: isocast zoom [OPTIONS] <SOURCE> [TO]
+
+Arguments:
+  <SOURCE>  The source's id: a display or application source
+  [TO]      Which way; left out, the other of the two [possible values: on, off]
 
 Options:
       --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE

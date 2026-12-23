@@ -1346,6 +1346,7 @@ One input. `id` is the stable machine identifier; `name` is a label.
 | `filters` | list of [Filter](#filter) | For video sources: effect filters run on the picture, in order, wherever it is shown (ISO files keep it as captured). |
 | `history_frames` | integer | Opt-in per-source temporal frame ring buffer depth in frames (0 = off, capped at 600 = 10 s at 60 fps). Keeping 0 allocates no ring slots or extra VRAM. Required when a scene item references this source with `temporal` (`delay_ms`, `freeze`, or `speed != 1.0`). |
 | `id` (required) | string | Stable identifier, lowercase letters, digits and dashes. |
+| `mouse_zoom` | [MouseZoom](#mousezoom) (optional) | For display and application sources: how `mouse_zoom` (a method, a hotkey, the app's Zoom to Mouse) enlarges it around the pointer. Left out, twice as large, following. |
 | `name` | string (optional) | Display label. Defaults to the id. |
 
 Plus one of these, chosen by its tag:
@@ -1520,6 +1521,16 @@ A video source's own ISO file encoding, over `recording.iso.encoder`.
 | Field | Type | Description |
 |---|---|---|
 | `bit_depth` | integer (optional) | 8 or 10: this source's ISO file depth, over `recording.iso.encoder.bit_depth` (an 8 here stays 8 even at the incredible preset). 10-bit HEVC uses the Main 10 profile, which avoids banding in gradients, at more encoder work and bigger files; a display, window or application is then also captured in 10 bits. Needs a 10-bit ISO codec (HEVC; ProRes is always 10-bit). Left out, the file follows the recording settings. Max 255. |
+
+## MouseZoom
+
+How a screen source zooms to the mouse (`mouse_zoom`). Setting it, even to `{}`, also keeps the pointer's path with every take from its start; without it, from the first zoom.
+
+| Field | Type | Description |
+|---|---|---|
+| `amount` | number | How many times larger, from 1.1 to 10. Default `2.0`. |
+| `clicks` | boolean | Draw a ring where the mouse is clicked, while zoomed. The ISO file has none. Default `false`. |
+| `follow` | boolean | Keep up with the pointer once it leaves the middle of the picture. Off, the picture stays where the pointer was when it zoomed. Default `true`. |
 
 ## DisplaySource
 

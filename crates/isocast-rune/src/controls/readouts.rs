@@ -314,6 +314,14 @@ fn source_tools(s: &App) -> El {
             "Properties"
         };
         tools.push_child(label);
+        let source = s
+            .session
+            .setup
+            .as_deref()
+            .and_then(|setup| setup.source(&id));
+        if let Some(zoom) = source.and_then(|source| crate::zoom::button(s, source)) {
+            tools.push_child(zoom);
+        }
         tools.push_child(
             kit::button("transport-properties", action, move |s| {
                 crate::properties::open(s, &id)

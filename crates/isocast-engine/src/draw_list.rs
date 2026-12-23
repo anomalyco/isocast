@@ -22,6 +22,7 @@ use crate::render::{
     Texels, record_bytes,
 };
 use crate::scene::{ItemLook, canvas_texture};
+use crate::zoom::{Motion, Zoom, Zooming};
 
 /// How many ticks a cached bind group lives on unused.
 const GROUP_TTL: u64 = 120;
@@ -109,6 +110,10 @@ pub(crate) struct DrawList {
     /// Per-node show/hide `ItemLook` opacity and visibility.
     node_look_opacity: Vec<f32>,
     node_look_shown: Vec<bool>,
+    /// How each item zoomed to the mouse moves, by node id, and whether any
+    /// record is written zoomed.
+    zooms: HashMap<NodeId, Motion>,
+    zoomed: bool,
 }
 
 /// Whether an item (by node id) is shown, and since when.
@@ -161,6 +166,7 @@ struct DrawState {
     shown: bool,
     /// Its crop leaves nothing of its picture.
     empty: bool,
+    zoom: Option<Zoom>,
 }
 
 impl DrawList {
@@ -208,6 +214,8 @@ impl DrawList {
             ghost_pictures: HashMap::new(),
             node_look_opacity: Vec::new(),
             node_look_shown: Vec::new(),
+            zooms: HashMap::new(),
+            zoomed: false,
         };
         list.adopt(gpu, renderer, compiled, at);
         list
@@ -298,6 +306,11 @@ impl DrawList {
         let had_old = self.adoptions > 0;
         let old = std::mem::replace(&mut self.compiled, compiled.clone());
         let old_content_textures = self.content_textures.clone();
+        self.motion.zooms.clear();
+        if self.zoomed {
+            let zooms = self.state.iter().map(|state| state.zoom);
+            self.motion.zooms.extend(zooms);
+        }
         self.motion.adopt(had_old.then_some(&*old), &compiled, at);
         let mut canvases: Vec<Option<Canvas>> = compiled.list.iter().map(|_| None).collect();
         for (index, scene) in old.list.iter().enumerate() {
@@ -353,6 +366,7 @@ impl DrawList {
                 shift: [0.0; 2],
                 shown: !draw.hidden && !draw.placed.is_empty(),
                 empty: false,
+                zoom: None,
             })
             .collect();
         self.pictures = vec![None; compiled.sources.len()];
@@ -491,6 +505,79 @@ impl DrawList {
             None => {
                 self.ghost_pictures.remove(&source);
             }
+        }
+    }
+
+    /// Zoom to the mouse, as of `at`, what scene `scene` (an index) and the
+    /// scenes it shows draw of `sources` (every source zoomed now). Before
+    /// [`DrawList::animate`], which can write the same records again. With
+    /// nothing zoomed this does nothing.
+    pub(crate) fn zoom(&mut self, scene: usize, at: Time, sources: &[Zooming]) {
+        if sources.is_empty() {
+            if std::mem::take(&mut self.zoomed) {
+                self.zooms.clear();
+                for index in 0..self.state.len() {
+                    if self.state[index].zoom.take().is_some() {
+                        self.rewrite(index);
+                    }
+                }
+            }
+            return;
+        }
+        self.zoomed = true;
+        let compiled = self.compiled.clone();
+        let nested = &compiled.list[scene].nested;
+        for index in std::iter::once(scene).chain(nested.iter().map(|&n| n as usize)) {
+            for draw in compiled.list[index].draws.clone() {
+                let source = match compiled.draws[draw].sample {
+                    Sample::Source(source) => source,
+                    Sample::Temporal(temporal) => compiled.temporal[temporal as usize].source,
+                    _ => continue,
+                };
+                let zoom = sources
+                    .iter()
+                    .find(|zooming| zooming.source == source)
+                    .and_then(|zooming| {
+                        let view = render::view(&self.placed(draw), self.state[draw].texels?)?;
+                        let node = compiled.nodes[compiled.draws[draw].node].id;
+                        let mut motion = self.zooms.remove(&node);
+                        let zoom = zooming.step(&mut motion, at, view);
+                        self.zooms.extend(motion.map(|motion| (node, motion)));
+                        zoom
+                    });
+                if self.state[draw].zoom != zoom {
+                    self.state[draw].zoom = zoom;
+                    self.rewrite(draw);
+                }
+            }
+        }
+    }
+
+    /// Give the layers of scene `scene` (as [`crate::scene::layers`] made
+    /// them) the zooms its draws have, for Move transitions.
+    pub(crate) fn zoom_layers<'a, 'b>(
+        &self,
+        scene: usize,
+        mut layers: impl Iterator<Item = &'b mut Layer<'a>>,
+    ) where
+        'a: 'b,
+    {
+        if !self.zoomed {
+            return;
+        }
+        let list = &self.compiled.list[scene];
+        let mut shown = vec![false; list.nodes.len()];
+        for (offset, node) in self.compiled.nodes[list.nodes.clone()].iter().enumerate() {
+            let parent = node.parent.is_none_or(|p| shown[p - list.nodes.start]);
+            shown[offset] = parent && node.visible;
+            if !shown[offset] {
+                continue;
+            }
+            let Some(layer) = layers.next() else {
+                return;
+            };
+            let mut draws = node.draws.clone();
+            layer.zoom = draws.find_map(|draw| self.state[draw as usize].zoom);
         }
     }
 
@@ -820,6 +907,7 @@ impl DrawList {
         placed.transform = world;
         placed.opacity = eff_opacity;
         placed.shift = state.shift;
+        placed.zoom = state.zoom;
         if kf_props != 0 {
             apply_style_props(kf_props, kf_values, &mut placed);
         }
@@ -1162,8 +1250,9 @@ impl DrawList {
     fn reposition(&mut self, index: usize, (transform, opacity): (Affine, f32)) {
         let opacity = (self.state[index].opacity * opacity).clamp(0.0, 1.0);
         let [a, b, tx, c, d, ty] = transform.0;
-        let rows = [[a, b, tx, 0.0], [c, d, ty, 0.0]];
         let record = &mut self.records[index];
+        // Their fourth values place a click's ring, which stays.
+        let rows = [[a, b, tx, record[0][3]], [c, d, ty, record[1][3]]];
         if record[0] == rows[0] && record[1] == rows[1] && record[8][0] == opacity {
             return;
         }
@@ -1177,10 +1266,10 @@ impl DrawList {
         self.generation += 1;
     }
 
-    /// Write draw `index`'s record for its picture, look and animations.
-    fn rewrite(&mut self, index: usize) {
+    /// How draw `index` is placed by its look and animations.
+    fn placed(&self, index: usize) -> render::Placed {
         let draw = &self.compiled.draws[index];
-        let state = self.state[index];
+        let state = &self.state[index];
         let mut placed = draw.placed;
         placed.opacity = state.opacity;
         placed.shift = state.shift;
@@ -1194,6 +1283,15 @@ impl DrawList {
                 self.compiled.animations.items[item].style(&self.values[item], &mut placed);
             }
         }
+        placed.zoom = state.zoom;
+        placed
+    }
+
+    /// Write draw `index`'s record for its picture, look and animations.
+    fn rewrite(&mut self, index: usize) {
+        let placed = self.placed(index);
+        let draw = &self.compiled.draws[index];
+        let state = self.state[index];
         let mode = match (draw.shadow, state.texels) {
             (true, _) => Mode::Shadow,
             (false, Some(_)) => Mode::Picture,

@@ -26,6 +26,7 @@ use crate::device_match::{self, DeviceClaim, DeviceClaims};
 use crate::picture::{self, Picture};
 use crate::record::{StingerAudio, expand_home};
 use crate::synthetic::{TestPattern, Tone};
+use crate::zoom::{Pointer, PointerReading, PointerSample, SourceZoom};
 use crate::{
     AudioSink, BrowserControl, BrowserPage, CameraMetadataReader, CameraRequest, CaptureFormat,
     FramePool, MediaInfo, MediaPart, MediaReader, OwnPage, PageLocation, Platform, SAMPLE_RATE,
@@ -340,6 +341,10 @@ pub(crate) struct FrameSlot<F> {
     pub(crate) screen_running: Option<AtomicBool>,
     screen_time_confirmed: fn(&F) -> bool,
     pub(crate) screen_edge: OnceLock<Mutex<ScreenEdge>>,
+    /// The mouse pointer over a screen capture, where the platform can say,
+    /// and its source's zoom to it.
+    pub(crate) pointer: OnceLock<Arc<Pointer>>,
+    pub(crate) zoom: OnceLock<Arc<SourceZoom>>,
     /// Frames received since the timeline started.
     pub(crate) captured: AtomicU64,
     /// Total frames ever delivered into this slot (before or after timeline start).
@@ -382,6 +387,8 @@ impl<F: Clone> FrameSlot<F> {
             screen_running: None,
             screen_time_confirmed: |_| true,
             screen_edge: OnceLock::new(),
+            pointer: OnceLock::new(),
+            zoom: OnceLock::new(),
             captured: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             arrivals: Mutex::new(VecDeque::new()),
@@ -628,6 +635,9 @@ impl<F: Clone> FrameSlot<F> {
         if let Some(running) = &self.screen_running {
             running.store(false, Ordering::Release);
         }
+        if let Some(pointer) = self.pointer.get() {
+            pointer.close();
+        }
         stopped.get_or_insert(reason);
     }
 
@@ -721,6 +731,11 @@ enum Running<P: Platform> {
     Generator {
         _generator: Generator,
     },
+    /// The stand-in for a display ([`TestScreen`]).
+    Scripted {
+        _generator: Generator,
+        hidden: Arc<Mutex<LeftOut>>,
+    },
     /// A still picture: its frame stays in the slot.
     Still,
     /// Several generators, like a media file's video and audio.
@@ -745,6 +760,11 @@ enum Running<P: Platform> {
 
 impl<P: Platform> Opened<P> {
     pub(crate) fn refresh_screen(&mut self, platform: &P, slot: &FrameSlot<P::Frame>, from: Time) {
+        if let Running::Scripted { hidden, .. } = &self._running
+            && slot.waiting_for_screen(from, Time::MAX)
+        {
+            hidden.lock().sent = false;
+        }
         if let Running::Capture {
             _capture,
             requested_after,
@@ -763,8 +783,16 @@ impl<P: Platform> Opened<P> {
 
     /// See [`Platform::hide_apps`].
     pub(crate) fn hide_apps(&self, platform: &P, apps: &[isocast_protocol::HiddenApp]) {
-        if let Running::Capture { _capture, .. } = &self._running {
-            platform.hide_apps(_capture, apps);
+        match &self._running {
+            Running::Capture { _capture, .. } => platform.hide_apps(_capture, apps),
+            Running::Scripted { hidden, .. } => {
+                *hidden.lock() = LeftOut {
+                    apps: apps.to_vec(),
+                    from: platform.now() + SCRIPTED_HOLD,
+                    sent: false,
+                };
+            }
+            _ => {}
         }
     }
 
@@ -780,7 +808,9 @@ impl<P: Platform> Opened<P> {
     pub(crate) fn failure(&self) -> Option<String> {
         let get = |g: &Generator| g.failure.lock().clone();
         match &self._running {
-            Running::Generator { _generator } => get(_generator),
+            Running::Generator { _generator } | Running::Scripted { _generator, .. } => {
+                get(_generator)
+            }
             Running::Generators { _generators } => _generators.iter().find_map(get),
             Running::Browser { _watcher, .. } => _watcher.as_ref().and_then(get),
             _ => None,
@@ -1206,6 +1236,13 @@ fn open_native<P: Platform>(
         bail!("no source {id:?}; sources: {}", ids.join(", "));
     };
     match &source.kind {
+        SourceKind::Display(_) if let Some(script) = test_screen() => {
+            let hidden = match &source.kind {
+                SourceKind::Display(display) => display.hidden_apps.clone(),
+                _ => Vec::new(),
+            };
+            scripted_screen(platform, id, script?, hidden, setup.canvas.fps, timeline)
+        }
         SourceKind::Display(display) => {
             let mut opened = screen(
                 platform,
@@ -1612,6 +1649,11 @@ fn screen<P: Platform>(
             interruption,
         },
     )?;
+    if let Some(read) = platform.screen_pointer(&capture) {
+        let size = (format.width, format.height);
+        let pointer = Pointer::new(size, read, platform.clone());
+        let _ = slot.pointer.set(Arc::new(pointer));
+    }
     Ok(captured_video(slot, capture, format, None))
 }
 
@@ -1894,6 +1936,212 @@ fn test_pattern<P: Platform>(
         warning: None,
         _running: Running::Generator {
             _generator: generator,
+        },
+    })
+}
+
+/// A stand-in for every display, with the mouse on it, for an isolated
+/// developer-mode engine: `ISOCAST_TEST_SCREEN=/path/to/script.json`. No
+/// real screen or pointer is touched, so zooming to the mouse is tested
+/// where neither can be used. Times are seconds since the engine's clock
+/// started.
+#[derive(serde::Deserialize)]
+struct TestScreen {
+    /// The picture it shows.
+    picture: String,
+    /// `[seconds, x, y]`, in fractions of the screen, moving evenly from
+    /// one to the next; `[seconds]` puts it on another display from then.
+    pointer: Vec<Vec<f64>>,
+    #[serde(default)]
+    clicks: Vec<f64>,
+    /// Draw the pointer into the picture.
+    #[serde(default)]
+    cursor: bool,
+    /// From when until when the display is unplugged.
+    #[serde(default)]
+    unplugged: Option<[f64; 2]>,
+    /// An app's window on it, magenta: the app's bundle id, and the window's
+    /// left, top, right and bottom in fractions of the screen. A source that
+    /// hides the app leaves it out as [`Platform::hide_apps`] promises.
+    #[serde(default)]
+    windows: Vec<(String, [f64; 4])>,
+}
+
+/// What a stand-in screen leaves out.
+struct LeftOut {
+    apps: Vec<isocast_protocol::HiddenApp>,
+    /// Until then it holds its last picture, as a capture does while one
+    /// that leaves out other apps takes over.
+    from: Time,
+    /// Its last picture is as it looks now. Like a Mac's, a screen that
+    /// stands still sends no more.
+    sent: bool,
+}
+
+const SCRIPTED_HOLD: Duration = Duration::from_millis(250);
+
+fn test_screen() -> Option<Result<TestScreen>> {
+    let path = std::env::var_os("ISOCAST_TEST_SCREEN")?;
+    let read = || {
+        // Never the real screen instead, which may ask for a permission.
+        anyhow::ensure!(crate::trace::on(), "needs developer mode");
+        let script = std::fs::read(&path)?;
+        anyhow::Ok(serde_json::from_slice(&script)?)
+    };
+    Some(read().with_context(|| format!("ISOCAST_TEST_SCREEN: {}", path.display())))
+}
+
+impl TestScreen {
+    fn plugged(&self, seconds: f64) -> bool {
+        !self
+            .unplugged
+            .is_some_and(|[from, to]| (from..to).contains(&seconds))
+    }
+
+    fn pointer(&self, seconds: f64) -> Option<[f64; 2]> {
+        let next = self.pointer.partition_point(|point| point[0] <= seconds);
+        let point = |i: usize| match self.pointer.get(i).map(Vec::as_slice) {
+            Some(&[at, x, y]) => Some((at, [x, y])),
+            _ => None,
+        };
+        let (from, [x, y]) = point(next.saturating_sub(1))?;
+        let Some((to, [to_x, to_y])) = point(next).filter(|(to, _)| *to > from) else {
+            return Some([x, y]);
+        };
+        let through = ((seconds - from) / (to - from)).clamp(0.0, 1.0);
+        Some([x + (to_x - x) * through, y + (to_y - y) * through])
+    }
+}
+
+fn scripted_screen<P: Platform>(
+    platform: &P,
+    id: &str,
+    script: TestScreen,
+    hidden: Vec<isocast_protocol::HiddenApp>,
+    fps: u32,
+    timeline: &Arc<Timeline>,
+) -> Result<Opened<P>> {
+    let loaded = picture::load(std::path::Path::new(&script.picture), None)?;
+    let (picture, _) = loaded.frames.into_iter().next().context("no picture")?;
+    let (width, height) = (picture.width, picture.height);
+    let script = Arc::new(script);
+    let since = |timeline: &Timeline, now: Time| {
+        let start = timeline.start().unwrap_or(now);
+        now.saturating_since(start).as_secs_f64()
+    };
+    anyhow::ensure!(
+        script.plugged(since(timeline, platform.now())),
+        "the scripted display is unplugged"
+    );
+    let read = {
+        let (platform, script, timeline) = (platform.clone(), script.clone(), timeline.clone());
+        move |clicks: bool| {
+            let at = platform.now();
+            let seconds = since(&timeline, at);
+            let clicked = script.clicks.iter().rev().find(|click| **click <= seconds);
+            PointerReading {
+                sample: PointerSample {
+                    at,
+                    position: script.pointer(seconds).filter(|_| script.plugged(seconds)),
+                },
+                clicked: clicked
+                    .filter(|_| clicks)
+                    .map(|click| at - Duration::from_secs_f64(seconds - click)),
+            }
+        }
+    };
+    let slot = Arc::new(FrameSlot {
+        screen_running: Some(AtomicBool::new(true)),
+        ..FrameSlot::new(timeline.clone())
+    });
+    let pointer = Pointer::new((width, height), Box::new(read), platform.clone());
+    let _ = slot.pointer.set(Arc::new(pointer));
+    let mut pool = platform.frame_pool(width, height)?;
+    let hidden = Arc::new(Mutex::new(LeftOut {
+        apps: hidden,
+        from: platform.now(),
+        sent: false,
+    }));
+    let shown = script.clone();
+    let draw = move |pixels: &mut [u8], stride: usize, seconds: f64, out: &LeftOut| {
+        picture.write_bgra(pixels, stride);
+        for (app, place) in &shown.windows {
+            if !out.apps.iter().any(|hidden| hidden.is(app)) {
+                let [left, top, right, bottom] =
+                    [0, 1, 2, 3].map(|i| (place[i] * f64::from([width, height][i % 2])) as usize);
+                let size = (right - left, bottom - top);
+                let magenta = [255, 0, 255, 255];
+                crate::synthetic::fill_rect(pixels, stride, (left, top), size, magenta);
+            }
+        }
+        if shown.cursor
+            && let Some([x, y]) = shown.pointer(seconds)
+        {
+            let at = [x * f64::from(width), y * f64::from(height)];
+            crate::synthetic::draw_cursor(pixels, stride, (width, height), at);
+        }
+    };
+    let first = hidden.lock();
+    if let Some(frame) = pool.draw(&mut |pixels, stride| draw(pixels, stride, 0.0, &first))? {
+        slot.push(frame, platform.now());
+    }
+    drop(first);
+    let mut clock = timeline
+        .clocks
+        .start(format!("source:{id}:video"), Duration::from_secs(1) / fps);
+    let generator = Generator::spawn({
+        let (platform, slot, timeline) = (platform.clone(), slot.clone(), timeline.clone());
+        let hidden = hidden.clone();
+        move |stop| {
+            platform.real_time_thread();
+            let Some(start) = timeline.wait(stop) else {
+                return;
+            };
+            for n in 0.. {
+                let pts = start.add_ticks(n, fps);
+                if !sleep_until(&platform, &mut clock, pts, stop) {
+                    return;
+                }
+                // Late, or opened again long after the clock started: skipped.
+                if platform.now() > pts + Duration::from_secs(2) / fps {
+                    continue;
+                }
+                let seconds = pts.saturating_since(start).as_secs_f64();
+                if !script.plugged(seconds) {
+                    slot.stop("the scripted display was unplugged".into());
+                    return;
+                }
+                // Until the picture is out: a change can't return meanwhile.
+                let mut out = hidden.lock();
+                if pts < out.from || (out.sent && !script.cursor) {
+                    continue;
+                }
+                match pool.draw(&mut |pixels, stride| draw(pixels, stride, seconds, &out)) {
+                    Ok(Some(frame)) => {
+                        slot.push(frame, pts);
+                        out.sent = true;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        slot.stop(format!("{err:#}"));
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    Ok(Opened {
+        video: Some(Video {
+            slot,
+            width,
+            height,
+            fps,
+        }),
+        audio: None,
+        warning: None,
+        _running: Running::Scripted {
+            _generator: generator,
+            hidden,
         },
     })
 }

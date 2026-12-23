@@ -38,6 +38,7 @@ mod output;
 mod pacing;
 mod permissions;
 pub mod plugin;
+mod pointer;
 mod power;
 pub mod pressure;
 mod stream;
@@ -447,6 +448,13 @@ impl Platform for MacPlatform {
     ) -> anyhow::Result<(Capture, CaptureFormat)> {
         let (capture, format) = capture::capture_screen(target, fps, ten_bit, cursor, sink)?;
         Ok((Capture::Display(capture), format))
+    }
+
+    fn screen_pointer(&self, capture: &Capture) -> Option<isocast_engine::zoom::PointerReader> {
+        match capture {
+            Capture::Display(capture) => capture.display.map(pointer::reader),
+            _ => None,
+        }
     }
 
     fn request_screen_frame(&self, capture: &Capture) {

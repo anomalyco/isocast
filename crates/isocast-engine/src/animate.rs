@@ -1552,6 +1552,9 @@ pub(crate) struct MotionState {
     /// Per-scene flag: true if the scene had active changes/enters that need
     /// a pass (including one final pass to write resting values on finish).
     pub scene_dirty: Vec<bool>,
+    /// How each of the old scenes' draws was zoomed to the mouse; empty
+    /// when none was.
+    pub zooms: Vec<Option<crate::zoom::Zoom>>,
 }
 
 impl MotionState {
@@ -1710,6 +1713,8 @@ impl MotionState {
                             placed.opacity = old_opacity[di];
                             // Exiting ghost isn't tied to old compiled clip indices.
                             placed.clip = 0;
+                            // It leaves as it was seen, zoomed or not.
+                            placed.zoom = self.zooms.get(draw_idx as usize).copied().flatten();
                             let sample = match draw.sample {
                                 crate::compiled::Sample::Nothing => ExitingSample::Nothing,
                                 crate::compiled::Sample::Source(s) => {

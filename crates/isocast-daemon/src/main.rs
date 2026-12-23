@@ -125,6 +125,7 @@ mod templates;
 mod virtual_camera;
 mod websocket;
 mod whep;
+mod zoom;
 
 static PARENT_OWNED: AtomicBool = AtomicBool::new(false);
 
@@ -1231,6 +1232,8 @@ struct Daemon {
     data: data::Data,
     /// Whether viewers see the cover (`cover`), for every engine it starts.
     cover: cover::Runtime,
+    /// Which screens are zoomed to the mouse (`mouse_zoom`), likewise.
+    zoom: zoom::Runtime,
     /// Held while a recording picks its project folder and while a project
     /// is renamed, so a rename never races a recording into it.
     projects: Mutex<()>,
@@ -2476,6 +2479,7 @@ impl Daemon {
                 .switch_scene(scene, transition, canvas)
                 .and_then(to_json),
             Method::Cover(params) => self.cover(params).and_then(to_json),
+            Method::MouseZoom(params) => self.mouse_zoom(params).and_then(to_json),
             Method::Preview { scene, canvas } => self.preview(scene, canvas).and_then(to_json),
             Method::ClearPreview => to_json(self.clear_preview()),
             Method::Take { transition, canvas } => self.take(transition, canvas).and_then(to_json),
@@ -4315,6 +4319,7 @@ impl Daemon {
             audio_alerts: self.mic_watch.active_alerts(),
             cues: None,
             cover: Some(self.cover.status()),
+            zoomed: self.zoomed(state.setup.as_ref()),
         };
         // Measured without the lock (a slow disk can't hold up the rest).
         drop(state);
@@ -5258,7 +5263,9 @@ impl Daemon {
         }
         let scene = state.scene.clone();
         let control = Arc::new(
-            SessionControl::with_data(self.data.store.clone()).with_cover(self.cover.gate.clone()),
+            SessionControl::with_data(self.data.store.clone())
+                .with_cover(self.cover.gate.clone())
+                .with_zooms(self.zoom.zooms.clone()),
         );
         if let Some(scene) = &scene {
             let _ = control.switch_scene(now(), scene.clone(), Transition::default());

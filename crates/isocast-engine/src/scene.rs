@@ -210,6 +210,7 @@ impl<'a, S: AsRef<str>> Place<'a, '_, S> {
                 }),
                 shift: [look.shift[0] * width, look.shift[1] * height],
                 clip,
+                zoom: None,
             });
             // Its children are clipped by it (only the nearest clip is
             // kept here; compiled scenes keep them all).

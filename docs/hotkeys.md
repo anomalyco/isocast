@@ -102,6 +102,7 @@ rejected, including typos inside a transition.
 | `scene.switch`, `scene.preview` | `{"scene":"scene-id"}` |
 | `scene.switch_index`, `scene.preview_index` | `{"index":1}` (one-based current scene order) |
 | `item.show`, `.hide`, `.toggle` | `{"scene":"scene-id","item":"item-id"}` |
+| `source.zoom_to_mouse` | `{"source":"screen-source-id"}`; in, or out again (macOS) |
 | `audio.mute`, `.unmute`, `.toggle`, `.push_to_talk`, `.push_to_mute` | `{"source":"audio-source-id"}` |
 | `transition.set`, `.take_with` | `{"transition":{"kind":"fade","duration_ms":300}}` |
 | `program.screenshot` | `{"path":"/absolute/new-file.png"}` |

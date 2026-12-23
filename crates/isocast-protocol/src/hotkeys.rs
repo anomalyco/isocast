@@ -380,8 +380,12 @@ impl Binding {
                 Ok(Arguments::Index(args))
             }
             "item.show" | "item.hide" | "item.toggle" => parse(&self.args).map(Arguments::Item),
-            "audio.mute" | "audio.unmute" | "audio.toggle" | "audio.push_to_talk"
-            | "audio.push_to_mute" => parse(&self.args).map(Arguments::Source),
+            "audio.mute"
+            | "audio.unmute"
+            | "audio.toggle"
+            | "audio.push_to_talk"
+            | "audio.push_to_mute"
+            | "source.zoom_to_mouse" => parse(&self.args).map(Arguments::Source),
             "transition.set" => {
                 let args: TransitionArgs = parse(&self.args)?;
                 transition_problem(&args.transition)?;
@@ -496,6 +500,11 @@ pub fn catalogue() -> Catalogue {
     ] {
         actions.push(action::<ItemArgs>(&format!("item.{id}"), label, "Sources"));
     }
+    actions.push(action::<SourceArgs>(
+        "source.zoom_to_mouse",
+        "Zoom to mouse",
+        "Sources",
+    ));
     for (id, label) in [
         ("on", "Cover: hide everything and mute mics"),
         ("off", "Uncover: put everything back"),

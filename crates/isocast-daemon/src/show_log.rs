@@ -4814,6 +4814,8 @@ mod tests {
 
         let manifest = SessionManifest {
             covers: Vec::new(),
+            zooms: Vec::new(),
+            pointer: None,
             version: 1,
             setup: "Stream Setup".into(),
             status: SessionStatus::Complete,

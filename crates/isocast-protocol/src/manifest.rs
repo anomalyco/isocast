@@ -175,6 +175,15 @@ pub struct SessionManifest {
     /// there were none, and in older manifests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covers: Vec<CoverSpan>,
+    /// Spans when a screen source was zoomed to the mouse (`mouse_zoom`):
+    /// the program shows it enlarged then, its own ISO file never does.
+    /// Absent when there were none, and in older manifests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zooms: Vec<ZoomSpan>,
+    /// The file beside this one with the pointer's path over the screens
+    /// that can zoom (see [`PointerPath`]). Absent when none was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<String>,
     /// Spans cut out of this take. Old manifests have no pauses.
     #[serde(default)]
     pub pauses: Vec<Pause>,
@@ -269,6 +278,38 @@ pub struct CoverSpan {
     pub start_seconds: f64,
     /// Null while it is still covered, or if it was to the take's end.
     pub end_seconds: Option<f64>,
+}
+
+/// When a source was zoomed to the mouse, on the session timeline. It takes
+/// about 0.4 s to get there and back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ZoomSpan {
+    /// The source's id.
+    pub source: String,
+    pub start_seconds: f64,
+    /// Null while it is still zoomed, or if it was to the take's end.
+    pub end_seconds: Option<f64>,
+    /// How many times larger.
+    pub amount: f64,
+    /// Whether it kept up with the pointer.
+    pub follow: bool,
+}
+
+/// One line of a take's `<name>.pointer.jsonl`: about half a second of the
+/// pointer's path over one screen source. Lines are only ever added, a
+/// whole one at a time, so after a crash all but the last half second is
+/// there; ignore a last line that isn't whole.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PointerPath {
+    /// The source's id.
+    pub source: String,
+    /// `[seconds, x, y]` on the session timeline, each holding until the
+    /// next: a place on the screen as fractions of its width and height
+    /// from the top left, or nulls while the pointer is on another display.
+    pub points: Vec<(f64, Option<f64>, Option<f64>)>,
+    /// `[seconds, x, y]` of each click, if the source draws them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clicks: Vec<(f64, f64, f64)>,
 }
 
 /// A labelled moment on the session timeline.

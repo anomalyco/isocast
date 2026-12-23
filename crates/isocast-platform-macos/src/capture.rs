@@ -55,6 +55,9 @@ const BLACK_RETRY: Duration = Duration::from_millis(50);
 
 /// A running display capture. Dropping it stops the stream.
 pub struct DisplayCapture {
+    /// The display it shows the whole of, all its apps or some: where the
+    /// mouse is on it.
+    pub(crate) display: Option<CGDirectDisplayID>,
     streams: Arc<Streams>,
     watched: Once,
 }
@@ -385,11 +388,13 @@ pub fn capture_screen(
         Ok((sc_display, width, height, info.name))
     };
     let window = matches!(target, ScreenTarget::Window { .. });
+    let mut shown = None;
     // A whole display's filter also depends on what it hides (below).
     let (filter, id, width, height, label) = match target {
         ScreenTarget::Display { display: name, .. } => {
             let (sc_display, width, height, label) = display(name)?;
             let id = unsafe { sc_display.displayID() };
+            shown = Some(id);
             (None, Some(id), width, height, label)
         }
         ScreenTarget::Window { app, title, .. } => {
@@ -416,6 +421,7 @@ pub fn capture_screen(
                     &NSArray::new(),
                 )
             };
+            shown = Some(unsafe { sc_display.displayID() });
             (Some(filter), None, width, height, app.to_string())
         }
     };
@@ -463,6 +469,7 @@ pub fn capture_screen(
     });
     // Dropped if it can't start: that closes it.
     let capture = DisplayCapture {
+        display: shown,
         streams: streams.clone(),
         watched: Once::new(),
     };

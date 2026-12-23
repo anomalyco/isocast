@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::schema::{self, Field, FieldType};
 use super::{Options, State, Tab, choice, devices, filters, form, input, line, section};
-use crate::{App, engine, kit, model};
+use crate::{App, engine, kit, model, zoom};
 
 pub(super) fn text(value: &Value) -> String {
     match value {
@@ -178,6 +178,10 @@ pub(super) fn properties(s: &App) -> El {
     ));
     body = devices::append(s, body);
     body = append(s, body, &p.source, &p.fields);
+    let screen = s.session.setup.as_deref().and_then(|x| x.source(&s.arg));
+    if screen.is_some_and(zoom::able) {
+        body = mouse_zoom(s, body);
+    }
     if p.video
         && let Some(setup) = s.session.setup.as_deref()
     {
@@ -210,6 +214,31 @@ pub(super) fn properties(s: &App) -> El {
         }
     }
     body
+}
+
+fn mouse_zoom(s: &App, body: El) -> El {
+    let now = zoom::settings(&s.properties.source);
+    let toggle = |path: &'static str, label: &str, on: bool| {
+        let key = format!("{}{path}", s.properties.scope());
+        let toggle = kit::toggle(key, label, on, move |s| {
+            write(&mut s.properties, path, json!(!on));
+        });
+        line("", toggle)
+    };
+    body.child(section("Zoom to Mouse"))
+        .child(line(
+            "Zoom",
+            choice(
+                s,
+                "mouse_zoom.amount",
+                "Zoom",
+                &json!(now.amount),
+                zoom::amounts(now.amount),
+                |s, amount| write(&mut s.properties, "mouse_zoom.amount", amount),
+            ),
+        ))
+        .child(toggle("mouse_zoom.follow", "Follow the mouse", now.follow))
+        .child(toggle("mouse_zoom.clicks", "Show clicks", now.clicks))
 }
 
 /// A cue rather than a setting: the engine does it once and forgets it.
@@ -245,7 +274,13 @@ fn after_countdown(s: &App) -> El {
 fn visible(s: &App, obj: &Value, key: &str) -> bool {
     if matches!(
         key,
-        "id" | "enabled" | "name" | "filters" | "audio_filters" | "audio" | "encoder"
+        "id" | "enabled"
+            | "name"
+            | "filters"
+            | "audio_filters"
+            | "audio"
+            | "encoder"
+            | "mouse_zoom"
     ) {
         return false;
     }

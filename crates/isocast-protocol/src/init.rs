@@ -498,6 +498,7 @@ fn source(id: &str, name: &str, kind: SourceKind) -> Source {
         audio_filters: Vec::new(),
         encoder: SourceEncoder::default(),
         history_frames: 0,
+        mouse_zoom: None,
         unknown: UnknownFields::new(),
     }
 }

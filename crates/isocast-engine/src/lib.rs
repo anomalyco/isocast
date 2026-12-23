@@ -48,6 +48,7 @@ pub mod transition;
 pub mod tune;
 pub mod wasm;
 mod ycbcr;
+pub mod zoom;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -681,6 +682,13 @@ pub trait Platform: Clone + Send + Sync + 'static {
     /// Return immediately; deliver through the original sink, with the
     /// capture time. Platforms without a pull API wait for the next frame.
     fn request_screen_frame(&self, _capture: &Self::Capture) {}
+
+    /// What tells where the mouse pointer is over the screen `capture`
+    /// shows, for zooming to it. `None` where the platform can't say (the
+    /// default) or `capture` doesn't show a whole screen.
+    fn screen_pointer(&self, _capture: &Self::Capture) -> Option<zoom::PointerReader> {
+        None
+    }
 
     /// Whether display captures can leave apps out (`hidden_apps`).
     fn hides_apps(&self) -> bool {

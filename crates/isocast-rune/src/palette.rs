@@ -302,6 +302,7 @@ fn everything(s: &App) -> Vec<Item> {
         crate::controls::actions(s, &mut all);
         crate::canvas::actions(s, &mut all);
         crate::sources::actions(s, &mut all);
+        crate::zoom::actions(s, &mut all);
         crate::mixer::actions(s, &mut all);
         crate::controls::transition_actions(s, &mut all);
         crate::cues::actions(s, &mut all);

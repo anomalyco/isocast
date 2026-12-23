@@ -229,7 +229,7 @@ pub fn actions(s: &App, out: &mut Vec<Item>) {
 }
 
 /// With its row selected when the scene being edited shows it, as from there.
-fn open_properties(s: &mut App, id: &str) {
+pub(crate) fn open_properties(s: &mut App, id: &str) {
     fn find(list: &[SceneItem], prefix: &str, id: &str) -> Option<String> {
         list.iter().rev().find_map(|item| {
             let path = items::path_in(prefix, item.key()?);

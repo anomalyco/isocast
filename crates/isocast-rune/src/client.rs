@@ -387,6 +387,7 @@ impl App {
         self.client.status_at = None;
         self.session.loaded = false;
         cover::disconnected(self);
+        self.zoom = Default::default();
         if self.session.editing() {
             self.session.forget_undo();
         }
@@ -494,10 +495,12 @@ impl App {
                 s.replay = status.replay.clone();
             }
             let covered = status.cover.clone();
+            let zoomed = status.zoomed.clone();
             alerts::read(&app.alerts, s.status.as_ref(), &mut status, asked);
             s.status = Some(status);
             alerts::tidy(app);
             cover::read(app, covered, asked);
+            crate::zoom::read(app, zoomed, asked);
             app.prune_selection();
             diagnostics::status_changed(app);
         });
@@ -640,6 +643,7 @@ impl App {
             } => cues::fired(self, &id, error, &words),
             Event::CueSkipped { id, why, words, .. } => cues::skipped(self, &id, &why, &words),
             Event::CoverChanged { cover } => cover::changed(self, cover),
+            Event::MouseZoomChanged { source, on } => crate::zoom::changed(self, &source, on),
             Event::VirtualCamera { camera } => self.session.vcam = Some(camera),
             Event::Replay { replay } => self.session.set_replay(replay),
             Event::ReplaySaved { saved } if !self.session.saving_replay => {
