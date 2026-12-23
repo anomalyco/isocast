@@ -462,7 +462,7 @@ pub fn capture_screen(
             frames: Mutex::default(),
             gate: Gate::new(Mac::new(), hidden),
         }),
-        queue: DispatchQueue::new("isocast.display-capture", None),
+        queue: crate::interactive_queue("isocast.display-capture"),
         label,
         display: id,
         running: Mutex::default(),

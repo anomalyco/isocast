@@ -119,7 +119,7 @@ pub fn capture_camera(
         unsafe { &*(kCVPixelBufferPixelFormatTypeKey as *const _ as *const NSString) };
     let settings = NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[&*format]);
     let delegate = VideoDelegate::new(sink, name.to_string());
-    let queue = DispatchQueue::new("isocast.camera-capture", None);
+    let queue = crate::interactive_queue("isocast.camera-capture");
     unsafe {
         output.setVideoSettings(Some(&settings));
         output.setAlwaysDiscardsLateVideoFrames(true);

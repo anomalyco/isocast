@@ -107,7 +107,7 @@ pub fn capture_microphone(
     let session = unsafe { AVCaptureSession::new() };
     let output = unsafe { AVCaptureAudioDataOutput::new() };
     let delegate = AudioDelegate::new(sink, format.request, format.pick, format.default, &name);
-    let queue = DispatchQueue::new("isocast.microphone-capture", None);
+    let queue = crate::interactive_queue("isocast.microphone-capture");
     // Ask AVFoundation for the engine's format, resampled if needed.
     let settings = pcm_settings(format.request);
     unsafe {
@@ -984,7 +984,7 @@ fn capture_played_audio(
             Some(ProtocolObject::from_ref(&*delegate)),
         )
     };
-    let queue = DispatchQueue::new("isocast.system-audio", None);
+    let queue = crate::interactive_queue("isocast.system-audio");
     // Screen frames go to the same object, which ignores them; without a
     // screen output ScreenCaptureKit logs every dropped frame.
     for kind in [SCStreamOutputType::Audio, SCStreamOutputType::Screen] {
@@ -1206,5 +1206,28 @@ mod tests {
         out2.fill(0.0);
         decode_pcm_buffer(&be_i32, &mut out2, 1, 2, 2, 0, false, true, 32);
         assert_eq!(out2, [0.5, -0.25]);
+    }
+
+    #[test]
+    fn interactive_capture_queue_runs_at_user_interactive_qos() {
+        let queue = crate::interactive_queue("isocast.test.interactive-qos");
+        let (tx, rx) = std::sync::mpsc::channel();
+        queue.exec_async(move || {
+            let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+            let mut rel = 0;
+            // SAFETY: reads the executing thread's own QoS class into valid stack locals.
+            let status = unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), &raw mut qos, &raw mut rel)
+            };
+            assert_eq!(status, 0);
+            let _ = tx.send(qos);
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("queue ran");
+        assert_eq!(
+            got as u32,
+            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32,
+        );
     }
 }
