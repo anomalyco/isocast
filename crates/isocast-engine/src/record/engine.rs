@@ -848,6 +848,8 @@ struct CanvasOutput<P: Platform> {
     program_rgb: Arc<FrameSlot<P::Frame>>,
     /// Studio mode's preview scene, drawn while someone wants it.
     preview: Arc<FrameSlot<P::Frame>>,
+    /// Monitor-only preview slot: unchanged ticks are skipped so a still preview settles at 0 fps.
+    preview_rgb: Arc<FrameSlot<P::Frame>>,
     preview_scene: Mutex<Option<Arc<str>>>,
     /// The highest rate the preview was asked for since the program last
     /// looked (0: nobody).
@@ -1059,6 +1061,7 @@ impl<P: Platform> CanvasOutput<P> {
             follow_main: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
             preview: Arc::new(FrameSlot::with_capacity(timeline.clone(), 1)),
+            preview_rgb: Arc::new(FrameSlot::with_capacity(timeline.clone(), 1)),
             preview_scene: Mutex::new(None),
             preview_wanted: AtomicU32::new(0),
             protected_program_wanted: AtomicU32::new(0),
@@ -1911,6 +1914,7 @@ impl<P: Platform> Engine<P> {
         // Frames of another scene must not show as this one's.
         if *staged != scene {
             output.preview.clear();
+            output.preview_rgb.clear();
         }
         *staged = scene.clone();
         drop(staged);
@@ -2356,6 +2360,7 @@ impl<P: Platform> Engine<P> {
                         settings.scene.as_deref().unwrap(),
                         fps,
                         (Some(width), Some(height)),
+                        false,
                     ),
                     (Target::Preview, None) => slot_of(&inner, "preview", fps),
                     (Target::Source, None) => {
@@ -3714,6 +3719,7 @@ fn publish<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
             let mut staged = output.preview_scene.lock();
             if *staged != preview {
                 output.preview.clear();
+                output.preview_rgb.clear();
                 *staged = preview;
             }
         }
@@ -4046,6 +4052,7 @@ fn ensure_extra_compositor<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State
         output.program.clear();
         output.program_rgb.clear();
         output.preview.clear();
+        output.preview_rgb.clear();
         output
             .program_fps
             .store(0.0f64.to_bits(), Ordering::Relaxed);
@@ -4146,18 +4153,19 @@ fn stream_source<P: Platform>(
     if inner.stopping.load(Ordering::SeqCst) {
         return Err("the live engine stopped".into());
     }
-    let mut slot = slot_of_sized(inner, target, fps, max_size)?;
+    let mut slot = slot_of_sized_for(inner, target, fps, max_size, rgb)?;
     let canvas = target_canvas(inner, target);
     // A paused projector may need one safe frame. Reuse the recording
     // picture without asking the compositor for an extra RGB surface.
     if rgb
-        && !(inner.control.cover.is_on() && crate::governor::monitor_fps(fps) == 0)
-        && inner
-            .canvas_target(target)
-            .is_some_and(|(_, preview)| !preview)
+        && let Some((_, is_preview)) = inner.canvas_target(target)
         && let Some(output) = canvas.and_then(|canvas| inner.output(canvas))
     {
-        slot = output.program_rgb.clone();
+        if is_preview {
+            slot = output.preview_rgb.clone();
+        } else if !(inner.control.cover.is_on() && crate::governor::monitor_fps(fps) == 0) {
+            slot = output.program_rgb.clone();
+        }
     }
     let grid = canvas.and_then(|canvas| {
         let state = inner.state.lock();
@@ -4227,11 +4235,21 @@ fn slot_of_sized<P: Platform>(
     fps: u32,
     max_size: (Option<u32>, Option<u32>),
 ) -> Result<Arc<FrameSlot<P::Frame>>, String> {
+    slot_of_sized_for(inner, target, fps, max_size, false)
+}
+
+fn slot_of_sized_for<P: Platform>(
+    inner: &Arc<Inner<P>>,
+    target: &str,
+    fps: u32,
+    max_size: (Option<u32>, Option<u32>),
+    monitor_only: bool,
+) -> Result<Arc<FrameSlot<P::Frame>>, String> {
     if let Some(id) = target.strip_prefix(scene_feeds::PREFIX) {
-        return scene_slot(inner, CanvasId::Main, id, fps, max_size);
+        return scene_slot(inner, CanvasId::Main, id, fps, max_size, monitor_only);
     }
     if let Some((canvas, id)) = CanvasId::from_scene_target(target) {
-        return scene_slot(inner, canvas, id, fps, max_size);
+        return scene_slot(inner, canvas, id, fps, max_size, monitor_only);
     }
     // The program and the preview are drawn while they are asked for.
     inner.want(target, fps);
@@ -4311,6 +4329,7 @@ fn scene_slot<P: Platform>(
     id: &str,
     fps: u32,
     max_size: (Option<u32>, Option<u32>),
+    monitor_only: bool,
 ) -> Result<Arc<FrameSlot<P::Frame>>, String> {
     let prefix = canvas.scene_prefix();
     {
@@ -4340,7 +4359,7 @@ fn scene_slot<P: Platform>(
                 .scene_feeds
         }
     };
-    let (slot, start, added) = watched.want(id, fps, max_size)?;
+    let (slot, start, added) = watched.want(id, fps, max_size, monitor_only)?;
     if added || start {
         let latest = match canvas {
             CanvasId::Main => inner.main.scenes.latest(),
@@ -4651,12 +4670,17 @@ fn run_program<P: Platform>(
                                 rgb.as_ref().unwrap_or(&image).clone(),
                                 tick,
                                 Some(Feed::Program),
+                                reused,
                                 P::retain_frame,
                             );
                         } else {
                             feeds.clear_reuse(Feed::Program);
                         }
-                        if let Some(rgb) = rgb {
+                        if let Some(rgb) = rgb
+                            && (!reused
+                                || !output.program_rgb.has_frame()
+                                || !output.program_rgb.current())
+                        {
                             output.program_rgb.push_program(rgb, tick, cover_times);
                         }
                         output
@@ -4731,10 +4755,11 @@ fn run_program<P: Platform>(
             {
                 compositor.protect_inputs(false);
                 let staged = OnAir { scene, from: None };
-                if let Ok(Some((image, _))) =
+                if let Ok(Some((image, reused))) =
                     compositor.draw(Feed::Preview, Some(&staged), tick, tick + frame / 2, true)
                 {
                     let slot = output.preview.clone();
+                    let slot_rgb = output.preview_rgb.clone();
                     let inner = inner.clone();
                     image.then(move |(rgb, _), _| {
                         let feeds = inner.feeds(canvas);
@@ -4744,8 +4769,12 @@ fn run_program<P: Platform>(
                             rgb.clone(),
                             tick,
                             Some(Feed::Preview),
+                            reused,
                             P::retain_frame,
                         );
+                        if !reused || !slot_rgb.has_frame() {
+                            slot_rgb.push(rgb.clone(), tick);
+                        }
                         slot.push(rgb, tick);
                     });
                 }
@@ -4753,6 +4782,7 @@ fn run_program<P: Platform>(
             Some(_) => {}
             None => {
                 output.preview.clear();
+                output.preview_rgb.clear();
                 let feeds = inner.feeds(canvas);
                 feeds.clear_reuse(Feed::Preview);
                 compositor.forget(Feed::Preview);
@@ -6615,6 +6645,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                                 out.program.clear();
                                 out.program_rgb.clear();
                                 out.preview.clear();
+                                out.preview_rgb.clear();
                             }
                             let state = old.state.read();
                             for video in state.sources.values().filter_map(|s| s.video.as_ref()) {
@@ -9156,7 +9187,7 @@ encoder = { codec = "hevc", quality = 70 }
 
         // Watching `scene:off_air` (multiview / scene projector) activates `web`.
         let feeds = SceneFeeds::<()>::new(CanvasId::Main, timeline.clone());
-        let (_, start, added) = feeds.want("off_air", 30, (None, None)).unwrap();
+        let (_, start, added) = feeds.want("off_air", 30, (None, None), false).unwrap();
         assert!(start && added);
         feeds.sync_active(Some(&scenes));
         assert!(timeline.is_source_active_at("web", std::time::Instant::now()));

@@ -5,10 +5,16 @@ mod edits;
 mod scenes;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{self, Receiver, Sender},
+};
 use std::time::Duration;
 
-use isocast_protocol::api::{EngineState, Event, Live, Method, Report, RpcError, Status};
+use isocast_protocol::api::{
+    AudioLevel, EngineState, Event, Live, Method, Report, RpcError, Status,
+};
 use isocast_protocol::devices::Devices;
 use isocast_protocol::hotkeys::Hotkeys;
 use isocast_protocol::library::LibraryAction;
@@ -26,12 +32,15 @@ use crate::{
 type Reply = Box<dyn FnOnce(&mut App, Result<Value, CallError>)>;
 type EditDone = Box<dyn FnOnce(&mut App, bool)>;
 
-#[derive(Default)]
 pub struct ClientState {
     requests: Option<Sender<Request>>,
     /// A second connection, never behind a slow call.
     urgent: Option<Sender<Request>>,
     updates: Option<Receiver<Update>>,
+    /// Latest audio levels batch from the watcher thread: bounded to one
+    /// packet and delivered without waking an unseen window.
+    levels: Option<Arc<Mutex<Option<Vec<AudioLevel>>>>>,
+    visible: Arc<AtomicBool>,
     next_id: u64,
     replies: HashMap<u64, Reply>,
     // One per ordinary patch, in application order. Only live steps can
@@ -46,6 +55,28 @@ pub struct ClientState {
     reload_at: Option<f64>,
     last_edit_at: Option<f64>,
     edit_at: Option<f64>,
+}
+
+impl Default for ClientState {
+    fn default() -> Self {
+        Self {
+            requests: None,
+            urgent: None,
+            updates: None,
+            levels: None,
+            visible: Arc::new(AtomicBool::new(true)),
+            next_id: 0,
+            replies: HashMap::new(),
+            completions: VecDeque::new(),
+            library: (None, None),
+            reading_setup: false,
+            status_at: None,
+            clocks_at: None,
+            reload_at: None,
+            last_edit_at: None,
+            edit_at: None,
+        }
+    }
 }
 
 impl ClientState {
@@ -71,15 +102,42 @@ impl ClientState {
     }
 }
 
+pub fn set_visible(s: &App, visible: bool) {
+    s.client.visible.store(visible, Ordering::Relaxed);
+}
+
+fn deliver_update(
+    update: Update,
+    tx: &Sender<Update>,
+    levels: &Mutex<Option<Vec<AudioLevel>>>,
+    visible: &AtomicBool,
+    wake: &rune::Waker,
+) {
+    match update {
+        Update::Event(event) if matches!(event.as_ref(), Event::Levels { .. }) => {
+            if let Event::Levels { levels: next } = *event {
+                *levels.lock().unwrap() = Some(next);
+                if visible.load(Ordering::Relaxed) {
+                    wake();
+                }
+            }
+        }
+        update => {
+            if tx.send(update).is_ok() {
+                wake();
+            }
+        }
+    }
+}
+
 pub fn start(s: &mut App, wake: rune::Waker) {
     let (tx, rx) = mpsc::channel();
+    let levels = Arc::new(Mutex::new(None));
+    let visible = s.client.visible.clone();
     s.session.link = Some(Link::Connecting);
     s.client.updates = Some(rx);
-    let deliver = move |update| {
-        if tx.send(update).is_ok() {
-            wake();
-        }
-    };
+    s.client.levels = Some(levels.clone());
+    let deliver = move |update| deliver_update(update, &tx, &levels, &visible, &wake);
     s.client.urgent = Some(daemon::start_urgent(deliver.clone()));
     s.client.requests = Some(daemon::start(deliver));
 }
@@ -133,10 +191,21 @@ fn next_turn(s: &mut Session) -> Option<f64> {
 
 pub fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
     const WAKE: rune::WakeKey = rune::WakeKey::new(u64::from_be_bytes(*b"isoclnt1"));
+    let visible = tx.window_visible() || s.headless;
+    s.client.visible.store(visible, Ordering::Relaxed);
     // First: what arrives below is as of now.
     let mut changed = run_clocks(s, now);
     while let Some(update) = s.client.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
         changed |= s.update_client(update);
+    }
+    if visible
+        && let Some(levels) = s
+            .client
+            .levels
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap().take())
+    {
+        changed |= s.event(Event::Levels { levels });
     }
 
     if s.client.edit_at.is_some_and(|at| now >= at) {
@@ -155,7 +224,9 @@ pub fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
         s.client.edit_at,
         s.client.reload_at.filter(|_| !s.client.reading_setup),
         s.client.status_at,
-        next_turn(&mut s.session).map(|seconds| now + seconds),
+        visible
+            .then(|| next_turn(&mut s.session).map(|seconds| now + seconds))
+            .flatten(),
     ]
     .into_iter()
     .flatten()
@@ -680,4 +751,73 @@ impl App {
             ));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hidden_window_suppresses_level_wakes_but_keeps_alerts_and_on_air_events() {
+    use std::sync::atomic::AtomicUsize;
+
+    let (tx, rx) = mpsc::channel();
+    let levels = Mutex::new(None);
+    let visible = AtomicBool::new(false);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    let wake: rune::Waker = Arc::new(move || {
+        w.fetch_add(1, Ordering::Relaxed);
+    });
+
+    for db in [-30.0, -18.0, -6.0] {
+        deliver_update(
+            Update::Event(Box::new(Event::Levels {
+                levels: vec![AudioLevel {
+                    source: "mic".into(),
+                    rms_db: db,
+                    peak_db: db,
+                    channels: None,
+                }],
+            })),
+            &tx,
+            &levels,
+            &visible,
+            &wake,
+        );
+    }
+    assert_eq!(
+        wakes.load(Ordering::Relaxed),
+        0,
+        "levels must not wake a hidden window"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "levels must not queue in the event channel"
+    );
+    let latest = levels.lock().unwrap().clone().expect("latest levels kept");
+    assert_eq!(latest[0].rms_db, -6.0);
+
+    deliver_update(
+        Update::Event(Box::new(Event::Warning {
+            message: "Disk nearly full".into(),
+        })),
+        &tx,
+        &levels,
+        &visible,
+        &wake,
+    );
+    assert_eq!(
+        wakes.load(Ordering::Relaxed),
+        1,
+        "warnings must wake while hidden"
+    );
+    assert!(rx.try_recv().is_ok());
+
+    visible.store(true, Ordering::Relaxed);
+    deliver_update(
+        Update::Event(Box::new(Event::Levels { levels: latest })),
+        &tx,
+        &levels,
+        &visible,
+        &wake,
+    );
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
 }

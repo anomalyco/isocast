@@ -97,19 +97,28 @@ pub(crate) struct Stamp {
     pub generation: u64,
 }
 
-/// What recent program frames were drawn from, by tick.
-pub(crate) type Drawn = Mutex<VecDeque<(Time, Stamp)>>;
+/// What recent program frames were drawn from, as contiguous `[first, last]`
+/// tick runs per `Stamp`. A still scene collapses into one run so a late or
+/// resized monitor reading an earlier unchanged tick never loses its revision.
+pub(crate) type Drawn = Mutex<VecDeque<(Time, Time, Stamp)>>;
 
-/// Ticks of [`Drawn`] kept: more than any frame waits to be streamed.
+/// Distinct stamp runs kept: more than any frame waits to be streamed.
 const DRAWN_KEPT: usize = 32;
 
 /// Note that the frame at `tick` was drawn from `stamp`.
 pub(crate) fn drawn(drawn: &Drawn, tick: Time, stamp: Stamp) {
     let mut drawn = drawn.lock();
+    if let Some((_, last, current)) = drawn.back_mut()
+        && *current == stamp
+        && tick >= *last
+    {
+        *last = tick;
+        return;
+    }
     if drawn.len() == DRAWN_KEPT {
         drawn.pop_front();
     }
-    drawn.push_back((tick, stamp));
+    drawn.push_back((tick, tick, stamp));
 }
 
 /// What the frame at `tick` was drawn from, if known.
@@ -118,8 +127,8 @@ pub(crate) fn stamp_at(drawn: &Drawn, tick: Time) -> Option<Stamp> {
     drawn
         .iter()
         .rev()
-        .find(|(at, _)| *at == tick)
-        .map(|(_, stamp)| *stamp)
+        .find(|(first, last, _)| tick >= *first && tick <= *last)
+        .map(|(_, _, stamp)| *stamp)
 }
 
 pub(crate) struct Shared {
