@@ -412,7 +412,7 @@ impl History {
         if let Some(restore) = params.restore {
             snapshot.version.restored_from = Some(restore.from);
             snapshot.undo = restore.undo;
-            snapshot.version.summary = restore.kept_muted;
+            snapshot.version.summary = restore.kept;
         }
         self.record(snapshot, notes)
     }
@@ -439,7 +439,7 @@ pub(super) struct Restore {
     from: String,
     undo: bool,
     pub dry_run: bool,
-    pub kept_muted: Vec<String>,
+    pub kept: Vec<String>,
 }
 
 impl Restore {
@@ -459,8 +459,15 @@ impl Restore {
             {
                 source.audio.muted = true;
                 let name = old.name.as_deref().unwrap_or(&old.id);
-                self.kept_muted.push(format!("{name} stays muted"));
+                self.kept.push(format!("{name} stays muted"));
             }
+        }
+    }
+
+    /// The same for apps hidden in display sources.
+    pub(super) fn keep_hidden(&mut self, state: &State, change: &mut Change) {
+        if let Change::Setup(target) = change {
+            self.kept.extend(crate::hidden_apps::keep(state, target));
         }
     }
 }
@@ -624,6 +631,7 @@ impl Daemon {
         } else {
             format!("Restore {from}")
         };
+        let _restoring = crate::hidden_apps::Restoring::enter();
         let result = self.apply_inner(
             ApplyParams {
                 revision,
@@ -636,7 +644,7 @@ impl Daemon {
                 from,
                 undo,
                 dry_run,
-                kept_muted: Vec::new(),
+                kept: Vec::new(),
             }),
         );
         // An ordinary edit can win between reading the version and taking
@@ -675,6 +683,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isocast_protocol::SourceKind;
     use isocast_protocol::caller::Caller;
 
     #[test]
@@ -746,6 +755,281 @@ mod tests {
         );
         daemon.history.stop();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Two display sources that hide these apps.
+    fn screens(desk: &[&str], side: &[&str]) -> Setup {
+        let apps = |ids: &[&str]| -> Vec<serde_json::Value> {
+            let app = |id: &&str| serde_json::json!({ "id": id, "name": id.replace("com.", "") });
+            ids.iter().map(app).collect()
+        };
+        let mut setup = serde_json::to_value(Setup::quick(&["tone".into()]).unwrap()).unwrap();
+        let sources = setup["sources"].as_array_mut().unwrap();
+        for (id, ids) in [("desk", desk), ("side", side)] {
+            sources.push(serde_json::json!({
+                "id": id, "kind": "display", "display": id, "hidden_apps": apps(ids),
+            }));
+        }
+        setup["recording"]["folder"] = "/tmp/isocast-hidden-apps-test".into();
+        serde_json::from_value(setup).unwrap()
+    }
+
+    fn hides(setup: &Setup, id: &str) -> Vec<String> {
+        match &setup.source(id).unwrap().kind {
+            SourceKind::Display(d) => d.hidden_apps.iter().map(|app| app.id.clone()).collect(),
+            _ => panic!("{id} is no display"),
+        }
+    }
+
+    #[test]
+    fn a_hidden_app_is_kept_refused_or_carried_along() {
+        use crate::hidden_apps::{
+            carry_hidden, check_unsupported, keep_hidden, revealed, uncovered,
+        };
+        let now = screens(&["com.chat", "com.mail"], &[]);
+
+        // An older version that hid less, and one more.
+        let mut older = screens(&["com.Mail", "com.notes"], &["com.notes"]);
+        let kept = keep_hidden(Some(&now), &mut older);
+        assert_eq!(kept, ["chat stays hidden in desk"]);
+        assert_eq!(hides(&older, "desk"), ["com.Mail", "com.notes", "com.chat"]);
+        assert_eq!(hides(&older, "side"), ["com.notes"]);
+        assert!(keep_hidden(None, &mut screens(&[], &[])).is_empty());
+
+        // A source of the app itself, by any of its names; the list's own
+        // name for it may be anything.
+        let with = |id: &str, kind: &str, app: &str| {
+            let mut setup = now.clone();
+            setup.sources.retain(|source| source.id != id);
+            let source = serde_json::json!({ "id": id, "kind": kind, "app": app });
+            setup.sources.push(serde_json::from_value(source).unwrap());
+            setup
+        };
+        let hidden = || match &now.source("desk").unwrap().kind {
+            SourceKind::Display(desk) => desk.hidden_apps.clone(),
+            _ => panic!(),
+        };
+        let really = |app: &isocast_protocol::HiddenApp| {
+            Some(isocast_protocol::HiddenApp {
+                id: app.id.clone(),
+                name: if app.is("com.chat") { "Talk" } else { "" }.into(),
+            })
+        };
+        for (id, kind, app, refused) in [
+            ("new", "window", "Chat", true),
+            ("new", "window", "tal", true),
+            ("new", "application", "COM.chat", true),
+            ("new", "application", "com.chat.popup", true),
+            ("desk", "window", "com.mail", true),
+            ("new", "window", "com.chatter", false),
+            ("new", "application", "Notes", false),
+            ("new", "application_audio", "chat", false),
+        ] {
+            let issues = revealed(hidden(), really, &now, &with(id, kind, app));
+            assert_eq!(issues.len(), usize::from(refused), "{kind} of {app}");
+            assert!(issues.iter().all(|issue| {
+                issue.path == format!("sources.{id}.app") && issue.message.contains("unhide_app")
+            }));
+        }
+        // One that is there already can be edited, but not into another.
+        let there = with("new", "window", "chat");
+        for (app, refused) in [("com.chat", false), ("mail", true)] {
+            let issues = revealed(hidden(), really, &there, &with("new", "window", app));
+            assert_eq!(issues.len(), usize::from(refused), "chat to {app}");
+        }
+
+        // Adding is fine, taking one off isn't.
+        assert!(
+            uncovered(
+                &now,
+                &screens(&["com.chat", "com.mail", "com.x"], &["com.x"])
+            )
+            .is_empty()
+        );
+        let issues = uncovered(&now, &screens(&[], &[]));
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].path, "sources.desk.hidden_apps");
+        assert!(issues[0].message.starts_with("chat and mail stays hidden"));
+
+        // A source that is new, or was something else, starts with them.
+        let mut before = now.clone();
+        before.sources.retain(|source| source.id != "side");
+        let mut after = now.clone();
+        let mut notes = Vec::new();
+        let SourceKind::Display(desk) = &now.source("desk").unwrap().kind else {
+            panic!();
+        };
+        assert!(carry_hidden(
+            &desk.hidden_apps,
+            &before,
+            &mut after,
+            &mut notes
+        ));
+        assert_eq!(hides(&after, "side"), ["com.chat", "com.mail"]);
+        assert_eq!(notes, ["chat and mail is hidden in side too"]);
+        assert!(!carry_hidden(
+            &desk.hidden_apps,
+            &after.clone(),
+            &mut after,
+            &mut notes
+        ));
+
+        // Where nothing can be hidden: an edit is refused, a setup made on a
+        // Mac opens with a note, and what it had stays as it was.
+        let none = screens(&[], &[]);
+        for (old, edited, problem, note) in [
+            (Some(&none), true, 1, 0),
+            (Some(&none), false, 0, 1),
+            (None, false, 0, 1),
+            (Some(&now), true, 0, 0),
+        ] {
+            let (mut problems, mut notes) = (Vec::new(), Vec::new());
+            check_unsupported(old, &now, edited, &mut problems, &mut notes);
+            assert_eq!((problems.len(), notes.len()), (problem, note));
+        }
+    }
+
+    /// Through the real methods, while a stream starts.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_person_shows_a_hidden_app_again_on_air() {
+        use isocast_protocol::api::{HideAppParams, UnhideAppParams};
+        let root =
+            std::env::temp_dir().join(format!("isocast-hidden-{}", callers::session_token(0)));
+        let daemon = Arc::new(Daemon::default());
+        {
+            let mut state = daemon.state.lock();
+            state.file = crate::store::Store::new(root.join("setup.toml"));
+            state.setup = Some(screens(&[], &[]));
+        }
+        daemon.start_history();
+        let live = || daemon.state.read().setup.clone().unwrap();
+        let apply = |patch: serde_json::Value| {
+            let revision = daemon.state.read().revision;
+            daemon.apply(ApplyParams {
+                message: None,
+                by: None,
+                revision,
+                change: Change::Patch(patch),
+                live: false,
+            })
+        };
+        let hide = |app: &str, source: Option<&str>| {
+            daemon.hide_app(HideAppParams {
+                app: app.into(),
+                source: source.map(Into::into),
+            })
+        };
+        let unhide = |app: &str| {
+            daemon.unhide_app(UnhideAppParams {
+                app: app.into(),
+                source: None,
+            })
+        };
+        daemon.state.lock().streams_starting = 1;
+        let hidden = hide("com.example.chat", None).unwrap();
+        assert_eq!(hidden.sources.len(), 2);
+        assert_eq!(hides(&live(), "side"), ["com.example.chat"]);
+        hide("com.example.chat", Some("desk")).unwrap();
+        assert_eq!(hides(&live(), "desk").len(), 1, "twice is once");
+        let wrong = hide("com.example.chat", Some("tone")).unwrap_err();
+        assert!(wrong.message.contains("desk, side"), "{}", wrong.message);
+
+        // Any way around: a patch, a new list, an undo, and leaving the
+        // source out and putting it back.
+        for patch in [
+            serde_json::json!({ "sources": [{ "id": "desk", "hidden_apps": [] }] }),
+            serde_json::json!({ "sources": [{ "id": "desk", "hidden_apps": null }] }),
+            serde_json::json!({ "sources": [{ "id": "desk", "hidden_apps":
+                [{ "id": "com.example.chat", "remove": true }] }] }),
+        ] {
+            let refused = apply(patch).unwrap_err();
+            assert!(
+                refused.message.contains("unhide_app"),
+                "{}",
+                refused.message
+            );
+        }
+        let undone = daemon.history_undo(Default::default()).unwrap();
+        assert_eq!(
+            undone.notes,
+            [
+                "com.example.chat stays hidden in desk",
+                "com.example.chat stays hidden in side"
+            ]
+        );
+        assert_eq!(hides(&live(), "desk"), ["com.example.chat"]);
+        // The app's own undo is a whole setup.
+        let before = daemon.state.read().revision;
+        let kept = daemon.apply(ApplyParams {
+            message: None,
+            by: None,
+            revision: before,
+            change: Change::Setup(Box::new(screens(&["com.x"], &[]))),
+            live: false,
+        });
+        assert_eq!(kept.unwrap().notes.len(), 2);
+        assert_eq!(hides(&live(), "desk"), ["com.x", "com.example.chat"]);
+        unhide("com.x").unwrap();
+
+        // A window of it is another way to show it. A person may add one,
+        // and what is there stays editable and comes back with an undo.
+        let window = |id: &str| {
+            serde_json::json!({ "sources": [
+                { "id": id, "kind": "window", "app": "com.example.chat" },
+            ] })
+        };
+        for by in [None, Some("mcp:desk"), Some("mcp")] {
+            let _by = callers::enter_request_by(by.map(Into::into));
+            for id in ["chat", "side"] {
+                let refused = apply(window(id)).unwrap_err();
+                assert!(
+                    refused.message.contains("Show the app first"),
+                    "{}",
+                    refused.message
+                );
+            }
+        }
+        {
+            let _by = callers::enter_request_by(Some("app".into()));
+            apply(window("chat")).unwrap();
+        }
+        let _agent = callers::enter_request_by(Some("mcp:desk".into()));
+        let title = serde_json::json!({ "sources": [{ "id": "chat", "title": "Inbox" }] });
+        apply(title).unwrap();
+        apply(serde_json::json!({ "sources": [{ "id": "chat", "remove": true }] })).unwrap();
+        daemon.history_undo(Default::default()).unwrap();
+        assert!(live().source("chat").is_some(), "undo brings it back");
+        apply(serde_json::json!({ "sources": [{ "id": "chat", "remove": true }] })).unwrap();
+        apply(serde_json::json!({ "sources": [
+            { "id": "desk", "remove": true }, { "id": "side", "remove": true },
+        ] }))
+        .unwrap();
+        apply(serde_json::json!({ "sources": [{ "id": "desk", "kind": "display" }] })).unwrap();
+        assert_eq!(hides(&live(), "desk"), ["com.example.chat"]);
+
+        assert!(
+            unhide("Mail")
+                .unwrap_err()
+                .message
+                .contains("com.example.chat")
+        );
+        unhide("COM.example.chat").unwrap();
+        assert!(hides(&live(), "desk").is_empty());
+        apply(serde_json::json!({ "sources": [{ "id": "side", "kind": "display" }] })).unwrap();
+        assert!(
+            hides(&live(), "side").is_empty(),
+            "nothing is hidden any more"
+        );
+        apply(window("chat")).unwrap();
+
+        // Off air it is an ordinary setting.
+        hide("com.example.chat", None).unwrap();
+        daemon.state.lock().streams_starting = 0;
+        apply(serde_json::json!({ "sources": [{ "id": "desk", "hidden_apps": [] }] })).unwrap();
+        assert!(hides(&live(), "desk").is_empty());
+        daemon.history.stop();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

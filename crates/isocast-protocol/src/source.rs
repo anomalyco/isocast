@@ -42,10 +42,93 @@ pub struct DisplaySource {
     /// Show the mouse pointer.
     #[serde(default = "yes")]
     pub cursor: bool,
+    /// Apps left out of the picture (macOS): you still see them on this
+    /// screen, but preview, program, streams, recordings and this source's
+    /// own file don't. One that isn't running is left out once it opens.
+    /// Its sound isn't changed (`system_audio.exclude` does that).
+    /// Notification banners, the Dock and the menu bar aren't the app's own
+    /// windows, so they still show. Add one at any time; while something
+    /// records or streams, only a person removes one (`unhide_app`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_apps: Vec<HiddenApp>,
 }
+
+/// Apps a display source can leave out at most.
+pub const MAX_HIDDEN_APPS: usize = 64;
 
 impl Kind for DisplaySource {
     const VIDEO: bool = true;
+
+    fn check(&self, path: &str, issues: &mut Issues) {
+        let path = format!("{path}.hidden_apps");
+        if self.hidden_apps.len() > MAX_HIDDEN_APPS {
+            issues.add(&path, format!("at most {MAX_HIDDEN_APPS} apps"));
+        }
+        for (i, app) in self.hidden_apps.iter().enumerate() {
+            if !HiddenApp::is_id(&app.id) {
+                issues.add(
+                    format!("{path}[{i}].id"),
+                    format!(
+                        "{:?} is not a bundle id; give one like com.apple.MobileSMS                          (`isocast devices` lists the running apps')",
+                        app.id
+                    ),
+                );
+            } else if self.hidden_apps[..i].iter().any(|other| other.is(&app.id)) {
+                issues.add(
+                    format!("{path}[{i}].id"),
+                    format!("{:?} is in the list already", app.id),
+                );
+            }
+        }
+    }
+}
+
+/// An app a display source leaves out of its picture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HiddenApp {
+    /// Its bundle id, like `com.apple.MobileSMS`. Apps whose id goes on
+    /// from it (`com.google.Chrome.app.…`, a web app) are left out too.
+    pub id: String,
+    /// Its name, for people; the id decides what is left out.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+impl HiddenApp {
+    /// Its name, or its id without one.
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() {
+            &self.id
+        } else {
+            &self.name
+        }
+    }
+
+    /// Bundle ids are the same whatever their case.
+    pub fn is(&self, id: &str) -> bool {
+        self.id.eq_ignore_ascii_case(id)
+    }
+
+    /// Whether `id` can be a bundle id.
+    pub fn is_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 255
+            && !id.starts_with('.')
+            && !id.ends_with('.')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    }
+}
+
+/// The labels of `apps`, for a sentence: "Messages, Slack and Mail".
+pub fn app_names<'a>(apps: impl IntoIterator<Item = &'a HiddenApp>) -> String {
+    let names: Vec<&str> = apps.into_iter().map(HiddenApp::label).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
 }
 
 /// One window (OBS's macOS Screen Capture, window mode), matched by its

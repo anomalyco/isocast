@@ -22,6 +22,10 @@ pub struct Devices {
     /// playing now come first. Empty before macOS 14.2.
     #[serde(default)]
     pub audio_apps: Vec<AudioApp>,
+    /// Running apps a `display` source can leave out of its picture
+    /// (`hidden_apps`), by name. Empty where it can't (Windows and Linux).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<crate::HiddenApp>,
     pub permissions: Permissions,
     /// Why parts of the list may be missing, and how to fix it.
     pub notes: Vec<String>,

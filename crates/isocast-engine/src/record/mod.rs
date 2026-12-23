@@ -109,6 +109,9 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 /// How overdue a frame must be before live status counts it as dropped
 /// even though no newer frame has arrived.
 const STALL_AFTER: Duration = Duration::from_secs(1);
+/// Give a busy ISO time to recover in the same file. Explicit errors
+/// and the deadlines for Split, Pause and Stop do not use this grace.
+const ISO_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often free space is checked while recording.
 const SPACE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// A recording stops cleanly when free space falls below
@@ -117,7 +120,7 @@ const SPACE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// so that a reserve of 0 still leaves room to finish every file.
 const MIN_FREE_SECONDS: f64 = 10.0;
 const MIN_FREE_BYTES: f64 = 64e6;
-/// Packets a file writer may fall behind before its sources drop for it.
+/// Picture slots per file writer, separate from queued sound.
 const QUEUE_DEPTH: usize = 64;
 /// Audio chunks the program mixer may hold before its sources drop for it.
 const MIX_QUEUE_DEPTH: usize = 512;
@@ -1166,6 +1169,9 @@ struct FilePlan {
     /// A terminal error ends only this take's file. It also answers any
     /// pending or later pause commit for that file.
     stopped: std::sync::OnceLock<String>,
+    /// A stall ends this movie, but its worker can retry at the next cut.
+    /// Published before `stopped` so even an ISO-only session stays live.
+    stalled: AtomicBool,
     /// A finalized movie can be playable even when its source failed. Keep
     /// its actual duration and tail repeats instead of inferring them later.
     failed_report: Mutex<Option<FileReport>>,
@@ -1351,6 +1357,18 @@ impl Take {
         }
     }
 
+    /// The initial manifest wants every file's start. A handover can also
+    /// release once the previous ISO file has closed, even if its next
+    /// picture is still missing.
+    fn files_ready(&self, previous: Option<&Self>) -> bool {
+        self.plans.iter().enumerate().all(|(i, plan)| {
+            plan.start.load(Ordering::SeqCst) != i64::MIN
+                || plan.stopped.get().is_some()
+                || self.results[i].is_some()
+                || (!is_program(plan) && previous.is_some_and(|t| t.results[i].is_some()))
+        })
+    }
+
     fn freeze_captures(&mut self, end: &BTreeMap<String, u64>) {
         if !self.captured.is_empty() {
             return;
@@ -1506,6 +1524,7 @@ fn plan_take(setup: &Setup, formats: &Formats, folder: &Path, number: u32) -> Re
                     commit_at: AtomicI64::new(i64::MIN),
                     commit_done: AtomicU64::new(0),
                     stopped: Default::default(),
+                    stalled: AtomicBool::new(false),
                     failed_report: Mutex::new(None),
                     encoder: Mutex::new(None),
                     audio: audio.clone(),
@@ -1811,7 +1830,7 @@ fn live_status(
                     },
                     output_active: match plan.output_active.load(Ordering::Acquire) {
                         0 => Some(false),
-                        1 => Some(true),
+                        1 => Some(plan.stopped.get().is_none()),
                         _ => None,
                     },
                     frames,
@@ -2151,6 +2170,13 @@ fn take_manifest<P: Platform>(
                 .collect(),
         },
     };
+    if !finished {
+        for message in plans.iter().filter_map(|p| p.stopped.get()) {
+            if !manifest.errors.contains(message) {
+                manifest.errors.push(message.clone());
+            }
+        }
+    }
     if finished && manifest.files.iter().any(|f| f.part.is_some()) {
         manifest.duration_seconds = manifest
             .files

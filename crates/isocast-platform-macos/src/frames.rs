@@ -529,6 +529,39 @@ impl FramePool {
         Ok(Some(target))
     }
 
+    /// A black frame, like those copied into this pool. `None` if every frame
+    /// is in use.
+    pub(crate) fn black(&mut self) -> Result<Option<PixelBuffer>> {
+        use isocast_engine::FramePool as _;
+        // Video-range luma and neutral chroma. 10-bit samples are the high
+        // bits of 16.
+        let planes: [[u8; 2]; 2] = match self.budget.format {
+            f if f == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange => [[16; 2], [128; 2]],
+            f if f == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange => {
+                [64u16 << 6, 512 << 6].map(u16::to_ne_bytes)
+            }
+            format => bail!("no black for pixel format {format:#x}"),
+        };
+        let Some(frame) = self.take()? else {
+            return Ok(None);
+        };
+        let lock = Locked::new(&frame.0, CVPixelBufferLockFlags(0))?;
+        for (plane, value) in planes.into_iter().enumerate() {
+            let base = CVPixelBufferGetBaseAddressOfPlane(&frame.0, plane).cast::<u8>();
+            let len = CVPixelBufferGetBytesPerRowOfPlane(&frame.0, plane)
+                * CVPixelBufferGetHeightOfPlane(&frame.0, plane);
+            if base.is_null() {
+                bail!("a frame has no plane {plane}");
+            }
+            // SAFETY: the locked plane holds `bytes per row × height` bytes.
+            let bytes = unsafe { slice::from_raw_parts_mut(base, len) };
+            bytes.as_chunks_mut::<2>().0.fill(value);
+        }
+        drop(lock);
+        frame.0.remove_all_attachments();
+        Ok(Some(frame))
+    }
+
     /// BGRA frames.
     pub fn new(width: u32, height: u32) -> Result<Self> {
         Self::with_format(width, height, kCVPixelFormatType_32BGRA)
@@ -704,6 +737,35 @@ impl isocast_engine::FramePool for FramePool {
 mod tests {
     use super::*;
     use isocast_engine::FramePool as _;
+
+    #[test]
+    fn black_is_black_at_either_depth() {
+        for (format, samples) in [
+            (
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                [[16, 16], [128, 128]],
+            ),
+            (
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                [[0, 0x10], [0, 0x80]],
+            ),
+        ] {
+            let mut pool = FramePool::with_format(16, 16, format).unwrap();
+            let frame = pool.black().unwrap().unwrap();
+            assert_eq!(CVPixelBufferGetPixelFormatType(&frame.0), format);
+            let _lock = Locked::new(&frame.0, CVPixelBufferLockFlags::ReadOnly).unwrap();
+            for (plane, sample) in samples.into_iter().enumerate() {
+                let base = CVPixelBufferGetBaseAddressOfPlane(&frame.0, plane).cast::<u8>();
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(&frame.0, plane);
+                for row in [0, 16 / (plane + 1) - 1] {
+                    // SAFETY: the first 16 bytes of a row of the locked plane.
+                    let row = unsafe { slice::from_raw_parts(base.add(row * stride), 16) };
+                    assert!(row.chunks(2).all(|pair| pair == sample), "{plane}: {row:?}");
+                }
+            }
+        }
+        assert!(FramePool::new(16, 16).unwrap().black().is_err());
+    }
 
     #[test]
     fn ordinary_clones_do_not_wait_for_the_ledger() {

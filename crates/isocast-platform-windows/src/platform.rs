@@ -1161,6 +1161,7 @@ impl Platform for WindowsPlatform {
                 ScreenTarget::Display {
                     display: &display.display,
                     source: id,
+                    hidden: &[],
                 },
                 canvas.fps,
             )

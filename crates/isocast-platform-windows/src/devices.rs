@@ -250,6 +250,7 @@ pub(crate) fn devices() -> Result<Devices> {
         microphones,
         audio_outputs,
         audio_apps,
+        apps: Vec::new(),
         permissions: crate::permissions::states(),
         notes,
     })

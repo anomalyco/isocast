@@ -761,6 +761,13 @@ impl<P: Platform> Opened<P> {
         }
     }
 
+    /// See [`Platform::hide_apps`].
+    pub(crate) fn hide_apps(&self, platform: &P, apps: &[isocast_protocol::HiddenApp]) {
+        if let Running::Capture { _capture, .. } = &self._running {
+            platform.hide_apps(_capture, apps);
+        }
+    }
+
     /// The browser can be installed and retrying before Twitch has ever
     /// confirmed the channel. Keep that page alive while the source opens.
     pub(crate) fn waiting_for_chat(&self) -> bool {
@@ -812,6 +819,7 @@ impl<P: Platform> Opened<P> {
                         )
                     })
                 }),
+            Running::Capture { _capture, .. } => platform.capture_note(_capture),
             Running::Generator { _generator } => _generator.warning.lock().clone(),
             _ => None,
         }
@@ -1198,17 +1206,29 @@ fn open_native<P: Platform>(
         bail!("no source {id:?}; sources: {}", ids.join(", "));
     };
     match &source.kind {
-        SourceKind::Display(display) => screen(
-            platform,
-            setup,
-            source,
-            timeline,
-            ScreenTarget::Display {
-                display: &display.display,
-                source: id,
-            },
-            display.cursor,
-        ),
+        SourceKind::Display(display) => {
+            let mut opened = screen(
+                platform,
+                setup,
+                source,
+                timeline,
+                ScreenTarget::Display {
+                    display: &display.display,
+                    source: id,
+                    hidden: &display.hidden_apps,
+                },
+                display.cursor,
+            )?;
+            // A setup from a Mac still opens here, but never quietly.
+            if !display.hidden_apps.is_empty() && !platform.hides_apps() {
+                opened.warning = Some(format!(
+                    "{} would show here: {}",
+                    isocast_protocol::app_names(&display.hidden_apps),
+                    crate::HIDING_NEEDS_A_MAC
+                ));
+            }
+            Ok(opened)
+        }
         SourceKind::Window(window) => screen(
             platform,
             setup,
@@ -2716,17 +2736,19 @@ fn media<P: Platform>(
                             }
                             let samples = resample(&samples, 2, speed);
                             let pts = base + at.div_f64(speed);
-                            let frames = (samples.len() / 2) as u64;
-                            // Deliver each chunk once all of it has "happened".
-                            if !sleep_until(
-                                &platform,
-                                &mut clock,
-                                pts.add_ticks(frames, SAMPLE_RATE),
-                                stop,
-                            ) {
-                                return Ok(false);
+                            // A decoder buffer can span most of the mixer's 200 ms
+                            // delay, or exceed it at slow speeds. Release the played
+                            // samples every 10 ms, including the final partial block.
+                            for (i, chunk) in samples.chunks(2 * AUDIO_CHUNK as usize).enumerate() {
+                                let first = i as u64 * AUDIO_CHUNK;
+                                let end = first + (chunk.len() / 2) as u64;
+                                let until = pts.add_ticks(end, SAMPLE_RATE);
+                                if !sleep_until(&platform, &mut clock, until, stop) || !on() {
+                                    return Ok(false);
+                                }
+                                let at = pts.add_ticks(first, SAMPLE_RATE);
+                                let _ = tx.try_send((chunk.into(), at));
                             }
-                            let _ = tx.try_send((samples.into(), pts));
                         }
                         Ok(true)
                     },

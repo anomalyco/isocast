@@ -943,7 +943,9 @@ fn closed_reason(target: &ScreenTarget<'_>) -> String {
             "the window shared for source {source:?} was closed, or its sharing was stopped; \
              choose a window with `isocast screen pick {source}` (method `screen_pick`)"
         ),
-        ScreenTarget::Display { display, source } => format!(
+        ScreenTarget::Display {
+            display, source, ..
+        } => format!(
             "sharing display {display:?} was stopped; choose a screen with `isocast screen pick {source}` (method `screen_pick`)"
         ),
         _ => "screen sharing was stopped".into(),
@@ -983,6 +985,7 @@ mod tests {
         ScreenTarget::Display {
             display: id,
             source: "slides",
+            hidden: &[],
         }
     }
 

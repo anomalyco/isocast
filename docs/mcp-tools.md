@@ -7,7 +7,7 @@ By default it offers seven tools that cover everything; see
 [Let an AI agent run Isocast](agents.md). With `isocast mcp --tools all`,
 each method of the API the app and the CLI use is its own tool:
 
-119 tools. Arguments marked required must be given; ids, not names,
+121 tools. Arguments marked required must be given; ids, not names,
 address sources, scenes and clips. Errors name the field and list the
 valid options.
 
@@ -331,6 +331,15 @@ Whether Isocast is idle or recording, with live frame and drop counters, the fil
 ## gpu_adapter
 
 Select/return the daemon's graphics adapter without starting capture: Windows DX12 LUID [low, high], or null on other platforms. Shared-preview clients must use this adapter.
+
+## hide_app
+
+Leave an app out of display sources (macOS), like Messages, Slack or a password manager: the person still sees it on their screen, but preview, program, streams, recordings and the source's own file don't. app is its bundle id (get_devices lists running apps'), name or .app path; it needn't be running. source is a display source's id, every one without it. Safe at any time, also on air: nothing restarts, and the source holds its last picture (its warning says so) until the app is gone from it. Notification banners, the Dock and the menu bar still show, and so does a secret in an app that isn't hidden: for that, cover. Windows and Linux refuse it.
+
+| Argument | Type | Description |
+|---|---|---|
+| `app` (required) | string | Its bundle id (`com.apple.MobileSMS`), its name, or the path of its `.app`. |
+| `source` | string (optional) | The display source's id; every display source if left out. |
 
 ## history_checkpoint
 
@@ -964,6 +973,15 @@ Benchmark the hardware encoders on a setup's video files (the live setup if none
 |---|---|---|
 | `folder` | string (optional) | Check this folder instead of the setup's recording.folder. |
 | `setup` | object (optional) | The setup to check; the live setup if absent (the shape get_setup returns; get_setup_schema has its JSON Schema). |
+
+## unhide_app
+
+Show a hidden app in display sources again (app: its bundle id or name; source: a display source's id, every one that hides it without). Ask the person first: they hid it so viewers wouldn't see it. The only way while recording, streaming or on the virtual camera, when apply_change refuses it and undo keeps the app hidden.
+
+| Argument | Type | Description |
+|---|---|---|
+| `app` (required) | string | Its bundle id or name, as the source lists it. |
+| `source` | string (optional) | The display source's id; every display source that lists it if left out. |
 
 ## virtual_camera_install
 

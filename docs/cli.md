@@ -139,6 +139,10 @@ the API and in MCP ([mcp-tools.md](mcp-tools.md)).
   - [`isocast cover on`](#isocast-cover-on)
   - [`isocast cover off`](#isocast-cover-off)
   - [`isocast cover status`](#isocast-cover-status)
+- [`isocast app`](#isocast-app)
+  - [`isocast app hide`](#isocast-app-hide)
+  - [`isocast app show`](#isocast-app-show)
+  - [`isocast app list`](#isocast-app-list)
 - [`isocast replay`](#isocast-replay)
   - [`isocast replay start`](#isocast-replay-start)
   - [`isocast replay stop`](#isocast-replay-stop)
@@ -241,6 +245,7 @@ Commands:
   canvas       Canvases besides the main one (#84): the vertical canvas and `[[canvases]]`, each with its own size, frame rate, scene (or the main one's), recording and stream destinations
   screen       Choose screens and windows in the desktop's sharing dialog, where they can't be listed (Linux)
   cover        Hide everything viewers see at once and mute the microphones, and put it all back: a panic button for every stream, recording and canvas
+  app          Leave chosen apps out of a display source, like Messages or a password manager (macOS)
   replay       The replay buffer: keep the last seconds of the program in memory, and save them to a file on demand
   websocket    The obs-websocket v5 server, so OBS tools (Stream Deck, Touch Portal, Streamer.bot, scripts) drive Isocast. Off until enabled
   roots        The folders other computers can use (remote control and obs-websocket clients): see and, on this machine, choose them
@@ -2584,6 +2589,71 @@ Options:
 Whether it is covered, since when and why, and what viewers see
 
 Usage: isocast cover status [OPTIONS]
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --json             Print JSON
+  -h, --help             Print help
+```
+
+## isocast app
+
+```text
+Leave chosen apps out of a display source, like Messages or a password manager (macOS)
+
+Usage: isocast app [OPTIONS] <COMMAND>
+
+Commands:
+  hide  Leave an app out of a display source: you still see it, but preview, program, streams and recordings don't. Works while recording or streaming, and for an app that isn't open yet (macOS)
+  show  Show a hidden app in a display source again
+  list  What each display source leaves out
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+  -h, --help             Print help
+```
+
+## isocast app hide
+
+```text
+Leave an app out of a display source: you still see it, but preview, program, streams and recordings don't. Works while recording or streaming, and for an app that isn't open yet (macOS)
+
+Usage: isocast app hide [OPTIONS] <APP>
+
+Arguments:
+  <APP>  Its name, bundle id (com.apple.MobileSMS) or the path of its .app
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --source <SOURCE>  Only in this display source; in every one without it
+      --json             Print JSON
+  -h, --help             Print help
+```
+
+## isocast app show
+
+```text
+Show a hidden app in a display source again
+
+Usage: isocast app show [OPTIONS] <APP>
+
+Arguments:
+  <APP>  Its name or bundle id, as `isocast app list` prints it
+
+Options:
+      --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
+      --source <SOURCE>  Only in this display source; in every one without it
+      --json             Print JSON
+  -h, --help             Print help
+```
+
+## isocast app list
+
+```text
+What each display source leaves out
+
+Usage: isocast app list [OPTIONS]
 
 Options:
       --engine <ENGINE>  Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE

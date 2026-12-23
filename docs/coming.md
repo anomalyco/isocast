@@ -27,7 +27,8 @@ be on the API, the CLI and MCP, as well as in the app.
   [plugins](plugins.md).
 - Later: SRT and WHIP streaming, NDI, Syphon, Audio Unit plugins.
 
-In 0.0.14: Search, searchable Settings, a window at the display's full rate and
+In 0.0.15: hiding apps from a screen, and recordings that carry on when one
+source's file stops. In 0.0.14: Search, searchable Settings, a window at the display's full rate and
 the scene design guide. In 0.0.13: Cover, cues, live sound alerts and past shows with chapters. In
 0.0.12: tools that let AI agents run a show, setup history with undo,
 the stream starter, Twitch chat and VOD audio. In 0.0.11: the new desktop,

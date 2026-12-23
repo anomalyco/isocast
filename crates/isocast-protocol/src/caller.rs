@@ -222,6 +222,8 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         | Method::CanvasAdd(_)
         | Method::CanvasSet(_)
         | Method::CanvasRemove { .. }
+        | Method::HideApp(_)
+        | Method::UnhideApp(_)
         | Method::Library
         | Method::LibraryGet(_)
         | Method::LibraryCreate(_)

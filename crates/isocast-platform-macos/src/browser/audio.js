@@ -44,7 +44,7 @@
   // requests a different rate, the wire clock is CHUNK_FRAMES / 48000 Hz;
   // endUs is Date.now() wall time in microseconds when the chunk flushed.
   function chunker(rate, send) {
-    let chunk = new Float32Array(CHUNK_SAMPLES), used = 0, resumed = false;
+    let chunk = new Float32Array(CHUNK_SAMPLES), used = 0, resumed = false, sent = false;
     let previousL, previousR, phase = 0;
     function flush(endMs = Date.now()) {
       if (used === 0) return;
@@ -53,6 +53,7 @@
       chunk = new Float32Array(CHUNK_SAMPLES);
       used = 0;
       resumed = false;
+      sent = true;
       send(out, Math.max(0, Math.round(endMs * 1000)), wasResumed);
     }
     function append(l, r, endMs) {
@@ -82,6 +83,12 @@
       }
     };
     write.flush = flush;
+    write.beforeGap = endMs => {
+      // WebKit can render one silent quantum, then wait ~40 ms for its
+      // device. Keep those zeros in the first buffer: flushing them alone
+      // would anchor the entire run to the early warmup timestamp.
+      if (sent || chunk.subarray(0, used).some(sample => sample !== 0)) flush(endMs);
+    };
     write.resumeNext = () => { resumed = true; };
     return write;
   }
@@ -118,12 +125,13 @@
         if (!this.active) return false;
         const now = Date.now();
         if (this.lastMs !== undefined && now - this.lastMs >= 30) {
-          this.write.flush(this.lastMs);
           if (this.pauseArmed) {
+            this.write.flush(this.lastMs);
             this.write.resumeNext();
             this.pauseArmed = false;
             this.gapEndMs = undefined;
           } else {
+            this.write.beforeGap(this.lastMs);
             this.gapEndMs = now;
           }
         }

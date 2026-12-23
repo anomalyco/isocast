@@ -8,7 +8,7 @@ use isocast_protocol::hello::EngineOs;
 use rune::{Color, El, row};
 use serde_json::{Value, json};
 
-use super::{Options, choice, fields::write, line};
+use super::{Options, choice, fields::write, hidden, line};
 use crate::{App, engine, kit};
 
 pub(super) fn uses_devices(kind: &str) -> bool {
@@ -64,6 +64,9 @@ fn linux() -> bool {
 /// If a device isn't enumerated or has no format table, retain the schema's
 /// editable fields. A saved selector should still be fixable while offline.
 pub(super) fn handled(s: &App, key: &str) -> bool {
+    if key == hidden::FIELD {
+        return true;
+    }
     let Some(d) = s.session.devices.as_ref() else {
         return false;
     };
@@ -225,6 +228,9 @@ pub(super) fn append(s: &App, mut body: El) -> El {
     }
     if kind == "system_audio" {
         body = exclude(s, body, d);
+    }
+    if kind == "display" {
+        body = hidden::control(s, body, d);
     }
     body
 }

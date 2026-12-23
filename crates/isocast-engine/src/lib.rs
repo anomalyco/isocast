@@ -54,7 +54,7 @@ use std::sync::Arc;
 
 use isocast_protocol::api::Machine;
 use isocast_protocol::devices::{Devices, PermissionKind, PermissionsReport};
-use isocast_protocol::{Canvas, Container, Encoder, SourceKind};
+use isocast_protocol::{Canvas, Container, Encoder, HiddenApp, SourceKind};
 
 pub use device_match::DeviceIdentity;
 pub use time::{BrowserAudioStamper, BrowserAudioTiming, Time};
@@ -682,6 +682,26 @@ pub trait Platform: Clone + Send + Sync + 'static {
     /// capture time. Platforms without a pull API wait for the next frame.
     fn request_screen_frame(&self, _capture: &Self::Capture) {}
 
+    /// Whether display captures can leave apps out (`hidden_apps`).
+    fn hides_apps(&self) -> bool {
+        false
+    }
+
+    /// Change which apps a running display capture leaves out, without
+    /// restarting it. Returns at once: from then on it delivers no picture
+    /// that may show one of them, and holds its last until it can.
+    fn hide_apps(&self, _capture: &Self::Capture, _apps: &[HiddenApp]) {}
+
+    /// Why a running capture holds its last picture, if it does.
+    fn capture_note(&self, _capture: &Self::Capture) -> Option<String> {
+        None
+    }
+
+    /// The app `query` names, to hide it: a bundle id, a name or a path.
+    fn find_app(&self, _query: &str) -> anyhow::Result<HiddenApp> {
+        anyhow::bail!(HIDING_NEEDS_A_MAC)
+    }
+
     /// A backend may need an estimated timestamp for ISO timing when a
     /// producer omits its own. That estimate cannot establish freshness.
     fn screen_time_confirmed(_frame: &Self::Frame) -> bool {
@@ -1017,11 +1037,26 @@ impl std::fmt::Display for NotChosen {
 
 impl std::error::Error for NotChosen {}
 
+/// Why `hidden_apps` is refused where [`Platform::hides_apps`] is false.
+pub const HIDING_NEEDS_A_MAC: &str = isocast_protocol::platform_text::select_linux(
+    "apps can't be left out of a screen here",
+    "Windows can't leave apps out of a screen it captures, so hidden_apps works on a Mac only; \
+     capture one window instead, or use Cover",
+    "a Linux desktop shares a screen as it looks, so hidden_apps works on a Mac only; capture one \
+     window instead, or use Cover",
+);
+
 /// What a screen capture shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenTarget<'a> {
     /// A display: "main", or a name or id.
-    Display { display: &'a str, source: &'a str },
+    Display {
+        display: &'a str,
+        source: &'a str,
+        /// Apps to leave out, from the first picture on. Only where
+        /// [`Platform::hides_apps`].
+        hidden: &'a [HiddenApp],
+    },
     /// One window of an app, optionally by part of its title.
     Window {
         app: &'a str,

@@ -158,6 +158,7 @@ pub fn devices() -> Result<Devices> {
         microphones: microphones()?,
         audio_outputs,
         audio_apps,
+        apps: crate::hidden::running_apps(),
         permissions,
         notes,
     })
@@ -180,6 +181,7 @@ pub fn overview_devices() -> Result<Devices> {
         microphones: microphones()?,
         audio_outputs,
         audio_apps,
+        apps: Vec::new(),
         permissions,
         notes: Vec::new(),
     })
@@ -196,6 +198,7 @@ pub(crate) fn inventory() -> Result<Devices> {
         audio_outputs: crate::output::audio_outputs()?,
         // Like window titles, which apps run is private.
         audio_apps: Vec::new(),
+        apps: Vec::new(),
         permissions: permissions()?,
         notes: vec!["Window titles deliberately not collected by diagnostics".into()],
     })
@@ -369,6 +372,15 @@ fn windows() -> Result<Vec<Window>> {
 /// What ScreenCaptureKit can capture: on-screen windows and displays.
 /// Needs screen recording permission.
 pub(crate) fn shareable_content() -> Result<Retained<SCShareableContent>> {
+    list_content(true)
+}
+
+/// The same with every window there is, and so with every app that has one.
+pub(crate) fn all_content() -> Result<Retained<SCShareableContent>> {
+    list_content(false)
+}
+
+fn list_content(on_screen: bool) -> Result<Retained<SCShareableContent>> {
     /// The content object is immutable, so it can cross to our thread.
     struct Content(Retained<SCShareableContent>);
     unsafe impl Send for Content {}
@@ -387,7 +399,7 @@ pub(crate) fn shareable_content() -> Result<Retained<SCShareableContent>> {
     );
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            true, true, &handler,
+            on_screen, on_screen, &handler,
         )
     };
     let content = rx

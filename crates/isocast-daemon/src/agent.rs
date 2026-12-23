@@ -2962,6 +2962,7 @@ mod tests {
                 channels: 2,
             }],
             audio_apps: Vec::new(),
+            apps: Vec::new(),
             permissions: Permissions {
                 screen_recording: Permission::Granted,
                 camera: Permission::Granted,

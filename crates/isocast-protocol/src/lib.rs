@@ -2523,10 +2523,12 @@ impl Setup {
                 ("screen", None) => SourceKind::Display(DisplaySource {
                     display: "main".into(),
                     cursor: true,
+                    hidden_apps: Vec::new(),
                 }),
                 ("display", arg) => SourceKind::Display(DisplaySource {
                     display: arg.unwrap_or("main").to_string(),
                     cursor: true,
+                    hidden_apps: Vec::new(),
                 }),
                 ("window", Some(app)) => SourceKind::Window(WindowSource {
                     app: app.to_string(),
@@ -4252,6 +4254,35 @@ fn is_valid_id(id: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_hidden_app_is_a_bundle_id_named_once() {
+        let mut setup = serde_json::to_value(Setup::quick(&["screen".into()]).unwrap()).unwrap();
+        // One from before there were any reads and writes as it did.
+        assert_eq!(setup["sources"][0].get("hidden_apps"), None);
+        setup["sources"][0]["hidden_apps"] = json!([
+            { "id": "com.apple.MobileSMS", "name": "Messages" },
+            { "id": "com.tinyspeck.slackmacgap" },
+        ]);
+        let read = Setup::from_value(setup.clone()).unwrap();
+        assert!(read.validate_apply(None).is_empty());
+        assert_eq!(serde_json::to_value(&read).unwrap(), setup);
+        let toml = Setup::from_toml(&read.to_toml().unwrap()).unwrap();
+        assert_eq!(toml, read);
+
+        setup["sources"][0]["hidden_apps"] =
+            json!([{ "id": "com.a" }, { "id": "Text Edit" }, { "id": "COM.A" }, { "id": "" }]);
+        let problems = Setup::from_value(setup).unwrap().validate_apply(None);
+        let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "sources.screen.hidden_apps[1].id",
+                "sources.screen.hidden_apps[2].id",
+                "sources.screen.hidden_apps[3].id",
+            ]
+        );
+    }
 
     #[test]
     fn json_errors_name_their_path() {

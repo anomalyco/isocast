@@ -4,7 +4,9 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use isocast_protocol::api::{NO_VIDEO_FRAMES, SourceRun, SourceStatus, Status};
+use isocast_protocol::api::{
+    NO_VIDEO_FRAMES, SHOWING_BLACK, STILL_HOLDING_PICTURE, SourceRun, SourceStatus, Status,
+};
 use isocast_protocol::mic_watch::{AudioAlert, AudioAlertKind, AudioAlertState};
 use isocast_protocol::virtual_camera::{Target, VirtualCameraState};
 use isocast_protocol::{CanvasId, Setup, Source, SourceKind};
@@ -66,10 +68,22 @@ pub fn tidy(s: &mut App) {
         .retain(|id| running.get(id).is_some_and(stopped));
 }
 
+/// What a screen shows that can't leave a hidden app out.
+fn holding(run: &SourceStatus) -> Option<&'static str> {
+    let warning = (run.warning.as_deref()).filter(|_| run.state == SourceRun::Running)?;
+    if warning.starts_with(SHOWING_BLACK) {
+        return Some("is black until a hidden app can be left out");
+    }
+    (warning.starts_with(STILL_HOLDING_PICTURE))
+        .then_some("is frozen until a hidden app can be left out")
+}
+
 fn stopped(run: &SourceStatus) -> bool {
     match run.state {
         SourceRun::Failed | SourceRun::WaitingForPermission => true,
-        SourceRun::Running => run.warning.as_deref() == Some(NO_VIDEO_FRAMES),
+        SourceRun::Running => {
+            run.warning.as_deref() == Some(NO_VIDEO_FRAMES) || holding(run).is_some()
+        }
         SourceRun::Opening | SourceRun::Paused => false,
     }
 }
@@ -180,7 +194,7 @@ fn lost(s: &App) -> Vec<(&Source, String)> {
             }
             SourceRun::WaitingForPermission => "is waiting for permission",
             _ if gone => "is disconnected",
-            _ => stopped_what,
+            _ => holding(run).unwrap_or(stopped_what),
         };
         // The engine opens a failed source again every few seconds, but not a
         // screen or window that a recording is showing.
