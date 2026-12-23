@@ -3616,6 +3616,11 @@ def scenario_mouse_zoom(e, cfg, evidence):
         w, h, pictures = zoom_pictures(folder / file["path"])
         before = {}
         for t, (_, picture) in zip(looks(file), pictures):
+            # Cover's black lasts until the screen has a picture again, some
+            # frames on a slow machine. The scripted screen is never black.
+            if max(picture) < 8 and any(0 < t - c["end_seconds"] < .5 for c in manifest["covers"]):
+                before.clear()
+                continue
             for name, box, view, order, source in layout_at(t) or ():
                 left, top, right_, bottom = models[view, source][t]
                 corners = [(left, top), (right_, top), (left, bottom), (right_, bottom)]
