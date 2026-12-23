@@ -538,11 +538,15 @@ impl Session {
     }
 
     /// Before a change: keep the setup as it was, for undo (a stream of
-    /// edits with the same key within 1.5 s counts once).
+    /// edits with the same key within 1.5 s counts once, and so does a drag
+    /// of a mask, whose key is its own, however long it takes).
     pub(crate) fn remember(&mut self, key: Option<&str>) {
         let now = crate::clock::now();
         let same = match (key, &self.last_undo) {
-            (Some(key), Some((last, at))) => key == last && now - *at < Duration::from_millis(1500),
+            (Some(key), Some((last, at))) => {
+                let lately = now - *at < Duration::from_millis(1500);
+                key == last && (lately || key.starts_with("mask:"))
+            }
             _ => false,
         };
         self.last_undo = key.map(|k| (k.to_string(), now));

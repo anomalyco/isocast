@@ -727,6 +727,15 @@ pub(crate) fn view(p: &Placed, texels: Texels) -> Option<crate::zoom::View> {
     })
 }
 
+/// The part of a picture of `texels` that `p` shows while it is zoomed to
+/// the mouse, in texture coordinates; `None` if it isn't.
+pub(crate) fn zoomed_to(p: &Placed, texels: Texels) -> Option<[f32; 4]> {
+    let zoom = p.zoom?;
+    let (bounds, picture) = cropped(p, texels)?;
+    let (rest, _) = seen(bounds, picture, p.size)?;
+    Some(zoom.region(bounds, rest))
+}
+
 /// The record that draws `p` in `mode` with `margin` pixels around it into
 /// a `target`-sized target; in `Picture` mode showing a picture of
 /// `texels`. `None` if its crop leaves nothing of the picture.
@@ -1867,6 +1876,7 @@ mod tests {
             let wide = (zoomed[3][2] - zoomed[3][0]) * 2000.0;
             let high = (zoomed[3][3] - zoomed[3][1]) * 1000.0;
             assert!((wide / high - window[2] / window[3]).abs() < 1e-4);
+            assert_eq!(zoomed_to(&placed, texels), Some(zoomed[3]));
             // A click in that corner of the crop is ringed in the window's.
             assert!(near(&[zoomed[0][3], zoomed[1][3]], &window[..2]));
             assert!(near(&[zoomed[13][2]], &[RING_RADIUS * window[3]]));

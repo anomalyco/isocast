@@ -38,6 +38,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use isocast_protocol::api::shared::{Control, Event};
 use isocast_protocol::api::{Method, SharedFrameStream, SharedFramesParams};
+use isocast_protocol::zoom::ZoomedItem;
 use isocast_surfaces::Token;
 #[cfg(all(windows, feature = "wgpu"))]
 pub use isocast_surfaces::dx12_instance;
@@ -270,6 +271,7 @@ impl SharedFrames {
                         slot: frame.slot,
                         time: frame.time,
                         revision: frame.revision,
+                        zoomed: frame.zoomed,
                         _release: release,
                     }));
                 }
@@ -473,6 +475,7 @@ impl LocalRing {
             slot,
             time,
             revision,
+            zoomed: Vec::new(),
             _release: Release {
                 to: ReleaseTo::Local(self.slots.clone()),
                 slot,
@@ -593,6 +596,8 @@ pub struct SharedFrame {
     /// shows: draw marks over it (a selection box) at that revision's
     /// layout.
     pub revision: Option<u64>,
+    /// And what the items zoomed to the mouse show in it.
+    pub zoomed: Vec<ZoomedItem>,
     _release: Release,
 }
 

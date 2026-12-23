@@ -135,8 +135,20 @@ filters = [
 ]
 ```
 
-A source mask's source runs while what it masks does. In Filters, a
-shape mask's box has handles on the picture to move, size and turn it.
+A source mask's source runs while what it masks does.
+
+To place a shape mask by hand, double-click its source on the picture. Edit
+Mask in the source's menu or Search does the same, and so does Edit on
+Picture in Filters. For a source in a group, choose it in Sources first. The
+mask's box then has the handles its item had, with the same keys and
+snapping, and one more past its top that turns it (Shift: in steps of 15°).
+Arrow keys move it. Escape or a click beside the mask gives the item its
+handles back.
+
+The mask is the source's, so it changes wherever the source is shown. Its
+box shows its own numbers, not its animations. It can't be placed on the
+picture where an item is placed by `layout`, or while a filter after the
+mask scrolls or undistorts the picture: its numbers are in Filters.
 
 ## Zoom to the mouse
 
@@ -178,7 +190,7 @@ How it moves (`crates/isocast-engine/src/zoom.rs`):
   shakes it.
 - The picture stays inside what the item's crop leaves of the screen. A
   source's own filters come first: a mask grows with the picture it is on,
-  and what it hides stays hidden. An item's corners, border and place on
+  its handles with it, and what it hides stays hidden. An item's corners, border and place on
   the canvas don't change.
 - An item that fills its box, such as a screen on a tall canvas, can look
   anywhere on the screen once zoomed, not only at the part it shows at rest.

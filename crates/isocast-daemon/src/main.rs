@@ -1009,6 +1009,7 @@ fn stream_shared_frames(
                 time,
                 revision,
                 layout_generation,
+                zoomed,
             }) => {
                 let event = shared::Event::Frame(shared::Frame {
                     generation,
@@ -1016,6 +1017,7 @@ fn stream_shared_frames(
                     time: time.as_nanos().max(0) as u64,
                     revision,
                     layout_generation,
+                    zoomed,
                 });
                 if let Some(output) = &output {
                     if let Some(write) = output.begin(cover) {

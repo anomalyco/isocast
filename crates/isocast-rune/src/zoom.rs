@@ -35,7 +35,7 @@ pub fn able(source: &Source) -> bool {
     engine::os() == EngineOs::Macos && zoomable(&source.kind)
 }
 
-fn on(s: &App, id: &str) -> bool {
+pub fn on(s: &App, id: &str) -> bool {
     s.zoom.zoomed.iter().any(|zoomed| zoomed == id)
 }
 

@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use isocast_protocol::Filter;
 use isocast_protocol::ScaleFilter;
+use isocast_protocol::zoom::ZoomedItem;
 
 use super::frame_stream::{MAX_FPS, Pace, Source, stamp_at};
 use crate::filter::Filters;
@@ -58,6 +59,8 @@ pub enum SharedEvent<S> {
         revision: Option<u64>,
         /// And the layout generation it was drawn at.
         layout_generation: Option<u64>,
+        /// And what the items zoomed to the mouse show in it.
+        zoomed: Vec<ZoomedItem>,
     },
     /// The stream stopped, and why.
     End(String),
@@ -485,6 +488,7 @@ fn run<P: Platform>(
             slot,
             mut grid,
             drawn,
+            zoomed,
         } = source(fps, size_limit)?;
         if cut {
             pace = Pace::default();
@@ -637,6 +641,9 @@ fn run<P: Platform>(
             time: at,
             revision: stamp.map(|stamp| stamp.revision),
             layout_generation: stamp.map(|stamp| stamp.generation),
+            zoomed: zoomed
+                .and_then(|zoomed| stamp_at(&zoomed, at))
+                .unwrap_or_default(),
         };
         if let Some(buffer) = ring.readback.get(index).cloned() {
             // In memory (Linux): copy the picture into the slot's readback

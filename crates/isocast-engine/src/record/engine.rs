@@ -867,6 +867,9 @@ struct CanvasOutput<P: Platform> {
     /// drawn from, by tick, so monitors can tell clients which layout a
     /// frame shows.
     drawn: Arc<frame_stream::Drawn>,
+    /// What the items zoomed to the mouse show in the program's recent
+    /// frames, and in the preview's.
+    zoomed: [Arc<frame_stream::Zoomed>; 2],
     frames_drawn: AtomicU64,
     /// The first tick its program was covered from (nanoseconds), while it
     /// is; `i64::MAX` while it isn't. Set before that tick's frame goes out.
@@ -1071,6 +1074,7 @@ impl<P: Platform> CanvasOutput<P> {
             program_video: Arc::default(),
             program_audio: Arc::default(),
             drawn: Arc::default(),
+            zoomed: Default::default(),
             frames_drawn: AtomicU64::new(0),
             covered_from: AtomicI64::new(i64::MAX),
             cover_shown: AtomicU64::new(0),
@@ -4187,7 +4191,15 @@ fn stream_source<P: Platform>(
         inner.epoch().zip(run.map(|run| run.canvas.2))
     });
     let drawn = canvas.and_then(|canvas| inner.output(canvas).map(|output| output.drawn.clone()));
-    Ok(frame_stream::Source { slot, grid, drawn })
+    let zoomed = inner.canvas_target(target).and_then(|(canvas, preview)| {
+        Some(inner.output(canvas)?.zoomed[usize::from(preview)].clone())
+    });
+    Ok(frame_stream::Source {
+        slot,
+        grid,
+        drawn,
+        zoomed,
+    })
 }
 
 /// The vertical program's frames for the virtual camera (target =
@@ -4661,6 +4673,7 @@ fn run_program<P: Platform>(
             ) {
                 Ok(Some((image, reused))) => {
                     gave = Some((reused, compositor.draws(), compositor.animated()));
+                    let zoomed = compositor.zoomed(on_air.as_ref());
                     let inner = inner.clone();
                     let scene = on_air
                         .as_ref()
@@ -4673,6 +4686,7 @@ fn run_program<P: Platform>(
                         // Publish the stamp and pixels together, only after
                         // the GPU has finished with this tick's inputs.
                         frame_stream::drawn(&output.drawn, tick, stamp);
+                        frame_stream::drawn(&output.zoomed[0], tick, zoomed);
                         let feeds = inner.feeds(canvas);
                         if let Some(scene) = scene {
                             feeds.publish(
@@ -4771,8 +4785,10 @@ fn run_program<P: Platform>(
                 {
                     let slot = output.preview.clone();
                     let slot_rgb = output.preview_rgb.clone();
+                    let zoomed = (output.zoomed[1].clone(), compositor.zoomed(Some(&staged)));
                     let inner = inner.clone();
                     image.then(move |(rgb, _), _| {
+                        frame_stream::drawn(&zoomed.0, tick, zoomed.1);
                         let feeds = inner.feeds(canvas);
                         feeds.publish(
                             &staged.scene,

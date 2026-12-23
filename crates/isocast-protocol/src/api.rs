@@ -2838,7 +2838,7 @@ pub mod shared {
         pub token: String,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
     pub struct Frame {
         /// The ring it is in.
         pub generation: u64,
@@ -2856,6 +2856,9 @@ pub mod shared {
         /// `resolved` reports it).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub layout_generation: Option<u64>,
+        /// And what the items zoomed to the mouse show in it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub zoomed: Vec<crate::zoom::ZoomedItem>,
     }
 
     /// From the client.
@@ -2888,6 +2891,7 @@ pub mod shared {
                 time: 3,
                 revision: Some(4),
                 layout_generation: Some(5),
+                zoomed: Vec::new(),
             });
             assert_eq!(
                 serde_json::to_string(&frame).unwrap(),

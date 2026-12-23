@@ -113,6 +113,14 @@ pub(super) fn menu(s: &App) -> El {
     if let (Some((setup, scene)), Some(item)) = (current(s), item_at(s, path)) {
         heading = model::item_label(setup, item);
         commands.push(action("properties", "Properties…", properties));
+        for (name, key, on) in crate::canvas::mask_choices(s, path) {
+            if !on {
+                let label = name.replacen("Mask", "mask", 1);
+                commands.push(action(&format!("mask:{key}"), &label, move |s, p| {
+                    crate::canvas::edit_mask(s, p, &key)
+                }));
+            }
+        }
         commands.push(action("rename", "Rename…", rename));
         commands.push(action(
             "visible",

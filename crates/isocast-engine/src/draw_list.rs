@@ -8,6 +8,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use isocast_protocol::SceneItem;
+use isocast_protocol::zoom::ZoomedItem;
+
 use crate::Time;
 use crate::animate::{
     AnimatedItem, Clocks, ExitingDraw, ExitingSample, ItemSnapshot, MotionState, Values,
@@ -21,7 +24,7 @@ use crate::render::{
     self, Affine, ClipRecord, Layer, LayerClip, Mode, Record, RecordBuffer, Renderer, TexelKind,
     Texels, record_bytes,
 };
-use crate::scene::{ItemLook, canvas_texture};
+use crate::scene::{ItemLook, canvas_texture, push_item_path};
 use crate::zoom::{Motion, Zoom, Zooming};
 
 /// How many ticks a cached bind group lives on unused.
@@ -551,6 +554,42 @@ impl DrawList {
                 }
             }
         }
+    }
+
+    /// What the zoomed items of scene `scene` (an index) show, as last drawn.
+    pub(crate) fn zoomed_items(&self, scene: usize) -> Vec<ZoomedItem> {
+        fn walk(
+            list: &DrawList,
+            items: &[SceneItem],
+            path: &mut String,
+            node: &mut usize,
+            out: &mut Vec<ZoomedItem>,
+        ) {
+            for (index, item) in items.iter().enumerate() {
+                let parent = path.len();
+                push_item_path(path, item, index);
+                let mut draws = list.compiled.nodes[*node].draws.clone();
+                // Nodes are in this order too: each item, then its children.
+                *node += 1;
+                let shows = draws.find_map(|draw| {
+                    let draw = draw as usize;
+                    render::zoomed_to(&list.placed(draw), list.state[draw].texels?)
+                });
+                out.extend(shows.map(|shows| ZoomedItem {
+                    item: path[1..].to_string(),
+                    shows,
+                }));
+                walk(list, &item.children, path, node, out);
+                path.truncate(parent);
+            }
+        }
+        let mut out = Vec::new();
+        if self.zoomed {
+            let items = &self.compiled.scenes[scene].items;
+            let mut node = self.compiled.list[scene].nodes.start;
+            walk(self, items, &mut String::new(), &mut node, &mut out);
+        }
+        out
     }
 
     /// Give the layers of scene `scene` (as [`crate::scene::layers`] made
