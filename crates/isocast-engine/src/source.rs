@@ -2165,6 +2165,7 @@ fn tone_generator<P: Platform>(
     let generator = Generator::spawn({
         let (platform, timeline) = (platform.clone(), timeline.clone());
         move |stop| {
+            platform.audio_thread();
             let Some(start) = timeline.wait(stop) else {
                 return;
             };
@@ -2911,6 +2912,7 @@ fn media<P: Platform>(
         let platform = platform.clone();
         let timeline = timeline.clone();
         generators.push(Generator::spawn(move |stop| {
+            platform.audio_thread();
             playlist.run(
                 &platform,
                 &timeline,
@@ -2968,6 +2970,7 @@ fn media<P: Platform>(
                 feed.clone(),
             );
             move |stop| {
+                platform.audio_thread();
                 let failed = |err: anyhow::Error| {
                     feed.stopped.lock().get_or_insert(format!("{err:#}"));
                 };

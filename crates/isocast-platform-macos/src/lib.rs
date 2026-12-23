@@ -711,12 +711,78 @@ pub fn run_main_queue(on_quit: impl Fn() + Send + Sync + 'static) -> ! {
     // A background app: no Dock icon or menu bar, but AppKit is set up.
     let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Prohibited);
+    lift_nonui_task_role();
     // NSApplication's delegate is weak; retain it for the entire event loop.
     let _termination = termination::install(&app, on_quit);
     // AppKit's event pump dispatches Carbon hotkey edges too. NSRunLoop::run
     // alone drains dispatch work but does not dispatch application events.
     app.run();
     unreachable!("the background application's event loop does not stop")
+}
+
+/// Lift `TASK_NONUI_APPLICATION` to `TASK_BACKGROUND_APPLICATION` so macOS
+/// lets `QOS_CLASS_USER_INTERACTIVE` threads reach priority 46 instead of
+/// capping them at 31 (the same as `QOS_CLASS_DEFAULT` and below
+/// `QOS_CLASS_USER_INITIATED` 37). `LSBackgroundOnly` together with
+/// `NSApplicationActivationPolicy::Prohibited` puts an app-spawned engine
+/// helper in `TASK_NONUI_APPLICATION`; `TASK_BACKGROUND_APPLICATION` adds no
+/// Dock icon or menu bar, leaves default/utility/background QoS unchanged, and
+/// stays below a foreground app's priority 47.
+fn lift_nonui_task_role() {
+    use mach2::boolean::boolean_t;
+    use mach2::kern_return::KERN_SUCCESS;
+    use mach2::message::mach_msg_type_number_t;
+    use mach2::task::{task_policy_flavor_t, task_policy_get, task_policy_set};
+    use mach2::traps::mach_task_self;
+    use mach2::vm_types::integer_t;
+
+    // From <mach/task_policy.h>; `mach2` does not re-export these constants.
+    const TASK_CATEGORY_POLICY: task_policy_flavor_t = 1;
+    const TASK_BACKGROUND_APPLICATION: integer_t = 2;
+    const TASK_NONUI_APPLICATION: integer_t = 6;
+    const COUNT: mach_msg_type_number_t = 1;
+
+    // SAFETY: `role` matches `struct task_category_policy` (a single
+    // `integer_t` `task_role_t`) and targets only this process's own task port.
+    unsafe {
+        let task = mach_task_self();
+        let mut role: integer_t = 0;
+        let mut count = COUNT;
+        let mut get_default: boolean_t = 0;
+        let got = task_policy_get(
+            task,
+            TASK_CATEGORY_POLICY,
+            &raw mut role,
+            &raw mut count,
+            &raw mut get_default,
+        );
+        if got != KERN_SUCCESS || role != TASK_NONUI_APPLICATION {
+            return;
+        }
+        let mut background = TASK_BACKGROUND_APPLICATION;
+        let set = task_policy_set(task, TASK_CATEGORY_POLICY, &raw mut background, COUNT);
+        if set != KERN_SUCCESS {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "macos: could not lift task role from non-UI to background application: kern_return {set}"
+            );
+        }
+    }
+}
+
+/// A serial dispatch queue at `QOS_CLASS_USER_INTERACTIVE` so live capture
+/// callbacks match [`MacPlatform::real_time_thread`] instead of acquiring
+/// `FrameSlot`'s `parking_lot` mutex (which has no priority inheritance on
+/// macOS) at default QoS.
+pub(crate) fn interactive_queue(
+    label: &str,
+) -> dispatch2::DispatchRetained<dispatch2::DispatchQueue> {
+    let attr = dispatch2::DispatchQueueAttr::with_qos_class(
+        dispatch2::DispatchQueueAttr::SERIAL,
+        dispatch2::DispatchQoS::UserInteractive,
+        0,
+    );
+    dispatch2::DispatchQueue::new(label, Some(&attr))
 }
 
 /// Run `job` on the main thread and wait for its result, if this process
