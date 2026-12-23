@@ -27,7 +27,7 @@ use isocast_protocol::show_log::{
     ShowMarker, ShowOutage, ShowReplay, ShowSceneTime, ShowStatus, ShowSummary, ShowWarning,
 };
 use isocast_protocol::stream::{MAIN_DESTINATION, StreamService, StreamState, StreamStatus};
-use isocast_protocol::{CanvasId, Setup};
+use isocast_protocol::{CanvasId, Setup, counted};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -2763,7 +2763,8 @@ fn build_section_chapters(
     }
     if clamped_markers > 0 {
         notes.push(format!(
-            "{clamped_markers} marker(s) had back_seconds reaching before the start and were clamped to 00:00."
+            "{} with back_seconds reaching before the start: clamped to 00:00.",
+            counted(clamped_markers, "marker")
         ));
     }
     if !merged.is_empty() {
@@ -2880,16 +2881,15 @@ fn build_chapters(
                     }
                 } else if multi {
                     notes.push(format!(
-                        "Part {sec_num} has only {} chapter(s) (YouTube requires at least 3 \
-                         chapters starting at 00:00, each at least 10 s); omitted from chapter text.",
-                        chaps.len()
+                        "Part {sec_num} has only {} (YouTube requires at least 3 chapters \
+                         starting at 00:00, each at least 10 s); omitted from chapter text.",
+                        counted(chaps.len(), "chapter")
                     ));
                 } else {
                     notes.push(format!(
-                        "Only {} chapter(s) found (YouTube requires at least 3 chapters starting \
-                         at 00:00, each at least 10 s); chapter text omitted so YouTube does not \
-                         ignore it.",
-                        chaps.len()
+                        "Only {} found (YouTube requires at least 3 chapters starting at 00:00, \
+                         each at least 10 s); chapter text omitted so YouTube does not ignore it.",
+                        counted(chaps.len(), "chapter")
                     ));
                 }
                 all_chapters.extend(chaps);
@@ -2920,10 +2920,9 @@ fn build_chapters(
                 text_blocks.push(lines.join("\n"));
             } else {
                 notes.push(format!(
-                    "Only {} chapter(s) found (YouTube requires at least 3 chapters starting \
-                     at 00:00, each at least 10 s); chapter text omitted so YouTube does not \
-                     ignore it.",
-                    chaps.len()
+                    "Only {} found (YouTube requires at least 3 chapters starting at 00:00, \
+                     each at least 10 s); chapter text omitted so YouTube does not ignore it.",
+                    counted(chaps.len(), "chapter")
                 ));
             }
             all_chapters = chaps;
@@ -2949,10 +2948,9 @@ fn build_chapters(
                 text_blocks.push(lines.join("\n"));
             } else {
                 notes.push(format!(
-                    "Only {} chapter(s) found (YouTube requires at least 3 chapters starting \
-                     at 00:00, each at least 10 s); chapter text omitted so YouTube does not \
-                     ignore it.",
-                    chaps.len()
+                    "Only {} found (YouTube requires at least 3 chapters starting at 00:00, \
+                     each at least 10 s); chapter text omitted so YouTube does not ignore it.",
+                    counted(chaps.len(), "chapter")
                 ));
             }
             all_chapters = chaps;
@@ -3245,7 +3243,7 @@ impl ShowLog {
             Event::EncoderOverload { overload } => {
                 let take = overload.take;
                 let dropping = overload.dropping.len();
-                self.note_event("encoder_overload", format!("Encoder overload in take {take}: {dropping} dropping file(s)"),
+                self.note_event("encoder_overload", format!("Encoder overload in take {take}: {}", counted(dropping, "dropping file")),
                     serde_json::json!({ "take": take, "dropping_files": dropping, "elapsed_seconds": overload.elapsed_seconds }));
             }
             // Apply, library switches and go_on_air submit their snapshots

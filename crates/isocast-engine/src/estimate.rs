@@ -12,7 +12,7 @@ use isocast_protocol::api::{
 };
 use isocast_protocol::change::merge_patch;
 use isocast_protocol::platform_text::MACHINE;
-use isocast_protocol::{CanvasId, Codec, PROGRAM, Setup, SourceKind};
+use isocast_protocol::{CanvasId, Codec, PROGRAM, Setup, SourceKind, counted};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -157,8 +157,9 @@ pub fn chip(name: &str) -> Chip {
             h264_cost: table.codec_cost.h264,
             h264_frame_overhead: 0.0,
             basis: format!(
-                "assumed: {engines} encode engine(s) as on other {} chips, each as fast as \
-                 measured on other {generation} chips; not measured on this chip",
+                "assumed: {} as on other {} chips, each as fast as measured on other \
+                 {generation} chips; not measured on this chip",
+                counted(engines, "encode engine"),
                 if tier.is_empty() { "base" } else { tier }
             ),
         },
@@ -181,7 +182,8 @@ pub fn chip(name: &str) -> Chip {
                 h264_frame_overhead: 0.0,
                 basis: format!(
                     "assumed: a newer chip than any measured, taken to be as fast as the newest \
-                     measured generation, with {engines} encode engine(s)"
+                     measured generation, with {}",
+                    counted(engines, "encode engine")
                 ),
             }
         }
@@ -1948,9 +1950,9 @@ pub fn check(estimate: &CapacityEstimate) -> Option<isocast_protocol::api::Check
         ));
     } else {
         detail.push_str(&format!(
-            " [{}, {} engine(s); {}]",
+            " [{}, {}; {}]",
             estimate.chip,
-            estimate.encode_engines,
+            counted(estimate.encode_engines, "engine"),
             estimate.basis.split(':').next().unwrap_or("")
         ));
     }
@@ -2109,7 +2111,7 @@ mod tests {
             "{}",
             check.detail
         );
-        assert!(!check.detail.contains("engine(s)"), "{}", check.detail);
+        assert!(!check.detail.contains(" engine"), "{}", check.detail);
 
         // Above it: frames expected to drop, naming the canvas and the
         // advice to lower the canvas and sources, not just the encode.

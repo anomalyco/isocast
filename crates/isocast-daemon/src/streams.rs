@@ -34,7 +34,7 @@ use isocast_protocol::stream::{
     Destination, InterruptedStream, MAIN_DESTINATION, MAX_DESTINATIONS, StreamDestination,
     StreamService, StreamSettings, StreamState, StreamStatus,
 };
-use isocast_protocol::{CanvasId, Scene, SceneItem, Setup};
+use isocast_protocol::{CanvasId, Scene, SceneItem, Setup, counted};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -1204,8 +1204,9 @@ impl Daemon {
                 let new = status.dropped_frames - reported.frames;
                 reported.frames = status.dropped_frames;
                 warnings.push(format!(
-                    "{what} dropped {new} frame(s) ({} so far, congestion {:.0}%); the program \
-                     and recordings are unaffected",
+                    "{what} dropped {} ({} so far, congestion {:.0}%); the program and \
+                     recordings are unaffected",
+                    counted(new, "frame"),
                     status.dropped_frames,
                     status.congestion * 100.0
                 ));
@@ -1214,8 +1215,9 @@ impl Daemon {
                 let new = status.audio_dropouts - reported.audio;
                 reported.audio = status.audio_dropouts;
                 warnings.push(format!(
-                    "{what} dropped {new} audio chunk(s) ({} so far); the stream encoder or \
-                     connection could not keep up",
+                    "{what} dropped {} ({} so far); the stream encoder or connection could not \
+                     keep up",
+                    counted(new, "audio chunk"),
                     status.audio_dropouts,
                 ));
             }

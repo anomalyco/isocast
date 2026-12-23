@@ -164,7 +164,10 @@ fn print_nle(exported: &NleExported) {
         }
     }
     if exported.markers > 0 {
-        println!("  {} marker(s)", exported.markers);
+        println!(
+            "  {}",
+            isocast_protocol::counted(exported.markers, "marker")
+        );
     }
     for note in &exported.notes {
         println!("note: {note}");

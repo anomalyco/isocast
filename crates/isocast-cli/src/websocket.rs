@@ -115,7 +115,10 @@ fn print(status: &WebsocketStatus) {
         status.rpc_version
     );
     if status.running {
-        println!("  {} client(s) connected", status.clients);
+        println!(
+            "  {} connected",
+            isocast_protocol::counted(status.clients, "client")
+        );
     }
     if let Some(password) = &status.generated_password {
         println!("  password (shown once; enter it in the OBS tool): {password}");

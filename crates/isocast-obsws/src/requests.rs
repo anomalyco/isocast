@@ -453,7 +453,7 @@ fn find_filter<'s>(source: &'s Source, name: &str) -> Result<(usize, &'s Filter)
 
 /// A filter as obs-websocket describes one.
 fn filter_entry(filter: &Filter, index: usize) -> Value {
-    let mut settings = short_numbers(filter);
+    let mut settings = isocast_protocol::to_json(filter).unwrap_or_default();
     if let Some(settings) = settings.as_object_mut() {
         for field in ["id", "kind", "enabled"] {
             settings.remove(field);
@@ -465,15 +465,6 @@ fn filter_entry(filter: &Filter, index: usize) -> Value {
         "filterKind": filter.kind.label(),
         "filterSettings": settings,
     })
-}
-
-/// `value` as JSON with its f32 numbers as written (0.8, not
-/// 0.800000011920929): through text, which writes them shortest.
-fn short_numbers(value: &impl serde::Serialize) -> Value {
-    serde_json::to_string(value)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
 }
 
 /// A patch of filter `filter` (by its key) with `changes`.
@@ -508,7 +499,7 @@ fn filter_defaults(kind: &str) -> Result<Value, Fail> {
     }
     match serde_json::from_value::<FilterKind>(seed) {
         Ok(defaults) => {
-            let mut value = short_numbers(&defaults);
+            let mut value = isocast_protocol::to_json(&defaults).unwrap_or_default();
             if let Some(value) = value.as_object_mut() {
                 value.remove("kind");
                 value.remove("path");
@@ -875,7 +866,7 @@ fn transition_settings(t: &isocast_protocol::Transition) -> Value {
     if fields.is_empty() {
         return Value::Null;
     }
-    let mut settings = short_numbers(t);
+    let mut settings = isocast_protocol::to_json(t).unwrap_or_default();
     if let Some(obj) = settings.as_object_mut() {
         obj.retain(|k, _| fields.contains(&k.as_str()));
     }

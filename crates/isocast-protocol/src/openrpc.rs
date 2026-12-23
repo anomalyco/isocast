@@ -157,7 +157,8 @@ pub fn document() -> Value {
         method_objects.push(Value::Object(object));
     }
 
-    json!({
+    // Defaults that are `f32` come widened.
+    crate::as_written(json!({
         "openrpc": OPENRPC_VERSION,
         "info": {
             "title": "Isocast engine API",
@@ -171,7 +172,7 @@ pub fn document() -> Value {
             "schemas": schemas,
             "errors": errors(),
         },
-    })
+    }))
 }
 
 fn generator() -> SchemaSettings {

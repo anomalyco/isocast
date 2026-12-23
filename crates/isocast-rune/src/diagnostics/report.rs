@@ -272,8 +272,8 @@ fn index(report: &BugReport, state: &State) -> El {
         .fold(0usize, usize::saturating_add);
     let readable = state.busy.is_none() && engine_preview(report).is_some();
     let title = format!(
-        "{} files · {} uncompressed",
-        report.files.len(),
+        "{} · {} uncompressed",
+        isocast_protocol::counted(report.files.len(), "file"),
         size(bytes)
     );
     section(title).child(col().w_full().gap(1.0).fill(kit::line()).children(

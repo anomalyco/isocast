@@ -56,7 +56,7 @@ impl App {
         }
         let setup = live
             .setup
-            .and_then(|setup| serde_json::to_value(setup).ok());
+            .and_then(|setup| isocast_protocol::to_json(setup).ok());
         let pair = (live.collection.map(|c| c.id), live.profile.map(|p| p.id));
         let previous = std::mem::replace(&mut self.client.library, pair);
         let switched =

@@ -455,8 +455,10 @@ pub(super) fn dialog(s: &App) -> El {
         }
         body.push_child(
             kit::mono(format!(
-                "{} frames sent · {} repeated · {} dropped",
-                x.frames_sent, x.frames_repeated, x.frames_dropped
+                "{} sent · {} repeated · {} dropped",
+                isocast_protocol::counted(x.frames_sent, "frame"),
+                x.frames_repeated,
+                x.frames_dropped
             ))
             .wrap(),
         );

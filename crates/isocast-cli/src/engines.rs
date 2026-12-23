@@ -23,7 +23,10 @@ pub fn run(_discover: bool, timeout: f64, json: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if !paired.is_empty() {
-        println!("{} paired engine(s), pinned identities:", paired.len());
+        println!(
+            "{}, pinned identities:",
+            isocast_protocol::counted(paired.len(), "paired engine")
+        );
         for peer in &paired {
             println!(
                 "  {}  {}  {}",

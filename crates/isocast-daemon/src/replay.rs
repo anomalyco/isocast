@@ -5,6 +5,7 @@
 
 use super::*;
 use isocast_engine::replay::{OnChange as OnReplayChange, ReplayBuffer};
+use isocast_protocol::counted;
 use isocast_protocol::replay::{ReplaySaved, ReplayState, ReplayStatus};
 use std::collections::BTreeMap;
 
@@ -431,9 +432,10 @@ impl Daemon {
                 };
                 self.publish(Event::Warning {
                     message: format!(
-                        "{} missed {dropped} frame(s) ({} so far); saved replays show the picture \
-                         before longer there. {unaffected}",
+                        "{} missed {} ({} so far); saved replays show the picture before longer \
+                         there. {unaffected}",
                         what(canvas),
+                        counted(dropped, "frame"),
                         status.dropped_frames
                     ),
                 });
@@ -452,9 +454,10 @@ impl Daemon {
                 };
                 self.publish(Event::Warning {
                     message: format!(
-                        "{program} missed {missed} frame(s) while {} ran ({} since it started: \
-                         the compositor was too busy to draw them); saved replays show the \
-                         picture before longer there.{previews}",
+                        "{program} missed {} while {} ran ({} since it started: the compositor \
+                         was too busy to draw them); saved replays show the picture before \
+                         longer there.{previews}",
+                        counted(missed, "frame"),
                         what(canvas),
                         status.program_missed_frames
                     ),

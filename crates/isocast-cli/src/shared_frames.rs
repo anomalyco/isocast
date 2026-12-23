@@ -12,6 +12,7 @@ use isocast_client::shared::{SharedFrame, SharedFrames};
 use isocast_engine::gpu::Gpu;
 use isocast_protocol::api::{Applied, ApplyParams, Live, Method, SharedFramesParams};
 use isocast_protocol::change::Change;
+use isocast_protocol::counted;
 use serde_json::json;
 
 use crate::client::Client;
@@ -415,12 +416,18 @@ fn report(
     if options.check {
         if !stats.undrawn.is_empty() {
             problems.push(format!(
-                "{} frames had pixels the daemon never drew (alpha below 255)",
-                stats.undrawn.len()
+                "{} had pixels the daemon never drew (alpha below 255)",
+                counted(stats.undrawn.len(), "frame")
             ));
         }
         if !stats.black.is_empty() {
-            problems.push(format!("{} frames were black", stats.black.len()));
+            problems.push(format!(
+                "{} black",
+                match stats.black.len() {
+                    1 => "1 frame was".to_owned(),
+                    n => format!("{n} frames were"),
+                }
+            ));
         }
         for (want, (matched, got)) in expected.iter().zip(&stats.matched) {
             if *matched == 0 {
@@ -492,8 +499,14 @@ fn report(
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         println!(
-            "Received {} frames of {} through {} shared {}×{} surfaces ({}), {:.1} fps",
-            stats.count, info.target, info.slots, size.0, size.1, info.transport, fps
+            "Received {} of {} through {} shared {}×{} surfaces ({}), {:.1} fps",
+            counted(stats.count, "frame"),
+            info.target,
+            info.slots,
+            size.0,
+            size.1,
+            info.transport,
+            fps
         );
         if let (Some(median), Some(p90), Some(max)) = (
             quantile(&stats.lags, 0.5),
@@ -529,8 +542,8 @@ fn report(
         }
         if options.check {
             println!(
-                "Read back {} frames {} ({} pixels each): {} black, {} not drawn",
-                stats.checked,
+                "Read back {} {} ({} pixels each): {} black, {} not drawn",
+                counted(stats.checked, "frame"),
                 if cfg!(target_os = "linux") {
                     "from shared memory"
                 } else {
@@ -555,9 +568,9 @@ fn report(
                     })
                     .collect();
                 println!(
-                    "{}: {matched} of {} frames matched (last read #{:02x}{:02x}{:02x}; {})",
+                    "{}: {matched} of {} matched (last read #{:02x}{:02x}{:02x}; {})",
                     want.spec,
-                    stats.checked,
+                    counted(stats.checked, "frame"),
                     got[0],
                     got[1],
                     got[2],

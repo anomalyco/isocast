@@ -282,6 +282,12 @@ pub trait Platform: Clone + Send + Sync + 'static {
         self.devices()
     }
 
+    /// The name of `display` (a display source's), if it is connected but
+    /// asleep: such a display isn't listed, and comes back by itself.
+    fn display_asleep(&self, _display: &str) -> Option<String> {
+        None
+    }
+
     /// The screen recording, camera and microphone permissions, with the
     /// next step for each that isn't granted. Never prompts.
     fn permissions(&self) -> anyhow::Result<PermissionsReport>;

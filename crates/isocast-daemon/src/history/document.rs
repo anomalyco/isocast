@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use isocast_diagnostics::redact::{Redactor, sensitive};
 use isocast_protocol::change::indexed_diff;
 use isocast_protocol::history::{HistoryChange, HistoryDiff, HistoryOnly};
-use isocast_protocol::{AudioSettings, Setup};
+use isocast_protocol::{AudioSettings, Setup, as_written};
 use serde_json::{Value, json};
 
 const MASK: &str = "[redacted]";
@@ -214,10 +214,11 @@ pub(super) fn compare(mut before: Value, mut after: Value) -> HistoryDiff {
     let mut summary = Vec::new();
     let mut summarized_total = 0usize;
     for diff in indexed_diff(&before, &after) {
+        // Versions are stored, and named, with widened numbers.
         let change = HistoryChange {
             path: diff.path,
-            before: diff.from.unwrap_or_default(),
-            after: diff.to.unwrap_or_default(),
+            before: as_written(diff.from.unwrap_or_default()),
+            after: as_written(diff.to.unwrap_or_default()),
         };
         let is_engine_device_meta =
             change.path.ends_with(".device_name") || change.path.ends_with(".device_model");
@@ -387,6 +388,16 @@ fn describe_object_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widened_numbers_show_as_written() {
+        let version =
+            |opacity: f32| json!({ "style": { "opacity": opacity }, "keep_free_gb": 0.1 });
+        let diff = compare(version(0.6), version(0.7));
+        assert_eq!(diff.changes[0].before, json!(0.6));
+        assert_eq!(diff.changes[0].after, json!(0.7));
+        assert!(diff.summary[0].ends_with("0.6 → 0.7"), "{diff:?}");
+    }
 
     #[test]
     fn summary_names_stream_service_and_omits_engine_device_metadata() {

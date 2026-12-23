@@ -8243,6 +8243,9 @@ iso = {iso}
                     None => bail!("inert"),
                 }
             }
+            fn display_asleep(&self, display: &str) -> Option<String> {
+                (display == "sleeping").then(|| "Desk".into())
+            }
             fn volume(&self, _path: &Path) -> Result<Volume> {
                 bail!("inert")
             }
@@ -10267,6 +10270,60 @@ encoder = { codec = "hevc", quality = 70 }
             app: "Isocast".into(),
             details,
         }
+    }
+
+    #[test]
+    fn doctor_tells_a_sleeping_display_from_a_missing_one() {
+        use isocast_protocol::api::{CheckStatus, DISPLAY_ASLEEP};
+
+        let setup = Setup::from_toml(
+            r##"
+version = 1
+name = "t"
+[canvas]
+width = 64
+height = 64
+fps = 30
+[[sources]]
+id = "asleep"
+kind = "display"
+display = "sleeping"
+[[sources]]
+id = "gone"
+kind = "display"
+display = "unplugged"
+[[scenes]]
+id = "main"
+items = [
+  { source = "asleep", rect = { x = 0, y = 0, width = 64, height = 64 } },
+  { source = "gone", rect = { x = 0, y = 0, width = 64, height = 64 } },
+]
+[recording]
+folder = "/nonexistent/isocast-engine-test"
+[recording.program]
+encoder = { codec = "hevc", quality = 70 }
+"##,
+        )
+        .unwrap();
+        let platform = inert::Inert {
+            probe: Some(Arc::new(|id, _kind, _canvas| match id {
+                "asleep" => bail!("display \"Desk\" {DISPLAY_ASLEEP}"),
+                _ => bail!("no display matches \"unplugged\""),
+            })),
+            ..inert::Inert::default()
+        };
+        let report = crate::doctor::doctor(&platform, Some(&setup), None);
+        let check = |name: &str| report.checks.iter().find(|c| c.name == name).unwrap();
+        let asleep = check("source: asleep");
+        assert_eq!(asleep.status, CheckStatus::Warning);
+        assert!(
+            asleep.detail.ends_with("comes back by itself"),
+            "{asleep:?}"
+        );
+        assert!(asleep.fix.as_ref().unwrap().contains("wake"), "{asleep:?}");
+        let gone = check("source: gone");
+        assert!(gone.detail.contains("shows nothing"), "{gone:?}");
+        assert!(gone.fix.as_ref().unwrap().contains("connect"), "{gone:?}");
     }
 
     /// A camera whose OS permission is `NotDetermined` must stay in

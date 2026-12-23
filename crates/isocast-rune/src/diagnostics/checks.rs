@@ -6,6 +6,7 @@ use std::fmt::Write;
 
 use isocast_diagnostics::redact::Redactor;
 use isocast_protocol::api::{Check, CheckStatus, Doctor, DoctorParams, Method};
+use isocast_protocol::counted;
 use rune::{El, Tx, col, row};
 
 use super::{App, call, clean, detail, kit, model, pair, problem, section, source_name};
@@ -249,8 +250,10 @@ fn readouts(s: &App) -> El {
         }
         for file in &live.files {
             let mut stats = format!(
-                "{} frames · {} dropped · {} audio gaps",
-                file.frames, file.dropped_frames, file.audio_dropouts
+                "{} · {} dropped · {}",
+                counted(file.frames, "frame"),
+                file.dropped_frames,
+                counted(file.audio_dropouts, "audio gap")
             );
             if let Some(encoder) = &file.encoder {
                 stats.push_str(&format!(" · {}", encoder.backend));
@@ -279,11 +282,12 @@ fn counts(doctor: &Doctor) -> String {
     let total = doctor.checks.len();
     match (total, problems, warnings) {
         (0, _, _) => "No checks returned".into(),
-        (_, 0, 0) => format!("{total} checks passed"),
+        (_, 0, 0) => format!("{} passed", counted(total, "check")),
         _ => format!(
-            "{problems} problem{} · {warnings} warning{} · {total} checks",
-            if problems == 1 { "" } else { "s" },
-            if warnings == 1 { "" } else { "s" }
+            "{} · {} · {}",
+            counted(problems, "problem"),
+            counted(warnings, "warning"),
+            counted(total, "check")
         ),
     }
 }

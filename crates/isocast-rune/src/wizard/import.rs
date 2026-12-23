@@ -3,6 +3,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use isocast_protocol::api::ImportObsParams;
+use isocast_protocol::counted;
 use isocast_protocol::library::{LibraryChange, LibraryImportObsParams};
 use isocast_protocol::obs::{Discovery, FoundCollection, FoundProfile, Imported, Unsupported};
 use isocast_protocol::optimize::ObsDiscoverParams;
@@ -248,7 +249,11 @@ pub(super) fn view(s: &App) -> (El, El) {
                     state.move_key = false;
                 },
             );
-            let mut meta = format!("{} scenes · {} sources", c.scenes, c.sources);
+            let mut meta = format!(
+                "{} · {}",
+                counted(c.scenes, "scene"),
+                counted(c.sources, "source")
+            );
             if c.current {
                 meta.push_str(" · Current in OBS");
             }

@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use isocast_protocol::api::Method;
+use isocast_protocol::counted;
 use isocast_protocol::obs::Discovery;
 use isocast_protocol::optimize::{
     Goal, ObsDiscoverParams, OptimizeParams, Optimized, SpeedTest, SpeedTestParams, mbps,
@@ -51,11 +52,11 @@ pub fn discover(folder: Option<PathBuf>, json: bool) -> Result<ExitCode> {
             .map(|p| format!(", profile {:?}", p.name))
             .unwrap_or_default();
         println!(
-            "  {}{}: {} scene(s), {} source(s){profile}",
+            "  {}{}: {}, {}{profile}",
             c.name,
             if c.current { " (current)" } else { "" },
-            c.scenes,
-            c.sources
+            counted(c.scenes, "scene"),
+            counted(c.sources, "source")
         );
     }
     println!("Profiles ({}):", found.profiles.len());

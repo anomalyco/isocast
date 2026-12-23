@@ -21,11 +21,11 @@ use isocast_protocol::agent::{
     collect_setup_value_problems_against, starter_setup_for_patch,
 };
 use isocast_protocol::api::{
-    ApplyChecked, ApplyCheckedParams, ApplyParams, AudioLevel, ContactSheet, Current, EngineInfo,
-    EngineState, LoadWarning, LookNote, Overview, OverviewAudioOutput, OverviewCamera,
-    OverviewCanvas, OverviewDevices, OverviewDisplay, OverviewMicrophone, OverviewOutputs,
-    OverviewRecording, OverviewScene, OverviewSceneItem, OverviewSource, OverviewStream, Problem,
-    ProblemSeverity, RpcError, SetupFile, SourceRun, SourceStatus,
+    ApplyChecked, ApplyCheckedParams, ApplyParams, AudioLevel, ContactSheet, Current,
+    DISPLAY_ASLEEP, EngineInfo, EngineState, LoadWarning, LookNote, Overview, OverviewAudioOutput,
+    OverviewCamera, OverviewCanvas, OverviewDevices, OverviewDisplay, OverviewMicrophone,
+    OverviewOutputs, OverviewRecording, OverviewScene, OverviewSceneItem, OverviewSource,
+    OverviewStream, Problem, ProblemSeverity, RpcError, SetupFile, SourceRun, SourceStatus,
 };
 use isocast_protocol::change::{Change, merge_patch, missing_removals};
 use isocast_protocol::devices::{
@@ -82,6 +82,8 @@ pub(crate) struct OverviewInput {
     pub virtual_camera: Option<String>,
     pub replay: Option<String>,
     pub devices: Result<Devices, String>,
+    /// The display sources whose display is connected but asleep.
+    pub asleep: HashSet<String>,
     pub permissions: Option<PermissionsReport>,
     pub recording_folder: String,
     pub free_bytes: Option<u64>,
@@ -238,6 +240,19 @@ impl Daemon {
                 }
             }
         };
+        let asleep = match (&setup, &devices_res) {
+            (Some(setup), Ok(devs)) => (setup.sources.iter())
+                .filter(|source| match &source.kind {
+                    SourceKind::Display(shown) => {
+                        !display_listed(&shown.display, devs)
+                            && native().display_asleep(&shown.display).is_some()
+                    }
+                    _ => false,
+                })
+                .map(|source| source.id.clone())
+                .collect(),
+            _ => HashSet::new(),
+        };
         let free = free_bytes(&expanded_folder);
         #[cfg(target_os = "macos")]
         let load_warning = isocast_platform_macos::pressure::warning();
@@ -267,6 +282,7 @@ impl Daemon {
             virtual_camera,
             replay,
             devices: devices_res,
+            asleep,
             permissions: perm_report,
             recording_folder,
             free_bytes: free,
@@ -1602,7 +1618,13 @@ fn analyze_problems(
 
         // Check device connection against `devices` list.
         if let Some(devs) = devices_ok
-            && let Some(dev_problem) = check_source_device(source, devs, live, is_mcp)
+            && let Some(dev_problem) = check_source_device(
+                source,
+                devs,
+                live,
+                input.asleep.contains(&source.id),
+                is_mcp,
+            )
         {
             reported_device_missing.insert(source.id.as_str());
             problems.push(dev_problem);
@@ -2142,10 +2164,19 @@ fn format_device_list<T>(list: &[T], fields: impl Fn(&T) -> (&str, &str)) -> Str
         .join(", ")
 }
 
+fn display_listed(display: &str, devs: &Devices) -> bool {
+    if display.eq_ignore_ascii_case("main") {
+        !devs.displays.is_empty()
+    } else {
+        match_named(&devs.displays, display, |d: &Display| (&d.id, &d.name)).is_some()
+    }
+}
+
 fn check_source_device(
     source: &Source,
     devs: &Devices,
     live: Option<&SourceStatus>,
+    asleep: bool,
     is_mcp: bool,
 ) -> Option<Problem> {
     let loc = format!("sources.{}", source.id);
@@ -2279,15 +2310,20 @@ fn check_source_device(
             if cfg!(target_os = "linux") && devs.displays.is_empty() {
                 return None;
             }
-            let matched = if disp.display.eq_ignore_ascii_case("main") {
-                !devs.displays.is_empty()
-            } else {
-                match_named(&devs.displays, &disp.display, |d: &Display| {
-                    (&d.id, &d.name)
-                })
-                .is_some()
-            };
-            if !matched {
+            if asleep {
+                return Some(Problem {
+                    severity: ProblemSeverity::Warning,
+                    location: loc,
+                    what: format!(
+                        "display {:?} for source {:?} {DISPLAY_ASLEEP}",
+                        disp.display, source.id
+                    ),
+                    fix: "a person must wake the display or unlock the Mac; leave the source as \
+                          it is"
+                        .into(),
+                });
+            }
+            if !display_listed(&disp.display, devs) {
                 let connected = format_device_list(&devs.displays, |d| (&d.id, &d.name));
                 return Some(Problem {
                     severity: ProblemSeverity::Error,
@@ -3008,6 +3044,7 @@ mod tests {
             free_bytes: Some(500 * 1_000_000_000),
             program_bytes_per_second: Some(5_000_000.0),
             is_mcp: false,
+            asleep: HashSet::new(),
         }
     }
 
@@ -3110,6 +3147,8 @@ mod tests {
             "sources": [
                 { "id": "missing-cam", "kind": "camera", "device": "Unplugged Cam" },
                 { "id": "opening-cam", "kind": "camera", "device": "Sony A7IV" },
+                { "id": "sleeping-screen", "kind": "display", "display": "disp-2" },
+                { "id": "missing-screen", "kind": "display", "display": "disp-3" },
                 { "id": "broken-img", "kind": "image", "path": "/nonexistent/isocast-missing.png" },
                 { "id": "silent-mic", "kind": "microphone", "device": "Shure SM7B" },
                 { "id": "muted-mic", "kind": "tone", "frequency": 440, "audio": { "muted": true } },
@@ -3140,6 +3179,7 @@ mod tests {
         devs.permissions.camera = Permission::Denied;
 
         let mut input = base_input(setup, devs);
+        input.asleep.insert("sleeping-screen".into());
         input.free_bytes = Some(5_100_000_000); // Only ~100 MB above 5 GB reserve -> low disk!
         input.streams = vec![StreamStatus {
             id: "main".into(),
@@ -3269,6 +3309,21 @@ mod tests {
         // 3. Disconnected device listing what IS connected
         assert!(
             has("sources.missing-cam", "not connected", "sony a7iv"),
+            "{:?}",
+            overview.problems
+        );
+        // One that only sleeps isn't missing.
+        assert!(
+            has(
+                "sources.sleeping-screen",
+                "asleep or the mac is locked",
+                "wake"
+            ),
+            "{:?}",
+            overview.problems
+        );
+        assert!(
+            has("sources.missing-screen", "not connected", "studio display"),
             "{:?}",
             overview.problems
         );

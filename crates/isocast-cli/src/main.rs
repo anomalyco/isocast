@@ -21,7 +21,7 @@ use isocast_protocol::devices::Devices;
 use isocast_protocol::obs::Imported;
 use isocast_protocol::platform_text as wording;
 use isocast_protocol::stream::{MAIN_DESTINATION, StreamService, StreamState, StreamStatus};
-use isocast_protocol::{CanvasId, QUICK_SOURCES, Setup, Transition};
+use isocast_protocol::{CanvasId, QUICK_SOURCES, Setup, Transition, counted};
 
 use crate::client::Client;
 
@@ -1144,7 +1144,7 @@ fn print_canvases(
             if canvas.recorded { ", recorded" } else { "" },
             match canvas.streams.len() {
                 0 => String::new(),
-                n => format!(", {n} destination(s), {live} live"),
+                n => format!(", {}, {live} live", counted(n, "destination")),
             },
             if canvas.name != canvas.id.as_str() {
                 format!(" ({})", canvas.name)
@@ -2543,7 +2543,7 @@ fn check(path: &Path, json: bool) -> Result<ExitCode> {
         let report = serde_json::json!({
             "valid": issues.is_empty(),
             "issues": issues,
-            "setup": setup,
+            "setup": isocast_protocol::to_json(&setup)?,
             "capacity": capacity,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2554,7 +2554,7 @@ fn check(path: &Path, json: bool) -> Result<ExitCode> {
         isocast_diagnostics::diagnostic!("warn"; "{}", issue_line(issue));
     }
     if !issues.is_empty() {
-        isocast_diagnostics::diagnostic!("error"; "{} problem(s) in {}", issues.len(), path.display());
+        isocast_diagnostics::diagnostic!("error"; "{} in {}", counted(issues.len(), "problem"), path.display());
         return Ok(code);
     }
 
@@ -2677,14 +2677,14 @@ fn import_obs(
     }
     let c = &imported.counts;
     let mut report = vec![format!(
-        "Imported {} of {} sources, {} scenes, {} of {} items and {} of {} filters{}.",
+        "Imported {} of {}, {}, {} of {} and {} of {}{}.",
         c.sources,
-        c.obs_sources,
-        c.scenes,
+        counted(c.obs_sources, "source"),
+        counted(c.scenes, "scene"),
         c.items,
-        c.obs_items,
+        counted(c.obs_items, "item"),
         c.filters,
-        c.obs_filters,
+        counted(c.obs_filters, "filter"),
         match &output {
             Some(path) => format!(" into {}", path.display()),
             None => String::new(),
@@ -2986,22 +2986,23 @@ fn print_report(report: &Report, json: bool) -> Result<ExitCode> {
     }
     for file in &report.files {
         println!(
-            "  {}{}  {} frames, {} dropped, {} audio dropouts",
+            "  {}{}  {}, {} dropped, {}",
             if report.takes.len() > 1 {
                 format!("take {}: ", file.take)
             } else {
                 String::new()
             },
             file.path.display(),
-            file.frames,
+            counted(file.frames, "frame"),
             file.dropped_frames,
-            file.audio_dropouts
+            counted(file.audio_dropouts, "audio dropout")
         );
     }
     for capture in &report.captures {
         println!(
-            "  {} delivered {} new frames",
-            capture.source, capture.frames_captured
+            "  {} delivered {}",
+            capture.source,
+            counted(capture.frames_captured, "new frame")
         );
     }
     for error in &report.errors {
@@ -3128,14 +3129,13 @@ fn not_recording(client: &mut Client, err: anyhow::Error) -> anyhow::Error {
 fn last_summary(report: &Report) -> String {
     let dropped: u64 = report.files.iter().map(|f| f.dropped_frames).sum();
     let mut text = format!(
-        "{:.2} s, {} file{}, {dropped} dropped frame{}",
+        "{:.2} s, {}, {}",
         report.duration_seconds,
-        report.files.len(),
-        if report.files.len() == 1 { "" } else { "s" },
-        if dropped == 1 { "" } else { "s" }
+        counted(report.files.len(), "file"),
+        counted(dropped, "dropped frame")
     );
     if !report.errors.is_empty() {
-        text.push_str(&format!(", {} error(s)", report.errors.len()));
+        text.push_str(&format!(", {}", counted(report.errors.len(), "error")));
     }
     text
 }
@@ -3384,8 +3384,11 @@ fn status(json: bool, explicit_engine: bool) -> Result<ExitCode> {
             }
             for file in &live.files {
                 println!(
-                    "  {}  {} frames, {} dropped, {} audio dropouts",
-                    file.source, file.frames, file.dropped_frames, file.audio_dropouts
+                    "  {}  {}, {} dropped, {}",
+                    file.source,
+                    counted(file.frames, "frame"),
+                    file.dropped_frames,
+                    counted(file.audio_dropouts, "audio dropout")
                 );
             }
             for level in &live.levels {
@@ -3716,7 +3719,11 @@ fn doctor(setup: Option<&Path>, folder: Option<PathBuf>, json: bool) -> Result<E
             println!("         fix: {fix}");
         }
     }
-    println!("{problems} problem(s), {warnings} warning(s)");
+    println!(
+        "{}, {}",
+        counted(problems, "problem"),
+        counted(warnings, "warning")
+    );
     Ok(code)
 }
 
@@ -3837,9 +3844,9 @@ fn capacity(
         );
     } else {
         println!(
-            "{}: {} H.264/HEVC engine(s), {:.0} Mpx/s each",
+            "{}: {}, {:.0} Mpx/s each",
             estimate.chip,
-            estimate.encode_engines,
+            counted(estimate.encode_engines, "H.264/HEVC engine"),
             estimate.engine_pixels_per_second / 1e6
         );
     }
@@ -4573,14 +4580,14 @@ fn print_engine(engine: &EngineInfo) {
         format!(" ({})", engine.outputs.join(", "))
     };
     println!(
-        "Live engine: {health}{why} for {:.0} s, {}×{} at {:.2} / {} fps, {} frames drawn, {} \
+        "Live engine: {health}{why} for {:.0} s, {}×{} at {:.2} / {} fps, {} drawn, {} \
          missed",
         engine.uptime_seconds,
         canvas.width,
         canvas.height,
         engine.fps,
         canvas.fps,
-        engine.program_frames,
+        counted(engine.program_frames, "frame"),
         engine.missed_frames,
         health = if engine.worker_errors.is_empty() {
             "running"
@@ -4590,18 +4597,20 @@ fn print_engine(engine: &EngineInfo) {
     );
     let compositor = &engine.compositor;
     println!(
-        "  compositor: {:.1} µs CPU per frame (p99 {:.1}), {} draws, {} frames sent again \
+        "  compositor: {:.1} µs CPU per frame (p99 {:.1}), {}, {} sent again \
          unchanged; scenes resolved in {:.1} µs",
         compositor.cpu_us.p50,
         compositor.cpu_us.p99,
-        compositor.draws,
-        compositor.reused,
+        counted(compositor.draws, "draw"),
+        counted(compositor.reused, "frame"),
         engine.scenes.resolve_us
     );
     if engine.scenes.content > 0 {
         println!(
-            "  content: {} pictures ({:.1} MB), last drawn in {:.1} µs",
-            engine.scenes.content, engine.scenes.content_mb, engine.scenes.raster_us
+            "  content: {} ({:.1} MB), last drawn in {:.1} µs",
+            counted(engine.scenes.content, "picture"),
+            engine.scenes.content_mb,
+            engine.scenes.raster_us
         );
     }
     for source in &engine.sources {
@@ -4800,7 +4809,9 @@ fn frames(
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         println!(
-            "Saved {count} frames ({keyframes} keyframes) of {target}, {}×{} at {:.1} fps, {:.0} kb/s, to {}",
+            "Saved {} ({}) of {target}, {}×{} at {:.1} fps, {:.0} kb/s, to {}",
+            counted(count, "frame"),
+            counted(keyframes, "keyframe"),
             size.0,
             size.1,
             count as f64 / elapsed,
@@ -4918,6 +4929,7 @@ fn watch_includes_levels(params: &WatchParams) -> bool {
 /// `"type": "watching"` and `"live"`; when levels are subscribed, it also
 /// carries `"levels": []` so scripts reading `levels` cannot crash on line 1.
 fn watching_json_line(live: &Live, include_levels: bool) -> serde_json::Value {
+    let live = isocast_protocol::to_json(live).unwrap_or_default();
     if include_levels {
         serde_json::json!({ "type": "watching", "live": live, "levels": [] })
     } else {
@@ -5026,7 +5038,7 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
                     let files: Vec<String> = live
                         .files
                         .iter()
-                        .map(|f| format!("{} {} frames", f.source, f.frames))
+                        .map(|f| format!("{} {}", f.source, counted(f.frames, "frame")))
                         .collect();
                     println!(
                         "recording {:.0} s: {}",
@@ -5542,12 +5554,12 @@ fn print_stream_lines(stream: &StreamStatus) {
     }
     if stream.state != StreamState::Offline || stream.frames_sent > 0 {
         println!(
-            "  {} frames sent, {} dropped, {} audio dropouts, congestion {:.0}%, {} reconnect(s)",
-            stream.frames_sent,
+            "  {} sent, {} dropped, {}, congestion {:.0}%, {}",
+            counted(stream.frames_sent, "frame"),
             stream.dropped_frames,
-            stream.audio_dropouts,
+            counted(stream.audio_dropouts, "audio dropout"),
             stream.congestion * 100.0,
-            stream.reconnects
+            counted(stream.reconnects, "reconnect")
         );
     }
     if stream.state == StreamState::Reconnecting {
@@ -5563,8 +5575,9 @@ fn print_stream_lines(stream: &StreamStatus) {
     }
     if stream.outage_frames > 0 || stream.outage_seconds > 0.0 {
         println!(
-            "  Network outages: {} frames lost, {:.1} s reconnecting",
-            stream.outage_frames, stream.outage_seconds
+            "  Network outages: {} lost, {:.1} s reconnecting",
+            counted(stream.outage_frames, "frame"),
+            stream.outage_seconds
         );
     }
     if let Some(error) = &stream.last_error {

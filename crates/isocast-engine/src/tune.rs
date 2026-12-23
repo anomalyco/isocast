@@ -953,8 +953,9 @@ impl<P: Platform> Tuner<'_, P> {
         }
         if skipped > 0 {
             notes.push(format!(
-                "{skipped} other change(s) weren't benchmarked: from their pixel rates (and what \
-                 a lower preset did), they would neither fit nor be the closest that keeps up"
+                "{} not benchmarked: by pixel rate (and what a lower preset did), they would \
+                 neither fit nor be the closest that keeps up",
+                isocast_protocol::counted(skipped, "other change")
             ));
         }
         if let Some(Pick::AsIs) = pick

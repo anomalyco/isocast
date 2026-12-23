@@ -157,15 +157,16 @@ pub fn print(status: &ReplayStatus) {
     }
     if status.dropped_frames > 0 || status.audio_dropouts > 0 {
         println!(
-            "  missed {} frame(s) and {} audio chunk(s)",
-            status.dropped_frames, status.audio_dropouts
+            "  missed {} and {}",
+            counted(status.dropped_frames, "frame"),
+            counted(status.audio_dropouts, "audio chunk")
         );
     }
     if status.program_missed_frames > 0 {
         println!(
-            "  the program missed {} frame(s) since it started (too busy to draw them); saved \
+            "  the program missed {} since it started (too busy to draw them); saved \
              replays show the picture before longer there",
-            status.program_missed_frames
+            counted(status.program_missed_frames, "frame")
         );
     }
     if let Some(saved) = &status.last_saved {
@@ -188,10 +189,10 @@ fn label(canvas: CanvasId) -> String {
 
 fn print_saved(saved: &ReplaySaved) {
     println!(
-        "{} ({:.1} s, {} frames{}, {:.1} MB){}",
+        "{} ({:.1} s, {}{}, {:.1} MB){}",
         saved.path,
         saved.seconds,
-        saved.frames,
+        counted(saved.frames, "frame"),
         if saved.dropped_frames > 0 {
             format!(", {} missed", saved.dropped_frames)
         } else {

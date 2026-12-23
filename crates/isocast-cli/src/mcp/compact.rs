@@ -520,7 +520,7 @@ impl CompactServer {
         .map_err(|e| format!("{e:#}"))?;
 
         let mut blocks = Vec::new();
-        let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+        let mut val = isocast_protocol::to_json(&res).map_err(|e| e.to_string())?;
         let image_b64 = extract_contact_sheet_image(&mut val);
         guide::point(&mut val);
         blocks.push(ContentBlock::text(

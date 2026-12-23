@@ -4,12 +4,13 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::{Once, mpsc};
+use std::sync::{Mutex, Once, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use block2::RcBlock;
+use isocast_protocol::api::DISPLAY_ASLEEP;
 use isocast_protocol::devices::{
     Camera, CameraKind, Devices, Display, FrameRateRange, Microphone, Permission, PermissionKind,
     Permissions, VideoFormat, Window,
@@ -27,9 +28,9 @@ use objc2_av_foundation::{
 };
 use objc2_core_foundation::{CFRetained, CFUUID};
 use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayIsMain,
-    CGDisplayMode, CGGetActiveDisplayList, CGPreflightScreenCaptureAccess,
-    CGRequestScreenCaptureAccess,
+    CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayIsAsleep, CGDisplayIsBuiltin,
+    CGDisplayIsMain, CGDisplayMode, CGGetActiveDisplayList, CGGetOnlineDisplayList,
+    CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
 };
 use objc2_core_media::{
     CMAudioFormatDescriptionGetStreamBasicDescription, CMVideoFormatDescriptionGetDimensions,
@@ -284,18 +285,37 @@ fn displays() -> Result<Vec<(CGDirectDisplayID, Display)>> {
     if status.0 != 0 {
         anyhow::bail!("could not list displays (CoreGraphics error {})", status.0);
     }
+    Ok(described(&ids[..count as usize], 1))
+}
+
+/// Displays that are connected but asleep, which `displays` leaves out.
+fn sleeping_displays() -> Vec<(CGDirectDisplayID, Display)> {
+    let mut ids = [0; 32];
+    let mut count = 0;
+    let status = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if status.0 != 0 {
+        return Vec::new();
+    }
+    let ids = ids[..count as usize].iter().copied();
+    let (asleep, awake): (Vec<_>, Vec<_>) = ids.partition(|id| CGDisplayIsAsleep(*id));
+    described(&asleep, awake.len() + 1)
+}
+
+/// Those displays, main display first. One without a name is numbered, from
+/// `first`.
+fn described(ids: &[CGDirectDisplayID], first: usize) -> Vec<(CGDirectDisplayID, Display)> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
     let names = display_names();
-    let mut displays: Vec<(CGDirectDisplayID, Display)> = ids[..count as usize]
+    let mut displays: Vec<(CGDirectDisplayID, Display)> = ids
         .iter()
         .map(|&id| {
             let mode = CGDisplayCopyDisplayMode(id);
             let mode = mode.as_deref();
             let display = Display {
                 id: display_uuid(id).unwrap_or_else(|| format!("display-{id}")),
-                name: names
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Display {id}")),
+                name: names.get(&id).cloned().unwrap_or_default(),
                 main: CGDisplayIsMain(id),
                 built_in: CGDisplayIsBuiltin(id),
                 width: CGDisplayMode::pixel_width(mode) as u32,
@@ -306,23 +326,46 @@ fn displays() -> Result<Vec<(CGDirectDisplayID, Display)>> {
         })
         .collect();
     displays.sort_by_key(|(_, d)| !d.main);
-    Ok(displays)
+    for (n, (_, display)) in displays.iter_mut().enumerate() {
+        if display.name.is_empty() {
+            display.name = format!("Display {}", first + n);
+        }
+    }
+    displays
 }
 
-/// Find a display by "main", id, or name (exact, then ignoring case).
-pub(crate) fn find_display(query: &str) -> Result<(CGDirectDisplayID, Display)> {
-    let displays = displays()?;
-    let found = displays
+fn pick(
+    displays: &[(CGDirectDisplayID, Display)],
+    query: &str,
+) -> Option<(CGDirectDisplayID, Display)> {
+    displays
         .iter()
         .find(|(_, d)| (query == "main" && d.main) || d.id == query || d.name == query)
         .or_else(|| {
             displays
                 .iter()
                 .find(|(_, d)| d.name.eq_ignore_ascii_case(query))
-        });
-    match found {
-        Some(found) => Ok(found.clone()),
+        })
+        .cloned()
+}
+
+/// The name of the display `query` means, if it is connected but asleep.
+pub(crate) fn asleep(query: &str) -> Option<String> {
+    if displays().is_ok_and(|awake| pick(&awake, query).is_some()) {
+        return None;
+    }
+    pick(&sleeping_displays(), query).map(|(_, display)| display.name)
+}
+
+/// Find a display by "main", id, or name (exact, then ignoring case).
+pub(crate) fn find_display(query: &str) -> Result<(CGDirectDisplayID, Display)> {
+    let displays = displays()?;
+    match pick(&displays, query) {
+        Some(found) => Ok(found),
         None => {
+            if let Some(name) = asleep(query) {
+                anyhow::bail!("display {name:?} {DISPLAY_ASLEEP}");
+            }
             let valid: Vec<String> = displays
                 .iter()
                 .map(|(_, d)| format!("{:?} (id {})", d.name, d.id))
@@ -345,9 +388,15 @@ pub(crate) fn display_uuid(id: CGDirectDisplayID) -> Option<String> {
 
 /// Display names from AppKit, by display id. AppKit only answers on the
 /// main thread, so off it the question goes there (a daemon serves it; see
-/// `run_main_queue`). If nobody answers, displays get generic names.
+/// `run_main_queue`). Leaves out displays without a name of their own.
+/// AppKit forgets one that sleeps, so names stay once known.
 fn display_names() -> BTreeMap<CGDirectDisplayID, String> {
-    crate::on_main_thread(MAIN_QUEUE_TIMEOUT, main_thread_display_names).unwrap_or_default()
+    static LAST: Mutex<BTreeMap<CGDirectDisplayID, String>> = Mutex::new(BTreeMap::new());
+    let names = crate::on_main_thread(MAIN_QUEUE_TIMEOUT, main_thread_display_names);
+    let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
+    last.extend(names.unwrap_or_default());
+    last.retain(|_, name| !name.trim().is_empty());
+    last.clone()
 }
 
 fn main_thread_display_names() -> BTreeMap<CGDirectDisplayID, String> {
