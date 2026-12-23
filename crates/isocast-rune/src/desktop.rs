@@ -3,6 +3,8 @@ mod layout;
 mod menus;
 mod quit;
 
+#[cfg(target_os = "macos")]
+pub(crate) use layout::preview_video_layer;
 pub use layout::{Layout, PreviewPrefs};
 pub(crate) use layout::{lines, path as prefs_path, read_prefs, stage_height, write_prefs};
 pub(crate) use menus::menu_actions;

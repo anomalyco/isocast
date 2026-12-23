@@ -175,9 +175,23 @@ loop {
 show. Its thread receives frames, changes the rate and size, and hands the
 window only the newest one with its setup `revision`.
 
-- **macOS and Windows**: `compositor.rs` and `compositor/gpu.rs` draw the
-  shared texture in its place among Rune's own drawing, so dialogs and
-  guides cover it. A new picture redraws its slot, not the window.
+- **macOS**: Rune draws the IOSurface itself (`NativeSurface`), in its place
+  among its own drawing, so dialogs and guides cover it. A new picture redraws
+  its slot, not the window. The slot is released once the GPU is done with the
+  picture that replaces it.
+- **macOS, on layers** (off; `"preview_video_layer": true` in
+  `isocast-ui.json`, or `RUNE_VIDEO_LAYER=1`): Core Animation shows the
+  IOSurface on a layer under the window's own, through a hole Rune cuts in the
+  window's pixels. A new picture draws nothing, but it is a commit of its own
+  for the window server, on top of the frames the window draws for anything
+  else. So it costs less only while nothing else moves, and with a live
+  microphone the meters always do. The slot is released once the window server
+  no longer reads the surface (`IOSurfaceIsInUse`), which can take two more
+  pictures, so the app asks for a ring of five. Rune draws the picture itself
+  while it moves, during a resize, in a capture and under a blur.
+- **Windows**: `compositor.rs` and `compositor/gpu.rs` draw the shared
+  texture in its place among Rune's own drawing, so dialogs and guides cover
+  it. A new picture redraws its slot, not the window.
 - **Linux**: the pixels are read from the shared frame on the receiving
   thread. The frame is let go only after the window has drawn its
   replacement, or a blank.

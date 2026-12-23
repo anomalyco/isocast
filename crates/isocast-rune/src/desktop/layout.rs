@@ -93,6 +93,15 @@ pub(crate) fn write_prefs(path: &Path, obj: Value) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// `"preview_video_layer": true` in the preferences file, which no setting
+/// writes, has Core Animation show the previews on layers of their own. That
+/// costs less only while nothing else in the window moves, and with a live
+/// microphone the meters always do (docs/shared-frames.md).
+#[cfg(target_os = "macos")]
+pub(crate) fn preview_video_layer() -> bool {
+    read_prefs(&path()).is_ok_and(|prefs| prefs["preview_video_layer"] == json!(true))
+}
+
 impl Layout {
     pub fn load() -> Self {
         let mut l = Self::default();

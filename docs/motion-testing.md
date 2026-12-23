@@ -118,6 +118,11 @@ delivered 12.8 ms late, 0.0.12 draws 30.3 frames a second and this app 59.7. So
 run it on a Mac with a real monitor when there is one, best at the scaling
 people use.
 
+With previews on layers (`"preview_video_layer": true`, docs/shared-frames.md)
+a new picture draws no frame. Rune's `--trace` has the window draw one for each
+all the same, so there a pass says that the window keeps up, not that every
+picture reaches the screen: a build that showed 41 to 50 of 60 passed.
+
 Never on a hosted runner: it has a virtual display and shares its GPU, so its
 frame times mean nothing. The script refuses to run there; `--selfcheck`
 opens no window and runs anywhere.

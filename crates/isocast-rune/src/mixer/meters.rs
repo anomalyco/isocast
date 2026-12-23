@@ -206,7 +206,9 @@ impl Meter {
         let moved = |a: f32, b: f32| (a - b).abs() >= 0.1 || (a != b && (a == FLOOR || b == FLOOR));
         if moved(lit.rms, old.rms) || moved(lit.peak, old.peak) || moved(lit.hold, old.hold) {
             self.drawn.set(lit);
-            self.rms.set(lit.rms);
+            // Whole decibels are what is read out; each new one costs a pass over the
+            // window's accessible text.
+            self.rms.set(lit.rms.round());
             self.rev.bump();
         }
         // The next refresh, while a bar is on its way.
@@ -235,8 +237,19 @@ impl Meter {
     }
 }
 
-fn paint(mut shape: Shape, now: Reading, muted: bool, width: f32, height: f32) -> Shape {
+/// Always seven boxes, hidden ones too: with their number fixed, Rune swaps a
+/// bar's pixels in place instead of building the window's paint again.
+fn paint(shape: Shape, now: Reading, muted: bool, width: f32, height: f32) -> Shape {
     let x = |db: f32| (db - FLOOR) / -FLOOR * width;
+    let bar = |shape: Shape, left: f32, width: f32, color: rune::Color| {
+        if width > 0. && height > 0. {
+            shape.rect([left, 0., width, height], color)
+        } else {
+            shape.hidden()
+        }
+    };
+    let mut shape = shape.with_fixed_arity();
+    let mut mark = None;
     for (start, end, color) in [
         (FLOOR, -12., kit::onair()),
         (-12., -3., kit::accent()),
@@ -250,14 +263,16 @@ fn paint(mut shape: Shape, now: Reading, muted: bool, width: f32, height: f32) -
         let left = x(start);
         let rms = x(now.rms.clamp(start, end));
         let peak = x(now.peak.clamp(start, end)).max(rms);
-        shape = shape
-            .rect([left, 0., rms - left, height], color)
-            .rect([rms, 0., peak - rms, height], color.alpha(color.a * 0.5));
+        shape = bar(shape, left, rms - left, color);
+        shape = bar(shape, rms, peak - rms, color.alpha(color.a * 0.5));
         if now.hold > FLOOR + 0.5 && now.hold > start && now.hold <= end {
-            shape = shape.rect([(x(now.hold) - 1.).max(0.), 0., 1., height], color);
+            mark = Some(color);
         }
     }
-    shape
+    match mark {
+        Some(color) => bar(shape, (x(now.hold) - 1.).max(0.), 1., color),
+        None => shape.hidden(),
+    }
 }
 
 pub(crate) fn master(s: &App, key: &'static str) -> El {
@@ -331,4 +346,13 @@ fn a_bar_moves_every_refresh_until_it_is_where_the_sound_is() {
     let drawn = meter.drawn.get();
     assert_eq!((drawn.rms, drawn.peak, drawn.hold), (-40., -30., -30.));
     assert_eq!(next, f64::INFINITY);
+    // However many of its boxes show, a bar has as many: Rune draws it in place.
+    let boxes = |rms, peak, hold| {
+        paint(Shape::new(), Reading { rms, peak, hold }, false, 120., 6.)
+            .ops
+            .len()
+    };
+    assert_eq!(boxes(FLOOR, FLOOR, FLOOR), 7);
+    assert_eq!(boxes(-30., -18., -18.), 7);
+    assert_eq!(boxes(0., 0., 0.), 7);
 }

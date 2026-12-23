@@ -18,10 +18,18 @@ use isocast_protocol::api::{
 };
 use isocast_protocol::hello::EngineOs;
 use isocast_protocol::zoom::ZoomedItem;
-use rune::{El, LiveRev, Pixels, Tx, WakeKey, Waker, el};
+use rune::{El, Pixels, Tx, WakeKey, Waker, el};
 
 use crate::app::NEXT_REFRESH;
+#[cfg(not(target_os = "macos"))]
 pub use crate::compositor::VideoCompositor;
+
+/// Shows the newest GPU picture: Rune itself on macOS, elsewhere the slot our
+/// compositor draws in. A new one redraws its place, not the window.
+#[cfg(target_os = "macos")]
+type Screen = rune::NativeSurface;
+#[cfg(not(target_os = "macos"))]
+type Screen = rune::LiveRev;
 
 /// A first picture takes a frame or two. Only a longer wait is said.
 const PATIENCE: f64 = 0.4;
@@ -32,6 +40,16 @@ const WAKE: WakeKey = WakeKey::new(u64::from_be_bytes(*b"isofeeds"));
 /// and the window can be seen.
 const PLAYING: f64 = 0.1;
 const BEAT: WakeKey = WakeKey::new(u64::from_be_bytes(*b"isobeats"));
+
+/// Core Animation shows the GPU pictures, on layers of their own (`main`). They
+/// need no frame of the window's, and no clock.
+fn on_layers() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(target_os = "macos") && std::env::var_os("RUNE_VIDEO_LAYER").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
 /// Grace period after a window goes hidden, minimised or fully covered before
 /// unsubscribing its preview feeds: avoids tearing down and rebuilding Mach
 /// rings on a brief Cmd-Tab or drag-over, while resuming immediately on return.
@@ -128,8 +146,6 @@ struct Feed {
     pixels: Option<Pixels>,
     revision: Option<u64>,
     error: Option<String>,
-    /// Counts the GPU pictures: a new one redraws its slot, not the window.
-    fresh: LiveRev,
     /// When the newest picture came.
     at: f64,
     /// When the wait for the first picture has been long.
@@ -301,6 +317,11 @@ impl Feeds {
         let mut due = f64::INFINITY;
         let mut playing = false;
         for (target, feed) in &mut self.feeds {
+            changed |= feed.poll(now, self.follow_zooms);
+            #[cfg(target_os = "macos")]
+            if let Some(error) = feed.inbox.screen.last_error() {
+                feed.rejected.set(Some(error));
+            }
             if let Some(message) = feed.rejected.take() {
                 // A fresh inbox also discards any shared frames that arrived
                 // between the failed import and this poll.
@@ -316,8 +337,7 @@ impl Feeds {
                 feed.error.get_or_insert(message);
                 changed = true;
             }
-            changed |= feed.poll(now, self.follow_zooms);
-            playing |= now < feed.at + PLAYING;
+            playing |= now < feed.at + PLAYING && (feed.pixels.is_some() || !on_layers());
             if !feed.has_picture() && !feed.late {
                 feed.late = now >= feed.late_at;
                 changed |= feed.late;
@@ -354,7 +374,14 @@ impl Feeds {
         };
         match &feed.pixels {
             Some(pixels) => blank.pixels(pixels),
-            None if feed.shared.is_some() => crate::compositor::picture(feed.mark, &feed.fresh),
+            #[cfg(target_os = "macos")]
+            None if feed.shared.is_some() => {
+                blank.native_surface(&feed.inbox.screen, rune::SurfaceFit::Stretch)
+            }
+            #[cfg(not(target_os = "macos"))]
+            None if feed.shared.is_some() => {
+                crate::compositor::picture(feed.mark, &feed.inbox.screen)
+            }
             None => blank,
         }
     }
@@ -400,11 +427,13 @@ impl Feeds {
     }
 
     /// The compositor retains this lease through completion of the GPU pass.
+    #[cfg(not(target_os = "macos"))]
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn gpu_frame(&self, mark: u32) -> Option<Arc<SharedFrame>> {
         self.feeds.values().find(|f| f.mark == mark)?.shared.clone()
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn gpu_error(&self, mark: u32, message: String) {
         if let Some(feed) = self
@@ -427,6 +456,7 @@ enum Update {
 }
 
 struct Inbox {
+    screen: Screen,
     slot: Mutex<Slot>,
     stop: Condvar,
     visible: Arc<AtomicBool>,
@@ -436,6 +466,7 @@ struct Inbox {
 impl Default for Inbox {
     fn default() -> Self {
         Self {
+            screen: Screen::new(),
             slot: Mutex::default(),
             stop: Condvar::new(),
             visible: Arc::new(AtomicBool::new(true)),
@@ -464,6 +495,7 @@ impl Feed {
         shared: bool,
     ) -> Self {
         let inbox = Arc::new(Inbox {
+            screen: Screen::new(),
             slot: Mutex::new(Slot {
                 want: Some(want),
                 wake,
@@ -491,7 +523,6 @@ impl Feed {
             error: thread
                 .err()
                 .map(|e| format!("Could not start preview: {e}")),
-            fresh: LiveRev::new(),
             at: f64::NEG_INFINITY,
             late_at: f64::NEG_INFINITY,
             late: false,
@@ -510,6 +541,18 @@ impl Feed {
         #[cfg_attr(target_os = "linux", allow(unused_variables))] follow_zooms: bool,
     ) -> bool {
         let update = self.inbox.slot.lock().unwrap().latest.take();
+        #[cfg(target_os = "macos")]
+        if !on_layers() {
+            match &update {
+                Some(Update::Gpu(frame)) => {
+                    if let Err(error) = self.inbox.show(frame) {
+                        self.rejected.set(Some(error.to_string()));
+                    }
+                }
+                Some(_) => self.inbox.screen.clear(),
+                None => {}
+            }
+        }
         if matches!(&update, Some(update) if !matches!(update, Update::Lost(_))) {
             self.at = now;
         }
@@ -530,8 +573,9 @@ impl Feed {
                 let same =
                     self.shared.as_ref().is_some_and(still) && self.revision == frame.revision;
                 self.revision = frame.revision;
+                #[cfg(not(target_os = "macos"))]
+                self.inbox.screen.bump();
                 self.shared = Some(frame);
-                self.fresh.bump();
                 if same {
                     return false;
                 }
@@ -559,6 +603,8 @@ impl Feed {
 impl Drop for Feed {
     fn drop(&mut self) {
         self.shared = None;
+        #[cfg(target_os = "macos")]
+        self.inbox.screen.clear();
         let mut slot = self.inbox.slot.lock().unwrap();
         slot.want = None;
         slot.wake = None;
@@ -578,7 +624,22 @@ impl Inbox {
         );
     }
 
+    /// Gives Rune the engine's own surface to show. Its slot goes back to the
+    /// engine once nothing reads it any more.
+    #[cfg(target_os = "macos")]
+    fn show(&self, frame: &Arc<SharedFrame>) -> Result<()> {
+        use rune::native_surface::{ColorInfo, macos::PixelBuffer};
+
+        let lease = frame.clone();
+        PixelBuffer::from_io_surface(frame.surface().io_surface(), ColorInfo::default())
+            .map(|picture| picture.on_release(move || drop(lease)))
+            .and_then(|picture| self.screen.push(picture, frame.time))
+            .map_err(anyhow::Error::msg)
+    }
+
     fn push(&self, update: Update) {
+        #[cfg(target_os = "macos")]
+        let gone = on_layers() && !matches!(update, Update::Gpu(_));
         let (old, wake) = {
             let mut slot = self.slot.lock().unwrap();
             if slot.want.is_none() {
@@ -594,6 +655,10 @@ impl Inbox {
         // Returning a shared slot can write to the daemon. Never do it
         // under the lock the window takes.
         drop(old);
+        #[cfg(target_os = "macos")]
+        if gone {
+            self.screen.clear();
+        }
         self.arrived.notify();
         if let Some(wake) = wake {
             wake();
@@ -653,13 +718,20 @@ impl Inbox {
             max_width,
             max_height,
             fps: Some(want.fps),
-            slots: None,
+            // From a layer, the window server can still be reading the last two
+            // pictures while the newest shows and the engine draws the next.
+            // With its usual four slots it ran out, and pictures were missed.
+            slots: on_layers().then_some(5),
             filtered: true,
         })?;
         let control = stream.controller();
         // The daemon bounds this by the slots in its current and retiring
         // rings. Keep the last reference here so ordinary release IPC and GPU
         // resource destruction run on the receiver, not the window thread.
+        // It also keeps a slot until the picture after its replacement comes:
+        // the replacement is on screen by then, and Cover counts a slot that
+        // is back as one nobody sees. With layers Rune asks the window server
+        // when that is, and the engine may be waiting for the slot.
         let mut leases = Vec::<Arc<SharedFrame>>::new();
         while let Some(next) = self.want() {
             leases.retain(|f| Arc::strong_count(f) > 1);
@@ -674,9 +746,17 @@ impl Inbox {
             let Some(frame) = stream.newest(Some(Duration::from_millis(50)))? else {
                 continue;
             };
-            *received = true;
             let frame = Arc::new(frame);
-            leases.push(frame.clone());
+            // At once, or a window that is busy drawing its meters would show it a
+            // refresh later than one at rest.
+            #[cfg(target_os = "macos")]
+            if on_layers() {
+                self.show(&frame)?;
+            }
+            *received = true;
+            if !on_layers() {
+                leases.push(frame.clone());
+            }
             #[cfg(target_os = "linux")]
             self.shared_pixels(frame)?;
             #[cfg(not(target_os = "linux"))]
@@ -851,7 +931,6 @@ fn cover_waits_for_the_linux_projector_to_replace_or_blank_the_copy() -> Result<
             pixels: None,
             revision: None,
             error: None,
-            fresh: LiveRev::new(),
             at: f64::NEG_INFINITY,
             late_at: 0.,
             late: false,
@@ -904,7 +983,6 @@ fn the_displays_clock_runs_only_while_pictures_come() {
             pixels: None,
             revision: None,
             error: None,
-            fresh: LiveRev::new(),
             at: f64::NEG_INFINITY,
             late_at: f64::INFINITY,
             late: false,
@@ -954,6 +1032,7 @@ fn hidden_window_unsubscribes_after_grace_while_visible_projector_keeps_pictures
         });
         feeds.set_waker(wake.clone());
         let inbox = Arc::new(Inbox {
+            screen: Screen::new(),
             slot: Mutex::new(Slot {
                 want: Some(Want {
                     width: 640,
@@ -981,7 +1060,6 @@ fn hidden_window_unsubscribes_after_grace_while_visible_projector_keeps_pictures
                 pixels: None,
                 revision: None,
                 error: None,
-                fresh: LiveRev::new(),
                 at: f64::NEG_INFINITY,
                 late_at: f64::INFINITY,
                 late: false,
