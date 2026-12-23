@@ -87,6 +87,13 @@ pub enum MacWriter {
 impl isocast_engine::FileWriter for MacWriter {
     type Frame = PixelBuffer;
 
+    fn poll_device(&mut self) -> anyhow::Result<()> {
+        match self {
+            Self::Asset(w) => w.poll_device(),
+            Self::CrashSafe(w) => w.poll_device(),
+        }
+    }
+
     fn hardware_accelerated(&self) -> Option<bool> {
         match self {
             Self::Asset(w) => w.hardware_accelerated(),

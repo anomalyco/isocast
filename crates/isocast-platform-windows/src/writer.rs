@@ -16,8 +16,10 @@ use isocast_engine::{
 use isocast_mux::{Config, Framing, Progress, VideoCodec, VideoConfig, VideoPacket, mp4};
 use isocast_protocol::{Codec, Container};
 
+use isocast_engine::record::pressure::EncoderPressure;
+
 use crate::encoder::{
-    PressureState, STALL_PENDING, admit_protected, clear_pressure, is_stalled, iso_pending_limit,
+    STALL_PENDING, admit_protected, clear_pressure, is_stalled, iso_pending_limit,
     release_if_stale, set_priority, should_hold_iso,
 };
 use crate::{Frame, VideoEncoding, WindowsVideoEncoder};
@@ -1457,7 +1459,7 @@ impl FileWriter for VideoWriter {
                 .recovery
                 .priority
                 .as_ref()
-                .map_or(0, PressureState::refused)
+                .map_or(0, EncoderPressure::refused)
     }
 
     fn set_recovery(&mut self, context: isocast_engine::record::recovery::OutputRecovery) {

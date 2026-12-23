@@ -395,12 +395,42 @@ impl FileWriter for AssetWriter {
         autoreleasepool(|_| self.start_at(at))
     }
 
+    fn poll_device(&mut self) -> Result<()> {
+        let fps = self.frame_duration.timescale.max(1) as u32;
+        if self
+            .priority
+            .as_ref()
+            .is_some_and(|p| p.is_stalled() && p.stale(fps))
+            && self.start.is_some()
+            && !self.pending_video.is_empty()
+            && let Err(err) = autoreleasepool(|_| self.drain_ready())
+        {
+            if let Some(priority) = &mut self.priority {
+                priority.clear();
+            }
+            return Err(err);
+        }
+        let drained = self.pending_video.len() <= 2;
+        if let Some(priority) = &mut self.priority {
+            priority.release_if_stale(fps, drained);
+        }
+        Ok(())
+    }
+
     fn append_video(&mut self, frame: &PixelBuffer, pts: Time) -> Result<bool> {
-        autoreleasepool(|_| self.append_frame(frame, pts))
+        autoreleasepool(|_| self.append_frame(frame, pts)).inspect_err(|_| {
+            if let Some(priority) = &mut self.priority {
+                priority.clear();
+            }
+        })
     }
 
     fn skip_video(&mut self, _pts: Time) -> Result<()> {
-        autoreleasepool(|_| self.drain_ready())
+        autoreleasepool(|_| self.drain_ready()).inspect_err(|_| {
+            if let Some(priority) = &mut self.priority {
+                priority.clear();
+            }
+        })
     }
 
     // Developer mode (#47): frames waiting for AVAssetWriter's input.
@@ -409,7 +439,11 @@ impl FileWriter for AssetWriter {
     }
 
     fn append_audio(&mut self, track: usize, samples: &[f32], pts: Time) -> Result<bool> {
-        autoreleasepool(|_| self.append_samples(track, samples, pts))
+        autoreleasepool(|_| self.append_samples(track, samples, pts)).inspect_err(|_| {
+            if let Some(priority) = &mut self.priority {
+                priority.clear();
+            }
+        })
     }
 
     fn finish(self, end: Time) -> Result<Finished> {

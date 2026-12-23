@@ -378,90 +378,31 @@ fn select_recording<T>(
 /// and matching macOS's pending-video threshold).
 pub(crate) const STALL_PENDING: usize = 2;
 
-/// An unfed protected output that has drained below `STALL_PENDING` releases
-/// stale pressure after this many frame periods without a new submission.
-const STALE_FRAMES: u32 = 3;
-
 pub(crate) fn frame_period(fps: u32) -> Duration {
     Duration::from_secs(1) / fps.max(1)
 }
 
-pub(crate) struct PressureState {
-    inner: EncoderPressure,
-    stalled: bool,
-    last_feed: Option<Instant>,
-}
-
-impl PressureState {
-    pub(crate) fn new(canvas: CanvasId) -> Self {
-        Self {
-            inner: EncoderPressure::new(canvas),
-            stalled: false,
-            last_feed: None,
-        }
-    }
-
-    pub(crate) fn canvas(&self) -> CanvasId {
-        self.inner.canvas
-    }
-
-    pub(crate) fn refused(&self) -> u64 {
-        self.inner.refused()
-    }
-
-    pub(crate) fn is_stalled(&self) -> bool {
-        self.stalled
-    }
-
-    pub(crate) fn set(&mut self, stalled: bool) {
-        self.set_at(stalled, Instant::now());
-    }
-
-    fn set_at(&mut self, stalled: bool, now: Instant) {
-        self.inner.set(stalled);
-        self.stalled = stalled;
-        self.last_feed = Some(now);
-    }
-
-    /// Clear pressure without claiming a fresh feed, so an idle output remains
-    /// eligible to advance ISO recovery in `release_if_stale`.
-    pub(crate) fn clear(&mut self) {
-        self.inner.set(false);
-        self.stalled = false;
-    }
-
-    pub(crate) fn stale_at(&self, now: Instant, fps: u32) -> bool {
-        self.last_feed.is_some_and(|at| {
-            now.saturating_duration_since(at) >= frame_period(fps).saturating_mul(STALE_FRAMES)
-        })
-    }
-
-    pub(crate) fn stale(&self, fps: u32) -> bool {
-        self.stale_at(Instant::now(), fps)
-    }
-}
-
-pub(crate) fn set_priority(slot: &mut Option<PressureState>, canvas: CanvasId) {
-    if slot.as_ref().is_some_and(|p| p.canvas() == canvas) {
+pub(crate) fn set_priority(slot: &mut Option<EncoderPressure>, canvas: CanvasId) {
+    if slot.as_ref().is_some_and(|p| p.canvas == canvas) {
         return;
     }
-    *slot = Some(PressureState::new(canvas));
+    *slot = Some(EncoderPressure::new(canvas));
 }
 
-pub(crate) fn clear_pressure(slot: &mut Option<PressureState>) {
+pub(crate) fn clear_pressure(slot: &mut Option<EncoderPressure>) {
     if let Some(priority) = slot {
         priority.clear();
     }
 }
 
-pub(crate) fn admit_protected(slot: &mut Option<PressureState>, shares_hardware: bool) -> bool {
+pub(crate) fn admit_protected(slot: &mut Option<EncoderPressure>, shares_hardware: bool) -> bool {
     let Some(priority) = slot else {
         return true;
     };
     let admitted = if shares_hardware {
-        priority.inner.admit()
+        priority.admit()
     } else {
-        priority.inner.admit_governor()
+        priority.admit_governor()
     };
     if !admitted {
         priority.clear();
@@ -469,30 +410,14 @@ pub(crate) fn admit_protected(slot: &mut Option<PressureState>, shares_hardware:
     admitted
 }
 
-/// Drop stale pressure once an output has stopped being fed and its in-flight
-/// work has drained, and keep probing ISO share recovery while it remains idle.
-/// Returns true when this call transitioned the output out of the stalled state.
 pub(crate) fn release_if_stale(
-    slot: &mut Option<PressureState>,
+    slot: &mut Option<EncoderPressure>,
     now: Instant,
     fps: u32,
     in_flight: usize,
 ) -> bool {
-    let Some(priority) = slot else {
-        return false;
-    };
-    if in_flight > STALL_PENDING || !priority.stale_at(now, fps) {
-        return false;
-    }
-    if priority.stalled {
-        priority.clear();
-        return true;
-    }
-    let (pressure, iso, _) = isocast_engine::record::pressure::snapshot();
-    if pressure == 0 && iso < 100 {
-        priority.clear();
-    }
-    false
+    slot.as_mut()
+        .is_some_and(|priority| priority.release_if_stale_at(now, fps, in_flight <= STALL_PENDING))
 }
 
 pub(crate) fn is_stalled(
@@ -547,7 +472,7 @@ pub struct WindowsVideoEncoder {
     /// Declared before `encoder` so dropping releases encoder pressure before
     /// a slow native session teardown. Used only by live `VideoEncoder` calls;
     /// `VideoWriter` owns its own guard across recovery and rollover.
-    priority: Option<PressureState>,
+    priority: Option<EncoderPressure>,
     route: Option<Arc<isocast_protocol::api::WindowsEncoderRoute>>,
     encoder: Encoder,
     backend: EncoderBackend,
@@ -1118,7 +1043,7 @@ impl VideoEncoder for WindowsVideoEncoder {
     }
     type Frame = Frame;
     fn intentional_video_drops(&self) -> u64 {
-        self.priority.as_ref().map_or(0, PressureState::refused)
+        self.priority.as_ref().map_or(0, EncoderPressure::refused)
     }
     fn prioritize_video(&mut self, canvas: isocast_protocol::CanvasId) {
         set_priority(&mut self.priority, canvas);
@@ -1305,7 +1230,7 @@ mod preflight_tests {
 #[cfg(test)]
 mod pressure_tests {
     use super::*;
-    use isocast_engine::record::pressure::{self, IsoCredit};
+    use isocast_engine::record::pressure::{self, IsoCredit, STALE_FRAMES};
     use parking_lot::Mutex;
     use std::thread;
 
@@ -1383,7 +1308,7 @@ mod pressure_tests {
         assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 1);
         set_priority(&mut slot, CanvasId::Main);
         assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 1);
-        assert_eq!(slot.as_ref().unwrap().canvas(), CanvasId::Main);
+        assert_eq!(slot.as_ref().unwrap().canvas, CanvasId::Main);
         drop(slot);
         assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 0);
     }
