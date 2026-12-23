@@ -47,6 +47,17 @@ pub(super) fn entries(s: &App) -> Vec<El> {
     items.push(entry("locked", "Lock Source", Some(item.locked), |s| {
         transform(s, "locked");
     }));
+    let path = s.session.selection.as_ref().map_or("", |sel| &sel.path);
+    for (name, key, on) in super::mask_choices(s, path) {
+        let path = path.to_owned();
+        items.push(entry(format!("mask:{key}"), name, Some(on), move |s| {
+            if on {
+                super::leave_mask(s);
+            } else {
+                super::edit_mask(s, &path, &key);
+            }
+        }));
+    }
     if !chain.iter().any(|it| it.locked) && !s.canvas.locked && item.rect.is_some() {
         for &(action, title) in ACTIONS {
             items.push(entry(action, title, None, move |s| {

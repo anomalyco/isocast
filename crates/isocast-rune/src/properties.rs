@@ -277,7 +277,30 @@ fn reload(s: &mut App) {
     }
 }
 
-fn apply(s: &mut App, close: bool) {
+/// What Apply goes on to once the changes are in.
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    Stay,
+    Close,
+    /// Edit this filter, a mask, on the picture.
+    EditMask(usize),
+}
+
+impl Then {
+    fn go(self, s: &mut App) {
+        let id = s.arg.clone();
+        match self {
+            Self::Stay => reload(s),
+            Self::Close => s.close_dialog(),
+            Self::EditMask(at) => {
+                s.close_dialog();
+                crate::canvas::edit_filter(s, &id, at);
+            }
+        }
+    }
+}
+
+fn apply(s: &mut App, then: Then) {
     if s.properties.saving {
         return;
     }
@@ -299,11 +322,7 @@ fn apply(s: &mut App, close: bool) {
     if patch == json!({}) && calls.is_empty() {
         set_cue(s);
         s.properties.cue = None;
-        if close {
-            s.close_dialog();
-        } else {
-            reload(s);
-        }
+        then.go(s);
         return;
     }
     if !s.connected() {
@@ -317,7 +336,7 @@ fn apply(s: &mut App, close: bool) {
     if patch == json!({}) {
         set_cue(s);
         s.properties.cue = None;
-        return finish(s, calls.into(), close);
+        return finish(s, calls.into(), then);
     }
     s.edit_then(patch, move |s, ok| {
         // It may be the change that made it a countdown.
@@ -328,24 +347,20 @@ fn apply(s: &mut App, close: bool) {
             return;
         }
         if ok && !calls.is_empty() {
-            return finish(s, calls.into(), close);
+            return finish(s, calls.into(), then);
         }
         s.properties.saving = false;
         if ok {
-            if close {
-                s.close_dialog();
-            } else {
-                reload(s);
-            }
+            then.go(s);
         }
     });
 }
 
 /// What a patch can't do, one call after the other.
-fn finish(s: &mut App, mut calls: VecDeque<Method>, close: bool) {
+fn finish(s: &mut App, mut calls: VecDeque<Method>, then: Then) {
     let Some(next) = calls.pop_front() else {
-        if close {
-            return s.close_dialog();
+        if then != Then::Stay {
+            return then.go(s);
         }
         // The setup may not have been read again yet; the answers have.
         let hidden = s.properties.source[hidden::FIELD].clone();
@@ -361,7 +376,7 @@ fn finish(s: &mut App, mut calls: VecDeque<Method>, close: bool) {
         match reply {
             Ok(answer) => {
                 hidden::answered(&mut s.properties, &id, answer);
-                finish(s, calls, close);
+                finish(s, calls, then);
             }
             Err(error) => {
                 s.properties.saving = false;
@@ -563,10 +578,12 @@ pub fn dialog(s: &App) -> Option<El> {
                 }));
         if dirty {
             footer = footer.child(kit::button("properties/apply", "Apply", |s| {
-                apply(s, false)
+                apply(s, Then::Stay)
             }));
         }
-        footer = footer.child(kit::primary("properties/ok", "OK", |s| apply(s, true)));
+        footer = footer.child(kit::primary("properties/ok", "OK", |s| {
+            apply(s, Then::Close)
+        }));
     }
     Some(kit::sheet(
         &format!("{heading} for “{name}”"),

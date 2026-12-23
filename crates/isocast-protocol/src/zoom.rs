@@ -81,6 +81,18 @@ pub struct MouseZoomed {
     pub warnings: Vec<String>,
 }
 
+/// What one item of a program or preview frame shows of its source while
+/// the source is zoomed to the mouse, for marks a client draws over it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ZoomedItem {
+    /// The item: its id, else its source, after those of the groups it is
+    /// in (`group/screen`).
+    pub item: String,
+    /// The part of the source's picture, as its filters leave it, that
+    /// fills the item: left, top, right and bottom, from 0 to 1.
+    pub shows: [f32; 4],
+}
+
 /// Whether sources of `kind` can zoom to the mouse (see [`ZOOM_KINDS`]).
 pub fn zoomable(kind: &SourceKind) -> bool {
     ZOOM_KINDS.contains(&kind.label())

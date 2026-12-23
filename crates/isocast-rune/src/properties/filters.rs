@@ -3,7 +3,7 @@
 use rune::{El, col, el, row};
 use serde_json::{Value, json};
 
-use super::{State, changes, choice, fields, form, line, schema, scroll};
+use super::{State, Then, apply, changes, choice, fields, form, line, schema, scroll};
 use crate::{App, kit, model};
 
 const VIDEO: &str = "filters";
@@ -364,6 +364,17 @@ pub(super) fn editor(s: &App) -> El {
             ));
         }
         let list = sel.list;
+        if f["kind"] == "shape_mask"
+            && f["enabled"] != false
+            && crate::canvas::shows(s, &s.arg)
+            && let Some(at) = items.iter().position(|item| item == f)
+        {
+            tools = tools.child(kit::quiet(
+                "properties/filter/on-picture",
+                "Edit on Picture",
+                move |s| apply(s, Then::EditMask(at)),
+            ));
+        }
         tools = tools
             .child(kit::quiet(
                 "properties/filter/duplicate",

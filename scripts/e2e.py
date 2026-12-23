@@ -3378,6 +3378,21 @@ def zoom_run(points, spans, times, bounds, rest, amount):
     return out
 
 
+def zoom_said(e, seconds):
+    """What the program's frames say their zoomed items show, for a while."""
+    said, end = [], time.monotonic() + seconds
+    with engine_connection(e.sock, 10) as sock:
+        sock.sendall(b'{"jsonrpc":"2.0","id":1,"method":"shared_frames","params":{"target":"program","fps":30}}\n')
+        with sock.makefile("rb") as lines:
+            require("result" in json.loads(lines.readline()), "no shared frames")
+            while time.monotonic() < end:
+                if frame := json.loads(lines.readline()).get("frame"):
+                    said.append({z["item"]: z["shows"] for z in frame.get("zoomed", [])})
+                    done = {"release": {k: frame[k] for k in ("generation", "slot")}}
+                    sock.sendall(json.dumps(done).encode() + b"\n")
+    return said
+
+
 def scenario_mouse_zoom(e, cfg, evidence):
     """A scripted pointer on a stand-in screen whose pixels say where they
     are. The recorded pictures are read back and compared with where the
@@ -3422,12 +3437,13 @@ def scenario_mouse_zoom(e, cfg, evidence):
         {"id": "main", "items": [{"id": "s", "source": "screen", "rect": whole, "fit": "contain"}]},
         {"id": "wall", "items": [
             {"id": "plain", "source": "screen", "rect": {"x": 0, "y": 0, **cell}, "fit": "contain"},
+            {"id": "group", "rect": whole, "children": [
+                {"id": "turned", "source": "screen", "rect": turned, "fit": "cover",
+                 "style": {"transform": {"rotate": 90}}}]},
             {"id": "cropped", "source": "screen", "rect": {"x": width // 2, "y": 0, **cell}, "fit": "cover",
              "crop": crop},
             {"id": "mirrored", "source": "screen", "rect": {"x": 0, "y": height // 2, **cell}, "fit": "stretch",
-             "style": {"transform": {"flip_horizontal": True, "flip_vertical": True}}},
-            {"id": "turned", "source": "screen", "rect": turned, "fit": "cover",
-             "style": {"transform": {"rotate": 90}}}]},
+             "style": {"transform": {"flip_horizontal": True, "flip_vertical": True}}}]},
         {"id": "nested", "items": [{"id": "in", "scene": "main", "rect": {"x": width // 4, "y": height // 4, **cell}}]},
         {"id": "masks", "items": [{"id": "m", "source": "masked", "rect": whole, "fit": "contain"}]}]
     cfg["vertical"] = {"width": height, "height": width, "fps": fps, "follow_main": False,
@@ -3571,6 +3587,22 @@ def scenario_mouse_zoom(e, cfg, evidence):
         "nested": [("nested", (.25, .25, .75, .75), whole_view, straight, "screen")],
         "masks": []}
     tall = [("tall", (0, 0, 1, 1), filling((0, 0, 1, 1), aspect, 1 / aspect), straight, "screen")]
+
+    # Each frame says what its zoomed items show, for marks drawn over them.
+    e.rpc("switch_scene", {"scene": "wall"})
+    zoom(on=True)
+    time.sleep(1)
+    said = zoom_said(e, 1.5)[-1]
+    zoom(on=False)
+    said["turned"] = said.pop("group/turned", None)
+    require(said.keys() == {name for name, *_ in items["wall"]}, f"zoomed items: {said}")
+    for name, _, (bounds, rest), *_ in items["wall"]:
+        left, top, right_, bottom = said[name]
+        sides = (right_ - left) * 2 / (rest[2] - rest[0]), (bottom - top) * 2 / (rest[3] - rest[1])
+        require(max(abs(side - 1) for side in sides) < 1e-3, f"{name} isn't shown twice as large: {said[name]}")
+        require(all(low - 1e-4 < v < high + 1e-4 for v, low, high in zip(said[name], bounds[:2] * 2, bounds[2:] * 2)),
+                f"{name} shows past what it may: {said[name]}")
+    require(said["plain"] == said["mirrored"], f"the same view moved apart: {said}")
 
     errors, largest, exposed, counts = {}, {}, 0.0, collections.Counter()
 

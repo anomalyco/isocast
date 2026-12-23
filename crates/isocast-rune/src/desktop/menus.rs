@@ -458,7 +458,9 @@ pub fn key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
     } else if e.mods.is_empty() && matches!(e.key, Key::Delete | Key::Backspace) {
         sources::delete_selected(s);
     } else if e.key == Key::Escape && s.session.selection.is_some() {
-        s.select("");
+        if !canvas::leave_mask(s) {
+            s.select("");
+        }
     } else {
         return canvas::key(s, e);
     }

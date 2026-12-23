@@ -366,8 +366,10 @@ fn quick_transitions(ms: u32) -> [(&'static str, &'static str, Transition); 3] {
     ]
 }
 
-/// Studio Mode's buttons between the monitors, for Search.
+/// The masks to edit on the picture and Studio Mode's buttons between the
+/// monitors, for Search.
 pub fn actions(s: &App, out: &mut Vec<Item>) {
+    super::editor::actions(s, out);
     let staged = s.session.staged().filter(|_| s.session.studio);
     let setup = s.session.setup.as_deref();
     let Some(scene) = staged.and_then(|id| model::find_scene(setup?, id)) else {

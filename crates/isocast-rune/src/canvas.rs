@@ -2,7 +2,10 @@
 //! subscription sizes; all editor geometry lives in canvas pixels.
 mod editor;
 mod geometry;
+mod mask;
 mod menus;
+#[cfg(test)]
+mod tests;
 mod transforms;
 
 use std::cell::Cell;
@@ -15,7 +18,7 @@ use isocast_protocol::{
 };
 use rune::{ChromeInsets, Color, Cx, El, col, el, row};
 
-pub use editor::{key, nudge};
+pub use editor::{edit_filter, edit_mask, key, leave_mask, mask_choices, nudge, shows};
 pub use menus::actions;
 pub use transforms::transform;
 

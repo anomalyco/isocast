@@ -87,6 +87,7 @@ pub(crate) struct Source<F> {
     pub(crate) slot: Arc<FrameSlot<F>>,
     pub(crate) grid: Option<(Time, u32)>,
     pub(crate) drawn: Option<Arc<Drawn>>,
+    pub(crate) zoomed: Option<Arc<Zoomed>>,
 }
 
 /// What a program (or preview) frame was drawn from: the setup revision,
@@ -100,13 +101,18 @@ pub(crate) struct Stamp {
 /// What recent program frames were drawn from, as contiguous `[first, last]`
 /// tick runs per `Stamp`. A still scene collapses into one run so a late or
 /// resized monitor reading an earlier unchanged tick never loses its revision.
-pub(crate) type Drawn = Mutex<VecDeque<(Time, Time, Stamp)>>;
+pub(crate) type Drawn = Runs<Stamp>;
+
+/// What the items zoomed to the mouse show in recent frames, likewise.
+pub(crate) type Zoomed = Runs<Vec<isocast_protocol::zoom::ZoomedItem>>;
+
+type Runs<T> = Mutex<VecDeque<(Time, Time, T)>>;
 
 /// Distinct stamp runs kept: more than any frame waits to be streamed.
 const DRAWN_KEPT: usize = 32;
 
 /// Note that the frame at `tick` was drawn from `stamp`.
-pub(crate) fn drawn(drawn: &Drawn, tick: Time, stamp: Stamp) {
+pub(crate) fn drawn<T: PartialEq>(drawn: &Runs<T>, tick: Time, stamp: T) {
     let mut drawn = drawn.lock();
     if let Some((_, last, current)) = drawn.back_mut()
         && *current == stamp
@@ -122,13 +128,13 @@ pub(crate) fn drawn(drawn: &Drawn, tick: Time, stamp: Stamp) {
 }
 
 /// What the frame at `tick` was drawn from, if known.
-pub(crate) fn stamp_at(drawn: &Drawn, tick: Time) -> Option<Stamp> {
+pub(crate) fn stamp_at<T: Clone>(drawn: &Runs<T>, tick: Time) -> Option<T> {
     let drawn = drawn.lock();
     drawn
         .iter()
         .rev()
         .find(|(first, last, _)| tick >= *first && tick <= *last)
-        .map(|(_, _, stamp)| *stamp)
+        .map(|(_, _, stamp)| stamp.clone())
 }
 
 pub(crate) struct Shared {
@@ -397,6 +403,7 @@ fn run<P: Platform>(
             slot,
             mut grid,
             drawn,
+            ..
         } = match source(fps) {
             Ok(source) => source,
             Err(why) => return end(streams, key, shared, &why),

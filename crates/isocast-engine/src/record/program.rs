@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
+use isocast_protocol::zoom::ZoomedItem;
 use isocast_protocol::{Crop, Filter, ItemTransition, MatteLayout, Stinger, TransitionKind};
 
 use super::scenes::{MaskUse, ProgramScenes};
@@ -732,6 +733,16 @@ impl<P: Platform> Compositor<P> {
     /// The scene `id` (the first scene if `None`), as an index.
     fn scene(&self, id: Option<&str>) -> Option<usize> {
         self.list.as_ref()?.compiled().scene_index(id)
+    }
+
+    /// What the items zoomed to the mouse show in the frame of `on_air` just
+    /// drawn.
+    pub(super) fn zoomed(&self, on_air: Option<&OnAir>) -> Vec<ZoomedItem> {
+        let scene = self.scene(on_air.map(|on_air| &*on_air.scene));
+        match (&self.list, scene) {
+            (Some(list), Some(scene)) => list.zoomed_items(scene),
+            _ => Vec::new(),
+        }
     }
 
     /// Forget what `feed` drew last (it isn't wanted any more), so its

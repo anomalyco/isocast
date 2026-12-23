@@ -17,7 +17,7 @@ client                                   isocastd
   │ ◀── {"ring":{generation,width,height,slots,token}}
   │ ── Mach request (token) to `service` ──▶
   │ ◀── Mach reply: one IOSurface send right per slot
-  │ ◀── {"frame":{generation,slot,time,revision}}   (per frame)
+  │ ◀── {"frame":{generation,slot,time,revision,zoomed}}   (per frame)
   │ ── {"release":{generation,slot}} ──────▶ (when its GPU is done)
   │ ── {"fps":30} / {"size":{max_width,max_height}} ─▶ (any time)
 ```
@@ -51,7 +51,10 @@ client                                   isocastd
 - **Revisions.** Program and preview frames carry the setup revision they
   were drawn from, as the H.264 stream's revision records do, so the app
   draws its selection box at the layout the picture shows: box and picture
-  move in the same frame.
+  move in the same frame. Where a source is zoomed to the mouse, `zoomed`
+  says which part of it each item shows in that frame, so the handles of a
+  mask on it move with the picture too. Stills (`frame`) don't say, so there
+  such a mask is edited once the source is zoomed out.
 - **Demand.** Asking for frames keeps the program (or preview) drawn at
   the viewer's rate, through the same viewer-rate mechanism as `frames`
   (`slot_of` → `want_program`), and keeps the live engine running.

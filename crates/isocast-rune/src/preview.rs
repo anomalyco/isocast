@@ -17,6 +17,7 @@ use isocast_protocol::api::{
     Frame, FrameParams, Method, RpcError, SharedFramesParams, Snapshot, SnapshotParams,
 };
 use isocast_protocol::hello::EngineOs;
+use isocast_protocol::zoom::ZoomedItem;
 use rune::{El, LiveRev, Pixels, Tx, WakeKey, Waker, el};
 
 use crate::app::NEXT_REFRESH;
@@ -68,6 +69,8 @@ pub struct Feeds {
     generation: u64,
     next_mark: u32,
     changed: bool,
+    /// Something is drawn over the picture where a zoomed item shows it.
+    follow_zooms: bool,
     /// Linux copies a shared picture into Rune pixels. The window can
     /// stall after polling but before it actually redraws those pixels.
     #[cfg(target_os = "linux")]
@@ -86,6 +89,7 @@ impl Default for Feeds {
             generation: 0,
             next_mark: 0,
             changed: false,
+            follow_zooms: false,
             #[cfg(target_os = "linux")]
             displayed: std::cell::RefCell::new(Vec::new()),
         }
@@ -212,7 +216,7 @@ impl Feeds {
         loop {
             let seq = *self.arrived.seq.lock().unwrap();
             for feed in self.feeds.values_mut() {
-                if feed.poll(now) {
+                if feed.poll(now, self.follow_zooms) {
                     self.changed = true;
                 }
             }
@@ -312,7 +316,7 @@ impl Feeds {
                 feed.error.get_or_insert(message);
                 changed = true;
             }
-            changed |= feed.poll(now);
+            changed |= feed.poll(now, self.follow_zooms);
             playing |= now < feed.at + PLAYING;
             if !feed.has_picture() && !feed.late {
                 feed.late = now >= feed.late_at;
@@ -378,6 +382,17 @@ impl Feeds {
 
     pub fn revision(&self, target: &str) -> Option<u64> {
         self.feeds.get(target)?.revision
+    }
+
+    /// What the items zoomed to the mouse show in the picture of `target`,
+    /// if it is one that says.
+    pub fn zoomed(&self, target: &str) -> Option<&[ZoomedItem]> {
+        Some(&self.feeds.get(target)?.shared.as_ref()?.zoomed)
+    }
+
+    /// Whether a zoom that moves changes more than the picture.
+    pub fn follow_zooms(&mut self, on: bool) {
+        self.follow_zooms = on;
     }
 
     pub fn error(&self, target: &str) -> Option<&str> {
@@ -489,7 +504,7 @@ impl Feed {
     }
 
     /// Whether anything but the picture itself is new.
-    fn poll(&mut self, now: f64) -> bool {
+    fn poll(&mut self, now: f64, follow_zooms: bool) -> bool {
         let update = self.inbox.slot.lock().unwrap().latest.take();
         if matches!(&update, Some(update) if !matches!(update, Update::Lost(_))) {
             self.at = now;
@@ -507,7 +522,9 @@ impl Feed {
             }
             #[cfg(not(target_os = "linux"))]
             Some(Update::Gpu(frame)) => {
-                let same = self.shared.is_some() && self.revision == frame.revision;
+                let still = |old: &Arc<SharedFrame>| !follow_zooms || old.zoomed == frame.zoomed;
+                let same =
+                    self.shared.as_ref().is_some_and(still) && self.revision == frame.revision;
                 self.revision = frame.revision;
                 self.shared = Some(frame);
                 self.fresh.bump();
