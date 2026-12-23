@@ -7,6 +7,7 @@ mod canvas;
 #[cfg(test)]
 mod checks;
 mod client;
+#[cfg(not(target_os = "macos"))]
 mod compositor;
 mod controls;
 mod cover;
@@ -74,6 +75,11 @@ const FONTS: &[&[u8]] = &[
 ];
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("RUNE_VIDEO_LAYER").is_none() && desktop::preview_video_layer() {
+        // SAFETY: before Rune, logging or any worker threads start.
+        unsafe { std::env::set_var("RUNE_VIDEO_LAYER", "1") };
+    }
     #[cfg(target_os = "linux")]
     {
         if std::env::var_os("WAYLAND_DISPLAY").is_some() && x11_session::x11_session() {
@@ -176,7 +182,6 @@ fn main() -> Result<()> {
         .app_id("dev.isocast.Isocast")
         .args(flags)
         .settle_ready(std::time::Duration::from_secs(6), App::capture_ready)
-        .compositor(preview::VideoCompositor::default())
         .on_key_capture(|s, event, tx| {
             palette::key_first(s, event, tx.key_repeat(), tx.clock())
                 || s.quit == desktop::Quit::Idle && s.menu.is_none() && hotkeys::key(s, event, tx)
@@ -204,6 +209,10 @@ fn main() -> Result<()> {
                 QuitResponse::Defer
             }
         });
+    #[cfg(not(target_os = "macos"))]
+    {
+        window = window.compositor(preview::VideoCompositor::default());
+    }
     #[cfg(target_os = "linux")]
     {
         window = window.on_frame_drawn(|rt| rt.state.feeds.drawn());
