@@ -29,8 +29,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use isocast_engine::{
-    AudioEncoder, FileWriter, Finished, LiveAudioSpec, RepairedFile, SAMPLE_RATE, Time, WriterSpec,
+    AudioEncoder, FileWriter, Finished, Kept, LiveAudioSpec, RepairedFile, SAMPLE_RATE, Time,
+    WriterSpec,
 };
+use isocast_mux::file::kept::Keeper;
 use isocast_protocol::Codec;
 use objc2::rc::autoreleasepool;
 
@@ -124,6 +126,7 @@ pub struct CrashSafeWriter {
     video: VideoSession,
     audio: Vec<AudioTrack>,
     path: PathBuf,
+    keeper: Keeper,
     spec: WriterSpec,
     config: Config,
     /// Video media timescale; frame times are exact multiples of it.
@@ -216,6 +219,7 @@ impl CrashSafeWriter {
             video,
             audio,
             path: spec.path.clone(),
+            keeper: Keeper::new(&spec.path),
             spec: spec.clone(),
             config: Config::from_env(),
             timescale,
@@ -779,6 +783,20 @@ impl FileWriter for CrashSafeWriter {
 
     fn finish(self, end: Time) -> Result<Finished> {
         autoreleasepool(|_| self.finish_at(end))
+    }
+
+    fn keep(&mut self, finishing: bool) -> Result<Option<Kept>> {
+        let Some(file) = &mut self.file else {
+            return Ok(None);
+        };
+        let kept = file.keep(&mut self.keeper, finishing)?;
+        if let Some(back) = kept.as_ref().and_then(|kept| kept.back.as_ref()) {
+            self.path.clone_from(back);
+        }
+        Ok(kept.map(|kept| Kept {
+            message: kept.message,
+            back: kept.back,
+        }))
     }
 
     fn cancel(mut self) {

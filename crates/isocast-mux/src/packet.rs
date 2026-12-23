@@ -127,6 +127,19 @@ pub struct Writer {
 }
 
 impl Writer {
+    /// See [`crate::file::MediaFile::keep`].
+    #[cfg(unix)]
+    pub fn keep(
+        &mut self,
+        keeper: &mut crate::file::kept::Keeper,
+        finishing: bool,
+    ) -> std::io::Result<Option<crate::file::kept::Kept>> {
+        match &mut self.mux {
+            Some(mux) => mux.keep(keeper, finishing),
+            None => Ok(None),
+        }
+    }
+
     #[cfg(windows)]
     pub fn only_reservation_header(&self) -> Result<bool> {
         self.mux

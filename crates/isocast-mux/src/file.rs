@@ -19,6 +19,10 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 
+/// Windows doesn't let a file that is being recorded be deleted or moved.
+#[cfg(unix)]
+#[path = "file/kept.rs"]
+pub mod kept;
 #[cfg(unix)]
 #[path = "file/unix.rs"]
 mod platform;
@@ -273,6 +277,30 @@ impl MediaFile {
 
     pub fn metadata(&self) -> io::Result<Metadata> {
         self.file.metadata()
+    }
+
+    /// Have `keeper` look for this file, waiting for it if it is about to
+    /// be `finishing`. One that was put back has the folder there leased.
+    #[cfg(unix)]
+    pub fn keep(
+        &mut self,
+        keeper: &mut kept::Keeper,
+        finishing: bool,
+    ) -> io::Result<Option<kept::Kept>> {
+        let kept = if finishing {
+            keeper.settle(&mut self.file)?
+        } else {
+            keeper.check(&mut self.file)
+        };
+        if let Some(folder) = kept
+            .as_ref()
+            .and_then(|kept| kept.back.as_deref())
+            .and_then(Path::parent)
+            && let Ok(folder) = Directory::for_recording(folder)
+        {
+            self._directory = folder;
+        }
+        Ok(kept)
     }
 
     /// Commit file data using sync_data (FlushFileBuffers on Windows).

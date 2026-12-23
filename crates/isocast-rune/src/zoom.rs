@@ -77,10 +77,14 @@ pub fn button(s: &App, source: &Source) -> Option<El> {
     }
     let (id, on) = (source.id.clone(), on(s, &source.id));
     let label = if on { "Zoom Out" } else { "Zoom to Mouse" };
-    let button = kit::icon("transport-zoom", "zoom-in", label, move |s| press(s, &id))
-        .size(30., 30.)
-        .role("switch")
-        .checked(on);
+    let button = kit::icon("transport-zoom", "zoom-in", label, move |s: &mut App| {
+        if !s.pressed_twice("zoom") {
+            press(s, &id);
+        }
+    })
+    .size(30., 30.)
+    .role("switch")
+    .checked(on);
     Some(if on {
         button.fill(kit::selected()).border(1., kit::accent())
     } else {

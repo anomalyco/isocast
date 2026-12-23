@@ -227,8 +227,7 @@ pub fn create(
             prefix: prefix.to_string(),
             created_at: created_at.to_string(),
         };
-        let json = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?;
-        if let Err(err) = std::fs::write(folder.join(PROJECT_FILE), json) {
+        if let Err(err) = restore(&folder, &file) {
             let _ = std::fs::remove_dir(&folder);
             return Err(err);
         }
@@ -238,6 +237,18 @@ pub fn create(
         "no free project folder name in {}",
         root.display()
     )))
+}
+
+/// Make `folder` the project `file` says, unless it has a project file: a
+/// new folder, or one that was deleted and made again while recording.
+pub fn restore(folder: &Path, file: &ProjectFile) -> std::io::Result<()> {
+    use std::io::Write;
+    let json = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
+    match std::fs::File::create_new(folder.join(PROJECT_FILE)) {
+        Ok(mut made) => made.write_all(&json),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Whether a project in `root` whose folder begins with `prefix` has `id`.

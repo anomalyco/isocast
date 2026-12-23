@@ -6,12 +6,14 @@
 //! replies and events go back to the window's thread as [`Update`]s, where
 //! `App` hands each reply to the closure that asked for it.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use isocast_client::{Client, DaemonError};
+use isocast_client::{Client, DaemonError, HangUp};
 use isocast_protocol::api::{Event, Live, Method, RpcError};
 use serde_json::Value;
 
@@ -160,6 +162,68 @@ pub fn prewarm_preview() {
         });
 }
 
+/// A local engine sends levels many times a second while it runs. This quiet,
+/// it is asked whether it is still there, and has this long to answer.
+const QUIET: Duration = Duration::from_secs(3);
+const ANSWER: Duration = Duration::from_secs(8);
+/// When the watcher last heard from the engine.
+static HEARD: Mutex<Option<Instant>> = Mutex::new(None);
+/// The connections to this computer's engine, by a number of their own.
+static OPEN: Mutex<BTreeMap<u64, HangUp>> = Mutex::new(BTreeMap::new());
+
+/// A connection in [`OPEN`], for as long as it is used.
+struct Held(u64);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        OPEN.lock().unwrap().remove(&self.0);
+    }
+}
+
+fn hold(client: &Client) -> Option<Held> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let hang_up = (!client.is_remote()).then(|| client.hang_up().ok())??;
+    OPEN.lock().unwrap().insert(id, hang_up);
+    Some(Held(id))
+}
+
+/// An engine that hangs, or that the system is slow to clear away after a
+/// crash, leaves its connections open and silent. Everything would wait for
+/// it, and the window say it is live, for as long as that takes. A remote
+/// engine's connections time out by themselves.
+fn guard() {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        if !crate::engine::is_local() || !LINK_UP.load(Ordering::SeqCst) {
+            continue;
+        }
+        let heard = *HEARD.lock().unwrap();
+        if is_gone(heard, answers) && *HEARD.lock().unwrap() == heard {
+            isocast_diagnostics::diagnostic!("warn"; "isocastd doesn't answer; reconnecting");
+            for connection in OPEN.lock().unwrap().values() {
+                connection.now();
+            }
+        }
+    }
+}
+
+fn is_gone(heard: Option<Instant>, answers: impl Fn() -> bool) -> bool {
+    heard.is_none_or(|at| at.elapsed() >= QUIET) && !answers()
+}
+
+fn answers() -> bool {
+    let deadline = Instant::now() + ANSWER;
+    let Ok(Some(mut client)) = Client::connect_local() else {
+        return false;
+    };
+    match client.call_value_until("hello", None, deadline) {
+        Ok(_) => true,
+        // An older engine doesn't know the question, but it is there.
+        Err(error) => error.downcast_ref::<DaemonError>().is_some(),
+    }
+}
+
 pub fn start(deliver: impl Fn(Update) + Send + Clone + 'static) -> Sender<Request> {
     let (tx, rx) = channel();
     let worker_deliver = deliver.clone();
@@ -174,6 +238,10 @@ pub fn start(deliver: impl Fn(Update) + Send + Clone + 'static) -> Sender<Reques
     thread::Builder::new()
         .name("isocastd events".into())
         .spawn(move || watcher(deliver))
+        .expect("spawn a thread");
+    thread::Builder::new()
+        .name("isocastd guard".into())
+        .spawn(guard)
         .expect("spawn a thread");
     tx
 }
@@ -191,7 +259,7 @@ pub fn start_urgent(deliver: impl Fn(Update) + Send + Clone + 'static) -> Sender
 }
 
 /// A worker's connection, and the link's generation it was made in.
-type Line = Option<(Client, u64)>;
+type Line = Option<(Client, u64, Option<Held>)>;
 
 fn worker<L: Default>(
     rx: Receiver<Request>,
@@ -256,11 +324,14 @@ fn answer(request: Request, client: &mut Line, deliver: &impl Fn(Update)) {
     }
     let generation = LINK_GENERATION.load(Ordering::SeqCst);
     let connection = match client.take() {
-        Some((c, at)) if at == generation => Ok(c),
-        _ => connect(),
+        Some((c, at, held)) if at == generation => Ok((c, held)),
+        _ => connect().map(|c| {
+            let held = hold(&c);
+            (c, held)
+        }),
     };
-    let mut c = match connection {
-        Ok(c) => c,
+    let (mut c, held) = match connection {
+        Ok(connection) => connection,
         Err(error) => {
             if crate::engine::is_local()
                 && let Method::BugReport(params) = &request.method
@@ -286,13 +357,13 @@ fn answer(request: Request, client: &mut Line, deliver: &impl Fn(Update)) {
     let result: anyhow::Result<Value> = c.call(request.method);
     let result = match result {
         Ok(value) => {
-            *client = Some((c, generation));
+            *client = Some((c, generation, held));
             Ok(value)
         }
         Err(error) => match error.downcast_ref::<DaemonError>() {
             // The daemon refused: the connection is still good.
             Some(refusal) => {
-                *client = Some((c, generation));
+                *client = Some((c, generation, held));
                 Err(CallError {
                     message: refusal.0.message.clone(),
                     code: Some(refusal.code()),
@@ -342,7 +413,9 @@ fn watcher(deliver: impl Fn(Update)) {
             }
             let pending = client.pending_update().cloned();
             let warning = client.handoff_warning().map(str::to_owned);
+            let _held = hold(&client);
             let (live, events) = client.watch()?;
+            *HEARD.lock().unwrap() = Some(Instant::now());
             let notice = if let Some(update) = pending {
                 let next = if update.automatic_in_app {
                     format!("Isocast updates it to {} {}.", update.target, update.when())
@@ -384,6 +457,7 @@ fn watcher(deliver: impl Fn(Update)) {
             }
             deliver(Update::Watching(Box::new(live)));
             for event in events {
+                *HEARD.lock().unwrap() = Some(Instant::now());
                 deliver(Update::Event(Box::new(event?)));
             }
             Ok(())
@@ -419,6 +493,17 @@ fn watcher(deliver: impl Fn(Update)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_quiet_engine_that_doesnt_answer_is_given_up() {
+        let now = Instant::now();
+        let Some(long_ago) = now.checked_sub(2 * QUIET) else {
+            return;
+        };
+        assert!(!is_gone(Some(now), || panic!("it was just heard")));
+        assert!(!is_gone(Some(long_ago), || true));
+        assert!(is_gone(Some(long_ago), || false));
+    }
 
     #[test]
     fn a_slow_call_holds_up_nothing_but_waits_for_what_came_before() {

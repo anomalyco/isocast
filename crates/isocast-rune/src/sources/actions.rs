@@ -5,7 +5,7 @@ use isocast_protocol::{Fit, SceneItem};
 use rune::{El, col, row};
 use serde_json::json;
 
-use super::{add, begin, current, finish, iso, item_at, items, marks_active, same_scene};
+use super::{add, begin, current, finish, iso, item_at, items, marks_active, same_scene, scope};
 
 pub(super) fn open(s: &mut App, path: &str) {
     if !path.is_empty() && !(marks_active(s) && s.sources.marked.iter().any(|v| v == path)) {
@@ -25,12 +25,18 @@ pub(super) fn properties(s: &mut App, path: &str) {
 pub(super) fn rename(s: &mut App, path: &str) {
     let Some((setup, _)) = current(s) else { return };
     let Some(item) = item_at(s, path) else { return };
-    s.sources.name = model::item_label(setup, item);
+    let name = model::item_label(setup, item);
+    s.sources.named = match (&item.source, &item.scene) {
+        (Some(id), _) => Some(("sources", id.clone())),
+        (_, Some(id)) => Some(("scenes", id.clone())),
+        _ => None,
+    };
+    s.sources.name = name;
     begin(s, "sources:rename", path);
 }
 
 fn save(s: &mut App) {
-    if s.sources.saving || !same_scene(s) {
+    if s.sources.saving || s.sources.named.is_none() && !same_scene(s) {
         return;
     }
     let name = s.sources.name.trim();
@@ -42,7 +48,8 @@ fn save(s: &mut App) {
         s.error("The item was removed.");
         return;
     };
-    finish(s, change, Some(selection), None);
+    let here = s.sources.target == scope(s);
+    finish(s, change, here.then_some(selection), None);
 }
 
 pub(super) fn rename_form(s: &App) -> El {

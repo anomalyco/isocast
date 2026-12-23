@@ -309,26 +309,28 @@ pub(super) fn remove(s: &mut App, path: &str) {
 }
 
 pub(super) fn rename(s: &App, path: &str, name: &str) -> Option<(Value, String)> {
+    if let Some((list, id)) = &s.sources.named {
+        // Whichever scene is edited by now.
+        let setup = s.session.edited_setup()?;
+        match *list {
+            "sources" => setup.source(id).map(|_| ())?,
+            _ => model::find_scene(setup, id).map(|_| ())?,
+        }
+        return Some((json!({*list: [{"id": id, "name": name}]}), path.to_owned()));
+    }
     let item = item_at(s, path)?;
-    let change = if let Some(id) = &item.source {
-        json!({"sources":[{"id":id, "name":name}]})
-    } else if let Some(id) = &item.scene {
-        json!({"scenes":[{"id":id, "name":name}]})
-    } else {
-        // Groups and inline content have no name field; the model displays
-        // the words of their key. Replace in place rather than appending.
-        let id = model::new_id(
-            name,
-            taken(s).into_iter().filter(|k| *k != model::key(item)),
-        );
-        let update = change_list(s, parent(path), |items| {
-            let i = index(items, path)?;
-            items[i]["id"] = json!(id);
-            Some(())
-        })?;
-        return Some((update, path_in(parent(path), &id)));
-    };
-    Some((change, path.to_owned()))
+    // Groups and inline content have no name field; the model displays
+    // the words of their key. Replace in place rather than appending.
+    let id = model::new_id(
+        name,
+        taken(s).into_iter().filter(|k| *k != model::key(item)),
+    );
+    let update = change_list(s, parent(path), |items| {
+        let i = index(items, path)?;
+        items[i]["id"] = json!(id);
+        Some(())
+    })?;
+    Some((update, path_in(parent(path), &id)))
 }
 
 pub(super) fn item_keys(scene: &isocast_protocol::Scene) -> Vec<&str> {

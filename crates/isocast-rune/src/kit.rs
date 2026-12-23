@@ -527,7 +527,7 @@ pub fn sheet(heading: &str, width: f32, body: El, footer: El) -> El {
                 .help_when_truncated(heading),
         )
         .children(crate::cover::in_sheet())
-        .child(icon("sheet:close", "x", "Close", App::close_dialog));
+        .child(icon("sheet:close", "x", "Close", App::dismiss_dialog));
     col()
         .key("sheet")
         .role("dialog")

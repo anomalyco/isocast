@@ -109,6 +109,7 @@ mod library;
 mod machine;
 mod mic_watch;
 mod nle;
+mod on_air;
 mod optimize;
 mod platform;
 mod plugins;
@@ -337,6 +338,7 @@ fn main() -> ExitCode {
             // First: whatever an engine starts for after this is covered.
             daemon.load_cover(cover::path());
             daemon.load_setup();
+            daemon.resume_on_air(on_air::path());
             daemon.start_history();
             daemon.load_machine();
             daemon.recover_recordings();
@@ -355,6 +357,8 @@ fn main() -> ExitCode {
             daemon.remote.load(&daemon);
             let saver = daemon.clone();
             thread::spawn(move || saver.contain("setup saver", || saver.save_live_changes()));
+            let keeper = daemon.clone();
+            thread::spawn(move || keeper.contain("on-air saver", || keeper.keep_on_air()));
             // On Ctrl-C, SIGTERM or SIGHUP, finish the files before exiting.
             let on_signal = daemon.clone();
             let handler = ctrlc::set_handler(move || {
@@ -1272,6 +1276,8 @@ struct Daemon {
     data: data::Data,
     /// Whether viewers see the cover (`cover`), for every engine it starts.
     cover: cover::Runtime,
+    /// What is on air, kept for the engine after a crash.
+    on_air: on_air::Runtime,
     /// Which screens are zoomed to the mouse (`mouse_zoom`), likewise.
     zoom: zoom::Runtime,
     /// Held while a recording picks its project folder and while a project
@@ -2100,6 +2106,7 @@ impl Daemon {
         }
         self.clear_all_live_streams();
         self.stop_engine();
+        self.on_air.stop();
         self.flush_live_save();
         self.show_log.stop();
         self.history.stop();
@@ -2683,6 +2690,7 @@ impl Daemon {
         }
         diagnostics::event(&event);
         self.show_log.on_event(&event);
+        self.on_air.on_event(&event);
         // A display went away: full-screen projectors on it close (after
         // this event goes out).
         let display_gone = match &event {
@@ -4761,6 +4769,7 @@ impl Daemon {
                         folder: None,
                         session: Some(token.clone()),
                         by: stopped_by.lock().clone().flatten(),
+                        by_itself: false,
                     },
                 );
                 return Err(err);
@@ -4799,6 +4808,7 @@ impl Daemon {
                         folder: None,
                         session: Some(token.clone()),
                         by: stopped_by.lock().clone().flatten(),
+                        by_itself: false,
                     },
                 );
                 return Err(err);
@@ -4894,6 +4904,7 @@ impl Daemon {
                     errors: manifest.errors.clone(),
                 });
             };
+            let asked_to_stop = stop.clone();
             let options = RecordOptions {
                 check_recording_only: daemon.clone(),
                 folder: Some(project.folder.clone()),
@@ -4919,6 +4930,15 @@ impl Daemon {
                 folder: project.folder.exists().then(|| project.folder.clone()),
                 session: Some(token.clone()),
                 by: stopped_by.lock().clone().flatten(),
+                by_itself: !asked_to_stop.load(Ordering::SeqCst)
+                    && match (&ended, duration) {
+                        (Ok(report), Some(planned)) => {
+                            report.duration_seconds + 1. < planned.as_secs_f64()
+                        }
+                        // One that failed to start is the caller's to tell.
+                        (Err(_), _) => files.lock().is_some(),
+                        (Ok(_), None) => true,
+                    },
             };
             let error = ended.as_ref().err().cloned();
             daemon.ended(id, ended, stopped);

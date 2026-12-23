@@ -172,6 +172,20 @@ mod handoff_tests {
     use super::*;
     use isocast_protocol::hello::Provenance;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_call_to_an_engine_that_hangs_can_be_ended() {
+        let (ours, hanging) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = Client::new(UnixStream::Local(ours)).unwrap();
+        let hang_up = client.hang_up().unwrap();
+        let (done, answer) = std::sync::mpsc::channel();
+        thread::spawn(move || done.send(client.call::<Value>(Method::Status).is_err()));
+        assert!(answer.recv_timeout(Duration::from_millis(200)).is_err());
+        hang_up.now();
+        assert_eq!(answer.recv_timeout(Duration::from_secs(5)), Ok(true));
+        drop(hanging);
+    }
+
     #[test]
     fn same_build_does_not_ask_to_stop() {
         let same = BuildIdentity {
@@ -854,6 +868,13 @@ impl Client {
         self.by.as_deref()
     }
 
+    /// A way to end this connection from another thread: whatever waits for
+    /// an answer on it gets an error. It keeps the connection open, so let
+    /// go of it with the client.
+    pub fn hang_up(&self) -> std::io::Result<HangUp> {
+        self.writer.try_clone().map(HangUp)
+    }
+
     /// Call a method and decode its result. Errors the daemon reports come
     /// back as [`DaemonError`].
     pub fn call<T: DeserializeOwned>(&mut self, method: Method) -> Result<T> {
@@ -1154,6 +1175,15 @@ impl Client {
                 line: String::new(),
             },
         ))
+    }
+}
+
+/// Ends a client's connection (see [`Client::hang_up`]).
+pub struct HangUp(UnixStream);
+
+impl HangUp {
+    pub fn now(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
     }
 }
 

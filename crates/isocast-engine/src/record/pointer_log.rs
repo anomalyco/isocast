@@ -8,7 +8,7 @@
 //! up a recording: a file that can't be written is reported once and left.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -137,6 +137,26 @@ impl PointerLog {
         Ok(began)
     }
 
+    /// Give the current take's path a file again: its folder was deleted and
+    /// has been made again.
+    pub fn put_back(&mut self, take: &mut Take) -> Result<()> {
+        let Some((_, file)) = self.file.as_mut().filter(|(of, _)| *of == take.epoch) else {
+            return Ok(());
+        };
+        let there = take.pointer.as_ref();
+        if there.is_none_or(|name| take.manifest_path.with_file_name(name).exists()) {
+            return Ok(());
+        }
+        let mut lines = Vec::new();
+        file.rewind()?;
+        file.read_to_end(&mut lines)?;
+        let (name, mut again) = create(&take.manifest_path)?;
+        again.write_all(&lines)?;
+        take.pointer = Some(name);
+        *file = again;
+        Ok(())
+    }
+
     fn append(&mut self, take: &mut Take, line: &PointerPath) -> Result<()> {
         if self.file.as_ref().is_none_or(|(of, _)| *of != take.epoch) {
             let (name, file) = create(&take.manifest_path)?;
@@ -166,6 +186,7 @@ fn create(manifest: &Path) -> Result<(String, std::fs::File)> {
         };
         let path = manifest.with_file_name(&name);
         match std::fs::File::options()
+            .read(true)
             .append(true)
             .create_new(true)
             .open(&path)
@@ -277,6 +298,41 @@ mod tests {
             mouse_zoom = { clicks = true }
         "#;
         Setup::from_toml(setup).unwrap()
+    }
+
+    #[test]
+    fn the_path_is_whole_again_after_its_folder_was_deleted() {
+        let folder =
+            std::env::temp_dir().join(format!("isocast-pointer-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let plan = TakePlan {
+            plans: Vec::new(),
+            manifest_path: folder.join("take.session.json"),
+        };
+        let mut take = Take::begin(plan, Time::from_nanos(0), Local::now());
+        let mut log = PointerLog::default();
+        let line = path(
+            "screen",
+            Time::from_nanos(0),
+            true,
+            Time::from_nanos(0),
+            &[],
+            &[],
+            |_| 0.,
+        );
+        log.append(&mut take, &line).unwrap();
+        let file = folder.join(take.pointer.clone().unwrap());
+        let one = std::fs::read(&file).unwrap();
+        log.put_back(&mut take).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), one);
+
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        log.put_back(&mut take).unwrap();
+        log.append(&mut take, &line).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), [&one[..], &one[..]].concat());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

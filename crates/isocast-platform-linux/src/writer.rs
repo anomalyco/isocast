@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use isocast_engine::{FileWriter, Finished, RepairedFile, Time, VideoEncoder, WriterSpec};
+use isocast_engine::{FileWriter, Finished, Kept, RepairedFile, Time, VideoEncoder, WriterSpec};
+use isocast_mux::file::kept::Keeper;
 use isocast_mux::{Config, Framing, Progress, VideoCodec, VideoConfig, VideoPacket, mp4};
 use isocast_protocol::{Codec, Container};
 
@@ -18,6 +19,7 @@ pub struct Writer {
     spec: WriterSpec,
     encoder: Encoder,
     mux: Option<isocast_mux::Writer>,
+    keeper: Keeper,
     audio: Vec<AudioTrack>,
     start: Option<Time>,
     timescale: u32,
@@ -89,6 +91,7 @@ impl Writer {
             spec: spec.clone(),
             encoder,
             mux: Some(mux),
+            keeper: Keeper::new(&spec.path),
             audio,
             start: None,
             timescale,
@@ -419,6 +422,16 @@ impl FileWriter for Writer {
             repeated: self.repeated,
             ..Finished::default()
         })
+    }
+
+    fn keep(&mut self, finishing: bool) -> Result<Option<Kept>> {
+        let Some(mux) = &mut self.mux else {
+            return Ok(None);
+        };
+        Ok(mux.keep(&mut self.keeper, finishing)?.map(|kept| Kept {
+            message: kept.message,
+            back: kept.back,
+        }))
     }
 
     fn cancel(mut self) {

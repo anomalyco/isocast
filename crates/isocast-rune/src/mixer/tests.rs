@@ -391,3 +391,27 @@ fn a_microphone_that_fails_says_so_only_when_a_program_should_have_it() {
     };
     assert!(!lost(json!({}), json!({"virtual_camera": camera})));
 }
+
+/// Whatever a double-click finds, it leaves the microphone muted.
+#[test]
+fn a_fast_second_press_on_mute_never_unmutes() {
+    let mut desk = Desk::new();
+    let press = |desk: &mut Desk| {
+        desk.click("mixer:M:mic");
+        let (id, _, params) = desk.calls.pop()?;
+        let muted = params["patch"]["sources"][0]["audio"]["muted"].clone();
+        desk.setup["sources"][3]["audio"]["muted"] = muted.clone();
+        desk.revision += 1;
+        let applied = json!({"revision": desk.revision, "changes": [], "notes": []});
+        desk.answer(id, applied);
+        muted.as_bool()
+    };
+    assert_eq!(press(&mut desk), Some(true));
+    assert_eq!(press(&mut desk), None);
+    let later = || std::thread::sleep(std::time::Duration::from_millis(600));
+    later();
+    assert_eq!(press(&mut desk), Some(false));
+    assert_eq!(press(&mut desk), Some(true));
+    later();
+    assert_eq!(press(&mut desk), Some(false));
+}

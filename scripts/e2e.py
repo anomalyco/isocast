@@ -201,6 +201,10 @@ elif sys.platform.startswith("linux"):
         "linux_shared_frames",
     )
 
+if sys.platform in ("darwin", "linux"):
+    # Windows refuses to delete or move a file that is being recorded.
+    SCENARIOS += ("take_deleted",)
+
 if sys.platform in ("darwin", "linux", "win32"):
     SCENARIOS += ("browser_audio_gap", "chat")
 
@@ -1893,6 +1897,46 @@ def scenario_split(e, cfg, evidence):
                 "marker timestamp missing from manifest")
         evidence["files"].extend(check_take(path, m, evidence=evidence))
     evidence["markers"] = [a, b]
+
+
+def scenario_take_deleted(e, cfg, evidence):
+    """The recordings folder is deleted while recording, then the take's
+    files are, with something else put in their place: the take goes on,
+    whole, and what was put there stays."""
+    e.apply(cfg)
+    watch = Watch(e, ["warning"])
+    folder = Path(cfg["recording"]["folder"])
+    start = e.rpc("start", {})
+    path = Path(start["manifest"])
+    project = path.parent / ".isocast-project.json"
+    kept = read_json(project)
+    time.sleep(2)
+    e.rpc("marker", {"label": "before"})
+    until(path.exists, description="the take's manifest")
+
+    def told(names):
+        said = " ".join(event["message"] for event in watch.of("warning"))
+        return all(f"{name} was deleted while recording. It is back" in said for name in names)
+
+    files = [f.name for f in files_of(path)]
+    shutil.rmtree(folder)
+    until(lambda: told(files) and path.exists() and project.exists(), 6, "the folder to be back")
+    require(read_json(project) == kept, "the folder isn't the same project any more")
+    time.sleep(1.5)
+    for name in files:
+        (path.parent / name).unlink()
+        (path.parent / name).write_text("someone else's")
+    until(lambda: all(path.parent / f"{Path(n).stem} (2){Path(n).suffix}" in files_of(path) for n in files), 6,
+          "the files beside what took their place")
+    time.sleep(1.5)
+    report = e.rpc("stop")
+    manifest = until(lambda: finished(path), description="recording finalization")
+    require(not report["errors"] and manifest["status"] == "complete", report["errors"])
+    require([m["label"] for m in manifest["markers"]] == ["before"], manifest["markers"])
+    evidence["files"] = check_take(path, manifest, evidence=evidence)
+    require(manifest["duration_seconds"] > 5, manifest["duration_seconds"])
+    require(all((path.parent / name).read_text() == "someone else's" for name in files), "it wrote over a file")
+    watch.close()
 
 
 def scenario_scenes(e, cfg, evidence):

@@ -63,13 +63,17 @@ impl Page {
     }
 }
 
-/// A window of its own that Settings leads to.
+/// A window of its own that Settings leads to, or just out of it.
 #[derive(Clone, Copy)]
 struct Link {
     name: &'static str,
     open: fn(&mut App),
 }
 
+const CLOSE: Link = Link {
+    name: "",
+    open: App::close_dialog,
+};
 const REMOTE: Link = Link {
     name: "Remote Engines",
     open: crate::remote::open,
@@ -322,15 +326,29 @@ fn cancel(s: &mut App) {
     s.close_dialog();
 }
 
+/// Escape or the cross with changes that aren't applied asks before it drops
+/// them, and once more keeps them.
+pub fn stays(s: &mut App) -> bool {
+    if s.settings.leaving.take().is_some() {
+        return true;
+    }
+    if s.settings.applying || !unsaved(s) {
+        return false;
+    }
+    s.settings.leaving = Some(CLOSE);
+    true
+}
+
+fn unsaved(s: &App) -> bool {
+    let draft = s.settings.draft.as_ref();
+    draft.is_some_and(|d| d.dirty() || d.broadcast.has_input())
+}
+
 fn leave(s: &mut App, link: Link) {
     if s.settings.applying {
         return;
     }
-    if s.settings
-        .draft
-        .as_ref()
-        .is_some_and(|d| d.dirty() || d.broadcast.has_input())
-    {
+    if unsaved(s) {
         s.settings.leaving = Some(link);
     } else {
         s.settings.draft = None;
@@ -545,19 +563,23 @@ pub fn dialog(s: &App) -> Option<El> {
         }
         main = main.child(content(s, d));
         if let Some(link) = st.leaving {
+            let (question, discard) = if link.name.is_empty() {
+                ("Discard changes?".into(), "Discard")
+            } else {
+                (
+                    format!("Discard changes and open {}?", link.name),
+                    "Discard and open",
+                )
+            };
             footer = footer
-                .child(kit::label(format!("Discard changes and open {}?", link.name)).grow(1.0))
+                .child(kit::label(question).grow(1.0))
                 .child(kit::button("settings/stay", "Stay", |s| {
                     s.settings.leaving = None
                 }))
-                .child(kit::danger(
-                    "settings/discard",
-                    "Discard and open",
-                    move |s| {
-                        s.settings.draft = None;
-                        (link.open)(s);
-                    },
-                ));
+                .child(kit::danger("settings/discard", discard, move |s| {
+                    s.settings.draft = None;
+                    (link.open)(s);
+                }));
         } else if st.applying || d.broadcast.busy {
             footer = footer.child(kit::muted(if st.applying {
                 "Applying changes…"

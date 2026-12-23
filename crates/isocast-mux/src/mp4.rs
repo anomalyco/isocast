@@ -303,6 +303,16 @@ impl Writer {
         Ok(())
     }
 
+    /// See [`MediaFile::keep`].
+    #[cfg(unix)]
+    pub fn keep(
+        &mut self,
+        keeper: &mut crate::file::kept::Keeper,
+        finishing: bool,
+    ) -> std::io::Result<Option<crate::file::kept::Kept>> {
+        self.file.keep(keeper, finishing)
+    }
+
     /// Durability is the `MediaFile` platform's sync guarantee.
     pub fn sync(&self) -> Result<()> {
         self.file.sync_data().context("syncing media")

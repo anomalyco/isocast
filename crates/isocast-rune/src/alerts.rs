@@ -30,6 +30,31 @@ pub struct State {
     let_go: HashSet<String>,
     /// When the last event came. A status asked for before that is older.
     heard: Option<Instant>,
+    /// Outputs that ended without being asked to, until they are dismissed or
+    /// on again: which one, and what there is to say.
+    ended: Vec<(String, String)>,
+}
+
+/// The `ended` output that is every stream there was.
+pub const STREAMS: &str = "streams";
+pub const RECORDING: &str = "recording";
+
+/// `output` (`what` in words) ended though nobody ended it.
+pub fn ended(s: &mut App, output: &str, what: &str, why: &str) {
+    let at = chrono::Local::now().format("%H:%M");
+    let mut text = format!("{what} ended at {at}");
+    if !why.is_empty() {
+        text.push_str(": ");
+        text.push_str(&why.replace('\n', " "));
+    }
+    began(s, output);
+    s.alerts.ended.push((output.to_owned(), text));
+    s.animate = true;
+}
+
+/// `output` is on again, or about to be.
+pub fn began(s: &mut App, output: &str) {
+    s.alerts.ended.retain(|(id, _)| id != output);
 }
 
 fn key(alert: &AudioAlert) -> Key {
@@ -306,8 +331,14 @@ fn rows(s: &App) -> Vec<El> {
     let lost = lost(s)
         .into_iter()
         .filter(|(src, _)| !s.alerts.let_go.contains(&src.id));
-    shown(s)
-        .map(|alert| alert_row(s, alert))
+    let ended = s.alerts.ended.iter().map(|(output, text)| {
+        let id = output.clone();
+        line(&format!("alert:ended:{output}"), text, None, move |s| {
+            began(s, &id);
+        })
+    });
+    ended
+        .chain(shown(s).map(|alert| alert_row(s, alert)))
         .chain(lost.map(|(src, text)| {
             let id = src.id.clone();
             line(&format!("alert:stopped:{id}"), &text, None, move |s| {
