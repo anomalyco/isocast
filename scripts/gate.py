@@ -490,9 +490,10 @@ class Run:
 
 @contextlib.contextmanager
 def one_at_a_time():
-    """The gate's lane has one source folder per host: a second run waits."""
-    os.makedirs(os.path.join(CI_DIR, "gate"), exist_ok=True)
-    with open(os.path.join(CI_DIR, "gate", ".lock"), "a") as f:
+    """The gate's lane has one source folder per host: a second run waits,
+    from any worktree and whatever its CI_DIR."""
+    common = os.path.join(REPO, git("rev-parse", "--git-common-dir"))
+    with open(os.path.join(common, "isocast-gate.lock"), "a") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

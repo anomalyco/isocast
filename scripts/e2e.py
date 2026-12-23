@@ -3808,11 +3808,20 @@ def check_zoom_hides(e, cfg, script, ramp, evidence):
             time.sleep(.6)
     manifest, folder, files = recorded(during)
     require(set(files) == {"program", "vertical-program", "screen"}, f"files: {list(files)}")
+    shows = {name: [i for i, (_, picture) in enumerate(pictures) if zoom_windows(picture) >= 4]
+             for name, (_, _, _, pictures) in files.items()}
+    seen = shows["screen"]
+    require(seen and seen == list(range(seen[0], seen[-1] + 1)),
+            f"screen: the app's window came back, or never showed: pictures {seen[:3]}...{seen[-3:]}")
+    ended = files["screen"][0]["start_offset_seconds"] + files["screen"][3][seen[-1]][0]
     gone = {}
-    for name, (_, _, _, pictures) in files.items():
-        shown = [i for i, (_, picture) in enumerate(pictures) if zoom_windows(picture) >= 4]
-        require(shown and shown == list(range(shown[0], shown[-1] + 1)) and shown[0] < len(pictures) / 4,
-                f"{name}: the app's window came back, or never showed: pictures {shown[:3]}...{shown[-3:]}")
+    for name, (file, _, _, pictures) in files.items():
+        shown = shows[name]
+        # Until it is hidden, a zoom that follows the mouse may leave it out
+        # of the picture and come back to it. Once hidden, nothing may.
+        last = file["start_offset_seconds"] + pictures[shown[-1]][0] if shown else None
+        require(shown and shown[0] < len(pictures) / 4 and last < ended + 2.5 / cfg["canvas"]["fps"],
+                f"{name}: the app's window came back, or never showed: last at {last} s, hidden by {ended:.2f} s")
         gone[name] = len(pictures) - shown[-1] - 1
         require(gone[name] > 2 * cfg["canvas"]["fps"], f"{name}: the window stayed until {gone[name]} pictures before the end")
     # Zoomed as before once it is gone, until the next press.
