@@ -114,12 +114,11 @@ jobs:
   linux-packages:
     needs: preflight
     if: needs.preflight.outputs.proceed == 'true'
-    uses: ./.github/workflows/windows.yml
+    uses: ./.github/workflows/packages.yml
     permissions:
       contents: read
-      actions: read
     with:
-      linux_release_commit: ${{ needs.preflight.outputs.commit }}
+      commit: ${{ needs.preflight.outputs.commit }}
 
   release:
     needs: preflight
@@ -246,9 +245,8 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustc --version
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          shared-key: release-arm64
+      # No Rust cache here or in windows-package: GitHub doesn't share caches
+      # between tags, so it never hit, and shipped binaries stay cold builds.
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/Library/Caches/Homebrew
@@ -415,19 +413,46 @@ jobs:
           rustc --version --verbose
           cargo --version
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      # One command, as the Mac and Linux releases build: two of them compiled
+      # 133 crates twice. No job cap: if the 16 GB runner ever runs
+      # out of memory (the step prints its peak), add `-j 3`.
+      - name: Build release app, engine, CLI, capture and browser helpers
+        shell: pwsh
+        run: |
+          $peak = [hashtable]::Synchronized(@{ Used = 0.0; Commit = 0.0; Limit = 0.0; Rustc = 0.0 })
+          $sampler = Start-ThreadJob {
+            $peak = $using:peak
+            while ($true) {
+              $os = Get-CimInstance Win32_OperatingSystem # sizes in KB
+              $peak.Used = [Math]::Max($peak.Used, ($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / 1MB)
+              $peak.Commit = [Math]::Max($peak.Commit, ($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1MB)
+              $peak.Limit = $os.TotalVirtualMemorySize / 1MB
+              $rustc = Get-Process rustc -ErrorAction SilentlyContinue | Measure-Object PeakWorkingSet64 -Maximum
+              $peak.Rustc = [Math]::Max($peak.Rustc, $rustc.Maximum / 1GB)
+              Start-Sleep -Seconds 2
+            }
+          }
+          try {
+            cargo build --release --locked --timings -p "$env:ISOCAST_APP_TARGET" -p isocast-daemon -p isocast-cli -p isocast-platform-windows -p isocast-browser --bins
+          } finally {
+            Remove-Job $sampler -Force
+            Write-Host ('Peak memory during the build: {0:n1} GiB RAM in use, {1:n1} of {2:n1} GiB committed, largest rustc {3:n1} GiB' -f $peak.Used, $peak.Commit, $peak.Limit, $peak.Rustc)
+          }
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed: $LASTEXITCODE" }
+
+      # Diagnostics, never a release file: attach-packages downloads only
+      # isocast-windows-x64 and the Linux packages, by name.
+      - name: Keep the build timing report
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          shared-key: release-windows-x64
-
-      - name: Build release engine, CLI, capture and browser helpers
-        run: cargo build --release --locked -j 2 -p isocast-daemon -p isocast-cli -p isocast-platform-windows -p isocast-browser --bins
-
-      # Separate single-job build so the desktop app has the 16 GB runner to itself.
-      - name: Build release desktop app
-        run: cargo build --release --locked -j 1 -p "$ISOCAST_APP_TARGET" --bins
+          name: windows-build-timings
+          path: target/cargo-timings
+          retention-days: 7
 
       - name: Cache the pinned DXC archive
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/package-tools/dxc_2025_02_20.zip
           key: windows-dxc-${{ hashFiles('scripts/windows/dxc_2025_02_20.zip.sha256') }}
@@ -558,7 +583,6 @@ jobs:
       (needs.linux-packages.result == 'success' || needs.windows-package.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment: release
     permissions:
       contents: write
     steps:
@@ -597,3 +621,44 @@ jobs:
             echo "Attached \`Isocast-${VERSION}-windows-x64-setup.exe\` and its \`.sha256\` checksum to the unpublished draft."
             echo "This installer is unsigned (Windows SmartScreen: **More info -> Run anyway**) and omits optional virtual camera DLLs until Authenticode signing (#121) is added."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The draft is held (a prerelease named NOT READY) until this job lifts it,
+  # so a red or unfinished check, a missing package or a skipped job all leave
+  # something that ships to nobody. Re-run this job once what it names is fixed.
+  ready:
+    needs: [preflight, release, linux-packages, windows-package, attach-packages]
+    if: >-
+      always() && !cancelled() &&
+      needs.preflight.outputs.proceed == 'true' &&
+      needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    # Main's checks start when the tag's commit merges and may still run.
+    timeout-minutes: 200
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - name: Every package was built, install-tested and attached
+        env:
+          LINUX: ${{ needs.linux-packages.result }}
+          WINDOWS: ${{ needs.windows-package.result }}
+          ATTACHED: ${{ needs.attach-packages.result }}
+        run: |
+          if [ "$LINUX:$WINDOWS:$ATTACHED" != success:success:success ]; then
+            echo "::error::Not ready to publish: Linux packages $LINUX, Windows installer $WINDOWS, attaching them $ATTACHED"
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+      - name: CI, Engine E2E and Windows are green on this commit
+        run: python3 .github/scripts/release_ready.py "$COMMIT" --wait 180
+      - name: Mark the draft ready to publish
+        run: |
+          python3 scripts/release-finalize.py --mark-ready "$VERSION" --commit "$COMMIT"
+          echo "## v$VERSION is ready to publish" >> "$GITHUB_STEP_SUMMARY"

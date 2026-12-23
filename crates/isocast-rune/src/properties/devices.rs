@@ -350,7 +350,7 @@ fn camera_format(s: &App, mut body: El, cam: &Camera) -> El {
 }
 
 /// What the engine is actually receiving from a camera source, matching the
-/// Slint and web properties views.
+/// web properties view.
 fn receiving(status: Option<&SourceStatus>) -> (String, bool) {
     let Some(status) = status else {
         return ("Not running: no scene or output uses it now.".into(), false);

@@ -837,7 +837,7 @@ impl Drop for StreamAudio {
     }
 }
 
-/// The Isocast app's bundle id (crates/isocast-ui/Info.plist).
+/// The Isocast app's bundle id (crates/isocast-rune/Info.plist).
 const ISOCAST_APP: &str = "dev.isocast.app";
 
 /// Start capturing what the computer plays, as stereo, leaving out the

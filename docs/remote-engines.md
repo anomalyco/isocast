@@ -482,7 +482,12 @@ Tier 1.
     Foundation on Windows) into the preview.
   - JPEG stills are only the fallback when decoding isn't available.
   - R3 adds the rest: every monitor, adaptive bitrate, under 100 ms.
-  - Built (2026-10-22, `crates/isocast-ui/src/video/`): a `Source` of H.264
+  - **Not in the app today.** What follows was the Slint app's and went with
+    it (its last version is in git history). `isocast-rune` shows another
+    computer's engine through stills (`frame`, or PNG snapshots from
+    Windows), without sound. The engine's
+    side (`frames`, `whep_offer`) stays.
+  - Built (2026-10-22, the Slint app's `src/video/`): a `Source` of H.264
     access units (today `FramesSource`, the `frames` stream on the window's
     own TLS connection), a `Decoder` (VideoToolbox; Media Foundation with
     DXVA) and the monitors' image path. The server protocol's WHEP video
@@ -616,7 +621,7 @@ frame, and fuzzing finds nothing.
 - `isocast-remote`, the protocol, pairing, file pickers and the picture and
   sound formats are portable; `os` is an enum with `linux`.
 - **The Linux app** needs VAAPI or software decode behind the same decoder
-  trait, a file dialog and packaging; the Slint app is otherwise portable.
+  trait, a file dialog and packaging; the app is otherwise portable.
 - **The Linux engine** needs the platform backend: PipeWire screen capture
   through the portal, V4L2 cameras, PipeWire audio, VAAPI/NVENC encoding,
   and Avahi for discovery.

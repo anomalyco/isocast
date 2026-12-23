@@ -4,11 +4,9 @@
 import atexit, json, os, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
-cases = ("resume", "single", "guards", "ff", "stale", "bisect", "flake", "two", "orphan", "cancelled")
-cases += ("post-push", "later-publication", "closing")
-cases += ("unrelated-red", "newest")
-cases += ("verdicts", "moving-workspace")
-cases += ("skipped-macos", "skipped-batch", "reserved-lanes")
+cases = ("resume", "single", "guards", "ff", "stale", "bisect", "two", "orphan")
+cases += ("post-push", "later-publication", "closing", "verdicts")
+cases += ("no-verdict", "evidence", "definition", "hosted", "main")
 if not sys.argv[1:]:
     for case in cases:
         subprocess.run([sys.executable, __file__, case], check=True)
@@ -137,16 +135,50 @@ scripts.mkdir()
 shutil.copy(helper, bin / "gh")
 (bin / "gh").chmod(0o755)
 script(bin / "sleep", "#!/bin/sh\nexec /bin/sleep 0.25\n")
-for file in ("ci.sh", "pr_flow.py", "merge-pr.sh", "publish-snapshot.sh", "prs.sh"):
+for file in ("ci.sh", "gate.py", "gate.sh", "pr_flow.py", "merge-pr.sh", "publish-snapshot.sh", "prs.sh"):
     shutil.copy2(src / "scripts" / file, scripts / file)
+(scripts / "gate-hosts.json").write_text('{"build": ["builder"], "quiet": ["quiet"]}')
+# The build hosts: says what gate.py --on-host would, about this checkout.
 script(
     scripts / "remote-build.sh",
-    '#!/bin/sh\n[ "$*" = "cargo check --workspace --all-targets --locked" ] || exit 49\necho "workspace $(git rev-parse HEAD)" >> "$SIM/events"\nwhile [ -e "$SIM/hold-workspace" ]; do /bin/sleep .1; done\n[ ! -f "$SIM/fail-workspace" ]\n',
+    """#!/usr/bin/env python3
+import json, os, re, subprocess, sys, time
+sys.dont_write_bytecode = True
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent))
+import gate
+sim, top = Path(os.environ["SIM"]), Path(__file__).parents[1]
+flag = lambda name: (sim / name).exists()
+if sys.argv[1] == "send":
+    sys.exit(0)
+role = re.search(r"--on-host (\\w+)", sys.argv[2])[1]
+only = re.search(r"--only (\\S+)", sys.argv[2])
+tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=top, text=True).strip()
+if role == "build":
+    with (sim / "events").open("a") as f:
+        print("gate", tree, file=f)
+while flag("hold"):
+    time.sleep(0.1)
+if flag("unreachable"):
+    sys.exit("ssh: connect to host builder port 22: Operation timed out" if role == "build" else 255)
+gate.emit(host=role, tree="0" * 40 if flag("other-tree") and role == "quiet" else tree, rustc="rustc 1")
+bad = flag("red") or (flag("bad-combination") and (top / "file2").exists() and "change 1" in (top / "shared").read_text())
+ok = True
+for part in gate.parts()[role]:
+    if (flag("partial") and part.name == "e2e") or (only and part.name not in only[1]):
+        continue
+    good = not (bad and part.name == "test")
+    extra = {} if good else dict(failure="test fixture ... FAILED", tail="output")
+    if flag("flaky") and part.name == "e2e":
+        extra = dict(first_failure="FAIL capacity: fixture")
+    gate.emit(part=part.name, ok=good, seconds=1, load=1, **extra)
+    ok = ok and good
+gate.emit(done=True, changed=["crates/x.rs"] if flag("changed") else [])
+sys.exit(0 if ok else 1)
+""",
 )
 wf = priv / ".github/workflows"
 wf.mkdir(parents=True)
-(priv / ".github/scripts").mkdir()
-shutil.copy2(src / ".github/scripts/ci_gate.py", priv / ".github/scripts/ci_gate.py")
 for i, w in enumerate(("CI", "Engine E2E", "Windows")):
     (wf / f"{i}.yml").write_text(f"name: {w}\n")
 write("old", "base")
@@ -193,123 +225,152 @@ git("switch", "-q", "main")
 (root / "prs.json").write_text(json.dumps(prs))
 (root / "events").touch()
 (root / "need-hw").touch()
+
+
+def gates():
+    return len([x for x in (root / "events").read_text().splitlines() if x.startswith("gate ")])
+
+
+def closed(*numbers):
+    return all((root / f"closed-{n}").exists() for n in numbers)
+
+
 if mode == "resume":
-    args = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "--notes", notes, "--hw", "2=fixture qualified"]
+    args = ["1", "2", "4", "5", "6", "7", "8", "9", "--notes", notes, "--hw", "2=fixture qualified"]
     dry = go(["--dry-run", *args], "admission", 1)
     for line in (
-        "skipped: #3 red",
         "skipped: #4 conflicts with main",
         "skipped: #5 conflicts with #1",
         "skipped: #6 no QA:",
         "would test [1, 2, 7, 8, 9] as one candidate",
     ):
         assert line in dry, line
-    assert not ci.exists()
+    assert not ci.exists() and gates() == 0
     (root / "hold").touch()
-    (root / "late-failure").touch()
     p, log = go(args, "first")
-    wait(
-        lambda: ci.exists() and any(ci.glob("merge-*.json")) and len(journal().get("run_ids", {})) == 3,
-        p,
-        log,
-    )
+    wait(lambda: gates() == 1, p, log)
     saved = journal()
-    assert saved["phase"] == "waiting" and set(saved["tips"]) == {"1", "2", "7", "8", "9"}
+    assert saved["phase"] == "testing" and saved["queue"] == [[1, 2, 7, 8, 9]]
     os.killpg(p.pid, signal.SIGKILL)
     p.wait()
     groups.remove(p)
     assert git("rev-parse", "main") == main
-    print("KILLED mid-wait; candidate", saved["candidate"], "runs", saved["run_ids"])
     (root / "hold").unlink()
     result = go(args, "resumed", 1)
-    assert f"ci: found {saved['candidate']}" in result
-    assert (
-        result.count("merge: publishing ci/") == 1
-        and f"skipped: #7 red: Windows https://example.test/{int(prs['7']['sha'][:10], 16) * 4 + 2}" in result
-        and "bisecting" not in result
-    )
-    assert git("rev-list", "--count", "--first-parent", main + "..main") == "5"  # four PR merges + notes
-    events = (root / "events").read_text().splitlines()
-    assert {x for x in events if x.startswith("close ")} == {"close 1", "close 2", "close 8", "close 9"}
-    assert len([x for x in events if x.startswith("workspace ")]) == 1
-    assert all(
-        x.split()[1].startswith("ci/p") and "Windows" not in x for x in events if x.startswith("cancel ")
-    )
-    assert "cancel ci/p1 CI" in events and "cancel ci/p1 Engine E2E" in events
-    assert git("rev-list", "--count", "main", cwd=pub) == "2"
-    assert journal()["phase"] == "done"
-    assert (priv / "docs/notes").is_file()
-    print(
-        "PASS: 5 admitted pending/missing/cancelled, 4 landed, 1 late Windows red evicted; 0 own waits, 0 bisections, 1 publish."
-    )
+    assert "bisecting" not in result and journal()["tree"] == saved["tree"] and gates() == 2, result
+    assert git("rev-list", "--count", "--first-parent", main + "..main") == "6"  # five PR merges + notes
+    assert git("rev-parse", "main^{tree}") == saved["tree"]
+    message = git("log", "-1", "--format=%B", "main^")  # the last PR's merge, under the notes'
+    assert f"Gate green on tree {saved['tree']}" in message and "- quiet (rustc 1): contracts 1s, e2e 1s" in message
+    assert git("rev-list", "--count", "main", cwd=pub) == "2" and closed(1, 2, 7, 8, 9)
+    assert "quiet" not in git("log", "-1", "--format=%B", cwd=pub)  # no machine names in public
+    assert journal()["phase"] == "done" and (priv / "docs/notes").is_file()
+    print("PASS: killed mid-gate and resumed: 5 landed with the notes in 1 publish, 3 skipped, evidence in the messages")
 elif mode == "single":
-    go(["10"], "fast", 0)
-    go(["10"], "again", 0)
-    assert not any(ci.glob("batch-*"))
-    assert (root / "events").read_text().count("close 10") == 1
-    assert git("rev-list", "--count", "main", cwd=pub) == "2"
-    print("PASS: single current green uses 0 candidates, repeat no-op")
-elif mode == "reserved-lanes":
-    before = git("show-ref", cwd=root / "origin")
-    train_name = "batch-10-0123456789ab"
-    git("switch", "-qc", "agent/full")
-    git("branch", "agent/" + train_name)
-    for args in ([], ["--source", "agent/" + train_name], ["--lane", "batch-custom"],
-                 ["--full", "--lane", "full"], ["--lane", train_name]):
-        p = subprocess.run(["scripts/ci.sh", "--no-wait", *args], cwd=priv, env=env, capture_output=True, text=True)
-        assert p.returncode == 2 and "is reserved" in p.stderr, (args, p.stderr)
-    assert not ci.exists() and git("show-ref", cwd=root / "origin") == before
-    print("PASS: reserved explicit and inferred lane names refused before staging or pushing, even with --full")
-elif mode == "skipped-macos":
-    (root / "lightweight").touch()
-    # Use the real publisher for both policies. An opt-in does not move the PR.
-    cmd("scripts/ci.sh", "--source", "agent/p10", "--lane", "p10")
-    own = prs["10"]["sha"] = (ci / "p10/pushed").read_text().strip()
-    (root / "prs.json").write_text(json.dumps(prs))
-    cmd("scripts/ci.sh", "--full", "--source", "agent/p10", "--lane", "p10")
-    full = git("rev-parse", "refs/heads/ci/full/p10", cwd=root / "origin")
-    assert git("rev-parse", "refs/heads/ci/p10", cwd=root / "origin") == own
-    assert len((ci / "full/p10/runs" / full / "run-ids.txt").read_text().split()) == 3
-    assert len((ci / "p10/runs" / own / "run-ids.txt").read_text().split()) == 1
+    # A lane's own run of the gate, on its branch merged with main, is the proof the merge needs.
+    cmd("scripts/gate.sh", "agent/p10")
+    assert gates() == 1
     row = next(r for r in json.loads(cmd("scripts/prs.sh", "--json")) if r["number"] == 10)
-    assert (row["ci"], row["ci_marks"]) == ("skipped", "––✓"), row
-    (root / "skip-candidate").touch()
-    assert "no final CI verdict" in go(["10"], "no-macos-proof", 1)
-    assert git("rev-parse", "main") == main and not (root / "closed-10").exists()
-    (root / "skip-candidate").unlink()
-    go(["10"], "green-candidate", 0)
-    candidate = journal()["candidate"]
-    assert len(journal()["run_ids"]) == 3 and (root / "closed-10").exists()
-    assert git("rev-parse", candidate + "^{tree}", cwd=root / "origin") == git("rev-parse", "main^{tree}", cwd=pub)
-    print("PASS: Windows-only waits for 1, --full for 3; a skipped Mac is no proof; single PR lands the exact green candidate tree")
-elif mode == "skipped-batch":
-    (root / "lightweight").touch()
-    (root / "need-hw").unlink()
-    (root / "bad-combination").touch()
-    result = go(["1", "2", "3"], "admission-and-eviction", 1)
-    assert "skipped: #3 red: Windows" in result and "bisecting" in result, result
-    assert all((root / f"closed-{n}").exists() for n in (1, 2))
-    print("PASS: skipped Macs neither denied admission nor evicted a PR on candidate failure; real Windows red still excluded")
+    assert row["gate"] == "green", row
+    (root / "unreachable").touch()  # the merge must not need a host again
+    go(["10"], "reused", 0)
+    go(["10"], "again", 0)
+    assert gates() == 1 and (root / "events").read_text().count("close 10") == 1
+    assert git("rev-list", "--count", "main", cwd=pub) == "2"
+    assert not git("branch", "-r", cwd=pub).count("batch")
+    print("PASS: the same tree isn't tested twice; repeat no-op")
+elif mode == "no-verdict":
+    (root / "unreachable").touch()
+    out = go(["10"], "unreachable", 1)
+    assert "gave no verdict" in out and "Repeat this command" in out and "red when merged" not in out, out
+    assert git("rev-parse", "main") == main and journal()["queue"] == [[10]] and not closed(10)
+    (root / "unreachable").unlink()
+    (root / "flaky").touch()
+    go(["10"], "repeat", 0)
+    assert "e2e failed first, passed when run again: FAIL capacity: fixture" in git("log", "-1", "--format=%B")
+    print("PASS: a host that can't answer is no verdict, and the repeat lands; a retried part is on record")
+elif mode == "evidence":
+    for flag, why in (("other-tree", "tested tree 000000000000"), ("changed", "files changed while"), ("partial", "is partial (missing: e2e)")):
+        (root / flag).touch()
+        out = go(["10"], flag, 1)
+        assert why in out and "nothing landed" in out, out
+        assert git("rev-parse", "main") == main and not closed(10)
+        (root / flag).unlink()
+    # Another tree's green evidence under this tree's name proves nothing: it is tested.
+    cmd("scripts/gate.sh", "agent/p8")
+    cmd("scripts/gate.sh", "--only", "fmt", "agent/p10")  # some parts leave no evidence
+    before, (other,) = gates(), (ci / "gate").glob("*.json")
+    (root / "red").touch()
+    out = go(["10"], "red", 1)
+    tree = journal()["tree"]
+    assert "#10: red when merged with current main: test: test fixture ... FAILED" in out, out
+    shutil.copy(other, ci / f"gate/{tree}.json")
+    out = go(["10"], "forged", 1)
+    assert gates() == before + 2 and git("rev-parse", "main") == main and not closed(10), out
+    print("PASS: wrong tree, changed files, partial runs, red parts and another tree's evidence all land nothing")
+elif mode == "definition":
+    git("switch", "-q", "agent/p10")
+    write("scripts/gate-hosts.json", '{"build": ["mine"], "quiet": ["mine"]}')
+    tip = commit("test it somewhere else")
+    tree = git("rev-parse", "HEAD^{tree}")
+    sha = git("commit-tree", tree, "-p", base, "-m", f"Isocast-Source: {tip}\nIsocast-Main: {main}\nIsocast-Tree: {tree}")
+    git("push", "-qf", str(root / "origin"), f"{sha}:refs/heads/ci/p10")
+    prs["10"] = dict(tip=tip, sha=sha)
+    (root / "prs.json").write_text(json.dumps(prs))
+    git("switch", "-q", "main")
+    out = go(["10"], "refused", 1)
+    assert "changes what tests it (scripts/gate-hosts.json)" in out and gates() == 0, out
+    go(["10", "--allow-workflow-changes"], "allowed", 0)
+    assert closed(10) and gates() == 1
+    print("PASS: a PR that changes its own gate needs --allow-workflow-changes")
+elif mode == "hosted":
+    before = git("show-ref", cwd=root / "origin")
+    for args, why in ((["--lane", "full"], "is reserved"), (["--lane", "windows"], "is reserved"),
+                      (["--full", "--windows"], "choose --windows or --full"), (["--workflow", "CI"], "runs no checks"),
+                      (["--wait", "0" * 40], "runs no checks")):
+        p = subprocess.run(["scripts/ci.sh", *args], cwd=priv, env=env, capture_output=True, text=True)
+        assert p.returncode == 2 and why in p.stderr, (args, p.stderr)
+    assert not ci.exists() and git("show-ref", cwd=root / "origin") == before
+    lane = ["scripts/ci.sh", "--source", "agent/p10", "--lane", "p10"]
+    assert "it starts no checks" in cmd(*lane)
+    own = git("rev-parse", "refs/heads/ci/p10", cwd=root / "origin")
+    cmd(*lane, "--full")
+    full = git("rev-parse", "refs/heads/ci/full/p10", cwd=root / "origin")
+    assert len((ci / "full/p10/runs" / full / "run-ids.txt").read_text().split()) == 3
+    (root / "hosted-red").touch()
+    p = subprocess.run([*lane, "--windows"], cwd=priv, env=env, capture_output=True, text=True)
+    assert p.returncode == 1 and p.stderr.count("ci: failed job: Windows / Windows job: https://") == 1, p.stderr
+    windows = git("rev-parse", "refs/heads/ci/windows/p10", cwd=root / "origin")
+    assert len((ci / "windows/p10/runs" / windows / "run-ids.txt").read_text().split()) == 1
+    assert git("rev-parse", "refs/heads/ci/p10", cwd=root / "origin") == own
+    print("PASS: a lane push starts nothing; --windows waits for 1 workflow, --full for 3, and neither moves the PR")
+elif mode == "main":
+    def status(line, code):
+        (root / "main-checks").write_text(line)
+        p = subprocess.run(["scripts/prs.sh", "--main"], cwd=priv, env=env, capture_output=True, text=True)
+        assert p.returncode == code, (line, p.returncode, p.stdout, p.stderr)
+        return p.stdout
+    assert "main: GREEN since 111111111111" in status("ggrg", 0)
+    out = status("rsrg", 1)  # red for two commits, one of them never checked
+    assert "main: RED since 222222222222" in out and "CI: tests: https://example.test/job" in out, out
+    assert "last green: 333333333333" in out
+    out = status(".sg", 0)
+    assert "GREEN since 222222222222" in out and "the newest, 000000000000 (commit 0," in out and "is running" in out, out
+    assert "RED since 111111111111" in status(".rg", 1)
+    assert "no verdict yet" in status("..", 2)
+    assert "unknown" in status("down", 2)
+    (root / "main-checks").write_text("rg")
+    out = go(["10"], "onto-red", 0)
+    assert "main is red: land its fix first" in out, out
+    print("PASS: main's state, since which commit and which jobs; a merge says so when main is red")
 elif mode == "guards":
     assert "needs mac hardware" in go(["--dry-run", "1", "2"], "nohardware", 1)
     assert "must change docs/ only" in go(["--dry-run", "1", "2", "--notes", "agent/p1"], "badnotes", 1)
-    (root / "fail-workspace").touch()
-    assert "workspace check failed" in go(["10"], "badworkspace", 1)
-    assert git("rev-parse", "main") == main
-    (root / "wrong-tree").touch()
-    assert "isn't the tree CI tested" in go(["10"], "badtree", 1)
-    assert git("rev-parse", "main") == main
-    print(
-        "PASS: missing hardware, non-docs notes, workspace failure and mismatched tree all leave main unchanged"
-    )
-elif mode == "flake":
-    (root / "flake").touch()
-    flag = "9=e2e: fixture failed on capacity"
-    assert "batch's paths can affect" in go(["1", "9", "--known-flake", flag], "unsafe-flake", 1)
-    assert git("rev-parse", "main") == main
-    go(["9", "10", "--known-flake", flag], "docs-flake", 0)
-    assert "Known flake accepted by QA" in git("log", "-1", "--format=%B")
-    print("PASS: evidence-backed flake allowed only for unaffected paths")
+    write("secret", "AKIA" + "ABCDEFGHIJKLMNOP")
+    commit("a secret on main")
+    out = go(["10"], "secret", 1)
+    assert "refused, a file matches" in out and gates() == 0 and not closed(10), out
+    print("PASS: missing hardware, non-docs notes and a secret all leave main unchanged, before any host is used")
 elif mode == "ff":
     hook = priv / ".git/hooks/post-merge"
     script(
@@ -327,9 +388,7 @@ elif mode == "ff":
     go(["1", "8"], "recover-publish", 0)
     go(["1", "8"], "repeat", 0)
     assert git("rev-parse", "main") == saved_main and git("rev-list", "--count", "main", cwd=pub) == "2"
-    assert (root / "events").read_text().count("workspace ") == 1 and (root / "events").read_text().count(
-        "close "
-    ) == 2
+    assert gates() == 1 and (root / "events").read_text().count("close ") == 2
     print("PASS: SIGKILL after private ff, then 1 public snapshot and 2 closures; repeat no-op")
 elif mode in ("post-push", "later-publication", "closing"):
     # Stop at three distinct durable boundaries, without patching the merger.
@@ -366,53 +425,36 @@ elif mode in ("post-push", "later-publication", "closing"):
     script(pub / ".git/hooks/pre-push", '#!/bin/sh\ntouch "$SIM/unexpected-push"; exit 1\n')
     (root / "pause-close").unlink(missing_ok=True)
     assert "unfinished" in go(["--dry-run", "3"], "read-only", 1) and not (root / "closed-8").exists()
-    out = go(["3"], "other-command", 1)  # first finish the old journal, then refuse #3's own red run
+    (root / "red").touch()
+    out = go(["3"], "other-command", 1)  # first finish the old journal, then find #3 red
     assert "finishing" in out and (root / "closed-1").exists() and (root / "closed-8").exists(), out
     assert git("rev-parse", "refs/heads/ci/p8", cwd=root / "origin") == prs["8"]["sha"]
     assert git("rev-parse", "main") == current and not (root / "unexpected-push").exists()
-    assert (root / "events").read_text().count("workspace ") == 1
+    assert gates() == 2
     print(
         f"PASS: {mode}: foreign train recovered publication without merging, pushing or deleting a moved head"
     )
 elif mode == "stale":
+    # Main moves while the gate runs: the old result is for another tree.
     (root / "hold").touch()
-    p, log = go(["1", "8"], "wait-old")
-    wait(
-        lambda: ci.exists() and any(ci.glob("merge-*.json")) and len(journal().get("run_ids", {})) == 3,
-        p,
-        log,
-    )
-    os.killpg(p.pid, signal.SIGKILL)
-    p.wait()
-    groups.remove(p)
-    old = journal()["candidate"]
+    p, log = go(["1", "8"], "during-gate")
+    wait(lambda: gates() == 1, p, log)
+    first = journal()["tree"]
     write("intervening", "main advanced")
-    commit("intervening main")
+    advanced = commit("intervening main")
     (root / "hold").unlink()
-    out = go(["1", "8"], "rebuilt", 0)
-    assert (
-        old != journal()["candidate"]
-        and out.count("merge: publishing ci/") == 1
-        and (priv / "intervening").exists()
-    )
-    print("PASS: changed main invalidated saved candidate; only the rebuilt tree landed")
+    out = finish(p, log, 0)
+    assert "main moved from" in out and gates() == 2 and journal()["tree"] != first, out
+    git("merge-base", "--is-ancestor", advanced, "main")
+    assert git("rev-list", "--count", "main", cwd=pub) == "2" and (priv / "intervening").exists()
+    print("PASS: main moved during the gate; only the tree tested again landed")
 elif mode == "bisect":
     (root / "bad-combination").touch()
     (root / "need-hw").unlink()
-    # Simulate a post-dispatch completed re-run after exposing the in-progress transition once.
-    go(["1", "2"], "bisect", 0)
-    assert (root / "events").read_text().count("workspace ") == 2
-    print("PASS: red combination bisected, both independently green halves landed")
-elif mode == "unrelated-red":
-    (root / "different-failures").touch()
-    text = go(["1", "7"], "nonmatching", 0)
-    assert "bisecting" in text and "skipped: #7" not in text and (root / "closed-7").exists()
-    print("PASS: late Windows failure was not blamed for a candidate CI failure, even during bisection")
-elif mode == "newest":
-    (root / "older-runs").touch()
-    go(["10"], "newest", 0)
-    assert not any(ci.glob("batch-*")) and (root / "closed-10").exists()
-    print("PASS: newest exact-SHA push run won over an older failure with the same timestamp")
+    out = go(["1", "2"], "bisect", 1)
+    assert "bisecting [[1], [2]]" in out and gates() == 3 and closed(1) and not closed(2), out
+    assert "#2: red when merged with current main: test:" in out, out
+    print("PASS: a red combination is bisected: the first half lands, the one that breaks it doesn't")
 elif mode == "verdicts":
     (root / "verdicts").touch()
     reviews = {row["number"]: row["review"] for row in json.loads(cmd("scripts/prs.sh", "--json"))}
@@ -424,28 +466,13 @@ elif mode == "verdicts":
     print(
         "PASS: list and merge agreed on stale, equal, later changes, untrusted, minimized, dismissed and fresh verdicts"
     )
-elif mode == "moving-workspace":
-    gate = root / "hold-workspace"
-    gate.touch()
-    p, log = go(["1", "8"], "during-check")
-    wait(lambda: "workspace " in (root / "events").read_text(), p, log)
-    first = journal()["candidate"]
-    write("intervening", "main changed during workspace check")
-    advanced = commit("intervening")
-    gate.unlink()
-    finish(p, log, 0)
-    assert (root / "events").read_text().count("workspace ") == 2 and journal()["candidate"] != first
-    git("merge-base", "--is-ancestor", advanced, "main")
-    assert git("rev-list", "--count", "main", cwd=pub) == "2"
-    print("PASS: main moved during workspace check; only the rebuilt and rechecked candidate landed")
 elif mode in ("two", "orphan"):
     (root / "hold").touch()
     p, log = go(["1", "8"], "first")
-    wait(lambda: any(ci.glob("merge-*.json")) and len(journal().get("run_ids", {})) == 3, p, log)
-    candidate = journal()["candidate"]
+    wait(lambda: gates() == 1, p, log)
     if mode == "orphan":
         p.kill()
-        p.wait()  # Leave the real ci.sh --wait child holding the lock.
+        p.wait()  # Leave the real gate child holding the lock.
     q, second = go(["1", "8"], "second")
     wait(lambda: "waiting for another merge-pr" in second.read_text(), q, second)
     assert git("rev-parse", "main") == main
@@ -455,25 +482,5 @@ elif mode in ("two", "orphan"):
     finish(q, second, 0)
     if mode == "orphan":
         groups.remove(p)
-    assert journal()["candidate"] == candidate and journal()["phase"] == "done"
-    assert (
-        git("rev-list", "--count", "main", cwd=pub) == "2"
-        and (root / "events").read_text().count("workspace ") == 1
-    )
-    print(f"PASS: {mode}: concurrent invocations preserved one candidate and one publication")
-elif mode == "cancelled":
-    # Force both pushes into the same Git timestamp, even on a slow runner.
-    env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = "2026-01-01T00:00:00Z"
-    (root / "cancel-candidate").touch()
-    out = go(["1", "8"], "cancelled", 1)
-    assert "no final CI verdict" in out and git("rev-parse", "main") == main
-    old = journal()["candidate"]
-    (root / "cancel-candidate").unlink()
-    go(["1", "8"], "replace", 0)
-    new = journal()["candidate"]
-    assert old != new, (old, new)
-    assert git("rev-parse", old + "^{tree}", cwd=root / "origin") == git(
-        "rev-parse", new + "^{tree}", cwd=root / "origin"
-    )
-    assert (root / "events").read_text().count("workspace ") == 1
-    print("PASS: cancelled candidate did not land; fresh green candidate did")
+    assert journal()["phase"] == "done" and git("rev-list", "--count", "main", cwd=pub) == "2" and gates() == 1
+    print(f"PASS: {mode}: concurrent invocations tested one candidate once and published once")

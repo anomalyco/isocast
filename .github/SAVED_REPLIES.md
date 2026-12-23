@@ -17,7 +17,7 @@ Settings → Saved replies, or copy them from here.
 
 > Thanks! This changes the app's interface, so it needs before and after
 > screenshots in the description. See CONTRIBUTING.md, “Screenshots for UI
-> changes”, for the Rune and Slint commands. Drag the relevant images in
+> changes”, for the command. Drag the relevant images in
 > and the check re-runs when you edit the description.
 
 ## No evidence of verification

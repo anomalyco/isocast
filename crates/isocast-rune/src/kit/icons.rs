@@ -1,4 +1,4 @@
-//! Console's SVG paths from isocast-ui/ui/icons.slint (Lucide, ISC;
+//! Console's SVG paths (Lucide, ISC;
 //! see crates/isocast-app/ui/vendor/LICENSE-lucide). Keep the original
 //! view boxes and strokes. Static icons share Rune's raster cache.
 

@@ -4,9 +4,9 @@
 # the union of normal and build dependencies of the workspace on each, not
 # dev-dependencies, and not the retired web app, isocast-app, which no
 # longer ships since N.3), with its licence and a link, plus the notices
-# for the things bundled outside Cargo (the app's fonts, native codecs) and
-# Slint's royalty-free licence. Licence files of bundled native code are
-# read from the pinned crates' sources that Cargo metadata points at.
+# for the things bundled outside Cargo (the app's fonts, native codecs).
+# Licence files of bundled native code are read from the pinned crates'
+# sources that Cargo metadata points at.
 #
 #   scripts/third-party-notices.sh            # rewrite THIRD_PARTY_NOTICES
 #   scripts/third-party-notices.sh --check    # fail if it is out of date
@@ -128,18 +128,11 @@ for name, filename in [
     section(name)
     print((folder / filename).read_text().rstrip())
 
-section("Slint")
-print("""The isocast-ui desktop client is built with Slint (https://slint.dev),
-used under the Slint Royalty-free Desktop, Mobile, and Web Applications
-License v2.0 (https://slint.dev/terms-and-conditions#royalty-free). As that
-licence asks, the app shows the "About Slint" notice in Help > About
-Isocast. Slint's crates are listed below with their licence expressions.""")
-
 section("Icons")
 print((root / "crates/isocast-app/ui/vendor/LICENSE-lucide").read_text().rstrip())
 
 section("Fonts")
-font_dir = root / "crates/isocast-ui/ui/fonts"
+font_dir = root / "assets/fonts"
 fonts = [
     ("Mona Sans (Light, Regular, Medium, SemiBold)", font_dir / "LICENSE-mona-sans"),
     ("Hubot Sans (Medium)", font_dir / "LICENSE-hubot-sans"),

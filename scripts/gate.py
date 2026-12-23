@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+"""The gate: what has to pass on the exact merged tree before it lands.
+
+    scripts/gate.sh [REF]        test REF (default: this branch) merged with main
+    scripts/gate.sh --here       test this clean checkout as it is (merge-pr.sh)
+    scripts/gate.sh --only P,P   run some parts while working; no evidence
+    scripts/gate.sh --list       the parts, and where each one runs
+
+It runs on our machines through remote-build.sh, never on this one. The build
+host compiles and runs everything that a busy machine can't upset. The quiet
+host runs what measures time (the engine end to end, the clock contracts) with
+the binaries built there: it waits for a low load first, and a failure on a
+host that got busy meanwhile is no verdict, never a pass. The hosts are in
+scripts/gate-hosts.json (ISOCAST_GATE_BUILD, ISOCAST_GATE_QUIET override it).
+
+A green run of every part writes $ISOCAST_CI_DIR/gate/<tree>.json: the tree's
+hash as each host computed it from the files it tested, the parts, hosts and
+times. merge-pr.sh lands nothing without it, and reuses it for the same tree.
+A test part that fails is run once more; a pass then is recorded with the first
+failure. Exit status: 0 green, 1 red, 3 no verdict (a host was unreachable,
+full or busy: run it again).
+"""
+
+import argparse
+import contextlib
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(SCRIPTS)
+CI_DIR = os.environ.get("ISOCAST_CI_DIR", "/Volumes/IsocastBuild/ci")
+LANE = os.environ.get("ISOCAST_GATE_LANE", "gate")
+GREEN, RED, NO_VERDICT = 0, 1, 3
+# remote-build.sh's own exit codes, and ssh's: the command never got a verdict.
+HOST_TROUBLE = (3, 69, 75, 76, 130, 143, 255)
+# How idle the quiet host's CPUs must be (percent), and how long to wait for it.
+QUIET_IDLE = 75
+QUIET_WAIT = 20 * 60
+# Compiler jobs on the build host, which others use too.
+JOBS = "16"
+# Test threads, about what a hosted runner has. With one per core of a 30-core
+# host the daemon's tests starve each other of the one snapshot renderer a
+# process has, and fail (3 of 3 runs; 0 of 7 with 4 or 8).
+TEST_THREADS = "4"
+
+# Scenarios a Mac over SSH may skip: other platforms', and one that needs its
+# encoders under real pressure (hw-batch runs it). Any other skip is a failure.
+MAY_SKIP = re.compile(r"(win|linux)_.*|oracle_governor")
+
+# What changes the gate itself: merge-pr.sh wants --allow-workflow-changes for these.
+DEFINITION = (".github", "scripts/gate.py", "scripts/gate.sh", "scripts/gate-hosts.json", "scripts/remote-build.sh")
+
+
+class Part:
+    """NAME runs COMMANDS in order in CHAIN: the parts of a chain follow each
+    other, the chains of a host run side by side."""
+
+    def __init__(self, name, chain, *commands, retry=False, what=""):
+        self.name, self.chain, self.commands, self.retry, self.what = name, chain, commands, retry, what
+
+
+def parts():
+    """{host role: [Part]}."""
+    build = [
+        Part("fmt", "scripts", "cargo fmt --all --check", what="formatting"),
+        Part("scripts", "scripts", "$PY .github/scripts/pr_checks_test.py", "$PY scripts/tests/release_assets.py",
+             "$PY -m unittest discover -s scripts -p test_platform_contracts.py", "$PY scripts/tests/train_sim.py",
+             what="release assets, PR description, contract harness and merge train checks"),
+        Part("notices", "scripts", "scripts/third-party-notices.sh --check", what="third-party notices"),
+        Part("build", "release", "cargo build --locked --release -p isocast-daemon -p isocast-cli --bins --examples", what="the release engine and CLI"),
+        Part("references", "dev", "cargo build --locked -p isocast-cli -p isocast-platform-contracts",
+             "$PY scripts/reference-docs.py $TARGET/debug/isocast --check", what="CLI, setup and MCP references"),
+        Part("clippy", "dev", "cargo clippy --locked --workspace --all-targets -- -D warnings",
+             "cargo clippy --locked --all-targets -p isocast-platform-contracts -- -D warnings",
+             what="lints, every crate"),
+        Part("windows", "scripts", "scripts/windows/typecheck.sh", what="types and lints of the Windows code"),
+        Part("test", "dev", "cargo test --locked --workspace", retry=True, what="every crate's tests"),
+    ]
+    e2e = "$PY scripts/e2e.py --hosted --daemon $TARGET/release/isocastd --work $OUT/e2e"
+    quiet = [
+        Part("contracts", "quiet", "$PY scripts/platform-contracts.py --bin $TARGET/debug/isocast-platform-contracts "
+             "--backend native --suite core --work $OUT/contracts", retry=True, what="platform clocks and pools"),
+        Part("e2e", "quiet", "$PY scripts/e2e.py --selftest --work $OUT/selftest",
+             e2e + " --capabilities --report $OUT/capabilities.json",
+             e2e + " --capabilities-from $OUT/capabilities.json --report $OUT/e2e-report.json",
+             "$PY scripts/gate.py --check-skips $OUT/e2e-report.json", retry=True, what="the engine end to end (scripts/e2e.py, the rules hosted runs use)"),
+    ]
+    return {"build": build, "quiet": quiet}
+
+
+def names():
+    return [p.name for role in parts().values() for p in role]
+
+
+# ------------------------------------------------------------- evidence ----
+
+def evidence_path(tree):
+    return os.path.join(CI_DIR, "gate", f"{tree}.json")
+
+
+def evidence_problem(evidence, tree, wanted):
+    """Why EVIDENCE doesn't prove TREE passed every part in WANTED, or None."""
+    if not isinstance(evidence, dict) or evidence.get("version") != 1:
+        return "it isn't the gate's evidence"
+    if evidence.get("tree") != tree:
+        return f"it is for tree {str(evidence.get('tree'))[:12]}"
+    hosts = evidence.get("hosts") or {}
+    if set(hosts) != {"build", "quiet"} or any(h.get("tree") != tree for h in hosts.values()):
+        return "a host tested other files"
+    done = evidence.get("parts") or []
+    if evidence.get("partial") or sorted(p.get("name", "") for p in done) != sorted(wanted):
+        missing = sorted(set(wanted) - {p.get("name") for p in done})
+        return f"it is partial (missing: {', '.join(missing) or 'nothing, but it ran other parts'})"
+    red = [p["name"] for p in done if p.get("ok") is not True]
+    return f"{', '.join(red)} failed" if red else None
+
+
+def read_evidence(tree):
+    try:
+        with open(evidence_path(tree)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def green_evidence(tree, wanted):
+    """The evidence that TREE passed, or None."""
+    evidence = read_evidence(tree)
+    return evidence if evidence and evidence_problem(evidence, tree, wanted) is None else None
+
+
+def describe(evidence):
+    """Evidence as the lines of a merge message."""
+    lines = [f"Gate green on tree {evidence['tree']}, {evidence['finished']}:"]
+    for role, host in evidence["hosts"].items():
+        ran = [f"{p['name']} {p['seconds']}s" for p in evidence["parts"] if p["role"] == role]
+        lines.append(f"- {host['name']} ({host['rustc']}): {', '.join(ran)}")
+    lines += [f"- {p['name']} skipped {', '.join(p['skipped'])}" for p in evidence["parts"] if p.get("skipped")]
+    lines += [f"- {p['name']} failed first, passed when run again: {p['first_failure']}"
+              for p in evidence["parts"] if p.get("first_failure")]
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------- on the host itself ----
+
+def emit(**event):
+    print("GATE " + json.dumps(event), flush=True)
+
+
+class Files:
+    """The tested files as Git sees them, without needing a repository there."""
+
+    def __init__(self, root, scratch):
+        self.env = dict(os.environ, GIT_DIR=os.path.join(scratch, "tree.git"), GIT_WORK_TREE=root,
+                        GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-q")
+        self.git("add", "-A", "--force", ".")
+        self.tree = self.git("write-tree")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.env["GIT_WORK_TREE"], env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def changed(self):
+        """Tested files that no longer have the content that was hashed."""
+        return self.git("diff", "--name-only").splitlines()
+
+
+def newest_python():
+    """tomllib needs 3.11, which macOS's own python3 isn't."""
+    for path in ["/opt/homebrew/bin/python3"] + [f"/opt/homebrew/bin/python3.{n}" for n in range(19, 10, -1)]:
+        if os.access(path, os.X_OK):
+            return path
+    return "python3"
+
+
+def first_line_of_failure(text):
+    for pattern in (r"^FAIL .*", r"^test .* \.\.\. FAILED$", r"^error(\[.*)?: .*", r"^.*(Error|panicked at).*"):
+        found = re.findall(pattern, text, re.MULTILINE)
+        if found:
+            match = re.search(pattern, text, re.MULTILINE)
+            return match.group(0).strip()[:200]
+    return (text.strip().splitlines() or ["no output"])[-1][:200]
+
+
+def idle():
+    """How idle this Mac's CPUs are right now, in percent (2 s measured)."""
+    text = subprocess.run(["top", "-l", "2", "-n", "0", "-s", "2"], capture_output=True, text=True).stdout
+    return float(re.findall(r"([\d.]+)% idle", text)[-1])
+
+
+def engines():
+    """Engines at work here that aren't this run's: a soak, a recording, a
+    measurement. A leftover that idles upsets nothing."""
+    out = subprocess.run(["ps", "-axo", "pid=,pcpu=,comm="], capture_output=True, text=True).stdout
+    rows = [line.split(None, 2) for line in out.splitlines()]
+    return [f"pid {pid}, {cpu}% CPU" for pid, cpu, name in rows if name.endswith("/isocastd") and float(cpu) >= 3]
+
+
+def busy_with():
+    """What else uses this host, or None. Asked only between parts, when none of ours runs."""
+    running = engines()
+    if running:
+        return f"another engine is at work: {running[0]}"
+    now = idle()
+    return None if now >= QUIET_IDLE else f"CPUs only {now:.0f}% idle"
+
+
+def wait_for_quiet():
+    """Wait until nothing else uses this host; False if it stays busy."""
+    deadline, said = time.time() + QUIET_WAIT, None
+    while True:
+        why = busy_with()
+        if not why:
+            return True
+        if time.time() > deadline:
+            emit(note=f"still busy after {QUIET_WAIT // 60} min: {why}")
+            return False
+        if why.split(":")[0] != said:
+            said = why.split(":")[0]
+            emit(note=f"waiting for a quiet host: {why}")
+        time.sleep(20)
+
+
+def skipped(report):
+    """{scenario: reason} of what an e2e report skipped, other platforms' aside."""
+    with open(report) as f:
+        rows = json.load(f)["scenarios"]
+    return {s["name"]: s.get("reason", "") for s in rows
+            if s["status"] == "SKIP" and not s["name"].startswith(("win_", "linux_"))}
+
+
+def check_skips(report):
+    """A skipped scenario would pass silently: fail on one that should have run."""
+    wrong = {n: why for n, why in skipped(report).items() if not MAY_SKIP.fullmatch(n)}
+    for name, why in wrong.items():
+        print(f"FAIL {name}: skipped, but it must run here: {why}")
+    return RED if wrong else GREEN
+
+
+def own_home(folder):
+    """A home with an unlocked keychain of its own, for the scenarios that store
+    a credential: over SSH the user's is locked, and it isn't ours to use."""
+    keychain = os.path.join(folder, "Library/Keychains/gate.keychain-db")
+    os.makedirs(os.path.dirname(keychain))
+    os.makedirs(os.path.join(folder, "Library/Preferences"))
+    env = dict(os.environ, HOME=folder)
+    for args in (["create-keychain", "-p", "gate"], ["unlock-keychain", "-p", "gate"], ["set-keychain-settings"],
+                 ["list-keychains", "-d", "user", "-s"], ["default-keychain", "-d", "user", "-s"]):
+        subprocess.run(["security", *args, keychain], env=env, check=True, capture_output=True)
+    return folder
+
+
+def on_host(role, only):
+    root, target = os.getcwd(), os.environ["CARGO_TARGET_DIR"]
+    for old in glob.glob("/tmp/isocast-gate-*"):  # a killed run's
+        if time.time() - os.path.getmtime(old) > 86400:
+            shutil.rmtree(old, ignore_errors=True)
+    out = tempfile.mkdtemp(prefix="isocast-gate-", dir="/tmp")
+    env = dict(os.environ, PY=newest_python(), TARGET=target, OUT=out, PYTHONDONTWRITEBYTECODE="1",
+               CARGO_BUILD_JOBS=JOBS, RUST_TEST_THREADS=TEST_THREADS, ISOCAST_SIGN_IDENTITY="-", ISOCAST_CALIBRATION="off",
+               ISOCAST_SCRATCH=os.path.expanduser("~/isocast-scratch"))
+    env.pop("ISOCAST_DEV_APP", None)
+    # A real interpreter as python3: macOS's own is a stub that can't start in
+    # the plugins' sandbox, where e2e.py's plugin_files runs one.
+    os.mkdir(os.path.join(out, "bin"))
+    os.symlink(shutil.which(env["PY"]) if env["PY"] != "python3" else sys.executable, os.path.join(out, "bin/python3"))
+    env["PATH"] = os.path.join(out, "bin") + os.pathsep + env["PATH"]
+    try:
+        if role == "quiet":
+            env["HOME"] = own_home(os.path.join(out, "home"))
+        files = Files(root, out)
+        rustc = subprocess.run(["rustc", "--version"], capture_output=True, text=True).stdout.split()[1:2]
+        emit(host=socket.gethostname().split(".")[0], tree=files.tree, rustc="rustc " + (rustc or ["?"])[0])
+        todo = [p for p in parts()[role] if not only or p.name in only]
+        failed, busy = threading.Event(), threading.Event()
+
+        def run_part(part):
+            if role == "quiet" and not wait_for_quiet():
+                busy.set()
+                return False, "the host stayed busy", 0
+            log, started = os.path.join(out, part.name + ".log"), time.time()
+            with open(log, "w") as f:
+                for command in part.commands:
+                    print("$ " + command, file=f, flush=True)
+                    code = subprocess.run(["bash", "-c", command], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                          stdout=f, stderr=subprocess.STDOUT).returncode
+                    if code:
+                        print(f"[exit {code}]", file=f, flush=True)
+                        break
+            if code and role == "quiet" and busy_with():
+                busy.set()  # someone else's work can have caused it: no verdict
+            return code == 0, open(log, errors="replace").read(), time.time() - started
+
+        def run_chain(chain):
+            for part in [p for p in todo if p.chain == chain]:
+                first = None
+                ok, text, seconds = run_part(part)
+                if busy.is_set():
+                    emit(note=f"{part.name}: the host is busy with something else; no verdict")
+                    return
+                if not ok and part.retry:
+                    first = first_line_of_failure(text)
+                    emit(note=f"{part.name} failed ({first}); running it once more", tail=text[-6000:])
+                    ok, text, again = run_part(part)
+                    seconds += again
+                    if not ok and busy.is_set():
+                        emit(note=f"{part.name}: the host is busy with something else; no verdict")
+                        return
+                event = dict(part=part.name, ok=ok, seconds=round(seconds), load=os.getloadavg()[0])
+                if first:
+                    event["first_failure"] = first
+                if part.name == "e2e" and ok:
+                    event["skipped"] = sorted(skipped(os.path.join(out, "e2e-report.json")))
+                if not ok:
+                    event.update(failure=first_line_of_failure(text), tail=text[-12000:])
+                    failed.set()
+                emit(**event)
+                if not ok:
+                    return  # what follows in this chain needs it
+
+        chains = [threading.Thread(target=run_chain, args=(c,)) for c in dict.fromkeys(p.chain for p in todo)]
+        for t in chains:
+            t.start()
+        for t in chains:
+            t.join()
+        if busy.is_set():
+            return NO_VERDICT
+        changed = files.changed()
+        emit(done=True, changed=changed[:20])
+        return RED if failed.is_set() or changed else GREEN
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+
+
+# --------------------------------------------------------------- here ----
+
+class NoVerdict(Exception):
+    pass
+
+
+def log(message):
+    print(f"gate: {message}", file=sys.stderr, flush=True)
+
+
+def git(*args, cwd=REPO, check=True):
+    p = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
+    if check and p.returncode:
+        raise NoVerdict(f"git {' '.join(args[:2])}: {(p.stderr or p.stdout).strip()[-400:]}")
+    return p.stdout.strip()
+
+
+def hosts(role):
+    override = os.environ.get("ISOCAST_GATE_" + role.upper())
+    if override:
+        return override.split()
+    try:
+        with open(os.path.join(SCRIPTS, "gate-hosts.json")) as f:
+            return json.load(f)[role]
+    except (OSError, KeyError, ValueError):
+        raise NoVerdict(f"no {role} host: set ISOCAST_GATE_{role.upper()}") from None
+
+
+RUNNING = []
+
+
+def stop(signum, _frame):
+    """Told to stop: so are the hosts (remote-build.sh ends its command there)."""
+    for p in RUNNING:
+        if p.poll() is None:
+            p.terminate()
+    os._exit(128 + signum)
+
+
+class Run:
+    """One gate run of the checkout at ROOT: both hosts, and what they said."""
+
+    def __init__(self, root, tree, only):
+        self.root, self.tree, self.only = root, tree, only
+        self.said, self.parts, self.trouble = {}, [], []
+        self.logs = os.path.join(CI_DIR, "gate", tree)
+        self.built = threading.Event()
+        self.over = threading.Event()  # the build host is done, or red
+        self.recording = None  # the quiet host's run
+
+    def remote(self, role, *args, **env):
+        base = dict(os.environ, ISOCAST_LANE=LANE, ISOCAST_BUILD_HOSTS=self.host[role], ISOCAST_BUILD_HOST="auto", **env)
+        p = subprocess.Popen([os.path.join(self.root, "scripts/remote-build.sh"), *args], cwd=self.root, env=base,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             errors="replace")
+        RUNNING.append(p)
+        return p
+
+    def on(self, role, **env):
+        """Run ROLE's parts there, following what it says."""
+        only = f" --only {','.join(self.only)}" if self.only else ""
+        p = self.remote(role, "run", f"$(ls /opt/homebrew/bin/python3 2>/dev/null || echo python3) -B scripts/gate.py --on-host {role}{only}", **env)
+        if role == "quiet":
+            self.recording = p
+        with open(os.path.join(self.logs, role + ".log"), "w") as full:
+            for line in p.stdout:
+                full.write(line)
+                full.flush()
+                if not line.startswith("GATE "):
+                    if line.startswith("remote-build:"):
+                        log(line.strip())
+                    continue
+                event = json.loads(line[5:])
+                if "part" in event:
+                    event["role"], event["name"] = role, event.pop("part")
+                    tail = event.pop("tail", "")
+                    self.parts.append(event)
+                    log(f"{'ok ' if event['ok'] else 'RED'} {event['name']} ({event['seconds']} s, {self.host[role]})")
+                    if not event["ok"]:
+                        print(tail, file=sys.stderr)
+                        if role == "build":
+                            self.over.set()
+                            if self.recording and self.recording.poll() is None:
+                                log("red already: stopping the quiet host")
+                                self.recording.terminate()
+                    if {"build", "references"} <= {q["name"] for q in self.parts if q["ok"]}:
+                        self.built.set()
+                elif "note" in event:
+                    log(event["note"])
+                else:
+                    self.said.setdefault(role, {}).update(event)
+        code = p.wait()
+        said = self.said.get(role, {})
+        if role == "quiet" and self.over.is_set() and any(not q["ok"] for q in self.parts if q["role"] == "build"):
+            return  # stopped, or not worth hearing: the tree is red
+        if code in HOST_TROUBLE or not said.get("done"):
+            self.trouble.append(f"{self.host[role]} gave no verdict (exit {code}); see {self.logs}/{role}.log")
+        elif said.get("tree") != self.tree:
+            self.trouble.append(f"{self.host[role]} tested tree {str(said.get('tree'))[:12]}, not {self.tree[:12]}")
+        elif said.get("changed"):
+            self.trouble.append(f"files changed while {self.host[role]} tested them: {', '.join(said['changed'])}")
+        if role == "build":
+            self.over.set()
+
+    def quiet(self):
+        while not self.built.wait(1):
+            if self.over.is_set() and not self.built.is_set():
+                return  # nothing to test
+        p = self.remote("build", "send", self.host["quiet"], "release/isocast", "release/isocastd",
+                        "release/examples/webrtc-receive", "debug/isocast-platform-contracts")
+        text = p.communicate()[0]
+        if p.returncode:
+            self.trouble.append(f"couldn't copy the binaries to {self.host['quiet']}: {text.strip()[-300:]}")
+            return
+        # It compiles nothing: no build slot, and no room for a build needed.
+        self.on("quiet", ISOCAST_BUILD_QUEUE="0", ISOCAST_BUILD_MIN_FREE_GB="8")
+
+    def go(self):
+        self.host = {role: hosts(role)[0] for role in ("build", "quiet")}
+        os.makedirs(self.logs, exist_ok=True)
+        wanted = {role: [p for p in ps if not self.only or p.name in self.only] for role, ps in parts().items()}
+        started = time.time()
+        threads = [threading.Thread(target=self.on, args=("build",))]
+        if wanted["quiet"]:
+            threads.append(threading.Thread(target=self.quiet))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        red = [p for p in self.parts if not p["ok"]]
+        for p in red:
+            log(f"RED {p['name']}: {p['failure']} (whole output: {self.logs}/{p['role']}.log)")
+        evidence = dict(
+            version=1, tree=self.tree, partial=bool(self.only),
+            finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), seconds=round(time.time() - started),
+            hosts={role: dict(name=self.host[role], tree=s.get("tree"), rustc=s.get("rustc")) for role, s in self.said.items()},
+            parts=self.parts)
+        for t in self.trouble:
+            log(t)
+        if red and not any("tested tree" in t or "files changed" in t for t in self.trouble):
+            return RED, evidence
+        return (NO_VERDICT if self.trouble else GREEN), evidence
+
+
+@contextlib.contextmanager
+def one_at_a_time():
+    """The gate's lane has one source folder per host: a second run waits."""
+    os.makedirs(os.path.join(CI_DIR, "gate"), exist_ok=True)
+    with open(os.path.join(CI_DIR, "gate", ".lock"), "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("another gate run is going; waiting for it")
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def merged_with_main(ref):
+    """A temporary worktree of main with REF merged, as merge-pr.sh would."""
+    folder = os.path.join(tempfile.mkdtemp(prefix="isocast-gate-"), "wt")
+    git("worktree", "add", "--quiet", "--detach", folder, "main")
+    try:
+        git("merge", "--quiet", "--no-ff", "-m", f"gate: {ref}", ref, cwd=folder)
+        yield folder
+    finally:
+        git("worktree", "remove", "--force", folder, check=False)
+        shutil.rmtree(os.path.dirname(folder), ignore_errors=True)
+
+
+def scan(root):
+    """What will be published holds no secret (publish-snapshot.sh's scan)."""
+    with tempfile.TemporaryDirectory(prefix="isocast-gate-") as d:
+        export = os.path.join(d, "tree")
+        os.mkdir(export)
+        # Not a pipe: tar can stop reading before git writes the last padding, which kills git (exit 141).
+        subprocess.run(["git", "archive", "-o", export + ".tar", "HEAD"], cwd=root, check=True)
+        subprocess.run(["tar", "-xf", export + ".tar", "-C", export], check=True)
+        p = subprocess.run([os.path.join(root, "scripts/publish-snapshot.sh"), "--scan-only", export],
+                           text=True, capture_output=True)
+        if p.returncode:
+            log("RED scan: " + p.stderr.strip())
+        return p.returncode == 0
+
+
+def gate(root, only):
+    if git("status", "--porcelain", cwd=root):
+        raise NoVerdict(f"{root} has uncommitted changes; commit them")
+    tree = git("rev-parse", "HEAD^{tree}", cwd=root)
+    wanted = names()
+    if set(only) & {p.name for p in parts()["quiet"]}:
+        only = sorted({*only, "build", "references"})  # the binaries they test
+    if not only and green_evidence(tree, wanted):
+        log(f"tree {tree[:12]} already passed ({evidence_path(tree)})")
+        return GREEN
+    if not scan(root):
+        return RED
+    with one_at_a_time():
+        if not only and green_evidence(tree, wanted):  # the run we waited for
+            log(f"tree {tree[:12]} already passed ({evidence_path(tree)})")
+            return GREEN
+        log(f"testing tree {tree[:12]}")
+        verdict, evidence = Run(root, tree, only).go()
+    if verdict == GREEN and not only:
+        problem = evidence_problem(evidence, tree, wanted)
+        if problem:
+            raise NoVerdict(f"the evidence is no proof: {problem}")
+    if verdict != NO_VERDICT and not only:
+        path = evidence_path(tree)
+        with open(path + ".new", "w") as f:
+            json.dump(evidence, f, indent=2)
+        os.replace(path + ".new", path)
+    log(f"{ {GREEN: 'GREEN', RED: 'RED', NO_VERDICT: 'no verdict; run it again'}[verdict]}: tree {tree[:12]}, "
+        f"{evidence['seconds'] // 60} min {evidence['seconds'] % 60} s")
+    return verdict
+
+
+def main():
+    p = argparse.ArgumentParser(prog="gate.sh", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("ref", nargs="?", default="HEAD")
+    p.add_argument("--here", action="store_true", help="test this checkout as it is, not merged with main")
+    p.add_argument("--only", type=lambda s: s.split(","), default=[], metavar="PART[,PART…]")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--check-skips", metavar="REPORT", help=argparse.SUPPRESS)
+    p.add_argument("--on-host", choices=("build", "quiet"), help=argparse.SUPPRESS)
+    a = p.parse_args()
+    unknown = set(a.only) - set(names())
+    if unknown:
+        p.error(f"unknown part {', '.join(sorted(unknown))}; choose from {', '.join(names())}")
+    if a.list:
+        for role, ps in parts().items():
+            for part in ps:
+                print(f"{part.name:<12} {role:<6} {part.what}")
+        return 0
+    if a.check_skips:
+        return check_skips(a.check_skips)
+    if a.on_host:
+        return on_host(a.on_host, a.only)
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, stop)
+    try:
+        if a.here:
+            return gate(REPO, a.only)
+        with merged_with_main(git("rev-parse", a.ref)) as root:
+            return gate(root, a.only)
+    except NoVerdict as e:
+        log(str(e))
+        return NO_VERDICT
+
+
+if __name__ == "__main__":
+    sys.exit(main())

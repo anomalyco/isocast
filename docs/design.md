@@ -7,9 +7,7 @@
 > selected/active and the one main button, green for the preview and
 > the stream, red for the program and recording: the broadcast tally,
 > Ryan on #95, 2026-10-16). Its values live in
-> `crates/isocast-ui/ui/theme.slint` (named as Paper's tokens) and its
-> pieces in the kit (`ui/kit.slint` lists them; `--state kit` draws them
-> as the Components board). Read values from Paper, never from this file;
+> `crates/isocast-rune/src/kit.rs`, with its pieces. Read values from Paper, never from this file;
 > the layout and naming rules below (OBS's layout and words, flat panes,
 > clean-room) still hold. PLAN.md N.5.
 
@@ -37,8 +35,7 @@ files, or from Adobe's assets. No Adobe branding, icons or fonts (Adobe
 Clean) are used. The values below are our own.
 
 Every value is a plain token (colour, length, weight, duration) with no
-`calc()` chains, so the Slint rewrite (PLAN.md N) can copy them into a
-`global Theme` as-is.
+`calc()` chains, so a native app can copy them as they are.
 
 ---
 
@@ -852,11 +849,6 @@ reviewable token change. Delete the aliases in P3.
 Note the rename: `--control` is a height (28px) today. Rename the height
 to `--control-h` first, mechanically, then introduce the colour
 `--control`.
-
-For Slint, the same names become one `global Theme` with typed
-properties. For example `out property <color> surface-panel: #1b1e22;`,
-`out property <length> row: 28px;`, `out property <duration> fast: 120ms;`.
-Shadows map to `drop-shadow-*` on the floating windows only.
 
 ---
 

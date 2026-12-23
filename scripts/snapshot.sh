@@ -2,25 +2,19 @@
 # The offscreen snapshot loop against a throwaway engine with synthetic
 # sources (scripts/screenshots/offscreen.toml), never your own:
 #
-#   scripts/snapshot.sh [isocast-ui arguments…]
+#   scripts/snapshot.sh [isocast-rune arguments…]
 #   scripts/snapshot.sh --snapshot out.png --size 1440x900 --scale 2 --state record
-#   ISOCAST_APP_TARGET=isocast-rune scripts/snapshot.sh --snapshot out.png --state settings
-#   ISOCAST_BIN=$CARGO_TARGET_DIR/ui-dev scripts/snapshot.sh --snapshot-watch DIR --crop controls
 #
-# ISOCAST_BIN holds isocast, isocastd and isocast-ui (default
-# target/release). isocast-ui refuses offscreen runs on your own engine,
-# because states such as `record` and `go-live` act for real; this script
+# ISOCAST_BIN holds isocast, isocastd and isocast-rune (default
+# target/release). isocast-rune refuses offscreen runs on your own engine,
+# because states such as `record` act for real; this script
 # gives it an engine of its own in a scratch folder, recordings included,
 # and removes both when it ends.
 set -eu
 export ISOCAST_CALIBRATION=off
 here="$(cd "$(dirname "$0")" && pwd)"
 bin="${ISOCAST_BIN:-$here/../target/release}"
-app="${ISOCAST_APP_TARGET:-isocast-ui}"
-case "$app" in
-    isocast-ui|isocast-rune) ;;
-    *) echo "ISOCAST_APP_TARGET: choose isocast-ui or isocast-rune" >&2; exit 2 ;;
-esac
+. "$here/native-app-target.sh"
 work="$(mktemp -d "${TMPDIR:-/tmp}/isocast-snapshot.XXXXXX")"
 export ISOCAST_SOCKET="$work/engine.sock"
 export ISOCAST_ENGINE=local ISOCAST_SETUP="$work/live.toml" ISOCAST_PLUGINS="$work/plugins"
@@ -44,4 +38,4 @@ sed "s|^folder = \"recordings\"|folder = \"$work/recordings\"|" "$here/screensho
 engine_pid="$("$bin/isocast" status --json | /usr/bin/python3 -c 'import json,sys; print((json.load(sys.stdin).get("daemon") or {}).get("pid") or "")')"
 "$bin/isocast" scene main --cut >/dev/null
 "$bin/isocast" preview intro >/dev/null
-"$bin/$app" "$@"
+"$bin/$app_target" "$@"

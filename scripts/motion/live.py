@@ -30,7 +30,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import window  # noqa: E402
+import engine  # noqa: E402
 
 REPO = HERE.parent.parent
 # One less than the display's 60: the pictures come at every moment of a refresh, once a second.
@@ -293,15 +293,15 @@ def main():
     if not ui or not cli.exists() or not (args.bin / "isocastd").exists():
         sys.exit(f"live.py: {args.bin} needs isocast, isocastd and isocast-rune")
     work = Path(tempfile.mkdtemp(prefix="isocast-motion-live."))
-    env = window.engine_env(work, "live")
+    env = engine.engine_env(work, "live")
     env.update(ISOCAST_ENGINE="local", ISOCAST_DEV_APP=str(work / "none.app"), ISOCAST_PLUGINS=str(work / "plugins"),
                ISOCAST_UI_PREFS=str(work / "layout.json"), RUNE_PREFS_DIR=str(work / "prefs"))
     try:
         sound(work / "sound.wav")
         (work / "setup.toml").write_text(setup(work))
-        window.apply(cli, env, work / "setup.toml")
-        window.run([cli, "engine", "start"], env)
-        window.run([cli, "scene", "wide", "--cut"], env)
+        engine.apply(cli, env, work / "setup.toml")
+        engine.run([cli, "engine", "start"], env)
+        engine.run([cli, "scene", "wide", "--cut"], env)
         steps, parts = script(args.rounds)
         load = os.getloadavg()[0]
         try:
@@ -311,7 +311,7 @@ def main():
             print(f"live.py: not measured: {why}", file=sys.stderr)
             sys.exit(1)
         lines, broken = judge(found)
-        version = window.run([cli, "--version"], env).stdout.strip()
+        version = engine.run([cli, "--version"], env).stdout.strip()
         print(f"{version}, {1000 / refresh:.0f} Hz, {args.rounds} rounds, load {load:.1f} on {os.cpu_count()} cores")
         print(f"      {'median round':<30}{'drawn':>7}{'late':>8}{'longest':>9}{'looks':>8}{'acts':>8}")
         print(f"      {'':<30}{'of due':>7}{'':>8}{'ms':>9}{'pressed':>8}{'':>8}")
@@ -322,13 +322,13 @@ def main():
         for b in broken:
             print("broken:", b)
         if args.out:
-            out = window.own_dir(args.out.resolve())
-            window.write(out / "live.json", json.dumps({"version": version, "refresh_ms": refresh, "shown": shown, "load": load,
+            out = engine.own_dir(args.out.resolve())
+            engine.write(out / "live.json", json.dumps({"version": version, "refresh_ms": refresh, "shown": shown, "load": load,
                                                         "limits": LIMITS, "rounds": found, "broken": broken}, indent=1))
-            window.write(out / "trace.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+            engine.write(out / "trace.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
         sys.exit(3 if broken else 0)
     finally:
-        window.shutdown(env)
+        engine.shutdown(env)
         shutil.rmtree(work, ignore_errors=True)
 
 

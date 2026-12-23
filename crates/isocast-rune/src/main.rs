@@ -20,7 +20,6 @@ mod library;
 mod mixer;
 mod palette;
 #[cfg(target_os = "macos")]
-#[path = "../../isocast-ui/src/ns_string.rs"]
 mod platform;
 mod preview;
 mod projectors;
@@ -31,7 +30,6 @@ mod settings;
 mod shows;
 mod sources;
 #[allow(dead_code, unused_imports)]
-#[path = "../../isocast-ui/src/update.rs"]
 mod update;
 #[cfg(any(target_os = "macos", windows))]
 mod update_host;
@@ -42,35 +40,34 @@ mod x11_pick;
 #[path = "../../isocast-platform-linux/src/x11_session.rs"]
 mod x11_session;
 
-// Share the toolkit-independent parts of the desktop client, including the
-// actual RPC worker, watcher and session history. No Slint runtime or window.
+// The toolkit-independent parts of the desktop client, including the
+// actual RPC worker, watcher and session history. No window.
 #[allow(dead_code)]
-#[path = "../../isocast-ui/src/clock.rs"]
 mod clock;
 #[allow(dead_code)]
-#[path = "../../isocast-ui/src/daemon.rs"]
 mod daemon;
 #[allow(dead_code)]
-#[path = "../../isocast-ui/src/engine.rs"]
 mod engine;
 #[allow(dead_code)]
-#[path = "../../isocast-ui/src/model.rs"]
 mod model;
 #[allow(dead_code)]
-#[path = "../../isocast-ui/src/session.rs"]
 mod session;
 
 use anyhow::{Context, Result, bail};
 use app::App;
 use rune::{AppSpec, CloseResponse, QuitResponse};
 
+// Mona Sans and Hubot Sans (github/mona-sans 2.027, github/hubot-sans) and
+// Martian Mono (evilmartians/mono), SIL OFL 1.1: the projects' own static
+// cuts, unmodified. One we cut ourselves would be a Modified Version, which
+// may not carry a Reserved Font Name. Licences: assets/fonts/LICENSE-*.
 const FONTS: &[&[u8]] = &[
-    include_bytes!("../../isocast-ui/ui/fonts/MonaSans-Regular.ttf"),
-    include_bytes!("../../isocast-ui/ui/fonts/MonaSans-Light.ttf"),
-    include_bytes!("../../isocast-ui/ui/fonts/MonaSans-Medium.ttf"),
-    include_bytes!("../../isocast-ui/ui/fonts/MonaSans-SemiBold.ttf"),
-    include_bytes!("../../isocast-ui/ui/fonts/HubotSans-Medium.ttf"),
-    include_bytes!("../../isocast-ui/ui/fonts/MartianMono-ExtraLight.ttf"),
+    include_bytes!("../../../assets/fonts/MonaSans-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/MonaSans-Light.ttf"),
+    include_bytes!("../../../assets/fonts/MonaSans-Medium.ttf"),
+    include_bytes!("../../../assets/fonts/MonaSans-SemiBold.ttf"),
+    include_bytes!("../../../assets/fonts/HubotSans-Medium.ttf"),
+    include_bytes!("../../../assets/fonts/MartianMono-ExtraLight.ttf"),
 ];
 
 fn main() -> Result<()> {
@@ -117,7 +114,7 @@ fn main() -> Result<()> {
                     "isocast-rune [--engine TARGET] [--projector TARGET]\n\
                     Offscreen: --snapshot OUT.png [--size WxH] [--scale N] [--state PANEL] [--wait-ms MS]\n\
                     Rune: --tree OUT.json, --script INPUT.json, --at SECONDS\n\
-                    Use ISOCAST_APP_TARGET=isocast-rune scripts/snapshot.sh for an isolated engine."
+                    Use scripts/snapshot.sh for an isolated engine."
                 );
                 return Ok(());
             }
@@ -154,7 +151,7 @@ fn main() -> Result<()> {
                 && folder(&socket) == folder(&own))
         {
             bail!(
-                "Rune tooling requires an isolated local ISOCAST_SOCKET. Use ISOCAST_APP_TARGET=isocast-rune scripts/snapshot.sh."
+                "Rune tooling requires an isolated local ISOCAST_SOCKET. Use scripts/snapshot.sh."
             );
         }
     }

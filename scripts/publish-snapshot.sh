@@ -43,7 +43,10 @@ else
     message="${1:-Update from $(git -C "$here" rev-parse --short "$ref") ($(date +%Y-%m-%d))}"
     staging="$work/tree"
     mkdir "$staging"
-    git -C "$here" archive "$ref" | tar -x -C "$staging"
+    # Not a pipe: tar can stop reading before git writes the last padding, which kills git (exit 141).
+    git -C "$here" archive -o "$work/tree.tar" "$ref"
+    tar -xf "$work/tree.tar" -C "$staging"
+    rm "$work/tree.tar"
 fi
 
 # 2. Refuse secrets and AI attribution.

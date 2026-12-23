@@ -1,4 +1,4 @@
-//! Console controls. Sizes, type and colours follow isocast-ui/ui/theme.slint.
+//! Console controls, with the design's sizes, type and colours (docs/design.md).
 
 mod icons;
 

@@ -149,9 +149,7 @@ impl Surface {
 
     /// The surface as an `Rgba8Unorm` texture of `device` (a Metal device)
     /// with `usage`, in place: the GPU reads and writes the surface's own
-    /// memory. The texture keeps the surface alive. For Slint's
-    /// `Image::try_from(wgpu::Texture)` ask for `TEXTURE_BINDING |
-    /// RENDER_ATTACHMENT`.
+    /// memory. The texture keeps the surface alive.
     #[cfg(feature = "wgpu")]
     pub fn texture(
         &self,
