@@ -631,6 +631,17 @@ pub enum Method {
     /// recording the sources), and previews of a source, scene or the
     /// staged preview. Returns [`Covered`](crate::cover::Covered).
     Cover(crate::cover::CoverParams),
+    /// Zoom a screen source to the mouse, or back out: its picture grows
+    /// around the pointer (2× unless the source's `mouse_zoom` says
+    /// otherwise) and follows it, in every scene, canvas, stream, preview
+    /// and projector that shows the source. Without `on` it does the other
+    /// of the two. It eases in and out over about 0.4 s and can be changed
+    /// midway. The source's own ISO file stays whole, the setup never
+    /// changes, and a take keeps when it was zoomed (`zooms`) and the
+    /// pointer's path (`pointer`). It stays on across scene switches and
+    /// Cover until turned off or the engine restarts. macOS only. Returns
+    /// [`MouseZoomed`](crate::zoom::MouseZoomed).
+    MouseZoom(crate::zoom::MouseZoomParams),
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1672,6 +1683,12 @@ pub enum Event {
     CoverChanged {
         cover: crate::cover::CoverStatus,
     },
+    /// A screen source zoomed to the mouse, or back out.
+    MouseZoomChanged {
+        /// The source's id.
+        source: String,
+        on: bool,
+    },
 }
 
 /// What began a take, in `started` events.
@@ -1746,11 +1763,12 @@ pub enum EventKind {
     CueSkipped,
     CuesChanged,
     CoverChanged,
+    MouseZoomChanged,
 }
 
 impl EventKind {
     /// Every kind's name, as events and `watch` spell it, in this order.
-    pub const NAMES: [&str; 42] = [
+    pub const NAMES: [&str; 43] = [
         "setup_changed",
         "started",
         "status",
@@ -1793,6 +1811,7 @@ impl EventKind {
         "cue_skipped",
         "cues_changed",
         "cover_changed",
+        "mouse_zoom_changed",
     ];
 
     /// The kind's name, as events and `watch` spell it.
@@ -1846,6 +1865,7 @@ impl Event {
             Self::CueSkipped { .. } => EventKind::CueSkipped,
             Self::CuesChanged { .. } => EventKind::CuesChanged,
             Self::CoverChanged { .. } => EventKind::CoverChanged,
+            Self::MouseZoomChanged { .. } => EventKind::MouseZoomChanged,
         }
     }
 }
@@ -2068,6 +2088,10 @@ pub struct Status {
     /// why. Absent only from an engine older than this feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<crate::cover::CoverStatus>,
+    /// The sources (ids) zoomed to the mouse now (`mouse_zoom`). Absent
+    /// when none are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zoomed: Vec<String>,
 }
 
 /// One extra canvas in [`Status::canvases`].

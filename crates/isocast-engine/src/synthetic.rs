@@ -115,8 +115,59 @@ impl TestPattern {
     }
 }
 
+/// Draw a mouse pointer whose tip is `at` on a `size` BGRA picture: a black
+/// arrow with a white edge, as macOS has it.
+pub(crate) fn draw_cursor(
+    pixels: &mut [u8],
+    stride: usize,
+    (width, height): (u32, u32),
+    at: [f64; 2],
+) {
+    const ARROW: [[f64; 2]; 7] = [
+        [0.0, 0.0],
+        [0.0, 16.6],
+        [3.8, 13.1],
+        [6.3, 18.8],
+        [9.2, 17.5],
+        [6.7, 12.0],
+        [11.8, 12.0],
+    ];
+    let scale = (f64::from(height) / 540.0).max(1.0);
+    let first = at.map(|v| v.floor() as i64);
+    for y in first[1]..first[1] + (20.0 * scale) as i64 {
+        for x in first[0]..first[0] + (13.0 * scale) as i64 {
+            if !(0..i64::from(width)).contains(&x) || !(0..i64::from(height)).contains(&y) {
+                continue;
+            }
+            // How far inside the arrow the pixel's middle is, in its units.
+            let p = [
+                (x as f64 + 0.5 - at[0]) / scale,
+                (y as f64 + 0.5 - at[1]) / scale,
+            ];
+            let (mut away, mut inside) = (f64::INFINITY, false);
+            for (i, a) in ARROW.iter().enumerate() {
+                let b = ARROW[(i + 1) % ARROW.len()];
+                let (e, w) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+                let along = (w[0] * e[0] + w[1] * e[1]) / (e[0] * e[0] + e[1] * e[1]);
+                let along = along.clamp(0.0, 1.0);
+                away = away.min((w[0] - e[0] * along).hypot(w[1] - e[1] * along));
+                if (a[1] > p[1]) != (b[1] > p[1]) && w[0] < e[0] * w[1] / e[1] {
+                    inside = !inside;
+                }
+            }
+            let depth = if inside { away } else { -away };
+            let covered = |depth: f64| (depth * scale + 0.5).clamp(0.0, 1.0);
+            let (cover, ink) = (covered(depth), 255.0 * (1.0 - covered(depth - 1.0)));
+            let start = y as usize * stride + x as usize * 4;
+            for value in &mut pixels[start..start + 3] {
+                *value = (f64::from(*value) * (1.0 - cover) + ink * cover).round() as u8;
+            }
+        }
+    }
+}
+
 /// Fill a rectangle, clipped to the frame.
-fn fill_rect(
+pub(crate) fn fill_rect(
     pixels: &mut [u8],
     stride: usize,
     (x, y): (usize, usize),

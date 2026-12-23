@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, SecondsFormat};
 use isocast_protocol::manifest::{
     AudioStop, CoverSpan, MANIFEST_VERSION, ManifestAudio, ManifestEncoder, ManifestFile, Marker,
-    SceneChange, SessionManifest, SessionStatus,
+    SceneChange, SessionManifest, SessionStatus, ZoomSpan,
 };
 use isocast_protocol::{
     AudioSettings, CanvasId, Container, Filter, PROGRAM, PanLaw, Setup, SourceKind, Transition,
@@ -29,6 +29,7 @@ pub use isocast_protocol::api::{
 
 use crate::audio_filter::LiveAudioFilters;
 use crate::cover::Cover;
+use crate::zoom::Zooms;
 
 mod disk;
 mod engine;
@@ -39,6 +40,7 @@ mod mix;
 mod monitor;
 mod opus_stream;
 mod pause;
+mod pointer_log;
 pub mod pressure;
 mod program;
 #[cfg(windows)]
@@ -216,6 +218,8 @@ pub struct SessionControl {
     /// Whether viewers see the cover instead of what is on air: the
     /// daemon's, shared by every canvas and by each engine it starts.
     cover: Arc<Cover>,
+    /// Which screens are zoomed to the mouse: likewise the daemon's.
+    zooms: Arc<Zooms>,
 }
 
 /// The rate a client's monitor is taken to show the program or studio
@@ -602,6 +606,22 @@ impl SessionControl {
 
     pub(crate) fn cover(&self) -> &Arc<Cover> {
         &self.cover
+    }
+
+    /// This control, its screens zoomed to the mouse as `zooms` says.
+    pub fn with_zooms(mut self, zooms: Arc<Zooms>) -> Self {
+        self.zooms = zooms;
+        self
+    }
+
+    pub(crate) fn zooms(&self) -> &Arc<Zooms> {
+        &self.zooms
+    }
+
+    /// Something outside this control that a take keeps has changed: its
+    /// manifest is written again at once.
+    pub fn note_changed(&self) {
+        self.state.lock().changed = true;
     }
 
     /// The data store bound text reads.
@@ -1059,6 +1079,21 @@ impl SessionControl {
             .collect()
     }
 
+    /// When screens were zoomed to the mouse in the take running from
+    /// `from` until `until`, on its timeline.
+    fn zoom_spans(&self, from: Time, until: Time) -> Vec<ZoomSpan> {
+        let state = self.state.lock();
+        let cuts = state.clock.as_ref().map(|clock| clock.state.read());
+        // Rounded as the pointer's path is: where the pointer was as a zoom
+        // began must not read as after it.
+        self.zooms.spans(from, until, |at| {
+            pointer_log::round(match &cuts {
+                Some(cuts) => cuts.map(at).saturating_since(cuts.map(from)).as_secs_f64(),
+                None => at.saturating_since(from).as_secs_f64(),
+            })
+        })
+    }
+
     /// Markers and scene switches of the take running from `from` until
     /// `until`, on its timeline. The scene on air when it starts is at 0.
     fn timeline(&self, from: Time, until: Time, seal: bool) -> (Vec<Marker>, Vec<SceneChange>) {
@@ -1322,6 +1357,8 @@ struct Take {
     manifest: Option<SessionManifest>,
     /// The audio-stop errors its final manifest was made with.
     audio_errors: Vec<String>,
+    /// The file its pointer's path is in, once it has one.
+    pointer: Option<String>,
     /// Per-source `FrameSlot::captured` counts when this take started.
     captured_start: BTreeMap<String, u64>,
     /// Per-source captured frame deltas frozen when this take ended.
@@ -1352,6 +1389,7 @@ impl Take {
             metadata_retry_at: None,
             manifest: None,
             audio_errors: Vec::new(),
+            pointer: None,
             captured_start: BTreeMap::new(),
             captured: BTreeMap::new(),
         }
@@ -2029,6 +2067,10 @@ fn take_manifest<P: Platform>(
         covers: control.map_or_else(Vec::new, |c| {
             c.covers(take.epoch, take.end.unwrap_or(Time::MAX))
         }),
+        zooms: control.map_or_else(Vec::new, |c| {
+            c.zoom_spans(take.epoch, take.end.unwrap_or(Time::MAX))
+        }),
+        pointer: take.pointer.clone(),
         pauses: control.map_or_else(Vec::new, |c| {
             let state = c.state.lock();
             state.clock.as_ref().map_or_else(Vec::new, |clock| {
@@ -3381,6 +3423,8 @@ rect = { x = 0, y = 0, width = 1920, height = 1080 }
             vertical_scenes: Vec::new(),
             canvas_scenes: BTreeMap::new(),
             covers: Vec::new(),
+            zooms: Vec::new(),
+            pointer: None,
             pauses: Vec::new(),
             warnings: Vec::new(),
             errors: Vec::new(),

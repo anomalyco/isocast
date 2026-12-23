@@ -50,6 +50,7 @@ mod show;
 mod template;
 mod virtual_camera;
 mod websocket;
+mod zoom;
 
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn shared_frames(options: shared_frames::Options) -> Result<ExitCode> {
@@ -732,6 +733,18 @@ enum Command {
     Cover {
         #[command(subcommand)]
         command: cover::Command,
+    },
+    /// Zoom a screen source to the mouse, or back out: its picture grows
+    /// around the pointer and follows it wherever the source is shown. Its
+    /// own ISO file stays whole (macOS).
+    Zoom {
+        /// The source's id: a display or application source.
+        source: String,
+        /// Which way; left out, the other of the two.
+        #[arg(value_enum)]
+        to: Option<zoom::To>,
+        #[arg(long, help = "Print JSON")]
+        json: bool,
     },
     /// Leave chosen apps out of a display source, like Messages or a
     /// password manager (macOS).
@@ -2164,6 +2177,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Vcam { command } => virtual_camera::run(command),
         Command::Projector { command } => projector::run(command),
         Command::Cover { command } => cover::run(command),
+        Command::Zoom { source, to, json } => zoom::run(source, to, json),
         Command::App { command } => hidden_apps::run(command),
         Command::Replay { command } => replay::run(command),
         Command::Websocket { command } => websocket::run(command),
@@ -3203,6 +3217,7 @@ fn status(json: bool, explicit_engine: bool) -> Result<ExitCode> {
             vertical_preview: None,
             vertical_streams: Vec::new(),
             cover: None,
+            zoomed: Vec::new(),
         },
     };
     if json {
@@ -3322,6 +3337,9 @@ fn status(json: bool, explicit_engine: bool) -> Result<ExitCode> {
     }
     if let Some(cover) = status.cover.as_ref().filter(|cover| cover.on) {
         cover::print(cover);
+    }
+    for source in &status.zoomed {
+        zoom::print(source, true);
     }
     if let Some(scene) = &status.scene {
         println!("Scene on air: {scene}");
@@ -5241,6 +5259,7 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
                 Event::GovernorChanged { governor } => println!("{}", governor.reason),
                 Event::RemoteHeartbeat => {}
                 Event::CoverChanged { cover } => cover::print(&cover),
+                Event::MouseZoomChanged { source, on } => zoom::print(&source, on),
                 Event::RemoteClientConnected { peer } => println!(
                     "remote client connected: {} ({})",
                     peer.name, peer.client_id

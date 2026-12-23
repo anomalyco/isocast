@@ -139,6 +139,14 @@ pub(super) fn rows(setup: Option<&Setup>, catalogue: &Catalogue, current: &Hotke
                 );
             }
         }
+        for source in setup.sources.iter().filter(|s| crate::zoom::able(s)) {
+            add(
+                "Sources",
+                "source.zoom_to_mouse",
+                json!({"source":source.id}),
+                format!("Zoom to mouse in “{}”", model::source_name(source)),
+            );
+        }
         for scene in &setup.scenes {
             let mut items: Vec<_> = scene.items.iter().rev().collect();
             while let Some(item) = items.pop() {

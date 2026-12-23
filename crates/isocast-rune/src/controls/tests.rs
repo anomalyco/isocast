@@ -111,3 +111,90 @@ fn the_selected_source_is_named_in_one_frame() {
     desk.rt.frame(1. / 60.);
     assert_eq!(words(&desk), ["No source selected"]);
 }
+
+/// The camera of the stand-in setup as a display, selected.
+fn screen() -> Desk {
+    let mut desk = Desk::new();
+    desk.setup["sources"][0] = json!({"id": "camera", "name": "Desk", "kind": "display"});
+    desk.changed("a screen");
+    desk.wait(4.);
+    desk.rt.update(|s, _| s.select("camera-inset"));
+    desk.settle();
+    desk.calls.clear();
+    desk
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn a_screen_zooms_to_the_mouse_from_its_button_its_menu_and_search() {
+    use crate::palette;
+    use rune::{Key, Mods};
+
+    let mut desk = screen();
+    desk.click("transport-zoom");
+    let (id, params) = desk.asks("mouse_zoom");
+    assert_eq!(params, json!({"source": "camera", "on": true}));
+    // Not before the engine says so.
+    desk.shows("Zoom to Mouse");
+    let zoom = json!({"amount": 2.0, "follow": true, "clicks": false});
+    let answer = |on| json!({"source": "camera", "on": on, "changed": true, "zoom": zoom});
+    desk.answer(id, answer(true));
+    desk.shows("Zoom Out");
+    // A status asked for before that doesn't take it back; a hotkey does.
+    desk.event(json!({"type": "mouse_zoom_changed", "source": "camera", "on": false}));
+    desk.shows("Zoom to Mouse");
+
+    desk.click("sources:more");
+    desk.click("sources:action:zoom");
+    let (id, _) = desk.asks("mouse_zoom");
+    desk.refuse(id, -32000, "mouse_zoom: not today");
+    desk.shows("Couldn’t zoom: mouse_zoom: not today");
+
+    desk.press(Key::Command('k'), Mods::CMD, false);
+    desk.typing("zoom");
+    let (rows, _) = palette::found(&desk.rt.state);
+    assert_eq!(rows[0].0, "Zoom to Mouse in Desk", "{rows:#?}");
+    assert!(
+        rows.iter().any(|(name, _)| name == "Zoom to mouse"),
+        "{rows:#?}"
+    );
+    desk.press(Key::Enter, Mods::NONE, false);
+    let (id, params) = desk.asks("mouse_zoom");
+    assert_eq!(params, json!({"source": "camera", "on": true}));
+    desk.answer(id, answer(true));
+
+    // How it zooms is the source's own, and Settings knows where.
+    desk.rt
+        .update(|s, _| crate::settings::open_at(s, "source/zoom"));
+    desk.settle();
+    let (id, _) = desk.asks("devices");
+    desk.refuse(id, -32000, "none here");
+    desk.shows("Follow the mouse");
+    desk.click("properties/source/mouse_zoom.clicks");
+    desk.click("properties/apply");
+    let (_, params) = desk.asks("apply");
+    let source = json!({"id": "camera", "mouse_zoom": {"clicks": true}});
+    assert_eq!(params["patch"], json!({"sources": [source]}));
+}
+
+#[test]
+fn only_a_whole_screen_on_a_mac_offers_to_zoom_to_the_mouse() {
+    let mut desk = screen();
+    if !cfg!(target_os = "macos") {
+        desk.hides("Zoom to Mouse");
+    }
+    for source in [
+        json!({"id": "camera", "name": "Desk", "kind": "camera", "device": "Logi"}),
+        json!({"id": "camera", "name": "Desk", "kind": "window", "app": "Safari"}),
+    ] {
+        desk.setup["sources"][0] = source;
+        desk.changed("another kind");
+        desk.wait(4.);
+        desk.shows("Properties");
+        desk.hides("Zoom to Mouse");
+        desk.rt.update(|s, _| crate::properties::open(s, "camera"));
+        desk.settle();
+        desk.hides("Follow the mouse");
+        desk.rt.update(|s, _| s.close_dialog());
+    }
+}

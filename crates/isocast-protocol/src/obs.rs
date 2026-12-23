@@ -1931,6 +1931,7 @@ impl<'a, 'v> Importer<'a, 'v> {
             audio_filters: Vec::new(),
             encoder: SourceEncoder::default(),
             history_frames: 0,
+            mouse_zoom: None,
             unknown: UnknownFields::new(),
         });
         self.counts.sources += 1;

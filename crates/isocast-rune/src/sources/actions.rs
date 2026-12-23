@@ -150,6 +150,12 @@ pub(super) fn menu(s: &App) -> El {
             commands.push(action("iso", "ISO recording…", move |s, _| {
                 iso::open(s, &id)
             }));
+            if let Some(label) = crate::zoom::command(s, src) {
+                let id = src.id.clone();
+                commands.push(action("zoom", label, move |s, _| {
+                    crate::zoom::press(s, &id)
+                }));
+            }
         }
         let unlocked =
             model::item_chain(scene, path).is_some_and(|chain| chain.iter().all(|i| !i.locked));

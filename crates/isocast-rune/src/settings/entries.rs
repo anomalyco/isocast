@@ -2,7 +2,7 @@
 //! command palette both read this list.
 use isocast_protocol::hello::EngineOs;
 
-use super::{App, CAMERA, DIAGNOSTICS, Link, Page, REMOTE, SCREEN, engine, open_page};
+use super::{App, CAMERA, DIAGNOSTICS, Link, Page, REMOTE, SCREEN, ZOOM, engine, open_page};
 
 /// Somewhere a setting is changed.
 #[derive(Clone, Copy)]
@@ -480,6 +480,7 @@ const ENTRIES: &[Entry] = &[
         "Virtual camera output",
         &["webcam", "zoom", "teams", "meet", "discord"],
     ),
+    window(ZOOM, "source/zoom", "Zoom to mouse", crate::zoom::WORDS),
     window(
         DIAGNOSTICS,
         "diagnostics",
@@ -512,6 +513,7 @@ fn offered(s: &App, entry: &Entry) -> bool {
             engine::os() == EngineOs::Macos && crate::sources::screen(s).is_some()
         }
         "developer" => engine::is_local(),
+        "source/zoom" => crate::zoom::offered(s),
         "stream/canvas" => setup.is_some_and(|setup| !setup.extra_canvas_ids().is_empty()),
         "stream/own" => setup
             .and_then(|setup| setup.stream.as_ref())

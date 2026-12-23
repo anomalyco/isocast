@@ -39,6 +39,7 @@ mod x11_pick;
 #[cfg(target_os = "linux")]
 #[path = "../../isocast-platform-linux/src/x11_session.rs"]
 mod x11_session;
+mod zoom;
 
 // The toolkit-independent parts of the desktop client, including the
 // actual RPC worker, watcher and session history. No window.

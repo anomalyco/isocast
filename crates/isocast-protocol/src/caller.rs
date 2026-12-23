@@ -276,7 +276,8 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
         | Method::CueList
         | Method::CueCancel(_)
         | Method::CueHold(_)
-        | Method::Cover(_) => None,
+        | Method::Cover(_)
+        | Method::MouseZoom(_) => None,
     }
 }
 
@@ -350,6 +351,7 @@ mod tests {
             r#"{"method":"virtual_camera_stop"}"#,
             r#"{"method":"stop"}"#,
             r#"{"method":"cover","params":{"on":true}}"#,
+            r#"{"method":"mouse_zoom","params":{"source":"screen"}}"#,
             r#"{"method":"bug_report","params":{"preview":true}}"#,
             r#"{"method":"speed_test","params":{}}"#,
             r#"{"method":"websocket_status"}"#,

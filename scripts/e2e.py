@@ -77,6 +77,7 @@ import argparse
 import array
 import base64
 import bisect
+import collections
 import copy
 import contextlib
 import datetime
@@ -105,6 +106,7 @@ import time
 import traceback
 import wave
 import zipfile
+import zlib
 import urllib.parse
 import xml.etree.ElementTree as ET
 from fractions import Fraction
@@ -127,6 +129,7 @@ SCENARIOS = (
     "scene_sound",
     "stream",
     "cover",
+    "mouse_zoom",
     "show_log",
     "vod_audio",
     "webrtc",
@@ -3244,6 +3247,566 @@ def check_cover_edges(e, evidence):
     e.rpc("engine", {"running": True})
     until(lambda: not cover_plain(cover_jpeg(e), black), 5, "the program to come back")
     evidence["cover"].update(polled=len(seen), crash_take_frames=len(frames))
+
+# As crates/isocast-engine/src/zoom.rs has them.
+ZOOM_STILL, ZOOM_RATE, ZOOM_FOLLOW, ZOOM_UNSEEN = 0.5, 16.0, 7.0, 0.5
+ZOOM_SCREEN = (1920, 1080)
+
+
+def zoom_ramp(path, size=ZOOM_SCREEN):
+    """A screen that says where on it every pixel is: red rises across it
+    and green down it, so a picture of any part of it tells which part."""
+    width, height = size
+    across = [round(255 * (x + 0.5) / width) for x in range(width)]
+    rows = bytearray()
+    for y in range(height):
+        green = round(255 * (y + 0.5) / height)
+        row = bytearray(b"\x00") + bytearray(3 * width)
+        row[1::3] = bytes(across)
+        row[2::3] = bytes([green]) * width
+        row[3::3] = b"\x60" * width
+        rows += row
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(bytes(rows), 1)) + chunk(b"IEND", b""))
+
+
+def zoom_pictures(path, long=192):
+    """A file's pictures, small, in RGB: (width, height, [(pts, bytes)])."""
+    video = next(s for s in probe(path)["streams"] if s["codec_type"] == "video")
+    scale = long / max(video["width"], video["height"])
+    w, h = (round(video[side] * scale / 2) * 2 for side in ("width", "height"))
+    raw = ffmpeg("-i", path, "-an", "-vf", f"scale={w}:{h}:flags=area+accurate_rnd+full_chroma_int:in_color_matrix=bt709,format=rgb24",
+                 "-fps_mode", "passthrough", "-f", "rawvideo", "-", timeout=300).stdout
+    times = video_times(path)
+    require(len(raw) == len(times) * w * h * 3, f"{path.name}: decoded pictures and timestamps disagree")
+    return w, h, [(t, raw[i * w * h * 3:(i + 1) * w * h * 3]) for i, t in enumerate(times)]
+
+
+def zoom_seen(picture, w, h, box):
+    """Which point of the screen is at the corners of `box` (left, top,
+    right, bottom, as fractions of the picture): the plane that best fits its
+    red, and its green, a little inside its edges."""
+    left, top, right, bottom = box[0] * w, box[1] * h, box[2] * w, box[3] * h
+    xs = range(math.ceil(left + 1), math.floor(right - 1))
+    ys = range(math.ceil(top + 1), math.floor(bottom - 1))
+    mx, my = (xs[0] + xs[-1]) / 2, (ys[0] + ys[-1]) / 2
+    sxx = len(ys) * sum((x - mx) ** 2 for x in xs)
+    syy = len(xs) * sum((y - my) ** 2 for y in ys)
+    corners = [[], [], [], []]
+    for channel in (0, 1):
+        total = along = down = 0
+        for y in ys:
+            row = picture[3 * (y * w + xs[0]) + channel:3 * (y * w + xs[-1]) + channel + 1:3]
+            here = sum(row)
+            total += here
+            down += (y - my) * here
+            along += sum((x - mx) * v for x, v in zip(xs, row))
+        level = total / (len(xs) * len(ys))
+        for corner, (x, y) in zip(corners, ((left, top), (right, top), (left, bottom), (right, bottom))):
+            corner.append((level + along / sxx * (x - 0.5 - mx) + down / syy * (y - 0.5 - my)) / 255)
+    return corners
+
+
+def zoom_model(points, spans, times, bounds, rest, amount=2.0):
+    """What an item showing `rest` of `bounds` shows of the screen at each of
+    `times`, worked out here from nothing but what a take keeps: the
+    pointer's path and when it was zoomed. After a while unseen it starts
+    again at the pointer."""
+    starts = [0] + [i for i in range(1, len(times)) if times[i] - times[i - 1] > ZOOM_UNSEEN] + [len(times)]
+    return [seen for first, end in zip(starts, starts[1:])
+            for seen in zoom_run(points, spans, times[first:end], bounds, rest, amount)]
+
+
+def zoom_run(points, spans, times, bounds, rest, amount):
+    events = sorted([(t, 0, (x, y)) for t, x, y in points] +
+                    [(s["start_seconds"], 1, True) for s in spans] +
+                    [(s["end_seconds"], 1, False) for s in spans if s.get("end_seconds") is not None])
+    full = math.log(amount)
+    half = [(rest[i + 2] - rest[i]) / 2 for i in (0, 1)]
+    middle = [(rest[i + 2] + rest[i]) / 2 for i in (0, 1)]
+
+    def hold(at, by):
+        return [min(max(at[i], bounds[i] + half[i] / by), bounds[i + 2] - half[i] / by) for i in (0, 1)]
+
+    def spring(state, to, rate, dt):
+        away, carry = state[0] - to, state[1] + rate * (state[0] - to)
+        fade = math.exp(-rate * dt)
+        return (to + (away + carry * dt) * fade, (state[1] - rate * carry * dt) * fade)
+    # What was already so when it was first drawn.
+    now = times[0] - ZOOM_UNSEEN
+    zoomed = next((value for t, kind, value in reversed(events) if kind == 1 and t <= now), False)
+    pointer = next((value for t, kind, value in reversed(events) if not kind and t <= now and value[0] is not None),
+                   None)
+    settled, depth = zoomed, (1.0 if zoomed else 0.0, 0.0)
+    goal = hold(pointer or middle, amount)
+    focus = [(g, 0.0) for g in goal]
+    out, queue = [], collections.deque(event for event in events if event[0] > now)
+
+    def step(to):
+        nonlocal now, depth, focus
+        dt = max(0.0, to - now)
+        depth = spring(depth, 1.0 if zoomed else 0.0, ZOOM_RATE, dt)
+        focus = [spring(f, g, ZOOM_FOLLOW, dt) for f, g in zip(focus, goal)]
+        now = max(now, to)
+    for t in times:
+        while queue and queue[0][0] <= t:
+            at, kind, value = queue.popleft()
+            step(at)
+            if kind == 0:
+                if value[0] is not None:
+                    pointer = value
+                    if zoomed:
+                        still = [ZOOM_STILL * h / amount for h in half]
+                        goal = hold([min(max(goal[i], pointer[i] - still[i]), pointer[i] + still[i])
+                                     for i in (0, 1)], amount)
+            else:
+                if value and not zoomed:
+                    goal = hold(pointer or middle, amount)
+                    if depth[0] < 1e-4:
+                        focus = [(g, 0.0) for g in goal]
+                zoomed = value
+        step(t)
+        if settled and not out and zoomed:
+            focus = [(g, 0.0) for g in goal]
+        by = math.exp(full * depth[0])
+        pull = (1 - 1 / by) / (1 - 1 / amount)
+        at = hold([middle[i] + (f[0] - middle[i]) * pull for i, f in enumerate(focus)], by)
+        out.append([at[0] - half[0] / by, at[1] - half[1] / by, at[0] + half[0] / by, at[1] + half[1] / by])
+    return out
+
+
+def scenario_mouse_zoom(e, cfg, evidence):
+    """A scripted pointer on a stand-in screen whose pixels say where they
+    are. The recorded pictures are read back and compared with where the
+    take's own pointer path and zoom times say they should look: in a plain
+    item, cropped, mirrored, turned, masked, nested and on a tall canvas,
+    through a change of mind, a scene switch and Cover. The screen's own file
+    never moves."""
+    if sys.platform != "darwin":
+        try:
+            e.rpc("mouse_zoom", {"source": "screen"})
+        except RpcError as err:
+            require("macOS" in str(err), f"the refusal doesn't say where it works: {err}")
+            evidence["refused"] = err.error
+            return
+        raise Failure("an engine that can't read the pointer took mouse_zoom")
+    width, height, fps = (cfg["canvas"][k] for k in ("width", "height", "fps"))
+    ramp, script = e.root / "ramp.png", e.root / "screen.json"
+    zoom_ramp(ramp)
+    # Rests, small moves that must not move the picture, a flick to a corner,
+    # a slow drift, and a second on another display; over and over.
+    places = [(0, .5, .5), (.7, .5, .5), (.8, .56, .45), (.9, .45, .53), (1.0, .5, .5), (1.6, .5, .5), (1.8, .97, .95),
+              (3.2, .97, .95), (4.4, .2, .3), (4.8, .2, .3), (4.81, None, None), (5.6, .7, .2), (6, .5, .5)]
+    path = [[6 * lap + at] + ([x, y] if x is not None else []) for lap in range(20) for at, x, y in places[:-1]]
+    write_json(script, {"picture": str(ramp), "pointer": path, "clicks": [n / 10 for n in range(10, 160)]})
+    # Developer mode is what lets an engine take the stand-in.
+    e.apply(cfg)
+    e.rpc("debug_set", {"enabled": True})
+    cfg["developer"] = e.rpc("get")["setup"]["developer"]
+    e.stop()
+    e.env["ISOCAST_TEST_SCREEN"] = str(script)
+    e.start()
+    crop = {"left": 480, "top": 108}
+    cell = {"width": width // 2, "height": height // 2}
+    turned = {"x": width // 4 * 3 - height // 4, "y": height // 4 * 3 - width // 4,
+              "width": height // 2, "height": width // 2}
+    cfg["sources"] = [{"id": "screen", "kind": "display"}, {"id": "tone", "kind": "tone"},
+                      {"id": "masked", "kind": "display", "mouse_zoom": {"clicks": True}, "filters": [
+                          {"id": "cut", "kind": "crop_pad", "left": 192, "right": 192},
+                          {"id": "round", "kind": "shape_mask", "shape": "ellipse", "width": 0.7, "height": 0.7}]}]
+    whole = {"x": 0, "y": 0, "width": width, "height": height}
+    cfg["scenes"] = [
+        {"id": "main", "items": [{"id": "s", "source": "screen", "rect": whole, "fit": "contain"}]},
+        {"id": "wall", "items": [
+            {"id": "plain", "source": "screen", "rect": {"x": 0, "y": 0, **cell}, "fit": "contain"},
+            {"id": "cropped", "source": "screen", "rect": {"x": width // 2, "y": 0, **cell}, "fit": "cover",
+             "crop": crop},
+            {"id": "mirrored", "source": "screen", "rect": {"x": 0, "y": height // 2, **cell}, "fit": "stretch",
+             "style": {"transform": {"flip_horizontal": True, "flip_vertical": True}}},
+            {"id": "turned", "source": "screen", "rect": turned, "fit": "cover",
+             "style": {"transform": {"rotate": 90}}}]},
+        {"id": "nested", "items": [{"id": "in", "scene": "main", "rect": {"x": width // 4, "y": height // 4, **cell}}]},
+        {"id": "masks", "items": [{"id": "m", "source": "masked", "rect": whole, "fit": "contain"}]}]
+    cfg["vertical"] = {"width": height, "height": width, "fps": fps, "follow_main": False,
+                       "recording": {"encoder": cfg["recording"]["program"]["encoder"]}}
+    cfg["scenes"][0]["vertical"] = {"items": [{"id": "s", "source": "screen", "fit": "cover", "rect": {
+        "x": 0, "y": 0, "width": height, "height": width}}]}
+    cfg["recording"]["iso"] = {"enabled": True, "sources": ["screen"], "audio": [],
+                               "encoder": cfg["recording"]["iso"]["encoder"]}
+    e.apply(cfg)
+    for params, said in (({"source": "tone"}, "screen, masked"), ({"source": "nope"}, "screen, masked")):
+        try:
+            e.rpc("mouse_zoom", params)
+            raise Failure(f"mouse_zoom took {params}")
+        except RpcError as err:
+            require("source:" in str(err) and said in str(err), f"the error doesn't help: {err}")
+    bad = copy.deepcopy(cfg)
+    bad["sources"][0]["mouse_zoom"] = {"amount": 40}
+    try:
+        e.apply(bad)
+        raise Failure("mouse_zoom.amount 40 was accepted")
+    except RpcError as err:
+        require("mouse_zoom.amount" in str(err) and "1.1" in str(err), f"the error doesn't help: {err}")
+    clock = time.monotonic()
+    e.rpc("engine", {"running": True})
+    revision = e.rpc("get")["revision"]
+    # The scene switched to at 9 s has an item nobody saw before. It starts
+    # where the pointer is at its first picture, which only the engine knows,
+    # so the pointer rests then: 2.75 s into the script.
+    time.sleep((2.75 - 9 - (time.monotonic() - clock)) % 6)
+    started = e.rpc("start", {})
+    began = time.monotonic()
+
+    def zoom(source="screen", on=None):
+        said = e.rpc("mouse_zoom", {"source": source, **({} if on is None else {"on": on})})
+        require(said["changed"], f"mouse_zoom changed nothing: {said}")
+        return said["on"]
+
+    def at(seconds):
+        time.sleep(max(0.0, began + seconds - time.monotonic()))
+    at(1.0)
+    require(zoom() and e.rpc("status")["zoomed"] == ["screen"], "the first press didn't zoom in")
+    again = e.rpc("mouse_zoom", {"source": "screen", "on": True})
+    require(again["on"] and not again["changed"], f"already zoomed: {again}")
+    at(7.5)
+    require(not zoom(), "the second press didn't zoom out")
+    at(7.65)
+    require(zoom(), "the third press didn't zoom in")  # midway out
+    at(9.0)
+    e.rpc("switch_scene", {"scene": "wall"})
+    at(12.0)
+    e.rpc("cover", {"on": True})
+    at(13.2)
+    e.rpc("cover", {"on": False})
+    at(14.2)
+    zoom(on=False)
+    e.rpc("switch_scene", {"scene": "nested"})
+    at(14.6)
+    zoom(on=True)
+    at(17.0)
+    zoom("masked", True)
+    e.rpc("switch_scene", {"scene": "masks"})
+    at(19.0)
+    for source in ("masked", "screen"):
+        require(not zoom(source, False), "it didn't zoom out")
+    e.rpc("switch_scene", {"scene": "main"})
+    at(21.0)
+    require(e.rpc("get")["revision"] == revision, "zooming changed the setup")
+    e.rpc("stop", {})
+    manifest = until(lambda: finished(started["manifest"]), 60, "recording finalization")
+    folder = Path(started["manifest"]).parent
+    require(manifest.get("pointer"), "the take has no pointer path")
+    lines = [json.loads(line) for line in (folder / manifest["pointer"]).read_text().splitlines()]
+    paths = {s: [tuple(p) for line in lines if line["source"] == s for p in line["points"]] for s in ("screen", "masked")}
+    points = paths["screen"]
+    require(points == sorted(points, key=lambda p: p[0]), "the pointer's path isn't in order")
+    require(any(x is None for _, x, _ in points), "the path doesn't say the pointer left for another display")
+    # Every press the pointer made here, and none it made on another display.
+    pressed = {s: [c[0] for line in lines if line["source"] == s for c in line.get("clicks", [])] for s in paths}
+    require(not pressed["screen"], "presses were kept for a source that doesn't show them")
+    spans = {s: [z for z in manifest["zooms"] if z["source"] == s] for s in ("screen", "masked")}
+    require([len(spans[s]) for s in ("screen", "masked")] == [3, 1], f"zoom times: {manifest['zooms']}")
+    # Uncovered, it starts again at the pointer as of the first picture there
+    # is to show, which only the engine knows. Zoomed again, it's sure.
+    unsure = (manifest["covers"][0]["start_seconds"], spans["screen"][2]["start_seconds"] + 1.2)
+    # A slow machine reads the mouse late, and its small pictures smear as
+    # they move: there the usual picture counts, elsewhere the worst.
+    hosted = evidence["capabilities"].get("hosted")
+
+    whole_view = ((0, 0, 1, 1), (0, 0, 1, 1))
+
+    # Where the script has the pointer at one of its seconds.
+    def scripted(second):
+        second %= 6
+        (t, x, y), (to, x2, y2) = next(pair for pair in zip(places, places[1:]) if second < pair[1][0])
+        if x is None or x2 is None:
+            return x, y
+        part = (second - t) / (to - t)
+        return x + (x2 - x) * part, y + (y2 - y) * part
+
+    # A reading halfway through the flick says when in the script it was made.
+    t, x = next((t, x) for t, x, y in points
+                if x is not None and .6 < x < .9 and abs(y - .5 - .45 * (x - .5) / .47) < 1e-4)
+    ahead = 1.6 + .2 * (x - .5) / .47 - t
+    # Which time round that was: the presses end but once.
+    require(pressed["masked"], "no press was kept")
+    ahead += 6 * round((15.9 - pressed["masked"][-1] - ahead) / 6)
+    made = [n / 10 - ahead for n in range(10, 160) if scripted(n / 10)[0] is not None]
+    made = [t for t in made if t > 0.05]
+    missed = [round(t, 2) for t in made if not any(abs(t - p) < 1e-3 for p in pressed["masked"])]
+    extra = [t for t in pressed["masked"] if not any(abs(t - m) < 1e-3 for m in made) and t > 0.05]
+    # A slow machine can miss one between two readings.
+    require(not extra and len(missed) <= (len(made) / 2 if hosted else 0), f"presses missed {missed}, made up {extra}")
+    evidence["presses"] = len(made) - len(missed)
+    evidence["began_at"] = round(ahead % 6, 2)  # in the script; 5.75 is meant
+    late = max(max(abs(a - b) for a, b in zip((x, y), scripted(t + ahead))) for t, x, y in points[1:] if x is not None)
+    require(late < 1e-3, f"the path is {late:.4f} of the screen from where the pointer was at its times")
+    # The mouse itself, every 2 ms: what the picture should have followed,
+    # from when anybody first asked where it was.
+    truth = [(i / 500, *scripted(i / 500 + ahead)) for i in range(round(500 * (manifest["duration_seconds"] + 1)))
+             if i / 500 >= points[0][0] - .002]
+
+    # The part of a picture `aspect` wide for its height that fills a
+    # `shape` one.
+    def filling(bounds, aspect, shape):
+        w, h = bounds[2] - bounds[0], bounds[3] - bounds[1]
+        have = aspect * w / h
+        w2, h2 = (w * shape / have, h) if have > shape else (w, h * have / shape)
+        cx, cy = (bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2
+        return bounds, (cx - w2 / 2, cy - h2 / 2, cx + w2 / 2, cy + h2 / 2)
+    aspect = ZOOM_SCREEN[0] / ZOOM_SCREEN[1]
+    cropped = (crop["left"] / ZOOM_SCREEN[0], crop["top"] / ZOOM_SCREEN[1], 1, 1)
+    # Where each item is on the canvas, what it may and does show, and the
+    # order its corners come in once it is flipped or turned.
+    straight, over, right = (0, 1, 2, 3), (3, 2, 1, 0), (2, 0, 3, 1)
+    items = {
+        "main": [("main", (0, 0, 1, 1), whole_view, straight, "screen")],
+        "wall": [("plain", (0, 0, .5, .5), whole_view, straight, "screen"),
+                 ("cropped", (.5, 0, 1, .5), filling(cropped, aspect, aspect), straight, "screen"),
+                 ("mirrored", (0, .5, .5, 1), whole_view, over, "screen"),
+                 ("turned", (.5, .5, 1, 1), filling((0, 0, 1, 1), aspect, 1 / aspect), right, "screen")],
+        "nested": [("nested", (.25, .25, .75, .75), whole_view, straight, "screen")],
+        "masks": []}
+    tall = [("tall", (0, 0, 1, 1), filling((0, 0, 1, 1), aspect, 1 / aspect), straight, "screen")]
+
+    errors, largest, exposed, counts = {}, {}, 0.0, collections.Counter()
+
+    def looks(file):
+        # A picture looks as of half a frame after its time, as it does at
+        # the other sources.
+        return [file["start_offset_seconds"] + pts + 0.5 / fps for pts in video_times(folder / file["path"])]
+
+    def compare(file, layout_at):
+        nonlocal exposed
+        w, h, pictures = zoom_pictures(folder / file["path"])
+        before = {}
+        for t, (_, picture) in zip(looks(file), pictures):
+            for name, box, view, order, source in layout_at(t) or ():
+                left, top, right_, bottom = models[view, source][t]
+                corners = [(left, top), (right_, top), (left, bottom), (right_, bottom)]
+                seen = zoom_seen(picture, w, h, box)
+                error = max(abs(a - b) for corner, k in zip(seen, order) for a, b in zip(corner, corners[k]))
+                if not unsure[0] < t < unsure[1]:
+                    errors.setdefault(name, []).append((error, round(t, 3), [[round(v, 4) for v in c] for c in seen],
+                                                        [round(v, 4) for v in (left, top, right_, bottom)]))
+                counts[name] += 1
+                bounds = view[0]
+                exposed = max(exposed, *(max(bounds[i] - c[i], c[i] - bounds[i + 2]) for c in seen for i in (0, 1)))
+                last = before.get(name)
+                if last and t - last[0] < 1.5 / fps:
+                    step = max(abs(a - b) for one, two in zip(seen, last[1]) for a, b in zip(one, two))
+                    largest[name] = max(largest.get(name, 0), step)
+                before[name] = (t, seen)
+
+    def covered(t, edge):
+        return any(c["start_seconds"] - edge < t < c["end_seconds"] + 2 * edge for c in manifest["covers"])
+
+    # Which picture a switch or Cover began with is a frame either way: those
+    # aren't read, only counted as drawn.
+    def layout(t, roughly=False):
+        t -= 0.5 / fps  # scenes go by a picture's own time
+        edge = 0 if roughly else 2 / fps
+        if covered(t, edge) or any(abs(t - s["time_seconds"]) < edge for s in manifest["scenes"][1:]):
+            return None
+        return items[[s["scene"] for s in manifest["scenes"] if s["time_seconds"] <= t][-1]]
+
+    def vertical(t, roughly=False):
+        return None if covered(t - 0.5 / fps, 0 if roughly else 2 / fps) else tall
+    files = {f["source"]: f for f in manifest["files"]}
+    canvases = ((files["program"], layout), (files["vertical-program"], vertical))
+    # Items that show the same part of a source move as one, from one scene
+    # to the next and on every canvas.
+    drawn = {}
+    for file, layout_at in canvases:
+        for t in looks(file):
+            for _, _, view, _, source in layout_at(t, True) or ():
+                drawn.setdefault((view, source), set()).add(t)
+    models = {(view, source): dict(zip(sorted(when), zoom_model(points, spans[source], sorted(when), *view)))
+              for (view, source), when in drawn.items()}
+    for file, layout_at in canvases:
+        compare(file, layout_at)
+    file = files["vertical-program"]
+    w, h, pictures = zoom_pictures(folder / file["path"])
+    times = [t for t in (file["start_offset_seconds"] + pts + 0.5 / fps for pts, _ in pictures) if t < unsure[0] - 2 / fps]
+    # Reported, not judged: a slow machine reads the mouse late.
+    ideal = zoom_model(truth, spans["screen"], times, *tall[0][2])
+    truly = max(abs(a - b) for want, (_, p) in zip(ideal, pictures) for seen in [zoom_seen(p, w, h, (0, 0, 1, 1))]
+                for a, b in zip(want, (*seen[0], *seen[3])))
+    worst = {name: max(found) for name, found in errors.items()}
+    usual = {name: statistics.median(error for error, *_ in found) for name, found in errors.items()}
+    evidence.update(position_error=worst, usual_error=usual, true_error=truly, largest_step=largest,
+                    exposed=exposed, pictures=counts, zooms=manifest["zooms"],
+                    path_points=len(points), path_lines=len(lines))
+    # The mask is part of the screen's picture, so it grows with it: what it
+    # hides stays hidden.
+    cut, frame = 192 / ZOOM_SCREEN[0], (.1, 0, .9, 1)
+    inner = [(t, (x - cut) / (1 - 2 * cut) if x is not None else None, y) for t, x, y in paths["masked"]]
+    w, h, pictures = zoom_pictures(folder / files["program"]["path"])
+    begins = [s["time_seconds"] for s in manifest["scenes"] if s["scene"] == "masks"][0]
+    ends = spans["masked"][0]["end_seconds"]
+    masked = [(files["program"]["start_offset_seconds"] + t + 0.5 / fps, p) for t, p in pictures]
+    masked = [(t, p) for t, p in masked if begins + 3 / fps < t < ends - 3 / fps]
+    shown = zoom_model(inner, spans["masked"], [t for t, _ in masked], *whole_view)
+    inside = outside = 0
+    wrong = []
+    for (t, picture), (left, top, right_, bottom) in zip(masked[::4], shown[::4]):
+        for i, j in ((i, j) for i in range(1, 12) for j in range(1, 12)):
+            u, v = left + (right_ - left) * i / 12, top + (bottom - top) * j / 12
+            px = int((frame[0] + (frame[2] - frame[0]) * i / 12) * w), int(j / 12 * h)
+            red, green, _ = picture[3 * (px[1] * w + px[0]):][:3]
+            reach = math.hypot(u - .5, v - .5) / .35
+            if reach < .93:
+                want = 255 * (cut + u * (1 - 2 * cut)), 255 * v
+                if max(abs(red - want[0]), abs(green - want[1])) >= 8:
+                    wrong.append(f"at {t:.2f} s {u:.2f},{v:.2f} shows {red},{green}, not {want}")
+                inside += 1
+            elif reach > 1.07:
+                if max(red, green) >= 8:
+                    wrong.append(f"at {t:.2f} s {u:.2f},{v:.2f} shows past the mask")
+                outside += 1
+    require(len(wrong) <= (0.1 * (inside + outside) if hosted else 0), f"masked: {len(wrong)} wrong: {wrong[:3]}")
+    require(inside > 500 and outside > 20, f"the masked picture was hardly checked: {inside} in, {outside} out")
+    evidence["masked_points"] = (inside, outside)
+    # The screen's own file is all of it, all the time.
+    w, h, pictures = zoom_pictures(folder / files["screen"]["path"])
+    moved = max(abs(a - b) for _, picture in pictures[::3]
+                for corner, true in zip(zoom_seen(picture, w, h, (0, 0, 1, 1)), ((0, 0), (1, 0), (0, 1), (1, 1)))
+                for a, b in zip(corner, true))
+    evidence["iso_moved"] = moved
+    require(moved < 0.005, f"the ISO file shows only part of the screen ({moved:.3f} off)")
+    for name in ("main", "plain", "cropped", "mirrored", "turned", "nested", "tall"):
+        require(counts[name] > fps / 2, f"only {counts[name]} pictures of {name} to check")
+        error = usual[name] if hosted else worst[name][0]
+        require(error < 0.006, f"{name}: {error:.3f} of the screen from where the take says it looks: {worst[name]}")
+    require(exposed < (0.02 if hosted else 0.005), f"it showed {exposed:.3f} of the screen past an edge or a crop")
+    # Never a jump: half the screen's width takes 0.4 s, and at 60 fps
+    # moves at most a twentieth of it a frame.
+    for name, step in largest.items():
+        require(step < 0.065 * 60 / fps, f"{name}: the picture jumped {step:.3f} of the screen in a frame")
+    check_zoom_unplugged(e, cfg, script, ramp, evidence)
+    check_zoom_hides(e, cfg, script, ramp, evidence)
+
+
+def check_zoom_unplugged(e, cfg, script, ramp, evidence):
+    """The display goes while zoomed: the take goes on, what was last there
+    holds still however the mouse moves, and it is still zoomed when the
+    display is back."""
+    write_json(script, {"picture": str(ramp), "pointer": [[0, .7, .3], [6, .7, .3], [6.5, .3, .7]],
+                        "unplugged": [6, 8]})
+    e.stop()
+    e.start()
+    cfg["recording"]["iso"].update(enabled=False, sources=[])
+    cfg["scenes"], cfg["sources"] = cfg["scenes"][:1], cfg["sources"][:2]
+    e.apply(cfg)
+    e.rpc("engine", {"running": True})
+    started = e.rpc("start", {})
+    e.rpc("mouse_zoom", {"source": "screen", "on": True})
+
+    def state():
+        return next(s["state"] for s in e.rpc("status")["engine"]["sources"] if s["source"] == "screen")
+    until(lambda: state() == "failed", 20, "the scripted display to be unplugged")
+    time.sleep(1.5)
+    until(lambda: state() == "running", 20, "the display to be opened again")
+    require(e.rpc("status")["zoomed"] == ["screen"], "unplugging the display ended the zoom")
+    time.sleep(2.5)
+    e.rpc("stop", {})
+    manifest = until(lambda: finished(started["manifest"]), 60, "recording finalization")
+    file = next(f for f in manifest["files"] if f["source"] == "program")
+    w, h, pictures = zoom_pictures(Path(started["manifest"]).parent / file["path"])
+    seen = [zoom_seen(p, w, h, (0, 0, 1, 1)) for _, p in pictures]
+    ends = [(*s[0], *s[3]) for s in seen if s[3][0] - s[0][0] > 0.1]  # not black while it opens
+    before, after = (.45, .05, .95, .55), (.175, .325, .675, .825)
+    near = lambda a, b: max(abs(x - y) for x, y in zip(a, b)) < 0.006
+    held = sum(near(s, before) for s in ends)
+    require(held > cfg["canvas"]["fps"], f"it was only still for {held} pictures")
+    require(near(ends[-1], after), f"it looks at {ends[-1]} at the end, not {after}")
+    evidence["unplugged"] = {"held": held, "end": ends[-1]}
+
+
+def zoom_windows(picture):
+    """How many of a picture's pixels show the scripted app's window: only
+    that is as blue as it is red."""
+    return sum(r > 170 and g < 100 and b > 170 for r, g, b in zip(picture[::3], picture[1::3], picture[2::3]))
+
+
+def check_zoom_hides(e, cfg, script, ramp, evidence):
+    """An app hidden while zoomed: its window is gone from every file for
+    good, whatever the zoom does next, and the zoom goes on. Whether a real
+    capture leaves it out is scripts/hidden-apps-proof.py's to say."""
+    lap = [(0, .3, .5), (1, .3, .5), (1.3, .7, .6), (2, .7, .6), (2.01, None, None), (2.6, .3, .5)]
+    path = [[3 * n + at] + ([x, y] if x is not None else []) for n in range(20) for at, x, y in lap]
+    write_json(script, {"picture": str(ramp), "pointer": path, "windows": [["com.example.secret", [.2, .35, .45, .65]]]})
+    e.stop()
+    e.start()
+    whole = cfg["scenes"][0]["items"][0]["rect"]
+    half = {**whole, "width": whole["width"] // 2, "height": whole["height"] // 2}
+    cfg["scenes"] = cfg["scenes"][:1] + [{"id": "half", "items": [{"id": "h", "source": "screen", "rect": half}]}]
+    cfg["recording"]["iso"].update(enabled=True, sources=["screen"])
+    e.apply(cfg)
+    e.rpc("engine", {"running": True})
+
+    def patch(**changes):
+        e.rpc("apply", {"revision": e.rpc("get")["revision"], "patch": {"sources": [{"id": "screen", **changes}]}})
+
+    def recorded(during):
+        started = e.rpc("start", {})
+        during()
+        e.rpc("stop", {})
+        manifest = until(lambda: finished(started["manifest"]), 60, "recording finalization")
+        folder = Path(started["manifest"]).parent
+        return manifest, folder, {f["source"]: (f, *zoom_pictures(folder / f["path"])) for f in manifest["files"]}
+
+    def during():
+        time.sleep(1)
+        e.rpc("mouse_zoom", {"source": "screen", "on": True})
+        time.sleep(1)
+        e.rpc("hide_app", {"app": "com.example.secret", "source": "screen"})
+        require(e.rpc("status")["zoomed"] == ["screen"], "hiding an app ended the zoom")
+        time.sleep(2.5)
+        for step in (lambda: e.rpc("mouse_zoom", {"source": "screen", "on": False}),
+                     lambda: e.rpc("mouse_zoom", {"source": "screen", "on": True}),
+                     lambda: patch(mouse_zoom={"amount": 3.0}), lambda: patch(mouse_zoom={"follow": False}),
+                     lambda: patch(mouse_zoom={"follow": True}), lambda: e.rpc("switch_scene", {"scene": "half"}),
+                     lambda: e.rpc("cover", {"on": True}), lambda: e.rpc("cover", {"on": False}),
+                     lambda: e.rpc("switch_scene", {"scene": "main", "transition": {"kind": "move", "duration_ms": 300}})):
+            step()
+            time.sleep(.6)
+    manifest, folder, files = recorded(during)
+    require(set(files) == {"program", "vertical-program", "screen"}, f"files: {list(files)}")
+    gone = {}
+    for name, (_, _, _, pictures) in files.items():
+        shown = [i for i, (_, picture) in enumerate(pictures) if zoom_windows(picture) >= 4]
+        require(shown and shown == list(range(shown[0], shown[-1] + 1)) and shown[0] < len(pictures) / 4,
+                f"{name}: the app's window came back, or never showed: pictures {shown[:3]}...{shown[-3:]}")
+        gone[name] = len(pictures) - shown[-1] - 1
+        require(gone[name] > 2 * cfg["canvas"]["fps"], f"{name}: the window stayed until {gone[name]} pictures before the end")
+    # Zoomed as before once it is gone, until the next press.
+    file, w, h, pictures = files["program"]
+    lines = [json.loads(line) for line in (folder / manifest["pointer"]).read_text().splitlines()]
+    points = [tuple(p) for line in lines for p in line["points"]]
+    spans, fps = [z for z in manifest["zooms"] if z["source"] == "screen"], cfg["canvas"]["fps"]
+    times = [file["start_offset_seconds"] + pts + .5 / fps for pts, _ in pictures]
+    model = zoom_model(points, spans, times, (0, 0, 1, 1), (0, 0, 1, 1))
+    since = times[len(pictures) - gone["program"]]
+    errors = [max(abs(a - b) for a, b in zip(want, (*seen[0], *seen[3])))
+              for t, want, (_, picture) in zip(times, model, pictures) if since < t < spans[0]["end_seconds"]
+              for seen in [zoom_seen(picture, w, h, (0, 0, 1, 1))]]
+    hosted = evidence["capabilities"].get("hosted")
+    require(len(errors) > fps, f"only {len(errors)} zoomed pictures after hiding")
+    error = statistics.median(errors) if hosted else max(errors)
+    require(error < 0.006, f"after hiding an app the zoom is {error:.3f} of the screen off")
+    # Another display, opened while zoomed: hidden from its first picture on.
+    patch(display="another display")
+    _, _, files = recorded(lambda: time.sleep(1.5))
+    require(e.rpc("status")["zoomed"] == ["screen"], "changing the display ended the zoom")
+    for name, (_, _, _, pictures) in files.items():
+        shown = sum(zoom_windows(picture) >= 4 for _, picture in pictures)
+        require(not shown and len(pictures) > fps / 2, f"{name}: {shown} of {len(pictures)} pictures show it on another display")
+    evidence["hidden"] = {"clean_pictures": gone, "zoom_error": error}
+
 
 def scenario_vod_audio(e, cfg, evidence):
     """Receive both AAC streams over one loopback connection, including after a reconnect."""

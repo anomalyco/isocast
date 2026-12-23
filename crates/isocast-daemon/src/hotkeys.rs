@@ -27,6 +27,7 @@ use isocast_protocol::hotkeys::{
     Registration, SetParams,
 };
 use isocast_protocol::library::LibrarySwitchParams;
+use isocast_protocol::zoom::MouseZoomParams;
 use serde_json::{Value, json};
 
 use crate::{Daemon, State, failed};
@@ -893,6 +894,12 @@ impl Daemon {
                     .clone();
                 drop(state);
                 self.hotkey_scene(action, scene, isocast_protocol::CanvasId::Main)
+            }
+            Arguments::Source(args) if action == "source.zoom_to_mouse" => {
+                Method::MouseZoom(MouseZoomParams {
+                    source: args.source,
+                    on: None,
+                })
             }
             Arguments::Source(args) => {
                 if binding.hold() {

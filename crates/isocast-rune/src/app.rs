@@ -79,6 +79,7 @@ pub struct App {
     pub canvas: canvas::State,
     pub controls: controls::State,
     pub cover: cover::State,
+    pub zoom: crate::zoom::State,
     pub alerts: alerts::State,
     pub cues: cues::State,
     pub mixer: mixer::State,

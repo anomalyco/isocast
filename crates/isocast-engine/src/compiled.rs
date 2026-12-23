@@ -572,6 +572,7 @@ impl Walk<'_, '_> {
                 }),
                 shift: [0.0; 2],
                 clip,
+                zoom: None,
             };
             let node = self.out.nodes.len();
             let bounds = [rect.x as f32, rect.y as f32, width, height];

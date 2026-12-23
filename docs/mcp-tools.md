@@ -7,7 +7,7 @@ By default it offers seven tools that cover everything; see
 [Let an AI agent run Isocast](agents.md). With `isocast mcp --tools all`,
 each method of the API the app and the CLI use is its own tool:
 
-121 tools. Arguments marked required must be given; ids, not names,
+122 tools. Arguments marked required must be given; ids, not names,
 address sources, scenes and clips. Errors name the field and list the
 valid options.
 
@@ -1021,3 +1021,12 @@ Turn on the obs-websocket v5 server (off by default; kept across restarts), opti
 ## websocket_status
 
 The obs-websocket v5 compatibility server (OBS tools such as Stream Deck, Touch Portal and Streamer.bot drive Isocast through it): whether it is on and listening, its ws:// address, whether it asks for a password, connected clients, and why it isn't listening if it should be.
+
+## zoom_to_mouse
+
+Zoom a screen source to the mouse so viewers can read what is being pointed at, or back out (on; left out, the other of the two). The picture grows around the pointer and follows it once it leaves the middle, easing over about 0.4 s, in every scene, canvas, stream, preview and projector showing the source; its own ISO file stays whole. How far it zooms, whether it follows and whether clicks get a ring are the source's mouse_zoom {amount, follow, clicks} in the setup (2, true, false when left out). It stays on until turned off; get_status lists zoomed. Only display and application sources, on macOS.
+
+| Argument | Type | Description |
+|---|---|---|
+| `on` | boolean (optional) | True zooms in, false zooms out; absent does the other of the two. |
+| `source` (required) | string | The source (an id): a display or application source. |

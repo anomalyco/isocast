@@ -27,6 +27,7 @@ use crate::scene::ItemLook;
 use crate::temporal::{GpuRingFrame, TemporalItemState, TemporalRings};
 use crate::transition::{self, Overlay, Transitions, stinger_id};
 use crate::ycbcr::ToYCbCr;
+use crate::zoom::Zooming;
 use crate::{EncoderFrameFormat, FramePool, Platform, Time};
 
 /// What a frame is drawn for: the program, or studio mode's preview.
@@ -102,6 +103,10 @@ pub(super) struct Compositor<P: Platform> {
     items: HashMap<NodeId, ItemChange>,
     /// Their looks at the frame being drawn.
     looks: Vec<(NodeId, ItemLook)>,
+    /// The sources zoomed to the mouse in the frame being drawn, and as of
+    /// when: the pointer goes with the pictures it is in.
+    zooming: Vec<Zooming>,
+    zoomed_at: Time,
     /// What is on air, as the program last published it.
     on_air: OnAirKey,
     /// Draws in the last frame drawn.
@@ -376,6 +381,8 @@ impl<P: Platform> Compositor<P> {
             overlays: None,
             items: HashMap::new(),
             looks: Vec::new(),
+            zooming: Vec::new(),
+            zoomed_at: Time::from_nanos(0),
             on_air: OnAirKey::default(),
             draws: 0,
             count: 0,
@@ -788,9 +795,29 @@ impl<P: Platform> Compositor<P> {
     fn animate(&mut self, feed: Feed, scene: usize, at: Time) -> bool {
         let on_air = self.start(feed, scene, at);
         let epoch = self.epoch;
-        self.list
-            .as_mut()
-            .is_some_and(|list| list.animate(scene, at, on_air, epoch))
+        self.list.as_mut().is_some_and(|list| {
+            list.zoom(scene, self.zoomed_at, &self.zooming);
+            list.animate(scene, at, on_air, epoch)
+        })
+    }
+
+    /// Note which sources are zoomed to the mouse at `at`, in any scene:
+    /// one atomic load for each screen when none is.
+    fn gather_zooms(&mut self, at: Time) {
+        self.zoomed_at = at;
+        self.zooming.clear();
+        let Some(inputs) = &self.inputs else {
+            return;
+        };
+        for (index, slot) in inputs.slots.iter().enumerate() {
+            if let Some(zoom) = slot.as_ref().and_then(|slot| slot.zoom.get())
+                && zoom.live(at)
+            {
+                let filters = &inputs.filters[index];
+                let map = |size| crate::filter::placed_by(filters, size);
+                self.zooming.push(zoom.frame(index as u32, at, map));
+            }
+        }
     }
 
     /// When `feed` started showing scene `scene` (an index); `at` if it
@@ -867,6 +894,7 @@ impl<P: Platform> Compositor<P> {
                 shown.seen.clear();
             }
         }
+        self.gather_zooms(limit);
         let moving = self.update_frames(feed, scene, from, tick, limit)?
             || scene.is_some_and(|index| {
                 self.list
@@ -1105,6 +1133,7 @@ impl<P: Platform> Compositor<P> {
                         }
                         self.mask_scenes.push(scene);
                         let scene = scene as usize;
+                        list.zoom(scene, self.zoomed_at, &self.zooming);
                         list.animate(scene, tick, self.epoch, self.epoch);
                         let mut encoder =
                             self.gpu.device.create_command_encoder(&Default::default());
@@ -1899,6 +1928,7 @@ impl<P: Platform> Compositor<P> {
             .collect();
         let mut nested = Vec::new();
         for (scene, start) in [from, to].into_iter().zip(starts) {
+            list.zoom(scene, self.zoomed_at, &self.zooming);
             list.animate(scene, tick, start, epoch);
             let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
             list.upload(&mut encoder);
@@ -1970,6 +2000,8 @@ impl<P: Platform> Compositor<P> {
         // Animated items move as their animations have them.
         list.animate_layers(from, before.iter_mut().map(|entry| &mut entry.layer));
         list.animate_layers(to, after.iter_mut().map(|entry| &mut entry.layer));
+        list.zoom_layers(from, before.iter_mut().map(|entry| &mut entry.layer));
+        list.zoom_layers(to, after.iter_mut().map(|entry| &mut entry.layer));
         // When `freeze_before` is set, capture each outgoing layer's frame
         // into an owned texture on tick 0 so outgoing video stays frozen while
         // incoming layers run live.

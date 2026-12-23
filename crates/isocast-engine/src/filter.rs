@@ -1362,6 +1362,32 @@ pub fn output_size(filters: &[Filter], size: (u32, u32)) -> (u32, u32) {
         })
 }
 
+/// Where a point of a picture of `size` is once `filters` (all enabled) cut
+/// and resized it, both in fractions of the picture: a scale, then an
+/// offset, across and down.
+pub(crate) fn placed_by(filters: &[Filter], mut size: (u32, u32)) -> [[f64; 2]; 2] {
+    let [mut scale, mut offset] = [[1.0; 2], [0.0; 2]];
+    for filter in filters {
+        let cut = match &filter.kind {
+            FilterKind::CropPad(settings) => crop_pad(settings, size),
+            kind @ (FilterKind::Scaling(_) | FilterKind::Scroll(_)) => {
+                size = pass(kind, size, &Clock::ZERO).map_or(size, |pass| pass.size);
+                continue;
+            }
+            _ => continue,
+        };
+        let [.., x, y] = cut.params[0].map(f64::from);
+        let axes = [(size.0, cut.size.0, x), (size.1, cut.size.1, y)];
+        for (i, (whole, kept, from)) in axes.into_iter().enumerate() {
+            let grown = f64::from(whole) / f64::from(kept);
+            scale[i] *= grown;
+            offset[i] = offset[i] * grown - from / f64::from(kept);
+        }
+        size = cut.size;
+    }
+    [scale, offset]
+}
+
 /// The pass that runs `kind` on a picture of `size` at `clock`; `None` if
 /// it would change nothing.
 fn pass(kind: &FilterKind, size: (u32, u32), clock: &Clock) -> Option<Pass> {

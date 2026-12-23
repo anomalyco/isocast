@@ -21,11 +21,13 @@ use anyhow::{Context, Result, bail};
 use isocast_protocol::{Align, Blend, Crop, Fit, ScaleFilter};
 
 use crate::gpu::{Gpu, GpuFrame, GpuPixels, Matrix, YCbCr};
+use crate::zoom::Zoom;
 
 const SHADER: &str = r#"
 struct Draw {
     // Maps the item's own pixels (0,0 to its size) to the target's: the
-    // rows of a 2×3 affine matrix.
+    // rows of a 2×3 affine matrix. Their fourth values are the middle of a
+    // click's ring, in the item's pixels.
     row0: vec4<f32>,
     row1: vec4<f32>,
     // Target width and height, then the item's.
@@ -45,7 +47,7 @@ struct Draw {
     background: vec4<f32>,
     border: vec4<f32>,
     shadow_color: vec4<f32>,
-    // Shadow offset.
+    // Shadow offset, then the ring's radius and how strong it is (0: none).
     shadow: vec4<f32>,
     // Where the picture is drawn, in the item's own pixels: x, y, width,
     // height (all of the item unless it is fitted).
@@ -284,6 +286,9 @@ fn resample(at: vec2<f32>, reach: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(a)), a);
 }
 
+// What a click's ring is drawn in.
+const RING_COLOR = vec3<f32>(1.0, 0.78, 0.0);
+
 // The frame, placed in the item over its background, inside its rounded
 // rect and border.
 @fragment
@@ -300,6 +305,13 @@ fn fs_picture(in: Varyings) -> @location(0) vec4<f32> {
     var color = vec4<f32>(0.0);
     if (covered > 0.0) {
         color = resample(inside_crop(at), reach) * covered;
+    }
+    let pixel = max(fwidth(p.x), 1e-4);
+    if (draw.shadow.w > 0.0) {
+        let radius = draw.shadow.z;
+        let off = abs(length(p - vec2<f32>(draw.row0.w, draw.row1.w)) - radius) - 0.08 * radius;
+        let ring = clamp(0.5 - off / pixel, 0.0, 1.0) * draw.shadow.w * covered;
+        color = mix(color, vec4<f32>(RING_COLOR, 1.0), ring);
     }
     var shaded = shade(color + premultiply(draw.background) * (1.0 - color.a), p);
     if (draw.sampling.w > 0.5) {
@@ -496,6 +508,8 @@ pub struct Layer<'a> {
     pub shift: [f32; 2],
     /// The item it is inside that clips it, if any (the nearest).
     pub clip: Option<LayerClip>,
+    /// How its picture is enlarged within what it shows of it.
+    pub zoom: Option<Zoom>,
 }
 
 impl<'a> Layer<'a> {
@@ -517,6 +531,7 @@ impl<'a> Layer<'a> {
             shadow: None,
             shift: [0.0; 2],
             clip: None,
+            zoom: None,
         }
     }
 
@@ -549,6 +564,7 @@ impl<'a> Layer<'a> {
             shadow: self.shadow,
             shift: self.shift,
             clip: 0,
+            zoom: self.zoom,
         }
     }
 }
@@ -575,6 +591,7 @@ pub(crate) struct Placed {
     /// The clip it is drawn inside: its index among the clips + 1, 0 for
     /// none.
     pub clip: u32,
+    pub zoom: Option<Zoom>,
 }
 
 impl Placed {
@@ -664,6 +681,52 @@ pub(crate) enum TexelKind {
     YCbCr(YCbCr),
 }
 
+/// How large a click's ring gets, by the shorter side of the picture.
+const RING_RADIUS: f32 = 0.032;
+
+/// The part of a picture of `texels` that `p`'s crop leaves, in texture
+/// coordinates, and where it goes in the item's pixels (past the item's
+/// edges, if it fills it). `None` if the crop leaves nothing.
+fn cropped(p: &Placed, texels: Texels) -> Option<([f32; 4], [f32; 4])> {
+    let crop = p.crop;
+    let (fw, fh) = (texels.width as f32, texels.height as f32);
+    let src = [
+        crop[0] / fw,
+        crop[1] / fh,
+        1.0 - crop[2] / fw,
+        1.0 - crop[3] / fh,
+    ];
+    if src[0] >= src[2] || src[1] >= src[3] {
+        return None;
+    }
+    let size = [(src[2] - src[0]) * fw, (src[3] - src[1]) * fh];
+    Some((src, place(p.fit, p.align, p.size, size)))
+}
+
+/// Of `src` placed at `picture` in an item of `size`: the part inside the
+/// item, and where that is.
+fn seen(src: [f32; 4], picture: [f32; 4], size: [f32; 2]) -> Option<([f32; 4], [f32; 4])> {
+    let axis = |i: usize| {
+        let (at, length) = (picture[i], picture[i + 2]);
+        let (from, to) = (at.max(0.0), (at + length).min(size[i]));
+        let scale = (src[i + 2] - src[i]) / length;
+        let part = (src[i] + (from - at) * scale, src[i] + (to - at) * scale);
+        (to > from).then_some((part, (from, to - from)))
+    };
+    let ((x, across), (y, down)) = (axis(0)?, axis(1)?);
+    Some(([x.0, y.0, x.1, y.1], [across.0, down.0, across.1, down.1]))
+}
+
+/// What `p` may show of a picture of `texels` and what it does show.
+pub(crate) fn view(p: &Placed, texels: Texels) -> Option<crate::zoom::View> {
+    let (bounds, picture) = cropped(p, texels)?;
+    let (rest, _) = seen(bounds, picture, p.size)?;
+    Some(crate::zoom::View {
+        bounds: bounds.map(f64::from),
+        rest: rest.map(f64::from),
+    })
+}
+
 /// The record that draws `p` in `mode` with `margin` pixels around it into
 /// a `target`-sized target; in `Picture` mode showing a picture of
 /// `texels`. `None` if its crop leaves nothing of the picture.
@@ -678,20 +741,25 @@ pub(crate) fn record(
     let mut csc = [[0.0; 4]; 4];
     let mut picture = [0.0, 0.0, p.size[0], p.size[1]];
     let mut kind = 0.0;
+    let mut ring = [0.0; 4];
     if let (Mode::Picture, Some(texels)) = (mode, texels) {
-        let crop = p.crop;
-        let (fw, fh) = (texels.width as f32, texels.height as f32);
-        src = [
-            crop[0] / fw,
-            crop[1] / fh,
-            1.0 - crop[2] / fw,
-            1.0 - crop[3] / fh,
-        ];
-        if src[0] >= src[2] || src[1] >= src[3] {
-            return None;
+        (src, picture) = cropped(p, texels)?;
+        if let Some(zoom) = p.zoom
+            && let Some((rest, window)) = seen(src, picture, p.size)
+        {
+            // The same window on the picture, looking at less of it.
+            src = zoom.region(src, rest);
+            picture = window;
+            if let Some([x, y, size, strength]) = zoom.ring {
+                let [left, top, right, bottom] = src;
+                ring = [
+                    window[0] + (x - left) / (right - left) * window[2] + p.shift[0],
+                    window[1] + (y - top) / (bottom - top) * window[3] + p.shift[1],
+                    RING_RADIUS * window[2].min(window[3]) * size,
+                    strength,
+                ];
+            }
         }
-        let cropped = [(src[2] - src[0]) * fw, (src[3] - src[1]) * fh];
-        picture = place(p.fit, p.align, p.size, cropped);
         picture[0] += p.shift[0];
         picture[1] += p.shift[1];
         match texels.kind {
@@ -712,8 +780,8 @@ pub(crate) fn record(
         color: [0.0; 4],
     });
     Some([
-        [a, b, tx, 0.0],
-        [c, d, ty, 0.0],
+        [a, b, tx, ring[0]],
+        [c, d, ty, ring[1]],
         [target.0 as f32, target.1 as f32, p.size[0], p.size[1]],
         src,
         csc[0],
@@ -725,7 +793,7 @@ pub(crate) fn record(
         p.background.unwrap_or([0.0; 4]),
         border,
         shadow.color,
-        [shadow.offset[0], shadow.offset[1], 0.0, 0.0],
+        [shadow.offset[0], shadow.offset[1], ring[2], ring[3]],
         picture,
         smoothed_edges(picture, p.size),
         [kind, scale_method(p.scale_filter), complete, p.clip as f32],
@@ -1734,6 +1802,78 @@ mod tests {
     }
 
     #[test]
+    fn a_zoomed_picture_shows_less_of_its_crop_in_the_same_window() {
+        let texels = Texels {
+            width: 2000,
+            height: 1000,
+            kind: TexelKind::Rgb,
+        };
+        for (fit, size, window) in [
+            // Letterboxed: the bars stay.
+            (Fit::Contain, [800.0, 800.0], [0.0, 200.0, 800.0, 400.0]),
+            // Filled: it overhangs its item no more.
+            (Fit::Cover, [400.0, 400.0], [0.0, 0.0, 400.0, 400.0]),
+        ] {
+            let mut placed = Placed {
+                crop: [200.0, 0.0, 200.0, 200.0],
+                fit,
+                align: Align::Center,
+                scale_filter: ScaleFilter::Bilinear,
+                size,
+                transform: Affine::IDENTITY,
+                opacity: 1.0,
+                blend: Blend::Normal,
+                background: None,
+                radius: [0.0; 4],
+                border: None,
+                shadow: None,
+                shift: [0.0; 2],
+                clip: 0,
+                zoom: None,
+            };
+            let draw = |placed: &Placed| {
+                record(placed, Some(texels), Mode::Picture, (800, 800), MARGIN).unwrap()
+            };
+            let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+            // Where on the picture the item's pixel `at` looks.
+            let looks = |record: &Record, at: [f32; 2]| {
+                let (src, picture) = (record[3], record[14]);
+                [0, 1]
+                    .map(|i| src[i] + (src[i + 2] - src[i]) * (at[i] - picture[i]) / picture[i + 2])
+            };
+            let plain = draw(&placed);
+            // Not zoomed in yet it is the very same picture.
+            let zoom = |focus, amount, pull| Zoom {
+                focus,
+                amount,
+                pull,
+                ring: None,
+            };
+            placed.zoom = Some(zoom([0.0, 0.0], 1.0, 0.0));
+            let begins = draw(&placed);
+            for at in [[0.0, 200.0], [size[0], 400.0], [170.0, 333.0]] {
+                let (a, b) = (looks(&plain, at), looks(&begins, at));
+                assert!((a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5);
+            }
+            assert!(near(&begins[14], &window), "{:?}", begins[14]);
+            // Zoomed into a corner it stops at the crop, not the picture.
+            placed.zoom = Some(Zoom {
+                ring: Some([0.1, 0.0, 1.0, 1.0]),
+                ..zoom([0.0, 0.0], 2.0, 1.0)
+            });
+            let zoomed = draw(&placed);
+            assert!(near(&zoomed[14], &window), "{:?}", zoomed[14]);
+            assert!((zoomed[3][0] - 0.1).abs() < 1e-6 && zoomed[3][1].abs() < 1e-6);
+            let wide = (zoomed[3][2] - zoomed[3][0]) * 2000.0;
+            let high = (zoomed[3][3] - zoomed[3][1]) * 1000.0;
+            assert!((wide / high - window[2] / window[3]).abs() < 1e-4);
+            // A click in that corner of the crop is ringed in the window's.
+            assert!(near(&[zoomed[0][3], zoomed[1][3]], &window[..2]));
+            assert!(near(&[zoomed[13][2]], &[RING_RADIUS * window[3]]));
+        }
+    }
+
+    #[test]
     fn records_are_the_shaders_struct() {
         let placed = Placed {
             crop: [0.0; 4],
@@ -1750,6 +1890,7 @@ mod tests {
             shadow: None,
             shift: [0.0; 2],
             clip: 3,
+            zoom: None,
         };
         let texels = Texels {
             width: 60,

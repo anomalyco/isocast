@@ -36,6 +36,7 @@ use super::frame_stream::{self, FrameFeed};
 use super::iso_frames::IsoFrames;
 use super::mix::{MIX_DELAY, MicFrame, MixEdit, Mixer, ProgramAudio, SourceMeter, StereoMeter};
 use super::monitor::{Closing, Monitor, MonitorSlot, Tap};
+use super::pointer_log::PointerLog;
 use super::program::{self, Compositor, Feed};
 use super::scene_feeds::{self, SceneFeeds};
 use super::scenes::{SceneInput, SceneThread};
@@ -1305,6 +1306,7 @@ impl<P: Platform> Engine<P> {
         }
         control.set_audio(&setup);
         control.set_filters(&setup);
+        control.zooms().follow(&setup);
         let monitor = Arc::new(Monitor::new(
             &setup.audio.monitoring_device,
             control.cover().clone(),
@@ -3268,6 +3270,14 @@ impl<P: Platform> Live<P> {
     ) -> Self {
         let moved = opened.warning.take();
         let video = opened.video.take();
+        // A screen opened again is zoomed as it was.
+        if let Some(slot) = video.as_ref().map(|video| &video.slot)
+            && let Some(pointer) = slot.pointer.get()
+        {
+            let zoom = inner.control.zooms().source(id);
+            zoom.attach(pointer.clone());
+            let _ = slot.zoom.set(zoom);
+        }
         let audio = opened.audio.take().map(|audio| {
             let settings = setup.source(id).map(|s| s.audio).unwrap_or_default();
             let tap = Tap::new(
@@ -3777,6 +3787,7 @@ fn publish<P: Platform>(inner: &Arc<Inner<P>>, state: &mut State<P>) {
     control.set_stingers(loaded, inner.platform.now());
     control.set_audio_from(&setup, &microphones);
     control.set_filters(&setup);
+    control.zooms().follow(&setup);
 
     // Another monitoring device: sources heard switch to it.
     let monitor = inner.monitor.lock().clone();
@@ -6545,6 +6556,12 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
         let mut video_changes_seen = 0;
         // A pause's commit barrier under way: its generation, cut and deadline.
         let mut pending_commit: Option<(u64, Time, Time)> = None;
+        let mut pointer_log = PointerLog::default();
+        let note_pointer = |written: Result<bool>| match written {
+            Ok(false) => {}
+            Ok(true) => control.note_changed(),
+            Err(error) => warn(format!("{error:#}; the recording goes on without it")),
+        };
         let disk_probe = DiskProbe::start(platform, &folder);
         let mut disk_meter = DiskMeter::default();
         let mut losses = 0;
@@ -6696,6 +6713,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                         shared.stop_at(now.max(shared.epoch));
                     }
                 }
+                note_pointer(pointer_log.poll(now, control.zooms(), &mut takes, &clock));
                 let current = takes.last().expect("a take");
                 let activity = (
                     takes.len(),
@@ -7184,6 +7202,8 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
         if coordinator.is_err() {
             shared.stop_at(platform.now().max(shared.epoch));
         }
+        // Up to its last frame.
+        note_pointer(pointer_log.write(shared.end(), control.zooms(), &mut takes, &clock));
         // No take begins from here on: a split asked for is refused at once.
         clock.recovery.stop_at(shared.end());
         control.finish_recording();

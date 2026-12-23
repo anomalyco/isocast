@@ -569,6 +569,7 @@ impl Built {
             audio_filters: Vec::new(),
             encoder: SourceEncoder::default(),
             history_frames: 0,
+            mouse_zoom: None,
             unknown: UnknownFields::new(),
         });
         self.what.push((id.into(), what));

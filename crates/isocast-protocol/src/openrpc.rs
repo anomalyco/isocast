@@ -477,6 +477,7 @@ pub fn result(method: &str, g: &mut SchemaGenerator) -> Option<(String, Schema)>
         "apply_checked" => of::<api::ApplyChecked>(g),
         "cue_set" | "cue_list" | "cue_cancel" | "cue_hold" => of::<crate::cues::CueList>(g),
         "cover" => of::<crate::cover::Covered>(g),
+        "mouse_zoom" => of::<crate::zoom::MouseZoomed>(g),
         _ => None,
     }
 }

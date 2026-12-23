@@ -86,6 +86,10 @@ const SCREEN: Link = Link {
     name: "Source Properties",
     open: crate::sources::screen_properties,
 };
+const ZOOM: Link = Link {
+    name: "Source Properties",
+    open: crate::zoom::open_settings,
+};
 const WIZARD: Link = Link {
     name: "Auto-Configuration Wizard",
     open: crate::wizard::open,

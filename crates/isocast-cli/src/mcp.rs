@@ -59,6 +59,7 @@ use isocast_protocol::remote::{
 };
 use isocast_protocol::replay::{ReplayParams, ReplaySaved, ReplayStatus};
 use isocast_protocol::websocket::{WebsocketEnableParams, WebsocketStatus};
+use isocast_protocol::zoom::{MouseZoomParams, MouseZoomed};
 
 /// Which tool surface `isocast mcp` exposes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -2471,6 +2472,25 @@ impl Isocast {
         Parameters(Strict(params)): Parameters<Strict<CoverParams>>,
     ) -> Result<Json<Covered>, String> {
         self.call(Method::Cover(params)).await
+    }
+
+    #[tool(
+        description = "Zoom a screen source to the mouse so viewers can read what is being \
+                       pointed at, or back out (on; left out, the other of the two). The \
+                       picture grows around the pointer and follows it once it leaves the \
+                       middle, easing over about 0.4 s, in every scene, canvas, stream, preview \
+                       and projector showing the source; its own ISO file stays whole. How far \
+                       it zooms, whether it follows and whether clicks get a ring are the \
+                       source's mouse_zoom {amount, follow, clicks} in the setup (2, true, \
+                       false when left out). It stays on until turned off; get_status lists \
+                       zoomed. Only display and application sources, on macOS.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    async fn zoom_to_mouse(
+        &self,
+        Parameters(Strict(params)): Parameters<Strict<MouseZoomParams>>,
+    ) -> Result<Json<MouseZoomed>, String> {
+        self.call(Method::MouseZoom(params)).await
     }
 
     #[tool(
