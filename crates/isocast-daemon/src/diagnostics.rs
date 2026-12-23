@@ -481,7 +481,7 @@ pub fn bug_report(daemon: &Daemon, params: &BugReportParams) -> Result<BugReport
         json!({"environment":{"os":doctor.machine.os,"hardware":doctor.machine,"gpu":gpu}, "permissions":{"capture":permissions}, "devices":devices})
     };
     let snapshot = json!({"environment":platform["environment"],"permissions":platform["permissions"],"devices":platform["devices"],
-        "doctor":doctor,"status":status,"setup":live,"library":library,"profile":profile,"plugins":daemon.plugins.list(),
+        "doctor":doctor,"status":status,"setup":isocast_protocol::to_json(live).unwrap_or_default(),"library":library,"profile":profile,"plugins":daemon.plugins.list(),
         "diagnostics":isocast_diagnostics::health(),"build":{"version":env!("CARGO_PKG_VERSION"),"commit":env!("ISOCAST_BUILD_COMMIT"),"profile":env!("ISOCAST_BUILD_PROFILE"),"arch":std::env::consts::ARCH}});
     isocast_diagnostics::bundle::generate(params, snapshot, &folders, credentials).map_err(error)
 }

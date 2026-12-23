@@ -457,6 +457,11 @@ pub(super) fn natural_size(s: &App, setup: &Setup, item: &SceneItem) -> Option<P
     (w > 0 && h > 0).then_some([w as f32, h as f32])
 }
 
+/// Its own for each drag, so that each is a step to undo.
+fn drag_key(s: &App) -> String {
+    format!("drag:{}", s.now)
+}
+
 /// A drag of the mask being edited.
 fn begin_mask(s: &mut App, point: Point, zoom: f32, kind: Kind) -> Option<Gesture> {
     let selection = s.session.selection.clone()?;
@@ -470,8 +475,7 @@ fn begin_mask(s: &mut App, point: Point, zoom: f32, kind: Kind) -> Option<Gestur
     let raw = mask_json(s, &id, key)?;
     let start = MaskStart::new(setup, &scene.items, &mask, key, raw, point);
     Some(Gesture {
-        // Its own, so that each drag is a step to undo.
-        key: format!("mask:{}:{id}", s.now),
+        key: drag_key(s),
         canvas,
         selection,
         studio: s.session.studio,
@@ -543,10 +547,10 @@ fn begin(s: &mut App, surface: Surface, d: &Drag) -> Option<Gesture> {
     if s.canvas.locked || chain.iter().any(|it| it.locked) {
         return None;
     }
-    let (kind, verb) = match found.kind {
-        Kind::Size(side) if mods.alt && item.source.is_some() => (Kind::Crop(side), "crop"),
-        Kind::Size(side) => (Kind::Size(side), "size"),
-        _ => (Kind::Move, "move"),
+    let kind = match found.kind {
+        Kind::Size(side) if mods.alt && item.source.is_some() => Kind::Crop(side),
+        Kind::Size(side) => Kind::Size(side),
+        _ => Kind::Move,
     };
     let natural = if matches!(kind, Kind::Crop(_)) {
         natural_size(s, setup, item)
@@ -556,7 +560,7 @@ fn begin(s: &mut App, surface: Surface, d: &Drag) -> Option<Gesture> {
     let start = DragStart::new(setup, &scene.items, &chain, kind, natural)?;
     let canvas = s.session.edit_canvas();
     Some(Gesture {
-        key: format!("{verb}:{canvas}:{}:{}", selection.scene, selection.path),
+        key: drag_key(s),
         canvas,
         selection,
         studio: s.session.studio,

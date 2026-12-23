@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use isocast_protocol::api::{
-    NO_VIDEO_FRAMES, SHOWING_BLACK, STILL_HOLDING_PICTURE, SourceRun, SourceStatus, Status,
+    DISPLAY_ASLEEP, NO_VIDEO_FRAMES, SHOWING_BLACK, STILL_HOLDING_PICTURE, SourceRun, SourceStatus,
+    Status,
 };
 use isocast_protocol::mic_watch::{AudioAlert, AudioAlertKind, AudioAlertState};
 use isocast_protocol::virtual_camera::{Target, VirtualCameraState};
@@ -188,12 +189,14 @@ fn lost(s: &App) -> Vec<(&Source, String)> {
             .iter()
             .any(|words| why.contains(words))
             && !why.contains("already used");
+        let asleep = why.contains(DISPLAY_ASLEEP);
         let what = match run.state {
             SourceRun::WaitingForPermission if run.needs_pick => {
                 "is waiting for you to choose a screen or window"
             }
             SourceRun::WaitingForPermission => "is waiting for permission",
             _ if gone => "is disconnected",
+            _ if asleep => "is asleep",
             _ => holding(run).unwrap_or(stopped_what),
         };
         // The engine opens a failed source again every few seconds, but not a
@@ -203,7 +206,11 @@ fn lost(s: &App) -> Vec<(&Source, String)> {
             SourceKind::Display(_) | SourceKind::Window(_) | SourceKind::Application(_)
         );
         let retried = run.state == SourceRun::Failed && !(screen && recording(s));
-        let more = if retried { ". Trying again." } else { "" };
+        let more = match retried {
+            true if asleep => ". It comes back by itself.",
+            true => ". Trying again.",
+            false => "",
+        };
         lost.push((src, format!("{} {what}{more}", model::source_name(src))));
     }
     lost

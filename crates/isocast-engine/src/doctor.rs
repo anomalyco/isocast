@@ -416,7 +416,11 @@ pub fn doctor_writing<P: Platform>(
                     }
                     (None, Some(channels)) => {
                         formats.push((id, None, Some(channels)));
-                        format!("{}: {channels} channel(s)", probe.device)
+                        format!(
+                            "{}: {}",
+                            probe.device,
+                            isocast_protocol::counted(channels, "channel")
+                        )
                     }
                     (None, None) => probe.device,
                 };
@@ -463,6 +467,21 @@ pub fn doctor_writing<P: Platform>(
                 }
             }
             Ok((None, _)) => {}
+            Err(err) if display_asleep(platform, &source.kind) => {
+                let (status, more) = match required {
+                    true => (
+                        CheckStatus::Problem,
+                        "; the recording needs it, so it won't start until then",
+                    ),
+                    false => (CheckStatus::Warning, ""),
+                };
+                checks.push(check(
+                    &name,
+                    status,
+                    format!("{err:#}{more}"),
+                    Some("wake the display or unlock the Mac"),
+                ));
+            }
             Err(err) if required => checks.push(check(
                 &name,
                 CheckStatus::Problem,
@@ -687,6 +706,15 @@ fn guarded_files(setup: &Setup, home: &str) -> Vec<String> {
         }
     }
     guarded
+}
+
+fn display_asleep<P: Platform>(platform: &P, kind: &SourceKind) -> bool {
+    let display = match kind {
+        SourceKind::Display(source) => &source.display,
+        SourceKind::Application(source) => &source.display,
+        _ => return false,
+    };
+    platform.display_asleep(display).is_some()
 }
 
 /// The permission a device source still lacks, if its state is neither

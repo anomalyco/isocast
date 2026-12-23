@@ -3,9 +3,9 @@
 
 use std::path::Path;
 
-use isocast_protocol::CanvasId;
 use isocast_protocol::api::EngineState;
 use isocast_protocol::stream::{StreamService, StreamState, StreamStatus};
+use isocast_protocol::{CanvasId, counted, plural};
 use rune::{Color, Cursor, El, Family, TextStyle, Tx, col, el, row};
 
 use super::{
@@ -214,8 +214,9 @@ fn lcd(s: &App) -> El {
         || "The engine isn’t running".to_string(),
         |e| {
             format!(
-                "{fps:.2} of {target} fps · {} frames missed since startup",
-                count(e.missed_frames)
+                "{fps:.2} of {target} fps · {} {} missed since startup",
+                count(e.missed_frames),
+                plural(e.missed_frames, "frame")
             )
         },
     ));
@@ -229,7 +230,7 @@ fn lcd(s: &App) -> El {
             88.,
         ),
         "lcd-dropped",
-        &format!("{drops} frames dropped"),
+        &format!("{} dropped", counted(drops, "frame")),
         if streaming {
             stream_info
         } else {
@@ -521,10 +522,11 @@ fn summary(s: &App) -> (String, bool) {
             ));
         }
         if x.outage_frames > 0 {
-            parts.push(match x.outage_frames {
-                1 => "1 frame lost to outages".into(),
-                n => format!("{} frames lost to outages", count(n)),
-            });
+            parts.push(format!(
+                "{} {} lost to outages",
+                count(x.outage_frames),
+                plural(x.outage_frames, "frame")
+            ));
         }
     } else if stream_on(s) || (s.session.busy_stream && s.controls.starting_stream) {
         parts.push("Connecting the stream…".into());
@@ -858,14 +860,13 @@ fn file_row(s: &App, source: &str, frames: u64, dropped: u64, gaps: u64) -> El {
             .and_then(|x| model::find_source(x, source))
             .map_or(source, model::source_name)
     };
-    let mut details = format!(
-        "{} frames · {} dropped · {gaps} audio gaps",
+    let details = format!(
+        "{} {} · {} dropped · {}",
         count(frames),
-        count(dropped)
+        plural(frames, "frame"),
+        count(dropped),
+        counted(gaps, "audio gap")
     );
-    if gaps == 1 {
-        details.pop();
-    }
     row()
         .w_full()
         .items_center()
@@ -905,8 +906,9 @@ fn replay_details(s: &App) -> Option<El> {
         }
         if r.dropped_frames > 0 || r.audio_dropouts > 0 {
             box_.push_child(issue(format!(
-                "{} frames dropped · {} audio gaps",
-                r.dropped_frames, r.audio_dropouts
+                "{} dropped · {}",
+                counted(r.dropped_frames, "frame"),
+                counted(r.audio_dropouts, "audio gap")
             )));
         }
         box_.push_child(enabled(
@@ -1103,13 +1105,13 @@ fn destination(s: &App, id: CanvasId, x: &StreamStatus) -> El {
         node.push_child(detail(
             "Connection",
             format!(
-                "{:.0}% congestion · {} reconnects",
+                "{:.0}% congestion · {}",
                 100. * x.congestion,
-                x.reconnects
+                counted(x.reconnects, "reconnect")
             ),
         ));
         if x.audio_dropouts > 0 {
-            node.push_child(issue(format!("{} audio gaps", x.audio_dropouts)));
+            node.push_child(issue(counted(x.audio_dropouts, "audio gap")));
         }
         if let Some(warning) = &x.vod_warning {
             node.push_child(if x.service == StreamService::Twitch {
@@ -1128,8 +1130,9 @@ fn destination(s: &App, id: CanvasId, x: &StreamStatus) -> El {
         node.push_child(detail(
             "Network outages",
             format!(
-                "{} frames lost · {:.1} s reconnecting",
+                "{} {} lost · {:.1} s reconnecting",
                 count(x.outage_frames),
+                plural(x.outage_frames, "frame"),
                 x.outage_seconds
             ),
         ));

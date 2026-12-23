@@ -185,7 +185,10 @@ fn print_plugin(plugin: &PluginInfo) {
             ProcessState::Stopped => "stopped".into(),
         };
         if process.restarts > 0 {
-            text.push_str(&format!(", {} restart(s)", process.restarts));
+            text.push_str(&format!(
+                ", {}",
+                isocast_protocol::counted(process.restarts, "restart")
+            ));
         }
         if let Some(exit) = &process.last_exit {
             text.push_str(&format!(", last {exit}"));

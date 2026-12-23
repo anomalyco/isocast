@@ -260,6 +260,10 @@ impl Platform for MacPlatform {
         devices::overview_devices()
     }
 
+    fn display_asleep(&self, display: &str) -> Option<String> {
+        devices::asleep(display)
+    }
+
     fn volume(&self, path: &Path) -> anyhow::Result<Volume> {
         volume(path)
     }

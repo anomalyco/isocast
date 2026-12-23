@@ -30,9 +30,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use isocast_protocol::Setup;
 use isocast_protocol::api::{Current, SetupFile, SetupLoadError};
 use isocast_protocol::library::{self, Collection, LibraryEntry, LibraryKind, Profile};
+use isocast_protocol::{Setup, counted};
 use serde::{Deserialize, Serialize};
 
 /// Written at the top of a scene collection's file.
@@ -317,10 +317,10 @@ impl Store {
                 path: collection_path,
                 error: SetupLoadError {
                     message: format!(
-                        "with profile {:?} ({}) it has {} problem(s)",
+                        "with profile {:?} ({}) it has {}",
                         current.profile,
                         profile_path.display(),
-                        issues.len()
+                        counted(issues.len(), "problem")
                     ),
                     issues,
                 },
@@ -481,7 +481,7 @@ impl Store {
         let issues = setup.validate_loaded();
         if !issues.is_empty() {
             return Err(failed(
-                format!("it has {} problem(s)", issues.len()),
+                format!("it has {}", counted(issues.len(), "problem")),
                 issues,
             ));
         }

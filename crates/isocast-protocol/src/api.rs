@@ -3297,6 +3297,9 @@ pub const STILL_HOLDING_PICTURE: &str = "still holding the last picture";
 /// The same once black took the place of a last picture that shows the app.
 pub const SHOWING_BLACK: &str = "showing black";
 
+/// What a source's `error` says of a display that is connected but not awake.
+pub const DISPLAY_ASLEEP: &str = "is asleep or the Mac is locked; its picture comes back by itself";
+
 /// The `warning` of a source that is open but sends no pictures.
 pub const NO_VIDEO_FRAMES: &str =
     "no video frames received for 5 s; check the source or device connection";
@@ -3574,9 +3577,9 @@ impl LiveStatus {
         for (file, (frames, audio)) in self.files.iter().zip(reported.iter_mut()) {
             if file.dropped_frames > *frames {
                 messages.push(format!(
-                    "{} dropped {} frame(s) at {:.0} s ({} so far){cause}",
+                    "{} dropped {} at {:.0} s ({} so far){cause}",
                     file.source,
-                    file.dropped_frames - *frames,
+                    crate::counted(file.dropped_frames - *frames, "frame"),
                     self.elapsed_seconds,
                     file.dropped_frames
                 ));
@@ -3584,9 +3587,9 @@ impl LiveStatus {
             }
             if file.audio_dropouts > *audio {
                 messages.push(format!(
-                    "{} had {} audio dropout(s) at {:.0} s ({} so far){cause}",
+                    "{} had {} at {:.0} s ({} so far){cause}",
                     file.source,
-                    file.audio_dropouts - *audio,
+                    crate::counted(file.audio_dropouts - *audio, "audio dropout"),
                     self.elapsed_seconds,
                     file.audio_dropouts
                 ));

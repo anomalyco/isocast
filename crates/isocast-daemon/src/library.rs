@@ -16,7 +16,7 @@ use isocast_protocol::library::{
     LibrarySwitchParams, LibraryTarget, Profile,
 };
 use isocast_protocol::obs;
-use isocast_protocol::{Issue, SETUP_VERSION, Setup, SourceKind, Transition};
+use isocast_protocol::{Issue, SETUP_VERSION, Setup, SourceKind, Transition, counted};
 
 use crate::store::{self, CurrentFile};
 use crate::{Daemon, State, content_size, devices, now, relative_folder};
@@ -1147,9 +1147,9 @@ impl Daemon {
             match crate::SLOW_CONTENT.load(std::sync::atomic::Ordering::SeqCst) {
                 0 => {}
                 n => notes.push(format!(
-                    "{n} file(s) took too long to read, so their sizes were guessed; macOS may \
-                     be asking for permission to read their folder (like Downloads): allow it \
-                     and import again"
+                    "{} took too long to read, so sizes were guessed; macOS may be asking for \
+                     permission to read their folder (like Downloads): allow it and import again",
+                    counted(n, "file")
                 )),
             }
             if let Err(err) = devices {
@@ -1165,9 +1165,10 @@ impl Daemon {
             let iso_sources = part.recording.iso.sources.len();
             if iso_sources > 0 && params.profile.is_none() {
                 notes.push(format!(
-                    "Source Record recorded {iso_sources} source(s): they are the collection's \
-                     ISO sources; whether and how ISO files are written is the profile's \
-                     (recording.iso), so import the OBS profile too or check the one in use"
+                    "Source Record recorded {}, now the collection's ISO sources; whether and \
+                     how ISO files are written is the profile's (recording.iso), so import the \
+                     OBS profile too or check the one in use",
+                    counted(iso_sources, "source")
                 ));
             }
             iso = Some(profile_part.recording.iso);

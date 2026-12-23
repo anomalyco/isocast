@@ -357,7 +357,7 @@ fn fitted_items(shown: &Value, canvas: CanvasId, items: &Value) -> Value {
     isocast_protocol::fit_items(&mut typed, from, to, &|id| {
         letterboxed.iter().any(|scene| scene == id)
     });
-    serde_json::to_value(typed).unwrap_or_else(|_| items.clone())
+    isocast_protocol::to_json(typed).unwrap_or_else(|_| items.clone())
 }
 
 /// `patch` sent while editing extra canvas `canvas` (#86, #120): what it

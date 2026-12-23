@@ -5,11 +5,12 @@
     scripts/hidden-apps-proof.py BIN/isocast /scratch/Isocast.app [--rounds 20] [--by-hand 30]
         [--display "a name or id from isocast devices"]
 
-Needs an unlocked desktop, ffmpeg, and Screen Recording allowed for that app;
-it never asks for it. It uses an engine, setup and recordings of its own in a
-temporary folder, and TextEdit, which must not be running: it opens a magenta
-picture there, quits and reopens it, and counts the recorded frames, in the
-program and in the screen's own file, that have magenta in them.
+Needs an unlocked desktop, ffmpeg, clang, and Screen Recording allowed for
+that app; it never asks for it. It uses an engine, setup and recordings of its
+own in a temporary folder, and a tiny app it builds there that shows a magenta
+window for each file it is asked to open: it quits and reopens that app, and
+counts the recorded frames, in the program and in the screen's own file, that
+have magenta in them.
 
   1. Not hidden: frames must show it, or the count means nothing.
   2. Hidden during a take: it must go, in the same take, with nothing dropped.
@@ -24,18 +25,18 @@ import argparse
 import json
 import os
 import pathlib
+import plistlib
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 import time
-import zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import e2e
 
 FPS = 30
+APP, NAME = "dev.isocast.testwindow", "MagentaWindow"
 
 
 def quit_with(code, why):
@@ -43,35 +44,36 @@ def quit_with(code, why):
     sys.exit(code)
 
 
-def png(path, width=1200, height=900):
-    def chunk(kind, data):
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    rows = (b"\0" + b"\xff\0\xff" * width) * height
-    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-                     + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+def build(root):
+    """The app to hide, made in `root`."""
+    app = root / f"{NAME}.app"
+    (app / "Contents/MacOS").mkdir(parents=True)
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": APP, "CFBundleName": NAME, "CFBundleExecutable": NAME, "CFBundlePackageType": "APPL",
+        "NSHighResolutionCapable": True, "CFBundleDocumentTypes": [{
+            "CFBundleTypeName": "Any", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "None",
+            "LSItemContentTypes": ["public.data"]}]}))
+    source = pathlib.Path(__file__).resolve().with_name("hidden-apps-window.m")
+    subprocess.run(["clang", "-fobjc-arc", "-framework", "Cocoa", str(source), "-o",
+                    str(app / "Contents/MacOS" / NAME)], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True, capture_output=True)
+    return app
 
 
 def document(root, name):
-    folder = root / f"{name}.rtfd"
-    folder.mkdir()
-    png(folder / "marker.png")
-    (folder / "TXT.rtf").write_text(r"{\rtf1\ansi\ansicpg1252\cocoartf2822 {{\NeXTGraphic marker.png \width12000 "
-                                    r"\height9000 \appleattachmentpadding0 \appleembedtype0 \appleaqc" "\n" r"}\'ac}}")
-    return folder
+    file = root / f"{name}.txt"
+    file.write_text(name)
+    return file
 
 
-def textedit():
-    return [int(p) for p in subprocess.run(["pgrep", "-x", "TextEdit"], capture_output=True, text=True).stdout.split()]
-
-
-def show(*documents):
-    subprocess.run(["open", "-a", "TextEdit", *map(str, documents)], check=True)
+def running():
+    return [int(p) for p in subprocess.run(["pgrep", "-x", NAME], capture_output=True, text=True).stdout.split()]
 
 
 def close():
-    for pid in textedit():
+    for pid in running():
         subprocess.run(["kill", "-9", str(pid)])
-    e2e.until(lambda: not textedit(), description="TextEdit to quit")
+    e2e.until(lambda: not running(), description=f"{NAME} to quit")
 
 
 def magenta(path, width=160, height=90):
@@ -93,11 +95,11 @@ def main():
     args.add_argument("app", type=pathlib.Path)
     args.add_argument("--rounds", type=int, default=20)
     args.add_argument("--by-hand", type=int, default=0, metavar="SECONDS")
-    args.add_argument("--display", default="main", help="the one TextEdit opens on")
+    args.add_argument("--display", default="main", help="the one to capture")
     args.add_argument("--keep", type=pathlib.Path, help="copy the recordings here")
     args = args.parse_args()
-    if textedit():
-        quit_with(2, "TextEdit is running: quit it first, this kills it over and over")
+    if running():
+        quit_with(2, f"{NAME} is running: another of these is at work")
     root = pathlib.Path(tempfile.mkdtemp(prefix="hidden-", dir="/tmp"))
     env = {k: v for k, v in os.environ.items() if not k.startswith("ISOCAST_")}
     env.update(ISOCAST_DEV_APP=str(args.app.resolve()), ISOCAST_SOCKET=str(root / "d.sock"), ISOCAST_ENGINE="local",
@@ -131,8 +133,12 @@ def main():
                 print("    dropped frames: look into them")
         return files, said, report
 
+    def show(*documents):
+        subprocess.run(["open", "-a", str(marker), *map(str, documents)], check=True)
+
     failed = []
     try:
+        marker = build(root)
         setup = e2e.setup(root, "hevc", iso=True, fps=FPS)
         setup["sources"] = [{"id": "screen", "kind": "display", "display": args.display}]
         setup["scenes"][0]["items"][0]["source"] = "screen"
@@ -150,11 +156,11 @@ def main():
         time.sleep(3)
         files, _, _ = take("not hidden", lambda clock: time.sleep(2))
         if not all(shown for shown, _ in files.values()):
-            quit_with(2, "the marker isn't in the pictures even unhidden: is its window covered, or on another display (--display)?")
+            quit_with(2, "the marker isn't in the pictures even unhidden: is its window covered?")
 
         def hide(clock):
             time.sleep(2)
-            rpc("hide_app", {"app": "com.apple.TextEdit"})
+            rpc("hide_app", {"app": APP})
             at = clock()
             time.sleep(3)
             return at
@@ -178,14 +184,14 @@ def main():
                    for source, (shown, _) in files.items() if shown]
 
         if args.by_hand:
-            print(f"Now, for {args.by_hand} s: open TextEdit's menus, a Save sheet and an Open dialog.")
+            print(f"Now, for {args.by_hand} s: open {NAME}'s menus, a Save sheet and an Open dialog.")
             files, _, report = take("by hand", lambda clock: time.sleep(args.by_hand))
             failed += [f"{source}: by hand" for source, (shown, _) in files.items() if shown]
             sheet = pathlib.Path.cwd() / "hidden-apps-by-hand.png"
             movie = next(f["path"] for f in report["files"] if f["source"] == "screen")
             subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", movie, "-vf", f"fps=20/{args.by_hand},scale=640:-2,tile=4x5",
                             "-frames:v", "1", str(sheet)], check=True)
-            print(f"  look at {sheet}: only TextEdit's name in the menu bar and the Dock may show")
+            print(f"  look at {sheet}: only {NAME}'s name in the menu bar and the Dock may show")
         holds = [json.loads(line).get("fields", {}).get("ms") for log in root.rglob("*.jsonl")
                  for line in log.read_text().splitlines() if "hidden app was left out" in line]
         print("  held the picture for (ms):", sorted(h for h in holds if h is not None))

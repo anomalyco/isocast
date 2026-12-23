@@ -24,13 +24,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use isocast_protocol::PROGRAM;
 use isocast_protocol::api::RpcError;
 use isocast_protocol::manifest::SessionManifest;
 use isocast_protocol::manifest::SessionStatus;
 use isocast_protocol::nle::{
     NleApp, NleExported, NleFormat, NleTrack, TakeExportNleParams, take_length,
 };
+use isocast_protocol::{PROGRAM, counted};
 use serde_json::{Value, json};
 
 use crate::{Daemon, check_folder};
@@ -375,11 +375,11 @@ fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
                 k if k < 0 => {
                     note(format!(
                         "take {}'s {} file starts {:.1} ms after the take: its first frame comes \
-                         {} frame(s) in",
+                         {} in",
                         take.id,
                         file.source,
                         offset * 1000.0,
-                        file_rate.convert(k.unsigned_abs(), rate)
+                        counted(file_rate.convert(k.unsigned_abs(), rate), "frame")
                     ));
                     (file_rate.convert(k.unsigned_abs(), rate), 0)
                 }
@@ -389,10 +389,10 @@ fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
             let item_length = length.saturating_sub(lead).min(available);
             if item_length < length.saturating_sub(lead) {
                 note(format!(
-                    "take {}'s {} file ends {} frame(s) before the program does",
+                    "take {}'s {} file ends {} before the program does",
                     take.id,
                     file.source,
-                    length.saturating_sub(lead) - item_length
+                    counted(length.saturating_sub(lead) - item_length, "frame")
                 ));
             }
             if item_length == 0 {

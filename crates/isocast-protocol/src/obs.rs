@@ -724,8 +724,9 @@ fn plugin_destinations(
     }
     if imported > 0 {
         findings.notes.push(format!(
-            "{what}'s {imported} output(s) became stream destinations; their keys stay in OBS: \
-             set each with `isocast stream key set --destination ID` (MCP: set_stream_key)"
+            "{what}: {} made into stream destinations; keys stay in OBS: set each with \
+             `isocast stream key set --destination ID` (MCP: set_stream_key)",
+            crate::counted(imported, "output")
         ));
     }
 }
@@ -773,9 +774,9 @@ fn plugin_canvases(
                 format!("{what} scenes"),
                 "scenes",
                 format!(
-                    "its {} scene(s) of its own aren't imported: the canvas follows the main \
-                     scenes, letterboxed, until each gets an arrangement for it",
-                    plugin.scenes
+                    "{} of its own not imported: the canvas follows the main scenes, letterboxed, \
+                     until each gets an arrangement for it",
+                    crate::counted(plugin.scenes, "scene")
                 ),
             );
         }

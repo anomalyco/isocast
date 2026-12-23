@@ -323,8 +323,8 @@ fn split(s: &mut App) {
         s.controls.busy_split = false;
         match result {
             Ok(started) => s.toast(format!(
-                "Split into a new take · {} new files",
-                started.files.len()
+                "Split into a new take · {}",
+                isocast_protocol::counted(started.files.len(), "new file")
             )),
             Err(e) => failed(s, "Couldn’t split the recording", e),
         }
@@ -606,7 +606,10 @@ fn save_replay(s: &mut App) {
                         message.push_str(" · Buffer wasn’t full");
                     }
                     if saved.dropped_frames > 0 {
-                        message.push_str(&format!(" · {} frames missed", saved.dropped_frames));
+                        message.push_str(&format!(
+                            " · {} missed",
+                            isocast_protocol::counted(saved.dropped_frames, "frame")
+                        ));
                     }
                     s.toast(message);
                 }

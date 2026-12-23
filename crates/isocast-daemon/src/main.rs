@@ -54,7 +54,7 @@ use isocast_protocol::obs::{self, Imported};
 use isocast_protocol::stream::{
     MAIN_DESTINATION, STREAM_SERVICES, StreamService, StreamSettings, canvas_key_account,
 };
-use isocast_protocol::{Canvas, CanvasId, Issue, PROGRAM, Setup, SourceKind, Transition};
+use isocast_protocol::{Canvas, CanvasId, Issue, PROGRAM, Setup, SourceKind, Transition, counted};
 use isocast_surfaces::{Exporter, Surface, Token};
 
 /// How long `start` waits for devices to open and files to be created.
@@ -156,12 +156,40 @@ fn usage() -> String {
     lines.join("\n")
 }
 
+/// The variables the user documentation names. Those for tests and debugging
+/// stay out.
+fn environment() -> String {
+    let mut lines = vec![
+        "Environment (read when it starts):",
+        "  ISOCAST_SOCKET=PATH         Listen here: an engine apart from your own",
+        "  ISOCAST_SETUP=PATH          Keep the setup here (else beside the socket)",
+        "  ISOCAST_PLUGINS=DIR         Keep plugins here (else beside the socket)",
+        "  ISOCAST_OBS_FOLDER=DIR      Import from OBS settings in this folder",
+        "  ISOCAST_STREAM_KEY=KEY      Use this stream key, for local testing",
+        "  ISOCAST_WEBSOCKET_PASSWORD=PASSWORD",
+        "                              Use this obs-websocket password, not the stored one",
+    ];
+    if cfg!(target_os = "macos") {
+        lines.extend([
+            "  ISOCAST_CALIBRATION=on|off  Measure this Mac's encoders by itself, or never",
+            "  ISOCAST_CRASH_SAFE=0        Write files the old way: a crash loses more",
+        ]);
+    }
+    if cfg!(target_os = "linux") {
+        lines.extend([
+            "  ISOCAST_OPENH264=PATH       Use this OpenH264 library",
+            "  ISOCAST_SECRET_STORE=file   Keep keys in files, not the keyring",
+        ]);
+    }
+    lines.join("\n")
+}
+
 fn run_option(mode: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> ExitCode {
     #[cfg(target_os = "macos")]
     use isocast_platform_macos::virtual_camera;
     match (mode.to_str(), args) {
         (Some("--version" | "-V"), []) => println!("isocastd {}", env!("CARGO_PKG_VERSION")),
-        (Some("--help" | "-h"), []) => println!("{}", usage()),
+        (Some("--help" | "-h"), []) => println!("{}\n\n{}", usage(), environment()),
         (Some("--build-identity"), []) => {
             if serde_json::to_writer(std::io::stdout().lock(), &callers::build_identity()).is_err()
             {
@@ -1468,8 +1496,8 @@ fn recovery_check(
         .find(|e| e.fault_kind != VideoFaultKind::RolloverAckWait);
     let mut detail = match last {
         Some(e) => format!(
-            "{which} take: {} incident(s); scope={}, owner_id={:?}, state={}, fault_kind={}; slots [{}, {}) at {} fps ({} unavailable): {}",
-            recovery.incident_count,
+            "{which} take: {}; scope={}, owner_id={:?}, state={}, fault_kind={}; slots [{}, {}) at {} fps ({} unavailable): {}",
+            counted(recovery.incident_count, "incident"),
             json!(e.scope),
             e.owner_id,
             json!(e.state),
@@ -7460,8 +7488,9 @@ fn import_obs(params: ImportObsParams) -> Result<Imported, RpcError> {
     match SLOW_CONTENT.load(std::sync::atomic::Ordering::SeqCst) {
         0 => {}
         n => imported.notes.push(format!(
-            "{n} file(s) took too long to read, so their sizes were guessed; macOS may be asking \
-             for permission to read their folder (like Downloads): allow it and import again"
+            "{} took too long to read, so sizes were guessed; macOS may be asking for permission \
+             to read their folder (like Downloads): allow it and import again",
+            counted(n, "file")
         )),
     }
     if let Err(err) = devices {
@@ -7634,7 +7663,7 @@ fn refused(err: isocast_engine::data::Refused) -> RpcError {
 }
 
 fn to_json(value: impl serde::Serialize) -> Result<serde_json::Value, RpcError> {
-    serde_json::to_value(value).map_err(|err| failed(err.into()))
+    isocast_protocol::to_json(value).map_err(|err| failed(err.into()))
 }
 
 #[cfg(test)]

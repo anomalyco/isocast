@@ -30,7 +30,7 @@ pub(super) fn summary(s: &App, d: &Draft) -> El {
             rec.program.bytes_per_second(canvas) * 3600.0 / 1e9
         ));
     } else if rec.iso.enabled {
-        parts.push(format!("{} ISO files", rec.iso.sources.len()));
+        parts.push(isocast_protocol::counted(rec.iso.sources.len(), "ISO file"));
     }
     if rec.folder == d.base.recording.folder
         && let Some(free) = s

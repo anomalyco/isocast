@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use isocast_protocol::api::Method;
+use isocast_protocol::counted;
 use isocast_protocol::show_log::{
     ChapterSource, ShowChapters, ShowChaptersParams, ShowClockKind, ShowGetParams, ShowList,
     ShowListParams, ShowStatus, ShowSummary,
@@ -117,15 +118,16 @@ fn print_summary(s: &ShowSummary) {
                 details.push(format!("paused {}", fmt_hms(c.paused_seconds)));
             }
             if let Some(frames) = c.frames_sent {
-                details.push(format!("{frames} frames"));
+                details.push(counted(frames, "frame"));
             }
             if c.dropped_frames > 0 {
                 details.push(format!("{} dropped", c.dropped_frames));
             }
             if c.reconnects > 0 {
                 details.push(format!(
-                    "{} reconnect(s) ({:.1} s outage)",
-                    c.reconnects, c.outage_seconds
+                    "{} ({:.1} s outage)",
+                    counted(c.reconnects, "reconnect"),
+                    c.outage_seconds
                 ));
             }
             if let Some(why) = &c.ended_reason {
@@ -180,13 +182,13 @@ fn print_summary(s: &ShowSummary) {
         }
     }
     println!(
-        "Health: {} dropped frame(s) (stream {}, recording {}), {} audio dropout(s), {} outage(s), {} warning(s)",
-        s.dropped_frames.total,
+        "Health: {} (stream {}, recording {}), {}, {}, {}",
+        counted(s.dropped_frames.total, "dropped frame"),
         s.dropped_frames.stream,
         s.dropped_frames.recording,
-        s.dropped_frames.audio_dropouts,
-        s.outages.len(),
-        s.warnings.len(),
+        counted(s.dropped_frames.audio_dropouts, "audio dropout"),
+        counted(s.outages.len(), "outage"),
+        counted(s.warnings.len(), "warning"),
     );
     if !s.outages.is_empty() {
         println!("Outages:");
@@ -250,20 +252,20 @@ pub fn run(args: ShowArgs) -> Result<ExitCode> {
                         format!("  [{}]", outputs.join("; "))
                     };
                     println!(
-                        "{}  {:11}  {}  {}  {} marker(s), {} drop(s){outs}",
+                        "{}  {:11}  {}  {}  {}, {}{outs}",
                         s.id,
                         status_label(s.status),
                         s.started_at,
                         fmt_hms(s.duration_seconds),
-                        s.marker_count,
-                        s.dropped_frames
+                        counted(s.marker_count, "marker"),
+                        counted(s.dropped_frames, "drop")
                     );
                 }
                 if list.total > list.shows.len() {
                     println!(
-                        "Showing {} of {} show(s) (retention limit: {}).",
+                        "Showing {} of {} (retention limit: {}).",
                         list.shows.len(),
-                        list.total,
+                        counted(list.total, "show"),
                         list.retention_limit
                     );
                 }

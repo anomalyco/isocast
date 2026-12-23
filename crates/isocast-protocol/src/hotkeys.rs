@@ -129,8 +129,8 @@ pub fn describe(issues: &[Issue]) -> String {
         .join("\n");
     if issues.len() > 16 {
         text.push_str(&format!(
-            "\n{} more issue(s); fix these and retry",
-            issues.len() - 16
+            "\n{}; fix these and retry",
+            crate::counted(issues.len() - 16, "more issue")
         ));
     }
     bounded(&text, 8192)

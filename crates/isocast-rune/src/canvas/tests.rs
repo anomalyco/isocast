@@ -171,16 +171,64 @@ fn a_drag_of_a_mask_is_one_step_to_undo_however_long_it_takes() {
         mask(&desk)
     );
 
+    undoes(&mut desk, &moved);
+    undoes(&mut desk, &whole);
+    desk.shows("Editing mask: Camera");
+}
+
+/// One undo leads back to `setup`.
+fn undoes(desk: &mut Desk, setup: &Value) {
+    desk.rt.update(|s, _| s.undo());
+    answer(desk);
     // An undo sends the setup with its defaults written out.
     let typed = |setup: &Value| serde_json::from_value::<isocast_protocol::Setup>(setup.clone());
-    let same = |a: &Value, b: &Value| typed(a).unwrap() == typed(b).unwrap();
-    desk.rt.update(|s, _| s.undo());
+    assert_eq!(typed(&desk.setup).unwrap(), typed(setup).unwrap());
+}
+
+#[test]
+fn a_drag_of_an_item_is_one_step_to_undo_however_long_it_takes() {
+    let mut desk = Desk::new();
+    desk.status["scene"] = json!("main");
+    desk.wait(4.);
+    desk.rt.state.layout.preview.snapping = false;
+    click(&mut desk, MIDDLE);
+    desk.shows("Selected: Camera");
+    let rest = || std::thread::sleep(std::time::Duration::from_millis(1600));
+    let rect = |desk: &Desk| desk.setup["scenes"][0]["items"][1]["rect"].clone();
+
+    // Two moves, one straight after the other, each with a rest in it.
+    let mut steps = vec![desk.setup.clone()];
+    let mut middle = MIDDLE;
+    for _ in 0..2 {
+        down(&mut desk, middle);
+        to(&mut desk, [middle[0] - 100., middle[1] - 50.]);
+        rest();
+        middle = [middle[0] - 200., middle[1] - 100.];
+        to(&mut desk, middle);
+        up(&mut desk, middle);
+        steps.push(desk.setup.clone());
+    }
+    assert_eq!(
+        rect(&desk),
+        json!({"x": 992, "y": 504, "width": 480, "height": 270})
+    );
+    // Then its corner.
+    down(&mut desk, [992., 504.]);
+    to(&mut desk, [1024., 522.]);
+    rest();
+    to(&mut desk, [1056., 540.]);
+    up(&mut desk, [1056., 540.]);
+    assert_eq!(rect(&desk)["x"], json!(1056));
+    for before in steps.iter().rev() {
+        undoes(&mut desk, before);
+    }
+
+    // Arrow keys in quick succession are gathered into one step.
+    desk.key(Key::Right);
+    desk.key(Key::Right);
     answer(&mut desk);
-    assert!(same(&desk.setup, &moved), "{}", mask(&desk));
-    desk.rt.update(|s, _| s.undo());
-    answer(&mut desk);
-    assert!(same(&desk.setup, &whole), "{}", mask(&desk));
-    desk.shows("Editing mask: Camera");
+    assert_eq!(rect(&desk)["x"], json!(1394));
+    undoes(&mut desk, &steps[0]);
 }
 
 #[test]

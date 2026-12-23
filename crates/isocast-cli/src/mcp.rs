@@ -1,7 +1,7 @@
 //! `isocast mcp`: the MCP server. A thin client of the daemon: every tool
 //! is one call on the same method table the CLI uses.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::Result;
 use isocast_protocol::api::{
@@ -34,9 +34,11 @@ use isocast_protocol::project::{
 };
 use isocast_protocol::stream::StreamService;
 use isocast_protocol::{CanvasId, Setup, Transition};
-use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{CallToolResult, ContentBlock};
-use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::IntoCallToolResult;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock};
+use rmcp::{ErrorData, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -60,6 +62,18 @@ use isocast_protocol::remote::{
 use isocast_protocol::replay::{ReplayParams, ReplaySaved, ReplayStatus};
 use isocast_protocol::websocket::{WebsocketEnableParams, WebsocketStatus};
 use isocast_protocol::zoom::{MouseZoomParams, MouseZoomed};
+
+/// A tool's structured answer, as rmcp's own `Json` but with numbers as they
+/// were written. The macros look for this name to describe the answer.
+struct Json<T>(T);
+
+impl<T: Serialize> IntoCallToolResult for Json<T> {
+    fn into_call_tool_result(self) -> Result<CallToolResponse, ErrorData> {
+        let value = isocast_protocol::to_json(self.0)
+            .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
+        Ok(CallToolResult::structured(value).into())
+    }
+}
 
 /// Which tool surface `isocast mcp` exposes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -1561,8 +1575,8 @@ impl Isocast {
             (None, None) => "No upload occurred.".into(),
         };
         let mut result = CallToolResult::success(vec![ContentBlock::text(format!(
-            "{} files. Preview ID: {}. Use read_bug_report_file for bounded contents. {sent}",
-            report.files.len(),
+            "{}. Preview ID: {}. Use read_bug_report_file for bounded contents. {sent}",
+            isocast_protocol::counted(report.files.len(), "file"),
             report.preview_id.as_deref().unwrap_or("archive written")
         ))]);
         result.structured_content = Some(serde_json::to_value(report).map_err(|e| e.to_string())?);
@@ -2707,7 +2721,22 @@ Sources and scenes are addressed by id. Errors name the field and list valid opt
 Before you build or change scenes, read the resource isocast://guide/scene-design: less is \
 more, in the look they already have, and preview_frame before you say it's done.";
 
-#[tool_handler(name = "isocast")]
+/// The tools, with the numbers in their schemas as written.
+static TOOLS: LazyLock<ToolRouter<Isocast>> = LazyLock::new(|| {
+    let mut router = Isocast::tool_router();
+    for tool in router.map.values_mut() {
+        let schemas = std::iter::once(&mut tool.attr.input_schema);
+        for schema in schemas.chain(&mut tool.attr.output_schema) {
+            let widened = serde_json::Value::Object((**schema).clone());
+            if let serde_json::Value::Object(written) = isocast_protocol::as_written(widened) {
+                *schema = Arc::new(written);
+            }
+        }
+    }
+    router
+});
+
+#[tool_handler(name = "isocast", router = TOOLS)]
 impl ServerHandler for Isocast {
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(

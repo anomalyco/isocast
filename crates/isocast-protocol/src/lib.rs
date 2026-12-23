@@ -36,6 +36,7 @@ mod mask;
 pub mod mic_watch;
 pub mod mp4_edits;
 pub mod nle;
+mod numbers;
 pub mod obs;
 pub mod openrpc;
 pub mod optimize;
@@ -64,6 +65,7 @@ pub use filter::*;
 pub use layout::Layout;
 pub use manifest::CameraCaptureMetadata;
 pub use mask::*;
+pub use numbers::{as_written, counted, plural, to_json};
 pub use source::*;
 pub use temporal::{
     ItemTemporal, MAX_HISTORY_FRAMES, MAX_TEMPORAL_DELAY_MS, MAX_TEMPORAL_SPEED,
@@ -2371,7 +2373,9 @@ impl Setup {
             "x-encoder-options".into(),
             serde_json::to_value(Codec::options()).unwrap(),
         );
-        schema
+        as_written(schema.to_value())
+            .try_into()
+            .expect("still a schema")
     }
 
     pub fn source(&self, id: &str) -> Option<&Source> {

@@ -603,7 +603,7 @@ Text (OBS's Text source), from `text`, a file, a data key or a countdown, in a f
 | `font` | string | A font family installed on this Mac, like "Helvetica Neue" or "Menlo". Default `"Helvetica Neue"`. |
 | `height` | integer (optional) | |
 | `italic` | boolean |  Default `false`. |
-| `line_height` | number | Line spacing, as a multiple of the font size. Default `1.2000000476837158`. |
+| `line_height` | number | Line spacing, as a multiple of the font size. Default `1.2`. |
 | `outline` | [TextOutline](#textoutline) (optional) | |
 | `padding` | integer | Space around the text, in pixels. Default `0`. |
 | `shadow` | [TextShadow](#textshadow) (optional) | |
@@ -999,7 +999,7 @@ Sharpens edges (OBS's Sharpen).
 
 | Field | Type | Description |
 |---|---|---|
-| `sharpness` | number | 0 to 1. Default `0.07999999821186066`. |
+| `sharpness` | number | 0 to 1. Default `0.08`. |
 
 ## ImageMask
 
@@ -1051,7 +1051,7 @@ Shows the picture inside a shape (OBS Advanced Masks' shape masks).
 | `animations` | list of [MaskAnimation](#maskanimation) | Animations of its numbers (see [`MaskAnimation`]). |
 | `combine` | [MaskCombine](#maskcombine) |  Default `"intersect"`. |
 | `feather` | number | Softens the edge over this many pixels, centred on it. Default `0.0`. |
-| `height` | number | Its height as a fraction of the picture's. Default `0.800000011920929`. |
+| `height` | number | Its height as a fraction of the picture's. Default `0.8`. |
 | `inner_radius` | number | How far a star's notches reach out, as a fraction of its points' reach: 0.05 to 1. Default `0.5`. |
 | `invert` | boolean | Show the picture outside the shape instead. |
 | `points` | integer | A star's points: 3 to 32. Default `5`. |
@@ -1059,7 +1059,7 @@ Shows the picture inside a shape (OBS Advanced Masks' shape masks).
 | `rotation` | number | Turns the shape about its centre, in degrees clockwise. Default `0.0`. |
 | `shape` | [MaskShape](#maskshape) |  Default `"rectangle"`. |
 | `sides` | integer | A polygon's sides: 3 to 32. Default `6`. |
-| `width` | number | The shape's box: its width as a fraction of the picture's. Default `0.800000011920929`. |
+| `width` | number | The shape's box: its width as a fraction of the picture's. Default `0.8`. |
 | `x` | number | Where the shape's centre is across the picture: 0 (left edge) to 1 (right edge). Default `0.5`. |
 | `y` | number | And down: 0 (top) to 1 (bottom). Default `0.5`. |
 
@@ -1259,7 +1259,7 @@ Plus one of these, chosen by its tag:
 | `image` | string (optional) | Or a picture whose brightness gives the order (dark first), stretched over the canvas: absolute, `~/...`, or relative to the setup file. If it can't be read, the pattern is used. |
 | `invert` | boolean | Reverse the order: bright first. Default `false`. |
 | `pattern` | [LumaPattern](#lumapattern) |  Default `"horizontal"`. |
-| `softness` | number | How soft the edge is, 0 (sharp) to 1. Default `0.029999999329447746`. |
+| `softness` | number | How soft the edge is, 0 (sharp) to 1. Default `0.03`. |
 
 ## LumaPattern
 

@@ -1732,8 +1732,9 @@ fn admission_note(admission: &crate::EncoderAdmission) -> String {
     }
     if admission.accounted_sessions > 0 || admission.handed_over_sessions > 0 {
         note.push_str(&format!(
-            " ({} open session(s) charged at their fixed presets, {} handed over at the split)",
-            admission.accounted_sessions, admission.handed_over_sessions
+            " ({} charged at fixed presets, {} handed over at the split)",
+            isocast_protocol::counted(admission.accounted_sessions, "open session"),
+            admission.handed_over_sessions
         ));
     }
     let files: Vec<String> = admission

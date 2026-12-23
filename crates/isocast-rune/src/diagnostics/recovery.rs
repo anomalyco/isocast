@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use isocast_protocol::api::Status;
+use isocast_protocol::counted;
 use isocast_protocol::manifest::{
     AudioStop, InterruptedRecording, VideoIncident, VideoRecovery, VideoRecoveryScope,
     VideoRecoveryState,
@@ -179,8 +180,8 @@ fn take(s: &App, index: usize, take: &InterruptedRecording) -> El {
     };
     let mut body = section(format!("{title} · {when}"))
         .child(kit::muted(format!(
-            "Verified media in {kept} of {} files",
-            recording.files.len()
+            "Verified media in {kept} of {}",
+            counted(recording.files.len(), "file")
         )))
         .child(location(
             format!("diagnostics/manifest/{index}"),
@@ -195,7 +196,7 @@ fn take(s: &App, index: usize, take: &InterruptedRecording) -> El {
             _ => "Duration unknown".into(),
         };
         if let Some(frames) = file.frames {
-            saved.push_str(&format!(" · {frames} frames"));
+            saved.push_str(&format!(" · {}", counted(frames, "frame")));
         }
         let mut output = col()
             .w_full()
@@ -303,11 +304,11 @@ pub(super) fn view(s: &App) -> (El, El) {
                 .child(pair(
                     format!("Take {} · {name}", file.take),
                     format!(
-                        "{:.2} s · {} frames · {} dropped · {} audio gaps",
+                        "{:.2} s · {} · {} dropped · {}",
                         file.duration_seconds,
-                        file.frames,
+                        counted(file.frames, "frame"),
                         file.dropped_frames,
-                        file.audio_dropouts
+                        counted(file.audio_dropouts, "audio gap")
                     ),
                 ))
                 .children(audio_stops(s, &file.audio_stops));
