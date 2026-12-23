@@ -781,4 +781,97 @@ mod tests {
         assert_eq!(fitted((1206, 2622), (None, Some(500))), (230, 500));
         assert_eq!(fitted((100, 1), (Some(10), None)), (10, 1));
     }
+
+    #[test]
+    fn still_slot_serves_late_and_resized_subscribers_and_delivers_cover_immediately() {
+        use super::super::frame_stream::{Drawn, Pace, Stamp, drawn, stamp_at};
+        use crate::Time;
+        use crate::cover::Cover;
+        use crate::source::{FrameSlot, Timeline};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        // Stub platform: unit frame, monotonic clock.
+        #[derive(Clone, Default)]
+        struct Stub;
+        // Exercise FrameSlot + Pace + Drawn directly (exact contract shared_frames uses).
+        let timeline = Arc::new(Timeline::default());
+        let cover = Arc::new(Cover::default());
+        let slot: FrameSlot<u32> = FrameSlot::program(timeline, &cover);
+        let drawn_log = Drawn::default();
+        let t1 = Time::from_nanos(1_000_000_000);
+        let stamp1 = Stamp {
+            revision: 7,
+            generation: 2,
+        };
+        // First drawn frame on a still scene: pushed once to program_rgb.
+        drawn(&drawn_log, t1, stamp1);
+        slot.push_program(101, t1, cover.times());
+
+        // Subsequent unchanged ticks update Drawn without re-pushing the monitor slot.
+        for i in 1..=200 {
+            let t = Time::from_nanos(1_000_000_000 + i * 16_666_667);
+            drawn(&drawn_log, t, stamp1);
+        }
+        // Stamp for the still frame's original tick is never evicted.
+        assert_eq!(stamp_at(&drawn_log, t1), Some(stamp1));
+
+        // First subscriber receives the still frame immediately, then stays idle on wait_from.
+        let mut pace1 = Pace::default();
+        let period = Duration::from_secs(1) / 60;
+        let first = slot.wait_from(Time::from_nanos(i64::MIN), Duration::ZERO);
+        assert_eq!(first, Some((101, t1)));
+        let from_next = t1 + period * 3 / 4;
+        assert_eq!(
+            slot.wait_from(from_next, Duration::from_millis(5)),
+            None,
+            "still slot must not re-deliver unchanged picture"
+        );
+        let _ = &mut pace1;
+
+        // A late subscriber (from = i64::MIN) gets the current still picture at once.
+        let late = slot.wait_from(Time::from_nanos(i64::MIN), Duration::ZERO);
+        assert_eq!(late, Some((101, t1)));
+        assert_eq!(stamp_at(&drawn_log, late.unwrap().1), Some(stamp1));
+
+        // A resized subscriber (`ring.fresh == true` -> `again() == true`) reads newest_timed at once.
+        assert_eq!(slot.newest_timed(), Some((101, t1)));
+
+        // Turning Cover ON invalidates current() immediately until the covered frame is pushed.
+        let t_cover = Time::from_nanos(5_000_000_000);
+        cover.on(t_cover, true);
+        assert!(
+            !slot.current(),
+            "uncovered picture must not be served after Cover on"
+        );
+        assert_eq!(slot.newest_timed(), None);
+
+        // Compositor draws the covered frame (reused = false) and pushes it to program_rgb.
+        let stamp_cover = Stamp {
+            revision: 7,
+            generation: 3,
+        };
+        drawn(&drawn_log, t_cover, stamp_cover);
+        slot.push_program(202, t_cover, cover.times());
+        assert!(slot.current());
+        assert_eq!(
+            slot.wait_from(from_next, Duration::ZERO),
+            Some((202, t_cover)),
+            "covered picture must reach a still preview immediately"
+        );
+        assert_eq!(stamp_at(&drawn_log, t_cover), Some(stamp_cover));
+
+        // Turning Cover OFF keeps showing the covered picture safely until the
+        // compositor draws the uncovered frame (follow_cover resets shown -> reused=false)
+        // and pushes it, waking the still preview immediately.
+        let t_uncover = Time::from_nanos(6_000_000_000);
+        cover.off(t_uncover);
+        assert!(slot.current());
+        slot.push_program(303, t_uncover, cover.times());
+        assert_eq!(
+            slot.wait_from(t_cover + period * 3 / 4, Duration::ZERO),
+            Some((303, t_uncover))
+        );
+        let _ = Stub;
+    }
 }

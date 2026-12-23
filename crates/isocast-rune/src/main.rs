@@ -184,6 +184,7 @@ fn main() -> Result<()> {
         })
         .on_modifiers(hotkeys::modifiers)
         .on_focus(hotkeys::focus)
+        .on_visibility(app::visibility)
         .media_keys()
         .on_quit(desktop::save)
         .on_close_request(|s, _| {

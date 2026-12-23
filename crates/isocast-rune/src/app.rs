@@ -227,6 +227,12 @@ impl App {
     }
 }
 
+pub fn visibility(s: &mut App, visible: bool, _tx: &mut Tx) {
+    let seen = visible || s.headless;
+    client::set_visible(s, seen);
+    s.feeds.set_visible(seen);
+}
+
 pub fn start(s: &mut App, wake: Waker) {
     let wake: Waker = if s.headless {
         let (notify, rx) = mpsc::sync_channel(1);
@@ -290,7 +296,8 @@ fn pump(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         }
         monitors
     };
-    s.feeds.sync(&targets, now);
+    let visible = tx.window_visible() || s.headless;
+    s.feeds.sync_visible(&targets, visible, now, tx);
     if changed {
         s.palette.changed(true);
     }

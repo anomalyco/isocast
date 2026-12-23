@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,11 +31,40 @@ const WAKE: WakeKey = WakeKey::new(u64::from_be_bytes(*b"isofeeds"));
 /// and the window can be seen.
 const PLAYING: f64 = 0.1;
 const BEAT: WakeKey = WakeKey::new(u64::from_be_bytes(*b"isobeats"));
+/// Grace period after a window goes hidden, minimised or fully covered before
+/// unsubscribing its preview feeds: avoids tearing down and rebuilding Mach
+/// rings on a brief Cmd-Tab or drag-over, while resuming immediately on return.
+const AWAY_GRACE: f64 = 1.0;
+const AWAY: WakeKey = WakeKey::new(u64::from_be_bytes(*b"isoaway1"));
+/// Bounded wait on local uncover so the first uncovered frame already paints a
+/// current live picture instead of a black flash or a stale frame.
+const RESUME_WAIT: Duration = Duration::from_millis(120);
 
 #[derive(Default)]
+struct Arrived {
+    seq: Mutex<u64>,
+    changed: Condvar,
+    waiters: AtomicUsize,
+}
+
+impl Arrived {
+    fn notify(&self) {
+        if self.waiters.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut seq = self.seq.lock().unwrap();
+        *seq = seq.wrapping_add(1);
+        self.changed.notify_all();
+    }
+}
+
 pub struct Feeds {
     feeds: HashMap<String, Feed>,
     wake: Option<Waker>,
+    visible: Arc<AtomicBool>,
+    arrived: Arc<Arrived>,
+    away_since: Option<f64>,
+    suspended: bool,
     generation: u64,
     next_mark: u32,
     changed: bool,
@@ -42,6 +72,24 @@ pub struct Feeds {
     /// stall after polling but before it actually redraws those pixels.
     #[cfg(target_os = "linux")]
     displayed: std::cell::RefCell<Vec<Arc<SharedFrame>>>,
+}
+
+impl Default for Feeds {
+    fn default() -> Self {
+        Self {
+            feeds: HashMap::new(),
+            wake: None,
+            visible: Arc::new(AtomicBool::new(true)),
+            arrived: Arc::new(Arrived::default()),
+            away_since: None,
+            suspended: false,
+            generation: 0,
+            next_mark: 0,
+            changed: false,
+            #[cfg(target_os = "linux")]
+            displayed: std::cell::RefCell::new(Vec::new()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -97,8 +145,91 @@ impl Feeds {
             slot.wake = Some(wake.clone());
             pending |= slot.latest.is_some();
         }
-        if pending {
+        if pending && self.visible.load(Ordering::Relaxed) {
             wake();
+        }
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible.store(visible, Ordering::Relaxed);
+    }
+
+    /// Sync preview subscriptions to window visibility: hold subscriptions for
+    /// `AWAY_GRACE` after hiding/covering to avoid flapping, then drop them so
+    /// the engine stops preview work; resume immediately on return and wait
+    /// briefly for the first local picture so uncover shows a current frame
+    /// with no black flash and no stale frame.
+    pub fn sync_visible(
+        &mut self,
+        targets: &[(String, u32, u32, u32)],
+        visible: bool,
+        now: f64,
+        tx: &mut Tx,
+    ) {
+        self.visible.store(visible, Ordering::Relaxed);
+        if visible {
+            self.away_since = None;
+            tx.cancel_wake(AWAY);
+            let resuming = std::mem::take(&mut self.suspended);
+            self.sync(targets, now);
+            if resuming && !self.feeds.is_empty() && crate::engine::is_local() {
+                self.wait_for_first(RESUME_WAIT, now);
+            }
+            return;
+        }
+        let (up, generation) = crate::daemon::link();
+        if generation != self.generation || !up {
+            self.sync(&[], now);
+        }
+        let since = *self.away_since.get_or_insert(now);
+        if now < since + AWAY_GRACE {
+            if !self.feeds.is_empty() {
+                tx.wake_at_key(AWAY, since + AWAY_GRACE);
+            } else {
+                tx.cancel_wake(AWAY);
+            }
+            return;
+        }
+        tx.cancel_wake(AWAY);
+        self.suspended = true;
+        if !self.feeds.is_empty() {
+            self.sync(&[], now);
+            #[cfg(target_os = "linux")]
+            self.displayed.borrow_mut().clear();
+        }
+    }
+
+    fn wait_for_first(&mut self, timeout: Duration, now: f64) {
+        struct Waiter<'a>(&'a AtomicUsize);
+        impl Drop for Waiter<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        self.arrived.waiters.fetch_add(1, Ordering::AcqRel);
+        let _guard = Waiter(&self.arrived.waiters);
+        let deadline = Instant::now() + timeout;
+        loop {
+            let seq = *self.arrived.seq.lock().unwrap();
+            for feed in self.feeds.values_mut() {
+                if feed.poll(now) {
+                    self.changed = true;
+                }
+            }
+            if self
+                .feeds
+                .values()
+                .all(|feed| feed.has_picture() || feed.error.is_some())
+            {
+                break;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let guard = self.arrived.seq.lock().unwrap();
+            if *guard == seq {
+                let _ = self.arrived.changed.wait_timeout(guard, left);
+            }
         }
     }
 
@@ -146,7 +277,15 @@ impl Feeds {
                     break;
                 }
             }
-            let mut feed = Feed::start(target, self.next_mark, want, self.wake.clone(), true);
+            let mut feed = Feed::start(
+                target,
+                self.next_mark,
+                want,
+                self.wake.clone(),
+                self.visible.clone(),
+                self.arrived.clone(),
+                true,
+            );
             feed.late_at = now + PATIENCE;
             self.feeds.insert(target.into(), feed);
         }
@@ -161,7 +300,15 @@ impl Feeds {
             if let Some(message) = feed.rejected.take() {
                 // A fresh inbox also discards any shared frames that arrived
                 // between the failed import and this poll.
-                *feed = Feed::start(target, feed.mark, feed.want, self.wake.clone(), false);
+                *feed = Feed::start(
+                    target,
+                    feed.mark,
+                    feed.want,
+                    self.wake.clone(),
+                    self.visible.clone(),
+                    self.arrived.clone(),
+                    false,
+                );
                 feed.error.get_or_insert(message);
                 changed = true;
             }
@@ -264,10 +411,22 @@ enum Update {
     Lost(String),
 }
 
-#[derive(Default)]
 struct Inbox {
     slot: Mutex<Slot>,
     stop: Condvar,
+    visible: Arc<AtomicBool>,
+    arrived: Arc<Arrived>,
+}
+
+impl Default for Inbox {
+    fn default() -> Self {
+        Self {
+            slot: Mutex::default(),
+            stop: Condvar::new(),
+            visible: Arc::new(AtomicBool::new(true)),
+            arrived: Arc::new(Arrived::default()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -280,7 +439,15 @@ struct Slot {
 }
 
 impl Feed {
-    fn start(target: &str, mark: u32, want: Want, wake: Option<Waker>, shared: bool) -> Self {
+    fn start(
+        target: &str,
+        mark: u32,
+        want: Want,
+        wake: Option<Waker>,
+        visible: Arc<AtomicBool>,
+        arrived: Arc<Arrived>,
+        shared: bool,
+    ) -> Self {
         let inbox = Arc::new(Inbox {
             slot: Mutex::new(Slot {
                 want: Some(want),
@@ -288,6 +455,8 @@ impl Feed {
                 ..Slot::default()
             }),
             stop: Condvar::new(),
+            visible,
+            arrived,
         });
         let target = target.to_string();
         let receiver = inbox.clone();
@@ -394,7 +563,7 @@ impl Inbox {
             if slot.want.is_none() {
                 return;
             }
-            let wake = if slot.latest.is_none() {
+            let wake = if slot.latest.is_none() && self.visible.load(Ordering::Relaxed) {
                 slot.wake.clone()
             } else {
                 None
@@ -404,6 +573,7 @@ impl Inbox {
         // Returning a shared slot can write to the daemon. Never do it
         // under the lock the window takes.
         drop(old);
+        self.arrived.notify();
         if let Some(wake) = wake {
             wake();
         }
@@ -752,4 +922,112 @@ fn the_displays_clock_runs_only_while_pictures_come() {
         assert!(!due(true, false), "ran on behind a closed window");
     }
     assert!(due(true, true), "runs again once it is seen");
+}
+
+#[cfg(test)]
+#[test]
+fn hidden_window_unsubscribes_after_grace_while_visible_projector_keeps_pictures() {
+    let make_feed = |feeds: &mut Feeds, wakes: Arc<AtomicUsize>| -> Arc<Inbox> {
+        let wake: Waker = Arc::new(move || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        });
+        feeds.set_waker(wake.clone());
+        let inbox = Arc::new(Inbox {
+            slot: Mutex::new(Slot {
+                want: Some(Want {
+                    width: 640,
+                    height: 360,
+                    fps: 60,
+                }),
+                wake: Some(wake),
+                ..Slot::default()
+            }),
+            stop: Condvar::new(),
+            visible: feeds.visible.clone(),
+            arrived: feeds.arrived.clone(),
+        });
+        feeds.feeds.insert(
+            "program".into(),
+            Feed {
+                mark: 1,
+                want: Want {
+                    width: 640,
+                    height: 360,
+                    fps: 60,
+                },
+                inbox: inbox.clone(),
+                shared: None,
+                pixels: None,
+                revision: None,
+                error: None,
+                fresh: LiveRev::new(),
+                at: f64::NEG_INFINITY,
+                late_at: f64::INFINITY,
+                late: false,
+                rejected: Cell::new(None),
+            },
+        );
+        inbox
+    };
+
+    let main_wakes = Arc::new(AtomicUsize::new(0));
+    let proj_wakes = Arc::new(AtomicUsize::new(0));
+    let mut main = Feeds::default();
+    let mut projector = Feeds::default();
+    let main_inbox = make_feed(&mut main, main_wakes.clone());
+    let proj_inbox = make_feed(&mut projector, proj_wakes.clone());
+    let (_, link_gen) = crate::daemon::link();
+    main.generation = link_gen;
+    projector.generation = link_gen;
+
+    // Both receive an initial frame while visible.
+    main_inbox.push(Update::Pixels(RgbaImage::new(2, 2), Some(1), None));
+    proj_inbox.push(Update::Pixels(RgbaImage::new(2, 2), Some(1), None));
+    assert_eq!(main_wakes.load(Ordering::Relaxed), 1);
+    assert_eq!(proj_wakes.load(Ordering::Relaxed), 1);
+    let mut tx = Tx::default();
+    assert!(main.poll(0.0, &mut tx));
+    assert!(projector.poll(0.0, &mut tx));
+    assert!(main.has_picture("program"));
+    assert!(projector.has_picture("program"));
+
+    // Main window goes hidden at t=1.0; projector stays visible.
+    // During grace, main keeps its feed (no flapping) and suppresses wakes.
+    main.away_since = Some(1.0);
+    main.set_visible(false);
+    main_inbox.push(Update::Pixels(RgbaImage::new(2, 2), Some(2), None));
+    assert_eq!(main.feeds.len(), 1, "grace holds feed during brief cover");
+    assert_eq!(
+        main_wakes.load(Ordering::Relaxed),
+        1,
+        "hidden window must not wake during grace"
+    );
+
+    // Brief return before AWAY_GRACE expires keeps the feed and gets the latest picture at once.
+    main.set_visible(true);
+    main.away_since = None;
+    assert!(!main.suspended);
+    assert!(main.poll(1.4, &mut tx));
+    assert_eq!(main.revision("program"), Some(2));
+
+    // Hide again and let AWAY_GRACE expire via sync_visible.
+    main.sync_visible(&[], false, 2.0, &mut tx);
+    main.sync_visible(&[], false, 2.0 + AWAY_GRACE + 0.05, &mut tx);
+    assert!(
+        main.feeds.is_empty(),
+        "hidden window unsubscribed after grace"
+    );
+    assert!(main.suspended);
+    assert!(
+        !main.has_picture("program"),
+        "no stale picture retained while hidden"
+    );
+    assert!(main_inbox.want().is_none(), "receiver thread told to stop");
+
+    // Meanwhile the visible projector kept its feed and still receives frames and wakes.
+    assert_eq!(projector.feeds.len(), 1);
+    proj_inbox.push(Update::Pixels(RgbaImage::new(2, 2), Some(3), None));
+    assert_eq!(proj_wakes.load(Ordering::Relaxed), 2);
+    assert!(projector.poll(2.0 + AWAY_GRACE + 0.05, &mut tx));
+    assert_eq!(projector.revision("program"), Some(3));
 }

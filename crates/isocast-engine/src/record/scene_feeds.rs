@@ -71,6 +71,9 @@ struct Drawing<P: Platform> {
 
 struct Watched<F> {
     slot: Arc<FrameSlot<F>>,
+    /// Unchanged ticks are skipped here so still multiview/scene monitors rest at 0 fps,
+    /// while `slot` keeps receiving every tick for virtual cameras on Windows/Linux.
+    monitor_slot: Arc<FrameSlot<F>>,
     /// The highest rate asked for within [`RATE_HOLD`], when it was last
     /// asked for, and when the scene was last asked for at all.
     fps: u32,
@@ -103,6 +106,7 @@ impl<F: Clone> SceneFeeds<F> {
         id: &str,
         fps: u32,
         size: (Option<u32>, Option<u32>),
+        monitor_only: bool,
     ) -> Result<(Arc<FrameSlot<F>>, bool, bool), String> {
         let mut state = self.state.lock();
         let now = Instant::now();
@@ -120,6 +124,7 @@ impl<F: Clone> SceneFeeds<F> {
             added = true;
             Watched {
                 slot: Arc::new(FrameSlot::with_capacity(self.timeline.clone(), 1)),
+                monitor_slot: Arc::new(FrameSlot::with_capacity(self.timeline.clone(), 1)),
                 fps: 0,
                 fps_asked: now,
                 asked: now,
@@ -141,7 +146,11 @@ impl<F: Clone> SceneFeeds<F> {
             Some((_, asked)) => *asked = now,
             None => watched.sizes.push((size, now)),
         }
-        let slot = watched.slot.clone();
+        let slot = if monitor_only {
+            watched.monitor_slot.clone()
+        } else {
+            watched.slot.clone()
+        };
         let start = !std::mem::replace(&mut state.running, true);
         Ok((slot, start, added))
     }
@@ -244,6 +253,7 @@ impl<F: Clone> SceneFeeds<F> {
     /// Publish a completed, labelled scene picture. Program/preview hand
     /// theirs straight to the tile: no extra sampling clock of latency.
     /// A tile draw submitted earlier must not overwrite a newer hand-off.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn publish(
         &self,
         id: &str,
@@ -251,6 +261,7 @@ impl<F: Clone> SceneFeeds<F> {
         frame: F,
         at: Time,
         publisher: Option<Feed>,
+        reused: bool,
         retain: fn(&F, crate::FrameUse) -> Option<F>,
     ) {
         let mut state = self.state.lock();
@@ -269,10 +280,12 @@ impl<F: Clone> SceneFeeds<F> {
         {
             return;
         }
+        let version_changed = watched.published.is_none_or(|(drawn, _)| drawn != version);
         let next = retain(&frame, crate::FrameUse::Auxiliary).or_else(|| {
             // Readers/GPU submissions hold their own leases. Retiring this
             // stale publication must not require a seventeenth cache permit.
             watched.slot.clear();
+            watched.monitor_slot.clear();
             retain(&frame, crate::FrameUse::Auxiliary)
         });
         let Some(frame) = next else {
@@ -282,6 +295,9 @@ impl<F: Clone> SceneFeeds<F> {
             return;
         };
         watched.published = Some((version, at));
+        if !reused || version_changed || !watched.monitor_slot.has_frame() {
+            watched.monitor_slot.push(frame.clone(), at);
+        }
         watched.slot.push(frame, at);
     }
 
@@ -304,6 +320,7 @@ impl<F: Clone> SceneFeeds<F> {
         let mut state = self.state.lock();
         for w in state.feeds.values_mut() {
             w.slot.clear();
+            w.monitor_slot.clear();
             w.published = None;
         }
         state.publishing = [None, None];
@@ -437,14 +454,14 @@ pub(super) fn run<P: Platform>(
                 scene: id.clone(),
                 from: None,
             };
-            if let Some((frame, _)) =
+            if let Some((frame, reused)) =
                 compositor.draw(Feed::Preview, Some(&scene), tick, tick, true)?
             {
                 let publish = feeds.clone();
                 let id = id.clone();
                 let version = *version;
                 frame.then(move |(rgb, _), _| {
-                    publish.publish(&id, version, rgb, tick, None, P::retain_frame)
+                    publish.publish(&id, version, rgb, tick, None, reused, P::retain_frame)
                 });
                 if !std::mem::replace(&mut drew, true) {
                     feeds.recovered();
