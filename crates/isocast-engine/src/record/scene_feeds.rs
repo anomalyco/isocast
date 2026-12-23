@@ -349,7 +349,7 @@ pub(super) fn run<P: Platform>(
     stop: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
     let _clear_active = ClearSceneFeedsActive(feeds.clone());
-    let gpu = Gpu::for_platform(platform)?;
+    let gpu = Gpu::for_preview(platform)?;
     // Each watched scene's compositor, the scenes version it adopted, and
     // when the scene is next due.
     let mut drawing: HashMap<Arc<str>, Drawing<P>> = HashMap::new();

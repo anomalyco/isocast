@@ -221,7 +221,7 @@ pub(crate) fn watch<P: Platform>(
                 // wgpu validation may unwind a draw as RemoveDevice races
                 // command encoding. Classify while this epoch is still held;
                 // only confirmed native removal preserves the subscription.
-                let result = Gpu::for_platform(&platform)
+                let result = Gpu::for_preview(&platform)
                     .map_err(|e| format!("{e:#}"))
                     .and_then(|gpu| {
                         let result = isocast_diagnostics::contain("shared preview draw", || {

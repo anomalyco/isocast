@@ -442,7 +442,7 @@ fn run<P: Platform>(
                     Some(
                         IsoFrames::new(
                             platform,
-                            Gpu::for_platform(platform)?,
+                            Gpu::for_preview(platform)?,
                             &key.target,
                             started.output,
                             None,

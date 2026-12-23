@@ -1230,4 +1230,38 @@ mod tests {
             libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32,
         );
     }
+
+    #[test]
+    fn recording_handoff_raises_and_restores_qos() {
+        let current = || {
+            let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+            let mut rel = 0;
+            // SAFETY: reads the calling thread's own QoS class.
+            assert_eq!(
+                unsafe {
+                    libc::pthread_get_qos_class_np(libc::pthread_self(), &raw mut qos, &raw mut rel)
+                },
+                0
+            );
+            qos as u32
+        };
+        let handle = std::thread::spawn(move || {
+            // SAFETY: sets only this test thread's QoS class.
+            assert_eq!(
+                unsafe {
+                    libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_DEFAULT, 0)
+                },
+                0
+            );
+            assert_eq!(current(), libc::qos_class_t::QOS_CLASS_DEFAULT as u32);
+            let guard = crate::raise_qos_scoped().expect("guard returned");
+            assert_eq!(
+                current(),
+                libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
+            );
+            drop(guard);
+            assert_eq!(current(), libc::qos_class_t::QOS_CLASS_DEFAULT as u32);
+        });
+        handle.join().expect("thread finished");
+    }
 }

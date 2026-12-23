@@ -72,6 +72,8 @@ pub struct Gpu {
 }
 
 static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
+#[cfg(not(windows))]
+static PREVIEW_GPU: Mutex<Option<Gpu>> = Mutex::new(None);
 type ImportDevice =
     fn(&wgpu::Adapter, &wgpu::DeviceDescriptor<'_>) -> Option<(wgpu::Device, wgpu::Queue)>;
 
@@ -198,6 +200,64 @@ impl Gpu {
             false,
             P::open_import_device,
         )
+    }
+
+    /// Open a dedicated `Gpu` when the platform opts out of sharing one device
+    /// across outputs (keeping the shared singleton when a developer GPU fault
+    /// injection is active so fault tests observe the single injected device).
+    #[cfg(not(windows))]
+    pub(crate) fn dedicated<P: crate::Platform>(platform: &P) -> Result<Self> {
+        if platform.shares_gpu() || Fault::configured().is_some() {
+            return Self::for_platform(platform);
+        }
+        let platform = platform.clone();
+        Self::open(
+            move || platform.real_time_thread(),
+            false,
+            P::open_import_device,
+        )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn dedicated<P: crate::Platform>(platform: &P) -> Result<Self> {
+        Self::for_platform(platform)
+    }
+
+    /// Share one preview-only `Gpu` across all preview feeds (separate from
+    /// the program compositor and ISO stages) when the platform opts out of
+    /// sharing one device across outputs, replacing it if lost.
+    #[cfg(not(windows))]
+    pub(crate) fn for_preview<P: crate::Platform>(platform: &P) -> Result<Self> {
+        if platform.shares_gpu() || Fault::configured().is_some() {
+            return Self::for_platform(platform);
+        }
+        let platform = platform.clone();
+        Self::cached_in(&PREVIEW_GPU, move || {
+            Self::open(
+                move || platform.real_time_thread(),
+                false,
+                P::open_import_device,
+            )
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn for_preview<P: crate::Platform>(platform: &P) -> Result<Self> {
+        Self::for_platform(platform)
+    }
+
+    #[cfg(not(windows))]
+    fn cached_in(slot: &Mutex<Option<Gpu>>, open: impl FnOnce() -> Result<Self>) -> Result<Self> {
+        let mut shared = slot.lock();
+        if let Some(gpu) = &*shared
+            && !gpu.is_lost()
+        {
+            return Ok(gpu.clone());
+        }
+        *shared = None;
+        let gpu = open()?;
+        *shared = Some(gpu.clone());
+        Ok(gpu)
     }
 
     #[cfg(windows)]
@@ -1184,5 +1244,20 @@ mod limit_tests {
                 "expected size {w}×{h} in error: {msg}"
             );
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn preview_gpu_cache_shares_and_replaces_when_lost() {
+        let slot: Mutex<Option<Gpu>> = Mutex::new(None);
+        let open_fresh = || Gpu::open(|| {}, false, |_, _| None);
+        let first = Gpu::cached_in(&slot, open_fresh).expect("first GPU");
+        let second = Gpu::cached_in(&slot, || unreachable!("must reuse live preview GPU"))
+            .expect("second GPU");
+        assert!(Arc::ptr_eq(&first.lost, &second.lost));
+        first.lost.store(true, Ordering::Release);
+        let third = Gpu::cached_in(&slot, open_fresh).expect("replacement GPU");
+        assert!(!Arc::ptr_eq(&first.lost, &third.lost));
+        assert!(!third.is_lost());
     }
 }
