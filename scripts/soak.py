@@ -51,6 +51,7 @@ import ctypes
 import datetime
 import fcntl
 import json
+import ntpath
 import os
 import queue
 import random
@@ -101,6 +102,14 @@ def use_profile(name):
     WIDTH, HEIGHT, FPS = PROFILE["canvas"]
     SPLIT_MIN = PROFILE["split_min"]
 FINISH_RESERVE = 20 * 60  # seconds kept after recording for the last take, shutdown and report
+RECEIVER_EOF_ERRORS = (
+    "Error during demuxing: Input/output error",
+    "Error during demuxing: I/O error",
+)
+DROP_BURST_FRAMES = 10
+MAX_DROP_BURSTS = 200
+BUSY_CPU_PERCENT = 25.0
+BUSY_GPU_PERCENT = 20
 
 STOP = threading.Event()   # end the session early (fatal failure or signal)
 LOCK = threading.Lock()
@@ -112,15 +121,23 @@ def now():
     return time.monotonic()
 
 
+def _proc_basename(name):
+    return ntpath.basename(str(name).strip()) or str(name).strip()
+
+
 def append(name, record):
-    with LOCK, open(OUT / name, "a") as f:
+    with LOCK, open(OUT / name, "a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
 
 
 def log(message):
     line = time.strftime("%H:%M:%S ") + message
-    print(line, flush=True)
-    with LOCK, open(OUT / "soak.log", "a") as f:
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(line.encode(enc, errors="replace").decode(enc, errors="replace"), flush=True)
+    with LOCK, open(OUT / "soak.log", "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
 
@@ -177,6 +194,246 @@ def trend(samples, key, warmup):
             "min": min(values), "max": max(values), "samples": len(points)}
 
 
+def _win_cpu_snapshot():
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetProcessTimes.argtypes = (
+        wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+    )
+    k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    k32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+    k32.Process32NextW.restype = wintypes.BOOL
+
+    invalid = wintypes.HANDLE(-1).value
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == invalid:
+        return {}
+    out = {}
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        if not k32.Process32FirstW(snap, ctypes.byref(pe)):
+            return out
+        while True:
+            pid = int(pe.th32ProcessID)
+            if pid > 4:
+                h = k32.OpenProcess(0x1000, False, pid)
+                if h:
+                    try:
+                        c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+                        if k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e),
+                                               ctypes.byref(k), ctypes.byref(u)):
+                            kt = (k.dwHighDateTime << 32) | k.dwLowDateTime
+                            ut = (u.dwHighDateTime << 32) | u.dwLowDateTime
+                            out[pid] = (_proc_basename(pe.szExeFile), (kt + ut) * 1e-7)
+                    finally:
+                        k32.CloseHandle(h)
+            if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
+
+def _group_cpu(entries):
+    grouped = {}
+    for name, pct in entries:
+        cur = grouped.get(name)
+        grouped[name] = (pct, 1) if cur is None else (cur[0] + pct, cur[1] + 1)
+    rows = [{"name": n, "cpu_percent": round(p, 1), "count": c}
+            for n, (p, c) in grouped.items() if p >= BUSY_CPU_PERCENT]
+    rows.sort(key=lambda r: r["cpu_percent"], reverse=True)
+    return rows[:5]
+
+
+def _posix_top_cpu(ignore_pids):
+    try:
+        res = subprocess.run(["ps", "-axo", "pid=,pcpu=,comm="], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode:
+        return []
+    entries = []
+    for line in res.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            pct = float(parts[1])
+        except ValueError:
+            continue
+        name = _proc_basename(parts[2])
+        if pid in ignore_pids or name == "ps" or pct <= 0:
+            continue
+        entries.append((name, pct))
+    return _group_cpu(entries)
+
+
+def _nvidia_contenders(ignore_pids):
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    info = {}
+    try:
+        q = subprocess.run([smi, "--query-gpu=utilization.gpu,utilization.encoder",
+                            "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=5, check=False)
+        if q.returncode == 0 and q.stdout.strip():
+            parts = [p.strip() for p in q.stdout.strip().splitlines()[0].split(",")]
+            if len(parts) >= 2:
+                info["gpu_percent"] = int(float(parts[0]))
+                info["encoder_percent"] = int(float(parts[1]))
+    except subprocess.TimeoutExpired:
+        info["timeout"] = True
+        return info
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    try:
+        p = subprocess.run([smi, "pmon", "-c", "1", "-s", "u"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=5, check=False)
+    except subprocess.TimeoutExpired:
+        info["timeout"] = True
+        return info
+    except (OSError, subprocess.SubprocessError):
+        return info or None
+    if p.returncode:
+        return info or None
+    rows = []
+    for line in p.stdout.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split(None, 9)
+        if len(parts) < 10:
+            continue
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        if pid in ignore_pids:
+            continue
+        sm = int(parts[3]) if parts[3].isdigit() else 0
+        enc = int(parts[5]) if parts[5].isdigit() else 0
+        if enc <= 0 and sm < BUSY_GPU_PERCENT:
+            continue
+        row = {"pid": pid, "name": _proc_basename(parts[9])}
+        if enc > 0:
+            row["encoder_percent"] = enc
+        if sm >= BUSY_GPU_PERCENT:
+            row["gpu_percent"] = sm
+        rows.append(row)
+    rows.sort(key=lambda r: (r.get("encoder_percent", 0), r.get("gpu_percent", 0)), reverse=True)
+    if rows:
+        info["processes"] = rows[:5]
+    return info or None
+
+
+class ProcessSampler:
+    """Track other CPU-heavy and encoder-using processes during drop bursts."""
+
+    def __init__(self):
+        self.prev = None
+        self.prev_t = None
+
+    def poll(self, t):
+        if sys.platform != "win32":
+            return None
+        try:
+            cur = _win_cpu_snapshot()
+        except Exception:  # noqa: BLE001
+            return None
+        prev, prev_t = self.prev, self.prev_t
+        self.prev, self.prev_t = cur, t
+        if prev is None or prev_t is None or t <= prev_t:
+            return None
+        return (prev, cur, t - prev_t)
+
+    def contenders(self, snap, ignore_pids):
+        if sys.platform == "win32":
+            entries = []
+            if snap is not None:
+                prev, cur, dt = snap
+                cap = 100.0 * (os.cpu_count() or 1)
+                for pid, (name, secs) in cur.items():
+                    if pid in ignore_pids:
+                        continue
+                    old = prev.get(pid)
+                    if old is not None and old[0] == name:
+                        delta = secs - old[1]
+                    elif old is None:
+                        delta = secs
+                    else:
+                        continue
+                    pct = min(cap, max(0.0, delta / dt * 100.0))
+                    if pct > 0:
+                        entries.append((name, pct))
+            cpu = _group_cpu(entries)
+        else:
+            cpu = _posix_top_cpu(ignore_pids)
+        busy = {}
+        if cpu:
+            busy["cpu"] = cpu
+        gpu = _nvidia_contenders(ignore_pids)
+        if gpu:
+            busy["gpu"] = gpu
+        return busy
+
+
+def format_busy(busy):
+    def fmt_cpu(r):
+        cnt = r.get("count") or 1
+        return f"{r['name']} x{cnt} ({r['cpu_percent']:.0f}%)" if cnt > 1 else f"{r['name']} ({r['cpu_percent']:.0f}%)"
+    cpu = ", ".join(fmt_cpu(r) for r in busy.get("cpu") or []) or "none"
+    g = busy.get("gpu") or {}
+    gparts = []
+    if "gpu_percent" in g or "encoder_percent" in g:
+        gparts.append(f"total {g.get('gpu_percent', '?')}% gpu / {g.get('encoder_percent', '?')}% enc")
+    for r in g.get("processes") or []:
+        tags = []
+        if "encoder_percent" in r:
+            tags.append(f"{r['encoder_percent']}% enc")
+        if "gpu_percent" in r:
+            tags.append(f"{r['gpu_percent']}% gpu")
+        gparts.append(f"{r['name']} ({', '.join(tags)})")
+    if g.get("timeout"):
+        gparts.append("nvidia-smi timed out")
+    return cpu, ("; ".join(gparts) or "none")
+
+
+def daemon_log_files(root):
+    files = [root / "daemon.log"]
+    for folder in ("logs", "d.logs"):
+        directory = root / folder
+        if directory.is_dir():
+            files.extend(sorted(directory.rglob("*")))
+    return [path for path in files if path.is_file()]
+
+
 def decode(file, timeout, paced=False):
     """A full decode of every stream. The hardware profile decodes video with
     VideoToolbox (4K60 HEVC is too slow on one CPU thread to keep up), at
@@ -203,6 +460,9 @@ class Soak:
         self.verify_queue = queue.Queue()
         self.events = {"switches": [], "markers": [], "pauses": [], "splits": 0}
         self.samples = []
+        self.prev_drops = {}
+        self.drop_bursts = []
+        self.procs = ProcessSampler()
         self.receiver = {"connections": [], "errors": []}
         self.receiver_stop = threading.Event()
         self.listener = None
@@ -370,6 +630,32 @@ class Soak:
         if st.get("state") not in (None, "offline"):
             rec["stream"] = {k: st.get(k) for k in ("state", "total_kbps", "frames_sent", "dropped_frames",
                                                     "audio_dropouts", "congestion", "reconnects")}
+        proc_snap = self.procs.poll(t)
+        deltas = {}
+        for src, vals in (rec.get("outputs") or {}).items():
+            fr, dr = vals[0] or 0, vals[1] or 0
+            prev = self.prev_drops.get(src)
+            d = dr if prev is None else ((dr - prev[1]) if fr >= prev[0] else dr)
+            if d > 0:
+                deltas[src] = d
+            self.prev_drops[src] = (fr, dr)
+        if "stream" in rec:
+            sdr = rec["stream"].get("dropped_frames") or 0
+            prev_s = self.prev_drops.get("stream")
+            d = sdr if prev_s is None else ((sdr - prev_s) if sdr >= prev_s else sdr)
+            if d > 0:
+                deltas["stream"] = d
+            self.prev_drops["stream"] = sdr
+        if max(deltas.values(), default=0) >= DROP_BURST_FRAMES:
+            ignore = {os.getpid(), self.e.process.pid}
+            if self.listener is not None and self.listener.poll() is None:
+                ignore.add(self.listener.pid)
+            busy = self.procs.contenders(proc_snap, ignore)
+            rec["busy"] = busy
+            if len(self.drop_bursts) < MAX_DROP_BURSTS:
+                self.drop_bursts.append({"t": rec["t"], "wall": rec["wall"], "drops": deltas, "busy": busy})
+            cpu_s, gpu_s = format_busy(busy)
+            log(f"drop burst t={t:.0f}s drops={deltas} cpu=[{cpu_s}] gpu=[{gpu_s}]")
         self.samples.append(rec)
         append("samples.jsonl", rec)
         log("sample t=%.0fs footprint=%sMB threads=%s fds=%s cpu=%s%% free=%sGB write=%sMB/s" % (
@@ -414,8 +700,9 @@ class Soak:
         # The hardware profile decodes a take's files at once: one after
         # another, VideoToolbox's 4K60 HEVC decode (~2-3.5x real time while
         # recording) took as long as the take, so the backlog grew.
+        complete = manifest["status"] == "complete"
         with concurrent.futures.ThreadPoolExecutor(3 if PROFILE["strict"] else 1) as pool:
-            files = list(pool.map(lambda entry: self.verify_file(path.parent / entry["path"], entry),
+            files = list(pool.map(lambda entry: self.verify_file(path.parent / entry["path"], entry, complete=complete),
                                   manifest["files"]))
         for entry, row in zip(manifest["files"], files):
             problems.extend(f"{Path(entry['path']).name}: {p}" for p in row["problems"])
@@ -431,7 +718,7 @@ class Soak:
         log(f"verified {path.name}: {'ok' if not problems else '; '.join(problems)[:300]}")
         return result
 
-    def verify_file(self, file, entry):
+    def verify_file(self, file, entry, complete=True):
         problems = []
         row = {"file": file.name, "source": entry["source"], "frames": entry.get("frames"),
                "dropped": entry.get("dropped_frames"), "repeated": entry.get("repeated_frames"),
@@ -471,7 +758,9 @@ class Soak:
                 problems.append(f"audio {a:.3f}s vs video {vd:.3f}s")
         slots = round(entry["duration_seconds"] * entry["fps"])
         accounted = entry["frames"] + entry["dropped_frames"] - entry["repeated_frames"]
-        if abs(accounted - slots) > 2:
+        # Failed early-ended files keep their finalized media duration while
+        # counting dropped slots through the take's end.
+        if (abs(accounted - slots) > 2) if complete else (accounted < slots - 2):
             problems.append(f"{entry['frames']} frames + {entry['dropped_frames']} dropped - "
                             f"{entry['repeated_frames']} repeated = {accounted}, expected {slots} slots ±2")
         # A full decode of every stream; any error or warning fails the file.
@@ -508,13 +797,13 @@ class Soak:
                                                  stdout=pipe if remote else subprocess.DEVNULL, stderr=errors)
                 opened = time.strftime("%H:%M:%S")
                 code = self.listener.wait()
-            text = progress.read_text() if progress.exists() else ""
+            text = progress.read_text(encoding="utf-8", errors="replace") if progress.exists() else ""
             frames = re.findall(r"^frame=(\d+)", text, re.M)
             seconds = re.findall(r"^out_time_us=(\d+)", text, re.M)
             # ffmpeg reports the sender closing the connection as an I/O
             # error; disconnects are counted by connections, not this line.
-            err = "\n".join(line for line in (OUT / f"receiver-{n}.log").read_text(errors="replace").splitlines()
-                            if line.strip() and "Error during demuxing: Input/output error" not in line)
+            err = "\n".join(line for line in (OUT / f"receiver-{n}.log").read_text(encoding="utf-8", errors="replace").splitlines()
+                            if line.strip() and not any(m in line for m in RECEIVER_EOF_ERRORS))
             row = {"n": n, "opened": opened, "closed": time.strftime("%H:%M:%S"), "exit": code,
                    "frames": int(frames[-1]) if frames else 0,
                    "seconds": int(seconds[-1]) / 1e6 if seconds else 0.0, "errors": err[-2000:]}
@@ -738,6 +1027,8 @@ def analyze(soak, report_stop, args):
             for k in o:
                 o[k] += f.get(k) or 0
     a["drops"] = outputs
+    if soak.drop_bursts:
+        a["drop_bursts"] = soak.drop_bursts
     # Resource trends after warm-up.
     span = soak.samples[-1]["t"] if soak.samples else 0
     warmup = min(600, 0.2 * span)
@@ -823,21 +1114,26 @@ def analyze(soak, report_stop, args):
 
 def scan_logs(root):
     hits = []
-    for path in [root / "daemon.log", *sorted((root / "logs").rglob("*"))]:
-        if path.is_file():
-            for line in path.read_text(errors="replace").splitlines():
-                if "panicked at" in line or "fatal runtime error" in line:
-                    hits.append(f"{path.name}: {line[:300]}")
+    for path in daemon_log_files(root):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if "panicked at" in line or "fatal runtime error" in line:
+                hits.append(f"{path.name}: {line[:300]}")
     return hits
 
 
 def copy_logs(root):
     target = OUT / "logs"
     target.mkdir(exist_ok=True)
-    for path in [root / "daemon.log", *sorted((root / "logs").rglob("*"))]:
-        if path.is_file():
+    for path in daemon_log_files(root):
+        try:
             data = path.read_bytes()
             (target / path.name).write_bytes(data[-20 * 2**20:])  # the last 20 MB
+        except OSError:
+            continue
 
 
 # -------------------------------------------------------------------- summary
@@ -894,6 +1190,46 @@ def summary(report):
         lines += ["", f"Stream: {st.get('elapsed_seconds', 0):.0f}s sent, {st.get('reconnects', 0)} reconnects; "
                   f"receiver {len(recv)} connection(s), {sum(c['seconds'] for c in recv):.0f}s and "
                   f"{sum(c['frames'] for c in recv)} frames decoded."]
+    bursts = a.get("drop_bursts") or []
+    if bursts:
+        seen = {}
+        for b in bursts:
+            busy = b.get("busy") or {}
+            names = set()
+            for r in busy.get("cpu") or []:
+                s = seen.setdefault(r["name"], [0, 0.0, 0, 0])
+                names.add(r["name"])
+                s[1] = max(s[1], float(r.get("cpu_percent") or 0.0))
+            for r in (busy.get("gpu") or {}).get("processes") or []:
+                s = seen.setdefault(r["name"], [0, 0.0, 0, 0])
+                names.add(r["name"])
+                s[2] = max(s[2], int(r.get("encoder_percent") or 0))
+                s[3] = max(s[3], int(r.get("gpu_percent") or 0))
+            for n in names:
+                seen[n][0] += 1
+        lines += ["", f"### Drop bursts and busy processes ({len(bursts)} sample(s) ≥{DROP_BURST_FRAMES} drops)", ""]
+        if seen:
+            top = sorted(seen.items(), key=lambda kv: (kv[1][0], kv[1][2], kv[1][3], kv[1][1]), reverse=True)[:5]
+            bits = []
+            for name, (cnt, cpu_pk, enc_pk, gpu_pk) in top:
+                detail = [f"{cnt} burst(s)"]
+                if cpu_pk > 0:
+                    detail.append(f"peak {cpu_pk:.0f}% CPU")
+                if enc_pk > 0:
+                    detail.append(f"peak {enc_pk}% enc")
+                if gpu_pk > 0:
+                    detail.append(f"peak {gpu_pk}% gpu")
+                bits.append(f"{name} ({', '.join(detail)})")
+            lines += ["Seen most often: " + ", ".join(bits) + ".", ""]
+        lines += ["| When | Drops | Other CPU (≥25%) | Other encoder / GPU |", "|---|---|---|---|"]
+        shown = bursts if len(bursts) <= 25 else [*bursts[:20], None, *bursts[-5:]]
+        for b in shown:
+            if b is None:
+                lines.append(f"| … | {len(bursts) - 25} more sample(s) omitted | | |")
+                continue
+            drops_s = ", ".join(f"{k}+{v}" for k, v in sorted((b.get("drops") or {}).items()))
+            cpu_s, gpu_s = format_busy(b.get("busy") or {})
+            lines.append(f"| {cell(b.get('wall', ''))} | {cell(drops_s)} | {cell(cpu_s)} | {cell(gpu_s)} |")
     crashes = report.get("crash_tests")
     if crashes is not None:
         lines += ["", "### Crash tests (kill -9, relaunch, files play)", "",
@@ -931,6 +1267,12 @@ def scene_setup(root, codec):
 
 def main():
     global OUT
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     target = Path(os.environ.get("CARGO_TARGET_DIR", e2e.REPO / "target"))
     scratch = Path(os.environ.get("ISOCAST_SCRATCH", tempfile.gettempdir()))
@@ -962,7 +1304,7 @@ def main():
     parser.add_argument("--no-crash-tests", action="store_true")
     args = parser.parse_args()
     if args.summary:
-        print(summary(json.loads(args.summary.read_text())), end="")
+        print(summary(json.loads(args.summary.read_text(encoding="utf-8"))), end="")
         return 0
     args.seed = args.seed if args.seed is not None else int(time.time())
     OUT = args.out.resolve()
@@ -1078,7 +1420,7 @@ def main():
         report["verdict"] = "PASS" if not FAILS and not report.get("error") else "FAIL"
         report["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         e2e.write_json(OUT / "report.json", report)
-        (OUT / "summary.md").write_text(summary(report))
+        (OUT / "summary.md").write_text(summary(report), encoding="utf-8")
         log(f"soak {report['verdict']}: {len(FAILS)} failure(s); report {OUT / 'report.json'}")
     return 0 if report["verdict"] == "PASS" else 1
 

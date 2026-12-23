@@ -55,7 +55,7 @@ pub use encoder::{EncoderBackend, RecordingQuality, VideoEncoding, WindowsVideoE
 pub use frames::{Frame, GraphicsDevice, MAX_POOL_FRAMES, PixelFormat, TexturePool};
 pub use gpu::Dx12Importer;
 pub use mf::{MfEncoder, MfEncoderInfo, MfMode, mf_encoders, mf_encoders_for};
-pub use native::{RecordingPowerGuard, audio_thread, video_thread};
+pub use native::{RecordingPowerGuard, audio_thread, ensure_normal_priority, video_thread};
 pub use nvenc::{
     EncodeStats, NVENC_NATIVE_IN_FLIGHT, NVENC_PENDING_READY_LIMIT, NvencAccounted, NvencAdmission,
     NvencBudgetOutput, NvencBudgetPlan, NvencBudgetProfile, NvencClosing, NvencEncoder,
