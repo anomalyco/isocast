@@ -1276,6 +1276,13 @@ pub trait FileWriter: Send {
     /// they were dropped.
     fn append_audio(&mut self, track: usize, samples: &[f32], pts: Time) -> anyhow::Result<bool>;
 
+    /// Look for the file on disk, about once a second: someone may have
+    /// deleted or moved it. A deleted one is put back with all it holds. With
+    /// `finishing` this waits until it is, and an error means it is lost.
+    fn keep(&mut self, _finishing: bool) -> anyhow::Result<Option<Kept>> {
+        Ok(None)
+    }
+
     /// End the timeline at `end` and finish the file: how many pictures
     /// were repeated to cover missing tail frames (stored frames that must
     /// not reduce the count of dropped original pictures), and what the
@@ -1313,6 +1320,15 @@ pub trait FileWriter: Send {
     fn lost_frames(&mut self) -> u64 {
         0
     }
+}
+
+/// What became of a file while it was recorded (see [`FileWriter::keep`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    /// What to tell the person recording.
+    pub message: String,
+    /// Where it is again, if it had to be put back.
+    pub back: Option<std::path::PathBuf>,
 }
 
 /// What finishing a file established (see [`FileWriter::finish`]).

@@ -191,7 +191,7 @@ fn window(s: &App, cx: &mut Cx<App>) -> El {
             .role("dialog")
             .transition(Transition::none())
             .animated_changes()
-            .modal(false, App::close_dialog);
+            .modal(false, App::dismiss_dialog);
         root = root.child(
             col()
                 .key("scrim")
@@ -1143,6 +1143,78 @@ mod tests {
             palette::used(&mut desk.rt.state, &format!("scene/{n}/show"));
         }
         assert_eq!(palette::remembered(&desk.rt.state).len(), 8);
+    }
+
+    #[test]
+    fn escape_asks_before_it_drops_changed_settings() {
+        let mut desk = Desk::new();
+        let open = |desk: &Desk| desk.rt.state.dialog == "settings";
+        desk.rt.update(|s, _| settings::open(s));
+        desk.settle();
+        desk.key(Key::Escape);
+        assert!(!open(&desk), "nothing was changed");
+
+        desk.rt.update(|s, _| settings::open(s));
+        desk.settle();
+        desk.click("settings/tab/Video");
+        desk.click("settings/main/size/2");
+        desk.key(Key::Escape);
+        assert!(open(&desk));
+        desk.shows("Discard changes?");
+        // A second one is no answer.
+        desk.key(Key::Escape);
+        assert!(open(&desk));
+        desk.hides("Discard changes?");
+        desk.shows("Apply");
+        // So does the cross.
+        desk.click("sheet:close");
+        assert!(open(&desk));
+        desk.click("settings/discard");
+        assert!(!open(&desk));
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+        // Cancel says what it does.
+        desk.rt.update(|s, _| settings::open(s));
+        desk.settle();
+        desk.click("settings/tab/Video");
+        desk.click("settings/main/size/2");
+        desk.click("settings/cancel");
+        assert!(!open(&desk));
+    }
+
+    #[test]
+    fn a_scene_on_air_is_refused_instead_of_asked_about() {
+        let mut desk = Desk::new();
+        desk.status["state"] = serde_json::json!("recording");
+        desk.status["scene"] = serde_json::json!("main");
+        desk.wait(4.);
+        desk.click("scene:main");
+        desk.calls.clear();
+        desk.click("scenes:remove");
+        assert!(desk.rt.state.confirmation.is_none());
+        desk.shows("is on air. Switch to another scene first.");
+        // Idle, the engine lets it go, so it is asked about.
+        desk.status["state"] = serde_json::json!("idle");
+        desk.wait(4.);
+        desk.click("scenes:remove");
+        assert!(desk.rt.state.confirmation.is_some());
+    }
+
+    #[test]
+    fn a_source_is_renamed_though_the_scene_changed_meanwhile() {
+        let mut desk = Desk::new();
+        desk.click("source:row:camera-inset");
+        desk.key(Key::Function(2));
+        desk.wait(0.5);
+        assert_eq!(desk.rt.state.dialog, "sources:rename");
+        desk.press(Key::Command('a'), Mods::CMD, false);
+        desk.typing("Front camera");
+        // A cue, a hotkey or an agent switches.
+        desk.event(serde_json::json!({"type": "scene_changed", "scene": "intro"}));
+        desk.wait(0.5);
+        enter(&mut desk);
+        let (_, params) = desk.asks("apply");
+        let named = serde_json::json!({"sources": [{"id": "camera", "name": "Front camera"}]});
+        assert_eq!(params["patch"], named);
     }
 
     #[test]

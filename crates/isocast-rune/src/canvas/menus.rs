@@ -268,6 +268,15 @@ pub(super) fn header(
         }
     };
     let description = format!("{tag} · {name} · {info}");
+    let room = slot.w
+        - if m.role == Role::Extra && slot.w >= 230. {
+            123.
+        } else {
+            42.
+        };
+    // Beside the tag, whose letters are about 8 points wide, a narrow canvas
+    // has no room for even the start of a name.
+    let named = room - 8. * tag.chars().count() as f32 >= 20.;
     let mut line = base
         .absolute(slot.x, slot.y - HEAD)
         .w(slot.w)
@@ -276,24 +285,22 @@ pub(super) fn header(
         .label(&description)
         .help(description)
         .child(
-            kit::label(tag).font(TAG).color(tint).truncate().max_w(
-                (slot.w
-                    - if m.role == Role::Extra && slot.w >= 230. {
-                        123.
-                    } else {
-                        42.
-                    })
-                .max(0.),
-            ),
+            kit::label(tag)
+                .font(TAG)
+                .color(tint)
+                .truncate()
+                .max_w(room.max(0.)),
         )
-        .child(
+        .child(if named {
             kit::label(name)
                 .font(NAME)
                 .grow(1.)
                 .flex_basis(0.)
                 .min_w(0.)
-                .truncate_fade(),
-        );
+                .truncate_fade()
+        } else {
+            el().grow(1.)
+        });
     let right = slot.x + slot.w;
     match m.role {
         Role::Editor if slot.w >= 220. => {

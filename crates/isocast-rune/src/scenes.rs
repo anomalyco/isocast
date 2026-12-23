@@ -394,6 +394,21 @@ fn remove(s: &mut App, id: &str) {
         return;
     };
     let name = model::scene_name(scene);
+    // The engine refuses this one: say so instead of asking.
+    if crate::controls::recording(s) || crate::controls::stream_on(s) {
+        let canvases = s.session.setup.as_deref().map(|setup| setup.canvas_ids());
+        let mut canvases = canvases.into_iter().flatten();
+        let on = canvases.find(|on| s.session.scene_on(*on).is_some_and(|on| on == id));
+        if let Some(canvas) = on {
+            let place = match canvas.is_main() {
+                true => String::new(),
+                false => format!(" on the {} canvas", s.session.canvas_label(canvas)),
+            };
+            let message = format!("“{name}” is on air{place}. Switch to another scene first.");
+            s.error(message);
+            return;
+        }
+    }
     let id = id.to_owned();
     s.confirm(
         format!("Remove “{name}”?"),

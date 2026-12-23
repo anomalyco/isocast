@@ -21,6 +21,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use isocast_mux::file::kept::{Keeper, Kept};
 use isocast_protocol::Container;
 
 /// Samples the encoder's priming delay hides at the start of an AAC
@@ -228,6 +229,15 @@ impl Writer {
         );
         finalize(&mut self.file, self.len, start, &moov)?;
         self.sync()
+    }
+
+    /// See [`isocast_engine::FileWriter::keep`].
+    pub fn keep(&mut self, keeper: &mut Keeper, finishing: bool) -> std::io::Result<Option<Kept>> {
+        if finishing {
+            keeper.settle(&mut self.file)
+        } else {
+            Ok(keeper.check(&mut self.file))
+        }
     }
 
     /// Give up on the file (its writer failed): the descriptor is closed so

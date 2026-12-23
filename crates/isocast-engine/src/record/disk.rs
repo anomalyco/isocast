@@ -144,7 +144,7 @@ impl DiskMeter {
         let bytes: u64 = plans
             .iter()
             .filter(|plan| plan.start.load(Ordering::Relaxed) != i64::MIN)
-            .filter_map(|plan| std::fs::metadata(&plan.spec.path).ok())
+            .filter_map(|plan| std::fs::metadata(plan.path()).ok())
             .map(|meta| meta.len())
             .sum();
         // A new take's files start small: start over.

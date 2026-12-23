@@ -5125,7 +5125,21 @@ fn watch(levels: bool, kinds: &[String], except: &[String], json: bool) -> Resul
                     }
                     None => println!("marker {label:?} at {time_seconds:.2} s"),
                 },
-                Event::Stopped { report, error, .. } => match (report, error) {
+                Event::Stopped {
+                    report,
+                    error,
+                    by_itself,
+                    ..
+                } => match (report, error) {
+                    (Some(report), _) if by_itself => println!(
+                        "recording ended by itself after {:.2} s{}; manifest {}",
+                        report.duration_seconds,
+                        match report.errors.is_empty() {
+                            true => String::new(),
+                            false => format!(" ({})", report.errors.join("; ")),
+                        },
+                        report.manifest.display(),
+                    ),
                     (Some(report), _) => println!(
                         "recording stopped after {:.2} s; manifest {}",
                         report.duration_seconds,

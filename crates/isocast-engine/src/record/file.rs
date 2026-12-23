@@ -249,6 +249,7 @@ pub(super) fn write_files<W: FileWriter>(
     now: impl Fn() -> Time,
     faults: Receiver<(Time, IsoFault)>,
     warn: impl Fn(String),
+    tell: impl Fn(String),
 ) where
     W::Frame: Clone,
 {
@@ -327,6 +328,7 @@ pub(super) fn write_files<W: FileWriter>(
             // clock, which delivers each frame a frame after it is due).
             let mut draining: Option<std::time::Instant> = None;
             let mut previous_pass = shared.epoch;
+            let mut looked = std::time::Instant::now();
             loop {
                 // No audio is required: a dead clock must still hear about
                 // a split, and a closing file must finish on a quiet queue.
@@ -377,6 +379,12 @@ pub(super) fn write_files<W: FileWriter>(
                     fault = faults.try_recv().ok();
                 }
                 let wall = now();
+                if looked.elapsed() >= super::SPACE_CHECK_INTERVAL {
+                    looked = std::time::Instant::now();
+                    if let Some(message) = active.as_mut().and_then(OpenFile::look) {
+                        tell(message);
+                    }
+                }
                 if iso {
                     wanted.writer_pass(&mut previous_pass, wall);
                 }
@@ -858,6 +866,21 @@ impl<W: FileWriter> OpenFile<W> {
         cuts.map(now.min(progress)) >= cuts.map(last) + timeout
     }
 
+    /// Whether the file is still where it belongs; puts it back if it was
+    /// deleted. What to say about it, if anything.
+    fn look(&mut self) -> Option<String> {
+        let kept = self.writer.keep(false).ok()??;
+        self.kept(kept.back);
+        Some(kept.message)
+    }
+
+    fn kept(&self, back: Option<std::path::PathBuf>) {
+        if back.is_some() {
+            let mut last = self.plan.back.lock();
+            *last = (last.0 + 1, back);
+        }
+    }
+
     fn stall(&self, reason: &'static str) -> anyhow::Error {
         self.plan.stalled.store(true, Ordering::Relaxed);
         anyhow!(reason)
@@ -1090,7 +1113,15 @@ impl<W: FileWriter> OpenFile<W> {
     /// reported after finishing so that what was written stays playable.
     fn finish(mut self, end: Time, failure: Result<()>) -> Result<FileReport> {
         let end = self.clock.state.read().map(end);
-        let path = self.plan.spec.path.clone();
+        // Closing it is the end of a file that has no place on disk.
+        let kept = match self.start {
+            Some(_) => self.writer.keep(true),
+            None => Ok(None),
+        };
+        if let Ok(Some(kept)) = &kept {
+            self.kept(kept.back.clone());
+        }
+        let path = self.plan.path();
         let fps = self.fps();
         let Some(start) = self.start else {
             self.writer.cancel();
@@ -1159,7 +1190,15 @@ impl<W: FileWriter> OpenFile<W> {
         let expected = end.ticks_since(start, fps).max(0) as u64 + head;
         let seconds = end.saturating_since(start).as_secs_f64();
         let finished = match self.writer.finish(end) {
-            Ok(finished) => finished,
+            Ok(finished) => {
+                kept.with_context(|| {
+                    format!(
+                        "{} was deleted while recording and couldn’t be put back",
+                        path.display()
+                    )
+                })?;
+                finished
+            }
             Err(err) => {
                 let repaired = err.downcast_ref::<RepairedFile>().cloned();
                 if let Some(frames) = repaired.as_ref().and_then(|r| r.frames) {
@@ -1463,6 +1502,7 @@ mod tests {
             stalled: AtomicBool::new(false),
             failed_report: Mutex::new(None),
             encoder: Mutex::new(None),
+            back: Default::default(),
             audio: Vec::new(),
             audio_timing: Vec::new(),
             spec: crate::WriterSpec {

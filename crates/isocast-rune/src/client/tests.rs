@@ -277,7 +277,51 @@ fn a_stream_the_engine_dropped_is_said_to_have_ended() {
         desk.reconnect(Update::Link(Link::Disconnected, String::new()));
         desk
     };
-    back(true).shows("Your stream and recording ended: the engine stopped or couldn’t be reached.");
+    let mut desk = back(true);
+    // Each stays until it is dismissed.
+    desk.wait(60.);
+    assert!(desk.says("Your stream ended at ") && desk.says("Your recording ended at "));
+    desk.click("alert:ended:streams:dismiss");
+    assert!(!desk.says("Your stream ended at ") && desk.says("Your recording ended at "));
     // Only the connection was gone: nothing ended.
     back(false).hides("ended");
+}
+
+#[test]
+fn what_ends_by_itself_is_said_until_it_is_dismissed_or_on_again() {
+    let mut desk = Desk::new();
+    let stopped = |by_itself: bool| {
+        json!({"type": "stopped", "report": null, "error": "the disk is full",
+            "by_itself": by_itself})
+    };
+    // Someone ended it.
+    desk.event(stopped(false));
+    desk.wait(60.);
+    assert!(!desk.says("Your recording ended"));
+    desk.event(stopped(true));
+    desk.wait(60.);
+    assert!(desk.says("Your recording ended at ") && desk.says("the disk is full"));
+    desk.event(json!({"type": "started", "files": []}));
+    desk.settle();
+    assert!(!desk.says("Your recording ended"));
+
+    let stream = |state: &str| {
+        json!({"type": "stream", "stream": {"id": "main", "service": "custom",
+            "server": "rtmp://127.0.0.1/live", "state": state, "enabled": true, "key_set": true,
+            "last_error": "the server closed it"}})
+    };
+    // It was never live: starting it says so.
+    for state in ["connecting", "failed"] {
+        desk.event(stream(state));
+    }
+    desk.wait(60.);
+    assert!(!desk.says("Your stream ended"));
+    for state in ["connecting", "live", "reconnecting", "failed"] {
+        desk.event(stream(state));
+    }
+    desk.wait(60.);
+    assert!(desk.says("Your stream ended at ") && desk.says("the server closed it"));
+    desk.event(stream("connecting"));
+    desk.settle();
+    assert!(!desk.says("Your stream ended"));
 }

@@ -1,5 +1,6 @@
 //! Rune owns one state per window. Worker replies enter only at the poll
 //! boundary, before the view for that frame is built.
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -106,7 +107,7 @@ pub struct App {
     pub exit: bool,
     pub quit: desktop::Quit,
     /// When each button that does the opposite the next time was last pressed.
-    pressed: HashMap<&'static str, Instant>,
+    pressed: HashMap<Cow<'static, str>, Instant>,
     /// Something came, went or moved that nobody pressed for here: it moves
     /// as it would after a press. Rune lands such changes at once otherwise.
     pub animate: bool,
@@ -143,9 +144,9 @@ impl App {
 
     /// The end of a double-click on `button`, which would undo what its start
     /// did: stop and start again, so that a show just ended is live once more.
-    pub fn pressed_twice(&mut self, button: &'static str) -> bool {
+    pub fn pressed_twice(&mut self, button: impl Into<Cow<'static, str>>) -> bool {
         let now = clock::now();
-        let last = self.pressed.insert(button, now);
+        let last = self.pressed.insert(button.into(), now);
         last.is_some_and(|at| now - at < DOUBLE_CLICK)
     }
 
@@ -158,6 +159,15 @@ impl App {
         self.kit = Default::default();
         self.dialog = kind.to_owned();
         self.arg = arg.into();
+    }
+
+    /// Escape or the sheet's cross: a question comes first when it would lose
+    /// unsaved changes.
+    pub fn dismiss_dialog(&mut self) {
+        let top = self.confirmation.is_none() && self.quit == desktop::Quit::Idle;
+        if !(top && self.dialog == "settings" && settings::stays(self)) {
+            self.close_dialog();
+        }
     }
 
     pub fn close_dialog(&mut self) {

@@ -109,6 +109,16 @@ fn change_mix(s: &mut App, solo_id: Option<&str>, mute: Option<(&str, bool)>) {
     }
 }
 
+/// The M on its strip. A second press this soon can mute, never unmute: a
+/// double-click on a live microphone leaves it muted, and one turned on by
+/// mistake can be muted again at once.
+fn press_mute(s: &mut App, id: &str) {
+    let again = s.pressed_twice(format!("mute:{id}"));
+    if !(again && source(s, id).is_some_and(|src| src.audio.muted)) {
+        toggle_mute(s, id);
+    }
+}
+
 fn toggle_mute(s: &mut App, id: &str) {
     if let Some(src) = source(s, id) {
         let muted = !src.audio.muted;
@@ -432,7 +442,7 @@ fn strip(
             "M",
             if a.muted { "Unmute" } else { "Mute" },
             a.muted,
-            toggle_mute,
+            press_mute,
         ))
         .child(mini(
             src,

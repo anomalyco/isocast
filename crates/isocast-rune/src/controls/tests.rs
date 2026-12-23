@@ -143,7 +143,11 @@ fn a_screen_zooms_to_the_mouse_from_its_button_its_menu_and_search() {
     // A status asked for before that doesn't take it back; a hotkey does.
     desk.event(json!({"type": "mouse_zoom_changed", "source": "camera", "on": false}));
     desk.shows("Zoom to Mouse");
+    // The rest of a double-click doesn't start over.
+    desk.click("transport-zoom");
+    assert!(desk.calls.is_empty(), "{:?}", desk.calls);
 
+    std::thread::sleep(std::time::Duration::from_millis(600));
     desk.click("sources:more");
     desk.click("sources:action:zoom");
     let (id, _) = desk.asks("mouse_zoom");

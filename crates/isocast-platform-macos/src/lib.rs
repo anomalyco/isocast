@@ -129,6 +129,13 @@ impl isocast_engine::FileWriter for MacWriter {
         }
     }
 
+    fn keep(&mut self, finishing: bool) -> anyhow::Result<Option<isocast_engine::Kept>> {
+        match self {
+            Self::Asset(w) => w.keep(finishing),
+            Self::CrashSafe(w) => w.keep(finishing),
+        }
+    }
+
     fn skip_video(&mut self, pts: Time) -> anyhow::Result<()> {
         match self {
             Self::Asset(w) => w.skip_video(pts),

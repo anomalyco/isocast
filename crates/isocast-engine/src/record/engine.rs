@@ -5787,6 +5787,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
     if let Some(note) = interrupted_note(&interrupted_sessions(&folder, true), true) {
         warnings.push(note);
     }
+    let project = isocast_protocol::project::read(&folder);
     #[cfg(not(windows))]
     let _folder_lock = FolderLock::hold(&folder);
     #[cfg(windows)]
@@ -6508,6 +6509,11 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
             drop(errors);
             inner.event(EngineEvent::Warning(message));
         };
+        // Told, but nothing is wrong with what is recorded.
+        let tell = |message: String| {
+            isocast_diagnostics::diagnostic!("warn"; "recording: {message}");
+            inner.event(EngineEvent::Warning(message));
+        };
         let mut split_senders = Vec::new();
         // Each file's demand for every picture, which a split sets before
         // its writer thread can receive it (see `IsoDemand`).
@@ -6551,6 +6557,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                         || platform.now(),
                         faults,
                         warn,
+                        tell,
                     )
                 })
             })
@@ -6573,6 +6580,10 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
         // A pause's commit barrier under way: its generation, cut and deadline.
         let mut pending_commit: Option<(u64, Time, Time)> = None;
         let mut pointer_log = PointerLog::default();
+        // Files put back after someone deleted them, by take.
+        let mut put_back = (0, 0);
+        #[cfg(not(windows))]
+        let mut _folder_made_again = None;
         let note_pointer = |written: Result<bool>| match written {
             Ok(false) => {}
             Ok(true) => control.note_changed(),
@@ -6721,7 +6732,9 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                 // Stop cleanly, finishing every file, before the disk is full.
                 if now >= next_space_check {
                     next_space_check = now + SPACE_CHECK_INTERVAL;
-                    if let Ok(free) = platform.volume(&folder).map(|v| v.free_bytes)
+                    // A folder that was moved leaves its files on the disk.
+                    let volume = folder.ancestors().find_map(|f| platform.volume(f).ok());
+                    if let Some(free) = volume.map(|v| v.free_bytes)
                         && free < stop_below
                         && disk_full.is_none()
                     {
@@ -6736,6 +6749,28 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                     &mut takes,
                     &clock,
                 ));
+                // The files' writers put them back; the rest of what the folder
+                // held follows.
+                let current = takes.last_mut().expect("a take");
+                let back = current.plans.iter().map(|plan| plan.back.lock().0).sum();
+                if put_back != (current.epoch.as_nanos(), back) && back > 0 {
+                    #[cfg(not(windows))]
+                    {
+                        _folder_made_again = FolderLock::hold(&folder);
+                    }
+                    let restored = project
+                        .as_ref()
+                        .map_or(Ok(()), |file| {
+                            isocast_protocol::project::restore(&folder, file)
+                        })
+                        .map_err(anyhow::Error::from)
+                        .and(pointer_log.put_back(current))
+                        .and_then(|()| write(current, SessionStatus::Recording, &[]));
+                    if let Err(error) = restored {
+                        tell(format!("{error:#}; the recording goes on without it"));
+                    }
+                }
+                put_back = (current.epoch.as_nanos(), back);
                 let current = takes.last().expect("a take");
                 let activity = (
                     takes.len(),

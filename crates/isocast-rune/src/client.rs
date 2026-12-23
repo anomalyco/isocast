@@ -532,20 +532,14 @@ impl App {
                 .status
                 .as_ref()
                 .is_some_and(|x| x.state == EngineState::Idle);
-        let ended = match (stream, recording) {
-            (true, true) => "Your stream and recording ended",
-            (true, false) => "Your stream ended",
-            (false, true) => "Your recording ended",
-            (false, false) => return,
-        };
-        let more = if recording {
-            " See Diagnostics › Recovery."
-        } else {
-            ""
-        };
-        self.error(format!(
-            "{ended}: the engine stopped or couldn’t be reached.{more}"
-        ));
+        let why = "the engine stopped or couldn’t be reached.";
+        if stream {
+            alerts::ended(self, alerts::STREAMS, "Your stream", why);
+        }
+        if recording {
+            let why = format!("{why} See Diagnostics › Recovery.");
+            alerts::ended(self, alerts::RECORDING, "Your recording", &why);
+        }
     }
 
     pub fn load_devices(&mut self) {
@@ -608,10 +602,24 @@ impl App {
                 return false;
             }
             Event::Started { .. } => {
+                alerts::began(self, alerts::RECORDING);
                 self.session.record_epoch += 1;
                 self.read_status(true);
             }
-            Event::Stopped { error, report, .. } => {
+            Event::Stopped {
+                error,
+                report,
+                by_itself,
+                ..
+            } => {
+                if by_itself {
+                    let why = match (&error, &report) {
+                        (Some(error), _) => error.clone(),
+                        (None, Some(report)) => report.errors.join("; "),
+                        (None, None) => String::new(),
+                    };
+                    alerts::ended(self, alerts::RECORDING, "Your recording", &why);
+                }
                 self.session.record_epoch += 1;
                 // Another take may have started already. Ask instead of assuming idle.
                 self.read_status(true);
@@ -700,7 +708,7 @@ impl App {
                 }
             }
             Event::DeviceChanged { .. } if self.session.devices.is_some() => self.load_devices(),
-            Event::Warning { message } => self.toast(message),
+            Event::Warning { message } => self.toast_long(message),
             Event::EncoderOverload { overload } => self.error(overload.reason),
             Event::Projectors { reason, .. } => {
                 if let Some(reason) = reason {
@@ -734,25 +742,39 @@ impl App {
             return;
         };
         let before = streams.iter().find(|s| s.id == stream.id).map(|s| s.state);
+        let several = streams.len() > 1;
+        let output = format!("stream:{canvas}:{}", stream.id);
+        if stream.is_active() {
+            alerts::began(self, &output);
+            alerts::began(self, alerts::STREAMS);
+        }
         if before != Some(stream.state) {
             let name = if canvas.is_main() {
                 "Stream".to_owned()
             } else {
                 format!("{} stream", self.session.canvas_label(canvas))
             };
-            let name = if streams.len() > 1 {
+            let name = if several {
                 format!("{name} to {}", stream.id)
             } else {
                 name
             };
             match stream.state {
-                StreamState::Failed => self.error(format!(
-                    "{name} stopped: {}",
-                    stream
+                StreamState::Failed => {
+                    let why = stream
                         .last_error
                         .as_deref()
-                        .unwrap_or("The connection dropped.")
-                )),
+                        .unwrap_or("The connection dropped.");
+                    // Had it never been live, there is nothing viewers lost.
+                    if matches!(before, Some(StreamState::Live | StreamState::Reconnecting)) {
+                        let mut what = name.clone();
+                        if let Some(first) = what.get_mut(..1).filter(|_| canvas.is_main()) {
+                            first.make_ascii_lowercase();
+                        }
+                        alerts::ended(self, &output, &format!("Your {what}"), why);
+                    }
+                    self.error(format!("{name} stopped: {why}"));
+                }
                 StreamState::Reconnecting if before == Some(StreamState::Live) => {
                     self.toast(format!("{name} is reconnecting"));
                 }

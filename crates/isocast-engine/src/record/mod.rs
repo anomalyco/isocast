@@ -1212,9 +1212,19 @@ struct FilePlan {
     failed_report: Mutex<Option<FileReport>>,
     /// How the platform admitted its encoder, once it has been created.
     encoder: Mutex<Option<ManifestEncoder>>,
+    /// How often the file was put back after someone deleted it, and where
+    /// it is since (see `FileWriter::keep`).
+    back: Mutex<(u32, Option<PathBuf>)>,
 }
 
 impl FilePlan {
+    /// Where the file is: where it was made, unless it had to be put back
+    /// beside something else.
+    fn path(&self) -> PathBuf {
+        let back = self.back.lock();
+        back.1.as_ref().unwrap_or(&self.spec.path).clone()
+    }
+
     /// Seconds of the take's saved timeline up to which this file is on
     /// disk, if its writer says so.
     fn recoverable(&self, epoch: Time, cuts: &pause::Cuts) -> Option<f64> {
@@ -1565,6 +1575,7 @@ fn plan_take(setup: &Setup, formats: &Formats, folder: &Path, number: u32) -> Re
                     stalled: AtomicBool::new(false),
                     failed_report: Mutex::new(None),
                     encoder: Mutex::new(None),
+                    back: Default::default(),
                     audio: audio.clone(),
                     audio_timing: audio
                         .iter()
@@ -1965,7 +1976,7 @@ fn take_manifest<P: Platform>(
         let end = take.end?;
         // A failed writer may have closed long before the take ended. Read
         // the finalized/durable media instead of inventing the missing tail.
-        let durable = recorded_duration(platform, &plan.spec.path).ok();
+        let durable = recorded_duration(platform, &plan.path()).ok();
         (start != i64::MIN).then(|| {
             let start = Time::from_nanos(start);
             let fps = plan.spec.video.fps;
@@ -1984,7 +1995,7 @@ fn take_manifest<P: Platform>(
             let end = file::file_end(start, mapped(end).max(start), fps);
             let frames = plan.frames.load(Ordering::SeqCst);
             FileReport {
-                path: plan.spec.path.clone(),
+                path: plan.path(),
                 take: plan.take,
                 source: plan.source.clone(),
                 audio: plan.audio.clone(),
@@ -2096,8 +2107,7 @@ fn take_manifest<P: Platform>(
                 let file = ManifestFile {
                     part: None,
                     path: plan
-                        .spec
-                        .path
+                        .path()
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_default(),

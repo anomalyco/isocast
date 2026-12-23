@@ -1455,6 +1455,9 @@ pub enum Event {
         /// The client on another computer that stopped it (its name).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+        /// It ended by itself: nobody stopped it, and it wasn't to end then.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_itself: bool,
     },
     /// New measurements for audio sources and the program mix (`program`),
     /// about 20 times a second. An interval without samples omits that source.

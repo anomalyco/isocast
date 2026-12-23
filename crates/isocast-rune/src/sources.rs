@@ -25,6 +25,9 @@ pub struct State {
     serial: u64,
     saving: bool,
     target: Option<Scope>,
+    /// What Rename gives a name to: the list it is in and its id, the same
+    /// in every scene. A group's name is in its scene.
+    named: Option<(&'static str, String)>,
     clipboard: Option<Value>,
     marked: Vec<String>,
     marked_in: Option<Scope>,
