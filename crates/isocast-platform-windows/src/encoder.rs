@@ -3,18 +3,19 @@
 
 use std::{
     borrow::Cow,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 use crate::WindowsPlatform;
 use anyhow::{Context, Result, bail};
 use isocast_engine::record::ProgramScaler;
+use isocast_engine::record::pressure::{EncoderPressure, PRIORITY_OUTPUTS, PRIORITY_PRESSURE};
 use isocast_engine::{
     EncodedVideo, LiveVideoSpec, ParameterSets, Time, VideoEncoder, VideoTrackSpec,
 };
 use isocast_protocol::api::H264Profile;
-use isocast_protocol::{Codec, EncoderQuality, QualityPreset};
+use isocast_protocol::{CanvasId, Codec, EncoderQuality, QualityPreset};
 
 use crate::nvenc::{NvencAccounted, NvencAdmission, NvencClosing, NvencReservation};
 use crate::{EncodeStats, Frame, GraphicsDevice, MfEncoder, MfMode, NvencEncoder, PixelFormat};
@@ -372,16 +373,190 @@ fn select_recording<T>(
     bail!("no usable recording encoder: {}", reasons.join("; "))
 }
 
+/// Protected outputs raise pressure once more than this many pictures are
+/// unfinished in the encoder (leaving headroom below NVENC's 4-slot ceiling
+/// and matching macOS's pending-video threshold).
+pub(crate) const STALL_PENDING: usize = 2;
+
+/// An unfed protected output that has drained below `STALL_PENDING` releases
+/// stale pressure after this many frame periods without a new submission.
+const STALE_FRAMES: u32 = 3;
+
+pub(crate) fn frame_period(fps: u32) -> Duration {
+    Duration::from_secs(1) / fps.max(1)
+}
+
+pub(crate) struct PressureState {
+    inner: EncoderPressure,
+    stalled: bool,
+    last_feed: Option<Instant>,
+}
+
+impl PressureState {
+    pub(crate) fn new(canvas: CanvasId) -> Self {
+        Self {
+            inner: EncoderPressure::new(canvas),
+            stalled: false,
+            last_feed: None,
+        }
+    }
+
+    pub(crate) fn canvas(&self) -> CanvasId {
+        self.inner.canvas
+    }
+
+    pub(crate) fn refused(&self) -> u64 {
+        self.inner.refused()
+    }
+
+    pub(crate) fn is_stalled(&self) -> bool {
+        self.stalled
+    }
+
+    pub(crate) fn set(&mut self, stalled: bool) {
+        self.set_at(stalled, Instant::now());
+    }
+
+    fn set_at(&mut self, stalled: bool, now: Instant) {
+        self.inner.set(stalled);
+        self.stalled = stalled;
+        self.last_feed = Some(now);
+    }
+
+    /// Clear pressure without claiming a fresh feed, so an idle output remains
+    /// eligible to advance ISO recovery in `release_if_stale`.
+    pub(crate) fn clear(&mut self) {
+        self.inner.set(false);
+        self.stalled = false;
+    }
+
+    pub(crate) fn stale_at(&self, now: Instant, fps: u32) -> bool {
+        self.last_feed.is_some_and(|at| {
+            now.saturating_duration_since(at) >= frame_period(fps).saturating_mul(STALE_FRAMES)
+        })
+    }
+
+    pub(crate) fn stale(&self, fps: u32) -> bool {
+        self.stale_at(Instant::now(), fps)
+    }
+}
+
+pub(crate) fn set_priority(slot: &mut Option<PressureState>, canvas: CanvasId) {
+    if slot.as_ref().is_some_and(|p| p.canvas() == canvas) {
+        return;
+    }
+    *slot = Some(PressureState::new(canvas));
+}
+
+pub(crate) fn clear_pressure(slot: &mut Option<PressureState>) {
+    if let Some(priority) = slot {
+        priority.clear();
+    }
+}
+
+pub(crate) fn admit_protected(slot: &mut Option<PressureState>, shares_hardware: bool) -> bool {
+    let Some(priority) = slot else {
+        return true;
+    };
+    let admitted = if shares_hardware {
+        priority.inner.admit()
+    } else {
+        priority.inner.admit_governor()
+    };
+    if !admitted {
+        priority.clear();
+    }
+    admitted
+}
+
+/// Drop stale pressure once an output has stopped being fed and its in-flight
+/// work has drained, and keep probing ISO share recovery while it remains idle.
+/// Returns true when this call transitioned the output out of the stalled state.
+pub(crate) fn release_if_stale(
+    slot: &mut Option<PressureState>,
+    now: Instant,
+    fps: u32,
+    in_flight: usize,
+) -> bool {
+    let Some(priority) = slot else {
+        return false;
+    };
+    if in_flight > STALL_PENDING || !priority.stale_at(now, fps) {
+        return false;
+    }
+    if priority.stalled {
+        priority.clear();
+        return true;
+    }
+    let (pressure, iso, _) = isocast_engine::record::pressure::snapshot();
+    if pressure == 0 && iso < 100 {
+        priority.clear();
+    }
+    false
+}
+
+pub(crate) fn is_stalled(
+    first: bool,
+    waited: bool,
+    submit_elapsed: Duration,
+    fps: u32,
+    pending: usize,
+) -> bool {
+    // Never mark a cold-start frame stalled: a warm reservation parks after
+    // its single picture and may never receive another `encode()` call.
+    !first && (waited || submit_elapsed >= frame_period(fps) || pending > STALL_PENDING)
+}
+
+pub(crate) fn should_hold_iso(
+    protected: bool,
+    shares_hardware: bool,
+    repeated: bool,
+    started: bool,
+) -> bool {
+    !protected
+        && shares_hardware
+        && !repeated
+        && started
+        && PRIORITY_PRESSURE.load(Ordering::Relaxed) > 0
+}
+
+pub(crate) fn iso_pending_limit(
+    protected: bool,
+    backend_limit: usize,
+    repeated: bool,
+    completed: u64,
+    max_pending: usize,
+) -> usize {
+    if !protected
+        && !repeated
+        && completed >= 2
+        && backend_limit < max_pending
+        && PRIORITY_OUTPUTS.load(Ordering::Relaxed) > 0
+    {
+        backend_limit
+    } else {
+        max_pending
+    }
+}
+
 pub struct WindowsVideoEncoder {
     /// Process-wide NVENC accounting. Declared first: dropping marks the
     /// session closing before `encoder` closes it, so admission waits
     /// rather than reading a half-closed count.
     budget_closing: Option<NvencClosing>,
+    /// Declared before `encoder` so dropping releases encoder pressure before
+    /// a slow native session teardown. Used only by live `VideoEncoder` calls;
+    /// `VideoWriter` owns its own guard across recovery and rollover.
+    priority: Option<PressureState>,
     route: Option<Arc<isocast_protocol::api::WindowsEncoderRoute>>,
     encoder: Encoder,
     backend: EncoderBackend,
     fallback_reasons: Vec<String>,
     encoding: VideoEncoding,
+    fps: u32,
+    seen_encode: bool,
+    live_started: bool,
+    priority_drops: u64,
     quality: Option<RecordingQuality>,
     delivered: u64,
     // NVENC is reused without EOS. Keep its native lifetime counters intact,
@@ -404,12 +579,34 @@ pub struct WindowsVideoEncoder {
 }
 
 impl WindowsVideoEncoder {
-    pub(crate) fn retire_failed(self) {
+    pub(crate) fn retire_failed(mut self) {
+        self.priority.take();
         if let Encoder::Mf(mf) = &self.encoder {
             mf.retire_failed();
         }
         // Preserve field drop order: budget_closing, native session, budget.
         drop(self);
+    }
+
+    pub(crate) fn shares_hardware(&self) -> bool {
+        !matches!(self.backend, EncoderBackend::MediaFoundationSoftware(_))
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        match &self.encoder {
+            Encoder::Nvenc(encoder) => encoder.in_flight(),
+            Encoder::Mf(encoder) => encoder.in_flight(),
+        }
+    }
+
+    /// Cap ISO in-flight depth to half of the backend's slot pool when a
+    /// protected output is active (matching macOS's 4-of-8 ratio).
+    pub(crate) fn iso_pending_limit(&self) -> usize {
+        match &self.encoder {
+            Encoder::Nvenc(_) => 2,
+            Encoder::Mf(_) if self.shares_hardware() => 4,
+            Encoder::Mf(_) => usize::MAX,
+        }
     }
     #[cfg(debug_assertions)]
     pub(crate) fn inject_failure(&self, output: bool) -> Result<()> {
@@ -453,11 +650,16 @@ impl WindowsVideoEncoder {
             Ok(encoder) => {
                 return Ok(Self {
                     budget_closing: None,
+                    priority: None,
                     route: None,
                     encoder: Encoder::Nvenc(encoder),
                     backend: EncoderBackend::Nvenc,
                     fallback_reasons: reasons,
                     encoding,
+                    fps: spec.fps,
+                    seen_encode: false,
+                    live_started: false,
+                    priority_drops: 0,
                     quality: None,
                     scaler: None,
                     scale_drops: 0,
@@ -490,11 +692,16 @@ impl WindowsVideoEncoder {
                     };
                     return Ok(Self {
                         budget_closing: None,
+                        priority: None,
                         route: None,
                         encoder: Encoder::Mf(encoder),
                         backend,
                         fallback_reasons: reasons,
                         encoding,
+                        fps: spec.fps,
+                        seen_encode: false,
+                        live_started: false,
+                        priority_drops: 0,
                         quality: None,
                         scaler: None,
                         scale_drops: 0,
@@ -680,11 +887,16 @@ impl WindowsVideoEncoder {
         };
         Ok(Self {
             budget_closing: None,
+            priority: None,
             route: None,
             encoder,
             backend,
             fallback_reasons: reasons,
             encoding,
+            fps: spec.fps,
+            seen_encode: false,
+            live_started: false,
+            priority_drops: 0,
             quality: Some(RecordingQuality {
                 mf_quality: actual_quality,
                 ..quality
@@ -816,6 +1028,7 @@ impl WindowsVideoEncoder {
     }
     pub fn finish(&mut self) -> Result<Vec<EncodedVideo>> {
         self.terminal = true;
+        clear_pressure(&mut self.priority);
         let mut packets = match &mut self.encoder {
             Encoder::Nvenc(encoder) => encoder.finish(),
             Encoder::Mf(encoder) => encoder.finish(),
@@ -834,7 +1047,7 @@ impl WindowsVideoEncoder {
         stats.ready_packets += usize::from(self.held.is_some());
         stats.accepted = stats.accepted.saturating_sub(self.probe_frames);
         stats.completed = stats.completed.saturating_sub(self.probe_frames);
-        stats.dropped += self.scale_drops;
+        stats.dropped += self.scale_drops + self.priority_drops;
         Ok(stats)
     }
 
@@ -904,35 +1117,86 @@ impl VideoEncoder for WindowsVideoEncoder {
         self.retire_failed();
     }
     type Frame = Frame;
+    fn intentional_video_drops(&self) -> u64 {
+        self.priority.as_ref().map_or(0, PressureState::refused)
+    }
     fn prioritize_video(&mut self, canvas: isocast_protocol::CanvasId) {
-        match &mut self.encoder {
-            Encoder::Nvenc(encoder) => encoder.prioritize_video(canvas),
-            Encoder::Mf(encoder) => encoder.prioritize_video(canvas),
-        }
+        set_priority(&mut self.priority, canvas);
     }
     fn encode(&mut self, frame: &Frame, pts: Time, keyframe: bool) -> Result<()> {
-        self.input_refused()?;
-        let Some(frame) =
-            isocast_diagnostics::contain("live GPU scaler", || self.prepare(frame, pts))
-                .map_err(anyhow::Error::msg)??
-        else {
+        if let Err(error) = self.input_refused() {
+            clear_pressure(&mut self.priority);
+            return Err(error);
+        }
+        let shares_hardware = self.shares_hardware();
+        if self.live_started && !admit_protected(&mut self.priority, shares_hardware) {
+            self.priority_drops += 1;
+            return Ok(());
+        }
+        let prepared =
+            match isocast_diagnostics::contain("live GPU scaler", || self.prepare(frame, pts))
+                .map_err(anyhow::Error::msg)
+            {
+                Ok(Ok(prepared)) => prepared,
+                Ok(Err(error)) | Err(error) => {
+                    clear_pressure(&mut self.priority);
+                    return Err(error);
+                }
+            };
+        let Some(frame) = prepared else {
             self.scale_drops += 1;
             return Ok(());
         };
-        let before = if self.force_idr {
-            Some(self.stats()?.accepted)
-        } else {
-            None
-        };
         let keyframe = keyframe || self.force_idr;
-        match &mut self.encoder {
-            Encoder::Nvenc(encoder) => encoder.encode(&frame, pts, keyframe)?,
-            Encoder::Mf(encoder) => encoder.encode(&frame, pts, keyframe)?,
+        let first = !self.seen_encode;
+        self.seen_encode = true;
+        let submitted = Instant::now();
+        let mut waited = false;
+        let accepted = {
+            let priority = &mut self.priority;
+            let on_busy = || {
+                waited = true;
+                if !first
+                    && shares_hardware
+                    && let Some(priority) = priority.as_mut()
+                {
+                    priority.set(true);
+                }
+            };
+            match &mut self.encoder {
+                Encoder::Nvenc(encoder) => encoder.encode_live(&frame, pts, keyframe, on_busy),
+                Encoder::Mf(encoder) => encoder.encode_live(&frame, pts, keyframe, on_busy),
+            }
         };
-        if let Some(before) = before
-            && self.stats()?.accepted > before
-        {
+        let accepted = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                clear_pressure(&mut self.priority);
+                return Err(error);
+            }
+        };
+        if accepted {
+            self.live_started = true;
             self.force_idr = false;
+        }
+        if self.priority.is_some() {
+            let in_flight = if shares_hardware && !first {
+                self.in_flight()
+            } else {
+                0
+            };
+            let fps = self.fps;
+            if let Some(priority) = &mut self.priority {
+                let stalled = shares_hardware
+                    && is_stalled(
+                        first,
+                        waited || !accepted,
+                        submitted.elapsed(),
+                        fps,
+                        in_flight,
+                    );
+                priority.set(stalled);
+            }
         }
         Ok(())
     }
@@ -946,13 +1210,20 @@ impl VideoEncoder for WindowsVideoEncoder {
             match &mut self.encoder {
                 Encoder::Nvenc(encoder) => encoder.receive_timeout(timeout),
                 Encoder::Mf(encoder) => encoder.receive_timeout(timeout),
-            }?
+            }
+            .inspect_err(|_| clear_pressure(&mut self.priority))?
         };
         self.delivered += u64::from(packet.is_some());
+        let fps = self.fps;
+        if self.priority.as_ref().is_some_and(|p| p.stale(fps)) {
+            let in_flight = self.in_flight();
+            release_if_stale(&mut self.priority, Instant::now(), fps, in_flight);
+        }
         Ok(packet)
     }
     fn dropped(&self) -> u64 {
         self.scale_drops
+            + self.priority_drops
             + match &self.encoder {
                 Encoder::Nvenc(encoder) => encoder.dropped(),
                 Encoder::Mf(encoder) => encoder.dropped(),
@@ -981,7 +1252,9 @@ impl VideoEncoder for WindowsVideoEncoder {
         match &mut self.encoder {
             Encoder::Nvenc(encoder) => encoder.set_rate(fps, bitrate_kbps),
             Encoder::Mf(encoder) => encoder.set_rate(fps, bitrate_kbps),
-        }
+        }?;
+        self.fps = fps;
+        Ok(())
     }
 }
 
@@ -1026,5 +1299,191 @@ mod preflight_tests {
             [None, Some(MfMode::Hardware), Some(MfMode::Software)]
         );
         assert_eq!(error.to_string().matches("first input rejected").count(), 3);
+    }
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+    use isocast_engine::record::pressure::{self, IsoCredit};
+    use parking_lot::Mutex;
+    use std::thread;
+
+    // EncoderPressure uses process-wide atomics; serialize these tests.
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn stall_holds_started_hardware_iso_and_resets_when_released() {
+        let _guard = LOCK.lock();
+        assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 0);
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 0);
+        assert!(!should_hold_iso(false, true, false, true));
+
+        let mut credit = IsoCredit::default();
+        assert!(credit.admit(1000));
+
+        // Cold start never marks stalled (a warm reservation parks after its first frame).
+        let one_frame = frame_period(60);
+        assert_eq!(frame_period(0), Duration::from_secs(1));
+        assert!(!is_stalled(true, false, one_frame * 2, 60, 1));
+        assert!(!is_stalled(
+            true,
+            true,
+            one_frame * 2,
+            60,
+            STALL_PENDING + 1
+        ));
+        assert!(!is_stalled(
+            false,
+            false,
+            Duration::from_millis(5),
+            60,
+            STALL_PENDING
+        ));
+        assert!(is_stalled(false, true, Duration::ZERO, 60, 1));
+        assert!(is_stalled(false, false, one_frame, 60, 1));
+        assert!(is_stalled(
+            false,
+            false,
+            Duration::ZERO,
+            60,
+            STALL_PENDING + 1
+        ));
+
+        let mut main = None;
+        set_priority(&mut main, CanvasId::Main);
+        set_priority(&mut main, CanvasId::Main);
+        assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 1);
+
+        main.as_mut().unwrap().set(true);
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 1);
+        assert!(should_hold_iso(false, true, false, true));
+        assert!(!should_hold_iso(false, true, false, false)); // unstarted ISO must get first frame
+        assert!(!should_hold_iso(false, true, true, true)); // tail repeat on finish must pass
+        assert!(!should_hold_iso(false, false, false, true)); // software ISO does not share HW encoder
+        assert!(!should_hold_iso(true, true, false, true)); // protected output never held as ISO
+        assert!(!credit.admit(1000));
+
+        clear_pressure(&mut main);
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 0);
+        assert!(!should_hold_iso(false, true, false, true));
+        assert_eq!(pressure::snapshot().1, 75);
+
+        drop(main);
+        assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 0);
+        assert_eq!(pressure::snapshot().0, 0);
+        assert_eq!(pressure::snapshot().1, 100);
+    }
+
+    #[test]
+    fn switching_canvas_keeps_protected_count_nonzero() {
+        let _guard = LOCK.lock();
+        let mut slot = None;
+        set_priority(&mut slot, CanvasId::Vertical);
+        assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 1);
+        set_priority(&mut slot, CanvasId::Main);
+        assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 1);
+        assert_eq!(slot.as_ref().unwrap().canvas(), CanvasId::Main);
+        drop(slot);
+        assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn iso_pending_limit_caps_only_started_shared_hardware_isos() {
+        let _guard = LOCK.lock();
+        assert_eq!(iso_pending_limit(false, 2, false, 4, 8), 8); // no protected output
+        let _main = EncoderPressure::new(CanvasId::Main);
+        assert_eq!(iso_pending_limit(false, 2, false, 2, 8), 2); // NVENC ISO
+        assert_eq!(iso_pending_limit(false, 4, false, 2, 8), 4); // MF hardware ISO
+        assert_eq!(iso_pending_limit(false, usize::MAX, false, 2, 8), 8); // MF software ISO
+        assert_eq!(iso_pending_limit(false, 2, false, 1, 8), 8); // still priming
+        assert_eq!(iso_pending_limit(false, 2, true, 10, 8), 8); // tail repeat
+        assert_eq!(iso_pending_limit(true, 2, false, 10, 8), 8); // protected output
+    }
+
+    #[test]
+    fn secondary_canvas_yields_after_iso_share_drops_and_clears_own_stall() {
+        let _guard = LOCK.lock();
+        let mut main = None;
+        let mut vertical = None;
+        set_priority(&mut main, CanvasId::Main);
+        set_priority(&mut vertical, CanvasId::Vertical);
+
+        // First stall drops ISO share to 75%; vertical stays admitted.
+        main.as_mut().unwrap().set(true);
+        assert!(admit_protected(&mut vertical, true));
+        assert_eq!(vertical.as_ref().unwrap().refused(), 0);
+
+        // Mark vertical stalled too, then drive main stall until ISO_SHARE <= 10%.
+        vertical.as_mut().unwrap().set(true);
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 2);
+        for _ in 0..12 {
+            if pressure::vertical_held() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(105));
+            main.as_mut().unwrap().set(true);
+        }
+        assert!(pressure::vertical_held());
+
+        // Non-shared (software) secondary is not held by native hardware pressure.
+        assert!(admit_protected(&mut vertical, false));
+        // Hardware secondary is refused, counts intentional drop, and clears its own stall flag.
+        assert!(!admit_protected(&mut vertical, true));
+        assert_eq!(vertical.as_ref().unwrap().refused(), 1);
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 1);
+
+        drop(main);
+        assert!(admit_protected(&mut vertical, true));
+        drop(vertical);
+        assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 0);
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn mf_in_flight_excludes_ready_outputs() {
+        assert_eq!(crate::mf::in_flight_count(3, 0), 3);
+        assert_eq!(crate::mf::in_flight_count(3, 2), 1);
+        assert_eq!(crate::mf::in_flight_count(1, 4), 0);
+    }
+
+    #[test]
+    fn stale_pressure_clears_after_idle_window_and_drain_and_recovers_iso_share() {
+        let _guard = LOCK.lock();
+        let mut main = None;
+        set_priority(&mut main, CanvasId::Main);
+        let t0 = Instant::now();
+        main.as_mut().unwrap().set_at(true, t0);
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 1);
+        assert_eq!(pressure::snapshot().1, 75);
+
+        let stale_at = t0 + frame_period(60).saturating_mul(STALE_FRAMES);
+        // Before the idle window expires, even an empty queue keeps pressure.
+        assert!(!release_if_stale(&mut main, t0 + frame_period(60), 60, 0));
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 1);
+
+        // After the idle window, still wait while in-flight exceeds STALL_PENDING.
+        assert!(!release_if_stale(
+            &mut main,
+            stale_at,
+            60,
+            STALL_PENDING + 1
+        ));
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 1);
+
+        // Once drained, pressure clears immediately without bumping ISO share yet.
+        assert!(release_if_stale(&mut main, stale_at, 60, STALL_PENDING));
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 0);
+        assert!(!main.as_ref().unwrap().is_stalled());
+        assert_eq!(pressure::snapshot().1, 75);
+
+        // Continuing to poll while idle advances ISO share past 75% after 500 ms.
+        thread::sleep(Duration::from_millis(520));
+        assert!(!release_if_stale(&mut main, Instant::now(), 60, 0));
+        assert!(pressure::snapshot().1 > 75);
+
+        drop(main);
+        assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 0);
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 0);
     }
 }

@@ -16,6 +16,10 @@ use isocast_engine::{
 use isocast_mux::{Config, Framing, Progress, VideoCodec, VideoConfig, VideoPacket, mp4};
 use isocast_protocol::{Codec, Container};
 
+use crate::encoder::{
+    PressureState, STALL_PENDING, admit_protected, clear_pressure, is_stalled, iso_pending_limit,
+    release_if_stale, set_priority, should_hold_iso,
+};
 use crate::{Frame, VideoEncoding, WindowsVideoEncoder};
 use audio::{AudioTrack, MAX_BATCH, MAX_HELD, RATE};
 use recovery::{CodecFault, Recovery};
@@ -60,6 +64,7 @@ pub struct VideoWriter {
     pending: VecDeque<Pending>,
     last_video: Option<(Frame, Time)>,
     admission_wait_until: Option<Instant>,
+    seen_video: bool,
     accepted: u64,
     accepted_originals: u64,
     completed: u64,
@@ -165,6 +170,7 @@ impl VideoWriter {
             pending: VecDeque::new(),
             last_video: None,
             admission_wait_until: None,
+            seen_video: false,
             accepted: 0,
             accepted_originals: 0,
             completed: 0,
@@ -238,8 +244,49 @@ impl VideoWriter {
         Ok(())
     }
 
+    pub(super) fn clear_pressure(&mut self) {
+        clear_pressure(&mut self.recovery.priority);
+    }
+
+    fn release_stale_pressure(&mut self) -> Result<()> {
+        let fps = self.spec.video.fps;
+        let Some(priority) = self.recovery.priority.as_ref() else {
+            return Ok(());
+        };
+        if !priority.stale(fps) {
+            return Ok(());
+        }
+        if priority.is_stalled()
+            && self.pending.len() > STALL_PENDING
+            && !self.closed
+            && self.failed.is_none()
+            && !self.waiting()
+            && self.recovery.incident.is_none()
+        {
+            let drained = match self.drain_ready() {
+                Err(error) if error.is::<CodecFault>() => self.handle_codec_fault(error),
+                other => other,
+            };
+            self.keep_error(drained)?;
+        }
+        release_if_stale(
+            &mut self.recovery.priority,
+            Instant::now(),
+            fps,
+            self.pending.len(),
+        );
+        Ok(())
+    }
+
+    fn shares_hardware_encoder(&self) -> bool {
+        self.encoder
+            .as_ref()
+            .is_some_and(WindowsVideoEncoder::shares_hardware)
+    }
+
     fn keep_error<T>(&mut self, result: Result<T>) -> Result<T> {
         result.map_err(|error| {
+            self.clear_pressure();
             self.end_incident(&error);
             let error = error.context(format!("recording {}", self.spec.path.display()));
             if self.failed.is_none() {
@@ -527,6 +574,7 @@ impl VideoWriter {
         }
         self.drain_ready()?;
         if self.waiting() {
+            self.clear_pressure();
             return Ok(false);
         }
         if !repeated
@@ -542,6 +590,15 @@ impl VideoWriter {
             );
         }
         self.drain_audio()?;
+        let shares_hw = self.shares_hardware_encoder();
+        let protected = self.recovery.priority.is_some();
+        let started = self.last_video.is_some();
+        if !repeated && started && !admit_protected(&mut self.recovery.priority, shares_hw) {
+            return Ok(false);
+        }
+        if should_hold_iso(protected, shares_hw, repeated, started) {
+            return Ok(false);
+        }
         let ticks = self.ticks(pts)?;
         // Scale once on this file's worker, not on the compositor or on
         // each retry. A repeat reuses the already sized accepted picture.
@@ -610,22 +667,56 @@ impl VideoWriter {
             .admission_wait_until
             .filter(|until| now < *until + wait)
             .unwrap_or(now + wait);
-        loop {
-            if self.pending.len() < MAX_PENDING
-                && self
+        let first = !self.seen_video && self.parts.earlier_pictures == 0;
+        if !repeated {
+            self.seen_video = true;
+        }
+        let track_pressure = protected && shares_hw && !repeated;
+        let backend_limit = self
+            .encoder
+            .as_ref()
+            .map_or(MAX_PENDING, WindowsVideoEncoder::iso_pending_limit);
+        let mut waited = false;
+        let submit_elapsed = loop {
+            if should_hold_iso(protected, shares_hw, repeated, started) {
+                return Ok(false);
+            }
+            let limit = iso_pending_limit(
+                protected,
+                backend_limit,
+                repeated,
+                self.completed,
+                MAX_PENDING,
+            );
+            if self.pending.len() < limit {
+                let submitted = (track_pressure && !first).then(Instant::now);
+                if self
                     .encoder
                     .as_mut()
                     .expect("ready encoder")
                     .try_encode(&frame, pts, self.accepted == 0 || source_boundary)
                     .context(CodecFault)?
-            {
-                break;
+                {
+                    break submitted.map_or(Duration::ZERO, |at| at.elapsed());
+                }
+            }
+            if track_pressure && !first && !waited {
+                if let Some(priority) = &mut self.recovery.priority {
+                    priority.set(true);
+                }
+                waited = true;
             }
             // Do not call VideoEncoder::encode: it counts retryable refusals
             // as drops. Only a refusal after our bounded wait reaches the
             // engine's loss counter. Live/streaming admission is unchanged.
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                if track_pressure
+                    && !first
+                    && let Some(priority) = &mut self.recovery.priority
+                {
+                    priority.set(true);
+                }
                 return Ok(false);
             }
             self.admission_wait_until = Some(deadline);
@@ -639,6 +730,7 @@ impl VideoWriter {
                 self.collect(packet)?;
                 self.drain_ready()?;
                 if self.waiting() {
+                    self.clear_pressure();
                     return Ok(false);
                 }
             } else {
@@ -650,13 +742,25 @@ impl VideoWriter {
                         .min(Duration::from_millis(1)),
                 );
             }
-        }
+        };
         self.pending.push_back(Pending {
             pts,
             source_boundary,
             repeated,
             submitted: Instant::now(),
         });
+        if !repeated && let Some(priority) = &mut self.recovery.priority {
+            priority.set(
+                shares_hw
+                    && is_stalled(
+                        first,
+                        waited,
+                        submit_elapsed,
+                        self.spec.video.fps,
+                        self.pending.len(),
+                    ),
+            );
+        }
         self.accepted += 1;
         self.accepted_originals += u64::from(!repeated);
         self.last_video = Some((frame.into_owned(), pts));
@@ -859,6 +963,7 @@ impl VideoWriter {
         }
         // AAC can retain partial PCM and 2–3 processing blocks. Pump only
         // normal output, never pad/EOS to manufacture a stronger watermark.
+        self.clear_pressure();
         if let Err(error) = self.drain_audio() {
             note_error(&mut failure, error);
         }
@@ -953,6 +1058,7 @@ impl VideoWriter {
         // leaves its complete fragments for later exclusive-folder recovery.
         // Drop must not attempt a second adapter drain after an error.
         self.closed = true;
+        self.clear_pressure();
         let mut failure = self.failed.take().map(anyhow::Error::msg);
         self.cancel_handoff();
         self.parts.changed = None;
@@ -1336,7 +1442,8 @@ impl FileWriter for VideoWriter {
         true
     }
     fn poll_device(&mut self) -> Result<()> {
-        self.retire_device()
+        self.retire_device()?;
+        self.release_stale_pressure()
     }
     fn end_at_last_picture(&mut self) {
         self.unavailable_tail = true;
@@ -1346,6 +1453,11 @@ impl FileWriter for VideoWriter {
 
     fn intentional_video_drops(&self) -> u64 {
         self.recovery.intentional_drops
+            + self
+                .recovery
+                .priority
+                .as_ref()
+                .map_or(0, PressureState::refused)
     }
 
     fn set_recovery(&mut self, context: isocast_engine::record::recovery::OutputRecovery) {
@@ -1362,10 +1474,7 @@ impl FileWriter for VideoWriter {
     }
 
     fn prioritize_video(&mut self, canvas: isocast_protocol::CanvasId) {
-        self.recovery.priority = Some(canvas);
-        if let Some(encoder) = &mut self.encoder {
-            encoder.prioritize_video(canvas);
-        }
+        set_priority(&mut self.recovery.priority, canvas);
     }
 
     fn start(&mut self, at: Time) -> Result<()> {
@@ -1412,6 +1521,9 @@ impl FileWriter for VideoWriter {
             Err(e) if e.is::<CodecFault>() => self.handle_codec_fault(e),
             other => other,
         };
+        if result.is_ok() && self.pending.len() <= STALL_PENDING {
+            self.clear_pressure();
+        }
         if result.is_ok() && (recovering || self.recovery.incident.is_some()) {
             self.recovery.intentional_drops += 1;
         }
