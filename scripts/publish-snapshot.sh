@@ -110,7 +110,9 @@ if [ ! -d "$public/.git" ]; then
     git -C "$public" init -q -b main
     git -C "$public" remote add origin "https://github.com/$repo.git"
 fi
-rsync -a --delete --exclude .git "$staging"/ "$public"/
+# By content: an edit that keeps the size and falls in the same second as the
+# last snapshot looks unchanged to rsync's quick check.
+rsync -a --checksum --delete --exclude .git "$staging"/ "$public"/
 git -C "$public" add -A
 if git -C "$public" diff --cached --quiet; then
     echo "publish: nothing changed since the last snapshot"

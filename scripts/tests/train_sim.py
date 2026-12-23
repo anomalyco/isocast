@@ -46,6 +46,7 @@ env = dict(
     GIT_CONFIG_NOSYSTEM="1",
     GIT_ALLOW_PROTOCOL="file",
     PYTHONDONTWRITEBYTECODE="1",
+    GIT_COMMITTER_DATE="2025-01-01T00:00:00Z",
     PATH=str(bin) + ":" + os.environ["PATH"],
     ISOCAST_CI_DIR=str(ci),
     ISOCAST_MERGE_DIR=str(root / "merge"),
@@ -188,6 +189,8 @@ write("docs/keep", "base")
 base = commit("base")
 git("clone", "-q", str(priv), str(pub))
 git("remote", "set-url", "origin", str(root / "origin"), cwd=pub)
+# "old" keeps its size when it changes: with equal times too, only its content tells.
+os.utime(pub / "old", (1735689600, 1735689600))
 git("push", "-q", "origin", "main", cwd=pub)
 (pub / ".git/isocast-published").write_text(
     base + "\n"
@@ -209,7 +212,6 @@ for i in range(1, 11):
     )
     tip = commit("change " + n)
     tree = git("rev-parse", "HEAD^{tree}")
-    env["GIT_COMMITTER_DATE"] = "2025-01-01T00:00:00Z"
     sha = git(
         "commit-tree",
         tree,
@@ -218,7 +220,6 @@ for i in range(1, 11):
         "-m",
         f"Isocast-Source: {tip}\nIsocast-Main: {base if n == '4' else main}\nIsocast-Tree: {tree}",
     )
-    del env["GIT_COMMITTER_DATE"]
     git("push", "-q", str(root / "origin"), f"{sha}:refs/heads/ci/p{n}")
     prs[n] = dict(tip=tip, sha=sha)
 git("switch", "-q", "main")
