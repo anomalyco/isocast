@@ -102,6 +102,10 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   camera and microphone, with a countdown, your handle and Twitch chat.
 - **Cover:** one button, or a key you set, hides everything from viewers
   and mutes your microphones, and the same one puts it back.
+- **Hide apps from a screen:** pick the apps viewers shouldn't see. You still
+  see them; the stream and recordings don't.
+- **Zoom to the mouse:** one press enlarges the screen around your pointer and
+  follows it; the next puts it back. The screen's own file stays whole.
 - **Cues and past shows:** scenes that switch by themselves at a time or when
   a countdown ends, and a log of every show with chapters to copy.
 - **Leave out of Twitch VOD:** play music live and keep it out of the

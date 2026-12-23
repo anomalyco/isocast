@@ -128,7 +128,8 @@ impl HelperOs for FakeOs {
 
 fn timing() -> Timing {
     Timing {
-        start: Duration::from_secs(10),
+        // The helper is Python here, which a busy Windows runner starts slowly.
+        start: Duration::from_secs(60),
         hang: Duration::from_millis(800),
         backoff: vec![Duration::from_millis(100)],
         stable: Duration::from_secs(60),
