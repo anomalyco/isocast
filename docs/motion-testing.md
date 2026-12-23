@@ -1,16 +1,56 @@
 # Motion testing
 
-Does the app's window keep up with its display? One check answers that, on a
-Mac with a desktop session, before every release:
+Three checks of the desktop app that need no person watching:
 
-```sh
-scripts/motion.sh --live --bin target/release
-```
+| Question | Where | When |
+|---|---|---|
+| Does everything fit, and can it be reached? Does what is dragged end where the pointer let go? | `crates/isocast-rune/src/checks/` | in `cargo test`, so in every gate |
+| Does a drag end there in a real window, with a real engine? | `scripts/motion.sh --drag` | by hand, after changing how something is dragged |
+| Does the window keep up with its display? | `scripts/motion.sh --live` | before every release |
 
-Nothing checks yet that what you drag follows the pointer. The headless and
-real-window harness that did (GitHub #24), and the layout audit of every
-screen (#107), drove the old Slint app through flags only it had, and went
-with it. Their last version is in git history before that removal.
+## Layout and dragging (in every gate)
+
+`cargo test -p isocast-rune checks::` runs the app's own window without a screen: Rune's
+`Runtime`, the real view and fonts, a clock that only the test moves, and a stand-in engine
+(`desk.rs`) that takes edits as the real one does. It reads the element tree (each element's box,
+the part of it that shows, whether its words were cut), never pictures.
+
+**Layout** (`checks/layout.rs`): each state is opened once, and its window resized to 960×620,
+1280×800, 1920×1080, 3440×640 and 980×2000 with everything still open. The states: nothing set up,
+no scenes, no engine, a normal setup, live and recording, Studio Mode, a vertical canvas, forty
+scenes, sources and channels with long names, every page of Settings, Properties of nine kinds of
+source, the other sheets, a menu and Search. At each size, with every list at its top and at its
+end (`checks/look.rs`):
+
+- no text or control has zero size, and text that doesn't fit is shortened on purpose, not cut off;
+- none sticks out of the panel, sheet, button or list around it, or out of the window;
+- no two overlap, other than layers meant to lie over others (`LAYERS`);
+- every control shows, a press in its middle reaches it, and a list scrolls to its last one.
+
+Back at 1280×800 everything has to be where it is in a window opened at that size.
+
+**Dragging** (`checks/drag.rs`): the panel dividers (also in the smallest window), the volume and
+balance sliders, an item in the picture and its handles (also in Studio Mode), and rows of scenes
+and sources. Pressing moves nothing, the thing stays with the pointer all the way and ends where it
+let go, and nothing moves after that. Let go outside the window, it stays where it last was. Escape
+puts it back. Resizing the window during a drag leaves nothing held.
+
+A failure is a sentence with the state, the size and the element:
+
+    Studio Mode, 960×620: “26%” (canvas:zoom) and “View” (canvas:view) overlap by 12×14 points
+    split-0-1 in a normal setup, 1280×800: 1.6 points from the pointer, 2.6 points into the drag
+
+A new sheet or page of its own goes in the list in `layout.rs`; Settings pages are found by themselves.
+
+## Dragging in a real window
+
+`scripts/motion.sh --drag` (scripts/motion/drag.py) takes about 20 seconds on a Mac with a desktop
+session. It drags two dividers, a fader (twice, once until Escape), an item in the picture and a
+scene in the app's own window, against a scratch engine, and compares where each ended with Rune's
+`--trace` and the engine's setup. It covers what the stand-in can't: the window's own input path and
+the real engine's answers. It measures no times, so a busy machine is fine. Input is replayed inside
+the app, so neither check covers macOS handing the mouse to the window, nor a person resizing a real
+one.
 
 ## Live window (before every release)
 
