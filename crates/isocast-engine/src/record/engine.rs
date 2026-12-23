@@ -6729,7 +6729,13 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                         shared.stop_at(now.max(shared.epoch));
                     }
                 }
-                note_pointer(pointer_log.poll(now, control.zooms(), &mut takes, &clock));
+                note_pointer(pointer_log.poll(
+                    now,
+                    control.zooms(),
+                    control.cover(),
+                    &mut takes,
+                    &clock,
+                ));
                 let current = takes.last().expect("a take");
                 let activity = (
                     takes.len(),
@@ -7219,7 +7225,13 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
             shared.stop_at(platform.now().max(shared.epoch));
         }
         // Up to its last frame.
-        note_pointer(pointer_log.write(shared.end(), control.zooms(), &mut takes, &clock));
+        note_pointer(pointer_log.write(
+            shared.end(),
+            control.zooms(),
+            control.cover(),
+            &mut takes,
+            &clock,
+        ));
         // No take begins from here on: a split asked for is refused at once.
         clock.recovery.stop_at(shared.end());
         control.finish_recording();

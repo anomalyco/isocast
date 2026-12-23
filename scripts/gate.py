@@ -58,8 +58,9 @@ TEST_THREADS = "4"
 # encoders under real pressure (hw-batch runs it). Any other skip is a failure.
 MAY_SKIP = re.compile(r"(win|linux)_.*|oracle_governor")
 
-# What changes the gate itself: merge-pr.sh wants --allow-workflow-changes for these.
-DEFINITION = (".github", "scripts/gate.py", "scripts/gate.sh", "scripts/gate-hosts.json", "scripts/remote-build.sh")
+# What tests, merges and publishes: merge-pr.sh wants --allow-workflow-changes for these.
+DEFINITION = (".github", "scripts/gate.py", "scripts/gate.sh", "scripts/gate-hosts.json", "scripts/remote-build.sh",
+              "scripts/merge-pr.sh", "scripts/pr_flow.py", "scripts/publish-snapshot.sh")
 
 
 class Part:

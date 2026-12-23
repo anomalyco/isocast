@@ -194,6 +194,11 @@ How it moves (`crates/isocast-engine/src/zoom.rs`):
   the canvas don't change.
 - An item that fills its box, such as a screen on a tall canvas, can look
   anywhere on the screen once zoomed, not only at the part it shows at rest.
+- Something laid over part of a screen, or a mask on a scene, stays put while
+  the screen under it is zoomed, so what it covered can move out from under
+  it: to keep something out of sight, use
+  [Hide apps](streaming.md#hide-apps-from-a-screen), a crop or a mask on the
+  source itself.
 
 What happens when things change while it is zoomed:
 
@@ -213,7 +218,13 @@ A take keeps enough to change the zoom afterwards: its manifest has
 path as fractions of the screen. That file is only added to, a line every
 half second, so a crash loses no more than that. The path is kept from the
 take's start for a source with `mouse_zoom` set, and otherwise from its
-first zoom.
+first zoom in that take, or not at all.
+
+Where the mouse went and what it clicked while Cover was on is left out:
+viewers saw none of it, and the zoom starts again at the pointer when Cover
+ends. Over a [hidden app](streaming.md#hide-apps-from-a-screen) the path goes
+on. It names no app, and the zoom follows the pointer there in the recorded
+picture too.
 
 Windows (a `window` source) can't zoom to the mouse, because a window moves
 under the pointer. Engines on Windows and Linux refuse, saying so; a Linux

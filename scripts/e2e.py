@@ -3520,9 +3520,13 @@ def scenario_mouse_zoom(e, cfg, evidence):
     points = paths["screen"]
     require(points == sorted(points, key=lambda p: p[0]), "the pointer's path isn't in order")
     require(any(x is None for _, x, _ in points), "the path doesn't say the pointer left for another display")
-    # Every press the pointer made here, and none it made on another display.
+    # Every press the pointer made here, and none it made on another display
+    # or under Cover.
     pressed = {s: [c[0] for line in lines if line["source"] == s for c in line.get("clicks", [])] for s in paths}
     require(not pressed["screen"], "presses were kept for a source that doesn't show them")
+    hid, back = (manifest["covers"][0][k] for k in ("start_seconds", "end_seconds"))
+    kept = [t for s in paths for t in [p[0] for p in paths[s]] + pressed[s] if hid + 1e-5 < t < back - 1e-5]
+    require(not kept, f"the pointer's path goes on under Cover: {kept[:5]}")
     spans = {s: [z for z in manifest["zooms"] if z["source"] == s] for s in ("screen", "masked")}
     require([len(spans[s]) for s in ("screen", "masked")] == [3, 1], f"zoom times: {manifest['zooms']}")
     # Uncovered, it starts again at the pointer as of the first picture there
@@ -3552,13 +3556,16 @@ def scenario_mouse_zoom(e, cfg, evidence):
     ahead += 6 * round((15.9 - pressed["masked"][-1] - ahead) / 6)
     made = [n / 10 - ahead for n in range(10, 160) if scripted(n / 10)[0] is not None]
     made = [t for t in made if t > 0.05]
-    missed = [round(t, 2) for t in made if not any(abs(t - p) < 1e-3 for p in pressed["masked"])]
+    missed = [round(t, 2) for t in made if not hid - .002 < t < back + .002
+              and not any(abs(t - p) < 1e-3 for p in pressed["masked"])]
     extra = [t for t in pressed["masked"] if not any(abs(t - m) < 1e-3 for m in made) and t > 0.05]
     # A slow machine can miss one between two readings.
     require(not extra and len(missed) <= (len(made) / 2 if hosted else 0), f"presses missed {missed}, made up {extra}")
-    evidence["presses"] = len(made) - len(missed)
+    evidence["presses"] = len(pressed["masked"])
     evidence["began_at"] = round(ahead % 6, 2)  # in the script; 5.75 is meant
-    late = max(max(abs(a - b) for a, b in zip((x, y), scripted(t + ahead))) for t, x, y in points[1:] if x is not None)
+    # Uncovered, it is where it was last read: a moment ago.
+    late = max(max(abs(a - b) for a, b in zip((x, y), scripted(t + ahead))) for t, x, y in points[1:]
+               if x is not None and abs(t - back) > 1e-5)
     require(late < 1e-3, f"the path is {late:.4f} of the screen from where the pointer was at its times")
     # The mouse itself, every 2 ms: what the picture should have followed,
     # from when anybody first asked where it was.

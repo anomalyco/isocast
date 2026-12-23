@@ -305,7 +305,8 @@ pub struct PointerPath {
     pub source: String,
     /// `[seconds, x, y]` on the session timeline, each holding until the
     /// next: a place on the screen as fractions of its width and height
-    /// from the top left, or nulls while the pointer is on another display.
+    /// from the top left, or nulls while the pointer is on another display
+    /// or the program is covered.
     pub points: Vec<(f64, Option<f64>, Option<f64>)>,
     /// `[seconds, x, y]` of each click, if the source draws them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

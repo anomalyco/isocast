@@ -1524,7 +1524,7 @@ A video source's own ISO file encoding, over `recording.iso.encoder`.
 
 ## MouseZoom
 
-How a screen source zooms to the mouse (`mouse_zoom`). Setting it, even to `{}`, also keeps the pointer's path with every take from its start; without it, from the first zoom.
+How a screen source zooms to the mouse (`mouse_zoom`). Setting it, even to `{}`, also keeps the pointer's path with every take from its start; without it, from a take's first zoom.
 
 | Field | Type | Description |
 |---|---|---|

@@ -20,7 +20,7 @@ pub const ZOOM_AMOUNT: std::ops::RangeInclusive<f64> = 1.1..=10.0;
 
 /// How a screen source zooms to the mouse (`mouse_zoom`). Setting it, even
 /// to `{}`, also keeps the pointer's path with every take from its start;
-/// without it, from the first zoom.
+/// without it, from a take's first zoom.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MouseZoom {

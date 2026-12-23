@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run all isolated merge-train scenarios, or pass one scenario name."""
 
-import atexit, json, os, shutil, signal, subprocess, sys, tempfile, time
+import atexit, json, os, re, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 cases = ("resume", "single", "guards", "ff", "stale", "bisect", "two", "orphan")
@@ -310,20 +310,28 @@ elif mode == "evidence":
     assert gates() == before + 2 and git("rev-parse", "main") == main and not closed(10), out
     print("PASS: wrong tree, changed files, partial runs, red parts and another tree's evidence all land nothing")
 elif mode == "definition":
-    git("switch", "-q", "agent/p10")
-    write("scripts/gate-hosts.json", '{"build": ["mine"], "quiet": ["mine"]}')
-    tip = commit("test it somewhere else")
-    tree = git("rev-parse", "HEAD^{tree}")
-    sha = git("commit-tree", tree, "-p", base, "-m", f"Isocast-Source: {tip}\nIsocast-Main: {main}\nIsocast-Tree: {tree}")
-    git("push", "-qf", str(root / "origin"), f"{sha}:refs/heads/ci/p10")
-    prs["10"] = dict(tip=tip, sha=sha)
-    (root / "prs.json").write_text(json.dumps(prs))
-    git("switch", "-q", "main")
-    out = go(["10"], "refused", 1)
-    assert "changes what tests it (scripts/gate-hosts.json)" in out and gates() == 0, out
+    first = git("rev-parse", "agent/p10")
+    own_list = re.sub(r"(?s)\nDEFINITION = \(.*?\)\n", '\nDEFINITION = ("nothing",)\n', (scripts / "gate.py").read_text())
+    assert own_list != (scripts / "gate.py").read_text()
+    changes = {file: (scripts / file).read_text() + "# changed\n" for file in ("publish-snapshot.sh", "pr_flow.py", "merge-pr.sh")}
+    # One that leaves itself out of the list, and last one that lands once allowed.
+    changes |= {"gate.py": own_list, "gate-hosts.json": '{"build": ["mine"], "quiet": ["mine"]}'}
+    for file, text in changes.items():
+        git("switch", "-q", "agent/p10")
+        git("reset", "-q", "--hard", first)
+        (scripts / file).write_text(text)
+        tip = commit("change " + file)
+        tree = git("rev-parse", "HEAD^{tree}")
+        sha = git("commit-tree", tree, "-p", base, "-m", f"Isocast-Source: {tip}\nIsocast-Main: {main}\nIsocast-Tree: {tree}")
+        git("push", "-qf", str(root / "origin"), f"{sha}:refs/heads/ci/p10")
+        prs["10"] = dict(tip=tip, sha=sha)
+        (root / "prs.json").write_text(json.dumps(prs))
+        git("switch", "-q", "main")
+        out = go(["10"], "refused-" + file, 1)
+        assert f"changes what tests or lands it (scripts/{file})" in out and gates() == 0, out
     go(["10", "--allow-workflow-changes"], "allowed", 0)
     assert closed(10) and gates() == 1
-    print("PASS: a PR that changes its own gate needs --allow-workflow-changes")
+    print("PASS: a PR that changes what tests, merges or publishes it needs --allow-workflow-changes")
 elif mode == "hosted":
     before = git("show-ref", cwd=root / "origin")
     for args, why in ((["--lane", "full"], "is reserved"), (["--lane", "windows"], "is reserved"),
@@ -367,11 +375,17 @@ elif mode == "main":
 elif mode == "guards":
     assert "needs mac hardware" in go(["--dry-run", "1", "2"], "nohardware", 1)
     assert "must change docs/ only" in go(["--dry-run", "1", "2", "--notes", "agent/p1"], "badnotes", 1)
+    out = go(["6"], "unapproved", 1)  # alone, as in a batch
+    assert "skipped: #6 no QA: approved verdict" in out and gates() == 0 and not closed(6), out
+    (root / "fork").touch()
+    out = go(["10"], "fork", 1)
+    assert "#10 comes from a fork" in out and gates() == 0 and not closed(10), out
+    (root / "fork").unlink()
     write("secret", "AKIA" + "ABCDEFGHIJKLMNOP")
     commit("a secret on main")
     out = go(["10"], "secret", 1)
     assert "refused, a file matches" in out and gates() == 0 and not closed(10), out
-    print("PASS: missing hardware, non-docs notes and a secret all leave main unchanged, before any host is used")
+    print("PASS: missing hardware, non-docs notes, no approval, a fork and a secret all leave main unchanged, before any host is used")
 elif mode == "ff":
     hook = priv / ".git/hooks/post-merge"
     script(

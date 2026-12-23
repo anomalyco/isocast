@@ -17,8 +17,8 @@ hosted checks first with scripts/windows-ci.sh or ci.sh --full. The description
 carries a hidden marker with the lane's session id and branch, which prs.sh
 shows so a coordinator can route review comments back to the implementer.
 
-merge-pr.sh lands pull requests into the local main (main stays local-first),
-alone or as a batch of QA-approved ones; a conflict skips only that PR. It
+merge-pr.sh lands QA-approved pull requests into the local main (main stays
+local-first), alone or as a batch; a conflict skips only that PR. It
 merges them onto main in a scratch worktree (--no-ff, messages built from the
 PRs) and runs the gate on exactly that tree, or reuses the evidence if the
 same tree already passed. A red batch is split in halves and each half is
@@ -458,7 +458,7 @@ QA_FIELDS = {
     'reviews': 'body submittedAt authorAssociation isMinimized state',
 }
 PR_FIELDS = """
-    number title url isDraft body state createdAt baseRefName headRefName headRefOid
+    number title url isDraft body state createdAt baseRefName headRefName headRefOid isCrossRepository
     labels(first: 20) { nodes { name } }
     commits(last: 1) { nodes { commit { oid message committedDate } } }
 """ + '\n'.join(name + '(last: 100) { pageInfo { hasPreviousPage startCursor } nodes { ' + fields + ' } }'
@@ -575,17 +575,15 @@ def cmd_prs(a):
 
 # --------------------------------------------------------------- merge ----
 
-def load(number, batch=False):
-    if batch:
-        pr = query_pr(number, PR_FIELDS)
-        if not pr:
-            raise Refused(f'no such PR: #{number}')
-        pr['labels'] = pr['labels']['nodes']
-        pr['approved'] = qa_verdict(pr) == 'approved'
-    else:
-        pr = gh_json("pr", "view", str(number), "--repo", REPO, "--json",
-                     "number,title,body,url,state,isDraft,baseRefName,headRefName,headRefOid,labels")
+def load(number):
+    pr = query_pr(number, PR_FIELDS)
+    if not pr:
+        raise Refused(f'no such PR: #{number}')
+    pr['labels'] = pr['labels']['nodes']
+    pr['approved'] = qa_verdict(pr) == 'approved'
     n = f"#{number}"
+    if pr["isCrossRepository"]:
+        raise Refused(f"{n} comes from a fork; only this repository's ci/ branches, opened by pr.sh, land here")
     if pr["state"] != "OPEN":
         raise Refused(f"{n} is {pr['state'].lower()}")
     if pr["isDraft"]:
@@ -684,11 +682,12 @@ def merge_all(wt, base, merges):
 def run_gate(train, wt, tree, allow_changes):
     """The gate on the tree checked out in WT: its evidence, or None if it is red.
     No verdict, or evidence that doesn't prove this tree, is Refused."""
-    gate = gate_module(wt)
-    changed = git('diff', '--name-only', 'main', 'HEAD', '--', *gate.DEFINITION, cwd=wt).splitlines()
+    # From this checkout: the candidate's own list could leave out what it changes.
+    changed = git('diff', '--name-only', 'main', 'HEAD', '--', *gate_module().DEFINITION, cwd=wt).splitlines()
     if changed and not allow_changes:
-        raise Refused(f"merge: the candidate changes what tests it ({', '.join(changed[:5])}); review that, "
+        raise Refused(f"merge: the candidate changes what tests or lands it ({', '.join(changed[:5])}); review that, "
                       "then pass --allow-workflow-changes")
+    gate = gate_module(wt)
     train.save(phase='testing', tree=tree)
     log(f"merge: the gate on tree {tree[:12]}")
     code = subprocess.run([os.path.join(wt, 'scripts/gate.sh'), '--here'], cwd=wt, pass_fds=train.lock).returncode
@@ -875,11 +874,9 @@ def land_tested(train, group, wt, base, evidence, hw_evidence):
         raise Refused(f'merge: {numbers} already in main at {base[:12]}; refusing to land again')
     if git('rev-parse', f'{merged}^{{tree}}') != tree:
         raise Refused(f"the merge's tree isn't the tree the gate tested ({tree[:12]})")
-    batch = len(train['numbers']) > 1
     for pr in group:
-        latest = load(pr['number'], batch)
-        if (any(pr[k] != latest[k] for k in ('tip', 'snapshot', 'hw')) or
-                (batch and not latest['approved'])):
+        latest = load(pr['number'])
+        if any(pr[k] != latest[k] for k in ('tip', 'snapshot', 'hw')) or not latest['approved']:
             raise Refused(f"merge: #{pr['number']} changed while being tested; repeat this command")
     if len(group) == 1:
         message = f"{group[0]['title']} (#{group[0]['number']})\n\n{group[0]['what']}\n"
@@ -920,8 +917,8 @@ def admit(train, hw_evidence):
     batch = len(train['numbers']) > 1
     group, prefixes = [], [('main', rev('main'))]
     for n in train['queue'][0]:
-        pr = load(n, batch)
-        if batch and not pr['approved']:
+        pr = load(n)
+        if not pr['approved']:
             skip(train, n, 'no QA: approved verdict')
             continue
         if batch:
@@ -1080,7 +1077,8 @@ def main():
                    help="a docs-only commit (the merger's STATE notes for these PRs), tested in the same candidate "
                         "and merged in the same publish, so main moves once per batch")
     m.add_argument("--allow-workflow-changes", action="store_true",
-                   help="the PRs change what tests them (.github/, the gate) and QA reviewed it")
+                   help="the PRs change what tests, merges or publishes them (.github/, the gate, the merge "
+                        "scripts) and QA reviewed it")
     m.add_argument("--dry-run", action="store_true", help="check and say what would happen; change nothing")
     a = p.parse_args()
     try:
