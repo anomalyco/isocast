@@ -76,6 +76,7 @@ def pr_data(n):
         baseRefName="main",
         headRefName="ci/p" + n,
         headRefOid=sha,
+        isCrossRepository=(root / "fork").exists(),
         labels=[{"name": "needs:" + ("mac" if n in ("2", "5") and (root / "need-hw").exists() else "none")}],
         comments=[c],
         reviews=[],
@@ -103,6 +104,8 @@ def pr_data(n):
 def graphql_pr(n):
     pr = pr_data(n)
     sha = pr["headRefOid"]
+    if not any("isCrossRepository" in s for s in args):
+        del pr["isCrossRepository"]  # GitHub answers only what is asked
     pr["labels"] = {"nodes": pr["labels"]}
     pr["commits"] = {
         "nodes": [

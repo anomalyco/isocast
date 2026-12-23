@@ -590,6 +590,8 @@ impl Motion {
 pub struct SourceZoom {
     /// Nothing moves from here on: MAX while it is on.
     until: AtomicI64,
+    /// Held by a press throughout, so two never both see it off.
+    switching: Mutex<()>,
     state: Mutex<ZoomState>,
 }
 
@@ -620,6 +622,7 @@ impl Default for SourceZoom {
     fn default() -> Self {
         Self {
             until: AtomicI64::new(i64::MIN),
+            switching: Mutex::default(),
             state: Mutex::default(),
         }
     }
@@ -683,14 +686,17 @@ impl SourceZoom {
         }
     }
 
-    /// One at a time ([`Zooms::switch`]).
-    fn switch(&self, mut at: Time, on: bool) -> bool {
-        let (settings, pointer) = {
+    /// See [`Zooms::switch`].
+    fn switch(&self, mut at: Time, on: Option<bool>) -> (bool, bool) {
+        let _switching = self.switching.lock();
+        let (on, settings, pointer) = {
             let state = self.state.lock();
+            let on = on.unwrap_or(!state.is_on());
             if state.is_on() == on {
-                return false;
+                return (on, false);
             }
-            (state.settings.unwrap_or_default(), state.pointer.clone())
+            let settings = state.settings.unwrap_or_default();
+            (on, settings, state.pointer.clone())
         };
         // Where the pointer is as the key goes down, not at the next frame.
         // Reading it can take a while: never while a drawing thread waits.
@@ -707,13 +713,23 @@ impl SourceZoom {
             false => (at + SETTLES).as_nanos(),
         };
         self.until.store(until, Ordering::Release);
-        true
+        (on, true)
     }
 }
 
 impl ZoomState {
     fn is_on(&self) -> bool {
         self.switches.last().is_some_and(|switch| switch.on)
+    }
+
+    /// When it was first zoomed from `from` on: `from` if it already was.
+    fn zoomed_since(&self, from: Time) -> Option<Time> {
+        let next = self.switches.partition_point(|switch| switch.at <= from);
+        if next > 0 && self.switches[next - 1].on {
+            return Some(from);
+        }
+        let on = self.switches[next..].iter().find(|switch| switch.on)?;
+        Some(on.at)
     }
 }
 
@@ -797,11 +813,9 @@ impl Zooms {
     /// Switch source `id`'s zoom at `at` (`None`: the other way). Returns
     /// whether it is on now, and whether that is new.
     pub fn switch(&self, id: &str, at: Time, on: Option<bool>) -> (bool, bool) {
-        // Held throughout, so two presses never both see it off.
-        let mut zooms = self.0.lock();
-        let zoom = zooms.entry(id.to_owned()).or_default();
-        let on = on.unwrap_or_else(|| !zoom.is_on());
-        (on, zoom.switch(at, on))
+        // It asks the desktop where the pointer is: a recording, which looks
+        // here every 10 ms, mustn't wait for that.
+        self.source(id).switch(at, on)
     }
 
     /// The sources zoomed now.
@@ -811,18 +825,21 @@ impl Zooms {
         on.map(|(id, _)| id.clone()).collect()
     }
 
-    /// The pointers a take keeps the path of: those of sources set up to
-    /// zoom, and of any zoomed since the engine started.
-    pub(crate) fn tracked(&self) -> Vec<(String, Arc<Pointer>, bool)> {
+    /// The pointers the take that began at `epoch` keeps the path of, with
+    /// their clicks or not, and since when: from its start those of sources
+    /// set up to zoom, and of others from their first zoom in it.
+    pub(crate) fn tracked(&self, epoch: Time) -> Vec<(String, Arc<Pointer>, bool, Time)> {
         let zooms = self.0.lock();
         zooms
             .iter()
             .filter_map(|(id, zoom)| {
                 let state = zoom.state.lock();
-                let used = state.settings.is_some() || !state.switches.is_empty();
+                let from = match state.settings {
+                    Some(_) => epoch,
+                    None => state.zoomed_since(epoch)?,
+                };
                 let clicks = state.settings.is_some_and(|settings| settings.clicks);
-                let pointer = state.pointer.clone().filter(|_| used)?;
-                Some((id.clone(), pointer, clicks))
+                Some((id.clone(), state.pointer.clone()?, clicks, from))
             })
             .collect()
     }
@@ -1256,12 +1273,63 @@ mod tests {
         source.attach(screen.clone());
         // What a picture asks, and what a recording does all along.
         assert!(!source.live(at(1.0)));
-        assert!(zooms.tracked().is_empty());
+        assert!(zooms.tracked(at(0.0)).is_empty());
         assert!(!screen.wanted.lock().running);
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         zooms.switch("screen", at(2.0), None);
-        assert!(source.live(at(2.0)) && zooms.tracked().len() == 1);
+        assert!(source.live(at(2.0)) && zooms.tracked(at(0.0)).len() == 1);
         assert!(reads.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn a_press_holds_nothing_up_while_it_asks_where_the_pointer_is() {
+        let zooms = Arc::new(Zooms::default());
+        let free = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (looked, seen) = (zooms.clone(), free.clone());
+        zooms.source("screen").attach(Arc::new(Pointer::new(
+            (1920, 1080),
+            Box::new(move |_| {
+                seen.store(looked.0.try_lock().is_some(), Ordering::SeqCst);
+                PointerReading {
+                    sample: pointer(0.0, 0.5, 0.5),
+                    clicked: None,
+                }
+            }),
+            NoClock,
+        )));
+        // Its thread reads on by itself: only the press's own reading counts.
+        zooms
+            .source("screen")
+            .state
+            .lock()
+            .pointer
+            .as_ref()
+            .unwrap()
+            .close();
+        assert_eq!(zooms.switch("screen", at(1.0), None), (true, true));
+        assert!(free.load(Ordering::SeqCst), "a recording would have waited");
+    }
+
+    #[test]
+    fn presses_at_once_take_turns() {
+        let zooms = Zooms::default();
+        let press = || {
+            (0..200)
+                .filter(|_| zooms.switch("screen", at(1.0), None).0)
+                .count()
+        };
+        let on = std::thread::scope(|scope| {
+            let presses = [(); 4].map(|()| scope.spawn(press));
+            presses
+                .map(|p| p.join().unwrap())
+                .into_iter()
+                .sum::<usize>()
+        });
+        assert_eq!(on, 400);
+        let source = zooms.source("screen");
+        let switches = &source.state.lock().switches;
+        assert_eq!(switches.len(), 800);
+        assert!(switches.windows(2).all(|pair| pair[0].on != pair[1].on));
     }
 
     #[test]
@@ -1308,5 +1376,31 @@ mod tests {
         assert_eq!(spans(2.0, at(3.0)), [(0.0, None)]);
         assert_eq!(spans(4.0, at(7.0)), []);
         assert_eq!(zooms.on(), ["screen"]);
+    }
+
+    #[test]
+    fn a_take_keeps_the_path_only_of_what_zooms_in_it() {
+        let zooms = Zooms::default();
+        zooms.source("screen").attach(Arc::new(Pointer::new(
+            (1920, 1080),
+            Box::new(|_| PointerReading {
+                sample: pointer(0.0, 0.5, 0.5),
+                clicked: None,
+            }),
+            NoClock,
+        )));
+        for (seconds, on) in [(1.0, true), (4.0, false), (7.0, true), (8.0, false)] {
+            zooms.switch("screen", at(seconds), Some(on));
+        }
+        let since = |epoch: f64| {
+            let tracked = zooms.tracked(at(epoch));
+            tracked.first().map(|(.., from)| *from)
+        };
+        assert_eq!(since(0.0), Some(at(1.0)));
+        assert_eq!(since(2.0), Some(at(2.0)), "it begins zoomed");
+        assert_eq!(since(5.0), Some(at(7.0)));
+        assert_eq!(since(8.0), None, "the zooms were in takes before it");
+        zooms.source("screen").state.lock().settings = Some(MouseZoom::default());
+        assert_eq!(since(8.0), Some(at(8.0)), "set up to zoom");
     }
 }

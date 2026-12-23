@@ -7,7 +7,7 @@
 //! does of the pictures, and never what came before. It can't fail or hold
 //! up a recording: a file that can't be written is reported once and left.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -18,7 +18,11 @@ use isocast_protocol::manifest::PointerPath;
 use super::Take;
 use super::pause::RecordingClock;
 use crate::Time;
+use crate::cover::Cover;
 use crate::zoom::{Click, PointerSample, Zooms};
+
+/// When the program was covered: from, and until if it is over.
+type Span = (Time, Option<Time>);
 
 /// How much of the path one line holds.
 const EVERY: Duration = Duration::from_millis(500);
@@ -28,6 +32,9 @@ pub(super) struct PointerLog {
     /// What was written of each source's path: up to when, and the last
     /// take that has it.
     written: BTreeMap<String, (Time, Option<Time>)>,
+    /// The takes that keep a source's path: one set up to zoom later on
+    /// doesn't reach back into a take that is over.
+    kept: BTreeSet<(Time, String)>,
     next: Option<Time>,
     /// The current take's file, and that take's start.
     file: Option<(Time, std::fs::File)>,
@@ -41,32 +48,39 @@ impl PointerLog {
         &mut self,
         now: Time,
         zooms: &Zooms,
+        cover: &Cover,
         takes: &mut [Take],
         clock: &RecordingClock,
     ) -> Result<bool> {
         if self.failed {
             return Ok(false);
         }
-        for (_, pointer, clicks) in zooms.tracked() {
-            pointer.want(clicks);
+        if let Some(take) = takes.last() {
+            for (source, pointer, clicks, _) in zooms.tracked(take.epoch) {
+                pointer.want(clicks);
+                self.kept.insert((take.epoch, source));
+            }
         }
         if self.next.is_some_and(|next| now < next) {
             return Ok(false);
         }
         self.next = Some(now + EVERY);
-        self.write(now, zooms, takes, clock)
+        self.write(now, zooms, cover, takes, clock)
     }
 
-    /// Write the paths up to `until`, or as far as they are known.
+    /// Write the paths up to `until`, or as far as they are known. Where the
+    /// pointer went while the program was covered is left out.
     pub fn write(
         &mut self,
         until: Time,
         zooms: &Zooms,
+        cover: &Cover,
         takes: &mut [Take],
         clock: &RecordingClock,
     ) -> Result<bool> {
         let mut began = false;
-        for (source, pointer, clicks) in zooms.tracked() {
+        let oldest = takes.first().map_or(until, |take| take.epoch);
+        for (source, pointer, clicks, _) in zooms.tracked(oldest) {
             let first = Time::from_nanos(i64::MIN);
             let (from, mut has) = self.written.get(&source).copied().unwrap_or((first, None));
             let until = until.min(pointer.known_until());
@@ -83,23 +97,30 @@ impl PointerLog {
                     .end
                     .unwrap_or(Time::MAX)
                     .min(until + Duration::from_nanos(1));
+                let new = has != Some(take.epoch);
+                if end <= from || new && !self.kept.contains(&(take.epoch, source.clone())) {
+                    continue;
+                }
+                let mut tracked = zooms.tracked(take.epoch).into_iter();
+                let Some((.., kept)) = tracked.find(|(id, ..)| *id == source) else {
+                    continue;
+                };
+                let from = if new { kept } else { from.max(kept) };
                 if end <= from {
                     continue;
                 }
-                let new = has != Some(take.epoch);
+                let covered = cover.spans(from, end);
+                let mut clicks = clicks.clone();
+                clicks.retain(|click| !within(&covered, click.at));
                 let cuts = clock.state.read();
                 let start = cuts.map(take.epoch);
                 let seconds = |at| round(cuts.map(at).saturating_since(start).as_secs_f64());
                 let line = path(
                     &source,
-                    if new {
-                        take.epoch
-                    } else {
-                        from.max(take.epoch)
-                    },
+                    from,
                     new,
                     end,
-                    &samples,
+                    &uncovered(&samples, &covered),
                     &clicks,
                     seconds,
                 );
@@ -159,6 +180,31 @@ fn create(manifest: &Path) -> Result<(String, std::fs::File)> {
     }
 }
 
+/// `samples` as if the pointer had been on another display during the
+/// `covered` spans, and back where it was when each ended.
+fn uncovered(samples: &[PointerSample], covered: &[Span]) -> Vec<PointerSample> {
+    let mut out = samples.to_vec();
+    out.retain(|sample| !within(covered, sample.at));
+    for &(start, end) in covered {
+        out.push(PointerSample {
+            at: start,
+            position: None,
+        });
+        if let Some(end) = end
+            && let Some(last) = samples.iter().rev().find(|sample| sample.at <= end)
+        {
+            out.push(PointerSample { at: end, ..*last });
+        }
+    }
+    out.sort_by_key(|sample| sample.at);
+    out
+}
+
+fn within(covered: &[Span], at: Time) -> bool {
+    let mut spans = covered.iter();
+    spans.any(|(start, end)| *start <= at && end.is_none_or(|end| at < end))
+}
+
 /// `source`'s path after `from` and before `end`, `starting` with where the
 /// pointer was at `from`. A pause is one moment: only where the pointer was
 /// at its end counts.
@@ -207,7 +253,31 @@ pub(super) fn round(value: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use chrono::Local;
+    use isocast_protocol::Setup;
+
+    use super::super::TakePlan;
     use super::*;
+    use crate::zoom::{Pointer, PointerClock, PointerReading};
+
+    fn setup() -> Setup {
+        let setup = r#"
+            version = 1
+            name = "t"
+            canvas = { width = 1920, height = 1080, fps = 60 }
+            [recording]
+            folder = "f"
+            program = { encoder = { codec = "h264" } }
+            [[sources]]
+            id = "screen"
+            kind = "display"
+            mouse_zoom = { clicks = true }
+        "#;
+        Setup::from_toml(setup).unwrap()
+    }
 
     #[test]
     fn a_take_starts_where_the_pointer_is_and_a_pause_is_one_moment() {
@@ -254,5 +324,105 @@ mod tests {
         // What follows has no start of its own.
         let line = path("screen", at(20.5), false, at(21.0), &samples, &[], seconds);
         assert!(line.points.is_empty());
+    }
+
+    /// For a mouse whose readings the test moves on.
+    struct Mouse;
+
+    impl PointerClock for Mouse {
+        fn begin(&self) {}
+
+        fn wait(&self, _: Duration) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_take_keeps_only_its_own_zooms_and_nothing_while_covered() {
+        let at = |ms: i64| Time::from_nanos(ms * 1_000_000);
+        let now = Arc::new(AtomicI64::new(0));
+        let read = now.clone();
+        let pointer = Arc::new(Pointer::new(
+            (1920, 1080),
+            Box::new(move |_| {
+                let ms = read.load(Ordering::SeqCst);
+                PointerReading {
+                    sample: PointerSample {
+                        at: at(ms),
+                        position: Some([ms as f64 / 1e4, 0.5]),
+                    },
+                    clicked: Some(at(ms)),
+                }
+            }),
+            Mouse,
+        ));
+        let (zooms, cover) = (Zooms::default(), Cover::default());
+        zooms.source("screen").attach(pointer.clone());
+        let folder = std::env::temp_dir().join(format!("isocast-pointer-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let take = |n: usize, ms| {
+            let manifest_path = folder.join(format!("{n}.session.json"));
+            let plans = Vec::new();
+            Take::begin(
+                TakePlan {
+                    plans,
+                    manifest_path,
+                },
+                at(ms),
+                Local::now(),
+            )
+        };
+        let clock = RecordingClock::new(at(0), std::iter::once(60));
+        let mut log = PointerLog::default();
+        let mut takes = vec![take(1, 0)];
+        // Every 100 ms: what happens then, and a reading before the next.
+        for ms in (0..=6000).step_by(100) {
+            now.store(ms, Ordering::SeqCst);
+            match ms {
+                1000 | 2500 => _ = zooms.switch("screen", at(ms), None),
+                1500 => _ = cover.on(at(ms), false),
+                2000 => _ = cover.off(at(ms)),
+                3000 | 5000 => {
+                    takes.last_mut().unwrap().end = Some(at(ms));
+                    takes.push(take(takes.len() + 1, ms));
+                    // Set up to zoom from here on, clicks too.
+                    if ms == 5000 {
+                        zooms.follow(&setup());
+                    }
+                }
+                _ => {}
+            }
+            log.poll(at(ms), &zooms, &cover, &mut takes, &clock)
+                .unwrap();
+            let wanted = (1000..=3000).contains(&ms) || ms >= 5000;
+            let given_up = std::time::Instant::now() + Duration::from_secs(5);
+            while wanted && pointer.known_until() < at(ms) {
+                assert!(std::time::Instant::now() < given_up, "never read at {ms}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        log.write(at(6000), &zooms, &cover, &mut takes, &clock)
+            .unwrap();
+        let lines = |take: &Take| {
+            let file = take.pointer.as_ref().map(|name| folder.join(name));
+            let text = file.map_or(String::new(), |file| std::fs::read_to_string(file).unwrap());
+            let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
+            lines.collect::<Vec<PointerPath>>()
+        };
+        let points = |take| {
+            let points = lines(take).into_iter().flat_map(|line| line.points);
+            points.map(|(t, x, _)| (t, x)).collect::<Vec<_>>()
+        };
+        let first = points(&takes[0]);
+        assert_eq!(first[0], (1.0, Some(0.1)), "from its first zoom");
+        let covered = first.iter().filter(|(t, _)| (1.5..2.0).contains(t));
+        assert_eq!(covered.collect::<Vec<_>>(), [&(1.5, None)]);
+        assert!(first.contains(&(2.0, Some(0.2))), "{first:?}");
+        assert_eq!(first.last(), Some(&(2.9, Some(0.29))), "to its end");
+        assert_eq!(takes[1].pointer, None, "nothing zoomed in the second");
+        assert_eq!(points(&takes[2]).last(), Some(&(1.0, Some(0.6))));
+        let clicks = lines(&takes[2]).into_iter().flat_map(|line| line.clicks);
+        assert!(clicks.count() > 5);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
