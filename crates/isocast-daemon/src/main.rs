@@ -284,6 +284,16 @@ fn main() -> ExitCode {
         Ok((_lock, listener)) => {
             isocast_diagnostics::ready();
             isocast_diagnostics::diagnostic!("isocastd listening on {}", socket.display());
+            #[cfg(windows)]
+            match isocast_platform_windows::ensure_normal_priority() {
+                Ok(Some(was)) => isocast_diagnostics::diagnostic!(
+                    "isocastd: raised process priority from {was} to normal"
+                ),
+                Ok(None) => {}
+                Err(error) => isocast_diagnostics::diagnostic!(
+                    "warn"; "isocastd: could not raise process priority to normal: {error:#}"
+                ),
+            }
             let daemon = Arc::new(Daemon::default());
             #[cfg(windows)]
             let _workspace_owner = match isolated::register() {

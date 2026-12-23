@@ -7,12 +7,12 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
-    GetCurrentProcess, GetCurrentThread, GetProcessInformation,
-    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-    ProcessPowerThrottling, SetEvent, SetProcessInformation, SetThreadPriority,
-    THREAD_PRIORITY_ABOVE_NORMAL,
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, BELOW_NORMAL_PRIORITY_CLASS,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, GetPriorityClass, GetProcessInformation,
+    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetEvent, SetPriorityClass,
+    SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::{Owned, w};
@@ -147,6 +147,36 @@ pub fn video_thread() -> Result<()> {
         .context("Windows video thread priority")
 }
 
+fn low_priority_class(class: u32) -> Option<&'static str> {
+    if class == IDLE_PRIORITY_CLASS.0 {
+        Some("idle")
+    } else if class == BELOW_NORMAL_PRIORITY_CLASS.0 {
+        Some("below normal")
+    } else {
+        None
+    }
+}
+
+/// Call once when the Windows engine starts. If it inherited Idle or Below
+/// Normal priority (for example from Task Scheduler's default priority 7),
+/// raise it to Normal so `video_thread` stays above ordinary Normal work.
+/// Never raises above Normal and never lowers Normal or higher priorities.
+/// Returns the prior priority name when it changed the class.
+pub fn ensure_normal_priority() -> Result<Option<&'static str>> {
+    let process = unsafe { GetCurrentProcess() };
+    let current = unsafe { GetPriorityClass(process) };
+    if current == 0 {
+        return Err(windows::core::Error::from_thread())
+            .context("read Windows process priority class");
+    }
+    let Some(previous) = low_priority_class(current) else {
+        return Ok(None);
+    };
+    unsafe { SetPriorityClass(process, NORMAL_PRIORITY_CLASS) }
+        .with_context(|| format!("raise Windows process priority from {previous} to normal"))?;
+    Ok(Some(previous))
+}
+
 #[derive(Default)]
 struct PowerState {
     users: usize,
@@ -260,5 +290,27 @@ impl Drop for RecordingPowerGuard {
         {
             eprintln!("Windows recording power cleanup: {error:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, REALTIME_PRIORITY_CLASS,
+    };
+
+    #[test]
+    fn raises_only_idle_and_below_normal() {
+        assert_eq!(low_priority_class(IDLE_PRIORITY_CLASS.0), Some("idle"));
+        assert_eq!(
+            low_priority_class(BELOW_NORMAL_PRIORITY_CLASS.0),
+            Some("below normal")
+        );
+        assert_eq!(low_priority_class(NORMAL_PRIORITY_CLASS.0), None);
+        assert_eq!(low_priority_class(ABOVE_NORMAL_PRIORITY_CLASS.0), None);
+        assert_eq!(low_priority_class(HIGH_PRIORITY_CLASS.0), None);
+        assert_eq!(low_priority_class(REALTIME_PRIORITY_CLASS.0), None);
+        assert_eq!(low_priority_class(0), None);
     }
 }
