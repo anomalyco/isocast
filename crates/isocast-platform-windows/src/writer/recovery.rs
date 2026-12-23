@@ -56,7 +56,7 @@ pub(super) struct Recovery {
     permit: Option<Arc<Permit>>,
     cancel: Arc<AtomicBool>,
     last_error: String,
-    pub priority: Option<isocast_protocol::CanvasId>,
+    pub priority: Option<PressureState>,
     pub intentional_drops: u64,
     #[cfg(debug_assertions)]
     inject: Option<(bool, u32)>,
@@ -137,6 +137,7 @@ impl VideoWriter {
             .context
             .clone()
             .context("no recording recovery context")?;
+        self.clear_pressure();
         self.cancel_handoff();
         self.parts.changed = None;
         self.flush_staged()?;
@@ -284,6 +285,7 @@ impl VideoWriter {
         if let Some(ticket) = self.recovery.attempt.take() {
             context.failed_attempt(ticket, crate::now());
         }
+        self.clear_pressure();
         self.recovery.last_error = format!("{error:#}");
         self.parts.changed = None;
         self.flush_staged()?;
@@ -347,9 +349,6 @@ impl VideoWriter {
                     };
                     if self.decoder_config.as_deref() != Some(description.as_slice()) {
                         self.parts.changed = Some(description);
-                    }
-                    if let Some(canvas) = self.recovery.priority {
-                        encoder.prioritize_video(canvas);
                     }
                     #[cfg(debug_assertions)]
                     {
@@ -480,6 +479,7 @@ impl VideoWriter {
     }
 
     pub(super) fn retire_without_reopen(&mut self) {
+        self.clear_pressure();
         self.recovery.cancel.store(true, Ordering::Release);
         self.recovery.opening.take(); // disconnect; a late result owns no mux
         if self.encoder.is_some() {

@@ -4,7 +4,7 @@ pub(crate) mod probe;
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -30,6 +30,12 @@ use crate::native::{Apartment, Event};
 use crate::{EncodeStats, Frame, GraphicsDevice, PixelFormat, VideoEncoding};
 
 const IN_FLIGHT: usize = 8;
+
+/// Unfinished pictures inside the MFT (excluding output already ready for
+/// `ProcessOutput`, which is waiting on the caller rather than the encoder).
+pub(crate) fn in_flight_count(pending: usize, have_output: u32) -> usize {
+    pending.saturating_sub(usize::try_from(have_output).unwrap_or(usize::MAX))
+}
 const FINISH_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +59,7 @@ pub struct MfEncoder {
     ready: VecDeque<EncodedVideo>,
     dropped: u64,
     native_dropped: Arc<AtomicU64>,
+    in_flight: Arc<AtomicUsize>,
 }
 
 impl MfEncoder {
@@ -212,6 +219,7 @@ impl MfEncoder {
             ready: VecDeque::new(),
             dropped: 0,
             native_dropped: Arc::new(AtomicU64::new(0)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -221,12 +229,17 @@ impl MfEncoder {
     ) -> Result<T> {
         let (tx, rx) = mpsc::sync_channel(1);
         let losses = self.native_dropped.clone();
+        let in_flight = self.in_flight.clone();
         self.jobs
             .as_ref()
             .context("MF encoder is closed")?
             .send(Box::new(move |session| {
                 let result = f(session);
                 losses.store(session.counts.dropped, Ordering::Release);
+                in_flight.store(
+                    in_flight_count(session.pending.len(), session.have_output),
+                    Ordering::Release,
+                );
                 let _ = tx.send(result);
             }))
             .map_err(|_| anyhow!("MF encoder worker stopped"))?;
@@ -257,6 +270,45 @@ impl MfEncoder {
         stats.dropped += self.dropped;
         stats.ready_packets = self.ready.len();
         Ok(stats)
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn encode_live(
+        &mut self,
+        frame: &Frame,
+        pts: Time,
+        keyframe: bool,
+        on_busy: impl FnOnce(),
+    ) -> Result<bool> {
+        if self.try_encode(frame, pts, keyframe)? {
+            return Ok(true);
+        }
+        on_busy();
+        if self.ready.len() < IN_FLIGHT {
+            let timeout = if self.low_latency {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(400)
+            };
+            if let Some(packet) = self.media_call(move |session| {
+                let packet = session.receive(timeout)?;
+                // Consuming output can make the MFT request another input,
+                // but BeginGetEvent delivers that credit on a work-queue hop.
+                // Do not count this brief delivery lag as a dropped frame.
+                session.wait_input_credit(Duration::from_millis(2))?;
+                Ok(packet)
+            })? {
+                self.ready.push_back(packet);
+            }
+            if self.try_encode(frame, pts, keyframe)? {
+                return Ok(true);
+            }
+        }
+        self.dropped += 1;
+        Ok(false)
     }
     /// Finish encoding and return the remaining packets. On native failure,
     /// completed packets remain available through `receive`, followed by the
@@ -299,30 +351,7 @@ impl MfEncoder {
 impl VideoEncoder for MfEncoder {
     type Frame = Frame;
     fn encode(&mut self, frame: &Frame, pts: Time, keyframe: bool) -> Result<()> {
-        if self.try_encode(frame, pts, keyframe)? {
-            return Ok(());
-        }
-        if self.ready.len() < IN_FLIGHT {
-            let timeout = if self.low_latency {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(400)
-            };
-            if let Some(packet) = self.media_call(move |session| {
-                let packet = session.receive(timeout)?;
-                // Consuming output can make the MFT request another input,
-                // but BeginGetEvent delivers that credit on a work-queue hop.
-                // Do not count this brief delivery lag as a dropped frame.
-                session.wait_input_credit(Duration::from_millis(2))?;
-                Ok(packet)
-            })? {
-                self.ready.push_back(packet);
-            }
-            if self.try_encode(frame, pts, keyframe)? {
-                return Ok(());
-            }
-        }
-        self.dropped += 1;
+        self.encode_live(frame, pts, keyframe, || {})?;
         Ok(())
     }
     fn receive(&mut self) -> Result<Option<EncodedVideo>> {

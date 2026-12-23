@@ -1461,6 +1461,46 @@ impl NvencEncoder {
         }
     }
 
+    pub(crate) fn in_flight(&self) -> usize {
+        self.session.state.lock().pending.len()
+    }
+
+    pub(crate) fn encode_live(
+        &mut self,
+        frame: &Frame,
+        pts: Time,
+        keyframe: bool,
+        on_busy: impl FnOnce(),
+    ) -> Result<bool> {
+        if self.try_encode(frame, pts, keyframe)? {
+            return Ok(true);
+        }
+        on_busy();
+        if !self.low_latency {
+            let deadline = Instant::now() + STALL_WAIT;
+            let mut state = self.session.state.lock();
+            while state.pending.len() == IN_FLIGHT
+                && state.pending.len() + state.ready.len() < READY_PACKETS
+            {
+                state.healthy()?;
+                if self
+                    .session
+                    .changed
+                    .wait_until(&mut state, deadline)
+                    .timed_out()
+                {
+                    break;
+                }
+            }
+            drop(state);
+            if self.try_encode(frame, pts, keyframe)? {
+                return Ok(true);
+            }
+        }
+        self.session.state.lock().stats.dropped += 1;
+        Ok(false)
+    }
+
     /// Submission through validated output, unlock and unmap, for the most
     /// recently received packet. Unlike last_receive_latency, excludes time
     /// spent waiting for the caller to receive an already-completed packet.
@@ -1714,31 +1754,7 @@ impl VideoEncoder for NvencEncoder {
     type Frame = Frame;
 
     fn encode(&mut self, frame: &Frame, pts: Time, keyframe: bool) -> Result<()> {
-        if self.try_encode(frame, pts, keyframe)? {
-            return Ok(());
-        }
-        if !self.low_latency {
-            let deadline = Instant::now() + STALL_WAIT;
-            let mut state = self.session.state.lock();
-            while state.pending.len() == IN_FLIGHT
-                && state.pending.len() + state.ready.len() < READY_PACKETS
-            {
-                state.healthy()?;
-                if self
-                    .session
-                    .changed
-                    .wait_until(&mut state, deadline)
-                    .timed_out()
-                {
-                    break;
-                }
-            }
-            drop(state);
-            if self.try_encode(frame, pts, keyframe)? {
-                return Ok(());
-            }
-        }
-        self.session.state.lock().stats.dropped += 1;
+        self.encode_live(frame, pts, keyframe, || {})?;
         Ok(())
     }
 
