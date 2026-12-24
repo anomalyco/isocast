@@ -32,6 +32,23 @@ pub(crate) struct AudioTrack {
     pub input_frames: u64,
     pending: Vec<i16>,
     output_frames: u64,
+    concealed_samples: u64,
+    warned_non_finite: bool,
+}
+
+impl Drop for AudioTrack {
+    fn drop(&mut self) {
+        if self.concealed_samples > 0 {
+            isocast_diagnostics::output::deferred(
+                "warn",
+                module_path!(),
+                format!(
+                    "recording audio replaced {} non-finite PCM samples with silence",
+                    self.concealed_samples
+                ),
+            );
+        }
+    }
 }
 
 /// An AAC-LC encoder at 48 kHz with 1024-sample hops and raw access units
@@ -80,17 +97,23 @@ pub struct StreamEncoder {
     pending: Vec<i16>,
 }
 
-/// AAC-LC bitrates the stream settings may ask for, in kb/s.
-const STREAM_KBPS: std::ops::RangeInclusive<u32> = 32..=320;
+/// AAC-LC bitrates the stream settings may ask for, in kb/s (ISO/IEC 14496-3
+/// caps 48 kHz mono at 6144 bits/frame = 288 kb/s).
+const MIN_STREAM_KBPS: u32 = 32;
+const MAX_MONO_STREAM_KBPS: u32 = 288;
+const MAX_STEREO_STREAM_KBPS: u32 = 320;
 
 impl StreamEncoder {
     pub fn new(spec: &isocast_engine::LiveAudioSpec) -> Result<Self> {
-        if !STREAM_KBPS.contains(&spec.bitrate_kbps) {
+        let max_kbps = if spec.channels == 1 {
+            MAX_MONO_STREAM_KBPS
+        } else {
+            MAX_STEREO_STREAM_KBPS
+        };
+        if !(MIN_STREAM_KBPS..=max_kbps).contains(&spec.bitrate_kbps) {
             bail!(
-                "stream.audio_bitrate_kbps: {} is outside AAC-LC's {}-{} kb/s",
+                "stream.audio_bitrate_kbps: {} is outside AAC-LC's {MIN_STREAM_KBPS}-{max_kbps} kb/s",
                 spec.bitrate_kbps,
-                STREAM_KBPS.start(),
-                STREAM_KBPS.end()
             );
         }
         let encoder = native(spec.channels, spec.bitrate_kbps * 1000)?;
@@ -145,6 +168,8 @@ impl AudioTrack {
             input_frames: 0,
             pending: Vec::with_capacity(BLOCK as usize * channels as usize),
             output_frames: 0,
+            concealed_samples: 0,
+            warned_non_finite: false,
         })
     }
 
@@ -167,9 +192,6 @@ impl AudioTrack {
                 "audio.samples: at most {MAX_BATCH} frames per append; split larger chunks upstream"
             );
         }
-        if samples.iter().any(|sample| !sample.is_finite()) {
-            bail!("audio.samples: NaN and infinity are not valid PCM");
-        }
         if at < self.input_frames {
             bail!("audio.pts: overlaps accepted audio; clip upstream");
         }
@@ -177,19 +199,44 @@ impl AudioTrack {
             .context("audio.samples: endpoint overflow")
     }
 
-    /// The caller validates the whole batch before consuming any of it. Only
-    /// a partial AAC hop is retained; completed packets must be muxed at once.
+    /// The caller validates the whole batch before consuming any of it.
+    /// Non-finite (NaN/Inf) samples from unstable filters are concealed as
+    /// silence and counted rather than aborting the recording. Only a partial
+    /// AAC hop is retained; completed packets must be muxed at once.
     pub fn push(&mut self, samples: &[f32]) -> Result<Vec<Packet>> {
         let channels = usize::from(self.config.channels);
         let hop = BLOCK as usize * channels;
-        let mut packets = Vec::new();
-        for chunk in samples.chunks(channels) {
-            self.pending.extend(chunk.iter().copied().map(pcm));
-            self.input_frames += 1;
+        let mut packets = Vec::with_capacity((self.pending.len() + samples.len()) / hop);
+        let mut rest = samples;
+        let mut concealed = 0u64;
+        while !rest.is_empty() {
+            let take = (hop - self.pending.len()).min(rest.len());
+            for &sample in &rest[..take] {
+                if !sample.is_finite() {
+                    concealed += 1;
+                    self.pending.push(0);
+                } else {
+                    self.pending.push(pcm(sample));
+                }
+            }
+            self.input_frames += (take / channels) as u64;
+            rest = &rest[take..];
             if self.pending.len() == hop {
                 let packet = self.encoder.0.encode_i16_interleaved(&self.pending)?;
                 self.pending.clear();
                 packets.push(self.packet(packet, BLOCK as u32)?);
+            }
+        }
+        if concealed > 0 {
+            self.concealed_samples = self.concealed_samples.saturating_add(concealed);
+            if !self.warned_non_finite {
+                self.warned_non_finite = true;
+                isocast_diagnostics::output::deferred(
+                    "warn",
+                    module_path!(),
+                    "recording audio contained non-finite (NaN/Inf) PCM; replacing with silence"
+                        .into(),
+                );
             }
         }
         Ok(packets)
@@ -199,7 +246,22 @@ impl AudioTrack {
         if frames > MAX_BATCH {
             bail!("audio.silence: batch exceeds {MAX_BATCH} frames");
         }
-        self.push(&vec![0.0; frames * usize::from(self.config.channels)])
+        let channels = usize::from(self.config.channels);
+        let hop = BLOCK as usize * channels;
+        let mut remaining = frames * channels;
+        let mut packets = Vec::with_capacity((self.pending.len() + remaining) / hop);
+        while remaining > 0 {
+            let take = (hop - self.pending.len()).min(remaining);
+            self.pending.resize(self.pending.len() + take, 0);
+            self.input_frames += (take / channels) as u64;
+            remaining -= take;
+            if self.pending.len() == hop {
+                let packet = self.encoder.0.encode_i16_interleaved(&self.pending)?;
+                self.pending.clear();
+                packets.push(self.packet(packet, BLOCK as u32)?);
+            }
+        }
+        Ok(packets)
     }
 
     pub fn finish(&mut self) -> Result<Vec<Packet>> {
@@ -314,6 +376,7 @@ mod tests {
             error.to_string().contains("stream.audio_bitrate_kbps"),
             "{error}"
         );
+        assert!(StreamEncoder::new(&spec(1, 320)).is_err());
         assert!(StreamEncoder::new(&spec(6, 160)).is_err());
         let mut encoder = StreamEncoder::new(&spec(2, 128)).unwrap();
         assert!(encoder.encode(&[0.0]).is_err());
@@ -325,10 +388,21 @@ mod tests {
 
     #[test]
     fn rejects_invalid_batch_before_consuming_pcm() {
-        let track = AudioTrack::new(2).unwrap();
+        let mut track = AudioTrack::new(2).unwrap();
         assert!(track.validate(&[0.0], 0).is_err());
-        assert!(track.validate(&[f32::NAN, 0.0], 0).is_err());
         assert!(track.validate(&vec![0.0; (MAX_BATCH + 1) * 2], 0).is_err());
         assert_eq!(track.input_frames, 0);
+
+        let mut bad = vec![0.0f32; BLOCK as usize * 2];
+        bad[0] = f32::NAN;
+        bad[5] = f32::INFINITY;
+        bad[6] = f32::NEG_INFINITY;
+        assert_eq!(track.validate(&bad, 0).unwrap(), BLOCK);
+        let concealed = track.push(&bad).unwrap();
+        assert_eq!(track.concealed_samples, 3);
+        let mut silent_track = AudioTrack::new(2).unwrap();
+        let silent = silent_track.silence(BLOCK as usize).unwrap();
+        assert_eq!(concealed.len(), 1);
+        assert_eq!(concealed[0].data, silent[0].data);
     }
 }

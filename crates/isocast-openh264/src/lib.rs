@@ -14,10 +14,12 @@
 
 mod loaded_elf;
 use std::fmt;
-use std::fs::File;
-use std::io::Read;
-use std::os::fd::AsRawFd;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
 
@@ -29,6 +31,9 @@ pub const VERSION: &str = "2.6.0";
 /// Overrides where the library is looked for (a path to the `.so`).
 pub const ENV: &str = "ISOCAST_OPENH264";
 const SONAME: &str = "libopenh264.so.8";
+/// Cisco's OpenH264 2.6.0 shared object is ~1.1 MiB; bound reads so a bogus or
+/// huge file at the install path cannot exhaust memory.
+const MAX_LIBRARY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One of Cisco's builds: its file, where Cisco serves it (bzip2), and the
 /// SHA-256 of the download and of the library inside.
@@ -92,7 +97,7 @@ fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
     Override(PathBuf),
     Cisco(PathBuf, &'static Build),
@@ -182,15 +187,19 @@ fn remove_command(fix: &str) -> String {
     }
 }
 
-/// `path` opened, read and checked through the one open file, which is
-/// returned: loading it through that file (`/proc/self/fd/N`) loads the
-/// very bytes checked, whatever replaces the path meanwhile.
-fn open_verified(path: &Path, build: &Build, fix: &str) -> Result<File, Unavailable> {
+/// `path` opened without blocking on FIFOs (following legitimate `.so`
+/// symlinks), confirmed to be a bounded regular file, read and SHA-256
+/// verified through that single open descriptor.
+fn open_verified(path: &Path, build: &Build, fix: &str) -> Result<(File, Vec<u8>), Unavailable> {
     let unavailable = |reason: String| Unavailable {
         reason,
         fix: fix.to_string(),
     };
-    let mut file = match File::open(path) {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
         Ok(file) => file,
         // `locate` found something at the path: a link to a missing file,
         // or a file removed since. Isocast uses only this file while it
@@ -214,10 +223,35 @@ fn open_verified(path: &Path, build: &Build, fix: &str) -> Result<File, Unavaila
             )));
         }
     };
-    let mut bytes = Vec::new();
-    if let Err(error) = file.read_to_end(&mut bytes) {
+    let meta = file
+        .metadata()
+        .map_err(|error| unavailable(format!("could not read {}: {error}", path.display())))?;
+    if !meta.is_file() {
+        return Err(unavailable(format!(
+            "could not read {}: not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_LIBRARY_BYTES {
+        return Err(unavailable(format!(
+            "could not read {}: {} bytes exceeds {MAX_LIBRARY_BYTES}-byte limit",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    if let Err(error) = (&mut file)
+        .take(MAX_LIBRARY_BYTES + 1)
+        .read_to_end(&mut bytes)
+    {
         return Err(unavailable(format!(
             "could not read {}: {error}",
+            path.display()
+        )));
+    }
+    if bytes.len() as u64 > MAX_LIBRARY_BYTES {
+        return Err(unavailable(format!(
+            "could not read {}: exceeds {MAX_LIBRARY_BYTES}-byte limit",
             path.display()
         )));
     }
@@ -228,21 +262,53 @@ fn open_verified(path: &Path, build: &Build, fix: &str) -> Result<File, Unavaila
             remove_command(fix)
         ),
     })?;
-    Ok(file)
+    Ok((file, bytes))
 }
 
-fn cisco(path: &Path, build: &Build, fix: &str) -> Result<OpenH264API, Unavailable> {
-    let file = open_verified(path, build, fix)?;
-    // The file just hashed, by its descriptor, held open until loaded.
+/// Copy verified bytes into an immutable sealed `memfd` so an in-place write
+/// to the on-disk inode cannot race `dlopen`. Returns `None` if unsupported.
+fn seal_verified(bytes: &[u8]) -> Option<File> {
+    // Linux 6.3+ MFD_EXEC; older kernels reject it with EINVAL.
+    const MFD_EXEC: libc::c_uint = 0x0010;
+    let base = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+    // SAFETY: static NUL-terminated name and valid memfd_create flags.
+    let mut fd = unsafe { libc::memfd_create(c"isocast-openh264".as_ptr(), base | MFD_EXEC) };
+    if fd < 0 {
+        // SAFETY: fallback without MFD_EXEC for pre-6.3 kernels.
+        fd = unsafe { libc::memfd_create(c"isocast-openh264".as_ptr(), base) };
+    }
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `memfd_create` returned a freshly owned descriptor.
+    let mut mem = unsafe { File::from_raw_fd(fd) };
+    mem.write_all(bytes).ok()?;
+    let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
+    // SAFETY: `mem` is a live memfd created with MFD_ALLOW_SEALING.
+    if unsafe { libc::fcntl(mem.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return None;
+    }
+    Some(mem)
+}
+
+fn cisco_held(path: &Path, build: &Build, fix: &str) -> Result<(OpenH264API, File), Unavailable> {
+    let (file, bytes) = open_verified(path, build, fix)?;
+    // Prefer a sealed memfd to close in-place inode TOCTOU; fall back to the
+    // verified file descriptor when policy blocks executing memfds.
+    if let Some(mem) = seal_verified(&bytes) {
+        let held = format!("/proc/self/fd/{}", mem.as_raw_fd());
+        // SAFETY: `mem` is sealed and contains the exact SHA-256-verified
+        // Cisco OpenH264 2.6.0 bytes for this architecture.
+        if let Ok(api) = unsafe { OpenH264API::from_blob_path_unchecked(&held) } {
+            return Ok((api, mem));
+        }
+    }
     let held = format!("/proc/self/fd/{}", file.as_raw_fd());
-    // SAFETY: the bytes behind `held` are exactly Cisco's pinned OpenH264
-    // 2.6.0 build for this architecture (checked above through this open
-    // file), the release whose ABI the `openh264` 0.9.9 bindings were
-    // generated for (and on the crate's own list of Cisco builds).
+    // SAFETY: the bytes behind `held` were verified against Cisco's pinned
+    // OpenH264 2.6.0 SHA-256 for this architecture through this open file.
     let api = unsafe { OpenH264API::from_blob_path_unchecked(&held) };
-    drop(file);
     // The loader's message names the descriptor's path: name the file.
-    api.map_err(|error| Unavailable {
+    api.map(|api| (api, file)).map_err(|error| Unavailable {
         reason: format!(
             "could not load {}: {}",
             path.display(),
@@ -252,6 +318,11 @@ fn cisco(path: &Path, build: &Build, fix: &str) -> Result<OpenH264API, Unavailab
         ),
         fix: fix.to_owned(),
     })
+}
+
+#[cfg(test)]
+fn cisco(path: &Path, build: &Build, fix: &str) -> Result<OpenH264API, Unavailable> {
+    cisco_held(path, build, fix).map(|(api, _)| api)
 }
 
 fn compatible(major: u32, minor: u32, revision: u32) -> Result<String, String> {
@@ -274,10 +345,11 @@ fn supplied(path: &Path, provider: &str) -> Result<(OpenH264API, String), String
         // a rejection whose explanation belongs in the wizard too.
         let loader = e.to_string();
         let absent = path == Path::new(SONAME)
-            && (loader
-                == format!("{SONAME}: cannot open shared object file: No such file or directory")
-                || loader
-                    == format!("Error loading shared library {SONAME}: No such file or directory"));
+            && (loader.ends_with(&format!(
+                "{SONAME}: cannot open shared object file: No such file or directory"
+            )) || loader.ends_with(&format!(
+                "Error loading shared library {SONAME}: No such file or directory"
+            )));
         let summary = if absent { "No OpenH264 found.\n" } else { "" };
         format!("{summary}could not load {}: {loader}", path.display())
     })?;
@@ -340,39 +412,106 @@ fn supplied(path: &Path, provider: &str) -> Result<(OpenH264API, String), String
     ))
 }
 
-fn load() -> Result<(OpenH264API, String), Unavailable> {
+struct Cached {
+    source: Source,
+    inode: Option<(u64, u64)>,
+    /// Keeps the C++ DSO mapped so `check()` and closing the last encoder do
+    /// not trigger `dlclose` / reload churn.
+    _pinned: OpenH264API,
+    /// Keeps the verified (sealed) descriptor open so glibc's retained
+    /// `/proc/self/fd/N` `l_name` cannot alias a later reused fd number.
+    _held: Option<File>,
+    load_path: PathBuf,
+    status: String,
+}
+
+static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+
+fn load_cached(need_api: bool) -> Result<(Option<OpenH264API>, String), Unavailable> {
     let fix = if build().is_some() {
         fix_command()
     } else {
         format!("install your distro's OpenH264 2.x (2.6 or later, {SONAME})")
     };
-    match locate(std::env::var_os(ENV).map(Into::into), home(), build(), &fix)? {
-        Source::Cisco(path, build) => Ok((
-            cisco(&path, build, &fix)?,
-            format!("Cisco's OpenH264 {VERSION} ({})", path.display()),
-        )),
-        Source::Override(path) => {
-            supplied(&path, "$ISOCAST_OPENH264:").map_err(|why| Unavailable {
-                reason: format!("${ENV} ({}): {why}", path.display()),
-                fix: format!("correct or unset ${ENV} to use the installed library"),
-            })
+    let source = locate(std::env::var_os(ENV).map(Into::into), home(), build(), &fix)?;
+    let inode = match &source {
+        Source::Cisco(path, _) | Source::Override(path) => {
+            std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
         }
-        Source::System => supplied(Path::new(SONAME), "your system's").map_err(|why| Unavailable {
-            reason: format!("{why} (system {SONAME}; no per-user Cisco download)"),
-            fix,
-        }),
+        Source::System => None,
+    };
+    let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(cached) = guard.as_ref()
+        && cached.source == source
+        && cached.inode == inode
+        && (matches!(source, Source::System) || inode.is_some())
+    {
+        if !need_api {
+            return Ok((None, cached.status.clone()));
+        }
+        // SAFETY: `cached._pinned` keeps the already-verified library loaded
+        // and `cached._held` pins `/proc/self/fd/N` for Cisco builds.
+        if let Ok(api) = unsafe { OpenH264API::from_blob_path_unchecked(&cached.load_path) } {
+            return Ok((Some(api), cached.status.clone()));
+        }
     }
+    // Errors stay uncached so installing OpenH264 while running takes effect.
+    let (pinned, held, load_path, status) = match &source {
+        Source::Cisco(path, build) => {
+            let (api, file) = cisco_held(path, build, &fix)?;
+            let load_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+            let status = format!("Cisco's OpenH264 {VERSION} ({})", path.display());
+            (api, Some(file), load_path, status)
+        }
+        Source::Override(path) => {
+            let (api, status) =
+                supplied(path, "$ISOCAST_OPENH264:").map_err(|why| Unavailable {
+                    reason: format!("${ENV} ({}): {why}", path.display()),
+                    fix: format!("correct or unset ${ENV} to use the installed library"),
+                })?;
+            (api, None, path.clone(), status)
+        }
+        Source::System => {
+            let (api, status) =
+                supplied(Path::new(SONAME), "your system's").map_err(|why| Unavailable {
+                    reason: format!("{why} (system {SONAME}; no per-user Cisco download)"),
+                    fix,
+                })?;
+            (api, None, PathBuf::from(SONAME), status)
+        }
+    };
+    let returned = if need_api {
+        // SAFETY: `pinned` and `held` keep the just-verified object mapped at
+        // `load_path`; this only acquires an owned handle (refcount bump).
+        match unsafe { OpenH264API::from_blob_path_unchecked(&load_path) } {
+            Ok(api) => Some(api),
+            Err(_) => return Ok((Some(pinned), status)),
+        }
+    } else {
+        None
+    };
+    let out_status = status.clone();
+    *guard = Some(Cached {
+        source,
+        inode,
+        _pinned: pinned,
+        _held: held,
+        load_path,
+        status,
+    });
+    Ok((returned, out_status))
 }
 
 /// Human-readable provider, version and path of the usable codec.
 pub fn check() -> Result<String, Unavailable> {
-    load().map(|(_, status)| status)
+    load_cached(false).map(|(_, status)| status)
 }
 
-/// The same checked library for encoding or preview decoding. Look again on
-/// each call so an installation while Isocast is running takes effect.
+/// The same checked library for encoding or preview decoding. Successful
+/// loads are cached per resolved source; failures are retried on each call so
+/// an installation while Isocast is running takes effect.
 pub fn api() -> Result<OpenH264API, Unavailable> {
-    load().map(|(api, _)| api)
+    load_cached(true).map(|(api, _)| api.expect("requested OpenH264API"))
 }
 
 #[cfg(test)]
@@ -564,6 +703,37 @@ mod tests {
             wrong.reason.contains("is not Cisco's OpenH264 2.6.0"),
             "{wrong}"
         );
+        // Valid symlinks are followed (and still hash-checked); broken links
+        // keep the missing-file error; FIFOs and oversized files fail fast.
+        let link = dir.join("link.so");
+        std::os::unix::fs::symlink(dir.join("wrong.so"), &link).unwrap();
+        let symlink_err = reason(&link);
+        assert!(
+            symlink_err.reason.contains("is not Cisco's OpenH264 2.6.0"),
+            "{symlink_err}"
+        );
+        let broken = dir.join("broken.so");
+        std::os::unix::fs::symlink(dir.join("absent.so"), &broken).unwrap();
+        let broken_err = reason(&broken);
+        assert!(
+            broken_err.reason.contains("is missing from"),
+            "{broken_err}"
+        );
+        let fifo = dir.join("pipe.so");
+        let fifo_c =
+            std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(fifo.as_os_str()))
+                .unwrap();
+        // SAFETY: valid NUL-terminated path in our private scratch directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let fifo_err = reason(&fifo);
+        assert!(fifo_err.reason.contains("not a regular file"), "{fifo_err}");
+        let huge = dir.join("huge.so");
+        File::create(&huge)
+            .unwrap()
+            .set_len(MAX_LIBRARY_BYTES + 1)
+            .unwrap();
+        let huge_err = reason(&huge);
+        assert!(huge_err.reason.contains("exceeds"), "{huge_err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -604,6 +774,8 @@ mod tests {
                 .unwrap();
                 let frame = openh264::formats::YUVBuffer::new(64, 64);
                 assert!(!encoder.encode(&frame).unwrap().to_vec().is_empty());
+                assert_eq!(check().unwrap(), check().unwrap());
+                assert!(super::api().is_ok());
             }
             Err(error) => {
                 assert!(

@@ -8,11 +8,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use isocast_engine::{AudioSink, Time};
@@ -31,6 +32,11 @@ use crate::usb_setup;
 const RATE: u32 = 48_000;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
+const IDLE_POLL: Duration = Duration::from_secs(1);
+const JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+const INVALID_CLOCK_LIMIT: Duration = Duration::from_secs(1);
+const LINK_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const LINK_SKIP_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_CHANNELS: u32 = 64;
 // A malformed server buffer must not trigger an unbounded allocation.
 const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
@@ -39,20 +45,139 @@ const NON_RT_BUFFERS: i32 = 32;
 const NON_RT_WARNING: &str =
     "Audio isn't running with real-time priority; enable RTKit or rtprio for fewer dropouts.";
 
+/// Unique per-process tag stamped on `isocast.monitor` so `exclude_own`
+/// identifies our own playback even when PIDs are absent or namespaced.
+pub(crate) fn instance_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let wall = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mono = crate::system::monotonic_nanos();
+        format!("{}-{wall:x}-{mono:x}", std::process::id())
+    })
+}
+
+pub(crate) struct WakeFd(Arc<OwnedFd>);
+
+impl AsRawFd for WakeFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+/// Non-blocking `eventfd` wakeup for a `WorkerLoop`, eliminating 50 Hz idle
+/// polling while waking `Drop` immediately. Falls back to `POLL` if unavailable.
+pub(crate) struct LoopWaker(Option<Arc<OwnedFd>>);
+
+impl LoopWaker {
+    pub(crate) fn new() -> Self {
+        // SAFETY: valid Linux eventfd flags; negative return indicates failure.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let owned = (fd >= 0).then(|| {
+            // SAFETY: `eventfd` returned a freshly owned descriptor.
+            Arc::new(unsafe { OwnedFd::from_raw_fd(fd) })
+        });
+        Self(owned)
+    }
+
+    pub(crate) fn attach<'a>(
+        &self,
+        mainloop: &'a WorkerLoop,
+    ) -> Option<pw::loop_::IoSource<'a, WakeFd>> {
+        let fd = self.0.as_ref()?.clone();
+        Some(mainloop.main_loop().loop_().add_io(
+            WakeFd(fd),
+            spa::support::system::IoFlags::IN,
+            |fd| {
+                let mut buf = 0u64;
+                // SAFETY: non-blocking eventfd read into an 8-byte buffer.
+                unsafe {
+                    let _ = libc::read(fd.as_raw_fd(), (&raw mut buf).cast(), size_of::<u64>());
+                }
+            },
+        ))
+    }
+
+    pub(crate) fn wake(&self) {
+        if let Some(fd) = &self.0 {
+            let one = 1u64;
+            // SAFETY: non-blocking eventfd write of 8 bytes; EAGAIN is harmless.
+            unsafe {
+                let _ = libc::write(fd.as_raw_fd(), (&raw const one).cast(), size_of::<u64>());
+            }
+        }
+    }
+
+    pub(crate) fn idle_timeout(&self) -> Duration {
+        if self.0.is_some() { IDLE_POLL } else { POLL }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WorkerDone {
+    finished: Mutex<bool>,
+    ready: Condvar,
+}
+
+pub(crate) struct WorkerDoneGuard<'a>(&'a WorkerDone);
+
+impl Drop for WorkerDoneGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.finished.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.0.ready.notify_all();
+    }
+}
+
+impl WorkerDone {
+    pub(crate) fn guard(&self) -> WorkerDoneGuard<'_> {
+        WorkerDoneGuard(self)
+    }
+
+    pub(crate) fn join_bounded(&self, worker: JoinHandle<()>, timeout: Duration, label: &str) {
+        // A sink may remove its own source from its stopped callback.
+        if worker.thread().id() == thread::current().id() {
+            return;
+        }
+        let guard = self.finished.lock().unwrap_or_else(|p| p.into_inner());
+        let (guard, _) = self
+            .ready
+            .wait_timeout_while(guard, timeout, |done| !*done)
+            .unwrap_or_else(|p| p.into_inner());
+        if *guard {
+            drop(guard);
+            let _ = worker.join();
+        } else {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "{label} worker did not exit within {} ms after cancel; detaching",
+                timeout.as_millis()
+            );
+        }
+    }
+}
+
 pub struct Capture {
     cancel: Arc<AtomicBool>,
+    waker: Arc<LoopWaker>,
+    done: Arc<WorkerDone>,
+    microphone: Option<(String, String)>,
     worker: Option<JoinHandle<()>>,
+}
+
+impl Capture {
+    pub(crate) fn microphone_device(&self) -> Option<(String, String)> {
+        self.microphone.clone()
+    }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
+        self.waker.wake();
         if let Some(worker) = self.worker.take() {
-            // A sink may remove its own source from its stopped callback.
-            // Cancellation still ends that worker when the callback returns.
-            if worker.thread().id() != thread::current().id() {
-                let _ = worker.join();
-            }
+            self.done
+                .join_bounded(worker, JOIN_TIMEOUT, "PipeWire audio capture");
         }
     }
 }
@@ -73,11 +198,16 @@ pub fn microphone(
     )
 }
 
-pub fn desktop(exclude: &[String], sink: AudioSink, exclude_own: bool) -> Result<(Capture, u32)> {
+pub(crate) fn validate_desktop_exclude(exclude: &[String]) -> Result<()> {
     ensure!(
         exclude.is_empty(),
-        "desktop_audio.exclude: per-application exclusions are not supported by Linux sink-monitor capture; use an empty list"
+        "system_audio.exclude: per-application exclusions are not supported by Linux desktop audio capture; use an empty list"
     );
+    Ok(())
+}
+
+pub fn desktop(exclude: &[String], sink: AudioSink, exclude_own: bool) -> Result<(Capture, u32)> {
+    validate_desktop_exclude(exclude)?;
     start(Target::Desktop { exclude_own }, None, sink)
 }
 
@@ -110,20 +240,30 @@ enum Target {
     Application(String),
 }
 
+struct StartedCapture {
+    channels: u32,
+    microphone: Option<(String, String)>,
+}
+
 fn start(target: Target, channels: Option<Vec<u32>>, sink: AudioSink) -> Result<(Capture, u32)> {
     let sink = Arc::new(sink);
     let cancel = Arc::new(AtomicBool::new(false));
-    let worker_cancel = cancel.clone();
+    let waker = Arc::new(LoopWaker::new());
+    let done = Arc::new(WorkerDone::default());
+    let (worker_cancel, worker_waker, worker_done) = (cancel.clone(), waker.clone(), done.clone());
     let (tx, rx) = mpsc::sync_channel(1);
     let worker = thread::Builder::new()
         .name("pipewire-audio".into())
         .spawn(move || {
+            let _finish = worker_done.guard();
+            crate::system::audio_thread();
             let mut started = false;
             let result = capture_worker(
                 &target,
                 channels.as_deref(),
                 &sink,
                 &worker_cancel,
+                &worker_waker,
                 &tx,
                 &mut started,
             );
@@ -138,16 +278,20 @@ fn start(target: Target, channels: Option<Vec<u32>>, sink: AudioSink) -> Result<
             }
         })
         .context("starting PipeWire capture worker")?;
-    let capture = Capture {
+    let mut capture = Capture {
         cancel,
+        waker,
+        done,
+        microphone: None,
         worker: Some(worker),
     };
-    // Enumeration and stream startup each have an internal deadline. Dropping
-    // on timeout cancels and joins rather than leaving an orphaned capture.
-    let count = rx
-        .recv_timeout(TIMEOUT * 2 + POLL)
+    // Enumeration (5s), USB/RT setup (<=3s) and stream startup (5s) each have
+    // an internal deadline. Dropping on timeout cancels and joins boundedly.
+    let info = rx
+        .recv_timeout(TIMEOUT * 2 + Duration::from_secs(4))
         .context("PipeWire capture startup timed out or worker stopped")??;
-    Ok((capture, count))
+    capture.microphone = info.microphone;
+    Ok((capture, info.channels))
 }
 
 #[derive(Default)]
@@ -166,6 +310,7 @@ struct Device {
     manufacturer: String,
     input: bool,
     channels: u32,
+    ports: u32,
     rate: u32,
     position: Option<[u32; spa::param::audio::MAX_CHANNELS]>,
     /// ALSA card number of a hardware node, for usb_setup.
@@ -199,45 +344,71 @@ impl Device {
     }
 }
 
-pub fn devices() -> Result<(Vec<Microphone>, Vec<AudioOutput>, Vec<AudioApp>)> {
+fn split_inventory(inventory: Inventory) -> (Vec<Microphone>, Vec<AudioOutput>, Vec<AudioApp>) {
+    let mut microphones = Vec::new();
+    let mut outputs = Vec::new();
+    for device in inventory.nodes.into_values() {
+        if device.id.is_empty() {
+            continue;
+        }
+        if device.input {
+            microphones.push(Microphone {
+                default: inventory.input.as_deref() == Some(&device.id),
+                id: device.id,
+                name: device.name,
+                model: device.model,
+                manufacturer: device.manufacturer,
+                // PipeWire converts the graph to our fixed stream rate.
+                sample_rates: vec![f64::from(RATE)],
+                channels: device.channels,
+                channel_names: Vec::new(),
+            });
+        } else {
+            outputs.push(AudioOutput {
+                default: inventory.output.as_deref() == Some(&device.id),
+                id: device.id,
+                name: device.name,
+                sample_rate: f64::from(device.rate),
+                channels: device.channels,
+            });
+        }
+    }
+    (microphones, outputs, inventory.apps.list())
+}
+
+fn list_devices(include_apps: bool) -> Result<(Vec<Microphone>, Vec<AudioOutput>, Vec<AudioApp>)> {
     // Registry proxies/listeners are !Send, and are created and destroyed here.
     thread::Builder::new()
         .name("pipewire-devices".into())
-        .spawn(|| {
-            let inventory = enumerate(&AtomicBool::new(false), true)?;
-            let mut microphones = Vec::new();
-            let mut outputs = Vec::new();
-            for device in inventory.nodes.into_values() {
-                if device.id.is_empty() {
-                    continue;
-                }
-                if device.input {
-                    microphones.push(Microphone {
-                        default: inventory.input.as_deref() == Some(&device.id),
-                        id: device.id,
-                        name: device.name,
-                        model: device.model,
-                        manufacturer: device.manufacturer,
-                        // PipeWire converts the graph to our fixed stream rate.
-                        sample_rates: vec![f64::from(RATE)],
-                        channels: device.channels,
-                        channel_names: Vec::new(),
-                    });
-                } else {
-                    outputs.push(AudioOutput {
-                        default: inventory.output.as_deref() == Some(&device.id),
-                        id: device.id,
-                        name: device.name,
-                        sample_rate: f64::from(device.rate),
-                        channels: device.channels,
-                    });
-                }
-            }
-            Ok((microphones, outputs, inventory.apps.list()))
+        .spawn(move || {
+            Ok(split_inventory(enumerate(
+                &AtomicBool::new(false),
+                include_apps,
+            )?))
         })
         .context("starting PipeWire device enumeration")?
         .join()
         .map_err(|_| anyhow!("PipeWire device worker panicked"))?
+}
+
+pub fn devices() -> Result<(Vec<Microphone>, Vec<AudioOutput>, Vec<AudioApp>)> {
+    list_devices(true)
+}
+
+pub(crate) fn microphones() -> Result<Vec<Microphone>> {
+    list_devices(false).map(|(microphones, _, _)| microphones)
+}
+
+pub(crate) fn default_microphone() -> Option<(String, String)> {
+    microphones()
+        .ok()?
+        .into_iter()
+        .find(|mic| mic.default)
+        .map(|mic| (mic.id, mic.name))
+}
+
+pub(crate) fn audio_outputs(cancel: &AtomicBool) -> Result<Vec<AudioOutput>> {
+    Ok(split_inventory(enumerate(cancel, false)?).1)
 }
 
 fn enumerate(cancel: &AtomicBool, include_apps: bool) -> Result<Inventory> {
@@ -279,7 +450,7 @@ fn enumerate(cancel: &AtomicBool, include_apps: bool) -> Result<Inventory> {
             };
             if global.type_ == pw::types::ObjectType::Node {
                 let input = match props.get("media.class") {
-                    Some("Audio/Source") => true,
+                    Some("Audio/Source" | "Audio/Source/Virtual") => true,
                     Some("Audio/Sink") => false,
                     _ => return,
                 };
@@ -302,29 +473,37 @@ fn enumerate(cancel: &AtomicBool, include_apps: bool) -> Result<Inventory> {
                 let listener = node
                     .add_listener_local()
                     .info(move |info| {
-                        if let (Some(device), Some(props)) =
-                            (info_state.borrow_mut().nodes.get_mut(&id), info.props())
-                        {
-                            device.update(props);
+                        if let Some(device) = info_state.borrow_mut().nodes.get_mut(&id) {
+                            if let Some(props) = info.props() {
+                                device.update(props);
+                            }
+                            device.ports = if device.input {
+                                info.n_output_ports()
+                            } else {
+                                info.n_input_ports()
+                            };
                         }
                     })
-                    .param(move |_, _, _, _, param| {
+                    .param(move |_, param_id, _, _, param| {
                         let Some(param) = param else { return };
                         let mut format = AudioInfoRaw::new();
                         if format.parse(param).is_ok()
                             && let Some(device) = param_state.borrow_mut().nodes.get_mut(&id)
                         {
-                            if format.channels() > 0 {
+                            let active = param_id == spa::param::ParamType::Format;
+                            if format.channels() > 0
+                                && (active || device.channels == 0 || device.position.is_none())
+                            {
                                 device.channels = format.channels();
                                 device.position = Some(format.position());
                             }
-                            if format.rate() > 0 {
+                            if format.rate() > 0 && (active || device.rate == 0) {
                                 device.rate = format.rate();
                             }
                         }
                     })
                     .register();
-                node.enum_params(0, Some(spa::param::ParamType::EnumFormat), 0, 1);
+                node.enum_params(0, Some(spa::param::ParamType::EnumFormat), 0, 8);
                 node.enum_params(0, Some(spa::param::ParamType::Format), 0, 1);
                 keep_nodes.borrow_mut().push((listener, node));
             } else if global.type_ == pw::types::ObjectType::Metadata
@@ -400,6 +579,13 @@ fn enumerate(cancel: &AtomicBool, include_apps: bool) -> Result<Inventory> {
         bail!("PipeWire enumeration: {error}");
     }
     let mut result = std::mem::take(&mut *inventory.borrow_mut());
+    for device in result.nodes.values_mut() {
+        // Suspended nodes whose EnumFormat is a Choice pod may report 0
+        // channels via AudioInfoRaw::parse; fall back to their live port count.
+        if device.channels == 0 && device.ports > 0 {
+            device.channels = device.ports;
+        }
+    }
     if let Some(apps) = apps {
         result.apps = std::mem::take(&mut *apps.state.borrow_mut());
     }
@@ -412,6 +598,7 @@ struct AppProperties {
     id: Option<String>,
     binary: Option<String>,
     pid: Option<String>,
+    instance: Option<String>,
 }
 
 impl AppProperties {
@@ -421,6 +608,7 @@ impl AppProperties {
             ("application.id", &mut self.id),
             ("application.process.binary", &mut self.binary),
             ("application.process.id", &mut self.pid),
+            ("isocast.instance", &mut self.instance),
         ] {
             if let Some(value) = props.get(key) {
                 *dest = (!value.is_empty()).then(|| value.to_owned());
@@ -472,6 +660,9 @@ struct AppNode {
     informed: bool,
     playing: bool,
     output_count: u32,
+    /// Non-`Stream/Output/Audio` producer (e.g. `Audio/Source`, `Audio/Duplex`,
+    /// virtual/filter node) tracked only for filtered desktop capture.
+    non_stream: bool,
 }
 
 #[derive(Default)]
@@ -513,8 +704,11 @@ struct Applications {
     // Only watched for filtered desktop capture. Routes are the real links,
     // not target.object hints (a session manager can move a running stream).
     sinks: BTreeMap<u32, String>,
+    /// Expected `n_input_ports` for bound sinks (`None` while awaiting `Node.info`).
+    sink_inputs: BTreeMap<u32, Option<u32>>,
     default_sink: Option<String>,
     routes: BTreeMap<u32, AppLink>,
+    revision: u64,
 }
 
 impl Applications {
@@ -545,8 +739,58 @@ impl Applications {
         })
     }
 
+    fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn is_own_node(node: &AppNode, client: Option<&AppClient>) -> bool {
+        if let Some(instance) = node
+            .props
+            .instance
+            .as_deref()
+            .or_else(|| client.and_then(|c| c.props.instance.as_deref()))
+        {
+            return instance == instance_id();
+        }
+        let pid = node
+            .props
+            .pid
+            .as_ref()
+            .or_else(|| client.and_then(|c| c.props.pid.as_ref()));
+        pid.and_then(|p| p.parse::<u32>().ok()) == Some(std::process::id())
+    }
+
+    /// Walk `routes` upstream from `start` to detect our own monitor feeding
+    /// the sink directly or through an intermediate filter/loopback node.
+    /// Returns `(carries_own, awaiting_info)`.
+    fn upstream_ownership(&self, start: u32) -> (bool, bool) {
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![start];
+        let mut pending = false;
+        while let Some(id) = stack.pop() {
+            if visited.len() >= 64 || !visited.insert(id) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get(&id) {
+                let client = node.client.and_then(|cid| self.clients.get(&cid));
+                if !node.informed || (node.client.is_some() && !client.is_some_and(|c| c.informed))
+                {
+                    pending = true;
+                } else if Self::is_own_node(node, client) {
+                    return (true, false);
+                }
+            }
+            for route in self.routes.values() {
+                if route.input_node == id && !visited.contains(&route.output_node) {
+                    stack.push(route.output_node);
+                }
+            }
+        }
+        (false, pending)
+    }
+
     fn app(&self, node: &AppNode) -> Option<AudioApp> {
-        if !node.informed {
+        if node.non_stream || !node.informed {
             return None;
         }
         // Do not briefly link under a weaker identity before Client.info arrives.
@@ -555,13 +799,16 @@ impl Applications {
             if !client.informed {
                 return None;
             }
-            Some(&client.props)
+            Some(client)
         } else {
             None
         };
-        let app = node.props.application(client, node.playing)?;
         // Monitoring is a playback stream too: never list or capture ourselves.
-        (app.pid != std::process::id()).then_some(app)
+        if Self::is_own_node(node, client) {
+            return None;
+        }
+        node.props
+            .application(client.map(|c| &c.props), node.playing)
     }
 
     fn list(&self) -> Vec<AudioApp> {
@@ -716,19 +963,42 @@ impl Applications {
         };
         // Check the sink's ports, not just today's routes: an idle 5.1 sink
         // (or a stereo player on its front channels) isn't a stereo sink.
-        let mut channels = self
+        // Wait for Node.info and all expected input ports before declaring ready.
+        let sink_ports: Vec<_> = self
             .ports
             .values()
             .filter(|p| p.node == sink && p.input)
-            .peekable();
-        if channels.peek().is_none() {
+            .collect();
+        if sink_ports.is_empty() {
             return Ok((desired, false));
         }
-        if let Some(port) = channels.find(|p| !matches!(p.channel.as_str(), "MONO" | "FL" | "FR")) {
+        match self.sink_inputs.get(&sink) {
+            Some(None) => return Ok((desired, false)),
+            Some(Some(expected)) if sink_ports.len() < *expected as usize => {
+                return Ok((desired, false));
+            }
+            _ => {}
+        }
+        let standard = sink_ports
+            .iter()
+            .all(|p| matches!(p.channel.as_str(), "MONO" | "FL" | "FR"));
+        let pro_audio = sink_ports.len() <= 2
+            && sink_ports
+                .iter()
+                .all(|p| matches!(p.channel.as_str(), "AUX0" | "AUX1"));
+        if !standard && !pro_audio {
+            let bad = sink_ports
+                .iter()
+                .find(|p| !matches!(p.channel.as_str(), "MONO" | "FL" | "FR" | "AUX0" | "AUX1"))
+                .or_else(|| {
+                    sink_ports
+                        .iter()
+                        .find(|p| !matches!(p.channel.as_str(), "MONO" | "FL" | "FR"))
+                })
+                .map_or("", |p| p.channel.as_str());
             if !started || policy.unsupported_sink != Some(sink) {
                 let message = format!(
-                    "system_audio: default output {name:?} has channel {:?}; monitor exclusion supports mono or FL/FR stereo only. Select a mono/stereo default output",
-                    port.channel
+                    "system_audio: default output {name:?} has channel {bad:?}; monitor exclusion supports mono or FL/FR stereo (or AUX0/AUX1 Pro Audio stereo) only. Select a mono/stereo default output"
                 );
                 ensure!(started, "{message}");
                 isocast_diagnostics::output::deferred(
@@ -748,31 +1018,49 @@ impl Applications {
             .iter()
             .filter(|(_, p)| p.node == capture && p.input)
             .collect();
+        let mut all_informed = true;
         for route in self.routes.values().filter(|r| r.input_node == sink) {
-            let Some(node) = self.nodes.get(&route.output_node) else {
-                continue;
-            };
-            // Desktop capture needs no application name or stable selector.
-            // Wait for the client's full properties before deciding ownership.
-            let client = node.client.and_then(|id| self.clients.get(&id));
-            if !node.informed || (node.client.is_some() && !client.is_some_and(|c| c.informed)) {
+            if route.output_node == capture || !self.nodes.contains_key(&route.output_node) {
                 continue;
             }
-            let pid = node
-                .props
-                .pid
-                .as_ref()
-                .or_else(|| client.and_then(|c| c.props.pid.as_ref()));
-            if pid.and_then(|p| p.parse().ok()) == Some(std::process::id()) {
+            // Wait for node/client properties (including upstream filter chains)
+            // before deciding ownership, and exclude chains carrying our monitor.
+            let (own, pending) = self.upstream_ownership(route.output_node);
+            if own {
+                if let Some(node) = self.nodes.get(&route.output_node) {
+                    let client = node.client.and_then(|cid| self.clients.get(&cid));
+                    if !Self::is_own_node(node, client)
+                        && policy.warned_own_filters.insert(route.output_node)
+                    {
+                        isocast_diagnostics::output::deferred(
+                            "warn",
+                            module_path!(),
+                            format!(
+                                "system_audio: skipping node {} feeding default output {name:?} because Isocast's monitor routes through it; route monitoring around that filter to capture other apps sharing it",
+                                route.output_node
+                            ),
+                        );
+                    }
+                }
+                continue;
+            }
+            if pending {
+                all_informed = false;
                 continue;
             }
             let Some(port) = self.ports.get(&route.input_port) else {
                 continue;
             };
-            // Mirror the sink's actual channel wiring, including a mono stream
-            // routed into both sides.
+            // Mirror the sink's actual channel wiring, including mono and
+            // 1/2-channel Pro Audio (AUX0/AUX1).
             for &(id, input) in &inputs {
-                if port.channel == "MONO" || port.channel == input.channel {
+                let matched = match port.channel.as_str() {
+                    "MONO" => true,
+                    "AUX0" => sink_ports.len() == 1 || input.channel == "FL",
+                    "AUX1" => input.channel == "FR",
+                    other => other == input.channel,
+                };
+                if matched {
                     desired.insert(AppLink {
                         input_node: capture,
                         input_port: *id,
@@ -781,7 +1069,7 @@ impl Applications {
                 }
             }
         }
-        Ok((desired, inputs.len() == 2))
+        Ok((desired, inputs.len() == 2 && all_informed))
     }
 }
 
@@ -823,10 +1111,19 @@ impl ApplicationWatch {
                     return;
                 };
                 let id = global.id;
-                if global.type_ == pw::types::ObjectType::Node
-                    && global.props.and_then(|p| p.get("media.class"))
-                        == Some("Stream/Output/Audio")
-                {
+                let class = global.props.and_then(|p| p.get("media.class"));
+                let is_stream = class == Some("Stream/Output/Audio");
+                let is_other_producer = desktop
+                    && matches!(
+                        class,
+                        Some(
+                            "Audio/Source"
+                                | "Audio/Source/Virtual"
+                                | "Audio/Duplex"
+                                | "Stream/Output/Audio/Internal"
+                        )
+                    );
+                if global.type_ == pw::types::ObjectType::Node && (is_stream || is_other_producer) {
                     let Ok(node) = registry.bind::<pw::node::Node, _>(global) else {
                         return;
                     };
@@ -834,18 +1131,24 @@ impl ApplicationWatch {
                     generation.set(generation.get().wrapping_add(1));
                     let mut entry = AppNode {
                         generation: generation.get(),
+                        non_stream: !is_stream,
                         ..AppNode::default()
                     };
                     if let Some(props) = global.props {
                         entry.props.update(props);
                         entry.client = props.get("client.id").and_then(|v| v.parse().ok());
                     }
-                    added.borrow_mut().nodes.insert(id, entry);
+                    {
+                        let mut s = added.borrow_mut();
+                        s.nodes.insert(id, entry);
+                        s.touch();
+                    }
                     let state = added.clone();
                     let listener = node
                         .add_listener_local()
                         .info(move |info| {
-                            if let Some(node) = state.borrow_mut().nodes.get_mut(&id) {
+                            let mut s = state.borrow_mut();
+                            if let Some(node) = s.nodes.get_mut(&id) {
                                 if let Some(props) = info.props() {
                                     node.props.update(props);
                                     if let Some(client) = props.get("client.id") {
@@ -855,6 +1158,7 @@ impl ApplicationWatch {
                                 node.informed = true;
                                 node.output_count = info.n_output_ports();
                                 node.playing = matches!(info.state(), pw::node::NodeState::Running);
+                                s.touch();
                             }
                         })
                         .register();
@@ -868,16 +1172,22 @@ impl ApplicationWatch {
                     if let Some(props) = global.props {
                         entry.props.update(props);
                     }
-                    added.borrow_mut().clients.insert(id, entry);
+                    {
+                        let mut s = added.borrow_mut();
+                        s.clients.insert(id, entry);
+                        s.touch();
+                    }
                     let state = added.clone();
                     let listener = client
                         .add_listener_local()
                         .info(move |info| {
-                            if let Some(client) = state.borrow_mut().clients.get_mut(&id) {
+                            let mut s = state.borrow_mut();
+                            if let Some(client) = s.clients.get_mut(&id) {
                                 if let Some(props) = info.props() {
                                     client.props.update(props);
                                 }
                                 client.informed = true;
+                                s.touch();
                             }
                         })
                         .register();
@@ -887,14 +1197,32 @@ impl ApplicationWatch {
                     if let Some(props) = global.props {
                         entry.update(props);
                     }
-                    added.borrow_mut().ports.insert(id, entry);
+                    let mut s = added.borrow_mut();
+                    s.ports.insert(id, entry);
+                    s.touch();
                 } else if desktop && let Some(p) = global.props {
                     match global.type_ {
-                        pw::types::ObjectType::Node
-                            if p.get("media.class") == Some("Audio/Sink") =>
-                        {
+                        pw::types::ObjectType::Node if class == Some("Audio/Sink") => {
                             if let Some(name) = p.get("node.name") {
-                                added.borrow_mut().sinks.insert(id, name.to_owned());
+                                let mut s = added.borrow_mut();
+                                s.sinks.insert(id, name.to_owned());
+                                if let Ok(node) = registry.bind::<pw::node::Node, _>(global) {
+                                    proxy_ids.borrow_mut().insert(node.upcast_ref().id());
+                                    s.sink_inputs.insert(id, None);
+                                    let state = added.clone();
+                                    let listener = node
+                                        .add_listener_local()
+                                        .info(move |info| {
+                                            let mut s = state.borrow_mut();
+                                            if let Some(slot) = s.sink_inputs.get_mut(&id) {
+                                                *slot = Some(info.n_input_ports());
+                                                s.touch();
+                                            }
+                                        })
+                                        .register();
+                                    keep_nodes.borrow_mut().insert(id, (listener, node));
+                                }
+                                s.touch();
                             }
                         }
                         pw::types::ObjectType::Link => {
@@ -910,7 +1238,8 @@ impl ApplicationWatch {
                                 field("link.input.node"),
                                 field("link.input.port"),
                             ) {
-                                added.borrow_mut().routes.insert(
+                                let mut s = added.borrow_mut();
+                                s.routes.insert(
                                     id,
                                     AppLink {
                                         output_node,
@@ -919,6 +1248,7 @@ impl ApplicationWatch {
                                         input_port,
                                     },
                                 );
+                                s.touch();
                             }
                         }
                         pw::types::ObjectType::Metadata
@@ -936,8 +1266,9 @@ impl ApplicationWatch {
                                     if subject == 0
                                         && (key.is_none() || key == Some("default.audio.sink"))
                                     {
-                                        state.borrow_mut().default_sink =
-                                            value.and_then(default_name);
+                                        let mut s = state.borrow_mut();
+                                        s.default_sink = value.and_then(default_name);
+                                        s.touch();
                                     }
                                     0
                                 })
@@ -950,13 +1281,18 @@ impl ApplicationWatch {
             })
             .global_remove(move |id| {
                 let mut state = removed.borrow_mut();
-                state.nodes.remove(&id);
-                state.clients.remove(&id);
-                state.ports.remove(&id);
-                state.sinks.remove(&id);
-                state.routes.remove(&id);
+                let mut changed = state.nodes.remove(&id).is_some();
+                changed |= state.clients.remove(&id).is_some();
+                changed |= state.ports.remove(&id).is_some();
+                changed |= state.sinks.remove(&id).is_some();
+                changed |= state.sink_inputs.remove(&id).is_some();
+                changed |= state.routes.remove(&id).is_some();
                 if metadata.borrow_mut().remove(&id).is_some() {
                     state.default_sink = None;
+                    changed = true;
+                }
+                if changed {
+                    state.touch();
                 }
                 nodes.borrow_mut().remove(&id);
                 clients.borrow_mut().remove(&id);
@@ -992,6 +1328,7 @@ impl OwnedAppLink {
         core: &pw::core::CoreRc,
         pair: AppLink,
         proxy_ids: Rc<RefCell<BTreeSet<u32>>>,
+        dirty: Rc<Cell<bool>>,
     ) -> Result<Self> {
         let link = core.create_object::<pw::link::Link>(
             "link-factory",
@@ -1008,11 +1345,18 @@ impl OwnedAppLink {
         let failure = Rc::new(RefCell::new(None));
         let failed = failure.clone();
         let removed = failure.clone();
+        let (dirty_err, dirty_rm) = (dirty.clone(), dirty.clone());
         let proxy_listener = link
             .upcast_ref()
             .add_listener_local()
-            .error(move |_, _, message| *failed.borrow_mut() = Some(message.to_owned()))
-            .removed(move || *removed.borrow_mut() = Some("application link removed".into()))
+            .error(move |_, _, message| {
+                *failed.borrow_mut() = Some(message.to_owned());
+                dirty_err.set(true);
+            })
+            .removed(move || {
+                *removed.borrow_mut() = Some("application link removed".into());
+                dirty_rm.set(true);
+            })
             .register();
         let failed = failure.clone();
         let negotiated = Rc::new(Cell::new(false));
@@ -1027,6 +1371,7 @@ impl OwnedAppLink {
                     info.state(),
                     pw::link::LinkState::Paused | pw::link::LinkState::Active
                 ));
+                dirty.set(true);
             })
             .register();
         proxy_ids.borrow_mut().insert(link.upcast_ref().id());
@@ -1046,7 +1391,12 @@ struct AppLinkPolicy {
     unsupported_sink: Option<u32>,
     // At most one entry per live playback node; pruned by desired_links.
     generations: BTreeMap<u32, u64>,
+    was_playing: BTreeMap<u32, bool>,
     skipped: BTreeSet<u32>,
+    /// Nodes skipped due to link failure/timeout (not unsupported channel
+    /// layout); cleared on a transition to `Running` or after backoff.
+    link_skipped: BTreeMap<u32, Instant>,
+    warned_own_filters: BTreeSet<u32>,
     failures: BTreeMap<u32, Instant>,
     // Historical local IDs of owned Node/Client/Link proxies, including zombies
     // awaiting remove_id. PipeWire recycles IDs, so this is bounded by the proxy
@@ -1059,16 +1409,36 @@ struct AppLinkPolicy {
 
 impl AppLinkPolicy {
     fn track_nodes(&mut self, nodes: &BTreeMap<u32, AppNode>) {
+        self.track_nodes_at(nodes, Instant::now());
+    }
+
+    fn track_nodes_at(&mut self, nodes: &BTreeMap<u32, AppNode>, now: Instant) {
         self.generations.retain(|id, generation| {
             nodes
                 .get(id)
                 .is_some_and(|node| node.generation == *generation)
         });
+        self.was_playing
+            .retain(|id, _| self.generations.contains_key(id));
         self.skipped.retain(|id| self.generations.contains_key(id));
+        self.link_skipped
+            .retain(|id, _| self.generations.contains_key(id));
+        self.warned_own_filters
+            .retain(|id| self.generations.contains_key(id));
         self.failures
             .retain(|id, _| self.generations.contains_key(id));
-        self.generations
-            .extend(nodes.iter().map(|(&id, node)| (id, node.generation)));
+        for (&id, node) in nodes {
+            let resumed = self.was_playing.get(&id) == Some(&false) && node.playing;
+            let expired = self
+                .link_skipped
+                .get(&id)
+                .is_some_and(|at| now.saturating_duration_since(*at) >= LINK_SKIP_BACKOFF);
+            if (resumed || expired) && self.link_skipped.remove(&id).is_some() {
+                self.skipped.remove(&id);
+            }
+            self.generations.insert(id, node.generation);
+            self.was_playing.insert(id, node.playing);
+        }
     }
 
     fn reject(&mut self, node: u32, started: bool, message: String) -> Result<()> {
@@ -1088,6 +1458,7 @@ impl AppLinkPolicy {
         let since = *self.failures.entry(node).or_insert(now);
         if now.saturating_duration_since(since) >= TIMEOUT {
             self.reject(node, started, format!("application_audio.link: {message}"))?;
+            self.link_skipped.insert(node, now);
         }
         Ok(())
     }
@@ -1098,8 +1469,9 @@ fn reconcile_links(
     desired: &BTreeSet<AppLink>,
     links: &mut BTreeMap<AppLink, OwnedAppLink>,
     policy: &mut AppLinkPolicy,
+    dirty: &Rc<Cell<bool>>,
     started: bool,
-) -> Result<()> {
+) -> Result<Option<Instant>> {
     links.retain(|pair, _| desired.contains(pair) && !policy.skipped.contains(&pair.output_node));
     // Only a fully negotiated stream resets its retry window. One good
     // channel must not hide a persistently refused sibling channel.
@@ -1132,13 +1504,13 @@ fn reconcile_links(
             // Node/port removal can race creation. Let registry removals arrive
             // before retrying; a persistent linking failure still surfaces.
             if policy.skipped.contains(&pair.output_node)
-                || link.created.elapsed() < Duration::from_millis(250)
+                || link.created.elapsed() < LINK_RETRY_INTERVAL
             {
                 continue;
             }
         }
         links.remove(&pair);
-        match OwnedAppLink::new(core, pair, policy.proxy_ids.clone()) {
+        match OwnedAppLink::new(core, pair, policy.proxy_ids.clone(), dirty.clone()) {
             Ok(link) => {
                 links.insert(pair, link);
             }
@@ -1156,7 +1528,18 @@ fn reconcile_links(
         }
     }
     links.retain(|pair, _| !policy.skipped.contains(&pair.output_node));
-    Ok(())
+    let pending = desired.iter().any(|pair| {
+        !policy.skipped.contains(&pair.output_node)
+            && links
+                .get(pair)
+                .is_none_or(|link| !link.negotiated.get() || link.failure.borrow().is_some())
+    });
+    let mut next = pending.then(|| Instant::now() + LINK_RETRY_INTERVAL);
+    if let Some(&earliest) = policy.link_skipped.values().min() {
+        let retry = earliest + LINK_SKIP_BACKOFF;
+        next = Some(next.map_or(retry, |cur| cur.min(retry)));
+    }
+    Ok(next)
 }
 
 fn fatal_capture_error(
@@ -1205,9 +1588,14 @@ struct StreamData {
     samples: Vec<f32>,
     concealed_samples: u64,
     corrupted_chunks: u64,
+    invalid_clock_buffers: u64,
+    invalid_clock_since: Option<Instant>,
     bridged_frames: u64,
     clock_offset: i64,
     sink_monitor: bool,
+    links_synced: Rc<Cell<bool>>,
+    awaiting_peer_since: Option<Instant>,
+    last_monitor_delay: Option<(u32, u64)>,
     links: Rc<RefCell<BTreeMap<u32, (u32, u32)>>>,
     position: *const spa::sys::spa_io_position,
 }
@@ -1221,18 +1609,43 @@ struct GraphClock {
     denom: u32,
 }
 
+fn resolve_monitor_delay(
+    peer: Option<u32>,
+    clock: Option<GraphClock>,
+    graph: u64,
+    last: &mut Option<(u32, u64)>,
+) -> u64 {
+    let Some(peer) = peer else {
+        *last = None;
+        return 0;
+    };
+    let Some(clock) = clock else {
+        // Hold the last valid delay for this peer on a torn clock read rather
+        // than jumping timestamps by a full quantum (21-43 ms).
+        return last
+            .filter(|(prev, _)| *prev == peer)
+            .map_or(0, |(_, delay)| delay);
+    };
+    let delay = monitor_delay(false, Some(peer), clock, graph);
+    *last = Some((peer, delay));
+    delay
+}
+
+/// Returns `true` once invalid graph-clock buffers have persisted for
+/// `INVALID_CLOCK_LIMIT` and capture should fail.
+fn note_invalid_clock(since: &mut Option<Instant>, now: Instant) -> bool {
+    let start = *since.get_or_insert(now);
+    now.saturating_duration_since(start) >= INVALID_CLOCK_LIMIT
+}
+
 impl StreamData {
-    fn monitor_delay(&self, node: u32, graph: u64) -> u64 {
+    fn monitor_delay(&mut self, node: u32, graph: u64) -> u64 {
         if !self.sink_monitor || self.position.is_null() {
             return 0;
         }
-        let Some(peer) = linked_peer(&self.links.borrow(), node) else {
-            return 0;
-        };
-        let Some(clock) = self.graph_clock() else {
-            return 0;
-        };
-        monitor_delay(false, Some(peer), clock, graph)
+        let peer = linked_peer(&self.links.borrow(), node);
+        let clock = peer.and_then(|_| self.graph_clock());
+        resolve_monitor_delay(peer, clock, graph, &mut self.last_monitor_delay)
     }
 
     fn graph_clock(&self) -> Option<GraphClock> {
@@ -1241,7 +1654,7 @@ impl StreamData {
         }
         // The IO mapping belongs to PipeWire until io_changed replaces/removes
         // it on this main loop. Its clock is written by the external driver;
-        // access only aligned scalar fields through atomic loads.
+        // access only aligned scalar fields through atomic Acquire loads.
         let read = || {
             // SAFETY: io_changed validated this native mapping's size/alignment.
             // Read only aligned atomic scalars, not a reference to the whole clock.
@@ -1249,28 +1662,27 @@ impl StreamData {
                 let clock = std::ptr::addr_of!((*self.position).clock);
                 GraphClock {
                     id: AtomicU32::from_ptr(std::ptr::addr_of!((*clock).id).cast_mut())
-                        .load(Ordering::Relaxed),
+                        .load(Ordering::Acquire),
                     nsec: AtomicU64::from_ptr(std::ptr::addr_of!((*clock).nsec).cast_mut())
-                        .load(Ordering::Relaxed),
+                        .load(Ordering::Acquire),
                     duration: AtomicU64::from_ptr(std::ptr::addr_of!((*clock).duration).cast_mut())
-                        .load(Ordering::Relaxed),
+                        .load(Ordering::Acquire),
                     num: AtomicU32::from_ptr(std::ptr::addr_of!((*clock).rate.num).cast_mut())
-                        .load(Ordering::Relaxed),
+                        .load(Ordering::Acquire),
                     denom: AtomicU32::from_ptr(std::ptr::addr_of!((*clock).rate.denom).cast_mut())
-                        .load(Ordering::Relaxed),
+                        .load(Ordering::Acquire),
                 }
             }
         };
-        let clock = read();
-        let next = read();
-        if clock.id != next.id
-            || clock.duration != next.duration
-            || clock.num != next.num
-            || clock.denom != next.denom
-        {
-            return None;
+        for _ in 0..4 {
+            let clock = read();
+            fence(Ordering::Acquire);
+            let next = read();
+            if clock == next {
+                return Some(next);
+            }
         }
-        Some(next)
+        None
     }
 }
 
@@ -1340,13 +1752,20 @@ fn monitor_delay(microphone: bool, peer: Option<u32>, clock: GraphClock, graph: 
 impl Drop for StreamData {
     fn drop(&mut self) {
         // One summary per capture, never a per-buffer log on the callback.
-        if self.concealed_samples > 0 || self.corrupted_chunks > 0 || self.bridged_frames > 0 {
+        if self.concealed_samples > 0
+            || self.corrupted_chunks > 0
+            || self.invalid_clock_buffers > 0
+            || self.bridged_frames > 0
+        {
             isocast_diagnostics::output::deferred(
                 "warn",
                 module_path!(),
                 format!(
-                    "replaced {} non-finite samples with silence; skipped {} corrupted chunks; bridged {} silent application frames",
-                    self.concealed_samples, self.corrupted_chunks, self.bridged_frames
+                    "replaced {} non-finite samples with silence; skipped {} corrupted chunks and {} invalid-clock buffers; bridged {} silent application frames",
+                    self.concealed_samples,
+                    self.corrupted_chunks,
+                    self.invalid_clock_buffers,
+                    self.bridged_frames
                 ),
             );
         }
@@ -1358,11 +1777,17 @@ fn capture_worker(
     channels: Option<&[u32]>,
     sink: &Arc<AudioSink>,
     cancel: &AtomicBool,
-    ready: &mpsc::SyncSender<Result<u32>>,
+    waker: &LoopWaker,
+    ready: &mpsc::SyncSender<Result<StartedCapture>>,
     started: &mut bool,
 ) -> Result<()> {
     let version = pw::sys::require_supported().map_err(anyhow::Error::msg)?;
-    let inventory = enumerate(cancel, matches!(requested, Target::Application(_)))?;
+    let inventory = if matches!(requested, Target::Desktop { .. }) {
+        pw::init();
+        Inventory::default()
+    } else {
+        enumerate(cancel, matches!(requested, Target::Application(_)))?
+    };
     let microphone = matches!(requested, Target::Microphone(_));
     let application = match requested {
         Target::Application(app) => Some(inventory.apps.resolve(app)?),
@@ -1420,8 +1845,9 @@ fn capture_worker(
         // With no target.object the session manager selects the default sink.
         props.insert("stream.capture.sink", "true");
     }
-    let deadline = Instant::now() + TIMEOUT;
+    let opened_mic = target.map(|node| (node.id.clone(), node.name.clone()));
     let mainloop = WorkerLoop::new()?;
+    let _wake = waker.attach(&mainloop);
     let context = capture_context(&mainloop, version)?;
     let core = context
         .connect_rc(None)
@@ -1445,38 +1871,57 @@ fn capture_worker(
         "Isocast audio capture",
         props,
     )?);
-    let registry = core.get_registry_rc()?;
+    let sink_monitor = matches!(requested, Target::Desktop { exclude_own: false });
     let links = Rc::new(RefCell::new(BTreeMap::new()));
-    let added = links.clone();
-    let removed = links.clone();
-    let _registry_listener = registry
-        .add_listener_local()
-        .global(move |global| {
-            if global.type_ != pw::types::ObjectType::Link {
-                return;
-            }
-            let Some(props) = global.props else {
-                return;
-            };
-            let Some(input) = props
-                .get("link.input.node")
-                .and_then(|v| v.parse::<u32>().ok())
-            else {
-                return;
-            };
-            let Some(output) = props
-                .get("link.output.node")
-                .and_then(|v| v.parse::<u32>().ok())
-            else {
-                return;
-            };
-            added.borrow_mut().insert(global.id, (input, output));
-        })
-        .global_remove(move |id| {
-            removed.borrow_mut().remove(&id);
-        })
-        .register();
-    let clock_offset = clock_offset()?;
+    let links_synced = Rc::new(Cell::new(!sink_monitor));
+    // Only sink-monitor capture inspects peer links for one-quantum monitor
+    // delay; keep the listener before the registry in the tuple so it drops first.
+    let _link_watch = if sink_monitor {
+        let registry = core.get_registry_rc()?;
+        let added = links.clone();
+        let removed = links.clone();
+        let listener = registry
+            .add_listener_local()
+            .global(move |global| {
+                if global.type_ != pw::types::ObjectType::Link {
+                    return;
+                }
+                let Some(props) = global.props else {
+                    return;
+                };
+                let Some(input) = props
+                    .get("link.input.node")
+                    .and_then(|v| v.parse::<u32>().ok())
+                else {
+                    return;
+                };
+                let Some(output) = props
+                    .get("link.output.node")
+                    .and_then(|v| v.parse::<u32>().ok())
+                else {
+                    return;
+                };
+                added.borrow_mut().insert(global.id, (input, output));
+            })
+            .global_remove(move |id| {
+                removed.borrow_mut().remove(&id);
+            })
+            .register();
+        let pending = core.sync(0)?;
+        let synced = links_synced.clone();
+        let sync_listener = core
+            .add_listener_local()
+            .done(move |id, seq| {
+                if id == pw::core::PW_ID_CORE && seq == pending {
+                    synced.set(true);
+                }
+            })
+            .register();
+        Some((sync_listener, listener, registry))
+    } else {
+        None
+    };
+    let clock_offset = crate::system::monotonic_offset_nanos()?;
     // Share only the Send sink, never a PipeWire object.
     let data = StreamData {
         application_clock: passive.then(ApplicationClock::default),
@@ -1487,9 +1932,14 @@ fn capture_worker(
         samples: Vec::new(),
         concealed_samples: 0,
         corrupted_chunks: 0,
+        invalid_clock_buffers: 0,
+        invalid_clock_since: None,
         bridged_frames: 0,
         clock_offset,
-        sink_monitor: matches!(requested, Target::Desktop { exclude_own: false }),
+        sink_monitor,
+        links_synced,
+        awaiting_peer_since: None,
+        last_monitor_delay: None,
         links,
         position: std::ptr::null(),
     };
@@ -1600,45 +2050,99 @@ fn capture_worker(
     } else {
         None
     };
+    let watch_synced = Rc::new(Cell::new(app_watch.is_none()));
+    let _watch_sync = if app_watch.is_some() {
+        let pending = core.sync(0)?;
+        let synced = watch_synced.clone();
+        Some(
+            core.add_listener_local()
+                .done(move |id, seq| {
+                    if id == pw::core::PW_ID_CORE && seq == pending {
+                        synced.set(true);
+                    }
+                })
+                .register(),
+        )
+    } else {
+        None
+    };
+    // Start the stream-ready deadline after usb_setup and RT configuration so
+    // USB webcam mics without RTKit still get the full 5 seconds.
+    let deadline = Instant::now() + TIMEOUT;
     let mut app_links = BTreeMap::new();
-    let mut check_realtime = None;
+    let link_dirty = Rc::new(Cell::new(true));
+    let mut last_revision = None;
+    let mut last_node_id = u32::MAX;
+    let mut next_reconcile: Option<Instant> = None;
+    let mut graph_ready = app_watch.is_none();
+    let mut check_realtime: Option<Instant> = None;
     while !cancel.load(Ordering::Acquire) {
-        iterate(&mainloop)?;
-        if check_realtime.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(1)) {
+        let now = Instant::now();
+        let mut wait = waker.idle_timeout();
+        if !*started {
+            wait = wait.min(deadline.saturating_duration_since(now));
+        }
+        if let Some(at) = check_realtime {
+            wait = wait.min((at + Duration::from_secs(1)).saturating_duration_since(now));
+        }
+        if let Some(at) = next_reconcile {
+            wait = wait.min(at.saturating_duration_since(now));
+        }
+        mainloop.iterate(wait)?;
+        let now = Instant::now();
+        if check_realtime
+            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(1))
+        {
             // RTKit grants asynchronously and can silently deny a request.
             // Observe the actual data thread, never mistake a request for a grant.
             check_realtime = None;
             capture_loop.configure(&context, &stream, cancel, false)?;
         }
-        let mut graph_ready = true;
         if let Some(watch) = &app_watch {
-            let apps = watch.state.borrow();
+            let revision = watch.state.borrow().revision;
             let id = stream.node_id();
-            let (desired, ready) = if let Some(identity) = &application {
-                (
-                    apps.desired_links(identity, id, &mut link_policy, *started)?,
-                    apps.ready(identity, id),
-                )
-            } else {
-                apps.desktop_links(id, &mut link_policy, *started)?
-            };
-            drop(apps);
-            reconcile_links(&core, &desired, &mut app_links, &mut link_policy, *started)?;
-            graph_ready = ready
-                && desired.iter().all(|pair| {
-                    app_links.get(pair).is_some_and(|link| {
-                        link.negotiated.get() && link.failure.borrow().is_none()
-                    })
-                });
+            let dirty = link_dirty.replace(false);
+            let due = next_reconcile.is_some_and(|at| now >= at);
+            if last_revision != Some(revision) || id != last_node_id || dirty || due {
+                last_revision = Some(revision);
+                last_node_id = id;
+                let apps = watch.state.borrow();
+                let (desired, links_ready) = if let Some(identity) = &application {
+                    (
+                        apps.desired_links(identity, id, &mut link_policy, *started)?,
+                        apps.ready(identity, id),
+                    )
+                } else {
+                    apps.desktop_links(id, &mut link_policy, *started)?
+                };
+                drop(apps);
+                next_reconcile = reconcile_links(
+                    &core,
+                    &desired,
+                    &mut app_links,
+                    &mut link_policy,
+                    &link_dirty,
+                    *started,
+                )?;
+                graph_ready = links_ready
+                    && desired.iter().all(|pair| {
+                        app_links.get(pair).is_some_and(|link| {
+                            link.negotiated.get() && link.failure.borrow().is_none()
+                        })
+                    });
+            }
         }
         let mut state = status.borrow_mut();
         if let Some(error) = state.error.take() {
             bail!("{error}");
         }
         if !*started {
-            if let Some(count) = state.ready.filter(|_| graph_ready) {
+            if let Some(count) = state.ready.filter(|_| graph_ready && watch_synced.get()) {
                 ready
-                    .send(Ok(count))
+                    .send(Ok(StartedCapture {
+                        channels: count,
+                        microphone: opened_mic.clone(),
+                    }))
                     .context("PipeWire startup caller disconnected")?;
                 *started = true;
                 drop(setup.take());
@@ -1647,7 +2151,7 @@ fn capture_worker(
                 }
             } else {
                 ensure!(
-                    Instant::now() < deadline,
+                    now < deadline,
                     "PipeWire audio stream or initial application links were not ready within 5 seconds; check the session manager and selected device"
                 );
             }
@@ -1704,39 +2208,75 @@ fn process(stream: &pw::stream::Stream, state: &mut StreamData) -> Result<()> {
         if chunk.size == 0 {
             continue;
         }
-        ensure!(
-            data.maxsize as usize <= MAX_BUFFER_BYTES,
-            "audio.buffer: exceeds 16 MiB limit"
-        );
-        ensure!(!data.data.is_null(), "audio.buffer: samples are not mapped");
-        ensure!(
-            data.type_ == spa::sys::SPA_DATA_MemPtr || data.type_ == spa::sys::SPA_DATA_MemFd,
-            "audio.buffer: unsupported data memory type {}",
-            data.type_
-        );
-        // SAFETY: MAP_BUFFERS supplies a mapping of maxsize bytes, bounded
-        // above; we only read it while the buffer is dequeued.
-        let bytes =
-            unsafe { std::slice::from_raw_parts(data.data.cast::<u8>(), data.maxsize as usize) };
-        let concealed = convert(
-            bytes,
-            chunk.offset as usize,
-            chunk.size as usize,
-            chunk.stride,
-            state.channels,
-            &state.pick,
-            &mut state.samples,
-        )?;
-        state.concealed_samples = state.concealed_samples.saturating_add(concealed);
+        if state.sink_monitor && state.status.borrow().ready.is_none() {
+            // Wait briefly for the initial Link registry sync and WirePlumber's
+            // new link global before emitting so monitor_delay does not jump
+            // backward by a quantum on startup.
+            let has_peer = linked_peer(&state.links.borrow(), stream.node_id()).is_some();
+            if !state.links_synced.get() || !has_peer {
+                let since = *state.awaiting_peer_since.get_or_insert_with(Instant::now);
+                if since.elapsed() < Duration::from_millis(150) {
+                    continue;
+                }
+            }
+        }
+        if chunk.flags & spa::sys::SPA_CHUNK_FLAG_EMPTY as i32 != 0 {
+            fill_empty_chunk(
+                chunk.size as usize,
+                chunk.stride,
+                state.channels,
+                &state.pick,
+                &mut state.samples,
+            )?;
+        } else {
+            ensure!(
+                data.maxsize as usize <= MAX_BUFFER_BYTES,
+                "audio.buffer: exceeds 16 MiB limit"
+            );
+            ensure!(!data.data.is_null(), "audio.buffer: samples are not mapped");
+            ensure!(
+                data.type_ == spa::sys::SPA_DATA_MemPtr || data.type_ == spa::sys::SPA_DATA_MemFd,
+                "audio.buffer: unsupported data memory type {}",
+                data.type_
+            );
+            // SAFETY: MAP_BUFFERS supplies a mapping of maxsize bytes, bounded
+            // above; we only read it while the buffer is dequeued.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(data.data.cast::<u8>(), data.maxsize as usize)
+            };
+            let concealed = convert(
+                bytes,
+                chunk.offset as usize,
+                chunk.size as usize,
+                chunk.stride,
+                state.channels,
+                &state.pick,
+                &mut state.samples,
+            )?;
+            state.concealed_samples = state.concealed_samples.saturating_add(concealed);
+        }
         if state.samples.is_empty() {
             continue;
         }
-        let timing = stream.time().context("reading PipeWire audio clock")?;
+        let timing = match stream.time() {
+            Ok(timing) if raw.time > 0 && timing.rate().num > 0 && timing.rate().denom > 0 => {
+                state.invalid_clock_since = None;
+                timing
+            }
+            other => {
+                state.invalid_clock_buffers = state.invalid_clock_buffers.saturating_add(1);
+                if note_invalid_clock(&mut state.invalid_clock_since, Instant::now()) {
+                    if let Err(err) = other {
+                        return Err(err).context("reading PipeWire audio clock");
+                    }
+                    bail!(
+                        "audio.timestamp: PipeWire supplied an invalid graph clock for over 1 second"
+                    );
+                }
+                continue;
+            }
+        };
         let rate = timing.rate();
-        ensure!(
-            raw.time > 0 && rate.num > 0 && rate.denom > 0,
-            "audio.timestamp: PipeWire supplied an invalid graph clock"
-        );
         // pw_buffer.time is this buffer's graph-cycle time, even when several
         // cycles queued before this non-RT callback. Subtract the capture path
         // and resampler delay; do not subtract callback latency a second time.
@@ -1778,7 +2318,7 @@ fn process(stream: &pw::stream::Stream, state: &mut StreamData) -> Result<()> {
     Ok(())
 }
 
-fn capture_context(
+pub(crate) fn capture_context(
     mainloop: &WorkerLoop,
     version: (u32, u32, u32),
 ) -> Result<pw::context::ContextRc> {
@@ -1812,10 +2352,7 @@ fn capture_buffers(count: i32) -> Result<Vec<u8>> {
 }
 
 fn realtime_policy(policy: i32) -> bool {
-    matches!(
-        policy & !libc::SCHED_RESET_ON_FORK,
-        libc::SCHED_FIFO | libc::SCHED_RR
-    )
+    crate::system::is_realtime_policy(policy)
 }
 
 fn server_policies() -> Option<Vec<Option<i32>>> {
@@ -1853,14 +2390,24 @@ fn server_policies() -> Option<Vec<Option<i32>>> {
         })?;
     let mut policies = Vec::new();
     for task in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
-        let path = task.ok()?.path();
-        let name = std::fs::read_to_string(path.join("comm")).ok()?;
+        let Ok(task) = task else { continue };
+        let path = task.path();
+        let Ok(name) = std::fs::read_to_string(path.join("comm")) else {
+            continue;
+        };
         if is_data_loop(name.trim_end()) {
-            policies.push(
+            let tid = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.parse::<i32>().ok());
+            // Prefer sched_getscheduler (works without CONFIG_SCHED_DEBUG);
+            // fall back to /proc/<pid>/task/<tid>/sched if unavailable.
+            let policy = tid.and_then(thread_policy).or_else(|| {
                 std::fs::read_to_string(path.join("sched"))
                     .ok()
-                    .and_then(|s| sched_policy(&s)),
-            );
+                    .and_then(|s| sched_policy(&s))
+            });
+            policies.push(policy);
         }
     }
     Some(policies)
@@ -1925,7 +2472,7 @@ pub(crate) fn scheduling_checks() -> [protocol::api::Check; 2] {
     let server = server_policies().unwrap_or_default();
     let capture: Vec<_> = CAPTURE_TIDS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|p| p.into_inner())
         .iter()
         .map(|(_, tid)| tid.and_then(thread_policy))
         .collect();
@@ -1954,7 +2501,7 @@ static CAPTURE_TIDS: Mutex<Vec<(thread::ThreadId, Option<i32>)>> = Mutex::new(Ve
 pub fn audio_scheduling_warning() -> Option<&'static str> {
     CAPTURE_TIDS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|p| p.into_inner())
         .iter()
         .any(|(_, tid)| {
             tid.and_then(thread_policy)
@@ -1967,22 +2514,30 @@ struct CaptureLoop(thread::ThreadId);
 
 impl Drop for CaptureLoop {
     fn drop(&mut self) {
-        CAPTURE_TIDS.lock().unwrap().retain(|(id, _)| *id != self.0);
+        CAPTURE_TIDS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(id, _)| *id != self.0);
     }
 }
 
 fn thread_policy(tid: i32) -> Option<i32> {
-    // SAFETY: reads the kernel policy (including RTKit's out-of-process grants).
-    let policy = unsafe { libc::sched_getscheduler(tid) };
     // module-rt sets RESET_ON_FORK before asking RTKit: a denied thread
     // commonly reports 0x40000000, not plain zero, for SCHED_OTHER.
-    (policy >= 0).then_some(policy & !libc::SCHED_RESET_ON_FORK)
+    crate::system::thread_policy(tid)
+}
+
+fn is_non_realtime(tid: i32) -> bool {
+    thread_policy(tid).is_some_and(|p| !realtime_policy(p))
 }
 
 impl CaptureLoop {
     fn register() -> Self {
         let id = thread::current().id();
-        CAPTURE_TIDS.lock().unwrap().push((id, None));
+        CAPTURE_TIDS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((id, None));
         Self(id)
     }
 
@@ -1996,19 +2551,22 @@ impl CaptureLoop {
         let Some(tid) = capture_loop_tid(context, stream) else {
             return Ok(false);
         };
+        // Try an existing RLIMIT_RTPRIO grant before waiting on RTKit so
+        // authorized hosts skip the 1-second grace sleep.
+        if is_non_realtime(tid) {
+            try_direct_realtime(tid);
+        }
         if allow_grace {
             let until = Instant::now() + Duration::from_secs(1);
-            while thread_policy(tid) == Some(libc::SCHED_OTHER)
-                && Instant::now() < until
-                && !cancel.load(Ordering::Acquire)
+            while is_non_realtime(tid) && Instant::now() < until && !cancel.load(Ordering::Acquire)
             {
                 thread::sleep(POLL);
             }
         }
-        if thread_policy(tid) == Some(libc::SCHED_OTHER) {
+        if is_non_realtime(tid) {
             try_direct_realtime(tid);
         }
-        if thread_policy(tid) == Some(libc::SCHED_OTHER) {
+        if is_non_realtime(tid) {
             request_non_rt_buffers(stream)?;
             static WARN: std::sync::Once = std::sync::Once::new();
             WARN.call_once(|| {
@@ -2017,7 +2575,7 @@ impl CaptureLoop {
         }
         if let Some(entry) = CAPTURE_TIDS
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .iter_mut()
             .find(|(id, _)| *id == self.0)
         {
@@ -2028,31 +2586,16 @@ impl CaptureLoop {
 }
 
 fn try_direct_realtime(tid: i32) {
-    // Only our connected stream's data thread, never the server, engine or
-    // main loop. Respect the administrator's soft limit; don't raise it.
-    // SAFETY: getrlimit initializes limit on success; tid belongs to the
-    // live context and stream whose sole owner is this worker.
-    unsafe {
-        let mut limit = std::mem::MaybeUninit::uninit();
-        if libc::getrlimit(libc::RLIMIT_RTPRIO, limit.as_mut_ptr()) == 0 {
-            let priority = limit.assume_init().rlim_cur.min(20) as i32;
-            // PipeWire 1.0.5's RTKit helper can clamp RLIMIT_RTTIME to
-            // zero when the service is masked. Don't make the recorder
-            // eligible for SIGXCPU/SIGKILL on its first RT timeslice.
-            if priority > 0
-                && libc::getrlimit(libc::RLIMIT_RTTIME, limit.as_mut_ptr()) == 0
-                && limit.assume_init().rlim_cur > 0
-                && thread_policy(tid) == Some(libc::SCHED_OTHER)
-            {
-                libc::sched_setscheduler(
-                    tid,
-                    libc::SCHED_RR | libc::SCHED_RESET_ON_FORK,
-                    &libc::sched_param {
-                        sched_priority: priority,
-                    },
-                );
-            }
-        }
+    // Only our connected stream's data thread; respects RLIMIT_RTPRIO and
+    // requires RLIMIT_RTTIME >= MIN_RTTIME_US to avoid SIGXCPU/SIGKILL.
+    let _ = crate::system::try_sched_rr(tid, 20);
+}
+
+pub(crate) fn boost_data_loop(context: &pw::context::Context, stream: &pw::stream::Stream) {
+    if let Some(tid) = capture_loop_tid(context, stream)
+        && is_non_realtime(tid)
+    {
+        try_direct_realtime(tid);
     }
 }
 
@@ -2073,16 +2616,25 @@ fn capture_loop_tid(context: &pw::context::Context, stream: &pw::stream::Stream)
         _seq: u32,
         _data: *const std::ffi::c_void,
         _size: usize,
-        _user_data: *mut std::ffi::c_void,
+        user_data: *mut std::ffi::c_void,
     ) -> i32 {
-        // SAFETY: this reads only the calling thread's kernel ID.
-        unsafe { libc::gettid() }
+        // SAFETY: `user_data` is an owned `Arc<AtomicI32>` transferred via
+        // `Arc::into_raw` for this single non-blocking invoke.
+        unsafe {
+            let slot = Arc::from_raw(user_data.cast::<AtomicI32>());
+            slot.store(libc::gettid(), Ordering::Release);
+        }
+        0
     }
 
-    // SAFETY: the context owns this live data loop. Its owning worker is the
-    // sole outside writer of the invoke queue (as for stream/node operations).
-    // The blocking invoke returns the callback result and borrows no data.
-    unsafe {
+    let slot = Arc::new(AtomicI32::new(0));
+    let raw_slot = Arc::into_raw(slot.clone())
+        .cast_mut()
+        .cast::<std::ffi::c_void>();
+    // SAFETY: the context owns this live data loop. Non-blocking invoke avoids
+    // hanging forever on a wedged data loop; `tid` always returns 0, so a
+    // negative return means the callback was neither run nor queued.
+    let self_tid = unsafe {
         // PipeWire 1.1 added per-stream loop selection. Keep compatibility
         // with 1.0.5 (one data loop per capture context).
         let loop_ptr = if let Some(get_loop) = pw::sys::stream_data_loop_fn() {
@@ -2090,12 +2642,16 @@ fn capture_loop_tid(context: &pw::context::Context, stream: &pw::stream::Stream)
         } else {
             let data = pw::sys::pw_context_get_data_loop(context.as_raw_ptr());
             if data.is_null() {
+                drop(Arc::from_raw(raw_slot.cast::<AtomicI32>()));
                 return None;
             }
             pw::sys::pw_data_loop_get_loop(data)
         };
-        let loop_ = loop_ptr.as_ref()?;
-        let id = pw::spa::spa_interface_call_method!(
+        let Some(loop_) = loop_ptr.as_ref() else {
+            drop(Arc::from_raw(raw_slot.cast::<AtomicI32>()));
+            return None;
+        };
+        let rc = pw::spa::spa_interface_call_method!(
             loop_.loop_,
             spa::sys::spa_loop_methods,
             invoke,
@@ -2103,10 +2659,25 @@ fn capture_loop_tid(context: &pw::context::Context, stream: &pw::stream::Stream)
             0,
             std::ptr::null(),
             0,
-            true,
-            std::ptr::null_mut()
+            false,
+            raw_slot
         );
-        (id > 0 && id != libc::gettid()).then_some(id)
+        if rc < 0 {
+            drop(Arc::from_raw(raw_slot.cast::<AtomicI32>()));
+            return None;
+        }
+        libc::gettid()
+    };
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        let id = slot.load(Ordering::Acquire);
+        if id != 0 {
+            return (id > 0 && id != self_tid).then_some(id);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -2127,6 +2698,35 @@ fn selection(count: u32, channels: Option<&[u32]>) -> Result<Vec<usize>> {
         .into_iter()
         .map(|channel| (channel - 1) as usize)
         .collect())
+}
+
+fn fill_empty_chunk(
+    size: usize,
+    stride: i32,
+    channels: u32,
+    pick: &[usize],
+    output: &mut Vec<f32>,
+) -> Result<()> {
+    ensure!(
+        (1..=MAX_CHANNELS).contains(&channels),
+        "audio.buffer: invalid channel count"
+    );
+    let frame_bytes = channels as usize * std::mem::size_of::<f32>();
+    ensure!(
+        stride == 0 || stride == frame_bytes as i32,
+        "audio.buffer: invalid interleaved stride {stride}"
+    );
+    ensure!(
+        size <= MAX_BUFFER_BYTES && size.is_multiple_of(frame_bytes),
+        "audio.buffer: partial frame or oversized chunk"
+    );
+    ensure!(
+        !pick.is_empty() && pick.len() <= 2 && pick.iter().all(|&c| c < channels as usize),
+        "audio.buffer: invalid selected channels"
+    );
+    output.clear();
+    output.resize(size / frame_bytes * pick.len(), 0.0);
+    Ok(())
 }
 
 fn convert(
@@ -2186,30 +2786,6 @@ fn convert(
         }
     }
     Ok(concealed)
-}
-
-fn clock_offset() -> Result<i64> {
-    // Pick the narrowest of three brackets to minimize scheduling skew. Both
-    // clocks are monotonic, but system::now has its own lazy process origin.
-    let mut best = (i64::MAX, 0);
-    for _ in 0..3 {
-        let before = crate::system::now().as_nanos();
-        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
-        // SAFETY: valid output storage; CLOCK_MONOTONIC matches PipeWire's clock.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("reading PipeWire host clock");
-        }
-        // SAFETY: successful clock_gettime initialized the timespec.
-        let ts = unsafe { ts.assume_init() };
-        let after = crate::system::now().as_nanos();
-        let monotonic = i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec);
-        let offset = i64::try_from(i128::from(before + (after - before) / 2) - monotonic)
-            .context("PipeWire clock offset overflow")?;
-        if after - before < best.0 {
-            best = (after - before, offset);
-        }
-    }
-    Ok(best.1)
 }
 
 fn timestamp(
@@ -2395,6 +2971,7 @@ mod tests {
                 name: Some(name.to_owned()),
                 binary: binary.map(str::to_owned),
                 pid: Some(pid.to_string()),
+                instance: None,
             },
             informed: true,
             playing: true,
@@ -2462,6 +3039,145 @@ mod tests {
         assert!(active(&apps, &mut policy).is_empty());
         apps.ports.remove(&12);
         assert_eq!(active(&apps, &mut policy), stereo);
+
+        // Delayed sink input port and uninformed routed node hold back ready.
+        apps.sink_inputs.insert(10, Some(2));
+        assert_eq!(
+            apps.desktop_links(90, &mut policy, false).unwrap(),
+            (BTreeSet::new(), false)
+        );
+        apps.sink_inputs.insert(10, Some(1));
+        apps.nodes.get_mut(&30).unwrap().informed = false;
+        assert_eq!(
+            apps.desktop_links(90, &mut policy, false).unwrap(),
+            (BTreeSet::new(), false)
+        );
+        apps.nodes.get_mut(&30).unwrap().informed = true;
+        assert!(apps.desktop_links(90, &mut policy, false).unwrap().1);
+
+        // Instance tag excludes our own monitor even with a foreign PID, and
+        // an upstream filter carrying our monitor is excluded too.
+        let mut tagged = app_node(None, "Monitor", None, 999_999);
+        tagged.props.instance = Some(instance_id().to_owned());
+        apps.nodes.insert(60, tagged);
+        let mut filter = app_node(None, "Filter", None, 777_777);
+        filter.non_stream = true;
+        apps.nodes.insert(61, filter);
+        apps.routes.insert(
+            60,
+            AppLink {
+                output_node: 60,
+                output_port: 601,
+                input_node: 61,
+                input_port: 610,
+            },
+        );
+        apps.routes.insert(
+            61,
+            AppLink {
+                output_node: 61,
+                output_port: 611,
+                input_node: 10,
+                input_port: 11,
+            },
+        );
+        assert_eq!(active(&apps, &mut policy), stereo);
+        // Non-stream producer without our monitor upstream IS tapped, yet not listed as an app.
+        apps.routes.remove(&60);
+        assert!(apps.list().iter().all(|a| a.name != "Filter"));
+        assert!(
+            active(&apps, &mut policy)
+                .iter()
+                .any(|l| l.output_node == 61)
+        );
+        apps.routes.remove(&61);
+
+        // Pro Audio 2-channel AUX0/AUX1 maps to FL/FR.
+        apps.ports.insert(11, audio_port(10, true, "AUX0"));
+        apps.ports.insert(13, audio_port(10, true, "AUX1"));
+        apps.sink_inputs.insert(10, Some(2));
+        apps.routes.insert(
+            31,
+            AppLink {
+                output_node: 30,
+                output_port: 32,
+                input_node: 10,
+                input_port: 13,
+            },
+        );
+        let (aux, ready) = apps.desktop_links(90, &mut policy, false).unwrap();
+        assert!(ready);
+        assert_eq!(
+            aux.iter()
+                .map(|p| (p.output_port, p.input_port))
+                .collect::<Vec<_>>(),
+            [(31, 91), (32, 92)]
+        );
+    }
+
+    #[test]
+    fn link_skip_recovers_on_resume_and_backoff_and_clocks_stay_steady() {
+        let now = Instant::now();
+        let mut policy = AppLinkPolicy::default();
+        let mut nodes = BTreeMap::new();
+        let mut paused = app_node(Some("A"), "Player", None, 100);
+        paused.playing = false;
+        nodes.insert(20, paused);
+        policy.track_nodes_at(&nodes, now);
+        policy.failed(20, true, now, "timeout").unwrap();
+        policy.failed(20, true, now + TIMEOUT, "timeout").unwrap();
+        assert!(policy.skipped.contains(&20));
+        // Transition false -> true clears a link-failure skip.
+        nodes.get_mut(&20).unwrap().playing = true;
+        policy.track_nodes_at(&nodes, now + TIMEOUT + Duration::from_secs(1));
+        assert!(!policy.skipped.contains(&20));
+        // Backoff also clears a link-failure skip without a state transition.
+        let t2 = now + Duration::from_secs(10);
+        policy.failed(20, true, t2, "timeout").unwrap();
+        policy.failed(20, true, t2 + TIMEOUT, "timeout").unwrap();
+        assert!(policy.skipped.contains(&20));
+        policy.track_nodes_at(&nodes, t2 + TIMEOUT + LINK_SKIP_BACKOFF);
+        assert!(!policy.skipped.contains(&20));
+
+        // Torn graph-clock read retains the last valid delay for the same peer.
+        let clock = GraphClock {
+            id: 7,
+            nsec: 1_000_000_000,
+            duration: 1024,
+            num: 1,
+            denom: 48_000,
+        };
+        let mut last = None;
+        let expected = resolve_monitor_delay(Some(7), Some(clock), 1_000_000_000, &mut last);
+        assert!(expected > 20_000_000);
+        assert_eq!(
+            resolve_monitor_delay(Some(7), None, 1_000_000_000, &mut last),
+            expected
+        );
+        assert_eq!(
+            resolve_monitor_delay(Some(8), None, 1_000_000_000, &mut last),
+            0
+        );
+
+        // Transient invalid clocks are tolerated for < 1 s.
+        let mut since = None;
+        assert!(!note_invalid_clock(&mut since, now));
+        assert!(!note_invalid_clock(
+            &mut since,
+            now + Duration::from_millis(999)
+        ));
+        assert!(note_invalid_clock(&mut since, now + INVALID_CLOCK_LIMIT));
+
+        // SPA_CHUNK_FLAG_EMPTY fills silence without reading mapped bytes.
+        let mut out = vec![1.0f32; 3];
+        fill_empty_chunk(4 * 2 * 4, 8, 2, &[0, 1], &mut out).unwrap();
+        assert_eq!(out, vec![0.0; 8]);
+        assert!(fill_empty_chunk(5, 8, 2, &[0, 1], &mut out).is_err());
+
+        let err = validate_desktop_exclude(&["firefox".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("system_audio.exclude"), "{err}");
     }
 
     #[test]

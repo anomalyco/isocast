@@ -1,12 +1,22 @@
 //! H.264/AAC recording through the existing crash-safe packet mux.
 
-use std::time::Duration;
+use std::ffi::CString;
+use std::fs::{File, OpenOptions};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use isocast_engine::record::pressure::PRIORITY_PRESSURE;
 use isocast_engine::{FileWriter, Finished, Kept, RepairedFile, Time, VideoEncoder, WriterSpec};
 use isocast_mux::file::kept::Keeper;
 use isocast_mux::{Config, Framing, Progress, VideoCodec, VideoConfig, VideoPacket, mp4};
-use isocast_protocol::{Codec, Container};
+use isocast_protocol::{CanvasId, Codec, Container};
 
 use crate::audio::{AudioTrack, BLOCK, MAX_BATCH, Packet, RATE};
 use crate::frames::Frame;
@@ -14,11 +24,260 @@ use crate::video_encoder::Encoder;
 
 const FRAME_DURATION: u64 = 2000;
 const MAX_FINISH_SILENCE: u64 = RATE as u64 * 10;
+const SYNC_EVERY: Duration = Duration::from_secs(1);
+const MAX_RESERVATION_HEADER: u64 = 4096;
+
+/// Pinned parent directory and initial empty-file identity, recorded right
+/// after exclusive creation so `cancel()` removes only our unmodified header.
+struct Reservation {
+    dir: File,
+    name: CString,
+    dev: u64,
+    ino: u64,
+    header: Vec<u8>,
+}
+
+fn open_dir_and_child(path: &Path) -> Option<(File, CString, File)> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = CString::new(path.file_name()?.as_bytes()).ok()?;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)
+        .ok()?;
+    let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    // SAFETY: `dir` is an open directory fd and `name` is a single NUL-terminated component.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `openat` returned a freshly owned descriptor.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return None;
+    }
+    Some((dir, name, file))
+}
+
+impl Reservation {
+    fn capture(path: &Path) -> (Option<Self>, Option<File>) {
+        let Some((dir, name, file)) = open_dir_and_child(path) else {
+            return (None, None);
+        };
+        let reservation = (|| {
+            let meta = file.metadata().ok()?;
+            if meta.len() > MAX_RESERVATION_HEADER {
+                return None;
+            }
+            let mut header = vec![0u8; meta.len() as usize];
+            file.read_exact_at(&mut header, 0).ok()?;
+            Some(Self {
+                dir,
+                name,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                header,
+            })
+        })();
+        (reservation, Some(file))
+    }
+
+    fn unlink_if_unchanged(&self) -> std::result::Result<bool, std::io::Error> {
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        // SAFETY: `self.dir` is live and `self.name` is NUL-terminated.
+        let fd = unsafe { libc::openat(self.dir.as_raw_fd(), self.name.as_ptr(), flags) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(true);
+            }
+            return Err(err);
+        }
+        // SAFETY: `openat` returned a freshly owned descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.dev() != self.dev
+            || meta.ino() != self.ino
+            || meta.len() != self.header.len() as u64
+        {
+            return Ok(false);
+        }
+        let mut current = vec![0u8; self.header.len()];
+        file.read_exact_at(&mut current, 0)?;
+        if current != self.header {
+            return Ok(false);
+        }
+        drop(file);
+        // SAFETY: `self.dir` is live and `self.name` is a single NUL-terminated filename.
+        if unsafe { libc::unlinkat(self.dir.as_raw_fd(), self.name.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(true)
+    }
+}
+
+struct SyncState {
+    file: Option<Arc<File>>,
+    pending: Option<Duration>,
+    synced: Duration,
+    error: Option<String>,
+    stop: bool,
+}
+
+/// Coalesces periodic `fdatasync` calls onto one background thread so slow
+/// storage does not stall GPU readback or encoding. Explicit `commit()` and
+/// `finish()` still sync synchronously through `isocast_mux::Writer`.
+struct SyncWorker {
+    shared: Arc<(Mutex<SyncState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+    spawn_failed: bool,
+}
+
+impl SyncWorker {
+    fn new(file: Option<File>) -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(SyncState {
+                    file: file.map(Arc::new),
+                    pending: None,
+                    synced: Duration::ZERO,
+                    error: None,
+                    stop: false,
+                }),
+                Condvar::new(),
+            )),
+            thread: None,
+            spawn_failed: false,
+        }
+    }
+
+    /// Returns `false` if no background file/thread is available and the caller
+    /// should fall back to a synchronous `mux.commit()`.
+    fn request(&mut self, watermark: Duration) -> bool {
+        {
+            let mut state = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+            if state.file.is_none() || self.spawn_failed {
+                return false;
+            }
+            state.pending = Some(state.pending.map_or(watermark, |cur| cur.max(watermark)));
+        }
+        if self.thread.is_none() {
+            let shared = self.shared.clone();
+            match thread::Builder::new()
+                .name("isocast-fdatasync".into())
+                .spawn(move || sync_loop(&shared))
+            {
+                Ok(handle) => self.thread = Some(handle),
+                Err(_) => {
+                    self.spawn_failed = true;
+                    return false;
+                }
+            }
+        }
+        self.shared.1.notify_one();
+        true
+    }
+
+    fn mark_synced(&self, watermark: Option<Duration>) {
+        if let Some(watermark) = watermark {
+            let mut state = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+            if watermark > state.synced {
+                state.synced = watermark;
+            }
+        }
+    }
+
+    fn synced(&self) -> Duration {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .synced
+    }
+
+    fn replace_file(&self, file: Option<File>) {
+        self.shared.0.lock().unwrap_or_else(|p| p.into_inner()).file = file.map(Arc::new);
+    }
+
+    fn take_error(&self) -> Option<String> {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .error
+            .take()
+    }
+
+    fn stop(&mut self) -> Option<String> {
+        {
+            let mut state = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+            state.stop = true;
+            state.pending = None;
+        }
+        self.shared.1.notify_all();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        let mut state = self.shared.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.file = None;
+        state.error.take()
+    }
+}
+
+impl Drop for SyncWorker {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+fn sync_loop(shared: &(Mutex<SyncState>, Condvar)) {
+    let (lock, ready) = shared;
+    loop {
+        let (file, watermark) = {
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            while !state.stop && state.pending.is_none() {
+                state = ready.wait(state).unwrap_or_else(|p| p.into_inner());
+            }
+            if state.stop {
+                return;
+            }
+            let watermark = state.pending.take().unwrap_or(Duration::ZERO);
+            let Some(file) = state.file.clone() else {
+                continue;
+            };
+            (file, watermark)
+        };
+        let result = file.sync_data();
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        match result {
+            Ok(()) => {
+                if watermark > state.synced {
+                    state.synced = watermark;
+                }
+            }
+            Err(err) => {
+                state
+                    .error
+                    .get_or_insert_with(|| format!("syncing media: {err}"));
+            }
+        }
+    }
+}
 
 pub struct Writer {
     spec: WriterSpec,
     encoder: Encoder,
     mux: Option<isocast_mux::Writer>,
+    reservation: Option<Reservation>,
+    syncer: SyncWorker,
+    last_sync_request: Instant,
+    last_synced_fragment: u64,
     keeper: Keeper,
     audio: Vec<AudioTrack>,
     start: Option<Time>,
@@ -26,6 +285,9 @@ pub struct Writer {
     last_video: Option<(Frame, u64)>,
     completed: u64,
     repeated: u64,
+    intentional_drops: u64,
+    prioritized: bool,
+    end_at_last_picture: bool,
     first_video_packet: Option<Box<dyn FnOnce() + Send>>,
     failed: Option<String>,
 }
@@ -76,8 +338,10 @@ impl Writer {
                 .iter()
                 .map(|track| track.config.clone())
                 .collect::<Vec<_>>(),
+            // Periodic fdatasync runs on `SyncWorker` below; explicit commit()
+            // and finish() always flush synchronously inside isocast_mux.
             Config {
-                sync_every: Some(Duration::from_secs(1)),
+                sync_every: None,
                 ..Config::default()
             },
         )
@@ -87,10 +351,15 @@ impl Writer {
                 spec.path.display()
             )
         })?;
+        let (reservation, sync_file) = Reservation::capture(&spec.path);
         Ok(Self {
             spec: spec.clone(),
             encoder,
             mux: Some(mux),
+            reservation,
+            syncer: SyncWorker::new(sync_file),
+            last_sync_request: Instant::now(),
+            last_synced_fragment: 0,
             keeper: Keeper::new(&spec.path),
             audio,
             start: None,
@@ -98,6 +367,9 @@ impl Writer {
             last_video: None,
             completed: 0,
             repeated: 0,
+            intentional_drops: 0,
+            prioritized: false,
+            end_at_last_picture: false,
             first_video_packet: None,
             failed: None,
         })
@@ -107,8 +379,35 @@ impl Writer {
         if let Some(error) = &self.failed {
             bail!("file writer failed: {error}");
         }
+        if let Some(error) = self.syncer.take_error() {
+            bail!("file writer background sync failed: {error}");
+        }
         if self.mux.is_none() {
             bail!("file writer is finished");
+        }
+        Ok(())
+    }
+
+    fn maybe_schedule_sync(&mut self) -> Result<()> {
+        if self.failed.is_some() {
+            return Ok(());
+        }
+        let Some(progress) = self.mux.as_ref().map(isocast_mux::Writer::progress) else {
+            return Ok(());
+        };
+        let fragments = u64::from(progress.fragments);
+        if fragments <= self.last_synced_fragment || self.last_sync_request.elapsed() < SYNC_EVERY {
+            return Ok(());
+        }
+        self.last_synced_fragment = fragments;
+        self.last_sync_request = Instant::now();
+        let watermark = progress.committed.unwrap_or(Duration::ZERO);
+        if !self.syncer.request(watermark)
+            && let Some(mux) = &mut self.mux
+        {
+            let synced = mux.commit()?;
+            self.last_synced_fragment = u64::from(synced.fragments);
+            self.syncer.mark_synced(synced.committed);
         }
         Ok(())
     }
@@ -169,6 +468,15 @@ impl Writer {
         {
             bail!("video.pts: pictures must arrive in strictly increasing order");
         }
+        if !self.prioritized
+            && self.encoder.hardware_accelerated()
+            && !repeated
+            && self.completed > 0
+            && PRIORITY_PRESSURE.load(Ordering::Relaxed) > 0
+        {
+            self.intentional_drops += 1;
+            return Ok(false);
+        }
         self.budget(self.completed + 1, None, !repeated)?;
         let dropped = self.encoder.dropped();
         self.encoder.encode(frame, pts, self.last_video.is_none())?;
@@ -195,6 +503,7 @@ impl Writer {
         self.completed += 1;
         self.repeated += u64::from(repeated);
         self.publish_first_packet();
+        self.maybe_schedule_sync()?;
         Ok(true)
     }
 
@@ -204,6 +513,7 @@ impl Writer {
             mux.audio(index, packet.data, packet.time, packet.samples)?;
         }
         self.publish_first_packet();
+        self.maybe_schedule_sync()?;
         Ok(())
     }
 
@@ -224,16 +534,18 @@ impl Writer {
             bail!("audio.samples: endpoint exceeds the master clock");
         }
         self.budget(self.completed, Some((index, end)), true)?;
-        // A refused call consumes NONE of the caller's samples. Catch up at
-        // most two batches of missing time per call; never move later sound
-        // earlier or allocate silence proportional to an arbitrary timestamp.
-        for _ in 0..2 {
-            let gap = at - self.audio[index].input_frames;
-            if gap == 0 {
-                break;
-            }
-            let packets = self.audio[index].silence(gap.min(MAX_BATCH as u64) as usize)?;
+        // Pad gaps up to MAX_FINISH_SILENCE in bounded MAX_BATCH steps without
+        // allocating proportional to the gap. Callers (record/file.rs) treat
+        // Ok(false) as a dropped batch rather than retrying, so only refuse
+        // gaps exceeding MAX_FINISH_SILENCE (consuming none of `samples`).
+        let mut padded = 0u64;
+        while self.audio[index].input_frames < at && padded < MAX_FINISH_SILENCE {
+            let gap = (at - self.audio[index].input_frames)
+                .min(MAX_FINISH_SILENCE - padded)
+                .min(MAX_BATCH as u64);
+            let packets = self.audio[index].silence(gap as usize)?;
             self.write_audio(index, packets)?;
+            padded += gap;
         }
         if self.audio[index].input_frames != at {
             return Ok(false);
@@ -272,12 +584,21 @@ impl Writer {
             if end < start {
                 bail!("timeline.end: precedes the file start");
             }
-            // Round up once from the origin, never accumulate frame periods.
-            let elapsed = i128::from(end.as_nanos()) - i128::from(start.as_nanos());
-            let frames = (elapsed * i128::from(self.spec.video.fps) + 999_999_999) / 1_000_000_000;
-            u64::try_from(frames)?
+            // Match record/file.rs file_end: round up once from the origin,
+            // treating an end within 1 ns past a frame boundary as that
+            // boundary so truncated tick arithmetic from another origin does
+            // not add an extra frame.
+            let frames = u64::try_from(end.ticks_since(start, self.spec.video.fps))
+                .context("timeline.end: precedes the file start")?;
+            let mut ticks = frames
                 .checked_mul(FRAME_DURATION)
-                .context("timeline.end: overflow")?
+                .context("timeline.end: overflow")?;
+            if self.time_at(ticks)?.as_nanos().saturating_add(1) < end.as_nanos() {
+                ticks = ticks
+                    .checked_add(FRAME_DURATION)
+                    .context("timeline.end: overflow")?;
+            }
+            ticks
         };
         self.time_at(ticks)?;
         if ticks < minimum {
@@ -287,10 +608,11 @@ impl Writer {
         // Validate every track and the aggregate index budget before padding
         // or repeating anything. A bad end still finalizes the valid prefix.
         let mut count = self.completed;
-        let repeat = self
-            .last_video
-            .as_ref()
-            .is_some_and(|(_, at)| *at + FRAME_DURATION < ticks);
+        let repeat = !self.end_at_last_picture
+            && self
+                .last_video
+                .as_ref()
+                .is_some_and(|(_, at)| *at + FRAME_DURATION < ticks);
         count += u64::from(repeat);
         for track in &self.audio {
             // Capture can admit a chunk just before Stop fixes the cut.
@@ -350,6 +672,33 @@ impl Writer {
 impl FileWriter for Writer {
     type Frame = Frame;
 
+    fn monitors_device(&self) -> bool {
+        self.encoder.has_priority()
+    }
+
+    fn poll_device(&mut self) -> Result<()> {
+        self.encoder.release_stale_pressure();
+        Ok(())
+    }
+
+    fn end_at_last_picture(&mut self) {
+        self.end_at_last_picture = true;
+    }
+
+    fn intentional_video_drops(&self) -> u64 {
+        self.intentional_drops + self.encoder.intentional_video_drops()
+    }
+
+    fn prioritize_video(&mut self, canvas: CanvasId) {
+        self.prioritized = true;
+        self.encoder.prioritize_video(canvas);
+    }
+
+    fn skip_video(&mut self, _pts: Time) -> Result<()> {
+        self.encoder.release_stale_pressure();
+        Ok(())
+    }
+
     fn start(&mut self, at: Time) -> Result<()> {
         let result = (|| {
             self.healthy()?;
@@ -390,6 +739,9 @@ impl FileWriter for Writer {
     }
 
     fn finish(mut self, end: Time) -> Result<Finished> {
+        // Release shared encoder pressure before finishing and never refuse
+        // our own repeated tail picture on a secondary canvas.
+        self.encoder.clear_priority();
         if self.failed.is_none() {
             let result = self.finish_tail(end);
             // Even a timestamp/encoder failure must finalize the packets
@@ -403,6 +755,9 @@ impl FileWriter for Writer {
                 .finish()
                 .and_then(|packets| self.write_audio(index, packets));
             let _ = self.keep_error(result);
+        }
+        if let Some(error) = self.syncer.stop() {
+            let _ = self.keep_error::<()>(Err(anyhow!("background sync failed: {error}")));
         }
         let progress = self
             .mux
@@ -428,7 +783,13 @@ impl FileWriter for Writer {
         let Some(mux) = &mut self.mux else {
             return Ok(None);
         };
-        Ok(mux.keep(&mut self.keeper, finishing)?.map(|kept| Kept {
+        let kept = mux.keep(&mut self.keeper, finishing)?;
+        if let Some(path) = kept.as_ref().and_then(|kept| kept.back.as_deref()) {
+            self.reservation = None;
+            let file = open_dir_and_child(path).map(|(_, _, file)| file);
+            self.syncer.replace_file(file);
+        }
+        Ok(kept.map(|kept| Kept {
             message: kept.message,
             back: kept.back,
         }))
@@ -439,18 +800,35 @@ impl FileWriter for Writer {
             // cancel is only for empty files. Preserve unexpectedly accepted
             // audio/video rather than deleting a take with real media.
             if let Err(error) = self.finish(Time::MAX) {
-                eprintln!("Linux writer: cancelled nonempty file retained: {error:#}");
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "Linux writer: cancelled nonempty file retained: {error:#}"
+                );
             }
             return;
         }
-        // Unix cannot atomically unlink a particular inode by its open
-        // descriptor. Do not race a replaced path: retain the empty header
-        // rather than risk deleting somebody else's file after a failed start.
+        let _ = self.syncer.stop();
+        // Check (st_dev, st_ino) and the initial reservation header through the
+        // pinned parent directory fd while `self.mux` still holds the folder
+        // lease; retain the path if it was replaced or modified.
+        match self.reservation.take().map(|r| r.unlink_if_unchanged()) {
+            Some(Ok(true)) => {}
+            Some(Ok(false)) | None => {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "Linux writer: cancelled empty reservation retained (identity changed or unverified): {}",
+                    self.spec.path.display()
+                );
+            }
+            Some(Err(error)) => {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "Linux writer: could not remove cancelled empty reservation {}: {error}",
+                    self.spec.path.display()
+                );
+            }
+        }
         drop(self.mux.take());
-        eprintln!(
-            "Linux writer: cancelled empty reservation retained: {}",
-            self.spec.path.display()
-        );
     }
 
     fn crash_safe(&self) -> bool {
@@ -463,6 +841,9 @@ impl FileWriter for Writer {
             // Partial PCM stays bounded to one hop; committed() never claims
             // that unencoded tail is recoverable.
             let progress = self.mux.as_mut().context("file is finished")?.commit()?;
+            self.last_synced_fragment = u64::from(progress.fragments);
+            self.last_sync_request = Instant::now();
+            self.syncer.mark_synced(progress.committed);
             self.publish_first_packet();
             Ok(progress.committed)
         })();
@@ -470,7 +851,11 @@ impl FileWriter for Writer {
     }
 
     fn committed(&self) -> Option<Duration> {
-        self.mux.as_ref().and_then(|mux| mux.progress().committed)
+        if self.failed.is_some() {
+            return None;
+        }
+        let _ = self.mux.as_ref()?.progress().committed?;
+        Some(self.syncer.synced())
     }
 }
 
@@ -551,10 +936,54 @@ mod tests {
         empty.path = spec.path.with_file_name("empty.mp4");
         Writer::new(&empty).unwrap().cancel();
         assert!(
-            empty.path.exists(),
-            "Unix cancellation must not unlink a potentially replaced path"
+            !empty.path.exists(),
+            "unmodified empty reservation should be removed"
         );
+        // A replaced path at the same name is retained on cancel().
+        let replaced = Writer::new(&empty).unwrap();
+        std::fs::remove_file(&empty.path).unwrap();
+        std::fs::write(&empty.path, b"someone else's file").unwrap();
+        replaced.cancel();
+        assert_eq!(std::fs::read(&empty.path).unwrap(), b"someone else's file");
         std::fs::remove_dir_all(spec.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn end_at_last_picture_one_ns_rounding_and_audio_gap() {
+        let mut base = spec();
+        base.video.fps = 60;
+        let mut pool = crate::frames::FramePool::new(32, 32).unwrap();
+        let frame = pool
+            .draw(&mut |pixels, _| pixels.fill(64))
+            .unwrap()
+            .unwrap();
+        let start = Time::from_nanos(1_000_000_000);
+
+        // 1 ns past a frame boundary does not add a repeated frame.
+        let mut writer = Writer::new(&base).unwrap();
+        writer.start(start).unwrap();
+        assert!(writer.append_video(&frame, start).unwrap());
+        let done = writer
+            .finish(start.add_ticks(1, 60) + Duration::from_nanos(1))
+            .unwrap();
+        assert_eq!(done.repeated, 0);
+
+        // end_at_last_picture suppresses repeating the pre-outage frame, and a
+        // 1-second audio gap (> 2 * MAX_BATCH) is padded without dropping PCM.
+        let mut outage = base.clone();
+        outage.path = base.path.with_file_name("outage.mp4");
+        let mut writer = Writer::new(&outage).unwrap();
+        writer.start(start).unwrap();
+        assert!(writer.append_video(&frame, start).unwrap());
+        assert!(
+            writer
+                .append_audio(0, &[f32::NAN, 0.0], start.add_ticks(RATE as u64, RATE))
+                .unwrap()
+        );
+        writer.end_at_last_picture();
+        let done = writer.finish(start.add_ticks(61, 60)).unwrap();
+        assert_eq!(done.repeated, 0);
+        std::fs::remove_dir_all(base.path.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -7,15 +7,19 @@
  * https://docs.nvidia.com/cuda/archive/12.8.1/cuda-driver-api/group__CUDA__CTX.html
  * https://docs.nvidia.com/cuda/archive/12.8.1/cuda-driver-api/group__CUDA__TYPES.html
  */
+#define _POSIX_C_SOURCE 200809L
+
 #include "nvenc.h"
 #include "nvEncodeAPI.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Narrow Linux CUDA driver ABI; load explicit v2 symbols, not the newer
  * cuCtxCreate variants with different arguments. No toolkit headers needed.
@@ -28,8 +32,21 @@ typedef unsigned long long CUdeviceptr;
 #else
 typedef unsigned int CUdeviceptr;
 #endif
-enum { CUDA_SUCCESS = 0, CU_CTX_SCHED_BLOCKING_SYNC = 0x04,
-       CU_CTX_SYNC_MEMOPS = 0x80 };
+enum {
+    CUDA_SUCCESS = 0,
+    CUDA_ERROR_OUT_OF_MEMORY = 2,
+    CUDA_ERROR_NO_DEVICE = 100,
+    CUDA_ERROR_INVALID_DEVICE = 101,
+    CUDA_ERROR_SYSTEM_DRIVER_MISMATCH = 803,
+    CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE = 804,
+    CU_CTX_SCHED_BLOCKING_SYNC = 0x04,
+    CU_CTX_SYNC_MEMOPS = 0x80,
+};
+
+enum {
+    ENCODE_LOCK_TIMEOUT_MS = 5000,
+    CLOSE_LOCK_TIMEOUT_MS = 500,
+};
 
 struct Cuda {
     CUresult (*init)(unsigned int);
@@ -61,8 +78,23 @@ struct Driver {
 static struct Driver driver;
 static pthread_once_t driver_once = PTHREAD_ONCE_INIT;
 
+/* One refcounted floating CUDA context shared across live sessions on device 0.
+ * CUDA contexts are thread-safe to push onto multiple host threads' stacks at
+ * once; a poisoned context (lost device / failed push / hung lock) is detached
+ * from `shared_ctx` and destroyed once its last holder closes.
+ */
+struct SharedCtx {
+    CUcontext handle;
+    size_t refs;
+    int poisoned;
+};
+
+static pthread_mutex_t ctx_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct SharedCtx *shared_ctx = NULL;
+
 struct IcNvenc {
     struct Cuda cuda;
+    struct SharedCtx *shared;
     CUcontext context;
     CUdeviceptr device_input;
     void *session;
@@ -78,11 +110,96 @@ struct IcNvenc {
     uint32_t frame_index;
     uint8_t headers[NV_MAX_SEQ_HDR_LEN];
     uint32_t header_size;
+    int dyn_bitrate;
     int initialized;
     int pending;
+    int need_more_input;
     int locked;
+    int lock_failed;
+    int lock_timed_out;
+    int ctx_lost;
     int failed;
 };
+
+static void set_kind(int *err_kind, int kind)
+{
+    if (err_kind)
+        *err_kind = kind;
+}
+
+static int classify_nv_open(NVENCSTATUS status)
+{
+    switch (status) {
+    case NV_ENC_ERR_NO_ENCODE_DEVICE:
+    case NV_ENC_ERR_UNSUPPORTED_DEVICE:
+    case NV_ENC_ERR_INVALID_VERSION:
+    case NV_ENC_ERR_UNIMPLEMENTED:
+        return IC_NVENC_ERR_PERMANENT;
+    case NV_ENC_ERR_OUT_OF_MEMORY:
+    case NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY:
+        return IC_NVENC_ERR_SESSION_LIMIT;
+    default:
+        return IC_NVENC_ERR_TRANSIENT;
+    }
+}
+
+static int classify_cu_init(CUresult status)
+{
+    switch (status) {
+    case CUDA_ERROR_NO_DEVICE:
+    case CUDA_ERROR_INVALID_DEVICE:
+    case CUDA_ERROR_SYSTEM_DRIVER_MISMATCH:
+    case CUDA_ERROR_COMPAT_NOT_SUPPORTED_ON_DEVICE:
+        return IC_NVENC_ERR_PERMANENT;
+    case CUDA_ERROR_OUT_OF_MEMORY:
+    default:
+        return IC_NVENC_ERR_TRANSIENT;
+    }
+}
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void sleep_us(unsigned int us)
+{
+    struct timespec req;
+    req.tv_sec = (time_t)(us / 1000000u);
+    req.tv_nsec = (long)((us % 1000000u) * 1000u);
+    while (nanosleep(&req, &req) == -1 && errno == EINTR) {
+    }
+}
+
+static NVENCSTATUS lock_bitstream_bounded(IcNvenc *e, NV_ENC_LOCK_BITSTREAM *lock,
+                                          uint64_t timeout_ms, int *timed_out)
+{
+    uint64_t start = monotonic_ms();
+    unsigned int delay_us = 100;
+    unsigned int attempts = 0;
+    if (timed_out)
+        *timed_out = 0;
+    for (;;) {
+        NVENCSTATUS status;
+        memset(lock, 0, sizeof(*lock));
+        lock->version = NV_ENC_LOCK_BITSTREAM_VER;
+        lock->outputBitstream = e->bitstream;
+        lock->doNotWait = 1;
+        status = e->api.nvEncLockBitstream(e->session, lock);
+        if (status != NV_ENC_ERR_LOCK_BUSY)
+            return status;
+        if (++attempts > 10000u || monotonic_ms() - start >= timeout_ms) {
+            if (timed_out)
+                *timed_out = 1;
+            return status;
+        }
+        sleep_us(delay_us);
+        delay_us = delay_us < 1000u ? delay_us * 2u : 2000u;
+    }
+}
 
 static void clear_error(char *error, size_t capacity)
 {
@@ -107,6 +224,8 @@ static int nv_check(IcNvenc *e, NVENCSTATUS status, const char *function,
     const char *detail = NULL;
     if (status == NV_ENC_SUCCESS)
         return 0;
+    if (e && status == NV_ENC_ERR_DEVICE_NOT_EXIST)
+        e->ctx_lost = 1;
     if (e && e->session && e->api.nvEncGetLastErrorString)
         detail = e->api.nvEncGetLastErrorString(e->session);
     return fail(error, capacity, "%s: NVENC status %d%s%s", function,
@@ -147,12 +266,20 @@ static int load_libraries(struct Driver *e, char *error, size_t error_cap)
     uint32_t version = 0;
     uint32_t required = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
 
+    dlerror();
     e->cuda_library = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!e->cuda_library)
-        return fail(error, error_cap, "dlopen(libcuda.so.1): %s", dlerror());
+    if (!e->cuda_library) {
+        const char *detail = dlerror();
+        return fail(error, error_cap, "dlopen(libcuda.so.1): %s",
+                    detail ? detail : "unknown error");
+    }
+    dlerror();
     e->nvenc_library = dlopen("libnvidia-encode.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!e->nvenc_library)
-        return fail(error, error_cap, "dlopen(libnvidia-encode.so.1): %s", dlerror());
+    if (!e->nvenc_library) {
+        const char *detail = dlerror();
+        return fail(error, error_cap, "dlopen(libnvidia-encode.so.1): %s",
+                    detail ? detail : "unknown error");
+    }
 
 #define LOAD(library, name, target) do { \
     if (load_symbol(library, name, &(target), sizeof(target), error, error_cap) < 0) \
@@ -235,6 +362,92 @@ static int use_driver(IcNvenc *e, char *error, size_t error_cap)
     return 0;
 }
 
+static int acquire_context(const struct Cuda *cuda, CUdevice device,
+                           struct SharedCtx **out, int *err_kind,
+                           char *error, size_t error_cap)
+{
+    struct SharedCtx *sc;
+    CUcontext handle = NULL;
+    CUcontext popped = NULL;
+    CUresult status;
+
+    pthread_mutex_lock(&ctx_lock);
+    if (shared_ctx && !shared_ctx->poisoned) {
+        if (shared_ctx->refs == SIZE_MAX) {
+            pthread_mutex_unlock(&ctx_lock);
+            set_kind(err_kind, IC_NVENC_ERR_TRANSIENT);
+            return fail(error, error_cap, "CUDA context refcount overflow");
+        }
+        ++shared_ctx->refs;
+        *out = shared_ctx;
+        pthread_mutex_unlock(&ctx_lock);
+        return 0;
+    }
+    sc = calloc(1, sizeof(*sc));
+    if (!sc) {
+        pthread_mutex_unlock(&ctx_lock);
+        set_kind(err_kind, IC_NVENC_ERR_TRANSIENT);
+        return fail(error, error_cap, "CUDA context: allocation failed");
+    }
+    /* Device 0 may differ from Vulkan's adapter. CPU-copy input makes that
+     * safe, but this is not GPU affinity selection or a zero-copy path.
+     * SYNC_MEMOPS makes the HtoD upload complete before NVENC use.
+     */
+    status = cuda->ctx_create(&handle,
+                              CU_CTX_SCHED_BLOCKING_SYNC | CU_CTX_SYNC_MEMOPS,
+                              device);
+    if (status != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&ctx_lock);
+        free(sc);
+        set_kind(err_kind, classify_cu_init(status));
+        return cu_check(status, "cuCtxCreate_v2", error, error_cap);
+    }
+    /* Creation pushes the context; float it immediately so every caller uses
+     * the same balanced push/pop discipline.
+     */
+    status = cuda->ctx_pop(&popped);
+    if (status != CUDA_SUCCESS || popped != handle) {
+        pthread_mutex_unlock(&ctx_lock);
+        cuda->ctx_destroy(handle);
+        free(sc);
+        set_kind(err_kind, IC_NVENC_ERR_TRANSIENT);
+        if (status != CUDA_SUCCESS)
+            return cu_check(status, "cuCtxPopCurrent_v2", error, error_cap);
+        return fail(error, error_cap, "cuCtxPopCurrent_v2: unexpected CUDA context");
+    }
+    sc->handle = handle;
+    sc->refs = 1;
+    sc->poisoned = 0;
+    shared_ctx = sc;
+    *out = sc;
+    pthread_mutex_unlock(&ctx_lock);
+    return 0;
+}
+
+static void release_context(const struct Cuda *cuda, struct SharedCtx *sc, int poison)
+{
+    CUcontext destroy = NULL;
+    if (!sc)
+        return;
+    pthread_mutex_lock(&ctx_lock);
+    if (poison) {
+        sc->poisoned = 1;
+        if (shared_ctx == sc)
+            shared_ctx = NULL;
+    }
+    if (sc->refs > 0)
+        --sc->refs;
+    if (sc->refs == 0) {
+        if (shared_ctx == sc)
+            shared_ctx = NULL;
+        destroy = sc->handle;
+        free(sc);
+    }
+    pthread_mutex_unlock(&ctx_lock);
+    if (destroy)
+        cuda->ctx_destroy(destroy);
+}
+
 static int enter(IcNvenc *e, char *error, size_t error_cap)
 {
     if (!e)
@@ -243,6 +456,7 @@ static int enter(IcNvenc *e, char *error, size_t error_cap)
         return fail(error, error_cap, "encoder: failed; close this stream, do not retry frames");
     if (cu_check(e->cuda.ctx_push(e->context), "cuCtxPushCurrent_v2",
                  error, error_cap) < 0) {
+        e->ctx_lost = 1;
         e->failed = 1;
         return -1;
     }
@@ -254,6 +468,7 @@ static int leave(IcNvenc *e, int result, char *error, size_t error_cap)
     CUcontext popped = NULL;
     CUresult status = e->cuda.ctx_pop(&popped);
     if (status != CUDA_SUCCESS || popped != e->context) {
+        e->ctx_lost = 1;
         e->failed = 1;
         if (result < 0)
             return result; /* Preserve the original failure. */
@@ -289,7 +504,7 @@ static int get_cap(IcNvenc *e, NV_ENC_CAPS capability, int *value,
  * creation failure, never an allocation sized by an unchecked count.
  */
 static int check_support(IcNvenc *e, uint32_t width, uint32_t height,
-                         uint32_t profile,
+                         uint32_t profile, int *err_kind,
                          char *error, size_t error_cap)
 {
     GUID guids[64];
@@ -308,8 +523,10 @@ static int check_support(IcNvenc *e, uint32_t width, uint32_t height,
     QUERY(e->api.nvEncGetEncodeGUIDCount(e->session, &count), "nvEncGetEncodeGUIDCount");
     COUNT_OK(count, "nvEncGetEncodeGUIDCount");
     QUERY(e->api.nvEncGetEncodeGUIDs(e->session, guids, count, &actual), "nvEncGetEncodeGUIDs");
-    if (actual > count || !has_guid(guids, actual, &NV_ENC_CODEC_H264_GUID))
+    if (actual > count || !has_guid(guids, actual, &NV_ENC_CODEC_H264_GUID)) {
+        set_kind(err_kind, IC_NVENC_ERR_PERMANENT);
         return fail(error, error_cap, "NVENC device 0: H.264 encoding is not supported");
+    }
 
     QUERY(e->api.nvEncGetEncodeProfileGUIDCount(e->session, NV_ENC_CODEC_H264_GUID, &count),
           "nvEncGetEncodeProfileGUIDCount");
@@ -318,17 +535,22 @@ static int check_support(IcNvenc *e, uint32_t width, uint32_t height,
                                           guids, count, &actual), "nvEncGetEncodeProfileGUIDs");
     const GUID *profile_guid = profile ? &NV_ENC_H264_PROFILE_BASELINE_GUID
                                        : &NV_ENC_H264_PROFILE_HIGH_GUID;
-    if (actual > count || !has_guid(guids, actual, profile_guid))
+    if (actual > count || !has_guid(guids, actual, profile_guid)) {
+        if (!profile)
+            set_kind(err_kind, IC_NVENC_ERR_PERMANENT);
         return fail(error, error_cap, "NVENC device 0: H.264 %s profile is not supported",
                     profile ? "Baseline" : "High");
+    }
 
     QUERY(e->api.nvEncGetEncodePresetCount(e->session, NV_ENC_CODEC_H264_GUID, &count),
           "nvEncGetEncodePresetCount");
     COUNT_OK(count, "nvEncGetEncodePresetCount");
     QUERY(e->api.nvEncGetEncodePresetGUIDs(e->session, NV_ENC_CODEC_H264_GUID,
                                          guids, count, &actual), "nvEncGetEncodePresetGUIDs");
-    if (actual > count || !has_guid(guids, actual, &NV_ENC_PRESET_P4_GUID))
+    if (actual > count || !has_guid(guids, actual, &NV_ENC_PRESET_P4_GUID)) {
+        set_kind(err_kind, IC_NVENC_ERR_PERMANENT);
         return fail(error, error_cap, "NVENC device 0: P4 preset is not supported");
+    }
 
     QUERY(e->api.nvEncGetInputFormatCount(e->session, NV_ENC_CODEC_H264_GUID, &count),
           "nvEncGetInputFormatCount");
@@ -341,8 +563,10 @@ static int check_support(IcNvenc *e, uint32_t width, uint32_t height,
         if (formats[i] == NV_ENC_BUFFER_FORMAT_NV12)
             break;
     }
-    if (i == actual)
+    if (i == actual) {
+        set_kind(err_kind, IC_NVENC_ERR_PERMANENT);
         return fail(error, error_cap, "NVENC device 0: NV12 input is not supported");
+    }
 #undef COUNT_OK
 #undef QUERY
 
@@ -383,27 +607,40 @@ static void set_bitrate(NV_ENC_CONFIG *config, uint32_t kbps)
     config->rcParams.vbvInitialDelay = config->rcParams.vbvBufferSize;
 }
 
-static int initialize(IcNvenc *e, uint32_t width, uint32_t height, uint32_t fps,
-                      uint32_t kbps, uint32_t gop, uint32_t qp, uint32_t cbr,
-                      uint32_t profile,
-                      char *error, size_t error_cap)
+static int open_session(IcNvenc *e, int *err_kind, char *error, size_t error_cap)
 {
     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS session = {0};
+    NVENCSTATUS status;
+    session.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+    session.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
+    session.device = e->context;
+    session.apiVersion = NVENCAPI_VERSION;
+    status = e->api.nvEncOpenEncodeSessionEx(&session, &e->session);
+    if (status != NV_ENC_SUCCESS) {
+        /* Never retain a potentially invalid handle for GetLastErrorString/close. */
+        e->session = NULL;
+        set_kind(err_kind, classify_nv_open(status));
+        return nv_check(e, status, "nvEncOpenEncodeSessionEx", error, error_cap);
+    }
+    return 0;
+}
+
+static int initialize(IcNvenc *e, uint32_t width, uint32_t height, uint32_t fps,
+                      uint32_t kbps, uint32_t gop, uint32_t qp, uint32_t cbr,
+                      uint32_t profile, int *err_kind,
+                      char *error, size_t error_cap)
+{
     NV_ENC_PRESET_CONFIG preset = {0};
     NV_ENC_REGISTER_RESOURCE resource = {0};
     NV_ENC_CREATE_BITSTREAM_BUFFER output = {0};
     NV_ENC_CONFIG_H264 *h264;
     NV_ENC_CONFIG_H264_VUI_PARAMETERS *vui;
+    NVENCSTATUS status;
     int modes = 0;
 
-    session.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
-    session.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
-    session.device = e->context;
-    session.apiVersion = NVENCAPI_VERSION;
-    if (nv_check(e, e->api.nvEncOpenEncodeSessionEx(&session, &e->session),
-                 "nvEncOpenEncodeSessionEx", error, error_cap) < 0)
+    if (open_session(e, err_kind, error, error_cap) < 0)
         return -1;
-    if (check_support(e, width, height, profile, error, error_cap) < 0)
+    if (check_support(e, width, height, profile, err_kind, error, error_cap) < 0)
         return -1;
     preset.version = NV_ENC_PRESET_CONFIG_VER;
     preset.presetCfg.version = NV_ENC_CONFIG_VER;
@@ -433,6 +670,12 @@ static int initialize(IcNvenc *e, uint32_t width, uint32_t height, uint32_t fps,
         if (!(modes & e->config.rcParams.rateControlMode))
             return fail(error, error_cap, "NVENC device 0: %s rate control is not supported",
                         cbr ? "CBR" : "VBR");
+        {
+            int supported = 0;
+            if (get_cap(e, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE, &supported,
+                        NULL, 0) == 0)
+                e->dyn_bitrate = supported != 0;
+        }
         set_bitrate(&e->config, kbps);
     } else {
         e->config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
@@ -492,9 +735,11 @@ static int initialize(IcNvenc *e, uint32_t width, uint32_t height, uint32_t fps,
     e->init.enablePTD = 1;
     e->init.enableEncodeAsync = 0;
     e->init.encodeConfig = &e->config;
-    if (nv_check(e, e->api.nvEncInitializeEncoder(e->session, &e->init),
-                 "nvEncInitializeEncoder", error, error_cap) < 0)
-        return -1;
+    status = e->api.nvEncInitializeEncoder(e->session, &e->init);
+    if (status != NV_ENC_SUCCESS) {
+        set_kind(err_kind, classify_nv_open(status));
+        return nv_check(e, status, "nvEncInitializeEncoder", error, error_cap);
+    }
     e->initialized = 1;
     /* Fail here, before Rust can reserve a recording file. */
     if (fetch_headers(e, error, error_cap) < 0)
@@ -530,15 +775,61 @@ static int initialize(IcNvenc *e, uint32_t width, uint32_t height, uint32_t fps,
     return 0;
 }
 
+static int attach_device(IcNvenc *e, int *err_kind, char *error, size_t error_cap)
+{
+    CUdevice device = 0;
+    CUresult cu;
+    if (use_driver(e, error, error_cap) < 0) {
+        set_kind(err_kind, IC_NVENC_ERR_PERMANENT);
+        return -1;
+    }
+    cu = e->cuda.init(0);
+    if (cu != CUDA_SUCCESS) {
+        set_kind(err_kind, classify_cu_init(cu));
+        return cu_check(cu, "cuInit", error, error_cap);
+    }
+    cu = e->cuda.device_get(&device, 0);
+    if (cu != CUDA_SUCCESS) {
+        set_kind(err_kind, classify_cu_init(cu));
+        return cu_check(cu, "cuDeviceGet(0)", error, error_cap);
+    }
+    if (acquire_context(&e->cuda, device, &e->shared, err_kind, error, error_cap) < 0)
+        return -1;
+    e->context = e->shared->handle;
+    return 0;
+}
+
+int ic_nvenc_probe(int *err_kind, char *error, size_t error_cap)
+{
+    IcNvenc *e;
+    int result = -1;
+    clear_error(error, error_cap);
+    set_kind(err_kind, IC_NVENC_ERR_TRANSIENT);
+    e = calloc(1, sizeof(*e));
+    if (!e)
+        return fail(error, error_cap, "probe: allocation failed");
+    if (attach_device(e, err_kind, error, error_cap) == 0 &&
+        enter(e, error, error_cap) == 0) {
+        result = open_session(e, err_kind, error, error_cap);
+        if (result == 0)
+            result = check_support(e, 1280, 720, 0, err_kind, error, error_cap);
+        result = leave(e, result, error, error_cap);
+    }
+    ic_nvenc_close(e);
+    if (result == 0)
+        set_kind(err_kind, IC_NVENC_OK);
+    return result;
+}
+
 IcNvenc *ic_nvenc_open(uint32_t width, uint32_t height, uint32_t fps,
                       uint32_t kbps, uint32_t gop, uint32_t qp, uint32_t cbr,
-                      uint32_t profile,
+                      uint32_t profile, int *err_kind,
                       char *error, size_t error_cap)
 {
     IcNvenc *e;
-    CUdevice device;
     int result;
     clear_error(error, error_cap);
+    set_kind(err_kind, IC_NVENC_ERR_TRANSIENT);
     if (profile > 1) {
         fail(error, error_cap, "profile: valid values are 0 (High), 1 (Constrained Baseline)");
         return NULL;
@@ -561,28 +852,15 @@ IcNvenc *ic_nvenc_open(uint32_t width, uint32_t height, uint32_t fps,
         fail(error, error_cap, "encoder: allocation failed");
         return NULL;
     }
-    if (use_driver(e, error, error_cap) < 0 ||
-        cu_check(e->cuda.init(0), "cuInit", error, error_cap) < 0 ||
-        cu_check(e->cuda.device_get(&device, 0), "cuDeviceGet(0)", error, error_cap) < 0)
-        goto failed;
-    /* Device 0 may differ from Vulkan's adapter. CPU-copy input makes that
-     * safe, but this is not GPU affinity selection or a zero-copy path.
-     * SYNC_MEMOPS makes the HtoD upload complete before NVENC use.
-     */
-    if (cu_check(e->cuda.ctx_create(&e->context,
-                 CU_CTX_SCHED_BLOCKING_SYNC | CU_CTX_SYNC_MEMOPS, device),
-                 "cuCtxCreate_v2", error, error_cap) < 0)
-        goto failed;
-    /* Creation pushes the context. Float it immediately, then use exactly
-     * the same push/pop discipline as every subsequent public operation.
-     */
-    if (leave(e, 0, error, error_cap) < 0)
+    if (attach_device(e, err_kind, error, error_cap) < 0)
         goto failed;
     if (enter(e, error, error_cap) < 0)
         goto failed;
-    result = initialize(e, width, height, fps, kbps, gop, qp, cbr, profile, error, error_cap);
+    result = initialize(e, width, height, fps, kbps, gop, qp, cbr, profile,
+                        err_kind, error, error_cap);
     if (leave(e, result, error, error_cap) < 0)
         goto failed;
+    set_kind(err_kind, IC_NVENC_OK);
     return e;
 
 failed:
@@ -617,25 +895,25 @@ uint8_t *ic_nvenc_staging(IcNvenc *e, size_t *size, size_t *pitch)
     return e->failed ? NULL : e->staging;
 }
 
-int ic_nvenc_encode(IcNvenc *e, int64_t pts, uint32_t force_idr, uint8_t *out,
-                    size_t capacity, size_t *written, int64_t *output_pts,
-                    uint32_t *keyframe, char *error, size_t error_cap)
+int ic_nvenc_encode(IcNvenc *e, int64_t pts, uint32_t force_idr,
+                    IcNvencPacketFn on_packet, void *user,
+                    int64_t *output_pts, uint32_t *keyframe,
+                    char *error, size_t error_cap)
 {
     NV_ENC_MAP_INPUT_RESOURCE map = {0};
     NV_ENC_PIC_PARAMS pic = {0};
     NV_ENC_LOCK_BITSTREAM lock = {0};
     NVENCSTATUS status;
+    int timed_out = 0;
     int result = -1;
 
     clear_error(error, error_cap);
-    if (written)
-        *written = 0;
     if (output_pts)
         *output_pts = 0;
     if (keyframe)
         *keyframe = 0;
-    if (!e || !out || !capacity || !written || !output_pts || !keyframe)
-        return fail(error, error_cap, "encode: encoder and output buffers/pointers required");
+    if (!e || !on_packet || !output_pts || !keyframe)
+        return fail(error, error_cap, "encode: encoder, callback and output pointers required");
     if (force_idr > 1)
         return fail(error, error_cap, "encode: force_idr=0|1");
     if (enter(e, error, error_cap) < 0)
@@ -671,17 +949,26 @@ int ic_nvenc_encode(IcNvenc *e, int64_t pts, uint32_t force_idr, uint8_t *out,
      * Preserve its mapped input/output until EOS + drain in close. Never
      * return an empty successful packet or reuse an in-flight resource.
      */
-    if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT)
+    if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT) {
         e->pending = 1;
+        if (status == NV_ENC_ERR_NEED_MORE_INPUT)
+            e->need_more_input = 1;
+    }
     if (nv_check(e, status, "nvEncEncodePicture (synchronous, no frame buffering)",
                  error, error_cap) < 0)
         goto done;
-    lock.version = NV_ENC_LOCK_BITSTREAM_VER;
-    lock.outputBitstream = e->bitstream;
-    lock.doNotWait = 0; /* Blocking native wait; no timeout guarantee. */
-    if (nv_check(e, e->api.nvEncLockBitstream(e->session, &lock),
-                 "nvEncLockBitstream", error, error_cap) < 0)
+    status = lock_bitstream_bounded(e, &lock, ENCODE_LOCK_TIMEOUT_MS, &timed_out);
+    if (status != NV_ENC_SUCCESS) {
+        e->lock_failed = 1;
+        if (timed_out) {
+            e->lock_timed_out = 1;
+            fail(error, error_cap, "nvEncLockBitstream: timed out after %u ms",
+                 (unsigned int)ENCODE_LOCK_TIMEOUT_MS);
+        } else {
+            nv_check(e, status, "nvEncLockBitstream", error, error_cap);
+        }
         goto done;
+    }
     e->locked = 1;
     /* hwEncodeStatus is not NVENCSTATUS (it reports sub-frame progress).
      * Full-frame synchronous LockBitstream success is the completion signal.
@@ -701,12 +988,12 @@ int ic_nvenc_encode(IcNvenc *e, int64_t pts, uint32_t force_idr, uint8_t *out,
         fail(error, error_cap, "nvEncLockBitstream: empty encoded picture");
         goto done;
     }
-    if (lock.bitstreamSizeInBytes > capacity) {
-        fail(error, error_cap, "encode.capacity: need %u bytes, got %zu; frame accepted, close stream",
-             lock.bitstreamSizeInBytes, capacity);
+    if (on_packet(user, (const uint8_t *)lock.bitstreamBufferPtr,
+                  (size_t)lock.bitstreamSizeInBytes) != 0) {
+        fail(error, error_cap, "encode: packet consumer rejected %u-byte bitstream",
+             lock.bitstreamSizeInBytes);
         goto done;
     }
-    memcpy(out, lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
     result = 0;
 
 done:
@@ -730,7 +1017,6 @@ done:
         e->failed = 1;
     result = leave(e, result, error, error_cap);
     if (result == 0) {
-        *written = lock.bitstreamSizeInBytes;
         *output_pts = pts;
         *keyframe = lock.pictureType == NV_ENC_PIC_TYPE_IDR;
         ++e->frame_index;
@@ -743,23 +1029,26 @@ int ic_nvenc_set_rate(IcNvenc *e, uint32_t kbps, uint32_t fps,
 {
     NV_ENC_RECONFIGURE_PARAMS params = {0};
     NV_ENC_CONFIG config;
-    int supported = 0, result;
+    int result;
     clear_error(error, error_cap);
     if (!e)
         return fail(error, error_cap, "encoder: must not be NULL");
-    if (!kbps || kbps > UINT32_MAX / 1000 || fps < 1 || fps > 60)
-        return fail(error, error_cap, "rate: kbps=1..%u and fps=1..60 required", UINT32_MAX / 1000);
-    if (e->config.rcParams.rateControlMode == NV_ENC_PARAMS_RC_CONSTQP)
-        return fail(error, error_cap, "rate: fixed-QP sessions cannot change bitrate");
+    if (e->failed)
+        return fail(error, error_cap, "encoder: failed; close this stream, do not retry");
+    if (!kbps || kbps > UINT32_MAX / 1000 || fps < 1 || fps > 60) {
+        fail(error, error_cap, "rate: kbps=1..%u and fps=1..60 required", UINT32_MAX / 1000);
+        return IC_NVENC_REFUSED;
+    }
+    if (e->config.rcParams.rateControlMode == NV_ENC_PARAMS_RC_CONSTQP) {
+        fail(error, error_cap, "rate: fixed-QP sessions cannot change bitrate");
+        return IC_NVENC_REFUSED;
+    }
+    if (!e->dyn_bitrate) {
+        fail(error, error_cap, "NVENC device 0: dynamic bitrate changes are not supported");
+        return IC_NVENC_REFUSED;
+    }
     if (enter(e, error, error_cap) < 0)
         return -1;
-    result = get_cap(e, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE, &supported, error, error_cap);
-    if (result < 0)
-        goto done;
-    if (!supported) {
-        result = fail(error, error_cap, "NVENC device 0: dynamic bitrate changes are not supported");
-        goto done;
-    }
     config = e->config;
     set_bitrate(&config, kbps);
     params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
@@ -786,47 +1075,69 @@ void ic_nvenc_close(IcNvenc *e)
     int current = 0;
     if (!e)
         return;
-    if (e->context)
+    if (e->context) {
         current = e->cuda.ctx_push(e->context) == CUDA_SUCCESS;
-    if (e->session) {
-        /* Even an error path attempts EOS and drains the one accepted frame.
-         * With a lost context/device these calls can fail; close is best
-         * effort, and cannot report a packet or promise a bounded wait.
-         */
-        if (e->initialized) {
+        if (!current)
+            e->ctx_lost = 1;
+    }
+    /* Never call NVENC with no context or a foreign thread's CUDA context. */
+    if (current && e->session) {
+        int eos_ok = 0;
+        if (e->initialized && !e->ctx_lost && !e->lock_failed &&
+            (!e->failed || e->need_more_input)) {
             NV_ENC_PIC_PARAMS eos = {0};
+            NVENCSTATUS status;
             eos.version = NV_ENC_PIC_PARAMS_VER;
             eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
-            e->api.nvEncEncodePicture(e->session, &eos);
+            status = e->api.nvEncEncodePicture(e->session, &eos);
+            if (status == NV_ENC_SUCCESS)
+                eos_ok = 1;
+            else if (status == NV_ENC_ERR_DEVICE_NOT_EXIST)
+                e->ctx_lost = 1;
         }
-        if (e->pending && !e->locked) {
+        /* Only drain a buffered NEED_MORE_INPUT frame after EOS succeeded
+         * (nvEncodeAPI.h), never re-block after a failed LockBitstream.
+         */
+        if (e->pending && !e->locked && e->need_more_input && eos_ok &&
+            !e->lock_failed && !e->ctx_lost) {
             NV_ENC_LOCK_BITSTREAM lock = {0};
-            lock.version = NV_ENC_LOCK_BITSTREAM_VER;
-            lock.outputBitstream = e->bitstream;
-            lock.doNotWait = 0;
-            if (e->api.nvEncLockBitstream(e->session, &lock) == NV_ENC_SUCCESS)
+            int timed_out = 0;
+            NVENCSTATUS status = lock_bitstream_bounded(
+                e, &lock, CLOSE_LOCK_TIMEOUT_MS, &timed_out);
+            if (status == NV_ENC_SUCCESS) {
                 e->locked = 1;
+            } else if (timed_out) {
+                e->lock_timed_out = 1;
+            } else if (status == NV_ENC_ERR_DEVICE_NOT_EXIST) {
+                e->ctx_lost = 1;
+            }
         }
-        if (e->locked)
-            e->api.nvEncUnlockBitstream(e->session, e->bitstream);
-        if (e->mapped)
-            e->api.nvEncUnmapInputResource(e->session, e->mapped);
-        if (e->registered)
+        if (e->locked &&
+            e->api.nvEncUnlockBitstream(e->session, e->bitstream) == NV_ENC_SUCCESS) {
+            e->locked = 0;
+            e->pending = 0;
+        }
+        if (e->mapped && !e->pending &&
+            e->api.nvEncUnmapInputResource(e->session, e->mapped) == NV_ENC_SUCCESS) {
+            e->mapped = NULL;
+        }
+        if (e->registered && !e->mapped)
             e->api.nvEncUnregisterResource(e->session, e->registered);
-        if (e->bitstream)
+        if (e->bitstream && !e->pending)
             e->api.nvEncDestroyBitstreamBuffer(e->session, e->bitstream);
-        e->api.nvEncDestroyEncoder(e->session);
+        if (!e->lock_timed_out)
+            e->api.nvEncDestroyEncoder(e->session);
     }
     if (current) {
         CUcontext popped = NULL;
-        if (e->device_input)
+        if (e->device_input && !e->pending)
             e->cuda.mem_free(e->device_input);
-        if (e->staging)
+        if (e->staging && !e->lock_timed_out)
             e->cuda.mem_free_host(e->staging);
-        e->cuda.ctx_pop(&popped);
+        if (e->cuda.ctx_pop(&popped) != CUDA_SUCCESS || popped != e->context)
+            e->ctx_lost = 1;
     }
-    /* Destroy also releases allocations if a lost context prevented free. */
-    if (e->context)
-        e->cuda.ctx_destroy(e->context);
+    if (e->shared)
+        release_context(&e->cuda, e->shared, e->ctx_lost || e->lock_timed_out);
     free(e);
 }

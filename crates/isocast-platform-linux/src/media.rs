@@ -18,18 +18,37 @@ use isocast_protocol::api::{Check, CheckStatus};
 pub(super) const REGISTRY_INIT: Duration = Duration::from_secs(60);
 const OPEN: Duration = Duration::from_millis(7500);
 const SAMPLE: Duration = Duration::from_secs(10);
+/// Cap each socket wait so `setsockopt` is called only when the applied
+/// timeout actually changes (typically once per stream), while still enforcing
+/// the exact overall `until` deadline across partial reads/writes.
+const TIMEOUT_SLICE: Duration = Duration::from_millis(500);
 const FIX: &str = "install the matching isocast-media helper, GStreamer 1.x and its base plugins";
 
 struct Channel {
     socket: UnixStream,
     until: Instant,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    poisoned: bool,
 }
 impl Channel {
     fn remaining(&self) -> io::Result<Duration> {
+        if self.poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "media helper stream closed after earlier error",
+            ));
+        }
         self.until
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or(io::ErrorKind::TimedOut.into())
+    }
+    fn poison(&mut self) {
+        if !self.poisoned {
+            self.poisoned = true;
+            let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        }
     }
     fn body(&mut self, n: usize) -> Result<Vec<u8>> {
         let mut bytes = vec![0; n];
@@ -44,18 +63,52 @@ impl Channel {
         Ok(header)
     }
 }
-// Socket timeout by itself is per syscall and resets on a short read. Recompute
-// the remaining budget for every header field and partial payload instead.
+// Socket timeout by itself is per syscall and resets on a short read. Check the
+// remaining budget on every call, updating SO_RCVTIMEO/SO_SNDTIMEO only when
+// the clamped slice changes and retrying early slice expiries until `until`.
 impl Read for Channel {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket.set_read_timeout(Some(self.remaining()?))?;
-        self.socket.read(buf)
+        loop {
+            let slice = self.remaining()?.min(TIMEOUT_SLICE);
+            if self.read_timeout != Some(slice) {
+                self.socket.set_read_timeout(Some(slice))?;
+                self.read_timeout = Some(slice);
+            }
+            match self.socket.read(buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    // Loop so `remaining()` returns TimedOut once `until` passes.
+                    continue;
+                }
+                other => return other,
+            }
+        }
     }
 }
 impl Write for Channel {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket.set_write_timeout(Some(self.remaining()?))?;
-        self.socket.write(buf)
+        loop {
+            let slice = self.remaining()?.min(TIMEOUT_SLICE);
+            if self.write_timeout != Some(slice) {
+                self.socket.set_write_timeout(Some(slice))?;
+                self.write_timeout = Some(slice);
+            }
+            match self.socket.write(buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                other => return other,
+            }
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -93,6 +146,9 @@ impl Helper {
             channel: Channel {
                 socket,
                 until: Instant::now() + REGISTRY_INIT,
+                read_timeout: None,
+                write_timeout: None,
+                poisoned: false,
             },
             what: format!("GStreamer registry initialization for {what}"),
         };
@@ -113,6 +169,9 @@ impl Helper {
         match f(&mut self.channel) {
             Ok(v) => Ok(v),
             Err(e) => {
+                // Any failed framing/payload step may leave unread bytes in the
+                // socket; poison and shut it down so later calls cannot desync.
+                self.channel.poison();
                 let timed = e.downcast_ref::<io::Error>().is_some_and(|io| {
                     matches!(
                         io.kind(),
@@ -195,29 +254,41 @@ pub fn open_media(path: &Path, part: MediaPart) -> Result<Reader> {
         helper,
         pool: None,
         ended: false,
+        failed: None,
     })
 }
 pub struct Reader {
     helper: Helper,
     pool: Option<FramePool>,
     ended: bool,
+    failed: Option<String>,
 }
 impl Reader {
     fn next<T>(
         &mut self,
         f: impl FnOnce(Header, &mut Channel, &mut Option<FramePool>) -> Result<T>,
     ) -> Result<Option<T>> {
+        if let Some(reason) = &self.failed {
+            bail!("media decoder stream closed after earlier error: {reason}");
+        }
         if self.ended {
             return Ok(None);
         }
         self.helper.channel.until = Instant::now() + SAMPLE;
-        let result = self.helper.call(|c| {
+        let result = match self.helper.call(|c| {
             write_record(c, b"NEXT", &[])?;
             match c.reply()? {
                 Header::End => Ok(None),
                 h => Ok(Some(f(h, c, &mut self.pool)?)),
             }
-        })?;
+        }) {
+            Ok(value) => value,
+            Err(error) => {
+                self.failed = Some(format!("{error:#}"));
+                let _ = self.helper.child.kill();
+                return Err(error);
+            }
+        };
         self.ended = result.is_none();
         Ok(result)
     }

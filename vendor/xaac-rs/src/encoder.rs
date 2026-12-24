@@ -372,14 +372,37 @@ impl Encoder {
                 (&mut ffi.output_config as *mut _) as *mut c_void,
             )
         };
-        check_encoder(create_status)?;
+        // libxaac's IXHEAACE_MEM_FREE only runs inside ixheaace_create for
+        // IA_FATAL_ERROR and resets malloc_count to 0, so calling
+        // ixheaace_delete on any error here is idempotent and prevents leaks
+        // on non-fatal create errors or post-create validation failures.
+        let delete = |ffi: &mut libxaac_sys::ixheaace_user_config_struct| {
+            let _ = unsafe {
+                libxaac_sys::ixheaace_delete((&mut ffi.output_config as *mut _) as *mut c_void)
+            };
+        };
+        if let Err(err) = check_encoder(create_status) {
+            delete(&mut ffi);
+            return Err(err);
+        }
 
-        let input_size = ffi.output_config.input_size as usize;
+        let Ok(input_size) = usize::try_from(ffi.output_config.input_size) else {
+            delete(&mut ffi);
+            return Err(Error::InvalidConfig("encoder reported negative input_size"));
+        };
         let asc_len = ffi.output_config.i_out_bytes.max(0) as usize;
-        let out_ptr = ffi.output_config.mem_info_table[libxaac_sys::IA_MEMTYPE_OUTPUT as usize]
-            .mem_ptr as *const u8;
+        let out_mem = &ffi.output_config.mem_info_table[libxaac_sys::IA_MEMTYPE_OUTPUT as usize];
+        let out_ptr = out_mem.mem_ptr as *const u8;
+        let out_cap = out_mem.ui_size as usize;
         let audio_specific_config = if asc_len == 0 || out_ptr.is_null() {
             Vec::new()
+        } else if asc_len > out_cap {
+            delete(&mut ffi);
+            return Err(Error::InvalidInput {
+                expected: out_cap,
+                actual: asc_len,
+                context: "encoder AudioSpecificConfig",
+            });
         } else {
             unsafe { std::slice::from_raw_parts(out_ptr, asc_len) }.to_vec()
         };
@@ -506,17 +529,26 @@ impl Encoder {
     }
 
     fn encode_pcm_bytes_inner(&mut self, pcm: &[u8]) -> Result<EncodedPacket> {
-        let in_ptr = self.ffi.output_config.mem_info_table[libxaac_sys::IA_MEMTYPE_INPUT as usize]
-            .mem_ptr as *mut u8;
-        let out_ptr = self.ffi.output_config.mem_info_table[libxaac_sys::IA_MEMTYPE_OUTPUT as usize]
-            .mem_ptr as *const u8;
+        let in_mem = &self.ffi.output_config.mem_info_table[libxaac_sys::IA_MEMTYPE_INPUT as usize];
+        let out_mem =
+            &self.ffi.output_config.mem_info_table[libxaac_sys::IA_MEMTYPE_OUTPUT as usize];
+        let (in_ptr, in_cap) = (in_mem.mem_ptr as *mut u8, in_mem.ui_size as usize);
+        let (out_ptr, out_cap) = (out_mem.mem_ptr as *const u8, out_mem.ui_size as usize);
         if in_ptr.is_null() || out_ptr.is_null() {
             return Err(Error::InvalidConfig("encoder buffers were not allocated"));
+        }
+        if pcm.len() > in_cap {
+            return Err(Error::InputTooLarge {
+                capacity: in_cap,
+                actual: pcm.len(),
+            });
         }
 
         unsafe {
             ptr::copy_nonoverlapping(pcm.as_ptr(), in_ptr, pcm.len());
         }
+        self.ffi.output_config.i_out_bytes = 0;
+        self.ffi.output_config.i_bytes_consumed = 0;
 
         let status = unsafe {
             libxaac_sys::ixheaace_process(
@@ -528,6 +560,13 @@ impl Encoder {
         check_encoder(status)?;
 
         let len = self.ffi.output_config.i_out_bytes.max(0) as usize;
+        if len > out_cap {
+            return Err(Error::InvalidInput {
+                expected: out_cap,
+                actual: len,
+                context: "encoder output buffer",
+            });
+        }
         let data = unsafe { std::slice::from_raw_parts(out_ptr, len) }.to_vec();
         Ok(EncodedPacket {
             data,
