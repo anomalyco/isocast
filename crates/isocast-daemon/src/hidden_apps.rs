@@ -100,10 +100,11 @@ fn captures(source: &Source, app: &HiddenApp) -> bool {
 
 /// Whether someone asks for this change themselves, in the app or with
 /// `isocast`. Agents sign as `mcp`; one that doesn't sign isn't known.
-/// Whether the caller is neither a plugin nor an obs-websocket client (a
-/// local client or a paired remote operator window).
+/// Whether the caller is neither a plugin, an MCP client, nor an
+/// obs-websocket client (a local client or a paired remote operator window).
 fn may_unhide() -> bool {
     PluginCaller::current().is_none()
+        && !callers::is_mcp()
         && !matches!(
             callers::current().origin,
             isocast_protocol::caller::Origin::ObsWebsocket { .. }
@@ -391,13 +392,13 @@ pub(crate) fn check_unsupported(
 
 impl Daemon {
     pub(crate) fn hide_app(&self, params: HideAppParams) -> Result<HiddenApps, RpcError> {
-        if !callers::is_local_owner()
+        if !callers::is_local_unrestricted()
             && (params.app.contains(['/', '\\']) || params.app.starts_with('~'))
         {
             return Err(RpcError {
                 code: RpcError::NOT_PERMITTED,
                 message: "params.app: give an app name or bundle id, not a file path, from a \
-                          plugin or another computer"
+                          plugin, MCP client or another computer"
                     .into(),
             });
         }
@@ -416,12 +417,15 @@ impl Daemon {
 
     pub(crate) fn unhide_app(&self, params: UnhideAppParams) -> Result<HiddenApps, RpcError> {
         let app = params.app.trim();
-        // Plugins and obs-websocket clients act without a person deciding this;
-        // paired remote operator windows may still unhide (caller.rs).
+        // Plugins, MCP clients and obs-websocket clients act without a person
+        // deciding this; paired remote operator windows may still unhide.
         if !may_unhide() {
-            let who = match PluginCaller::current() {
-                Some(plugin) => format!("plugin {plugin}"),
-                None => "an obs-websocket client".into(),
+            let who = if let Some(plugin) = PluginCaller::current() {
+                format!("plugin {plugin}")
+            } else if callers::is_mcp() {
+                "an MCP client".into()
+            } else {
+                "an obs-websocket client".into()
             };
             return Err(RpcError {
                 code: RpcError::NOT_PERMITTED,

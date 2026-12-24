@@ -289,6 +289,10 @@ impl CameraSink<Frame> for Producer {
         } // started during a pause
         submit(&mut self.file, &self.last)
     }
+
+    fn clear_last(&mut self) {
+        self.last.clear();
+    }
 }
 
 #[cfg(test)]
@@ -386,6 +390,11 @@ mod tests {
         assert!(sink.send(&white, at).unwrap());
         assert_eq!(rx.recv(&mut pixel).unwrap(), 4);
         assert_eq!(pixel, [235, 128, 235, 128]);
+        sink.clear_last();
+        assert!(!sink.repeat_last().unwrap());
+        assert!(sink.send(&black, at).unwrap());
+        assert_eq!(rx.recv(&mut pixel).unwrap(), 4);
+        assert_eq!(pixel, [16, 128, 16, 128]);
     }
 
     #[test]

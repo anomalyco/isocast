@@ -3,9 +3,9 @@
 //! monitored only, and those only heard as sidechains), plus level meters.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 use isocast_protocol::{AudioSettings, PanLaw, Setup};
@@ -32,17 +32,115 @@ const MAX_FUTURE_PTS: Duration = Duration::from_millis(2500);
 const MAX_INPUT_FRAMES: usize = SAMPLE_RATE as usize * 4;
 /// Bound on retained `MixPlan`s if a mixer is stalled or absent.
 const MAX_PLANS: usize = 64;
-/// Wait when a mixer has no inputs, no outputs, no pending blocks and no
-/// active stinger. Kept well below `MIX_DELAY` so newly attached outputs
-/// (and `Shared::stop_at`, which does not close `packets`) are noticed
-/// without polling every 5 ms.
-const IDLE_WAIT: Duration = Duration::from_millis(100);
 /// Maximum wait while active so `Shared::stop_at` and `mix_drain_until`
-/// remain responsive even during the initial `MIX_DELAY` fill.
+/// remain responsive even if a caller did not register a packet nudge.
 const ACTIVE_WAIT_CAP: Duration = Duration::from_millis(10);
 /// Poll interval while draining and waiting on a stinger chunk (which
 /// arrives through `StingerAudio`, not `packets`).
 const STINGER_DRAIN_WAIT: Duration = Duration::from_millis(5);
+
+type Nudge = Arc<dyn Fn() + Send + Sync>;
+
+/// Leaf wake signal for `Mixer::run`: parks idle mixers on a `Condvar` with
+/// zero periodic wakeups and nudges an active mixer out of
+/// `packets.recv_timeout` on stop, drain, route add, publish, edit, or stinger
+/// switch.
+#[derive(Default)]
+pub(super) struct MixWake {
+    seq: Mutex<u64>,
+    cv: Condvar,
+    in_recv: AtomicBool,
+    nudge: Mutex<(u64, Option<Nudge>)>,
+}
+
+impl MixWake {
+    fn snapshot(&self) -> u64 {
+        *self.seq.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn notify(&self) {
+        {
+            let mut seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+            *seq = seq.wrapping_add(1);
+        }
+        self.cv.notify_all();
+        if self.in_recv.load(Ordering::SeqCst) {
+            let nudge = self
+                .nudge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+                .clone();
+            if let Some(nudge) = nudge {
+                nudge();
+            }
+        }
+    }
+
+    fn wait_since(&self, seen: u64) {
+        let mut seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        while *seq == seen {
+            seq = self.cv.wait(seq).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn wait_timeout_since(&self, seen: u64, timeout: Duration) {
+        let seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.cv.wait_timeout_while(seq, timeout, |cur| *cur == seen));
+    }
+
+    fn set_nudge(&self, nudge: Nudge) -> u64 {
+        let mut slot = self.nudge.lock().unwrap_or_else(|e| e.into_inner());
+        slot.0 = slot.0.wrapping_add(1);
+        slot.1 = Some(nudge);
+        slot.0
+    }
+
+    fn clear_nudge(&self, token: u64) {
+        let mut slot = self.nudge.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.0 == token {
+            slot.1 = None;
+        }
+    }
+}
+
+/// Weak subscriber list of [`MixWake`] handles. Always a leaf lock; never held
+/// while calling [`MixWake::notify`].
+#[derive(Default)]
+pub(super) struct MixWakers(super::Lock<Vec<Weak<MixWake>>>);
+
+impl MixWakers {
+    pub(super) fn watch(&self, wake: &Arc<MixWake>) {
+        let weak = Arc::downgrade(wake);
+        let mut list = self.0.lock();
+        list.retain(|entry| entry.strong_count() > 0);
+        if !list.iter().any(|entry| entry.ptr_eq(&weak)) {
+            list.push(weak);
+        }
+    }
+
+    pub(super) fn notify(&self) {
+        let targets: Vec<Arc<MixWake>> = {
+            let mut list = self.0.lock();
+            if list.is_empty() {
+                return;
+            }
+            list.retain(|entry| entry.strong_count() > 0);
+            list.iter().filter_map(Weak::upgrade).collect()
+        };
+        for wake in targets {
+            wake.notify();
+        }
+    }
+}
+
+fn try_recv_as_timeout<T>(rx: &Receiver<T>) -> Result<T, RecvTimeoutError> {
+    match rx.try_recv() {
+        Ok(item) => Ok(item),
+        Err(TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
+        Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+    }
+}
 
 /// The transition is part of the program, never a source or a sidechain.
 /// Keep its timed PCM across mixer restarts and the live mix's jitter delay:
@@ -86,6 +184,15 @@ impl StingerAudio {
 
     fn is_active(&self) -> bool {
         self.playing.is_some() || !self.chunks.is_empty()
+    }
+
+    fn earliest_start(&self) -> Option<Time> {
+        let playing = self.playing.as_ref().map(|(_, began, _)| *began);
+        let chunk = self.chunks.front().map(|(_, pts, _)| *pts);
+        match (playing, chunk) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub(crate) fn since(&self, id: &str) -> Option<Time> {
@@ -695,11 +802,14 @@ pub(super) struct ProgramAudio<F> {
     /// Next unmixed block timestamp (nanos) reported by `Mixer::run`, or
     /// `i64::MIN` before a mixer has started.
     mixed_until: AtomicI64,
+    wake: Arc<MixWake>,
 }
 
 impl<F> Default for ProgramAudio<F> {
     fn default() -> Self {
+        let wake = Arc::new(MixWake::default());
         let routes = Arc::new(Routes::default());
+        routes.watch_add(&wake);
         // The first publication replaces this placeholder.
         let plan = MixPlan {
             from: Time::MAX,
@@ -713,6 +823,7 @@ impl<F> Default for ProgramAudio<F> {
             routes,
             plans: Mutex::new(VecDeque::from([Arc::new(plan)])),
             mixed_until: AtomicI64::new(i64::MIN),
+            wake,
         }
     }
 }
@@ -726,6 +837,10 @@ impl<F: Clone> ProgramAudio<F> {
         at: Time,
     ) {
         shared.push(self.routes.clone());
+        for routes in &shared {
+            routes.watch_add(&self.wake);
+        }
+        clock.watch_mix(&self.wake);
         let sparse = setup
             .sources
             .iter()
@@ -756,6 +871,31 @@ impl<F: Clone> ProgramAudio<F> {
         while plans.len() > 1 && (plans[1].from <= cutoff || plans.len() > MAX_PLANS) {
             plans.pop_front();
         }
+        drop(plans);
+        self.wake.notify();
+    }
+
+    pub(super) fn wake(&self) {
+        self.wake.notify();
+    }
+
+    fn earliest_output_from(&self) -> Option<Time> {
+        let plans: Vec<Arc<MixPlan<F>>> = self
+            .plans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        plans
+            .iter()
+            .flat_map(|plan| &plan.outputs)
+            .filter_map(|routes| routes.earliest_from())
+            .min()
+    }
+
+    fn earliest_stinger_start(&self) -> Option<Time> {
+        self.latest().stinger.lock().earliest_start()
     }
 
     fn advance(&self, pts: Time) {
@@ -1191,6 +1331,8 @@ pub(super) struct Mixer<F> {
     filters: Option<(Arc<LiveAudioFilters>, Option<u64>)>,
     /// Role reported to plugin filters (`"mix"` or `"monitor"`).
     runs_in: &'static str,
+    /// Optional non-blocking wake into `packets` for active `recv_timeout`.
+    nudge: Option<Nudge>,
 }
 
 impl<F: Clone> Mixer<F> {
@@ -1217,7 +1359,19 @@ impl<F: Clone> Mixer<F> {
             meter,
             filters: None,
             runs_in: "mix",
+            nudge: None,
         }
+    }
+
+    /// Register a non-blocking wake sender so `stop_at` and `mix_drain_until`
+    /// interrupt an active `packets.recv_timeout` immediately.
+    pub(super) fn set_nudge(&mut self, tx: SyncSender<Packet<F>>)
+    where
+        F: Send + 'static,
+    {
+        self.nudge = Some(Arc::new(move || {
+            let _ = tx.try_send(Packet::Skipped { pts: Time::MAX });
+        }));
     }
 
     /// Also take source `id`'s audio, only for other inputs' sidechains
@@ -1351,6 +1505,20 @@ impl<F: Clone> Mixer<F> {
         control: Option<&SessionControl>,
         edits: Receiver<MixEdit>,
     ) {
+        struct ClearNudge<'a>(&'a MixWake, Option<u64>);
+        impl Drop for ClearNudge<'_> {
+            fn drop(&mut self) {
+                if let Some(token) = self.1 {
+                    self.0.clear_nudge(token);
+                }
+            }
+        }
+        let wake = self.program.wake.clone();
+        let _clear_nudge = ClearNudge(&wake, self.nudge.clone().map(|n| wake.set_nudge(n)));
+        shared.watch_mix(&wake);
+        if let Some(control) = control {
+            control.watch_mix(&wake);
+        }
         let epoch = shared.epoch;
         let block = AUDIO_CHUNK as i64;
         // The next session sample to mix.
@@ -1377,6 +1545,7 @@ impl<F: Clone> Mixer<F> {
             ready_until.ticks_since(epoch, SAMPLE_RATE).min(last)
         };
         loop {
+            let wake_seq = wake.snapshot();
             let end = shared.end();
             let last = if end == Time::MAX {
                 i64::MAX
@@ -1402,14 +1571,22 @@ impl<F: Clone> Mixer<F> {
                 && outputs_empty
                 && !stinger_active
                 && end == Time::MAX;
-            let wait = if idle {
+            let mut slept_idle = false;
+            let received = if idle {
                 self.skip_to(epoch, &mut out, ready_sample(before, last), block);
                 if !was_idle {
                     // Clear any stale non-silent program meter reading once.
                     self.meter.add(&[0.0; 2]);
                     was_idle = true;
                 }
-                IDLE_WAIT
+                match self.packets.try_recv() {
+                    Ok(packet) => Ok(packet),
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                        wake.wait_since(wake_seq);
+                        slept_idle = true;
+                        Err(RecvTimeoutError::Timeout)
+                    }
+                }
             } else {
                 was_idle = false;
                 let mut wait = ACTIVE_WAIT_CAP;
@@ -1430,21 +1607,22 @@ impl<F: Clone> Mixer<F> {
                 if let Some(front) = pending.front() {
                     wait = wait.min(front.due.saturating_since(before));
                 }
-                wait
-            };
-            let received = if wait.is_zero() {
-                match self.packets.try_recv() {
-                    Ok(packet) => Ok(packet),
-                    Err(TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
-                    Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                if wait.is_zero() {
+                    try_recv_as_timeout(&self.packets)
+                } else {
+                    wake.in_recv.store(true, Ordering::SeqCst);
+                    let res = if wake.snapshot() != wake_seq {
+                        try_recv_as_timeout(&self.packets)
+                    } else {
+                        self.packets.recv_timeout(wait)
+                    };
+                    wake.in_recv.store(false, Ordering::SeqCst);
+                    if matches!(res, Err(RecvTimeoutError::Disconnected)) {
+                        // Every source has stopped: wait until the next deadline or wake.
+                        wake.wait_timeout_since(wake_seq, wait);
+                    }
+                    res
                 }
-            } else {
-                let res = self.packets.recv_timeout(wait);
-                if matches!(res, Err(RecvTimeoutError::Disconnected)) {
-                    // Every source has stopped: wait until the next deadline.
-                    std::thread::sleep(wait);
-                }
-                res
             };
             // After a stall, several blocks can already be due. Collect the
             // queued PCM before rendering any of them, or the second block
@@ -1453,11 +1631,13 @@ impl<F: Clone> Mixer<F> {
             // get another turn before we render later blocks.
             let now = platform.now();
             let mut first = received.ok();
+            let mut earliest_edit: Option<i64> = None;
             for _ in 0..super::MIX_QUEUE_DEPTH {
                 let packet = first.take().or_else(|| self.packets.try_recv().ok());
                 // A new reader is connected only after its edit was sent.
                 // Check after each receive so its first packet finds its track.
                 while let Ok(edit) = edits.try_recv() {
+                    earliest_edit = Some(earliest_edit.map_or(edit.at, |cur| cur.min(edit.at)));
                     self.edit_inputs(edit, Some(now));
                 }
                 let Some(packet) = packet else { break };
@@ -1492,9 +1672,33 @@ impl<F: Clone> Mixer<F> {
                     self.skip_to(epoch, &mut out, target, block);
                     continue;
                 }
-                if target.saturating_sub(out) > MAX_INPUT_FRAMES as i64 {
+                if !slept_idle && target.saturating_sub(out) > MAX_INPUT_FRAMES as i64 {
                     self.skip_to(epoch, &mut out, target, block);
                 }
+            }
+            if slept_idle {
+                // Jump past an arbitrarily long idle park in O(1) instead of
+                // synthesizing silent blocks for the whole idle span, while
+                // preserving up to MAX_INPUT_FRAMES if wakeup was delayed past
+                // a newly attached output, edit, input packet, or stinger.
+                let latest = ready_sample(now, last);
+                let floor = latest.saturating_sub(MAX_INPUT_FRAMES as i64);
+                let mut target = latest;
+                if let Some(at) = earliest_edit {
+                    target = target.min(at.max(floor));
+                }
+                for input in &self.inputs {
+                    if !input.frames.is_empty() {
+                        target = target.min(input.start.max(floor));
+                    }
+                }
+                if let Some(from) = self.program.earliest_output_from() {
+                    target = target.min(from.ticks_since(epoch, SAMPLE_RATE).max(floor));
+                }
+                if let Some(began) = self.program.earliest_stinger_start() {
+                    target = target.min(began.ticks_since(epoch, SAMPLE_RATE).max(floor));
+                }
+                self.skip_to(epoch, &mut out, target, block);
             }
             if let Some(control) = control {
                 self.law = control.pan_law();

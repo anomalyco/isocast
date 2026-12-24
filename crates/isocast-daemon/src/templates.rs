@@ -85,9 +85,9 @@ impl Daemon {
             }
             _ => return Err(invalid("options.width: give the width and height together")),
         }
-        // A path given on another computer is checked against the folders it
-        // may use when the setup is applied, not here.
-        if crate::callers::current().is_local()
+        // A path given by a plugin, MCP client or another computer is checked
+        // against the folders it may use when the setup is applied, not here.
+        if crate::callers::is_local_unrestricted()
             && let Some(music) = options.music.as_deref().map(str::trim)
             && !music.is_empty()
             && !expand_home(music).is_file()

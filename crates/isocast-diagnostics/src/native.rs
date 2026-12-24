@@ -498,6 +498,33 @@ mod unix {
         }
         Ok(())
     }
+    /// Resolve the relay binary to spawn with `--native-log-relay`.
+    /// `ISOCAST_LOG_RELAY=self` forces `current`; any other non-empty value is
+    /// used verbatim. Otherwise a sibling `isocast-log-relay` is chosen only
+    /// when it is a regular executable file (not a symlink), falling back to
+    /// `current`.
+    fn relay_executable(
+        current: &std::path::Path,
+        override_var: Option<&OsStr>,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(value) = override_var.filter(|value| !value.is_empty()) {
+            if value == OsStr::new("self") {
+                return current.to_path_buf();
+            }
+            return std::path::PathBuf::from(value);
+        }
+        if let Some(dir) = current.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            let candidate = dir.join("isocast-log-relay");
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                && meta.file_type().is_file()
+                && meta.permissions().mode() & 0o111 != 0
+            {
+                return candidate;
+            }
+        }
+        current.to_path_buf()
+    }
     fn spawn_relay(
         folder: &std::path::Path,
         launch: &str,
@@ -539,7 +566,9 @@ mod unix {
         };
         let (pending_marker, ready_marker) = marker_pair(&marker);
         let context = json!({"folder":folder,"launch":launch,"process":process,"pid":std::process::id(),"generation":generation,"boot_pending":true,"marker":marker});
-        let exe = CString::new(std::env::current_exe()?.as_os_str().as_bytes())
+        let current = std::env::current_exe()?;
+        let relay = relay_executable(&current, std::env::var_os("ISOCAST_LOG_RELAY").as_deref());
+        let exe = CString::new(relay.as_os_str().as_bytes())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let arg = c"--native-log-relay";
         let mut env = Vec::new();

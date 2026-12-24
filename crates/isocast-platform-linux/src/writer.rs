@@ -26,6 +26,18 @@ const FRAME_DURATION: u64 = 2000;
 const MAX_FINISH_SILENCE: u64 = RATE as u64 * 10;
 const SYNC_EVERY: Duration = Duration::from_secs(1);
 const MAX_RESERVATION_HEADER: u64 = 4096;
+/// Leave 60 s of recording plus 10 s of `MAX_FINISH_SILENCE` before the
+/// container's sample index budget runs out.
+const SPLIT_HEADROOM_SECS: u64 = 70;
+
+fn below_split_headroom(remaining: usize, fps: u32, audio_tracks: usize) -> bool {
+    let video = u64::from(fps.max(1))
+        .saturating_mul(SPLIT_HEADROOM_SECS)
+        .saturating_add(1);
+    let audio_per_track = (u64::from(RATE) * SPLIT_HEADROOM_SECS).div_ceil(BLOCK);
+    let headroom = video.saturating_add(audio_per_track.saturating_mul(audio_tracks as u64));
+    (remaining as u64) < headroom
+}
 
 /// Pinned parent directory and initial empty-file identity, recorded right
 /// after exclusive creation so `cancel()` removes only our unmodified header.
@@ -439,6 +451,19 @@ impl Writer {
         Ok(Time::from_nanos(
             i64::try_from(nanos).context("timeline: endpoint exceeds master clock")?,
         ))
+    }
+
+    fn remaining_sample_budget(&self) -> usize {
+        let mut used = self.completed;
+        for track in &self.audio {
+            used = used.saturating_add(track.packet_budget(track.input_frames));
+        }
+        let by_input =
+            usize::try_from((mp4::MAX_SAMPLES as u64).saturating_sub(used)).unwrap_or(usize::MAX);
+        match &self.mux {
+            Some(mux) => by_input.min(mux.progress().remaining_samples),
+            None => by_input,
+        }
     }
 
     fn budget(&self, video: u64, changed_audio: Option<(usize, u64)>, tail: bool) -> Result<()> {
@@ -857,6 +882,16 @@ impl FileWriter for Writer {
         let _ = self.mux.as_ref()?.progress().committed?;
         Some(self.syncer.synced())
     }
+
+    fn needs_split(&self) -> bool {
+        self.failed.is_none()
+            && self.mux.is_some()
+            && below_split_headroom(
+                self.remaining_sample_budget(),
+                self.spec.video.fps,
+                self.audio.len(),
+            )
+    }
 }
 
 #[cfg(test)]
@@ -1069,5 +1104,15 @@ mod tests {
             "AAC priming is wrong: impulse at {peak}, expected {impulse} ±4 samples"
         );
         std::fs::remove_dir_all(spec.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn split_headroom_covers_video_and_all_audio_tracks() {
+        // 70 s at 60 fps (+1 tail repeat) = 4201; 70 s of 48 kHz AAC = 3282/track.
+        assert!(!below_split_headroom(7_483, 60, 1));
+        assert!(below_split_headroom(7_482, 60, 1));
+        assert!(!below_split_headroom(56_713, 60, 16));
+        assert!(below_split_headroom(56_712, 60, 16));
+        assert!(below_split_headroom(0, 30, 0));
     }
 }

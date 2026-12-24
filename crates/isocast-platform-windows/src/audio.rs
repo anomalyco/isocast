@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use isocast_engine::{AudioSink, SAMPLE_RATE, Time};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
-    CloseHandle, E_INVALIDARG, ERROR_NOT_FOUND, HANDLE, PROPERTYKEY, WAIT_FAILED, WAIT_OBJECT_0,
+    E_INVALIDARG, ERROR_NOT_FOUND, HANDLE, PROPERTYKEY, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
@@ -25,9 +25,7 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
-use windows::Win32::System::Threading::{
-    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
-};
+use windows::Win32::System::Threading::{INFINITE, WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::{BOOL, BSTR, GUID, HRESULT, Interface, PCWSTR, PWSTR, implement};
 
 use crate::native::{Apartment, Event};
@@ -109,37 +107,28 @@ pub struct AudioCaptureStats {
     pub clock_failures: u64,
 }
 
-/// Manual-reset kernel event so one `signal()` wakes every concurrent and
-/// subsequent waiter without losing a stop notification. Kept local to `audio`
-/// until unified with `crate::native::Event`.
-pub(super) struct ManualResetEvent(HANDLE);
-
-// SAFETY: an owned kernel event can be signalled/waited on from any thread;
-// the handle remains open until all users of the enclosing Arc have left.
-unsafe impl Send for ManualResetEvent {}
-unsafe impl Sync for ManualResetEvent {}
+/// Manual-reset kernel event backed by [`Event::manual_reset`] so one
+/// `signal()` wakes every concurrent and subsequent waiter without losing a
+/// stop notification. Kept as a distinct wrapper so `is_signaled` cannot be
+/// called on an auto-reset [`Event`] (where a zero-timeout wait consumes the
+/// signal) and `audio` submodules keep their existing type.
+pub(super) struct ManualResetEvent(Event);
 
 impl ManualResetEvent {
     pub(super) fn new() -> Result<Self> {
-        Ok(Self(unsafe { CreateEventW(None, true, false, None) }?))
+        Event::manual_reset().map(Self)
     }
 
     pub(super) fn handle(&self) -> HANDLE {
-        self.0
+        self.0.handle()
     }
 
     pub(super) fn signal(&self) {
-        let _ = unsafe { SetEvent(self.0) };
+        self.0.signal();
     }
 
     pub(super) fn is_signaled(&self) -> bool {
-        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
-    }
-}
-
-impl Drop for ManualResetEvent {
-    fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.0) };
+        unsafe { WaitForSingleObject(self.0.handle(), 0) == WAIT_OBJECT_0 }
     }
 }
 
@@ -316,7 +305,29 @@ pub fn audio_devices() -> Result<Vec<AudioDevice>> {
                             continue;
                         }
                     };
-                    let default = reported_default_id(&enumerator, flow);
+                    let default_seen = (flow == eCapture).then(default_mic_generation);
+                    let default_result = default_id(&enumerator, flow);
+                    if let (Some(seen), Ok(default_opt)) = (default_seen, &default_result) {
+                        let current = default_opt.as_deref().and_then(|id| {
+                            identities
+                                .iter()
+                                .find(|identity| identity.id == id)
+                                .map(|identity| (identity.id.clone(), identity.name.clone()))
+                        });
+                        if default_opt.is_none() || current.is_some() {
+                            set_default_microphone_if_unchanged(seen, current);
+                        }
+                    }
+                    let default = match default_result {
+                        Ok(id) => id,
+                        Err(error) => {
+                            eprintln!(
+                                "Windows audio devices: cannot mark default for flow {}: {error:#}",
+                                flow.0
+                            );
+                            None
+                        }
+                    };
                     for identity in identities {
                         let is_default = default.as_deref() == Some(identity.id.as_str());
                         match open_endpoint(identity, flow, is_default) {
@@ -569,6 +580,161 @@ fn reported_default_id(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Opt
             );
             None
         }
+    }
+}
+
+struct DefaultMicCache {
+    current: Option<(String, String)>,
+    generation: u64,
+    refreshing: bool,
+}
+
+impl DefaultMicCache {
+    const fn new() -> Self {
+        Self {
+            current: None,
+            generation: 0,
+            refreshing: false,
+        }
+    }
+
+    fn set_if_unchanged(&mut self, seen: u64, value: Option<(String, String)>) {
+        if self.generation == seen {
+            self.current = value;
+        }
+    }
+
+    /// Record an `OnDefaultDeviceChanged(eCapture, eConsole, id)` event.
+    /// Returns `true` when the caller should spawn the single refresh worker.
+    fn note_changed(&mut self, new_id: Option<&str>) -> bool {
+        let Some(new_id) = new_id.filter(|id| !id.is_empty()) else {
+            self.generation = self.generation.wrapping_add(1);
+            self.current = None;
+            return false;
+        };
+        if !self.refreshing
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|(current_id, _)| current_id == new_id)
+        {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.refreshing {
+            return false;
+        }
+        self.refreshing = true;
+        true
+    }
+
+    /// Apply a completed refresh for `target`. Returns `true` when no newer
+    /// change arrived and the worker may exit.
+    fn finish_refresh(&mut self, target: u64, resolved: Result<Option<(String, String)>>) -> bool {
+        if self.generation != target {
+            return false;
+        }
+        if let Ok(value) = resolved {
+            self.current = value;
+        }
+        self.refreshing = false;
+        true
+    }
+}
+
+static DEFAULT_MIC: std::sync::Mutex<DefaultMicCache> =
+    std::sync::Mutex::new(DefaultMicCache::new());
+
+/// Return the cached default `eConsole` capture endpoint `(id, name)` without
+/// touching COM or spawning a thread (engine housekeeping polls this under its
+/// state lock). Populated by `audio_devices`, default-microphone opens, and
+/// `IMMNotificationClient::OnDefaultDeviceChanged`.
+pub(crate) fn default_microphone() -> Option<(String, String)> {
+    DEFAULT_MIC
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .current
+        .clone()
+}
+
+fn default_mic_generation() -> u64 {
+    DEFAULT_MIC
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .generation
+}
+
+fn set_default_microphone_if_unchanged(seen: u64, value: Option<(String, String)>) {
+    DEFAULT_MIC
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_if_unchanged(seen, value);
+}
+
+fn query_default_microphone(enumerator: &IMMDeviceEnumerator) -> Result<Option<(String, String)>> {
+    match unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) } {
+        Ok(raw) => {
+            let identity = EndpointIdentity::new(raw, eCapture)?;
+            Ok(Some((identity.id, identity.name)))
+        }
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => Ok(None),
+        Err(error) => Err(error).context("get default eConsole capture endpoint"),
+    }
+}
+
+fn refresh_default_microphone() {
+    struct ClearOnExit(bool);
+    impl Drop for ClearOnExit {
+        fn drop(&mut self) {
+            if self.0 {
+                DEFAULT_MIC
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .refreshing = false;
+            }
+        }
+    }
+    let mut guard = ClearOnExit(true);
+    let Ok(_apartment) = Apartment::new() else {
+        return;
+    };
+    let Ok(enumerator) = enumerator() else {
+        return;
+    };
+    loop {
+        let target = default_mic_generation();
+        let resolved = query_default_microphone(&enumerator);
+        let done = DEFAULT_MIC
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish_refresh(target, resolved);
+        if done {
+            guard.0 = false;
+            return;
+        }
+    }
+}
+
+fn note_default_microphone_changed(id: &PCWSTR) {
+    // SAFETY: MMDevAPI passes either null or a NUL-terminated UTF-16 endpoint
+    // id valid for the duration of `OnDefaultDeviceChanged`.
+    let decoded = (!id.is_null()).then(|| String::from_utf16_lossy(unsafe { id.as_wide() }));
+    let spawn = DEFAULT_MIC
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_changed(decoded.as_deref());
+    if !spawn {
+        return;
+    }
+    if thread::Builder::new()
+        .name("Windows default mic".into())
+        .spawn(refresh_default_microphone)
+        .is_err()
+    {
+        DEFAULT_MIC
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refreshing = false;
     }
 }
 
@@ -2117,6 +2283,9 @@ impl IMMNotificationClient_Impl for Notification_Impl {
         role: ERole,
         id: &PCWSTR,
     ) -> windows::core::Result<()> {
+        if flow == eCapture && role == eConsole {
+            note_default_microphone_changed(id);
+        }
         if self.default && flow == self.flow && role == eConsole && !self.selected(id) {
             if self.flow == eCapture {
                 // Keep an active "default" microphone open when Windows picks a
@@ -2171,12 +2340,19 @@ impl Notifications {
         if unsafe { endpoint.raw.GetState() }? != DEVICE_STATE_ACTIVE {
             bail!("selected audio endpoint became inactive during startup");
         }
+        let default_seen = (flow == eCapture && default).then(default_mic_generation);
         if default
             && default_id(&registration.enumerator, flow)?.as_deref()
                 != Some(endpoint.device.id.as_str())
         {
             bail!(
                 "default eConsole audio endpoint changed during startup; reopen capture explicitly"
+            );
+        }
+        if let Some(seen) = default_seen {
+            set_default_microphone_if_unchanged(
+                seen,
+                Some((endpoint.device.id.clone(), endpoint.device.name.clone())),
             );
         }
         Ok(registration)
@@ -2706,5 +2882,36 @@ mod tests {
         unsafe { render_cb.OnDefaultDeviceChanged(eRender, eConsole, PCWSTR(other.as_ptr())) }
             .unwrap();
         assert!(render_state.check_device().is_err());
+    }
+
+    #[test]
+    fn default_mic_cache_coalesces_changes_and_rejects_stale_refreshes() {
+        let mut cache = DefaultMicCache::new();
+        let mic_a = ("dev-a".to_string(), "Mic A".to_string());
+        let mic_b = ("dev-b".to_string(), "Mic B".to_string());
+        cache.set_if_unchanged(0, Some(mic_a.clone()));
+        assert_eq!(cache.current.as_ref(), Some(&mic_a));
+        // Duplicate notification for the current default spawns no worker.
+        assert!(!cache.note_changed(Some("dev-a")));
+        // Switch A -> B starts one worker; switching back to A while refreshing
+        // must bump generation instead of short-circuiting on stale `current`.
+        assert!(cache.note_changed(Some("dev-b")));
+        let gen_b = cache.generation;
+        assert!(!cache.note_changed(Some("dev-a")));
+        let gen_a = cache.generation;
+        assert_ne!(gen_b, gen_a);
+        assert!(!cache.finish_refresh(gen_b, Ok(Some(mic_b))));
+        assert!(cache.refreshing);
+        assert!(cache.finish_refresh(gen_a, Err(anyhow!("transient"))));
+        assert!(!cache.refreshing);
+        assert_eq!(cache.current.as_ref(), Some(&mic_a));
+        // Stale snapshot from before the change is ignored.
+        cache.set_if_unchanged(0, None);
+        assert_eq!(cache.current.as_ref(), Some(&mic_a));
+        // Null/empty id clears immediately without spawning a worker.
+        assert!(!cache.note_changed(None));
+        assert!(cache.current.is_none());
+        assert!(!cache.note_changed(Some("")));
+        assert!(cache.current.is_none());
     }
 }

@@ -203,6 +203,8 @@ pub struct SessionControl {
     /// While a recording stops or pauses, complete mix blocks through its
     /// boundary may bypass the live jitter delay. Zero keeps normal pacing.
     mix_drain_until: AtomicI64,
+    /// Program mixers to wake on `mix_drain_until` or stinger audio cues.
+    mix_wakers: mix::MixWakers,
     frames: Lock<Frames>,
     /// Each audio source's mix settings, which can change while recording,
     /// and whether it is a microphone.
@@ -741,12 +743,24 @@ impl SessionControl {
         } else {
             None
         };
+        let has_sound = sound.is_some();
         self.stinger_audio.lock().switch(at, sound);
         drop(stingers);
         state.scenes.push((at, scene.into(), transition));
         state.changed = true;
+        if has_sound {
+            self.wake_mixers();
+        }
         state.check_end(at)?;
         Ok(state.place(at))
+    }
+
+    fn watch_mix(&self, wake: &Arc<mix::MixWake>) {
+        self.mix_wakers.watch(wake);
+    }
+
+    fn wake_mixers(&self) {
+        self.mix_wakers.notify();
     }
 
     /// The recording ends at `at`, or sooner if it was already going to.
@@ -1356,15 +1370,38 @@ struct Shared {
     epoch: Time,
     /// When the session ends; `Time::MAX` until known.
     end: AtomicI64,
+    mix_wakers: mix::MixWakers,
 }
 
 impl Shared {
+    fn new(epoch: Time) -> Self {
+        Self {
+            epoch,
+            end: AtomicI64::new(Time::MAX.as_nanos()),
+            mix_wakers: mix::MixWakers::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_end(epoch: Time, end: Time) -> Self {
+        Self {
+            epoch,
+            end: AtomicI64::new(end.as_nanos()),
+            mix_wakers: mix::MixWakers::default(),
+        }
+    }
+
+    fn watch_mix(&self, wake: &Arc<mix::MixWake>) {
+        self.mix_wakers.watch(wake);
+    }
+
     fn end(&self) -> Time {
         Time::from_nanos(self.end.load(Ordering::SeqCst))
     }
 
     fn stop_at(&self, at: Time) {
         self.end.fetch_min(at.as_nanos(), Ordering::SeqCst);
+        self.mix_wakers.notify();
     }
 }
 

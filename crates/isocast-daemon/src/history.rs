@@ -101,9 +101,10 @@ impl Snapshot {
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty())
                     .or_else(callers::request_by)
-                    // The engine's own label, not one a client may claim.
-                    .filter(|v| caller.is_local() || v != "engine")
+                    // The engine's own label, not one a client or plugin may claim.
+                    .filter(|v| callers::is_local_owner() || v != "engine")
                     .or_else(|| peer.clone())
+                    .or_else(|| crate::PluginCaller::current().map(|id| format!("plugin {id}")))
                     .unwrap_or_else(|| "engine".into()),
                 origin: origin.into(),
                 message: message.unwrap_or_default(),
@@ -681,8 +682,7 @@ impl Daemon {
         // bypass `revealed()` solely on a direct one-step undo of its own
         // edit when the target snapshot already hid every currently hidden app.
         let target_hidden = hidden_in(&setup);
-        let allow_restoring = crate::PluginCaller::current().is_none()
-            && callers::current().is_local()
+        let allow_restoring = callers::is_local_owner()
             && undo
             && steps == 1
             && callers::request_by()
@@ -958,6 +958,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("isocast-hidden-{}", callers::session_token(0)));
         let daemon = Arc::new(Daemon::default());
+        daemon.roots.seed_for_test("/tmp/isocast-hidden-apps-test");
         {
             let mut state = daemon.state.lock();
             state.file = crate::store::Store::new(root.join("setup.toml"));
@@ -1101,13 +1102,20 @@ mod tests {
         apply(serde_json::json!({ "sources": [{ "id": "desk", "kind": "display" }] })).unwrap();
         assert_eq!(hides(&live(), "desk"), ["com.example.chat"]);
 
-        assert!(
-            unhide("Mail")
-                .unwrap_err()
-                .message
-                .contains("com.example.chat")
+        assert_eq!(
+            unhide("COM.example.chat").unwrap_err().code,
+            RpcError::NOT_PERMITTED
         );
-        unhide("COM.example.chat").unwrap();
+        {
+            let _person = callers::enter_request_by(Some("app".into()));
+            assert!(
+                unhide("Mail")
+                    .unwrap_err()
+                    .message
+                    .contains("com.example.chat")
+            );
+            unhide("COM.example.chat").unwrap();
+        }
         assert!(hides(&live(), "desk").is_empty());
         apply(serde_json::json!({ "sources": [{ "id": "side", "kind": "display" }] })).unwrap();
         assert!(
@@ -1311,6 +1319,35 @@ mod tests {
             assert_eq!(v.origin, "remote");
             assert_eq!(v.by, "mcp:remote-agent");
             assert_eq!(callers::by().as_deref(), Some("Desk"));
+        }
+
+        // 8. A local plugin cannot claim the reserved "engine" author label.
+        {
+            let scope = Arc::new(crate::plugins::Scope::new(
+                "deck",
+                &isocast_protocol::plugin::Permissions {
+                    methods: vec!["history_checkpoint".into()],
+                    ..Default::default()
+                },
+            ));
+            let _plugin = crate::PluginCaller::set(&scope);
+            let r_plug = daemon.call(
+                Request::new(
+                    9,
+                    Method::HistoryCheckpoint(HistoryCheckpointParams {
+                        name: "Plugin cp".into(),
+                        note: None,
+                    }),
+                )
+                .with_by(Some("engine".into())),
+            );
+            assert!(r_plug.error.is_none(), "{:?}", r_plug.error);
+            let v = daemon
+                .history_list(Default::default())
+                .unwrap()
+                .versions
+                .remove(0);
+            assert_eq!(v.by, "plugin deck");
         }
 
         daemon.history.stop();

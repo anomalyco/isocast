@@ -1,9 +1,11 @@
 //! The helper on Linux: see main.rs.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io::{BufRead, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -11,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use gtk4::prelude::*;
-use gtk4::{gdk, gio, glib};
+use gtk4::{gdk, glib};
 
 mod webkit;
 use crate::out::{FrameOutcome, FrameTiming, Out};
@@ -39,21 +41,523 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Consecutive snapshot failures before the helper exits with `FAIL`.
 const MAX_SNAPSHOT_ERRORS: u32 = 30;
 
+/// Custom scheme serving local browser-source files strictly from the entry
+/// file's parent directory (or the single entry file for `--own`).
+const LOCAL_SCHEME: &str = "isocast-file";
+const LOCAL_SCHEME_C: &CStr = c"isocast-file";
+const LOCAL_HOST: &str = "localhost";
+const SENSITIVE_FOLDERS: [&str; 3] = ["Downloads", "Desktop", "Documents"];
+
 #[derive(Debug, PartialEq, Eq)]
 enum Location {
     Url(String),
     File(PathBuf),
 }
 
-impl Location {
-    /// Convert to a URI for WebKit. Call only after all `set_var` calls and
-    /// `gtk4::init()`: `gio::File::for_path` initializes GVfs, which can
-    /// spawn threads and cache `XDG_RUNTIME_DIR`.
-    fn into_uri(self) -> String {
-        match self {
-            Self::Url(url) => url,
-            Self::File(path) => gio::File::for_path(&path).uri().to_string(),
+#[derive(Debug, PartialEq, Eq)]
+enum ScopeError {
+    InvalidUri,
+    Forbidden,
+    NotFound,
+    NotRegularFile,
+    UnsupportedMethod,
+    Io(String),
+}
+
+impl ScopeError {
+    fn from_io(err: std::io::Error) -> Self {
+        match err.raw_os_error() {
+            Some(libc::ENOENT) => Self::NotFound,
+            Some(libc::EACCES | libc::EPERM | libc::ELOOP) => Self::Forbidden,
+            Some(libc::EISDIR | libc::ENOTDIR | libc::ENXIO) => Self::NotRegularFile,
+            _ => match err.kind() {
+                std::io::ErrorKind::NotFound => Self::NotFound,
+                std::io::ErrorKind::PermissionDenied => Self::Forbidden,
+                _ => Self::Io(err.to_string()),
+            },
         }
+    }
+
+    fn describe(&self) -> &str {
+        match self {
+            Self::InvalidUri => "invalid path",
+            Self::Forbidden => "access denied",
+            Self::NotFound => "file not found",
+            Self::NotRegularFile => "not a regular file",
+            Self::UnsupportedMethod => "method not allowed",
+            Self::Io(detail) => detail.as_str(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OpenedFile {
+    file: std::fs::File,
+    len: u64,
+    mime: &'static str,
+}
+
+/// Confines `isocast-file://localhost/...` reads to a pinned canonical folder
+/// (or, when `single_file` is set for `--own`, to the single entry file).
+#[derive(Debug)]
+struct FileScope {
+    root: PathBuf,
+    root_fd: OwnedFd,
+    entry_name: OsString,
+    single_file: bool,
+}
+
+impl FileScope {
+    fn new(
+        path: &Path,
+        single_file: bool,
+        home: Option<&Path>,
+    ) -> Result<(Self, Option<&'static str>), String> {
+        let resolved = std::fs::canonicalize(path)
+            .map_err(|e| format!("browser source file {}: {e}", path.display()))?;
+        let warning = if single_file {
+            None
+        } else {
+            check_file_folder(&resolved, home)?
+        };
+        let Some(parent) = resolved.parent() else {
+            return Err(format!(
+                "browser source file {} has no parent folder",
+                path.display()
+            ));
+        };
+        let Some(entry_name) = resolved.file_name().map(OsStr::to_os_string) else {
+            return Err(format!(
+                "browser source file {} has no file name",
+                path.display()
+            ));
+        };
+        let root = parent.to_path_buf();
+        let root_fd = open_root_dir(&root)
+            .map_err(|e| format!("browser source folder {}: {}", root.display(), e.describe()))?;
+        open_regular_at(&root_fd, Path::new(&entry_name))
+            .map_err(|e| format!("browser source file {}: {}", path.display(), e.describe()))?;
+        Ok((
+            Self {
+                root,
+                root_fd,
+                entry_name,
+                single_file,
+            },
+            warning,
+        ))
+    }
+
+    fn entry_uri(&self, suffix: &str) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        format!(
+            "{LOCAL_SCHEME}://{LOCAL_HOST}/{}{suffix}",
+            encode_path_segment(self.entry_name.as_bytes())
+        )
+    }
+
+    fn nav_policy(&self) -> NavPolicy {
+        if self.single_file {
+            NavPolicy::OwnFile(self.entry_name.clone())
+        } else {
+            NavPolicy::LocalFolder
+        }
+    }
+
+    fn open_uri(&self, uri: &str) -> Result<OpenedFile, ScopeError> {
+        use std::os::unix::ffi::OsStrExt;
+        let segments = parse_local_uri_segments(uri)?;
+        if self.single_file
+            && (segments.len() != 1 || segments[0].as_slice() != self.entry_name.as_bytes())
+        {
+            return Err(ScopeError::Forbidden);
+        }
+        let mut candidate = self.root.clone();
+        for segment in &segments {
+            candidate.push(OsStr::from_bytes(segment));
+        }
+        let canonical = std::fs::canonicalize(&candidate).map_err(ScopeError::from_io)?;
+        let Ok(rel) = canonical.strip_prefix(&self.root) else {
+            return Err(ScopeError::Forbidden);
+        };
+        if rel.as_os_str().is_empty()
+            || (self.single_file && rel.as_os_str() != self.entry_name.as_os_str())
+        {
+            return Err(ScopeError::Forbidden);
+        }
+        // Walk the canonical relative path from the pinned root fd with
+        // `O_NOFOLLOW | O_NONBLOCK` so a concurrent symlink swap cannot escape
+        // and a FIFO cannot block the GTK thread.
+        let (file, len) = open_regular_at(&self.root_fd, rel)?;
+        Ok(OpenedFile {
+            file,
+            len,
+            mime: mime_type_for_path(&canonical),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NavPolicy {
+    Remote,
+    LocalFolder,
+    OwnFile(OsString),
+}
+
+impl NavPolicy {
+    fn allows(&self, uri: &str) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        if uri.eq_ignore_ascii_case("about:blank") {
+            return true;
+        }
+        match self {
+            Self::OwnFile(entry_name) => parse_local_uri_segments(uri).is_ok_and(|segments| {
+                segments.len() == 1 && segments[0].as_slice() == entry_name.as_bytes()
+            }),
+            Self::Remote => uri.eq_ignore_ascii_case("about:srcdoc") || is_http_url(uri),
+            Self::LocalFolder => {
+                uri.eq_ignore_ascii_case("about:srcdoc")
+                    || is_http_url(uri)
+                    || parse_local_uri_segments(uri).is_ok()
+            }
+        }
+    }
+}
+
+struct Target {
+    uri: String,
+    file_scope: Option<FileScope>,
+    nav_policy: NavPolicy,
+    warning: Option<&'static str>,
+}
+
+fn resolve_target(location: &Location, own: bool, home: Option<&Path>) -> Result<Target, String> {
+    let (path, suffix) = match location {
+        Location::File(path) => (path.clone(), ""),
+        Location::Url(url) => {
+            let Some((scheme, _)) = url.split_once(':') else {
+                return Err("unsupported page URL scheme (expected http, https, or file)".into());
+            };
+            if scheme.eq_ignore_ascii_case("file") {
+                parse_file_url(url)?
+            } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                return Ok(Target {
+                    uri: url.clone(),
+                    file_scope: None,
+                    nav_policy: NavPolicy::Remote,
+                    warning: None,
+                });
+            } else {
+                return Err("unsupported page URL scheme (expected http, https, or file)".into());
+            }
+        }
+    };
+    let (scope, warning) = FileScope::new(&path, own, home)?;
+    let uri = scope.entry_uri(suffix);
+    let nav_policy = scope.nav_policy();
+    Ok(Target {
+        uri,
+        file_scope: Some(scope),
+        nav_policy,
+        warning,
+    })
+}
+
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Refuse granting sibling-file read access to `/` or the user's home folder,
+/// and flag broad user folders (`Downloads`, `Desktop`, `Documents`) for a
+/// warning without breaking sibling-asset overlays stored there.
+fn check_file_folder(path: &Path, home: Option<&Path>) -> Result<Option<&'static str>, String> {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = abs
+        .canonicalize()
+        .unwrap_or_else(|_| normalize_lexical(&abs));
+    let Some(parent) = resolved.parent() else {
+        return Err(format!(
+            "browser source file {} has no parent folder",
+            path.display()
+        ));
+    };
+    let folder = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    if folder == Path::new("/") {
+        return Err(format!(
+            "browser source cannot load {} directly from /; put the page in its own folder so sibling files stay unreadable",
+            path.display()
+        ));
+    }
+    if let Some(home) = home {
+        let home = home.canonicalize().unwrap_or_else(|_| {
+            let abs_home = std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf());
+            normalize_lexical(&abs_home)
+        });
+        if folder == home {
+            return Err(format!(
+                "browser source cannot load {} directly from your home folder; put the page in its own folder so sibling files stay unreadable",
+                path.display()
+            ));
+        }
+        for sensitive in SENSITIVE_FOLDERS {
+            let dir = home.join(sensitive);
+            let dir = dir.canonicalize().unwrap_or(dir);
+            if folder == dir {
+                return Ok(Some(sensitive));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn open_root_dir(root: &Path) -> Result<OwnedFd, ScopeError> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(root.as_os_str().as_bytes()).map_err(|_| ScopeError::InvalidUri)?;
+    let flags =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `c_path` is NUL-terminated and `O_CREAT` is not set.
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(ScopeError::from_io(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `fd` is a newly opened, uniquely owned directory descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_regular_at(root_fd: &OwnedFd, rel: &Path) -> Result<(std::fs::File, u64), ScopeError> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return Err(ScopeError::Forbidden);
+        };
+        let c_name = CString::new(name.as_bytes()).map_err(|_| ScopeError::InvalidUri)?;
+        parts.push(c_name);
+    }
+    let Some((leaf, dirs)) = parts.split_last() else {
+        return Err(ScopeError::Forbidden);
+    };
+    let mut current: Option<OwnedFd> = None;
+    let dir_flags =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    for dir in dirs {
+        let parent_fd = current.as_ref().unwrap_or(root_fd).as_raw_fd();
+        // SAFETY: `parent_fd` is an open directory fd, `dir` is NUL-terminated,
+        // and `O_CREAT` is not set.
+        let fd = unsafe { libc::openat(parent_fd, dir.as_ptr(), dir_flags) };
+        if fd < 0 {
+            return Err(ScopeError::from_io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `fd` is a newly opened, uniquely owned directory descriptor.
+        current = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+    }
+    let parent_fd = current.as_ref().unwrap_or(root_fd).as_raw_fd();
+    let file_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `parent_fd` is an open directory fd, `leaf` is NUL-terminated,
+    // and `O_CREAT` is not set.
+    let fd = unsafe { libc::openat(parent_fd, leaf.as_ptr(), file_flags) };
+    if fd < 0 {
+        return Err(ScopeError::from_io(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `fd` is a newly opened, uniquely owned file descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(ScopeError::from_io)?;
+    if !meta.file_type().is_file() {
+        return Err(ScopeError::NotRegularFile);
+    }
+    // Clear `O_NONBLOCK` now that `fstat` confirmed a regular file (it only
+    // prevents `openat` from blocking on a FIFO).
+    // SAFETY: `file` owns a live file descriptor.
+    unsafe {
+        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+            let _ = libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+    Ok((file, meta.len()))
+}
+
+fn is_http_url(uri: &str) -> bool {
+    uri.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+fn split_url_suffix(uri: &str) -> (&str, &str) {
+    match uri.find(['?', '#']) {
+        Some(idx) => uri.split_at(idx),
+        None => (uri, ""),
+    }
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_val(*bytes.get(i + 1)?)?;
+            let lo = hex_val(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+fn encode_path_segment(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn parse_file_url(url: &str) -> Result<(PathBuf, &str), String> {
+    let (base, suffix) = split_url_suffix(url);
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return Err("browser source file URL must start with file://".into());
+    };
+    if !scheme.eq_ignore_ascii_case("file") {
+        return Err("browser source file URL must start with file://".into());
+    }
+    let Some(slash) = rest.find('/') else {
+        return Err("browser source file URL has no path".into());
+    };
+    let host = &rest[..slash];
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return Err(format!(
+            "browser source file URL host {host:?} is not supported (expected empty or localhost)"
+        ));
+    }
+    let bytes = percent_decode(&rest[slash..])
+        .ok_or_else(|| "browser source file URL has invalid percent-encoding".to_string())?;
+    if bytes.contains(&0) {
+        return Err("browser source file URL contains a NUL byte".into());
+    }
+    Ok((
+        PathBuf::from(<OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+            bytes,
+        )),
+        suffix,
+    ))
+}
+
+fn parse_local_uri_segments(uri: &str) -> Result<Vec<Vec<u8>>, ScopeError> {
+    let (base, _) = split_url_suffix(uri);
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return Err(ScopeError::InvalidUri);
+    };
+    if !scheme.eq_ignore_ascii_case(LOCAL_SCHEME) {
+        return Err(ScopeError::InvalidUri);
+    }
+    let Some((host, raw_path)) = rest.split_once('/') else {
+        return Err(ScopeError::InvalidUri);
+    };
+    if !host.eq_ignore_ascii_case(LOCAL_HOST) {
+        return Err(ScopeError::Forbidden);
+    }
+    if raw_path.is_empty() {
+        return Err(ScopeError::NotRegularFile);
+    }
+    let mut segments = Vec::new();
+    for raw in raw_path.split('/') {
+        if raw.is_empty() {
+            return Err(ScopeError::InvalidUri);
+        }
+        let decoded = percent_decode(raw).ok_or(ScopeError::InvalidUri)?;
+        if matches!(decoded.as_slice(), b"" | b"." | b"..")
+            || decoded.iter().any(|&b| matches!(b, b'\0' | b'/' | b'\\'))
+        {
+            return Err(ScopeError::Forbidden);
+        }
+        segments.push(decoded);
+    }
+    Ok(segments)
+}
+
+fn mime_type_for_path(path: &Path) -> &'static str {
+    let Some(ext) = path.extension().and_then(OsStr::to_str) else {
+        return "application/octet-stream";
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "xhtml" => "application/xhtml+xml; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "vtt" => "text/vtt; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "apng" => "image/apng",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "bmp" => "image/bmp",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "wasm" => "application/wasm",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "weba" => "audio/webm",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mov" => "video/quicktime",
+        _ => "application/octet-stream",
     }
 }
 
@@ -526,6 +1030,20 @@ pub fn main() -> i32 {
         );
         return 3;
     }
+    // Validate and pin any local file scope before starting Broadway or GTK
+    // (pure std/libc, no GIO/GVfs threads, and `root_fd` is `O_CLOEXEC`).
+    let target = match resolve_target(&args.location, args.own, user_home().as_deref()) {
+        Ok(target) => target,
+        Err(err) => {
+            write_fail(&mut records, &err);
+            return 2;
+        }
+    };
+    if let Some(folder) = target.warning {
+        eprintln!(
+            "warning: browser source loads from ~/{folder}; the page can read sibling files there (move the overlay into its own subfolder to isolate it)"
+        );
+    }
     // Software rendering throughout: no GPU is assumed or touched.
     // SAFETY: no other threads or GIO/GTK calls have run yet.
     unsafe {
@@ -546,11 +1064,11 @@ pub fn main() -> i32 {
         );
         return 3;
     }
-    run(args, records)
+    run(args, target, records)
 }
 
-fn run(args: Args, records: std::fs::File) -> i32 {
-    let url = args.location.into_uri();
+fn run(args: Args, target: Target, records: std::fs::File) -> i32 {
+    let url = target.uri;
     let main = glib::MainLoop::new(None, false);
     let out = {
         let quit_loop = main.clone();
@@ -565,7 +1083,7 @@ fn run(args: Args, records: std::fs::File) -> i32 {
             unsafe { libc::_exit(0) };
         }))
     };
-    let view = WebView::new(&args.css);
+    let view = WebView::new(&args.css, target.file_scope, target.nav_policy);
     view.set_size_request(args.width as i32, args.height as i32);
     if args.audio {
         let audio_out = out.clone();
@@ -1258,10 +1776,8 @@ mod tests {
         let (location, css) =
             parse_page(&format!("page file {} \n", hexed("/tmp/a b.html"))).unwrap();
         assert_eq!(location, Location::File(PathBuf::from("/tmp/a b.html")));
-        assert_eq!(
-            (location.into_uri().as_str(), css.as_str()),
-            ("file:///tmp/a%20b.html", "")
-        );
+        assert_eq!(css, "");
+        assert_eq!(encode_path_segment(b"a b #1?.html"), "a%20b%20%231%3F.html");
         for bad in [
             "",
             "page url zz \n",
@@ -1456,5 +1972,261 @@ mod tests {
         out.fail(fail_record("boom"));
         assert!(out.is_closed());
         assert_eq!(&shared.0.lock().unwrap().records[5][..4], b"FAIL");
+    }
+
+    #[test]
+    fn file_folder_refuses_root_and_home_and_warns_on_broad_folders() {
+        let home = Path::new("/home/alex");
+        assert!(check_file_folder(Path::new("/overlay.html"), Some(home)).is_err());
+        assert!(check_file_folder(Path::new("/sub/../overlay.html"), Some(home)).is_err());
+        assert!(check_file_folder(Path::new("/"), Some(home)).is_err());
+        assert!(check_file_folder(Path::new("/home/alex/overlay.html"), Some(home)).is_err());
+        assert!(check_file_folder(Path::new("/home/alex/sub/../a.html"), Some(home)).is_err());
+        for name in ["Downloads", "Desktop", "Documents"] {
+            let page = home.join(name).join("overlay.html");
+            assert_eq!(check_file_folder(&page, Some(home)).unwrap(), Some(name));
+        }
+        assert_eq!(
+            check_file_folder(Path::new("/home/alex/Downloads/ov/index.html"), Some(home)).unwrap(),
+            None
+        );
+        assert_eq!(
+            check_file_folder(Path::new("/tmp/green.html"), Some(home)).unwrap(),
+            None
+        );
+        assert_eq!(
+            check_file_folder(Path::new("/tmp/run-1/gap.html"), Some(home)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn file_scope_confines_reads_and_blocks_traversal_symlinks_and_fifos() {
+        use std::io::Read as _;
+        let base =
+            std::env::temp_dir().join(format!("isocast-browser-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let overlay = base.join("overlay");
+        let sub = overlay.join("sub");
+        let outside = base.join("overlay-other");
+        let fake_home = base.join("home");
+        let downloads = fake_home.join("Downloads");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&downloads).unwrap();
+
+        let entry = overlay.join("page #1.html");
+        std::fs::write(&entry, b"<h1>hi</h1>").unwrap();
+        std::fs::write(sub.join("app.mjs"), b"export const x = 1;").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+        std::fs::write(fake_home.join("root.html"), b"home").unwrap();
+        std::fs::write(downloads.join("dl.html"), b"dl").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), overlay.join("escape.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, overlay.join("escape-dir")).unwrap();
+        std::os::unix::fs::symlink(sub.join("app.mjs"), overlay.join("in-root.mjs")).unwrap();
+        std::os::unix::fs::symlink(fake_home.join("root.html"), overlay.join("to-home.html"))
+            .unwrap();
+        let fifo = overlay.join("pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is NUL-terminated.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+
+        // Real `$HOME` (and a symlink into it) is refused; `Downloads` warns.
+        assert!(FileScope::new(&fake_home.join("root.html"), false, Some(&fake_home)).is_err());
+        assert!(FileScope::new(&overlay.join("to-home.html"), false, Some(&fake_home)).is_err());
+        assert!(FileScope::new(&fifo, false, Some(&fake_home)).is_err());
+        assert!(FileScope::new(&sub, false, Some(&fake_home)).is_err());
+        let (_, dl_warn) =
+            FileScope::new(&downloads.join("dl.html"), false, Some(&fake_home)).unwrap();
+        assert_eq!(dl_warn, Some("Downloads"));
+
+        // `file://` URL resolves to the custom scheme and keeps query/fragment.
+        let file_url = format!(
+            "file://localhost{}/page%20%231.html?k=1#top",
+            overlay.display()
+        );
+        let target = resolve_target(&Location::Url(file_url), false, Some(&fake_home)).unwrap();
+        assert_eq!(
+            target.uri,
+            "isocast-file://localhost/page%20%231.html?k=1#top"
+        );
+        assert_eq!(target.warning, None);
+        assert_eq!(target.nav_policy, NavPolicy::LocalFolder);
+        let scope = target.file_scope.unwrap();
+
+        let mut opened = scope.open_uri(&target.uri).unwrap();
+        assert_eq!(opened.mime, "text/html; charset=utf-8");
+        let mut body = String::new();
+        opened.file.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "<h1>hi</h1>");
+
+        // Overwriting the file on disk is visible on the next open (reload).
+        std::fs::write(&entry, b"<h1>v2</h1>").unwrap();
+        body.clear();
+        scope
+            .open_uri(&target.uri)
+            .unwrap()
+            .file
+            .read_to_string(&mut body)
+            .unwrap();
+        assert_eq!(body, "<h1>v2</h1>");
+
+        // Sibling subdirectory and in-root symlink succeed.
+        assert_eq!(
+            scope
+                .open_uri("isocast-file://localhost/sub/app.mjs")
+                .unwrap()
+                .mime,
+            "text/javascript; charset=utf-8"
+        );
+        assert!(
+            scope
+                .open_uri("isocast-file://localhost/in-root.mjs")
+                .is_ok()
+        );
+
+        // Traversal, encoded separators, NULs, wrong hosts, and symlink escapes fail.
+        for bad in [
+            "isocast-file://localhost/../overlay-other/secret.txt",
+            "isocast-file://localhost/%2e%2e/overlay-other/secret.txt",
+            "isocast-file://localhost/..%2foverlay-other/secret.txt",
+            "isocast-file://localhost/sub/../page%20%231.html",
+            "isocast-file://localhost/./page%20%231.html",
+            "isocast-file://localhost/sub%5capp.mjs",
+            "isocast-file://localhost/page%00.html",
+            "isocast-file://evil/page%20%231.html",
+            "isocast-file://localhost:80/page%20%231.html",
+            "isocast-file:///etc/passwd",
+            "isocast-file://localhost/escape.txt",
+            "isocast-file://localhost/escape-dir/secret.txt",
+        ] {
+            assert_eq!(
+                scope.open_uri(bad).unwrap_err(),
+                ScopeError::Forbidden,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            scope
+                .open_uri("isocast-file://localhost//etc/passwd")
+                .unwrap_err(),
+            ScopeError::InvalidUri
+        );
+        assert_eq!(
+            scope
+                .open_uri("isocast-file://localhost/bad%ZZ")
+                .unwrap_err(),
+            ScopeError::InvalidUri
+        );
+        assert_eq!(
+            scope
+                .open_uri("isocast-file://localhost/etc/passwd")
+                .unwrap_err(),
+            ScopeError::NotFound
+        );
+        assert_eq!(
+            scope.open_uri("isocast-file://localhost/pipe").unwrap_err(),
+            ScopeError::NotRegularFile
+        );
+        assert_eq!(
+            scope.open_uri("isocast-file://localhost/sub").unwrap_err(),
+            ScopeError::NotRegularFile
+        );
+        assert_eq!(
+            scope.open_uri("isocast-file://localhost/").unwrap_err(),
+            ScopeError::NotRegularFile
+        );
+        if Path::new("/etc/passwd").exists() {
+            std::os::unix::fs::symlink("/etc/passwd", overlay.join("passwd")).unwrap();
+            assert_eq!(
+                scope
+                    .open_uri("isocast-file://localhost/passwd")
+                    .unwrap_err(),
+                ScopeError::Forbidden
+            );
+        }
+
+        // `OwnPage` (`single_file`) serves only its own entry file, never
+        // siblings, and refuses if the entry is swapped for a symlink.
+        let (own_scope, own_warn) = FileScope::new(&entry, true, Some(&fake_home)).unwrap();
+        assert_eq!(own_warn, None);
+        assert!(
+            own_scope
+                .open_uri("isocast-file://localhost/page%20%231.html?v=1")
+                .is_ok()
+        );
+        assert_eq!(
+            own_scope
+                .open_uri("isocast-file://localhost/sub/app.mjs")
+                .unwrap_err(),
+            ScopeError::Forbidden
+        );
+        std::fs::remove_file(&entry).unwrap();
+        std::os::unix::fs::symlink(sub.join("app.mjs"), &entry).unwrap();
+        assert_eq!(
+            own_scope
+                .open_uri("isocast-file://localhost/page%20%231.html")
+                .unwrap_err(),
+            ScopeError::Forbidden
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn file_urls_nav_policy_and_mime_types() {
+        assert_eq!(
+            parse_file_url("file:///tmp/ov/a%20b.html?x=1#y").unwrap(),
+            (PathBuf::from("/tmp/ov/a b.html"), "?x=1#y")
+        );
+        for bad in [
+            "file:/tmp/a.html",
+            "file://",
+            "file://remote/tmp/a.html",
+            "file:///tmp/a%00.html",
+            "file:///tmp/a%2",
+        ] {
+            assert!(parse_file_url(bad).is_err(), "{bad}");
+        }
+        assert!(resolve_target(&Location::Url("javascript:alert(1)".into()), false, None).is_err());
+        assert!(resolve_target(&Location::Url("data:text/html,hi".into()), false, None).is_err());
+
+        assert!(NavPolicy::Remote.allows("https://example.test/"));
+        assert!(NavPolicy::Remote.allows("about:blank"));
+        assert!(!NavPolicy::Remote.allows("file:///etc/passwd"));
+        assert!(!NavPolicy::Remote.allows("isocast-file://localhost/a.html"));
+
+        assert!(NavPolicy::LocalFolder.allows("isocast-file://localhost/a.html"));
+        assert!(NavPolicy::LocalFolder.allows("https://example.test/"));
+        assert!(NavPolicy::LocalFolder.allows("about:srcdoc"));
+        assert!(!NavPolicy::LocalFolder.allows("file:///etc/passwd"));
+        assert!(!NavPolicy::LocalFolder.allows("isocast-file://localhost/../a.html"));
+        assert!(!NavPolicy::LocalFolder.allows("javascript:void(0)"));
+
+        let own = NavPolicy::OwnFile(OsString::from("chat.html"));
+        assert!(own.allows("isocast-file://localhost/chat.html"));
+        assert!(own.allows("isocast-file://localhost/chat.html#top"));
+        assert!(own.allows("about:blank"));
+        assert!(!own.allows("isocast-file://localhost/other.html"));
+        assert!(!own.allows("https://example.test/"));
+        assert!(!own.allows("file:///tmp/chat.html"));
+
+        for (name, expected) in [
+            ("index.HTML", "text/html; charset=utf-8"),
+            ("style.css", "text/css; charset=utf-8"),
+            ("mod.mjs", "text/javascript; charset=utf-8"),
+            ("data.json", "application/json; charset=utf-8"),
+            ("icon.svg", "image/svg+xml"),
+            ("pic.png", "image/png"),
+            ("font.woff2", "font/woff2"),
+            ("code.wasm", "application/wasm"),
+            ("beep.wav", "audio/wav"),
+            ("clip.webm", "video/webm"),
+            ("blob.unknown", "application/octet-stream"),
+            ("noext", "application/octet-stream"),
+        ] {
+            assert_eq!(mime_type_for_path(Path::new(name)), expected, "{name}");
+        }
     }
 }
