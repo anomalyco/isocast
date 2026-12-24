@@ -19,16 +19,21 @@ use std::{
 };
 use x11rb::{
     connection::Connection,
+    errors::ReplyError,
     protocol::{
-        Event,
+        ErrorKind, Event,
         composite::{ConnectionExt as _, Redirect},
-        randr::ConnectionExt as _,
+        randr::{self, ConnectionExt as _},
         shm::ConnectionExt as _,
-        xfixes::{ConnectionExt as _, GetCursorImageReply},
+        xfixes::{ConnectionExt as _, CursorNotifyMask, GetCursorImageReply},
         xproto::*,
     },
     rust_connection::RustConnection,
 };
+
+const MAX_CURSOR_DEPTH: usize = 64;
+const MAX_MATCH_SKIPS: u32 = 60;
+const DROP_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 enum Target {
@@ -49,6 +54,10 @@ pub(super) struct Share {
     origin: (i16, i16),
     visual: Visualtype,
     pub cursor: bool,
+    randr_events: bool,
+    cursor_events: bool,
+    cursor_dirty: bool,
+    geometry_dirty: bool,
     reason: String,
 }
 
@@ -275,13 +284,27 @@ impl Share {
         reason: String,
     ) -> Result<Self> {
         let root = conn.setup().roots[screen].root;
-        if cursor {
+        let cursor_events = if cursor {
             conn.xfixes_query_version(4, 0)?
                 .reply()
                 .context("XFixes is required to include the cursor")?;
-        }
+            conn.xfixes_select_cursor_input(root, CursorNotifyMask::DISPLAY_CURSOR)
+                .is_ok_and(|cookie| cookie.check().is_ok())
+        } else {
+            false
+        };
+        let mut randr_events = false;
         let window = match target {
-            Target::Monitor(_) => root,
+            Target::Monitor(_) => {
+                let mask = randr::NotifyMask::SCREEN_CHANGE
+                    | randr::NotifyMask::CRTC_CHANGE
+                    | randr::NotifyMask::OUTPUT_CHANGE
+                    | randr::NotifyMask::RESOURCE_CHANGE;
+                randr_events = conn
+                    .randr_select_input(root, mask)
+                    .is_ok_and(|cookie| cookie.check().is_ok());
+                root
+            }
             Target::Window(w) => {
                 conn.composite_query_version(0, 4)?
                     .reply()
@@ -329,31 +352,47 @@ impl Share {
             origin: (0, 0),
             visual,
             cursor,
+            randr_events,
+            cursor_events,
+            cursor_dirty: true,
+            geometry_dirty: true,
             reason,
         };
         share.refresh(true)?;
         Ok(share)
     }
 
-    fn refresh(&mut self, mut changed: bool) -> Result<()> {
+    fn refresh(&mut self, initial: bool) -> Result<()> {
         let c = &self.conn;
+        let mut changed = std::mem::replace(&mut self.geometry_dirty, false) || initial;
+        while let Some(e) = c.poll_for_event()? {
+            match (self.target, e) {
+                (_, Event::XfixesCursorNotify(_)) => self.cursor_dirty = true,
+                (Target::Window(w), Event::DestroyNotify(e)) if e.window == w => {
+                    bail!("chosen X11 window closed; pick a window again")
+                }
+                (Target::Window(w), Event::UnmapNotify(e)) if e.window == w => {
+                    self.mapped = false;
+                }
+                (Target::Window(w), Event::MapNotify(e)) if e.window == w => changed = true,
+                (Target::Window(w), Event::ConfigureNotify(e)) if e.window == w => changed = true,
+                (Target::Monitor(_), Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_)) => {
+                    changed = true;
+                }
+                _ => (),
+            }
+        }
         match self.target {
             Target::Window(w) => {
-                while let Some(e) = c.poll_for_event()? {
-                    match e {
-                        Event::DestroyNotify(e) if e.window == w => {
-                            bail!("chosen X11 window closed; pick a window again")
-                        }
-                        Event::UnmapNotify(e) if e.window == w => self.mapped = false,
-                        Event::MapNotify(e) if e.window == w => changed = true,
-                        Event::ConfigureNotify(e) if e.window == w => changed = true,
-                        _ => (),
-                    }
-                }
                 // A reparenting WM may unmap the *frame*, not the client.
                 // The client's map_state then becomes Unviewable, with no
-                // UnmapNotify on the client itself.
-                if c.get_window_attributes(w)?.reply()?.map_state != MapState::VIEWABLE {
+                // UnmapNotify on the client itself. Pipeline the origin query.
+                let attrs_cookie = c.get_window_attributes(w)?;
+                let pos_cookie = self
+                    .cursor
+                    .then(|| c.translate_coordinates(w, self.root, 0, 0))
+                    .transpose()?;
+                if attrs_cookie.reply()?.map_state != MapState::VIEWABLE {
                     self.mapped = false;
                     return Ok(());
                 }
@@ -361,8 +400,7 @@ impl Share {
                     let geom = c.get_geometry(w)?.reply()?;
                     let pixmap = c.generate_id()?;
                     if let Err(err) = c.composite_name_window_pixmap(w, pixmap)?.check() {
-                        if matches!(&err, x11rb::errors::ReplyError::X11Error(e) if e.error_kind == x11rb::protocol::ErrorKind::Match)
-                        {
+                        if x11_error_kind(&err) == Some(ErrorKind::Match) {
                             // Unmapped between GetWindowAttributes and NameWindowPixmap.
                             self.mapped = false;
                             return Ok(());
@@ -386,24 +424,42 @@ impl Share {
                         height: backing.height.saturating_sub(inset),
                     };
                 }
-                if self.cursor {
-                    let pos = c.translate_coordinates(w, self.root, 0, 0)?.reply()?;
+                if let Some(pos_cookie) = pos_cookie {
+                    let pos = pos_cookie.reply()?;
                     self.origin = (pos.dst_x, pos.dst_y);
                 }
             }
-            Target::Monitor(name) => {
-                let m = monitors(c, self.root)?
+            Target::Monitor(name) if changed || !self.randr_events => {
+                let mon_cookie = c.randr_get_monitors(self.root, true)?;
+                let root_cookie = c.get_geometry(self.root)?;
+                let m = mon_cookie
+                    .reply()?
+                    .monitors
                     .into_iter()
                     .find(|m| m.name == name)
                     .context("chosen RandR monitor is gone; pick a screen again")?;
-                self.rect = Rectangle {
+                let root_geom = root_cookie.reply()?;
+                let raw = Rectangle {
                     x: m.x,
                     y: m.y,
                     width: m.width,
                     height: m.height,
                 };
-                self.origin = (m.x, m.y);
+                match clamp_to_root(raw, root_geom.width, root_geom.height) {
+                    Some(clamped) => {
+                        self.rect = clamped;
+                        self.origin = (clamped.x, clamped.y);
+                    }
+                    None if initial => {
+                        bail!("chosen RandR monitor lies outside the X11 root window");
+                    }
+                    None => {
+                        self.geometry_dirty = true;
+                        return Ok(());
+                    }
+                }
             }
+            Target::Monitor(_) => {}
         }
         ensure!(
             (1..=8192).contains(&self.rect.width) && (1..=8192).contains(&self.rect.height),
@@ -424,6 +480,8 @@ struct Reader {
     pool: FramePool,
     segment: Option<shm::Segment>,
     shm_enabled: bool,
+    cursor_cache: Option<GetCursorImageReply>,
+    match_skips: u32,
     depth: u8,
     bytes: usize,
     pad: usize,
@@ -460,6 +518,8 @@ impl Reader {
             pool: FramePool::new(w, h)?,
             segment: None,
             shm_enabled,
+            cursor_cache: None,
+            match_skips: 0,
             depth,
             bytes: usize::from(fmt.bits_per_pixel / 8),
             pad: usize::from(fmt.scanline_pad / 8),
@@ -471,8 +531,28 @@ impl Reader {
         if !self.share.mapped {
             return Ok(None);
         }
-        let share = &self.share;
-        let c = &share.conn;
+        if self.share.geometry_dirty {
+            self.match_skips += 1;
+            ensure!(
+                self.match_skips < MAX_MATCH_SKIPS,
+                "chosen RandR monitor stayed outside the X11 root window"
+            );
+            return Ok(None);
+        }
+        let (dw, dh) = self.pool.size();
+        let (dw, dh) = (dw as usize, dh as usize);
+        let Self {
+            share,
+            pool,
+            segment,
+            shm_enabled,
+            cursor_cache,
+            match_skips,
+            depth,
+            bytes,
+            pad,
+        } = self;
+        let (depth, bytes, pad) = (*depth, *bytes, *pad);
         let Rectangle {
             x,
             y,
@@ -483,126 +563,337 @@ impl Reader {
         // 801×601 window should copy 800×600, not scale and letterbox it.
         // A one-pixel axis still needs one input sample for its 2px output.
         let (width, height) = ((width & !1).max(1), (height & !1).max(1));
-        let stride = (usize::from(width) * self.bytes).next_multiple_of(self.pad);
+        let stride = (usize::from(width) * bytes).next_multiple_of(pad);
         let len = stride * usize::from(height);
-        let mut cursor = share
-            .cursor
-            .then(|| c.xfixes_get_cursor_image()?.reply())
-            .transpose()?;
-        // Do not paint the pointer of an occluding, unrelated window into
-        // the isolated pixmap. Reparenting WMs put the client under a frame.
-        if let (Some(image), Target::Window(window)) = (&cursor, share.target) {
-            let mut parent = share.root;
-            while parent != window {
-                let hit = c
-                    .translate_coordinates(share.root, parent, image.x, image.y)?
-                    .reply()?;
-                if hit.child == x11rb::NONE {
-                    cursor = None;
-                    break;
+        // Acquire a pooled slot before issuing cursor or image readbacks so a
+        // full pool does not trigger a wasted X11 readback.
+        let mut outcome: Result<bool> = Ok(false);
+        let frame = pool.draw(&mut |out, _| {
+            outcome = (|| -> Result<bool> {
+                let c = &share.conn;
+                if *shm_enabled && segment.as_ref().is_none_or(|s| s.len < len) {
+                    *segment = shm::Segment::new(c, len)
+                        .inspect_err(|e| {
+                            isocast_diagnostics::diagnostic!("warn"; "X11 MIT-SHM attach failed; switching capture to GetImage: {e:#}");
+                        })
+                        .ok();
+                    *shm_enabled = segment.is_some();
                 }
-                parent = hit.child;
-            }
-        }
-        if self.shm_enabled && self.segment.as_ref().is_none_or(|s| s.len < len) {
-            self.segment = shm::Segment::new(c, len).inspect_err(|e| {
-                isocast_diagnostics::diagnostic!("warn"; "X11 MIT-SHM attach failed; switching capture to GetImage: {e:#}");
-            }).ok();
-            self.shm_enabled = self.segment.is_some();
-        }
-        let reply;
-        let shm_ok = if let Some(segment) = &self.segment {
-            c.shm_get_image(
-                share.drawable,
-                x,
-                y,
-                width,
-                height,
-                u32::MAX,
-                ImageFormat::Z_PIXMAP.into(),
-                segment.id,
-                0,
-            )?
-            .reply()
-            .is_ok_and(|r| r.depth == self.depth && r.size as usize == len)
-        } else {
-            false
-        };
-        let data = if shm_ok {
-            &self.segment.as_ref().unwrap().bytes()[..len]
-        } else {
-            if self.segment.is_some() {
-                isocast_diagnostics::diagnostic!("warn"; "X11 MIT-SHM GetImage failed or returned a mismatched image; switching capture to GetImage");
-            }
-            self.segment = None;
-            self.shm_enabled = false;
-            reply = c
-                .get_image(
-                    ImageFormat::Z_PIXMAP,
-                    share.drawable,
-                    x,
-                    y,
-                    width,
-                    height,
-                    u32::MAX,
-                )?
-                .reply()?;
-            ensure!(
-                reply.depth == self.depth && reply.data.len() >= len,
-                "short or mismatched X11 image"
-            );
-            &reply.data[..len]
-        };
-        let (dw, dh) = self.pool.size();
-        let (sw, sh) = (usize::from(width), usize::from(height));
-        let (dw, dh) = (dw as usize, dh as usize);
-        let (w, h) = if dw * sh <= dh * sw {
-            (dw, (sh * dw / sw).max(1))
-        } else {
-            ((sw * dh / sh).max(1), dh)
-        };
-        let little = c.setup().image_byte_order == ImageOrder::LSB_FIRST;
-        let masks = [
-            share.visual.blue_mask,
-            share.visual.green_mask,
-            share.visual.red_mask,
-        ];
-        let native = little && self.bytes == 4 && masks == [255, 65280, 16711680];
-        self.pool.draw(&mut |out, _| {
-            if w != dw || h != dh {
-                out.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]);
-            }
-            for dy in 0..h {
-                let sy = dy * sh / h;
-                let row = &data[sy * stride..][..sw * self.bytes];
-                let at = ((dy + (dh - h) / 2) * dw + (dw - w) / 2) * 4;
-                let dest = &mut out[at..][..w * 4];
-                if native && w == sw {
-                    dest.copy_from_slice(row);
-                    for px in dest.as_chunks_mut::<4>().0 {
-                        px[3] = 255;
-                    }
+                // Pipeline cursor state and MIT-SHM readback in one round-trip.
+                let (img_cookie, ptr_cookie) = if !share.cursor {
+                    (None, None)
+                } else if share.cursor_events && !share.cursor_dirty && cursor_cache.is_some() {
+                    (None, Some(c.query_pointer(share.root)?))
                 } else {
-                    for (dx, pixel) in dest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let at = (dx * sw / w) * self.bytes;
-                        let input = &row[at..at + self.bytes];
-                        let mut raw = 0u32;
-                        for (i, &b) in input.iter().enumerate() {
-                            raw |=
-                                u32::from(b) << (8 * if little { i } else { self.bytes - 1 - i });
+                    (Some(c.xfixes_get_cursor_image()?), None)
+                };
+                let shm_cookie = segment
+                    .as_ref()
+                    .map(|seg| {
+                        c.shm_get_image(
+                            share.drawable,
+                            x,
+                            y,
+                            width,
+                            height,
+                            u32::MAX,
+                            ImageFormat::Z_PIXMAP.into(),
+                            seg.id,
+                            0,
+                        )
+                    })
+                    .transpose()?;
+                let shm_ok = match shm_cookie {
+                    Some(cookie) => match cookie.reply() {
+                        Ok(r) => r.depth == depth && r.size as usize == len,
+                        Err(err) => match x11_error_kind(&err).and_then(classify_shm_error) {
+                            Some(ShmFailure::RetryGeometry) => {
+                                share.geometry_dirty = true;
+                                *match_skips += 1;
+                                if *match_skips < MAX_MATCH_SKIPS {
+                                    return Ok(false);
+                                }
+                                return Err(err.into());
+                            }
+                            Some(ShmFailure::DisableShm) => false,
+                            None => return Err(err.into()),
+                        },
+                    },
+                    None => false,
+                };
+                let reply;
+                let data = if shm_ok {
+                    &segment.as_ref().unwrap().bytes()[..len]
+                } else {
+                    if segment.is_some() {
+                        isocast_diagnostics::diagnostic!("warn"; "X11 MIT-SHM GetImage failed or returned a mismatched image; switching capture to GetImage");
+                    }
+                    *segment = None;
+                    *shm_enabled = false;
+                    reply = match c
+                        .get_image(
+                            ImageFormat::Z_PIXMAP,
+                            share.drawable,
+                            x,
+                            y,
+                            width,
+                            height,
+                            u32::MAX,
+                        )?
+                        .reply()
+                    {
+                        Ok(reply) => reply,
+                        Err(err) if x11_error_kind(&err) == Some(ErrorKind::Match) => {
+                            share.geometry_dirty = true;
+                            *match_skips += 1;
+                            if *match_skips < MAX_MATCH_SKIPS {
+                                return Ok(false);
+                            }
+                            return Err(err.into());
                         }
-                        for (channel, mask) in pixel.iter_mut().zip(masks) {
-                            let shift = mask.trailing_zeros();
-                            *channel = (((raw & mask) >> shift) * 255 / (mask >> shift)) as u8;
-                        }
-                        pixel[3] = 255;
+                        Err(err) => return Err(err.into()),
+                    };
+                    ensure!(
+                        reply.depth == depth && reply.data.len() >= len,
+                        "short or mismatched X11 image"
+                    );
+                    &reply.data[..len]
+                };
+                *match_skips = 0;
+                let mut first_child = None;
+                let mut show_cursor = false;
+                if let Some(cookie) = img_cookie {
+                    *cursor_cache = Some(cookie.reply()?);
+                    share.cursor_dirty = false;
+                    show_cursor = true;
+                } else if let Some(cookie) = ptr_cookie {
+                    let ptr = cookie.reply()?;
+                    if ptr.same_screen
+                        && let Some(cached) = cursor_cache.as_mut()
+                    {
+                        cached.x = ptr.root_x;
+                        cached.y = ptr.root_y;
+                        first_child = Some(ptr.child);
+                        show_cursor = true;
                     }
                 }
-                if let Some(image) = &cursor {
-                    blend_row(dest, sy, (sw, w), share.origin, image);
+                // Do not paint the pointer of an occluding, unrelated window
+                // into the isolated pixmap; skip the walk when outside bbox.
+                let cursor = if show_cursor
+                    && let Some(image) = cursor_cache.as_ref()
+                    && cursor_overlaps(image, share.origin, width, height)
+                {
+                    let visible = match share.target {
+                        Target::Monitor(_) => true,
+                        Target::Window(window) => {
+                            let start = first_child.unwrap_or(share.root);
+                            if start == x11rb::NONE {
+                                false
+                            } else {
+                                cursor_hits_window(
+                                    c,
+                                    share.root,
+                                    start,
+                                    window,
+                                    (image.x, image.y),
+                                )?
+                            }
+                        }
+                    };
+                    visible.then_some(image)
+                } else {
+                    None
+                };
+                let (sw, sh) = (usize::from(width), usize::from(height));
+                let (w, h) = if dw * sh <= dh * sw {
+                    (dw, (sh * dw / sw).max(1))
+                } else {
+                    ((sw * dh / sh).max(1), dh)
+                };
+                let (left, top) = ((dw - w) / 2, (dh - h) / 2);
+                let little = c.setup().image_byte_order == ImageOrder::LSB_FIRST;
+                let masks = [
+                    share.visual.blue_mask,
+                    share.visual.green_mask,
+                    share.visual.red_mask,
+                ];
+                let native = little && bytes == 4 && masks == [255, 65280, 16711680];
+                let has_alpha = has_window_alpha(share.target, depth, bytes, masks);
+                const BLACK: [u8; 4] = [0, 0, 0, 255];
+                if top > 0 {
+                    out[..top * dw * 4].as_chunks_mut::<4>().0.fill(BLACK);
                 }
+                if top + h < dh {
+                    out[(top + h) * dw * 4..].as_chunks_mut::<4>().0.fill(BLACK);
+                }
+                for dy in 0..h {
+                    let sy = dy * sh / h;
+                    let row = &data[sy * stride..][..sw * bytes];
+                    let out_row = &mut out[(dy + top) * dw * 4..][..dw * 4];
+                    if left > 0 {
+                        out_row[..left * 4].as_chunks_mut::<4>().0.fill(BLACK);
+                    }
+                    if left + w < dw {
+                        out_row[(left + w) * 4..].as_chunks_mut::<4>().0.fill(BLACK);
+                    }
+                    let dest = &mut out_row[left * 4..][..w * 4];
+                    if native && w == sw {
+                        if has_alpha {
+                            dest.copy_from_slice(row);
+                        } else {
+                            for (src, dst) in row
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .zip(dest.as_chunks_mut::<4>().0)
+                            {
+                                *dst = [src[0], src[1], src[2], 255];
+                            }
+                        }
+                    } else {
+                        for (dx, pixel) in dest.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            let at = (dx * sw / w) * bytes;
+                            let input = &row[at..at + bytes];
+                            let mut raw = 0u32;
+                            for (i, &b) in input.iter().enumerate() {
+                                raw |= u32::from(b) << (8 * if little { i } else { bytes - 1 - i });
+                            }
+                            for (channel, mask) in pixel.iter_mut().zip(masks) {
+                                let shift = mask.trailing_zeros();
+                                *channel = (((raw & mask) >> shift) * 255 / (mask >> shift)) as u8;
+                            }
+                            pixel[3] = if has_alpha { (raw >> 24) as u8 } else { 255 };
+                        }
+                    }
+                    if let Some(image) = cursor {
+                        blend_row(dest, sy, (sw, w), share.origin, image, has_alpha);
+                    }
+                    if has_alpha {
+                        // frames::Importer uploads CPU frames as straight-alpha
+                        // GpuPixels::Rgb; X11 depth-32 ARGB is premultiplied.
+                        unpremultiply_bgra(dest);
+                    }
+                }
+                Ok(true)
+            })();
+        })?;
+        let Some(frame) = frame else {
+            return Ok(None);
+        };
+        Ok(outcome?.then_some(frame))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShmFailure {
+    /// Transient geometry mismatch (e.g. RandR resize); keep MIT-SHM and
+    /// refresh geometry before the next frame.
+    RetryGeometry,
+    /// MIT-SHM itself cannot serve this capture; fall back to GetImage.
+    DisableShm,
+}
+
+fn x11_error_kind(err: &ReplyError) -> Option<ErrorKind> {
+    match err {
+        ReplyError::X11Error(e) => Some(e.error_kind),
+        ReplyError::ConnectionError(_) => None,
+    }
+}
+
+fn classify_shm_error(kind: ErrorKind) -> Option<ShmFailure> {
+    match kind {
+        ErrorKind::Match => Some(ShmFailure::RetryGeometry),
+        ErrorKind::Access
+        | ErrorKind::ShmBadSeg
+        | ErrorKind::Value
+        | ErrorKind::Implementation
+        | ErrorKind::Request => Some(ShmFailure::DisableShm),
+        _ => None,
+    }
+}
+
+fn clamp_to_root(rect: Rectangle, root_w: u16, root_h: u16) -> Option<Rectangle> {
+    let x0 = i32::from(rect.x).max(0);
+    let y0 = i32::from(rect.y).max(0);
+    let x1 = (i32::from(rect.x) + i32::from(rect.width)).min(i32::from(root_w));
+    let y1 = (i32::from(rect.y) + i32::from(rect.height)).min(i32::from(root_h));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(Rectangle {
+        x: x0 as i16,
+        y: y0 as i16,
+        width: (x1 - x0) as u16,
+        height: (y1 - y0) as u16,
+    })
+}
+
+fn cursor_overlaps(c: &GetCursorImageReply, origin: (i16, i16), width: u16, height: u16) -> bool {
+    let left = i32::from(c.x) - i32::from(c.xhot) - i32::from(origin.0);
+    let top = i32::from(c.y) - i32::from(c.yhot) - i32::from(origin.1);
+    left < i32::from(width)
+        && left + i32::from(c.width) > 0
+        && top < i32::from(height)
+        && top + i32::from(c.height) > 0
+}
+
+fn is_transient_cursor_error(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::Window | ErrorKind::Match)
+}
+
+fn walk_cursor_hit<F>(start: Window, target: Window, mut step: F) -> Result<bool>
+where
+    F: FnMut(Window) -> Result<Option<Window>>,
+{
+    let mut parent = start;
+    for _ in 0..MAX_CURSOR_DEPTH {
+        if parent == target {
+            return Ok(true);
+        }
+        match step(parent)? {
+            Some(child) if child != x11rb::NONE => parent = child,
+            _ => return Ok(false),
+        }
+    }
+    Ok(parent == target)
+}
+
+fn cursor_hits_window(
+    c: &RustConnection,
+    root: Window,
+    start: Window,
+    target: Window,
+    (x, y): (i16, i16),
+) -> Result<bool> {
+    walk_cursor_hit(start, target, |parent| {
+        match c.translate_coordinates(root, parent, x, y)?.reply() {
+            Ok(hit) => Ok(Some(hit.child)),
+            // An unrelated tooltip/popup under the pointer can vanish mid-walk.
+            Err(err) if x11_error_kind(&err).is_some_and(is_transient_cursor_error) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    })
+}
+
+fn has_window_alpha(target: Target, depth: u8, bytes: usize, masks: [u32; 3]) -> bool {
+    matches!(target, Target::Window(_))
+        && depth == 32
+        && bytes == 4
+        && (masks[0] | masks[1] | masks[2]) == 0x00ff_ffff
+}
+
+fn unpremultiply_bgra(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let a = u32::from(pixel[3]);
+        if a == 0 {
+            pixel[0] = 0;
+            pixel[1] = 0;
+            pixel[2] = 0;
+        } else if a != 255 {
+            for c in &mut pixel[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
             }
-        })
+        }
     }
 }
 
@@ -612,6 +903,7 @@ fn blend_row(
     (sw, w): (usize, usize),
     origin: (i16, i16),
     c: &GetCursorImageReply,
+    has_alpha: bool,
 ) {
     let left = i32::from(c.x) - i32::from(c.xhot) - i32::from(origin.0);
     let cy = sy as i32 - (i32::from(c.y) - i32::from(c.yhot) - i32::from(origin.1));
@@ -625,9 +917,14 @@ fn blend_row(
     for dx in start..end {
         let cx = (dx * sw / w) as i32 - left;
         let argb = c.cursor_image[cy as usize * usize::from(c.width) + cx as usize];
-        for (i, ch) in row[dx * 4..dx * 4 + 3].iter_mut().enumerate() {
-            *ch = (((argb >> (8 * i)) & 255) + (u32::from(*ch) * (255 - (argb >> 24)) + 127) / 255)
-                .min(255) as u8;
+        let ca = argb >> 24;
+        let inv = 255 - ca;
+        let px = &mut row[dx * 4..dx * 4 + 4];
+        for (i, ch) in px[..3].iter_mut().enumerate() {
+            *ch = (((argb >> (8 * i)) & 255) + (u32::from(*ch) * inv + 127) / 255).min(255) as u8;
+        }
+        if has_alpha {
+            px[3] = (ca + (u32::from(px[3]) * inv + 127) / 255).min(255) as u8;
         }
     }
 }
@@ -683,6 +980,8 @@ pub(super) fn start(
     let worker = thread::Builder::new().name("x11-capture".into()).spawn(move || {
         let mut started = false;
         let mut drops = 0u64;
+        let mut reported_drops = 0u64;
+        let mut report_at = Instant::now();
         let result = (|| -> Result<()> {
             let mut reader = Reader::new(share)?;
             let period = Duration::from_secs_f64(1.0/f64::from(fps));
@@ -709,12 +1008,17 @@ pub(super) fn start(
                     let missed = 1+(now.duration_since(next).as_nanos()/period.as_nanos()) as u64;
                     drops += missed; next += period*missed.min(u64::from(u32::MAX)) as u32;
                 }
+                if drops != reported_drops && report_at.elapsed() >= DROP_REPORT_INTERVAL {
+                    isocast_diagnostics::diagnostic!("warn"; "X11 capture missed {drops} source frames");
+                    reported_drops = drops;
+                    report_at = Instant::now();
+                }
                 thread::park_timeout(next.saturating_duration_since(now));
             }
             Ok(())
         })();
         if started { let mut active=ACTIVE.lock().unwrap(); if let Some(i)=active.iter().position(|r|r==&reason) { active.swap_remove(i); } }
-        if drops != 0 { isocast_diagnostics::diagnostic!("warn"; "X11 capture missed {drops} source frames"); }
+        if drops != reported_drops { isocast_diagnostics::diagnostic!("warn"; "X11 capture missed {drops} source frames"); }
         if let Err(e) = result { if !started { let _=ready.send(Err(e)); } else if !stop.load(Ordering::Acquire) { (sink.stopped)(format!("X11 capture: {e:#}")); } }
     })?;
     let capture = Capture {
@@ -918,5 +1222,105 @@ mod tests {
             "X11 screen / occluded + resized window / cursor pixels OK, 2000 frames, MIT-SHM={expected_shm}, 0 segments after close"
         );
         Ok(())
+    }
+
+    fn test_cursor(x: i16, y: i16, width: u16, height: u16, argb: u32) -> GetCursorImageReply {
+        GetCursorImageReply {
+            sequence: 0,
+            length: 0,
+            x,
+            y,
+            width,
+            height,
+            xhot: 2,
+            yhot: 3,
+            cursor_serial: 1,
+            cursor_image: vec![argb; usize::from(width) * usize::from(height)],
+        }
+    }
+
+    #[test]
+    fn shm_errors_keep_shm_on_bad_match_and_clamp_monitors_to_root() {
+        assert_eq!(
+            classify_shm_error(ErrorKind::Match),
+            Some(ShmFailure::RetryGeometry)
+        );
+        assert_eq!(
+            classify_shm_error(ErrorKind::ShmBadSeg),
+            Some(ShmFailure::DisableShm)
+        );
+        assert_eq!(
+            classify_shm_error(ErrorKind::Access),
+            Some(ShmFailure::DisableShm)
+        );
+        assert_eq!(classify_shm_error(ErrorKind::Drawable), None);
+
+        let rect = Rectangle {
+            x: -10,
+            y: 20,
+            width: 100,
+            height: 80,
+        };
+        let clamped = clamp_to_root(rect, 60, 90).unwrap();
+        assert_eq!(
+            (clamped.x, clamped.y, clamped.width, clamped.height),
+            (0, 20, 60, 70)
+        );
+        let outside = Rectangle {
+            x: 100,
+            y: 0,
+            width: 50,
+            height: 50,
+        };
+        assert!(clamp_to_root(outside, 100, 100).is_none());
+    }
+
+    #[test]
+    fn cursor_hit_test_checks_bbox_ignores_vanished_windows_and_caps_depth() {
+        assert!(is_transient_cursor_error(ErrorKind::Window));
+        assert!(is_transient_cursor_error(ErrorKind::Match));
+        assert!(!is_transient_cursor_error(ErrorKind::Access));
+
+        let cur = test_cursor(10, 10, 8, 8, 0xffff_ffff);
+        assert!(cursor_overlaps(&cur, (10, 10), 100, 100));
+        assert!(!cursor_overlaps(&cur, (16, 10), 100, 100));
+        assert!(!cursor_overlaps(&cur, (10, 15), 100, 100));
+
+        assert!(walk_cursor_hit(1, 3, |w| Ok(Some(w + 1))).unwrap());
+        assert!(!walk_cursor_hit(1, 9, |_| Ok(None)).unwrap());
+        assert!(!walk_cursor_hit(1, 9, |_| Ok(Some(x11rb::NONE))).unwrap());
+        let mut steps = 0;
+        assert!(
+            !walk_cursor_hit(1, 10_000, |w| {
+                steps += 1;
+                Ok(Some(w + 1))
+            })
+            .unwrap()
+        );
+        assert_eq!(steps, MAX_CURSOR_DEPTH);
+    }
+
+    #[test]
+    fn depth_32_window_alpha_blends_cursor_and_unpremultiplies() {
+        let masks = [0xff, 0xff00, 0xff_0000];
+        assert!(has_window_alpha(Target::Window(1), 32, 4, masks));
+        assert!(!has_window_alpha(Target::Monitor(1), 32, 4, masks));
+        assert!(!has_window_alpha(Target::Window(1), 24, 4, masks));
+        assert!(!has_window_alpha(
+            Target::Window(1),
+            30,
+            4,
+            [0x3ff, 0xffc00, 0x3ff0_0000]
+        ));
+
+        let mut row = [0, 0, 128, 128, 0, 0, 0, 0, 10, 20, 30, 255];
+        let mut cur = test_cursor(1, 0, 1, 1, 0x8080_8080);
+        cur.xhot = 0;
+        cur.yhot = 0;
+        blend_row(&mut row, 0, (3, 3), (0, 0), &cur, true);
+        unpremultiply_bgra(&mut row);
+        assert_eq!(&row[0..4], &[0, 0, 255, 128]);
+        assert_eq!(&row[4..8], &[255, 255, 255, 128]);
+        assert_eq!(&row[8..12], &[10, 20, 30, 255]);
     }
 }

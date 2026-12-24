@@ -1,10 +1,28 @@
-/* The desktop build already has Vulkan headers via GTK. Minimal builds do
- * not need them. Use only the actual instance/device dispatch from wgpu: no
- * additional loader, linked driver, instance, device or queue. */
+/* The desktop build gets Vulkan headers via libvulkan-dev / vulkan-headers
+ * (or transitively via GTK on Debian/Ubuntu). Minimal builds without them
+ * still compile with tiled DMA-BUF disabled; build.rs warns when absent.
+ * Use only the actual instance/device dispatch from wgpu: no additional
+ * loader, linked driver, instance, device or queue. */
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#if defined(__has_include)
 #if __has_include(<vulkan/vulkan_core.h>)
 #include <vulkan/vulkan_core.h>
+#endif
+#endif
+
+#if defined(VK_VERSION_1_1) && defined(VK_EXT_physical_device_drm) &&                              \
+    defined(VK_EXT_image_drm_format_modifier) && defined(VK_EXT_external_memory_dma_buf) &&        \
+    defined(VK_EXT_queue_family_foreign)
+#define ISO_TILED_ENABLED 1
+#define ISO_LOAD_FN(dst, src)                                                                      \
+    do {                                                                                           \
+        _Static_assert(sizeof(dst) == sizeof(src), "pointer size mismatch");                       \
+        memcpy(&(dst), &(src), sizeof(dst));                                                       \
+    } while (0)
+#else
+#define ISO_TILED_ENABLED 0
 #endif
 
 struct modifier {
@@ -12,27 +30,28 @@ struct modifier {
     uint32_t width, height;
 };
 
-int iso_tiled_available(void) {
-#if defined(VK_EXT_physical_device_drm) && defined(VK_EXT_image_drm_format_modifier) &&            \
-    defined(VK_EXT_queue_family_foreign)
-    return 1;
-#else
-    return 0;
-#endif
-}
+int iso_tiled_available(void) { return ISO_TILED_ENABLED; }
 
 int iso_tiled_render_node(const void *phys, const void *get, uint32_t *major, uint32_t *minor) {
-#ifdef VK_EXT_physical_device_drm
+#if ISO_TILED_ENABLED
     VkPhysicalDeviceDrmPropertiesEXT drm = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
     VkPhysicalDeviceProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                      .pNext = &drm};
-    ((PFN_vkGetPhysicalDeviceProperties2)get)(*(const VkPhysicalDevice *)phys, &p);
-    if (drm.hasRender && drm.renderMajor >= 0 && drm.renderMinor >= 0) {
-        *major = drm.renderMajor;
-        *minor = drm.renderMinor;
+    PFN_vkGetPhysicalDeviceProperties2 get_fn = NULL;
+    ISO_LOAD_FN(get_fn, get);
+    get_fn(*(const VkPhysicalDevice *)phys, &p);
+    if (drm.hasRender && drm.renderMajor >= 0 && drm.renderMajor <= (int64_t)UINT32_MAX &&
+        drm.renderMinor >= 0 && drm.renderMinor <= (int64_t)UINT32_MAX) {
+        *major = (uint32_t)drm.renderMajor;
+        *minor = (uint32_t)drm.renderMinor;
         return 1;
     }
+#else
+    (void)phys;
+    (void)get;
+    (void)major;
+    (void)minor;
 #endif
     return 0;
 }
@@ -40,23 +59,28 @@ int iso_tiled_render_node(const void *phys, const void *get, uint32_t *major, ui
 uint32_t iso_tiled_modifiers(const void *handle, const void *formats, const void *images, int bgra,
                              struct modifier *out, uint32_t cap) {
     uint32_t count = 0;
-#ifdef VK_EXT_image_drm_format_modifier
+#if ISO_TILED_ENABLED
     VkPhysicalDevice phys = *(const VkPhysicalDevice *)handle;
     VkFormat format = bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
     VkDrmFormatModifierPropertiesListEXT list = {
         .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
     VkFormatProperties2 p = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &list};
-    PFN_vkGetPhysicalDeviceFormatProperties2 get =
-        (PFN_vkGetPhysicalDeviceFormatProperties2)formats;
+    PFN_vkGetPhysicalDeviceFormatProperties2 get = NULL;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 get_image = NULL;
+    ISO_LOAD_FN(get, formats);
+    ISO_LOAD_FN(get_image, images);
     get(phys, format, &p);
     if (!list.drmFormatModifierCount || list.drmFormatModifierCount > 4096)
         return 0;
+    uint32_t alloc_count = list.drmFormatModifierCount;
     list.pDrmFormatModifierProperties =
-        calloc(list.drmFormatModifierCount, sizeof *list.pDrmFormatModifierProperties);
+        calloc(alloc_count, sizeof *list.pDrmFormatModifierProperties);
     if (!list.pDrmFormatModifierProperties)
         return 0;
     get(phys, format, &p);
-    for (uint32_t i = 0; i < list.drmFormatModifierCount && count < cap; i++) {
+    uint32_t n =
+        list.drmFormatModifierCount < alloc_count ? list.drmFormatModifierCount : alloc_count;
+    for (uint32_t i = 0; i < n && count < cap; i++) {
         const VkDrmFormatModifierPropertiesEXT *m = &list.pDrmFormatModifierProperties[i];
         if (!m->drmFormatModifier || m->drmFormatModifier == UINT64_C(0x00ffffffffffffff) ||
             m->drmFormatModifierPlaneCount != 1 ||
@@ -81,30 +105,43 @@ uint32_t iso_tiled_modifiers(const void *handle, const void *formats, const void
             .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
         VkImageFormatProperties2 props = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
                                           .pNext = &external};
-        if (((PFN_vkGetPhysicalDeviceImageFormatProperties2)images)(phys, &info, &props) !=
-                VK_SUCCESS ||
+        if (get_image(phys, &info, &props) != VK_SUCCESS ||
             !(external.externalMemoryProperties.externalMemoryFeatures &
               VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
-            !(props.imageFormatProperties.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
+            !(props.imageFormatProperties.sampleCounts & VK_SAMPLE_COUNT_1_BIT) ||
+            props.imageFormatProperties.maxExtent.width == 0 ||
+            props.imageFormatProperties.maxExtent.height == 0)
             continue;
         out[count++] =
             (struct modifier){m->drmFormatModifier, props.imageFormatProperties.maxExtent.width,
                               props.imageFormatProperties.maxExtent.height};
     }
     free(list.pDrmFormatModifierProperties);
+#else
+    (void)handle;
+    (void)formats;
+    (void)images;
+    (void)bgra;
+    (void)out;
+    (void)cap;
 #endif
     return count;
 }
 
 void iso_tiled_copy(const void *command, const void *barriers, const void *copy, uint32_t family,
                     const void *image, const void *buffer, uint32_t w, uint32_t h) {
-#ifdef VK_EXT_queue_family_foreign
+#if ISO_TILED_ENABLED
     VkCommandBuffer cmd = *(const VkCommandBuffer *)command;
-    PFN_vkCmdPipelineBarrier barrier = (PFN_vkCmdPipelineBarrier)barriers;
+    PFN_vkCmdPipelineBarrier barrier = NULL;
+    PFN_vkCmdCopyImageToBuffer copy_fn = NULL;
+    ISO_LOAD_FN(barrier, barriers);
+    ISO_LOAD_FN(copy_fn, copy);
+    /* Keep the foreign image in GENERAL across acquire, copy and release so
+     * the queue-family ownership transfer matches EGL/GBM exporters. */
     VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                               .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
                               .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-                              .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              .newLayout = VK_IMAGE_LAYOUT_GENERAL,
                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
                               .dstQueueFamilyIndex = family,
                               .image = *(const VkImage *)image,
@@ -113,26 +150,36 @@ void iso_tiled_copy(const void *command, const void *barriers, const void *copy,
             NULL, 1, &b);
     VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                 .imageExtent = {w, h, 1}};
-    ((PFN_vkCmdCopyImageToBuffer)copy)(cmd, b.image, b.newLayout, *(const VkBuffer *)buffer, 1,
-                                       &region);
+    copy_fn(cmd, b.image, VK_IMAGE_LAYOUT_GENERAL, *(const VkBuffer *)buffer, 1, &region);
     b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     b.dstAccessMask = 0;
-    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     b.srcQueueFamilyIndex = family;
     b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
     barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL,
             0, NULL, 1, &b);
+#else
+    (void)command;
+    (void)barriers;
+    (void)copy;
+    (void)family;
+    (void)image;
+    (void)buffer;
+    (void)w;
+    (void)h;
 #endif
 }
 
 void iso_tiled_transfer_to_host(const void *command, const void *barriers) {
-#ifdef VK_VERSION_1_0
+#if ISO_TILED_ENABLED
+    PFN_vkCmdPipelineBarrier barrier = NULL;
+    ISO_LOAD_FN(barrier, barriers);
     VkMemoryBarrier host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                             .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
-    ((PFN_vkCmdPipelineBarrier)barriers)(*(const VkCommandBuffer *)command,
-                                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                                         0, 1, &host, 0, NULL, 0, NULL);
+    barrier(*(const VkCommandBuffer *)command, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, NULL, 0, NULL);
+#else
+    (void)command;
+    (void)barriers;
 #endif
 }
