@@ -58,7 +58,7 @@ pub enum HotkeysCommand {
 }
 
 pub fn run(command: HotkeysCommand) -> Result<ExitCode> {
-    let mut client = Client::connect_or_launch()?;
+    let mut client: Option<Client> = None;
     let (method, json) = match command {
         HotkeysCommand::Input {
             keys,
@@ -74,6 +74,7 @@ pub fn run(command: HotkeysCommand) -> Result<ExitCode> {
             } else {
                 Phase::Release
             };
+            let mut client = Client::connect_or_launch()?;
             let mut result = client.hotkey_input(keys.clone(), phase)?;
             if let Some(ms) = hold_ms {
                 std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -87,7 +88,7 @@ pub fn run(command: HotkeysCommand) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         HotkeysCommand::Actions { json } => {
-            let catalogue: Catalogue = client.call(Method::HotkeysActions)?;
+            let catalogue: Catalogue = Client::connect_or_launch()?.call(Method::HotkeysActions)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&catalogue)?);
             } else {
@@ -123,6 +124,7 @@ pub fn run(command: HotkeysCommand) -> Result<ExitCode> {
             json,
         ),
         HotkeysCommand::Defaults { replace, json } => {
+            let client = client.insert(Client::connect_or_launch()?);
             let catalogue: Catalogue = client.call(Method::HotkeysActions)?;
             if !replace {
                 let current: Hotkeys = client.call(Method::HotkeysGet)?;
@@ -164,6 +166,10 @@ pub fn run(command: HotkeysCommand) -> Result<ExitCode> {
                 )
             }
         }
+    };
+    let mut client = match client {
+        Some(client) => client,
+        None => Client::connect_or_launch()?,
     };
     let hotkeys: Hotkeys = client.call(method)?;
     if json {

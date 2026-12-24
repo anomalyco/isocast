@@ -271,10 +271,39 @@ pub fn is_local_engine() -> Result<bool> {
     Ok(isocast_client::Engine::selected()?.is_local())
 }
 
+/// Expand a leading `~` (or `~/`, and `~\` on Windows) in `folder`.
+///
+/// Mirrors `isocast_engine::record::expand_home` so the CLI does not depend on
+/// `isocast-engine`; can move into `isocast-protocol` to deduplicate later.
+pub fn expand_home(folder: &str) -> PathBuf {
+    #[cfg(windows)]
+    let home =
+        Some(isocast_protocol::api::home_folder()).filter(|home| !home.as_os_str().is_empty());
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match (folder.strip_prefix('~'), home) {
+        (Some(rest), Some(home))
+            if rest.is_empty()
+                || rest.starts_with('/')
+                || (cfg!(windows) && rest.starts_with('\\')) =>
+        {
+            let rest = rest.trim_start_matches(|c| c == '/' || (cfg!(windows) && c == '\\'));
+            if cfg!(windows) {
+                // `~/Videos/Isocast` is the Videos known folder on Windows,
+                // wherever it was moved (another drive, OneDrive).
+                isocast_protocol::api::home_join(rest)
+            } else {
+                home.join(rest)
+            }
+        }
+        _ => PathBuf::from(folder),
+    }
+}
+
 /// Expand a leading `~` (or `~/`, and `~\` on Windows) on this computer.
 pub fn expand_local_home(path: &Path) -> PathBuf {
     match path.to_str() {
-        Some(text) => isocast_engine::record::expand_home(text),
+        Some(text) => expand_home(text),
         None => path.to_path_buf(),
     }
 }
@@ -309,7 +338,7 @@ pub(crate) fn obs_path_for(given: String, local: bool) -> Result<String> {
             .is_some_and(|rest| rest.starts_with(std::path::is_separator));
     let path_like = is_home || given.contains(std::path::is_separator);
     let expanded = if is_home {
-        isocast_engine::record::expand_home(&given)
+        expand_home(&given)
     } else {
         PathBuf::from(&given)
     };

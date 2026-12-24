@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use isocast_client::shared::{SharedFrame, SharedFrames};
-use isocast_engine::gpu::Gpu;
 use isocast_protocol::api::{Applied, ApplyParams, Live, Method, SharedFramesParams};
 use isocast_protocol::change::Change;
 use isocast_protocol::counted;
@@ -66,25 +65,33 @@ pub fn run(options: Options) -> Result<ExitCode> {
         filtered: options.filtered,
     };
     let client = Client::connect_or_launch()?;
-    #[cfg(windows)]
-    let client = {
-        let mut client = client;
-        if options.check {
-            let instance = isocast_surfaces::dx12_instance()?;
-            // Pin the process-wide selection before Gpu::new (or its cache)
-            // is used. Query on this connection before it becomes a stream.
-            isocast_client::shared::adapter(&mut client, &instance)?;
-        }
-        client
-    };
     // Linux's shared frames are in memory: checked without a GPU. Open and
     // register the GPU before starting the stream (after pinning the Windows
-    // adapter above) so setup failures don't open a shared-frame feed.
-    let gpu = if options.check && !cfg!(target_os = "linux") {
-        Some(Gpu::new().context("this process could not open the GPU to read frames back")?)
+    // adapter) so setup failures don't open a shared-frame feed.
+    #[cfg(windows)]
+    let (client, gpu) = {
+        let mut client = client;
+        let gpu = if options.check {
+            let instance = isocast_surfaces::dx12_instance()?;
+            // Pin the process-wide selection on this connection before it
+            // becomes a stream, and open the readback device on that adapter.
+            let adapter = isocast_client::shared::adapter(&mut client, &instance)?;
+            Some(
+                Gpu::from_adapter(&adapter)
+                    .context("this process could not open the GPU to read frames back")?,
+            )
+        } else {
+            None
+        };
+        (client, gpu)
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let gpu = if options.check {
+        Some(Gpu::open().context("this process could not open the GPU to read frames back")?)
     } else {
         None
     };
+    #[cfg(not(target_os = "linux"))]
     if let Some(gpu) = &gpu {
         isocast_client::shared::register_gpu(&gpu.device, &gpu.queue)?;
     }
@@ -122,6 +129,7 @@ pub fn run(options: Options) -> Result<ExitCode> {
         };
         let at = started.elapsed().as_secs_f64();
         stats.frame(&frame, at, engine_now());
+        #[cfg(not(target_os = "linux"))]
         if let Some(gpu) = &gpu {
             let points = grid_points(frame.width(), frame.height(), &expected);
             let texture = frame.texture(&gpu.device)?;
@@ -129,7 +137,7 @@ pub fn run(options: Options) -> Result<ExitCode> {
             stats.check(&frame, &pixels, &expected, at);
         }
         #[cfg(target_os = "linux")]
-        if gpu.is_none() && options.check {
+        if options.check {
             let points = grid_points(frame.width(), frame.height(), &expected);
             let pixels = read_memory(&frame, &points);
             stats.check(&frame, &pixels, &expected, at);
@@ -270,7 +278,80 @@ fn read_memory(frame: &SharedFrame, points: &[(u32, u32)]) -> Vec<[u8; 4]> {
         .collect()
 }
 
+/// Minimal wgpu device and queue for reading shared RGBA8 surfaces back,
+/// matching `isocast_engine::gpu::Gpu`'s adapter and instance setup without
+/// pulling the engine into the CLI.
+#[cfg(not(target_os = "linux"))]
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Gpu {
+    #[cfg(not(windows))]
+    fn open() -> Result<Self> {
+        let base = if cfg!(debug_assertions) {
+            wgpu::InstanceFlags::from_build_config()
+        } else if isocast_diagnostics::developer() {
+            wgpu::InstanceFlags::empty()
+        } else {
+            wgpu::InstanceFlags::DISCARD_HAL_LABELS
+        };
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            flags: base.with_env(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .context("no GPU found")?;
+        Self::from_adapter(&adapter)
+    }
+
+    fn from_adapter(adapter: &wgpu::Adapter) -> Result<Self> {
+        let desc = wgpu::DeviceDescriptor {
+            label: Some("isocast"),
+            ..Default::default()
+        };
+        let (device, queue) =
+            block_on(adapter.request_device(&desc)).context("could not open the GPU")?;
+        Ok(Self { device, queue })
+    }
+}
+
+/// Run a wgpu future to completion; on native back ends they are ready at
+/// once, and otherwise the thread parks until woken.
+#[cfg(not(target_os = "linux"))]
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::sync::Arc;
+    use std::task::{Context as TaskContext, Poll, Wake, Waker};
+
+    struct ThreadWaker(std::thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let mut future = std::pin::pin!(future);
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut context = TaskContext::from_waker(&waker);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        std::thread::park();
+    }
+}
+
 /// Read single pixels of `texture` back through the GPU, as RGBA.
+#[cfg(not(target_os = "linux"))]
 fn read_pixels(gpu: &Gpu, texture: &wgpu::Texture, points: &[(u32, u32)]) -> Result<Vec<[u8; 4]>> {
     let row = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
