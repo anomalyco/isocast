@@ -7,7 +7,7 @@ mod scenes;
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{
     Arc, Mutex,
     mpsc::{self, Receiver, Sender},
@@ -15,7 +15,7 @@ use std::sync::{
 use std::time::Duration;
 
 use isocast_protocol::api::{
-    AudioLevel, EngineState, Event, Live, Method, Report, RpcError, Status,
+    AudioLevel, EngineState, Event, EventKind, Live, LiveStatus, Method, Report, RpcError, Status,
 };
 use isocast_protocol::devices::Devices;
 use isocast_protocol::hotkeys::Hotkeys;
@@ -42,9 +42,18 @@ pub struct ClientState {
     /// Latest audio levels batch from the watcher thread: bounded to one
     /// packet and delivered without waking an unseen window.
     levels: Option<Arc<Mutex<Option<Vec<AudioLevel>>>>>,
+    /// Latest `Event::Status` received while hidden, coalesced to one packet
+    /// and cleared by any newer recording lifecycle or link event.
+    hidden_status: Option<Arc<Mutex<Option<LiveStatus>>>>,
     visible: Arc<AtomicBool>,
+    /// The watcher [`daemon::link`] generation most recently delivered to this
+    /// window thread, stamped onto outgoing requests so a call queued before a
+    /// disconnect/reconnect is never replayed onto the new engine.
+    link_generation: u64,
     next_id: u64,
-    replies: HashMap<u64, Reply>,
+    /// `(offline, callback)`: in-process `app-` bug-report calls survive a
+    /// disconnect; all other replies are settled immediately.
+    replies: HashMap<u64, (bool, Reply)>,
     // One per ordinary patch, in application order. Only live steps can
     // merge or supersede one another; those never have a completion.
     completions: VecDeque<EditDone>,
@@ -75,7 +84,9 @@ impl Default for ClientState {
             urgent: None,
             updates: None,
             levels: None,
+            hidden_status: None,
             visible: Arc::new(AtomicBool::new(true)),
+            link_generation: 0,
             next_id: 0,
             replies: HashMap::new(),
             completions: VecDeque::new(),
@@ -115,28 +126,107 @@ impl ClientState {
 }
 
 pub fn set_visible(s: &App, visible: bool) {
-    s.client.visible.store(visible, Ordering::Relaxed);
+    let was = s.client.visible.swap(visible, Ordering::SeqCst);
+    if !was && visible {
+        fence(Ordering::SeqCst);
+        if (has_pending(&s.client) || s.client.status_at.is_some())
+            && let Some(wake) = &s.waker
+        {
+            wake();
+        }
+    }
 }
 
-fn deliver_update(
-    update: Update,
-    tx: &Sender<Update>,
-    levels: &Mutex<Option<Vec<AudioLevel>>>,
-    visible: &AtomicBool,
-    wake: &rune::Waker,
-) {
+/// Re-check coalesced packets right after `Feeds` clears `paced`, so a
+/// `Levels` packet arriving concurrently with disarm is never stranded.
+pub fn wake_if_pending(s: &App) {
+    fence(Ordering::SeqCst);
+    if s.client.visible.load(Ordering::SeqCst)
+        && has_pending(&s.client)
+        && let Some(wake) = &s.waker
+    {
+        wake();
+    }
+}
+
+fn has_pending(client: &ClientState) -> bool {
+    client
+        .levels
+        .as_ref()
+        .is_some_and(|slot| slot.lock().unwrap().is_some())
+        || client
+            .hidden_status
+            .as_ref()
+            .is_some_and(|slot| slot.lock().unwrap().is_some())
+}
+
+#[derive(Clone)]
+struct Mailbox {
+    tx: Sender<Update>,
+    levels: Arc<Mutex<Option<Vec<AudioLevel>>>>,
+    hidden_status: Arc<Mutex<Option<LiveStatus>>>,
+    visible: Arc<AtomicBool>,
+    paced: Arc<AtomicBool>,
+    wake: rune::Waker,
+}
+
+fn supersedes_hidden_status(update: &Update) -> bool {
+    match update {
+        Update::Link(..) | Update::Watching(..) => true,
+        Update::Event(event) => matches!(
+            event.as_ref(),
+            Event::Status { .. }
+                | Event::Started { .. }
+                | Event::Stopped { .. }
+                | Event::RecordingPaused { .. }
+        ),
+        _ => false,
+    }
+}
+
+fn clears_levels(update: &Update) -> bool {
+    match update {
+        Update::Link(link, _) => *link != Link::Connected,
+        Update::Watching(..) => true,
+        Update::Event(event) => {
+            matches!(event.as_ref(), Event::EngineChanged { running: false })
+        }
+        _ => false,
+    }
+}
+
+fn deliver_update(update: Update, inbox: &Mailbox) {
     match update {
         Update::Event(event) if matches!(event.as_ref(), Event::Levels { .. }) => {
             if let Event::Levels { levels: next } = *event {
-                *levels.lock().unwrap() = Some(next);
-                if visible.load(Ordering::Relaxed) {
-                    wake();
+                *inbox.levels.lock().unwrap() = Some(next);
+                fence(Ordering::SeqCst);
+                if inbox.visible.load(Ordering::SeqCst) && !inbox.paced.load(Ordering::SeqCst) {
+                    (inbox.wake)();
+                }
+            }
+        }
+        Update::Event(event)
+            if matches!(event.as_ref(), Event::Status { .. })
+                && !inbox.visible.load(Ordering::SeqCst) =>
+        {
+            if let Event::Status { live } = *event {
+                *inbox.hidden_status.lock().unwrap() = Some(live);
+                fence(Ordering::SeqCst);
+                if inbox.visible.load(Ordering::SeqCst) {
+                    (inbox.wake)();
                 }
             }
         }
         update => {
-            if tx.send(update).is_ok() {
-                wake();
+            if supersedes_hidden_status(&update) {
+                *inbox.hidden_status.lock().unwrap() = None;
+            }
+            if clears_levels(&update) {
+                *inbox.levels.lock().unwrap() = None;
+            }
+            if inbox.tx.send(update).is_ok() {
+                (inbox.wake)();
             }
         }
     }
@@ -145,13 +235,26 @@ fn deliver_update(
 pub fn start(s: &mut App, wake: rune::Waker) {
     let (tx, rx) = mpsc::channel();
     let levels = Arc::new(Mutex::new(None));
-    let visible = s.client.visible.clone();
+    let hidden_status = Arc::new(Mutex::new(None));
+    let inbox = Mailbox {
+        tx,
+        levels: levels.clone(),
+        hidden_status: hidden_status.clone(),
+        visible: s.client.visible.clone(),
+        paced: s.feeds.paced(),
+        wake,
+    };
     s.session.link = Some(Link::Connecting);
     s.client.updates = Some(rx);
-    s.client.levels = Some(levels.clone());
-    let deliver = move |update| deliver_update(update, &tx, &levels, &visible, &wake);
+    s.client.levels = Some(levels);
+    s.client.hidden_status = Some(hidden_status);
+    let mut except = vec![EventKind::ChatChanged];
+    if projectors::active(s) {
+        except.push(EventKind::Levels);
+    }
+    let deliver = move |update| deliver_update(update, &inbox);
     s.client.urgent = Some(daemon::start_urgent(deliver.clone()));
-    s.client.requests = Some(daemon::start(deliver));
+    s.client.requests = Some(daemon::start(except, deliver));
 }
 
 /// The streams on air or trying to be.
@@ -204,11 +307,21 @@ fn next_turn(s: &mut Session) -> Option<f64> {
 pub fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
     const WAKE: rune::WakeKey = rune::WakeKey::new(u64::from_be_bytes(*b"isoclnt1"));
     let visible = tx.window_visible() || s.headless;
-    s.client.visible.store(visible, Ordering::Relaxed);
+    s.client.visible.store(visible, Ordering::SeqCst);
+    s.feeds.set_visible(visible);
     // First: what arrives below is as of now.
     let mut changed = run_clocks(s, now);
     while let Some(update) = s.client.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
         changed |= s.update_client(update);
+    }
+    if visible
+        && let Some(live) = s
+            .client
+            .hidden_status
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap().take())
+    {
+        changed |= s.event(Event::Status { live });
     }
     if visible
         && let Some(levels) = s
@@ -228,14 +341,14 @@ pub fn poll(s: &mut App, now: f64, tx: &mut rune::Tx) -> bool {
     if s.client.reload_at.is_some_and(|at| now >= at) && !s.client.reading_setup {
         s.reload();
     }
-    if s.client.status_at.is_some_and(|at| now >= at) {
+    if visible && s.client.status_at.is_some_and(|at| now >= at) {
         s.read_status(true);
     }
     // One replaceable wake, even while preview frames are arriving.
     let due = [
         s.client.edit_at,
         s.client.reload_at.filter(|_| !s.client.reading_setup),
-        s.client.status_at,
+        s.client.status_at.filter(|_| visible),
         visible
             .then(|| next_turn(&mut s.session).map(|seconds| now + seconds))
             .flatten(),
@@ -325,11 +438,17 @@ impl App {
         } else {
             &self.client.requests
         };
-        if queue
-            .as_ref()
-            .is_some_and(|tx| tx.send(Request { id, method }).is_ok())
-        {
-            self.client.replies.insert(id, Box::new(reply));
+        let offline = daemon::is_offline_report(&method);
+        let generation = self.client.link_generation;
+        if queue.as_ref().is_some_and(|tx| {
+            tx.send(Request {
+                id,
+                generation,
+                method,
+            })
+            .is_ok()
+        }) {
+            self.client.replies.insert(id, (offline, Box::new(reply)));
         } else {
             reply(
                 self,
@@ -369,10 +488,14 @@ impl App {
     fn update_client(&mut self, update: Update) -> bool {
         match update {
             Update::Reply { id, result } => {
-                let Some(reply) = self.client.replies.remove(&id) else {
+                let Some((_, reply)) = self.client.replies.remove(&id) else {
                     return false;
                 };
                 reply(self, result);
+            }
+            Update::Generation(generation) => {
+                self.client.link_generation = generation;
+                return false;
             }
             Update::Link(link, why) => {
                 self.session.link = Some(link);
@@ -392,8 +515,21 @@ impl App {
     fn disconnected(&mut self) {
         // An old worker reply must never pop an edit from the next watch.
         // Settle callers now so a lost reply cannot leave a dialog busy.
-        let replies = std::mem::take(&mut self.client.replies);
+        let mut failed = Vec::new();
+        for (id, (offline, reply)) in std::mem::take(&mut self.client.replies) {
+            if offline {
+                self.client.replies.insert(id, (true, reply));
+            } else {
+                failed.push(reply);
+            }
+        }
         let completions = std::mem::take(&mut self.client.completions);
+        if let Some(levels) = &self.client.levels {
+            *levels.lock().unwrap() = None;
+        }
+        if let Some(status) = &self.client.hidden_status {
+            *status.lock().unwrap() = None;
+        }
         self.client.edit_at = None;
         self.client.reload_at = None;
         self.client.status_at = None;
@@ -410,7 +546,7 @@ impl App {
         self.session.running.clear();
         self.session.levels.clear();
         self.session.record_epoch += 1;
-        for reply in replies.into_values() {
+        for reply in failed {
             reply(
                 self,
                 Err(CallError {
@@ -432,11 +568,13 @@ impl App {
         self.client.last_edit_at = None;
         self.install_setup(live);
         self.refresh_status();
-        // Connected before it is needed.
-        self.call_now(Method::Hello, |_, _| {});
-        library::reload(self);
-        cues::refresh(self);
-        history::reconnected(self);
+        if !projectors::active(self) {
+            // Connected before it is needed.
+            self.call_now(Method::Hello, |_, _| {});
+            library::reload(self);
+            cues::refresh(self);
+            history::reconnected(self);
+        }
         if self.session.devices.is_some() {
             self.load_devices();
         }
@@ -656,12 +794,29 @@ impl App {
             }
             Event::Levels { levels } => {
                 self.mixer.received(&levels, self.now);
+                let inspecting = (self.dialog == "properties").then_some(self.arg.as_str());
+                let mut redraw = false;
                 for level in levels {
-                    self.session.levels.insert(level.source.clone(), level);
+                    let watched = inspecting == Some(level.source.as_str());
+                    let before = watched
+                        .then(|| self.session.levels.get(&level.source).map(|l| l.peak_db))
+                        .flatten();
+                    let after = level.peak_db;
+                    if let Some(slot) = self.session.levels.get_mut(&level.source) {
+                        *slot = level;
+                    } else {
+                        self.session.levels.insert(level.source.clone(), level);
+                    }
+                    if watched
+                        && before.is_none_or(|old| model::db_text(old) != model::db_text(after))
+                    {
+                        redraw = true;
+                    }
                 }
                 // LiveRev repaints mounted meters directly. Only the properties
-                // sheet also displays a text reading on a level packet.
-                return self.dialog == "properties";
+                // sheet also displays a text reading on a level packet, and only
+                // for the inspected source when its formatted peak changes.
+                return redraw;
             }
             Event::SourceChanged { status } => {
                 self.session.running.insert(status.source.clone(), status);
@@ -692,7 +847,13 @@ impl App {
                 id, error, words, ..
             } => cues::fired(self, &id, error, &words),
             Event::CueSkipped { id, why, words, .. } => cues::skipped(self, &id, &why, &words),
-            Event::CoverChanged { cover } => cover::changed(self, cover),
+            Event::CoverChanged { cover } => {
+                let on = cover.on;
+                cover::changed(self, cover);
+                if on && cover::on(self).is_some() {
+                    self.feeds.drop_if_hidden();
+                }
+            }
             Event::MouseZoomChanged { source, on } => crate::zoom::changed(self, &source, on),
             Event::VirtualCamera { camera } => self.session.vcam = Some(camera),
             Event::Replay { replay } => self.session.set_replay(replay),
@@ -827,13 +988,18 @@ fn hidden_window_suppresses_level_wakes_but_keeps_alerts_and_on_air_events() {
     use std::sync::atomic::AtomicUsize;
 
     let (tx, rx) = mpsc::channel();
-    let levels = Mutex::new(None);
-    let visible = AtomicBool::new(false);
     let wakes = Arc::new(AtomicUsize::new(0));
     let w = wakes.clone();
-    let wake: rune::Waker = Arc::new(move || {
-        w.fetch_add(1, Ordering::Relaxed);
-    });
+    let inbox = Mailbox {
+        tx,
+        levels: Arc::new(Mutex::new(None)),
+        hidden_status: Arc::new(Mutex::new(None)),
+        visible: Arc::new(AtomicBool::new(false)),
+        paced: Arc::new(AtomicBool::new(false)),
+        wake: Arc::new(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        }),
+    };
 
     for db in [-30.0, -18.0, -6.0] {
         deliver_update(
@@ -845,10 +1011,7 @@ fn hidden_window_suppresses_level_wakes_but_keeps_alerts_and_on_air_events() {
                     channels: None,
                 }],
             })),
-            &tx,
-            &levels,
-            &visible,
-            &wake,
+            &inbox,
         );
     }
     assert_eq!(
@@ -860,32 +1023,77 @@ fn hidden_window_suppresses_level_wakes_but_keeps_alerts_and_on_air_events() {
         rx.try_recv().is_err(),
         "levels must not queue in the event channel"
     );
-    let latest = levels.lock().unwrap().clone().expect("latest levels kept");
+    let latest = inbox
+        .levels
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("latest levels kept");
     assert_eq!(latest[0].rms_db, -6.0);
+
+    // Event::Status coalesces while hidden without waking, and Stopped clears it.
+    for elapsed in [1.0, 2.0] {
+        let live: LiveStatus =
+            serde_json::from_value(json!({"elapsed_seconds": elapsed, "files": []})).unwrap();
+        deliver_update(Update::Event(Box::new(Event::Status { live })), &inbox);
+    }
+    assert_eq!(wakes.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        inbox
+            .hidden_status
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.elapsed_seconds),
+        Some(2.0)
+    );
+    let stopped: Event = serde_json::from_value(
+        json!({"type": "stopped", "report": null, "error": null, "by_itself": false}),
+    )
+    .unwrap();
+    deliver_update(Update::Event(Box::new(stopped)), &inbox);
+    assert!(inbox.hidden_status.lock().unwrap().is_none());
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    assert!(rx.try_recv().is_ok());
 
     deliver_update(
         Update::Event(Box::new(Event::Warning {
             message: "Disk nearly full".into(),
         })),
-        &tx,
-        &levels,
-        &visible,
-        &wake,
+        &inbox,
     );
     assert_eq!(
         wakes.load(Ordering::Relaxed),
-        1,
+        2,
         "warnings must wake while hidden"
     );
     assert!(rx.try_recv().is_ok());
 
-    visible.store(true, Ordering::Relaxed);
+    // Engine stop clears buffered levels so stale bars cannot reappear.
+    deliver_update(
+        Update::Event(Box::new(Event::EngineChanged { running: false })),
+        &inbox,
+    );
+    assert!(inbox.levels.lock().unwrap().is_none());
+    assert_eq!(wakes.load(Ordering::Relaxed), 3);
+    assert!(rx.try_recv().is_ok());
+
+    // Visible + paced stores levels without a redundant wake; unpaced wakes.
+    inbox.visible.store(true, Ordering::SeqCst);
+    inbox.paced.store(true, Ordering::SeqCst);
+    deliver_update(
+        Update::Event(Box::new(Event::Levels {
+            levels: latest.clone(),
+        })),
+        &inbox,
+    );
+    assert_eq!(wakes.load(Ordering::Relaxed), 3);
+    assert!(inbox.levels.lock().unwrap().is_some());
+
+    inbox.paced.store(false, Ordering::SeqCst);
     deliver_update(
         Update::Event(Box::new(Event::Levels { levels: latest })),
-        &tx,
-        &levels,
-        &visible,
-        &wake,
+        &inbox,
     );
-    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    assert_eq!(wakes.load(Ordering::Relaxed), 4);
 }

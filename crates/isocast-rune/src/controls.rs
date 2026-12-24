@@ -37,6 +37,11 @@ pub struct State {
     streams_left: usize,
     /// Which press the stream calls on their way are for.
     stream_press: u64,
+    /// In-flight `StreamStart` calls as `(stream_press, canvas)`.
+    starting_canvases: Vec<(u64, CanvasId)>,
+    /// Canvases requested by the latest Start press; cleared on Stop so a
+    /// superseded `StreamStart` returning active is stopped right away.
+    wanted_canvases: Vec<CanvasId>,
     starting_replay: bool,
     starting_camera: bool,
     installing_camera: bool,
@@ -124,13 +129,28 @@ fn record_label(s: &App) -> &'static str {
 
 /// Shared by the dock, transport and keyboard shortcuts.
 pub fn record(s: &mut App) {
-    if s.pressed_twice("record") || !can_record(s) {
+    if !can_record(s) {
         return;
+    }
+    let Some(starting) = s
+        .session
+        .status
+        .as_ref()
+        .map(|status| status.state == EngineState::Idle)
+    else {
+        return;
+    };
+    if starting {
+        if s.pressed_twice("record") {
+            return;
+        }
+    } else {
+        // Never suppress stopping or cancelling a recording.
+        s.note_pressed("record");
     }
     let Some(status) = s.session.status.as_mut() else {
         return;
     };
-    let starting = status.state == EngineState::Idle;
     s.session.busy_record = true;
     s.controls.starting_record = starting;
     // App::call advances the epoch once before queuing each transport
@@ -232,7 +252,7 @@ fn can_split(s: &App) -> bool {
 }
 
 fn pause(s: &mut App) {
-    if s.pressed_twice("pause") || !can_pause(s) {
+    if !can_pause(s) || s.pressed_twice("pause") {
         return;
     }
     let resume = live(s).is_some_and(|x| x.paused);
@@ -419,10 +439,18 @@ fn stream_label(s: &App) -> &'static str {
 }
 
 pub fn stream(s: &mut App) {
-    if s.pressed_twice("stream") || !can_stream(s) {
+    if !can_stream(s) {
         return;
     }
     let start = !stream_on(s);
+    if start {
+        if s.pressed_twice("stream") {
+            return;
+        }
+    } else {
+        // Never suppress stopping a stream, even right after Start.
+        s.note_pressed("stream");
+    }
     let main = s.session.stream.as_ref();
     if start {
         let missing = if s.session.setup.as_ref().is_none_or(|x| x.stream.is_none()) {
@@ -444,15 +472,20 @@ pub fn stream(s: &mut App) {
     // The main output, vertical program and each extra canvas have separate
     // sets of destinations and keys. Stop every active set, even if the main
     // stream failed while another was on air.
+    let in_flight = |id: CanvasId| s.controls.starting_canvases.iter().any(|(_, c)| *c == id);
     let mut canvases = Vec::new();
-    if start || main.is_some_and(StreamStatus::is_active) {
+    if start
+        || main.is_some_and(StreamStatus::is_active)
+        || s.session.streams.iter().any(StreamStatus::is_active)
+        || in_flight(CanvasId::Main)
+    {
         canvases.push(CanvasId::Main);
     }
     let mut skipped = Vec::new();
     for (id, streams) in extra_streams(s) {
         let active = streams.iter().any(StreamStatus::is_active);
         if !start {
-            if active {
+            if active || in_flight(id) {
                 canvases.push(id);
             }
         } else if streams.iter().any(|x| x.enabled) {
@@ -482,10 +515,28 @@ pub fn stream(s: &mut App) {
             skipped.join(", ")
         ));
     }
+    if !start {
+        for &(_, id) in &s.controls.starting_canvases {
+            if !canvases.contains(&id) {
+                canvases.push(id);
+            }
+        }
+    }
+    if canvases.is_empty() {
+        return;
+    }
     s.controls.starting_stream = start;
     s.controls.streams_left = canvases.len();
     s.controls.stream_press += 1;
     let press = s.controls.stream_press;
+    if start {
+        s.controls.wanted_canvases.clone_from(&canvases);
+        s.controls
+            .starting_canvases
+            .extend(canvases.iter().map(|&id| (press, id)));
+    } else {
+        s.controls.wanted_canvases.clear();
+    }
     s.session.busy_stream = true;
     s.session.busy_canvas_stream = canvases.iter().any(|id| !id.is_main());
     for id in canvases {
@@ -500,8 +551,21 @@ pub fn stream(s: &mut App) {
         };
         let before = destinations(s, id).to_vec();
         request::<Streaming>(s, method, move |s, result| {
-            // Stopped before it had finished starting.
+            if start {
+                s.controls
+                    .starting_canvases
+                    .retain(|entry| *entry != (press, id));
+            }
+            // Stopped (or replaced) before it had finished starting.
             if press != s.controls.stream_press {
+                if start
+                    && !s.controls.wanted_canvases.contains(&id)
+                    && let Ok(reply) = &result
+                    && (reply.stream.is_active()
+                        || reply.destinations.iter().any(StreamStatus::is_active))
+                {
+                    stop_late_stream(s, id);
+                }
                 return;
             }
             if start && let Ok(reply) = &result {
@@ -550,6 +614,24 @@ pub fn stream(s: &mut App) {
     }
 }
 
+fn stop_late_stream(s: &mut App, id: CanvasId) {
+    let params = (!id.is_main()).then_some(StreamStartParams {
+        canvas: id,
+        ..Default::default()
+    });
+    request::<Streaming>(s, Method::StreamStop(params), move |s, result| {
+        if let Err(e) = result {
+            let label = if id.is_main() {
+                "Couldn’t stop streaming".into()
+            } else {
+                format!("Couldn’t stop streaming · {}", s.session.canvas_label(id))
+            };
+            failed(s, &label, e);
+        }
+        s.refresh_status();
+    });
+}
+
 /// What viewers would notice, said once when the stream starts.
 pub(crate) fn started_notes(s: &mut App, notes: &[String]) {
     if !notes.is_empty() {
@@ -575,10 +657,17 @@ fn replay_on(s: &App) -> bool {
 }
 
 fn replay(s: &mut App) {
-    if s.pressed_twice("replay") || !ready(s) || s.session.busy_replay || s.session.saving_replay {
+    if !ready(s) || s.session.busy_replay || s.session.saving_replay {
         return;
     }
     let start = !replay_on(s);
+    if start {
+        if s.pressed_twice("replay") {
+            return;
+        }
+    } else {
+        s.note_pressed("replay");
+    }
     let before = s.session.replay.clone();
     let params = ReplayParams::of(CanvasId::Main);
     let method = if start {

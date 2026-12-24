@@ -1,14 +1,17 @@
 //! Optimistic edits use the same session queue as the other desktop
 //! client. The call worker replies in order, including pipelined steps.
 
+use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::Duration;
 
-use isocast_protocol::api::{Applied, ApplyParams, Live, Method};
+use isocast_protocol::api::{Applied, ApplyParams, EngineState, Live, Method};
 use isocast_protocol::change::{Change, merge_patch};
+use isocast_protocol::replay::{ReplayState, ReplayStatus};
 use serde_json::{Value, json};
 
 use crate::daemon::{CallError, Link};
-use crate::session::{Edit, EditChange, EditOptions};
+use crate::session::{Edit, EditChange, EditOptions, Session, UndoRecord};
 use crate::{App, model};
 
 const PIPELINE: usize = 2;
@@ -35,13 +38,25 @@ impl App {
                 Err(error) => {
                     app.error(format!("Couldn’t read the live setup: {error}"));
                     // Without a fresh base, don't send the same stale request.
-                    let stale = std::mem::take(&mut app.session.retry);
+                    let mut stale = std::mem::take(&mut app.session.retry);
                     if !stale.is_empty() {
                         app.session.last_refusal = Some(error.message);
+                        drop_queued_setups(&mut app.session, |_| true);
+                    }
+                    for edit in stale.iter_mut().rev() {
+                        if let Some(record) = edit.undo.take() {
+                            app.session.rollback_undo(record, edit.key.as_deref());
+                        }
                     }
                     app.recompute();
                     for edit in stale {
                         app.complete(&edit, false);
+                    }
+                    if app.session.confirmed_gap {
+                        // Keep blocking sends until a fresh setup succeeds,
+                        // without spinning on immediate retries.
+                        app.client.reload_at = Some(app.now + 0.5);
+                        return;
                     }
                 }
             }
@@ -54,9 +69,14 @@ impl App {
         if s.loaded && live.revision < s.revision {
             return;
         }
-        let setup = live
-            .setup
-            .and_then(|setup| isocast_protocol::to_json(setup).ok());
+        let had_gap = std::mem::take(&mut s.confirmed_gap);
+        let (typed, setup) = match live.setup {
+            Some(setup) => match isocast_protocol::to_json(&setup) {
+                Ok(value) => (Some(Rc::new(setup)), Some(value)),
+                Err(_) => (None, None),
+            },
+            None => (None, None),
+        };
         let pair = (live.collection.map(|c| c.id), live.profile.map(|p| p.id));
         let previous = std::mem::replace(&mut self.client.library, pair);
         let switched =
@@ -77,15 +97,27 @@ impl App {
         // done elsewhere. Another collection is another show: it just opens.
         self.animate |= was_loaded && !switched && s.confirmed != setup;
         let before = (s.revision, s.confirmed_setup());
-        s.confirm(setup, live.revision);
+        s.confirm_typed(setup, typed, live.revision);
+        let confirmed_changed = before.1 != s.confirmed_setup();
+        // Drop any queued whole-setup edit built before this reload changed
+        // the revision or confirmed setup, instead of letting `pump()`
+        // re-stamp it onto the newer revision and wipe external edits.
+        let dropped_setup = was_loaded
+            && !switched
+            && drop_queued_setups(s, |base| {
+                had_gap || confirmed_changed || base != live.revision
+            });
         s.loaded = true;
         self.recompute();
-        if before.1 != self.session.confirmed_setup() {
-            if before.0 == self.session.revision {
+        if had_gap || confirmed_changed {
+            if !had_gap && before.0 == self.session.revision {
                 self.session.completed();
             } else {
                 self.session.changed_elsewhere();
             }
+        }
+        if dropped_setup {
+            self.error("The setup changed elsewhere. Your change wasn’t applied; try again.");
         }
         if switched {
             for done in std::mem::take(&mut self.client.completions) {
@@ -125,7 +157,7 @@ impl App {
             return;
         }
         self.client.completions.push_back(Box::new(done));
-        self.enqueue(EditChange::Patch(patch), EditOptions::default());
+        self.enqueue(EditChange::Patch(patch), EditOptions::default(), None);
     }
 
     pub fn edit_live(&mut self, patch: Value, key: impl Into<String>) {
@@ -140,16 +172,36 @@ impl App {
                 interval: Duration::from_millis(ms),
                 ..EditOptions::live(key)
             },
+            None,
         );
     }
 
     pub fn replace_setup(&mut self, setup: Value) {
-        if self.connected() {
-            self.enqueue(EditChange::Setup(setup), EditOptions::default());
+        if !self.connected() {
+            return;
+        }
+        if self.session.confirmed_gap || !self.session.retry.is_empty() {
+            // A whole-setup replace built before the reload finishes would
+            // overwrite the unseen external revision (such as a hotkey mute).
+            self.reload_for_gap();
+            self.error("The setup changed elsewhere. Your change wasn’t applied; try again.");
+            return;
+        }
+        let base = self.session.revision;
+        self.enqueue(
+            EditChange::Setup { setup, base },
+            EditOptions::default(),
+            None,
+        );
+    }
+
+    fn reload_for_gap(&mut self) {
+        if self.session.inflight.is_empty() && !self.client.reading_setup {
+            self.reload();
         }
     }
 
-    fn enqueue(&mut self, change: EditChange, options: EditOptions) {
+    fn enqueue(&mut self, change: EditChange, options: EditOptions, undo: Option<UndoRecord>) {
         let s = &mut self.session;
         let change = match (change, s.setup_json()) {
             (EditChange::Patch(patch), Some(shown)) if !s.edit_canvas().is_main() => {
@@ -157,24 +209,33 @@ impl App {
             }
             (change, _) => change,
         };
-        self.client.reload_at = None;
+        if !s.confirmed_gap {
+            self.client.reload_at = None;
+        }
         s.last_refusal = None;
         let undoable = !options.not_undoable;
-        if undoable {
-            s.remember(options.key.as_deref());
-        }
+        let undo = if undoable {
+            s.remember_edit(options.key.as_deref())
+                .map(UndoRecord::Created)
+        } else {
+            undo
+        };
         if options.key.is_some()
             && let Some(last) = s.queue.back_mut()
             && last.key == options.key
             && let (EditChange::Patch(old), EditChange::Patch(new)) = (&mut last.change, &change)
         {
             *old = merge_patch(old, new);
+            if last.undo.is_none() {
+                last.undo = undo;
+            }
         } else {
             s.queue.push_back(Edit {
                 change,
                 key: options.key,
                 interval: options.interval,
                 retried: false,
+                undo,
                 // The shared EditDone expects an Rc<App>. Rune completions
                 // instead run on the mutable state in `complete`.
                 done: Vec::new(),
@@ -199,7 +260,14 @@ impl App {
         if !self.connected() {
             return;
         }
-        let Some(mut setup) = self.session.step(redo) else {
+        if self.session.confirmed_gap || !self.session.retry.is_empty() {
+            // Wait for the fresh setup before computing a whole-setup undo,
+            // so an unseen external revision cannot be overwritten.
+            self.reload_for_gap();
+            self.toast("The setup changed elsewhere; reading it before undoing.");
+            return;
+        }
+        let Some((mut setup, moved)) = self.session.step(redo) else {
             return;
         };
         let kept = self.keep_muted(&mut setup);
@@ -216,28 +284,58 @@ impl App {
         if self.notice.as_ref().is_some_and(|n| n.offers()) {
             self.notice = None;
         }
-        self.enqueue(
-            EditChange::Setup(setup),
-            EditOptions {
-                not_undoable: true,
-                ..EditOptions::default()
-            },
-        );
+        if self.session.is_same_setup(&setup) {
+            self.session.drop_step(&moved);
+        } else {
+            self.session.set_step_after(&moved, setup.clone());
+            let base = self.session.revision;
+            self.enqueue(
+                EditChange::Setup { setup, base },
+                EditOptions {
+                    not_undoable: true,
+                    ..EditOptions::default()
+                },
+                Some(UndoRecord::Step(moved)),
+            );
+        }
         if !kept.is_empty() {
             self.toast(format!("{}.", kept.join(". ")));
         }
     }
 
-    /// While people hear them, a step in history never unmutes a source: the
-    /// engine's own undo doesn't either. Returns what it says about each.
+    /// While people hear them (or an output or replay buffer is starting or
+    /// running), a step in history never unmutes a source: the engine's own
+    /// undo doesn't either. Returns what it says about each.
     fn keep_muted(&self, setup: &mut Value) -> Vec<String> {
-        let on_air = crate::controls::recording(self) || crate::controls::stream_on(self);
-        let (Some(now), Some(sources)) = (&self.session.setup, setup["sources"].as_array_mut())
-        else {
+        let replay_active = |r: &ReplayStatus| r.state == ReplayState::Running;
+        let on_air = crate::controls::recording(self)
+            || crate::controls::stream_on(self)
+            || self
+                .session
+                .status
+                .as_ref()
+                .is_some_and(|x| x.state == EngineState::Starting)
+            || self.session.busy_record
+            || self.session.busy_stream
+            || self.session.busy_canvas_stream
+            || self.session.busy_replay
+            || self.session.replay.as_ref().is_some_and(replay_active)
+            || self
+                .session
+                .canvases
+                .iter()
+                .any(|c| c.replay.as_ref().is_some_and(replay_active));
+        if !on_air {
+            return Vec::new();
+        }
+        let (Some(now), Some(sources)) = (
+            &self.session.setup,
+            setup.get_mut("sources").and_then(Value::as_array_mut),
+        ) else {
             return Vec::new();
         };
         let mut kept = Vec::new();
-        for source in sources.iter_mut().filter(|_| on_air) {
+        for source in sources {
             let id = source["id"].as_str().unwrap_or_default();
             if let Some(muted) = now.source(id).filter(|src| src.audio.muted)
                 && source["audio"]["muted"] != true
@@ -253,9 +351,9 @@ impl App {
         if self.client.reading_setup {
             return;
         }
-        // Wait for all predictions to settle before reading the revision
-        // for a retry. A new gesture step can't bypass this barrier.
-        if !self.session.retry.is_empty() {
+        // Wait for all predictions to settle before reading the revision for a
+        // retry or a revision gap. A new gesture step can't bypass this barrier.
+        if !self.session.retry.is_empty() || self.session.confirmed_gap {
             if self.session.inflight.is_empty() {
                 self.reload();
             }
@@ -287,18 +385,33 @@ impl App {
             }
             self.client.edit_at = None;
             let edit = s.queue.pop_front().expect("queue has a front");
+            let revision = s.inflight.back().map_or(s.revision, |(_, base)| base + 1);
             let change = match &edit.change {
                 EditChange::Patch(patch) => Change::Patch(patch.clone()),
-                EditChange::Setup(value) => match serde_json::from_value(value.clone()) {
-                    Ok(setup) => Change::Setup(Box::new(setup)),
-                    Err(error) => {
+                EditChange::Setup { setup: value, base } => {
+                    if *base != revision {
+                        if let Some(record) = edit.undo {
+                            self.session.rollback_undo(record, edit.key.as_deref());
+                        }
                         self.recompute();
-                        self.error(format!("The setup isn’t valid: {error}"));
+                        self.error(
+                            "The setup changed elsewhere. Your change wasn’t applied; try again.",
+                        );
                         continue;
                     }
-                },
+                    match serde_json::from_value(value.clone()) {
+                        Ok(setup) => Change::Setup(Box::new(setup)),
+                        Err(error) => {
+                            if let Some(record) = edit.undo {
+                                self.session.rollback_undo(record, edit.key.as_deref());
+                            }
+                            self.recompute();
+                            self.error(format!("The setup isn’t valid: {error}"));
+                            continue;
+                        }
+                    }
+                }
             };
-            let revision = s.inflight.back().map_or(s.revision, |(_, base)| base + 1);
             let params = ApplyParams {
                 message: None,
                 by: Some("app".into()),
@@ -316,15 +429,18 @@ impl App {
 
     fn applied(&mut self, result: Result<Applied, CallError>) {
         let s = &mut self.session;
-        let Some((mut edit, _)) = s.inflight.pop_front() else {
+        let Some((mut edit, base)) = s.inflight.pop_front() else {
             return;
         };
+        let mut reload_now = false;
         match result {
             Ok(applied) => {
+                let prev_rev = s.revision;
+                let gap = base != prev_rev || applied.revision > prev_rev.saturating_add(1);
                 self.history
                     .made(applied.version.as_deref(), applied.revision);
                 let setup = match &edit.change {
-                    EditChange::Setup(setup) => Some(setup.clone()),
+                    EditChange::Setup { setup, .. } => Some(setup.clone()),
                     EditChange::Patch(patch) => {
                         s.confirmed.as_ref().map(|doc| merge_patch(doc, patch))
                     }
@@ -334,7 +450,52 @@ impl App {
                     // A later absolute step already succeeded for this key.
                     s.retry.retain(|old| old.key != edit.key);
                 }
+                let dropped_setup = if gap {
+                    // A pipelined edit matched an external revision we never
+                    // read (e.g. a hotkey mute). Hold further sends behind an
+                    // immediate reload and drop queued whole-setup writes
+                    // built from the stale copy.
+                    s.confirmed_gap = true;
+                    drop_queued_setups(s, |_| true)
+                } else {
+                    // Queued whole-setup edits already include this window's
+                    // own just-confirmed edit, so advance their base with it.
+                    for queued in &mut s.queue {
+                        if let EditChange::Setup {
+                            base: setup_base, ..
+                        } = &mut queued.change
+                            && *setup_base == prev_rev
+                        {
+                            *setup_base = applied.revision;
+                        }
+                    }
+                    false
+                };
                 self.recompute();
+                if gap {
+                    self.session.changed_elsewhere();
+                }
+                if dropped_setup {
+                    self.error(
+                        "The setup changed elsewhere. Your change wasn’t applied; try again.",
+                    );
+                }
+                if !applied.notes.is_empty() && !edit.pipelines() {
+                    // The daemon may have adjusted a whole-setup apply (for
+                    // example keeping a hidden app); read it back promptly.
+                    reload_now = matches!(edit.change, EditChange::Setup { .. });
+                    let notes = applied.notes.join(". ");
+                    if let Some(notice) = &self.notice
+                        && !notice.error
+                        && !notice.offers()
+                        && matches!(edit.undo, Some(UndoRecord::Step(_)))
+                    {
+                        let joined = format!("{} {notes}", notice.message);
+                        self.toast_long(joined);
+                    } else {
+                        self.toast_long(notes);
+                    }
+                }
                 self.complete(&edit, true);
             }
             Err(error) => {
@@ -346,6 +507,13 @@ impl App {
                         self.pump();
                         return;
                     }
+                }
+                // Any queued whole-setup edit was built assuming this failed
+                // edit had landed; drop it (newest first) before rolling back
+                // this edit's own undo record.
+                drop_queued_setups(s, |_| true);
+                if let Some(record) = edit.undo.take() {
+                    s.rollback_undo(record, edit.key.as_deref());
                 }
                 let message = match &s.setup {
                     Some(setup) => named_paths(&error.message, setup),
@@ -364,8 +532,10 @@ impl App {
                 return;
             }
         }
-        if self.session.editing() {
+        if self.session.editing() || self.session.confirmed_gap {
             self.pump();
+        } else if reload_now {
+            self.reload();
         } else {
             // Read back defaults and any concurrent changes after a gesture.
             self.client.reload_at = Some(self.now + 0.5);
@@ -392,11 +562,39 @@ impl App {
             {
                 *newer = merge_patch(older, newer);
                 next.retried = true;
+                if next.undo.is_none() {
+                    next.undo = edit.undo;
+                }
             } else {
                 s.queue.push_front(edit);
             }
         }
     }
+}
+
+/// Remove queued whole-setup edits captured before a revision gap, rolling
+/// back their undo-stack changes newest first. Whole-setup edits never push to
+/// `ClientState::completions`, so completion order stays intact.
+fn drop_queued_setups(s: &mut Session, stale: impl Fn(u64) -> bool) -> bool {
+    let mut kept = VecDeque::with_capacity(s.queue.len());
+    let mut dropped = Vec::new();
+    while let Some(edit) = s.queue.pop_front() {
+        if let EditChange::Setup { base, .. } = &edit.change
+            && stale(*base)
+        {
+            dropped.push(edit);
+        } else {
+            kept.push_back(edit);
+        }
+    }
+    s.queue = kept;
+    let any = !dropped.is_empty();
+    for edit in dropped.into_iter().rev() {
+        if let Some(record) = edit.undo {
+            s.rollback_undo(record, edit.key.as_deref());
+        }
+    }
+    any
 }
 
 // Give a refusal's numeric setup paths the source and scene names people see.

@@ -6,22 +6,47 @@
 //! replies and events go back to the window's thread as [`Update`]s, where
 //! `App` hands each reply to the closure that asked for it.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use isocast_client::{Client, DaemonError, HangUp};
-use isocast_protocol::api::{Event, Live, Method, RpcError};
+use isocast_protocol::api::{Event, EventKind, Live, Method, RpcError, WatchParams};
 use serde_json::Value;
 
 /// A call to make, numbered so its reply finds its way back.
 #[derive(Debug)]
 pub struct Request {
     pub id: u64,
+    /// The [`link`] generation when the window queued this call.
+    pub generation: u64,
     pub method: Method,
+}
+
+/// A local bug-report call targeting an in-process `app-` preview. It never
+/// talks to isocastd, so its reply must survive a disconnect.
+pub fn is_offline_report(method: &Method) -> bool {
+    crate::engine::is_local()
+        && matches!(
+            method,
+            Method::BugReport(params)
+                if params.preview_id.as_deref().is_some_and(|id| id.starts_with("app-"))
+        )
+}
+
+fn offline_preview_params(
+    method: &Method,
+) -> Option<&isocast_protocol::diagnostics::BugReportParams> {
+    if !crate::engine::is_local() {
+        return None;
+    }
+    match method {
+        Method::BugReport(params) if !params.submit && params.preview_id.is_none() => Some(params),
+        _ => None,
+    }
 }
 
 /// Why a call failed: the daemon's refusal (with its JSON-RPC code), or no
@@ -76,6 +101,10 @@ pub enum Update {
         id: u64,
         result: Result<Value, CallError>,
     },
+    /// The [`link`] generation of a newly established watcher connection, sent
+    /// just before `Link(Connected, ..)` so calls are stamped with the
+    /// generation the window thread actually observed.
+    Generation(u64),
     /// The link changed (with why, when it isn't connected).
     Link(Link, String),
     EngineNotice(&'static str, String),
@@ -130,6 +159,15 @@ pub fn connect() -> anyhow::Result<Client> {
     }
 }
 
+/// Connect a secondary socket while the watcher already holds a live local
+/// link, skipping a redundant `hello` and `shutdown_if_idle` handoff.
+pub(crate) fn connect_secondary() -> anyhow::Result<Client> {
+    if crate::engine::is_local() && LINK_UP.load(Ordering::SeqCst) {
+        return Client::connect_local()?.ok_or_else(|| anyhow::anyhow!("isocastd isn't running"));
+    }
+    connect()
+}
+
 /// Start the preview's existing engine path while the window opens its GPU.
 /// The short-lived subscription is deliberately not an `engine` hold: it
 /// cannot leave capture pinned if the app exits or window creation fails.
@@ -172,20 +210,41 @@ static HEARD: Mutex<Option<Instant>> = Mutex::new(None);
 static OPEN: Mutex<BTreeMap<u64, HangUp>> = Mutex::new(BTreeMap::new());
 
 /// A connection in [`OPEN`], for as long as it is used.
-struct Held(u64);
+pub(crate) struct Held(u64);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        OPEN.lock().unwrap().remove(&self.0);
+        OPEN.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
     }
 }
 
-fn hold(client: &Client) -> Option<Held> {
+pub(crate) fn hold(client: &Client) -> Option<Held> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let hang_up = (!client.is_remote()).then(|| client.hang_up().ok())??;
-    OPEN.lock().unwrap().insert(id, hang_up);
+    OPEN.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(id, hang_up);
     Some(Held(id))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    Fresh(Duration),
+    Alive,
+    Gone,
+}
+
+fn check_heard(heard: Option<Instant>, now: Instant, answers: impl FnOnce() -> bool) -> Probe {
+    if let Some(at) = heard {
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed < QUIET {
+            return Probe::Fresh(QUIET - elapsed);
+        }
+    }
+    if answers() { Probe::Alive } else { Probe::Gone }
 }
 
 /// An engine that hangs, or that the system is slow to clear away after a
@@ -193,30 +252,41 @@ fn hold(client: &Client) -> Option<Held> {
 /// it, and the window say it is live, for as long as that takes. A remote
 /// engine's connections time out by themselves.
 fn guard() {
+    let mut probe: Option<(Client, u64)> = None;
+    let mut wait = QUIET;
     loop {
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(wait);
+        wait = Duration::from_secs(1);
         if !crate::engine::is_local() || !LINK_UP.load(Ordering::SeqCst) {
+            probe = None;
+            wait = QUIET;
             continue;
         }
+        let generation = LINK_GENERATION.load(Ordering::SeqCst);
         let heard = *HEARD.lock().unwrap();
-        if is_gone(heard, answers) && *HEARD.lock().unwrap() == heard {
-            isocast_diagnostics::diagnostic!("warn"; "isocastd doesn't answer; reconnecting");
-            for connection in OPEN.lock().unwrap().values() {
-                connection.now();
+        match check_heard(heard, Instant::now(), || answers(&mut probe, generation)) {
+            Probe::Fresh(left) => wait = left.max(Duration::from_millis(250)),
+            Probe::Alive => {
+                let mut slot = HEARD.lock().unwrap();
+                if *slot == heard {
+                    *slot = Some(Instant::now());
+                }
+                wait = QUIET;
+            }
+            Probe::Gone => {
+                probe = None;
+                if *HEARD.lock().unwrap() == heard {
+                    isocast_diagnostics::diagnostic!("warn"; "isocastd doesn't answer; reconnecting");
+                    for connection in OPEN.lock().unwrap_or_else(|p| p.into_inner()).values() {
+                        connection.now();
+                    }
+                }
             }
         }
     }
 }
 
-fn is_gone(heard: Option<Instant>, answers: impl Fn() -> bool) -> bool {
-    heard.is_none_or(|at| at.elapsed() >= QUIET) && !answers()
-}
-
-fn answers() -> bool {
-    let deadline = Instant::now() + ANSWER;
-    let Ok(Some(mut client)) = Client::connect_local() else {
-        return false;
-    };
+fn ping(client: &mut Client, deadline: Instant) -> bool {
     match client.call_value_until("hello", None, deadline) {
         Ok(_) => true,
         // An older engine doesn't know the question, but it is there.
@@ -224,25 +294,71 @@ fn answers() -> bool {
     }
 }
 
-pub fn start(deliver: impl Fn(Update) + Send + Clone + 'static) -> Sender<Request> {
+fn answers(probe: &mut Option<(Client, u64)>, generation: u64) -> bool {
+    if let Some((mut client, at)) = probe.take()
+        && at == generation
+    {
+        let deadline = Instant::now() + ANSWER;
+        if ping(&mut client, deadline) {
+            *probe = Some((client, generation));
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        // The idle probe socket closed before the deadline; check once with a
+        // fresh connection before hanging up active calls.
+    }
+    // `connect_local` has its own `BUSY_TIMEOUT` (10 s); start the reply
+    // deadline after it accepts so a slow accept does not leave zero time for
+    // `call_value_until` and falsely tear down active calls.
+    let Ok(Some(mut client)) = Client::connect_local() else {
+        return false;
+    };
+    if ping(&mut client, Instant::now() + ANSWER) {
+        *probe = Some((client, generation));
+        true
+    } else {
+        false
+    }
+}
+
+fn spawn_worker(name: &str, deliver: impl Fn(Update) + Send + Clone + 'static) -> Sender<Request> {
     let (tx, rx) = channel();
-    let worker_deliver = deliver.clone();
+    let fail = deliver.clone();
     thread::Builder::new()
-        .name("isocastd calls".into())
+        .name(name.into())
         .spawn(move || {
-            worker(rx, move |request, line| {
-                answer(request, line, &worker_deliver)
-            })
+            worker(
+                rx,
+                move |request, line| answer(request, line, &deliver),
+                move |id, error| {
+                    fail(Update::Reply {
+                        id,
+                        result: Err(error),
+                    });
+                },
+            )
         })
         .expect("spawn a thread");
+    tx
+}
+
+pub fn start(
+    except: Vec<EventKind>,
+    deliver: impl Fn(Update) + Send + Clone + 'static,
+) -> Sender<Request> {
+    let tx = spawn_worker("isocastd calls", deliver.clone());
     thread::Builder::new()
         .name("isocastd events".into())
-        .spawn(move || watcher(deliver))
+        .spawn(move || watcher(except, deliver))
         .expect("spawn a thread");
-    thread::Builder::new()
-        .name("isocastd guard".into())
-        .spawn(guard)
-        .expect("spawn a thread");
+    if crate::engine::is_local() {
+        thread::Builder::new()
+            .name("isocastd guard".into())
+            .spawn(guard)
+            .expect("spawn a thread");
+    }
     tx
 }
 
@@ -250,58 +366,310 @@ pub fn start(deliver: impl Fn(Update) + Send + Clone + 'static) -> Sender<Reques
 /// anything asked before it (`cover`).
 #[allow(dead_code)] // The Rune app's.
 pub fn start_urgent(deliver: impl Fn(Update) + Send + Clone + 'static) -> Sender<Request> {
-    let (tx, rx) = channel();
-    thread::Builder::new()
-        .name("isocastd urgent calls".into())
-        .spawn(move || worker(rx, move |request, line| answer(request, line, &deliver)))
-        .expect("spawn a thread");
-    tx
+    spawn_worker("isocastd urgent calls", deliver)
 }
 
 /// A worker's connection, and the link's generation it was made in.
 type Line = Option<(Client, u64, Option<Held>)>;
 
-fn worker<L: Default>(
-    rx: Receiver<Request>,
-    answer: impl Fn(Request, &mut L) + Send + Clone + 'static,
-) {
-    let mut line = L::default();
-    while let Ok(request) = rx.recv() {
-        if takes_long(&request.method) {
-            // What was asked before it is done; what comes next, a scene
-            // switch or a mute, can't wait for it.
-            let answer = answer.clone();
-            thread::spawn(move || answer(request, &mut L::default()));
-        } else {
-            answer(request, &mut line);
+const MAX_SLOW_CALLS: usize = 16;
+/// Extra slots reserved for stop calls so saturated slow RPCs cannot starve
+/// stopping a recording, stream, replay buffer or virtual camera.
+const STOP_RESERVE: usize = 4;
+const MAX_QUEUED_SLOW_CALLS: usize = 64;
+
+#[derive(Default)]
+struct SlowPool {
+    running: usize,
+    waiting: VecDeque<Request>,
+}
+
+struct SlowSlot {
+    pool: Arc<Mutex<SlowPool>>,
+    active: bool,
+}
+
+impl Drop for SlowSlot {
+    fn drop(&mut self) {
+        if self.active {
+            self.pool.lock().unwrap_or_else(|p| p.into_inner()).running -= 1;
         }
     }
 }
 
-/// Calls the engine answers once a network, a disk, a device or a person has:
-/// going live waits for every service, a stop for the files to be finished.
-fn takes_long(method: &Method) -> bool {
+fn is_stop_call(method: &Method) -> bool {
     matches!(
         method,
-        Method::Start(_)
-            | Method::Stop(_)
-            | Method::StreamStart(_)
-            | Method::StreamStop(_)
-            | Method::ReplayStart(_)
-            | Method::ReplayStop(_)
-            | Method::ReplaySave(_)
-            | Method::VirtualCameraStart
-            | Method::VirtualCameraStop
-            | Method::VirtualCameraInstall
-            | Method::VirtualCameraRemove
-            | Method::ScreenPick(_)
-            | Method::RequestPermissions(_)
-            | Method::Doctor(_)
-            | Method::SpeedTest(_)
-            | Method::Optimize(_)
-            | Method::MachineCalibrate
-            | Method::BugReport(_)
+        Method::Stop(_) | Method::StreamStop(_) | Method::ReplayStop(_) | Method::VirtualCameraStop
     )
+}
+
+fn worker<L: Default>(
+    rx: Receiver<Request>,
+    answer: impl Fn(Request, &mut L) + Send + Clone + 'static,
+    fail: impl Fn(u64, CallError) + Send + Clone + 'static,
+) {
+    worker_with_limit(rx, MAX_SLOW_CALLS, answer, fail);
+}
+
+fn worker_with_limit<L: Default>(
+    rx: Receiver<Request>,
+    limit: usize,
+    answer: impl Fn(Request, &mut L) + Send + Clone + 'static,
+    fail: impl Fn(u64, CallError) + Send + Clone + 'static,
+) {
+    let limit = limit.max(1);
+    let pool = Arc::new(Mutex::new(SlowPool::default()));
+    let mut line = L::default();
+    while let Ok(request) = rx.recv() {
+        if !takes_long(&request.method) {
+            let id = request.id;
+            if let Err(message) =
+                isocast_diagnostics::contain("isocastd call", || answer(request, &mut line))
+            {
+                line = L::default();
+                isocast_diagnostics::diagnostic!("error"; "{message}");
+                fail(
+                    id,
+                    CallError {
+                        message,
+                        code: None,
+                    },
+                );
+            }
+            continue;
+        }
+        // What was asked before it is done; what comes next, a scene switch or
+        // a mute, can't wait for it. Bound concurrent slow-call threads and
+        // queue overflow instead of blocking this worker.
+        let id = request.id;
+        let spawn = {
+            let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+            let stop = is_stop_call(&request.method);
+            let cap = if stop {
+                limit.saturating_add(STOP_RESERVE)
+            } else {
+                limit
+            };
+            if guard.running < cap {
+                guard.running += 1;
+                Some(request)
+            } else if guard.waiting.len() < MAX_QUEUED_SLOW_CALLS {
+                if stop {
+                    guard.waiting.push_front(request);
+                } else {
+                    guard.waiting.push_back(request);
+                }
+                None
+            } else {
+                drop(guard);
+                fail(
+                    id,
+                    CallError {
+                        message: "Too many slow calls are already waiting on isocastd".into(),
+                        code: None,
+                    },
+                );
+                None
+            }
+        };
+        let Some(first) = spawn else { continue };
+        let thread_pool = pool.clone();
+        let thread_answer = answer.clone();
+        let thread_fail = fail.clone();
+        let spawned = thread::Builder::new()
+            .name("isocastd slow call".into())
+            .spawn(move || {
+                let mut slot = SlowSlot {
+                    pool: thread_pool,
+                    active: true,
+                };
+                let mut current = first;
+                loop {
+                    let id = current.id;
+                    if let Err(message) = isocast_diagnostics::contain("isocastd slow call", || {
+                        thread_answer(current, &mut L::default());
+                    }) {
+                        isocast_diagnostics::diagnostic!("error"; "{message}");
+                        thread_fail(
+                            id,
+                            CallError {
+                                message,
+                                code: None,
+                            },
+                        );
+                    }
+                    let next = {
+                        let mut guard = slot.pool.lock().unwrap_or_else(|p| p.into_inner());
+                        let take = guard.running <= limit
+                            || guard
+                                .waiting
+                                .front()
+                                .is_some_and(|req| is_stop_call(&req.method));
+                        match take.then(|| guard.waiting.pop_front()).flatten() {
+                            Some(next) => Some(next),
+                            None => {
+                                guard.running -= 1;
+                                slot.active = false;
+                                None
+                            }
+                        }
+                    };
+                    let Some(next) = next else { break };
+                    current = next;
+                }
+            });
+        if let Err(error) = spawned {
+            pool.lock().unwrap_or_else(|p| p.into_inner()).running -= 1;
+            fail(
+                id,
+                CallError {
+                    message: format!("Couldn't start call thread: {error}"),
+                    code: None,
+                },
+            );
+        }
+    }
+}
+
+/// Calls the engine answers once a network, a disk, a device, the Keychain or
+/// a person has. Exhaustive so every new `Method` is classified explicitly;
+/// `Apply`, `Get` and history/scene edits stay ordered on the worker's line.
+#[allow(clippy::match_like_matches_macro)]
+fn takes_long(method: &Method) -> bool {
+    match method {
+        Method::Start(_)
+        | Method::Stop(_)
+        | Method::Split
+        | Method::Pause
+        | Method::Resume
+        | Method::Devices
+        | Method::StreamStart(_)
+        | Method::StreamStop(_)
+        | Method::StreamKeySet(_)
+        | Method::StreamKeyClear(_)
+        | Method::ReplayStart(_)
+        | Method::ReplayStop(_)
+        | Method::ReplaySave(_)
+        | Method::VirtualCameraStart
+        | Method::VirtualCameraStop
+        | Method::VirtualCameraInstall
+        | Method::VirtualCameraRemove
+        | Method::ScreenPick(_)
+        | Method::RequestPermissions(_)
+        | Method::OpenPermissionSettings { .. }
+        | Method::ImportObs(_)
+        | Method::LibraryImport(_)
+        | Method::LibraryImportObs(_)
+        | Method::LibrarySwitch(_)
+        | Method::ObsDiscover(_)
+        | Method::InitSetup(_)
+        | Method::Shutdown
+        | Method::ShutdownIfIdle
+        | Method::HideApp(_)
+        | Method::RemoteEnable(_)
+        | Method::Doctor(_)
+        | Method::Tune(_)
+        | Method::Snapshot(_)
+        | Method::Frame(_)
+        | Method::Frames(_)
+        | Method::SharedFrames(_)
+        | Method::WhepOffer(_)
+        | Method::SpeedTest(_)
+        | Method::Optimize(_)
+        | Method::MachineCalibrate
+        | Method::BugReport(_)
+        | Method::TakeExportNle(_)
+        | Method::ChatRead(_)
+        | Method::ApplyChecked(_)
+        | Method::PluginAdd(_) => true,
+        Method::Status
+        | Method::Get(_)
+        | Method::Plan(_)
+        | Method::Apply(_)
+        | Method::HistoryList(_)
+        | Method::HistoryDiff(_)
+        | Method::HistoryRestore(_)
+        | Method::HistoryCheckpoint(_)
+        | Method::HistoryUndo(_)
+        | Method::Watch(_)
+        | Method::RequestStop(_)
+        | Method::Marker { .. }
+        | Method::RefreshBrowser { .. }
+        | Method::SwitchScene { .. }
+        | Method::Preview { .. }
+        | Method::Take { .. }
+        | Method::Engine { .. }
+        | Method::Permissions
+        | Method::StreamDestinationAdd(_)
+        | Method::StreamDestinationRemove { .. }
+        | Method::StreamDestinationSet(_)
+        | Method::CanvasAdd(_)
+        | Method::CanvasSet(_)
+        | Method::CanvasRemove { .. }
+        | Method::Library
+        | Method::LibraryGet(_)
+        | Method::LibraryCreate(_)
+        | Method::LibraryRename(_)
+        | Method::LibraryDelete(_)
+        | Method::PluginList
+        | Method::PluginRemove(_)
+        | Method::PluginSetEnabled(_)
+        | Method::DataGet(_)
+        | Method::DataSet(_)
+        | Method::DataDelete(_)
+        | Method::Logs(_)
+        | Method::ReportFile(_)
+        | Method::HotkeysGet
+        | Method::HotkeysSet(_)
+        | Method::HotkeysActions
+        | Method::HotkeysInput(_)
+        | Method::VirtualCameraStatus
+        | Method::EncoderOptions
+        | Method::ClearPreview
+        | Method::DebugStatus
+        | Method::DebugSet(_)
+        | Method::ListProjects(_)
+        | Method::RenameProject(_)
+        | Method::EstimateCapacity(_)
+        | Method::ReplayStatus(_)
+        | Method::WebsocketStatus
+        | Method::WebsocketEnable(_)
+        | Method::WebsocketDisable
+        | Method::RemoteStatus
+        | Method::RemoteDisable
+        | Method::RemotePairBegin
+        | Method::RemotePairFinish
+        | Method::RemoteClients
+        | Method::RemoteRevoke(_)
+        | Method::ClearCanvasPreview { .. }
+        | Method::ProjectorOpen(_)
+        | Method::ProjectorClose(_)
+        | Method::ProjectorList
+        | Method::ProjectorPlace(_)
+        | Method::MachineProfile
+        | Method::MachineCancel
+        | Method::GpuAdapter
+        | Method::Hello
+        | Method::FolderRoots
+        | Method::FolderRootsSet(_)
+        | Method::FilesRoots
+        | Method::FilesList(_)
+        | Method::WhepClose
+        | Method::UnhideApp(_)
+        | Method::TemplateList
+        | Method::ShowList(_)
+        | Method::ShowGet(_)
+        | Method::ShowChapters(_)
+        | Method::TemplateApply(_)
+        | Method::Overview
+        | Method::CueSet(_)
+        | Method::CueList
+        | Method::CueCancel(_)
+        | Method::CueHold(_)
+        | Method::Cover(_)
+        | Method::MouseZoom(_) => false,
+    }
 }
 
 fn answer(request: Request, client: &mut Line, deliver: &impl Fn(Update)) {
@@ -322,10 +690,21 @@ fn answer(request: Request, client: &mut Line, deliver: &impl Fn(Update)) {
         });
         return;
     }
-    let generation = LINK_GENERATION.load(Ordering::SeqCst);
+    let state = link();
+    if client
+        .as_ref()
+        .is_some_and(|(_, at, _)| !state.0 || *at != state.1)
+    {
+        *client = None;
+    }
+    if request_is_stale(request.generation, state) {
+        deliver_stale(request, deliver);
+        return;
+    }
+    let generation = state.1;
     let connection = match client.take() {
         Some((c, at, held)) if at == generation => Ok((c, held)),
-        _ => connect().map(|c| {
+        _ => connect_secondary().map(|c| {
             let held = hold(&c);
             (c, held)
         }),
@@ -333,11 +712,7 @@ fn answer(request: Request, client: &mut Line, deliver: &impl Fn(Update)) {
     let (mut c, held) = match connection {
         Ok(connection) => connection,
         Err(error) => {
-            if crate::engine::is_local()
-                && let Method::BugReport(params) = &request.method
-                && !params.submit
-                && params.preview_id.is_none()
-            {
+            if let Some(params) = offline_preview_params(&request.method) {
                 deliver(Update::Reply {
                     id: request.id,
                     result: offline_report(params),
@@ -354,6 +729,10 @@ fn answer(request: Request, client: &mut Line, deliver: &impl Fn(Update)) {
             return;
         }
     };
+    if request_is_stale(request.generation, link()) {
+        deliver_stale(request, deliver);
+        return;
+    }
     let result: anyhow::Result<Value> = c.call(request.method);
     let result = match result {
         Ok(value) => {
@@ -381,6 +760,24 @@ fn answer(request: Request, client: &mut Line, deliver: &impl Fn(Update)) {
     });
 }
 
+fn request_is_stale(request_generation: u64, (up, generation): (bool, u64)) -> bool {
+    !up || request_generation != generation
+}
+
+fn deliver_stale(request: Request, deliver: &impl Fn(Update)) {
+    let result = match offline_preview_params(&request.method) {
+        Some(params) => offline_report(params),
+        None => Err(CallError {
+            message: "Lost the connection to isocastd".into(),
+            code: None,
+        }),
+    };
+    deliver(Update::Reply {
+        id: request.id,
+        result,
+    });
+}
+
 fn offline_report(
     params: &isocast_protocol::diagnostics::BugReportParams,
 ) -> Result<Value, CallError> {
@@ -393,16 +790,61 @@ fn offline_report(
     Ok(serde_json::json!(report))
 }
 
+const WATCH_RETRY: Duration = Duration::from_millis(250);
+const WATCH_MAX_RETRY: Duration = Duration::from_secs(5);
+const WATCH_HEALTHY: Duration = Duration::from_secs(5);
+
+fn next_backoff(delay: Duration, connected_for: Option<Duration>) -> (Duration, Duration) {
+    let wait = if connected_for.is_some_and(|elapsed| elapsed >= WATCH_HEALTHY) {
+        WATCH_RETRY
+    } else {
+        delay
+    };
+    (wait, (wait * 2).min(WATCH_MAX_RETRY))
+}
+
+/// Convert one `Client::watch_some` item without echoing raw event lines on
+/// decode errors. Valid JSON that does not match this build's `Event` enum
+/// (such as a newer local engine's event kind) is skipped instead of
+/// triggering a reconnect storm.
+fn decode_event(item: anyhow::Result<Event>) -> anyhow::Result<Option<Event>> {
+    match item {
+        Ok(event) => Ok(Some(event)),
+        Err(error) => {
+            if let Some(json_err) = error.downcast_ref::<serde_json::Error>() {
+                if json_err.is_data() {
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "ignoring unrecognized isocastd event (line {}, column {})",
+                        json_err.line(),
+                        json_err.column()
+                    );
+                    return Ok(None);
+                }
+                anyhow::bail!(
+                    "isocastd sent an unreadable event (line {}, column {})",
+                    json_err.line(),
+                    json_err.column()
+                );
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Follow the daemon's events; reconnect with back-off when it goes away.
 /// A remote engine's `hello` goes to the window first; an engine of another
 /// version, or one whose identity changed, is shown as such and asked
 /// again less often (nothing else may be called on it).
-fn watcher(deliver: impl Fn(Update)) {
-    let mut delay = Duration::from_millis(250);
+fn watcher(except: Vec<EventKind>, deliver: impl Fn(Update)) {
+    let mut delay = WATCH_RETRY;
     let mut ever_connected = false;
+    let mut active_except = except.clone();
     deliver(Update::Link(Link::Connecting, String::new()));
     loop {
         let mut blocked = None;
+        let mut connected_at = None;
+        let mut tried_filter = false;
         let result = connect().and_then(|client| {
             if let Some(hello) = client.hello() {
                 deliver(Update::Hello(Box::new(hello.clone())));
@@ -414,7 +856,11 @@ fn watcher(deliver: impl Fn(Update)) {
             let pending = client.pending_update().cloned();
             let warning = client.handoff_warning().map(str::to_owned);
             let _held = hold(&client);
-            let (live, events) = client.watch()?;
+            let params = (!active_except.is_empty()).then(|| {
+                tried_filter = true;
+                WatchParams::except(&active_except)
+            });
+            let (live, events) = client.watch_some(params)?;
             *HEARD.lock().unwrap() = Some(Instant::now());
             let notice = if let Some(update) = pending {
                 let next = if update.automatic_in_app {
@@ -444,10 +890,11 @@ fn watcher(deliver: impl Fn(Update)) {
             } else {
                 warning.map(|s| ("Engine version differs", s))
             };
-            LINK_GENERATION.fetch_add(1, Ordering::SeqCst);
+            let generation = LINK_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
             LINK_UP.store(true, Ordering::SeqCst);
-            delay = Duration::from_millis(250);
+            connected_at = Some(Instant::now());
             ever_connected = true;
+            deliver(Update::Generation(generation));
             deliver(Update::Link(
                 Link::Connected,
                 notice.as_ref().map(|(_, s)| s.clone()).unwrap_or_default(),
@@ -457,12 +904,41 @@ fn watcher(deliver: impl Fn(Update)) {
             }
             deliver(Update::Watching(Box::new(live)));
             for event in events {
+                let event = decode_event(event)?;
                 *HEARD.lock().unwrap() = Some(Instant::now());
-                deliver(Update::Event(Box::new(event?)));
+                if let Some(event) = event {
+                    deliver(Update::Event(Box::new(event)));
+                }
             }
             Ok(())
         });
-        LINK_UP.store(false, Ordering::SeqCst);
+        if LINK_UP.swap(false, Ordering::SeqCst) {
+            LINK_GENERATION.fetch_add(1, Ordering::SeqCst);
+        }
+        // A busy 0.0.16 engine kept running during a pending update does not
+        // know `ChatChanged`; drop it first (keeping `Levels` excluded on
+        // projectors), then fall back to an unfiltered watch if still refused.
+        if connected_at.is_none()
+            && tried_filter
+            && result.as_ref().is_err_and(|error| {
+                error
+                    .downcast_ref::<DaemonError>()
+                    .is_some_and(|e| e.code() == RpcError::INVALID_PARAMS)
+            })
+        {
+            if let Some(at) = active_except
+                .iter()
+                .position(|kind| *kind == EventKind::ChatChanged)
+            {
+                active_except.remove(at);
+            } else {
+                active_except.clear();
+            }
+            continue;
+        }
+        if connected_at.is_some() {
+            active_except.clone_from(&except);
+        }
         let reason = match &result {
             Ok(()) => "isocastd closed the connection".to_string(),
             Err(error) => format!("{error:#}"),
@@ -485,8 +961,9 @@ fn watcher(deliver: impl Fn(Update)) {
             thread::sleep(Duration::from_secs(10));
             continue;
         }
-        thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_secs(5));
+        let (wait, next_delay) = next_backoff(delay, connected_at.map(|at| at.elapsed()));
+        delay = next_delay;
+        thread::sleep(wait);
     }
 }
 
@@ -500,42 +977,133 @@ mod tests {
         let Some(long_ago) = now.checked_sub(2 * QUIET) else {
             return;
         };
-        assert!(!is_gone(Some(now), || panic!("it was just heard")));
-        assert!(!is_gone(Some(long_ago), || true));
-        assert!(is_gone(Some(long_ago), || false));
+        assert_eq!(
+            check_heard(Some(now), now, || panic!("it was just heard")),
+            Probe::Fresh(QUIET)
+        );
+        assert_eq!(check_heard(Some(long_ago), now, || true), Probe::Alive);
+        // After refreshing `heard` to `now`, a check 1 s later does not probe.
+        assert_eq!(
+            check_heard(Some(now), now + Duration::from_secs(1), || {
+                panic!("probed again before QUIET")
+            }),
+            Probe::Fresh(QUIET - Duration::from_secs(1))
+        );
+        assert_eq!(check_heard(Some(long_ago), now, || false), Probe::Gone);
     }
 
     #[test]
     fn a_slow_call_holds_up_nothing_but_waits_for_what_came_before() {
+        use isocast_protocol::api::{StreamKeyParams, StreamKeyTarget};
+
+        for method in [
+            Method::Split,
+            Method::Pause,
+            Method::Resume,
+            Method::Devices,
+            Method::ShutdownIfIdle,
+            Method::ObsDiscover(None),
+            Method::RemoteEnable(None),
+            Method::StreamKeySet(Box::new(StreamKeyParams {
+                key: "k".into(),
+                target: StreamKeyTarget::default(),
+            })),
+            Method::StreamKeyClear(Box::default()),
+        ] {
+            assert!(takes_long(&method), "{method:?} should run off-line");
+        }
+        assert!(!takes_long(&Method::Get(None)));
+        assert!(!takes_long(&Method::Status));
+
         let (asks, rx) = channel();
         let (tell, told) = channel();
+        let (fail_tx, failed) = channel();
         let (go, gate) = channel::<()>();
-        let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+        let gate = Arc::new(Mutex::new(gate));
         thread::spawn(move || {
-            worker(rx, move |request: Request, _: &mut ()| {
-                match request.method {
-                    Method::StreamStart(_) => gate.lock().unwrap().recv().unwrap(),
-                    Method::Library => thread::sleep(Duration::from_millis(50)),
-                    _ => {}
-                }
-                tell.send(request.id).unwrap();
-            })
+            worker_with_limit(
+                rx,
+                1,
+                move |request: Request, _: &mut ()| {
+                    match request.method {
+                        Method::StreamStart(_) => gate.lock().unwrap().recv().unwrap(),
+                        Method::Split => panic!("boom"),
+                        Method::Library => thread::sleep(Duration::from_millis(50)),
+                        _ => {}
+                    }
+                    tell.send(request.id).unwrap();
+                },
+                move |id, err| {
+                    fail_tx.send((id, err.message)).unwrap();
+                },
+            )
         });
         for (id, method) in [
             Method::Library,
             Method::StreamStart(None),
+            Method::Split,
+            Method::StreamStop(None),
             Method::Status,
             Method::CueList,
         ]
         .into_iter()
         .enumerate()
         {
-            let id = id as u64;
-            asks.send(Request { id, method }).unwrap();
+            asks.send(Request {
+                id: id as u64,
+                generation: 1,
+                method,
+            })
+            .unwrap();
         }
         let next = || told.recv_timeout(Duration::from_secs(5)).ok();
-        assert_eq!([next(), next(), next()], [Some(0), Some(2), Some(3)]);
+        // Library finishes first; StreamStop uses the stop reserve and
+        // Status/CueList stay unblocked while StreamStart is gated and Split
+        // waits in the bounded pool.
+        assert_eq!(next(), Some(0));
+        let mut fast = [next(), next(), next()];
+        fast.sort();
+        assert_eq!(fast, [Some(3), Some(4), Some(5)]);
         go.send(()).unwrap();
         assert_eq!(next(), Some(1));
+        // Queued Split runs next, panics, and delivers an error instead of leaking.
+        let (id, message) = failed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(id, 2);
+        assert!(message.contains("boom"), "{message}");
+    }
+
+    #[test]
+    fn backoff_decode_and_stale_generation_guards() {
+        use anyhow::Context as _;
+
+        // Immediate EOF backs off instead of resetting to 250 ms.
+        let (w1, d1) = next_backoff(WATCH_RETRY, Some(Duration::from_millis(10)));
+        let (w2, d2) = next_backoff(d1, Some(Duration::from_secs(1)));
+        assert_eq!((w1, d1), (WATCH_RETRY, Duration::from_millis(500)));
+        assert_eq!(
+            (w2, d2),
+            (Duration::from_millis(500), Duration::from_secs(1))
+        );
+        // Healthy >= 5 s resets backoff to WATCH_RETRY.
+        let (w3, d3) = next_backoff(Duration::from_secs(4), Some(WATCH_HEALTHY));
+        assert_eq!((w3, d3), (WATCH_RETRY, Duration::from_millis(500)));
+
+        // Unknown event variant (valid JSON) is skipped; syntax error omits raw line.
+        let raw_unknown = r#"{"type":"future_event","secret":"do-not-echo"}"#;
+        let err = serde_json::from_str::<Event>(raw_unknown)
+            .with_context(|| format!("isocastd sent an unreadable event: {raw_unknown}"));
+        assert!(decode_event(err).unwrap().is_none());
+
+        let raw_bad = "{not json secret-token";
+        let err = serde_json::from_str::<Event>(raw_bad)
+            .with_context(|| format!("isocastd sent an unreadable event: {raw_bad}"));
+        let msg = format!("{:#}", decode_event(err).unwrap_err());
+        assert!(!msg.contains("secret-token"), "{msg}");
+
+        // Stale or disconnected requests are never replayed.
+        assert!(!request_is_stale(1, (true, 1)));
+        assert!(request_is_stale(1, (false, 1)));
+        assert!(request_is_stale(1, (false, 2)));
+        assert!(request_is_stale(1, (true, 3)));
     }
 }

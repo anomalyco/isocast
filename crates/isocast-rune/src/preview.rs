@@ -1,17 +1,17 @@
 //! One subscription per visible target. The receiver owns the connection, rate
 //! changes and decoding; the window latches just its newest picture and revision.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use image::{ImageFormat, RgbaImage};
 use isocast_client::shared::SharedFrame;
-use isocast_client::{Client, DaemonError};
+use isocast_client::{Client, DaemonError, HangUp};
 use isocast_protocol::CanvasId;
 use isocast_protocol::api::{
     Frame, FrameParams, Method, RpcError, SharedFramesParams, Snapshot, SnapshotParams,
@@ -58,6 +58,134 @@ const AWAY: WakeKey = WakeKey::new(u64::from_be_bytes(*b"isoaway1"));
 /// Bounded wait on local uncover so the first uncovered frame already paints a
 /// current live picture instead of a black flash or a stale frame.
 const RESUME_WAIT: Duration = Duration::from_millis(120);
+/// Wait for a live window resize to settle before asking the daemon to
+/// reallocate a full IOSurface/DX12 ring.
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
+/// Hold a replaced macOS frame for roughly one 60 Hz refresh after its
+/// replacement is submitted (or pushed in layer mode) so Cover does not report
+/// done before the replacement scans out.
+#[cfg(target_os = "macos")]
+const PRESENT_HOLD: Duration = Duration::from_millis(16);
+
+enum ReleaseMsg {
+    Frame(SharedFrame),
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    Sync(mpsc::Sender<()>),
+}
+
+type ReleaseTx = Mutex<mpsc::Sender<ReleaseMsg>>;
+
+fn release_sender() -> Option<&'static ReleaseTx> {
+    static TX: OnceLock<Option<ReleaseTx>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ReleaseMsg>();
+        std::thread::Builder::new()
+            .name("preview release".into())
+            .spawn(move || {
+                for msg in rx {
+                    match msg {
+                        ReleaseMsg::Frame(frame) => drop(frame),
+                        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                        ReleaseMsg::Sync(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(tx))
+    })
+    .as_ref()
+}
+
+/// Drop the final reference to a [`SharedFrame`] off the UI thread so release
+/// IPC (and Windows DX12 retirement) never runs on the window thread and never
+/// waits on the receiver's `newest` timeout when all ring slots are busy.
+pub(crate) fn release_later(frame: Arc<SharedFrame>) {
+    let Some(frame) = Arc::into_inner(frame) else {
+        return;
+    };
+    if let Some(tx) = release_sender() {
+        let _ = tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .send(ReleaseMsg::Frame(frame));
+    }
+}
+
+fn release_update(update: Update) {
+    match update {
+        #[cfg(not(target_os = "linux"))]
+        Update::Gpu(frame) => release_later(frame),
+        Update::Pixels(_, _, Some(frame)) => release_later(frame),
+        Update::Pixels(_, _, None) | Update::Lost(_) => {}
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn flush_releases() {
+    if let Some(tx) = release_sender() {
+        let (done_tx, done_rx) = mpsc::channel();
+        if tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .send(ReleaseMsg::Sync(done_tx))
+            .is_ok()
+        {
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+type SharedSize = (Option<u32>, Option<u32>);
+
+struct SizeDebounce {
+    sent: SharedSize,
+    pending: Option<(SharedSize, Instant)>,
+}
+
+impl SizeDebounce {
+    fn new(sent: SharedSize) -> Self {
+        Self {
+            sent,
+            pending: None,
+        }
+    }
+
+    fn update(&mut self, wanted: SharedSize, now: Instant, delay: Duration) -> Option<SharedSize> {
+        if wanted == self.sent {
+            self.pending = None;
+            return None;
+        }
+        if delay.is_zero() {
+            self.pending = None;
+            self.sent = wanted;
+            return Some(wanted);
+        }
+        match self.pending {
+            Some((size, since)) if size == wanted => {
+                if now.saturating_duration_since(since) >= delay {
+                    self.pending = None;
+                    self.sent = wanted;
+                    Some(wanted)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                self.pending = Some((wanted, now));
+                None
+            }
+        }
+    }
+}
+
+fn is_withdrawn_ring(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let text = cause.to_string();
+        text.contains("the ring was replaced") || text.contains("had no ring for that token")
+    })
+}
 
 #[derive(Default)]
 struct Arrived {
@@ -68,7 +196,10 @@ struct Arrived {
 
 impl Arrived {
     fn notify(&self) {
-        if self.waiters.load(Ordering::Acquire) == 0 {
+        // Pair with `wait_for_first`'s `SeqCst` increment so unlocking `slot`
+        // cannot reorder past loading `waiters` on ARM64.
+        fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) == 0 {
             return;
         }
         let mut seq = self.seq.lock().unwrap();
@@ -81,6 +212,11 @@ pub struct Feeds {
     feeds: HashMap<String, Feed>,
     wake: Option<Waker>,
     visible: Arc<AtomicBool>,
+    /// True while `BEAT` keeps the display clock polling this window (and
+    /// `!on_layers()` and `!headless`), so GPU frames and `Levels` can skip
+    /// redundant `wake()` calls.
+    paced: Arc<AtomicBool>,
+    headless: bool,
     arrived: Arc<Arrived>,
     away_since: Option<f64>,
     suspended: bool,
@@ -89,10 +225,13 @@ pub struct Feeds {
     changed: bool,
     /// Something is drawn over the picture where a zoomed item shows it.
     follow_zooms: bool,
-    /// Linux copies a shared picture into Rune pixels. The window can
-    /// stall after polling but before it actually redraws those pixels.
-    #[cfg(target_os = "linux")]
-    displayed: std::cell::RefCell<Vec<Arc<SharedFrame>>>,
+    /// Shared frames shown by the most recently drawn window frame, kept alive
+    /// until a replacement (or blank) frame has actually been drawn.
+    displayed: RefCell<Vec<(u32, Arc<SharedFrame>)>>,
+    /// Replaced macOS frames held briefly after their replacement is submitted
+    /// so Cover waits past scanout (at most one per feed mark).
+    #[cfg(target_os = "macos")]
+    retiring: RefCell<Vec<(u32, Arc<SharedFrame>, Instant)>>,
 }
 
 impl Default for Feeds {
@@ -101,6 +240,8 @@ impl Default for Feeds {
             feeds: HashMap::new(),
             wake: None,
             visible: Arc::new(AtomicBool::new(true)),
+            paced: Arc::new(AtomicBool::new(false)),
+            headless: false,
             arrived: Arc::new(Arrived::default()),
             away_since: None,
             suspended: false,
@@ -108,8 +249,9 @@ impl Default for Feeds {
             next_mark: 0,
             changed: false,
             follow_zooms: false,
-            #[cfg(target_os = "linux")]
-            displayed: std::cell::RefCell::new(Vec::new()),
+            displayed: RefCell::new(Vec::new()),
+            #[cfg(target_os = "macos")]
+            retiring: RefCell::new(Vec::new()),
         }
     }
 }
@@ -143,6 +285,10 @@ struct Feed {
     want: Want,
     inbox: Arc<Inbox>,
     shared: Option<Arc<SharedFrame>>,
+    /// In `on_layers()` mode, holds the single just-replaced frame briefly so
+    /// Rune's Metal fallback does not release `F1` before `F2` scans out.
+    #[cfg(target_os = "macos")]
+    previous: Option<(Arc<SharedFrame>, Instant)>,
     pixels: Option<Pixels>,
     revision: Option<u64>,
     error: Option<String>,
@@ -170,8 +316,76 @@ impl Feeds {
         }
     }
 
+    pub fn set_headless(&mut self, headless: bool) {
+        self.headless = headless;
+        if headless {
+            self.paced.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub fn paced(&self) -> Arc<AtomicBool> {
+        self.paced.clone()
+    }
+
+    pub fn is_paced(&self) -> bool {
+        self.paced.load(Ordering::SeqCst)
+    }
+
     pub fn set_visible(&mut self, visible: bool) {
-        self.visible.store(visible, Ordering::Relaxed);
+        let was = self.visible.swap(visible, Ordering::SeqCst);
+        if !visible {
+            self.paced.store(false, Ordering::SeqCst);
+        } else if !was {
+            fence(Ordering::SeqCst);
+            if self
+                .feeds
+                .values()
+                .any(|feed| feed.inbox.slot.lock().unwrap().latest.is_some())
+                && let Some(wake) = &self.wake
+            {
+                wake();
+            }
+        }
+    }
+
+    /// Drop preview subscriptions at once while the window is hidden instead of
+    /// waiting out `AWAY_GRACE`, so Cover is not stalled on a hidden window's
+    /// retained frame slot.
+    pub fn drop_if_hidden(&mut self) {
+        if self.visible.load(Ordering::SeqCst) {
+            return;
+        }
+        self.suspended = true;
+        if !self.feeds.is_empty() {
+            self.feeds.clear();
+            self.changed = true;
+        }
+        self.release_held();
+    }
+
+    /// Drop all feeds after a Windows GPU replacement so the next poll opens
+    /// fresh shared streams against the new device instead of falling back to
+    /// stills permanently.
+    #[cfg(windows)]
+    pub fn restart_shared(&mut self) {
+        if !self.feeds.is_empty() {
+            self.feeds.clear();
+            self.changed = true;
+        }
+        self.release_held();
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
+
+    fn release_held(&self) {
+        for (_, frame) in self.displayed.borrow_mut().drain(..) {
+            release_later(frame);
+        }
+        #[cfg(target_os = "macos")]
+        for (_, frame, _) in self.retiring.borrow_mut().drain(..) {
+            release_later(frame);
+        }
     }
 
     /// Sync preview subscriptions to window visibility: hold subscriptions for
@@ -186,20 +400,31 @@ impl Feeds {
         now: f64,
         tx: &mut Tx,
     ) {
-        self.visible.store(visible, Ordering::Relaxed);
+        self.sync_visible_with_link(targets, visible, now, tx, crate::daemon::link());
+    }
+
+    fn sync_visible_with_link(
+        &mut self,
+        targets: &[(String, u32, u32, u32)],
+        visible: bool,
+        now: f64,
+        tx: &mut Tx,
+        link: (bool, u64),
+    ) {
+        self.set_visible(visible);
         if visible {
             self.away_since = None;
             tx.cancel_wake(AWAY);
             let resuming = std::mem::take(&mut self.suspended);
-            self.sync(targets, now);
+            self.sync_with_link(targets, now, link);
             if resuming && !self.feeds.is_empty() && crate::engine::is_local() {
                 self.wait_for_first(RESUME_WAIT, now);
             }
             return;
         }
-        let (up, generation) = crate::daemon::link();
+        let (up, generation) = link;
         if generation != self.generation || !up {
-            self.sync(&[], now);
+            self.sync_with_link(&[], now, link);
         }
         let since = *self.away_since.get_or_insert(now);
         if now < since + AWAY_GRACE {
@@ -213,20 +438,20 @@ impl Feeds {
         tx.cancel_wake(AWAY);
         self.suspended = true;
         if !self.feeds.is_empty() {
-            self.sync(&[], now);
-            #[cfg(target_os = "linux")]
-            self.displayed.borrow_mut().clear();
+            self.sync_with_link(&[], now, link);
         }
+        self.release_held();
     }
 
     fn wait_for_first(&mut self, timeout: Duration, now: f64) {
         struct Waiter<'a>(&'a AtomicUsize);
         impl Drop for Waiter<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Release);
+                self.0.fetch_sub(1, Ordering::SeqCst);
             }
         }
-        self.arrived.waiters.fetch_add(1, Ordering::AcqRel);
+        self.arrived.waiters.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         let _guard = Waiter(&self.arrived.waiters);
         let deadline = Instant::now() + timeout;
         loop {
@@ -253,13 +478,18 @@ impl Feeds {
         }
     }
 
-    pub fn sync(&mut self, targets: &[(String, u32, u32, u32)], now: f64) {
+    fn sync_with_link(
+        &mut self,
+        targets: &[(String, u32, u32, u32)],
+        now: f64,
+        (up, generation): (bool, u64),
+    ) {
         // A watcher can disconnect and reconnect between UI polls. Never
         // carry images, pending writes or sequence numbers across that gap.
-        let (up, generation) = crate::daemon::link();
         if generation != self.generation || !up {
             self.changed |= !self.feeds.is_empty();
             self.feeds.clear();
+            self.release_held();
             self.generation = generation;
             if !up {
                 return;
@@ -301,10 +531,13 @@ impl Feeds {
                 target,
                 self.next_mark,
                 want,
-                self.wake.clone(),
-                self.visible.clone(),
-                self.arrived.clone(),
                 true,
+                FeedEnv {
+                    wake: self.wake.clone(),
+                    visible: self.visible.clone(),
+                    paced: self.paced.clone(),
+                    arrived: self.arrived.clone(),
+                },
             );
             feed.late_at = now + PATIENCE;
             self.feeds.insert(target.into(), feed);
@@ -316,6 +549,22 @@ impl Feeds {
         let mut changed = std::mem::take(&mut self.changed);
         let mut due = f64::INFINITY;
         let mut playing = false;
+        #[cfg(target_os = "macos")]
+        let wall = Instant::now();
+        #[cfg(target_os = "macos")]
+        {
+            let keep_hold = tx.window_visible() && !self.headless;
+            let mut retiring = self.retiring.borrow_mut();
+            let mut kept = Vec::with_capacity(retiring.len());
+            for (mark, frame, until) in retiring.drain(..) {
+                if !keep_hold || wall >= until {
+                    release_later(frame);
+                } else {
+                    kept.push((mark, frame, until));
+                }
+            }
+            *retiring = kept;
+        }
         for (target, feed) in &mut self.feeds {
             changed |= feed.poll(now, self.follow_zooms);
             #[cfg(target_os = "macos")]
@@ -329,10 +578,13 @@ impl Feeds {
                     target,
                     feed.mark,
                     feed.want,
-                    self.wake.clone(),
-                    self.visible.clone(),
-                    self.arrived.clone(),
                     false,
+                    FeedEnv {
+                        wake: self.wake.clone(),
+                        visible: self.visible.clone(),
+                        paced: self.paced.clone(),
+                        arrived: self.arrived.clone(),
+                    },
                 );
                 feed.error.get_or_insert(message);
                 changed = true;
@@ -349,6 +601,27 @@ impl Feeds {
         } else {
             f64::INFINITY
         };
+        #[cfg(target_os = "macos")]
+        if !beat.is_finite() {
+            let next_retire = self
+                .retiring
+                .borrow()
+                .iter()
+                .map(|(_, _, until)| *until)
+                .chain(
+                    self.feeds
+                        .values()
+                        .filter_map(|feed| feed.previous.as_ref().map(|(_, until)| *until)),
+                )
+                .min();
+            if let Some(until) = next_retire {
+                let left = until
+                    .saturating_duration_since(wall)
+                    .as_secs_f64()
+                    .max(0.001);
+                due = due.min(now + left);
+            }
+        }
         for (key, at) in [(WAKE, due), (BEAT, beat)] {
             if at.is_finite() {
                 tx.wake_at_key(key, at);
@@ -356,15 +629,77 @@ impl Feeds {
                 tx.cancel_wake(key);
             }
         }
+        let want_paced = !self.headless && !on_layers() && beat.is_finite();
+        if want_paced {
+            self.paced.store(true, Ordering::SeqCst);
+        } else if self.paced.swap(false, Ordering::SeqCst) {
+            // Re-check after disarming so a frame pushed concurrently while
+            // `paced` was still true cannot be stranded without a wake.
+            fence(Ordering::SeqCst);
+            let stranded = self
+                .feeds
+                .values()
+                .any(|feed| feed.inbox.slot.lock().unwrap().latest.is_some());
+            if stranded
+                && self.visible.load(Ordering::SeqCst)
+                && let Some(wake) = &self.wake
+            {
+                wake();
+            }
+        }
         changed
     }
 
     /// Called only after Rune has drawn a replacement or a blank frame.
-    #[cfg(target_os = "linux")]
     pub fn drawn(&self) {
-        let mut displayed = self.displayed.borrow_mut();
-        displayed.clear();
-        displayed.extend(self.feeds.values().filter_map(|feed| feed.shared.clone()));
+        #[cfg(target_os = "macos")]
+        if on_layers() {
+            // Layer-only swaps do not trigger `on_frame_drawn`; `Feed::previous`
+            // holds at most one replaced frame per feed in layer mode instead.
+            self.release_held();
+            return;
+        }
+        let current: Vec<(u32, Arc<SharedFrame>)> = self
+            .feeds
+            .values()
+            .filter_map(|feed| Some((feed.mark, feed.shared.clone()?)))
+            .collect();
+        let old = std::mem::replace(&mut *self.displayed.borrow_mut(), current);
+        #[cfg(target_os = "macos")]
+        let now = Instant::now();
+        #[cfg(target_os = "macos")]
+        let mut retiring = self.retiring.borrow_mut();
+        #[cfg(target_os = "macos")]
+        {
+            let mut kept = Vec::with_capacity(retiring.len());
+            for (mark, frame, until) in retiring.drain(..) {
+                if now >= until {
+                    release_later(frame);
+                } else {
+                    kept.push((mark, frame, until));
+                }
+            }
+            *retiring = kept;
+        }
+        let displayed = self.displayed.borrow();
+        for (mark, frame) in old {
+            if displayed
+                .iter()
+                .any(|(m, cur)| *m == mark && Arc::ptr_eq(cur, &frame))
+            {
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(at) = retiring.iter().position(|(m, _, _)| *m == mark) {
+                    let (_, prev, _) = retiring.swap_remove(at);
+                    release_later(prev);
+                }
+                retiring.push((mark, frame, now + PRESENT_HOLD));
+            }
+            #[cfg(not(target_os = "macos"))]
+            release_later(frame);
+        }
     }
 
     pub fn picture(&self, target: &str) -> El {
@@ -455,11 +790,33 @@ enum Update {
     Lost(String),
 }
 
+impl Update {
+    fn is_gpu(&self) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        {
+            matches!(self, Self::Gpu(_))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self;
+            false
+        }
+    }
+}
+
+struct FeedEnv {
+    wake: Option<Waker>,
+    visible: Arc<AtomicBool>,
+    paced: Arc<AtomicBool>,
+    arrived: Arc<Arrived>,
+}
+
 struct Inbox {
     screen: Screen,
     slot: Mutex<Slot>,
     stop: Condvar,
     visible: Arc<AtomicBool>,
+    paced: Arc<AtomicBool>,
     arrived: Arc<Arrived>,
 }
 
@@ -470,6 +827,7 @@ impl Default for Inbox {
             slot: Mutex::default(),
             stop: Condvar::new(),
             visible: Arc::new(AtomicBool::new(true)),
+            paced: Arc::new(AtomicBool::new(false)),
             arrived: Arc::new(Arrived::default()),
         }
     }
@@ -480,30 +838,25 @@ struct Slot {
     want: Option<Want>,
     wake: Option<Waker>,
     latest: Option<Update>,
+    hang_up: Option<HangUp>,
+    seen_gpu: bool,
     #[cfg(target_os = "linux")]
     spare: Vec<u8>,
 }
 
 impl Feed {
-    fn start(
-        target: &str,
-        mark: u32,
-        want: Want,
-        wake: Option<Waker>,
-        visible: Arc<AtomicBool>,
-        arrived: Arc<Arrived>,
-        shared: bool,
-    ) -> Self {
+    fn start(target: &str, mark: u32, want: Want, shared: bool, env: FeedEnv) -> Self {
         let inbox = Arc::new(Inbox {
             screen: Screen::new(),
             slot: Mutex::new(Slot {
                 want: Some(want),
-                wake,
+                wake: env.wake,
                 ..Slot::default()
             }),
             stop: Condvar::new(),
-            visible,
-            arrived,
+            visible: env.visible,
+            paced: env.paced,
+            arrived: env.arrived,
         });
         let target = target.to_string();
         let receiver = inbox.clone();
@@ -518,6 +871,8 @@ impl Feed {
             want,
             inbox,
             shared: None,
+            #[cfg(target_os = "macos")]
+            previous: None,
             pixels: None,
             revision: None,
             error: thread
@@ -534,12 +889,35 @@ impl Feed {
         self.shared.is_some() || self.pixels.is_some()
     }
 
+    fn replace_shared(&mut self, next: Option<Arc<SharedFrame>>) {
+        let Some(old) = std::mem::replace(&mut self.shared, next) else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        if on_layers() && self.shared.is_some() {
+            if let Some((older, _)) = self.previous.replace((old, Instant::now() + PRESENT_HOLD)) {
+                release_later(older);
+            }
+            return;
+        }
+        release_later(old);
+    }
+
     /// Whether anything but the picture itself is new.
     fn poll(
         &mut self,
         now: f64,
         #[cfg_attr(target_os = "linux", allow(unused_variables))] follow_zooms: bool,
     ) -> bool {
+        #[cfg(target_os = "macos")]
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() >= *until)
+            && let Some((old, _)) = self.previous.take()
+        {
+            release_later(old);
+        }
         let update = self.inbox.slot.lock().unwrap().latest.take();
         #[cfg(target_os = "macos")]
         if !on_layers() {
@@ -562,7 +940,11 @@ impl Feed {
                 if self.error.as_ref() == Some(&why) {
                     return false;
                 }
-                self.shared = None;
+                self.replace_shared(None);
+                #[cfg(target_os = "macos")]
+                if let Some((old, _)) = self.previous.take() {
+                    release_later(old);
+                }
                 self.pixels = None;
                 self.revision = None;
                 self.error = Some(why);
@@ -575,7 +957,7 @@ impl Feed {
                 self.revision = frame.revision;
                 #[cfg(not(target_os = "macos"))]
                 self.inbox.screen.bump();
-                self.shared = Some(frame);
+                self.replace_shared(Some(frame));
                 if same {
                     return false;
                 }
@@ -591,7 +973,7 @@ impl Feed {
                 }
                 #[cfg(not(target_os = "linux"))]
                 drop(spare);
-                self.shared = lease;
+                self.replace_shared(lease);
                 self.revision = revision;
                 self.error = None;
             }
@@ -602,13 +984,30 @@ impl Feed {
 
 impl Drop for Feed {
     fn drop(&mut self) {
-        self.shared = None;
+        // Stop the receiver and take any queued update under the lock before
+        // clearing `screen`, so `Inbox::show` cannot push after `clear()`.
+        let (latest, hang_up) = {
+            let mut slot = self.inbox.slot.lock().unwrap();
+            slot.want = None;
+            slot.wake = None;
+            (slot.latest.take(), slot.hang_up.take())
+        };
+        self.inbox.stop.notify_one();
+        if let Some(hang_up) = hang_up {
+            hang_up.now();
+        }
         #[cfg(target_os = "macos")]
         self.inbox.screen.clear();
-        let mut slot = self.inbox.slot.lock().unwrap();
-        slot.want = None;
-        slot.wake = None;
-        self.inbox.stop.notify_one();
+        if let Some(frame) = self.shared.take() {
+            release_later(frame);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((frame, _)) = self.previous.take() {
+            release_later(frame);
+        }
+        if let Some(update) = latest {
+            release_update(update);
+        }
     }
 }
 
@@ -631,36 +1030,60 @@ impl Inbox {
         use rune::native_surface::{ColorInfo, macos::PixelBuffer};
 
         let lease = frame.clone();
-        PixelBuffer::from_io_surface(frame.surface().io_surface(), ColorInfo::default())
-            .map(|picture| picture.on_release(move || drop(lease)))
-            .and_then(|picture| self.screen.push(picture, frame.time))
+        let picture =
+            PixelBuffer::from_io_surface(frame.surface().io_surface(), ColorInfo::default())
+                .map(|picture| picture.on_release(move || release_later(lease)))
+                .map_err(anyhow::Error::msg)?;
+        // Hold `slot` across `push` so `Feed::drop` cannot clear `screen`
+        // before a racing `show()` publishes a stale frame. `on_release` only
+        // enqueues onto the release thread and never re-enters `slot` or IPC.
+        let slot = self.slot.lock().unwrap();
+        if slot.want.is_none() {
+            drop(slot);
+            drop(picture);
+            return Ok(());
+        }
+        self.screen
+            .push(picture, frame.time)
             .map_err(anyhow::Error::msg)
     }
 
     fn push(&self, update: Update) {
+        let is_gpu = update.is_gpu();
+        let is_lost = matches!(update, Update::Lost(_));
         #[cfg(target_os = "macos")]
-        let gone = on_layers() && !matches!(update, Update::Gpu(_));
-        let (old, wake) = {
+        let gone = on_layers() && !is_gpu;
+        let (old, first_gpu, wake) = {
             let mut slot = self.slot.lock().unwrap();
             if slot.want.is_none() {
+                drop(slot);
+                release_update(update);
                 return;
             }
-            let wake = if slot.latest.is_none() && self.visible.load(Ordering::Relaxed) {
-                slot.wake.clone()
-            } else {
-                None
-            };
-            (slot.latest.replace(update), wake)
+            let first_gpu = is_gpu && !std::mem::replace(&mut slot.seen_gpu, true);
+            let wake = slot.wake.clone();
+            (slot.latest.replace(update), first_gpu, wake)
         };
+        let was_empty = old.is_none();
+        let old_was_gpu = old.as_ref().is_some_and(Update::is_gpu);
         // Returning a shared slot can write to the daemon. Never do it
         // under the lock the window takes.
-        drop(old);
+        if let Some(old) = old {
+            release_update(old);
+        }
         #[cfg(target_os = "macos")]
         if gone {
             self.screen.clear();
         }
         self.arrived.notify();
-        if let Some(wake) = wake {
+        // `arrived.notify()` issues a `SeqCst` fence after unlocking `slot`,
+        // pairing with `Feeds::poll`'s `paced.swap(false, SeqCst)` re-check.
+        let skip_for_pace =
+            is_gpu && !first_gpu && !on_layers() && self.paced.load(Ordering::SeqCst);
+        let need_wake = (was_empty || is_lost || (!is_gpu && old_was_gpu))
+            && self.visible.load(Ordering::SeqCst)
+            && !skip_for_pace;
+        if need_wake && let Some(wake) = wake {
             wake();
         }
     }
@@ -673,7 +1096,15 @@ impl Inbox {
         while self.want().is_some() {
             let mut received = false;
             let mut attempted_shared = false;
-            let result = crate::daemon::connect().and_then(|client| {
+            let result = crate::daemon::connect_secondary().and_then(|client| {
+                let _held = crate::daemon::hold(&client);
+                if let Ok(hang_up) = client.hang_up() {
+                    let mut slot = self.slot.lock().unwrap();
+                    if slot.want.is_none() {
+                        return Ok(());
+                    }
+                    slot.hang_up = Some(hang_up);
+                }
                 if prefer_shared && ready() {
                     attempted_shared = true;
                     self.shared(client, target, &mut received)
@@ -681,6 +1112,7 @@ impl Inbox {
                     self.stills(client, target, prefer_shared, &mut received)
                 }
             });
+            self.slot.lock().unwrap().hang_up = None;
             let Err(error) = result else { continue };
             if self.want().is_none() {
                 return;
@@ -690,9 +1122,10 @@ impl Inbox {
                 misses = 0;
             }
             self.push(Update::Lost(format!("{error:#}")));
-            if attempted_shared {
-                // A resize can withdraw an offered ring. Retry transient
-                // handoff errors, but skip straight to stills on an old engine.
+            if attempted_shared && !is_withdrawn_ring(&error) {
+                // A resize can withdraw an offered ring; those errors never
+                // count toward permanently dropping to stills. Skip straight
+                // to stills on an old engine.
                 misses += 1;
                 if misses >= 3
                     || error.downcast_ref::<DaemonError>().is_some_and(|e| {
@@ -725,18 +1158,20 @@ impl Inbox {
             filtered: true,
         })?;
         let control = stream.controller();
-        // The daemon bounds this by the slots in its current and retiring
-        // rings. Keep the last reference here so ordinary release IPC and GPU
-        // resource destruction run on the receiver, not the window thread.
-        // It also keeps a slot until the picture after its replacement comes:
-        // the replacement is on screen by then, and Cover counts a slot that
-        // is back as one nobody sees. With layers Rune asks the window server
-        // when that is, and the engine may be waiting for the slot.
-        let mut leases = Vec::<Arc<SharedFrame>>::new();
+        let mut resize = SizeDebounce::new((max_width, max_height));
+        let resize_delay = if cfg!(target_os = "linux") {
+            Duration::ZERO
+        } else {
+            RESIZE_DEBOUNCE
+        };
+        // Final `SharedFrame` drops go straight to the `preview release`
+        // thread via `release_later` (with `Feeds::displayed`/`retiring` and
+        // `Feed::previous` keeping a replaced frame across presentation), so
+        // a full 4-slot ring never stalls waiting for `newest`'s 50 ms timeout.
         while let Some(next) = self.want() {
-            leases.retain(|f| Arc::strong_count(f) > 1);
-            if next.shared_size() != want.shared_size() {
-                let (width, height) = next.shared_size();
+            if let Some((width, height)) =
+                resize.update(next.shared_size(), Instant::now(), resize_delay)
+            {
                 control.set_size(width, height)?;
             }
             if next.fps != want.fps {
@@ -754,9 +1189,6 @@ impl Inbox {
                 self.show(&frame)?;
             }
             *received = true;
-            if !on_layers() {
-                leases.push(frame.clone());
-            }
             #[cfg(target_os = "linux")]
             self.shared_pixels(frame)?;
             #[cfg(not(target_os = "linux"))]
@@ -912,6 +1344,25 @@ fn decode(data: &str, format: ImageFormat, width: u32, height: u32) -> Result<Rg
     Ok(image)
 }
 
+#[cfg(test)]
+fn test_feed(inbox: Arc<Inbox>, want: Want, late_at: f64) -> Feed {
+    Feed {
+        mark: 1,
+        want,
+        inbox,
+        shared: None,
+        #[cfg(target_os = "macos")]
+        previous: None,
+        pixels: None,
+        revision: None,
+        error: None,
+        at: f64::NEG_INFINITY,
+        late_at,
+        late: false,
+        rejected: Cell::new(None),
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn cover_waits_for_the_linux_projector_to_replace_or_blank_the_copy() -> Result<()> {
@@ -923,19 +1374,7 @@ fn cover_waits_for_the_linux_projector_to_replace_or_blank_the_copy() -> Result<
     let mut feeds = Feeds::default();
     feeds.feeds.insert(
         "program".into(),
-        Feed {
-            mark: 1,
-            want: Want::default(),
-            inbox: inbox.clone(),
-            shared: None,
-            pixels: None,
-            revision: None,
-            error: None,
-            at: f64::NEG_INFINITY,
-            late_at: 0.,
-            late: false,
-            rejected: Cell::new(None),
-        },
+        test_feed(inbox.clone(), Want::default(), 0.),
     );
     let receive = |color: [u8; 4], revision| -> Result<u32> {
         let slot = ring.take()?.expect("one free slot");
@@ -955,14 +1394,18 @@ fn cover_waits_for_the_linux_projector_to_replace_or_blank_the_copy() -> Result<
     assert_eq!(feeds.revision("program"), Some(1));
     assert!(feeds.poll(0., &mut Tx::default()));
     assert_eq!(feeds.revision("program"), Some(2));
+    flush_releases();
     assert_eq!(ring.take()?, None, "poll is not presentation");
     feeds.drawn();
+    flush_releases();
     assert_eq!(ring.take()?, Some(private));
     inbox.push(Update::Lost("stream ended".into()));
     assert!(feeds.poll(0., &mut Tx::default()));
     assert!(!feeds.has_picture("program"));
+    flush_releases();
     assert_eq!(ring.take()?, None, "the blank has not drawn yet");
     feeds.drawn();
+    flush_releases();
     assert_eq!(ring.take()?, Some(covered));
     Ok(())
 }
@@ -975,19 +1418,7 @@ fn the_displays_clock_runs_only_while_pictures_come() {
     let mut feeds = Feeds::default();
     feeds.feeds.insert(
         "program".into(),
-        Feed {
-            mark: 1,
-            want: Want::default(),
-            inbox: inbox.clone(),
-            shared: None,
-            pixels: None,
-            revision: None,
-            error: None,
-            at: f64::NEG_INFINITY,
-            late_at: f64::INFINITY,
-            late: false,
-            rejected: Cell::new(None),
-        },
+        test_feed(inbox.clone(), Want::default(), f64::INFINITY),
     );
     let mut rt = rune::Runtime::new(feeds, |_, _| el(), (100., 100.), rune::Env::new(true, 1.));
     let mut due = |picture: bool, seen: bool| {
@@ -1031,40 +1462,26 @@ fn hidden_window_unsubscribes_after_grace_while_visible_projector_keeps_pictures
             wakes.fetch_add(1, Ordering::Relaxed);
         });
         feeds.set_waker(wake.clone());
+        let want = Want {
+            width: 640,
+            height: 360,
+            fps: 60,
+        };
         let inbox = Arc::new(Inbox {
             screen: Screen::new(),
             slot: Mutex::new(Slot {
-                want: Some(Want {
-                    width: 640,
-                    height: 360,
-                    fps: 60,
-                }),
+                want: Some(want),
                 wake: Some(wake),
                 ..Slot::default()
             }),
             stop: Condvar::new(),
             visible: feeds.visible.clone(),
+            paced: feeds.paced.clone(),
             arrived: feeds.arrived.clone(),
         });
         feeds.feeds.insert(
             "program".into(),
-            Feed {
-                mark: 1,
-                want: Want {
-                    width: 640,
-                    height: 360,
-                    fps: 60,
-                },
-                inbox: inbox.clone(),
-                shared: None,
-                pixels: None,
-                revision: None,
-                error: None,
-                at: f64::NEG_INFINITY,
-                late_at: f64::INFINITY,
-                late: false,
-                rejected: Cell::new(None),
-            },
+            test_feed(inbox.clone(), want, f64::INFINITY),
         );
         inbox
     };
@@ -1075,9 +1492,9 @@ fn hidden_window_unsubscribes_after_grace_while_visible_projector_keeps_pictures
     let mut projector = Feeds::default();
     let main_inbox = make_feed(&mut main, main_wakes.clone());
     let proj_inbox = make_feed(&mut projector, proj_wakes.clone());
-    let (_, link_gen) = crate::daemon::link();
-    main.generation = link_gen;
-    projector.generation = link_gen;
+    let link = (true, 7);
+    main.generation = link.1;
+    projector.generation = link.1;
 
     // Both receive an initial frame while visible.
     main_inbox.push(Update::Pixels(RgbaImage::new(2, 2), Some(1), None));
@@ -1090,10 +1507,10 @@ fn hidden_window_unsubscribes_after_grace_while_visible_projector_keeps_pictures
     assert!(main.has_picture("program"));
     assert!(projector.has_picture("program"));
 
-    // Main window goes hidden at t=1.0; projector stays visible.
+    // Main window goes hidden at t=1.0 with an active link; projector stays visible.
     // During grace, main keeps its feed (no flapping) and suppresses wakes.
-    main.away_since = Some(1.0);
-    main.set_visible(false);
+    main.sync_visible_with_link(&[], false, 1.0, &mut tx, link);
+    assert!(!main.is_paced());
     main_inbox.push(Update::Pixels(RgbaImage::new(2, 2), Some(2), None));
     assert_eq!(main.feeds.len(), 1, "grace holds feed during brief cover");
     assert_eq!(
@@ -1103,15 +1520,20 @@ fn hidden_window_unsubscribes_after_grace_while_visible_projector_keeps_pictures
     );
 
     // Brief return before AWAY_GRACE expires keeps the feed and gets the latest picture at once.
-    main.set_visible(true);
-    main.away_since = None;
+    let targets = [("program".to_string(), 640, 360, 60)];
+    main.sync_visible_with_link(&targets, true, 1.4, &mut tx, link);
     assert!(!main.suspended);
+    assert_eq!(main.feeds.len(), 1);
     assert!(main.poll(1.4, &mut tx));
     assert_eq!(main.revision("program"), Some(2));
 
-    // Hide again and let AWAY_GRACE expire via sync_visible.
-    main.sync_visible(&[], false, 2.0, &mut tx);
-    main.sync_visible(&[], false, 2.0 + AWAY_GRACE + 0.05, &mut tx);
+    // Hide again and verify AWAY_GRACE actually retains the feed until expiry.
+    main.sync_visible_with_link(&[], false, 2.0, &mut tx, link);
+    assert_eq!(main.feeds.len(), 1, "grace holds feed at t=2.0");
+    assert!(!main.suspended);
+    main.sync_visible_with_link(&[], false, 2.0 + AWAY_GRACE - 0.05, &mut tx, link);
+    assert_eq!(main.feeds.len(), 1, "grace holds feed just before expiry");
+    main.sync_visible_with_link(&[], false, 2.0 + AWAY_GRACE + 0.05, &mut tx, link);
     assert!(
         main.feeds.is_empty(),
         "hidden window unsubscribed after grace"
@@ -1129,4 +1551,166 @@ fn hidden_window_unsubscribes_after_grace_while_visible_projector_keeps_pictures
     assert_eq!(proj_wakes.load(Ordering::Relaxed), 2);
     assert!(projector.poll(2.0 + AWAY_GRACE + 0.05, &mut tx));
     assert_eq!(projector.revision("program"), Some(3));
+
+    // Cover drops a hidden feed immediately during AWAY_GRACE, never a visible one.
+    projector.drop_if_hidden();
+    assert_eq!(projector.feeds.len(), 1);
+    projector.sync_visible_with_link(&[], false, 4.0, &mut tx, link);
+    assert_eq!(projector.feeds.len(), 1);
+    projector.drop_if_hidden();
+    assert!(projector.feeds.is_empty());
+    assert!(projector.suspended);
+    assert!(proj_inbox.want().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn resize_debounce_and_withdrawn_ring_detection() {
+    let t0 = Instant::now();
+    let mut debounce = SizeDebounce::new((Some(1280), Some(720)));
+    assert_eq!(
+        debounce.update((Some(1200), Some(675)), t0, RESIZE_DEBOUNCE),
+        None
+    );
+    assert_eq!(
+        debounce.update(
+            (Some(1100), Some(618)),
+            t0 + Duration::from_millis(80),
+            RESIZE_DEBOUNCE
+        ),
+        None
+    );
+    assert_eq!(
+        debounce.update(
+            (Some(1100), Some(618)),
+            t0 + Duration::from_millis(180),
+            RESIZE_DEBOUNCE
+        ),
+        None
+    );
+    assert_eq!(
+        debounce.update(
+            (Some(1100), Some(618)),
+            t0 + Duration::from_millis(200),
+            RESIZE_DEBOUNCE
+        ),
+        Some((Some(1100), Some(618)))
+    );
+    // Returning to the sent size cancels a pending resize.
+    assert_eq!(
+        debounce.update(
+            (Some(900), Some(506)),
+            t0 + Duration::from_millis(210),
+            RESIZE_DEBOUNCE
+        ),
+        None
+    );
+    assert_eq!(
+        debounce.update(
+            (Some(1100), Some(618)),
+            t0 + Duration::from_millis(220),
+            RESIZE_DEBOUNCE
+        ),
+        None
+    );
+    // Zero delay (Linux ladder) applies at once.
+    assert_eq!(
+        debounce.update(
+            (Some(640), None),
+            t0 + Duration::from_millis(230),
+            Duration::ZERO
+        ),
+        Some((Some(640), None))
+    );
+
+    let mac_err =
+        anyhow::anyhow!("isocastd refused the token: it was used already or the ring was replaced")
+            .context("could not fetch the shared surfaces");
+    let lin_err = anyhow::anyhow!("the shared surface service had no ring for that token")
+        .context("could not fetch the shared surfaces");
+    assert!(is_withdrawn_ring(&mac_err));
+    assert!(is_withdrawn_ring(&lin_err));
+    assert!(!is_withdrawn_ring(&anyhow::anyhow!("connection reset")));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn paced_gpu_frames_skip_wakes_and_release_off_thread_after_draw() -> Result<()> {
+    use isocast_client::shared::{LocalRing, Surface};
+
+    if on_layers() {
+        return Ok(());
+    }
+    let ring = LocalRing::new(vec![Surface::rgba(16, 16)?, Surface::rgba(16, 16)?])?;
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = wakes.clone();
+    let wake: Waker = Arc::new(move || {
+        w.fetch_add(1, Ordering::Relaxed);
+    });
+    let mut feeds = Feeds::default();
+    feeds.set_waker(wake.clone());
+    let want = Want {
+        width: 16,
+        height: 16,
+        fps: 60,
+    };
+    let inbox = Arc::new(Inbox {
+        screen: Screen::new(),
+        slot: Mutex::new(Slot {
+            want: Some(want),
+            wake: Some(wake),
+            ..Slot::default()
+        }),
+        stop: Condvar::new(),
+        visible: feeds.visible.clone(),
+        paced: feeds.paced.clone(),
+        arrived: feeds.arrived.clone(),
+    });
+    feeds.feeds.insert(
+        "program".into(),
+        test_feed(inbox.clone(), want, f64::INFINITY),
+    );
+
+    let mut tx = Tx::default();
+    let s0 = ring.take()?.expect("slot 0");
+    inbox.push(Update::Gpu(Arc::new(ring.frame(s0, 1, Some(1)))));
+    assert_eq!(wakes.load(Ordering::Relaxed), 1, "first GPU frame wakes");
+    assert!(feeds.poll(0.0, &mut tx));
+    assert!(feeds.is_paced());
+    feeds.drawn();
+
+    // Subsequent GPU frame while paced skips wake() and holds s0 across poll
+    // and into PRESENT_HOLD after drawn().
+    let s1 = ring.take()?.expect("slot 1");
+    inbox.push(Update::Gpu(Arc::new(ring.frame(s1, 2, Some(1)))));
+    assert_eq!(
+        wakes.load(Ordering::Relaxed),
+        1,
+        "paced GPU frame skips wake"
+    );
+    assert!(!feeds.poll(0.016, &mut tx));
+    flush_releases();
+    assert_eq!(ring.take()?, None, "s0 held until replacement is drawn");
+    feeds.drawn();
+    flush_releases();
+    assert_eq!(ring.take()?, None, "s0 held across PRESENT_HOLD");
+    std::thread::sleep(PRESENT_HOLD + Duration::from_millis(10));
+    feeds.poll(0.033, &mut tx);
+    flush_releases();
+    assert_eq!(ring.take()?, Some(s0), "s0 released without 50 ms stall");
+
+    // Lost always wakes even while paced.
+    inbox.push(Update::Lost("ended".into()));
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    // Dropping the feed clears `want` and `latest` and releases queued frames.
+    inbox.push(Update::Gpu(Arc::new(ring.frame(s0, 3, Some(1)))));
+    feeds.feeds.clear();
+    feeds.release_held();
+    assert!(inbox.want().is_none());
+    assert!(inbox.slot.lock().unwrap().latest.is_none());
+    flush_releases();
+    let mut freed = [ring.take()?, ring.take()?];
+    freed.sort();
+    assert_eq!(freed, [Some(0), Some(1)]);
+    Ok(())
 }

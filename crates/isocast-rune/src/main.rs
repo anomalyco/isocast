@@ -164,6 +164,12 @@ fn main() -> Result<()> {
             );
         }
     }
+    // Skip projector children: `isocast-diagnostics` stops scanning abnormal
+    // `isocast-ui` runs at the newest clean marker, so a projector exiting
+    // cleanly on stdin EOF would mask a crashed main window.
+    let _logs = projector
+        .is_none()
+        .then(|| isocast_diagnostics::init("isocast-ui", true));
     let spec = AppSpec {
         fonts: FONTS,
         families: ("Mona Sans", "Martian Mono"),
@@ -213,10 +219,7 @@ fn main() -> Result<()> {
     {
         window = window.compositor(preview::VideoCompositor::default());
     }
-    #[cfg(target_os = "linux")]
-    {
-        window = window.on_frame_drawn(|rt| rt.state.feeds.drawn());
-    }
+    window = window.on_frame_drawn(|rt| rt.state.feeds.drawn());
     if projector.is_none() {
         window = desktop::menus(window).chrome(rune::Chrome {
             traffic_lights: Some(canvas::LIGHTS),
@@ -226,14 +229,30 @@ fn main() -> Result<()> {
         window = window.on_placement(projectors::placement);
     }
     #[cfg(windows)]
-    {
-        window = window.with_gpu(compositor::windows_gpu()?);
-        // Normal quits bypass the return from try_run. Startup and display
-        // errors still return, so keep the cleanup below for those paths.
-        rune::fast_exit(update::cleanup);
+    match compositor::windows_gpu() {
+        Ok(gpu) => window = window.with_gpu(gpu),
+        Err(error) => {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "could not prepare shared Windows GPU, letting Rune choose one: {error:#}"
+            );
+        }
     }
+    // Normal quits bypass the return from try_run on every platform. Startup
+    // and display errors still return, so keep `_logs` and the cleanup below
+    // for those paths.
+    rune::fast_exit(on_exit);
     let result = window.try_run().map_err(anyhow::Error::msg);
+    if let Err(error) = &result {
+        isocast_diagnostics::diagnostic!("error"; "window failed: {error:#}");
+    }
     #[cfg(windows)]
     update::cleanup();
     result
+}
+
+fn on_exit() {
+    #[cfg(windows)]
+    update::cleanup();
+    isocast_diagnostics::clean_exit();
 }

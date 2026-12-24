@@ -53,6 +53,41 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 type RenderingGpu = Mutex<Option<(wgpu::Device, wgpu::Queue)>>;
 #[cfg(all(windows, feature = "wgpu"))]
 static RENDERING_GPU: std::sync::OnceLock<RenderingGpu> = std::sync::OnceLock::new();
+#[cfg(all(windows, feature = "wgpu"))]
+static LIVE_RINGS: Mutex<Vec<std::sync::Weak<Ring>>> = Mutex::new(Vec::new());
+
+#[cfg(all(windows, feature = "wgpu"))]
+fn track_ring(ring: &Arc<Ring>) {
+    let mut live = LIVE_RINGS.lock().unwrap_or_else(|p| p.into_inner());
+    live.retain(|weak| weak.strong_count() > 0);
+    live.push(Arc::downgrade(ring));
+}
+
+#[cfg(all(windows, feature = "wgpu"))]
+fn clear_cached_textures() {
+    let rings: Vec<Arc<Ring>> = {
+        let mut live = LIVE_RINGS.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::with_capacity(live.len());
+        live.retain(|weak| match weak.upgrade() {
+            Some(ring) => {
+                out.push(ring);
+                true
+            }
+            None => false,
+        });
+        out
+    };
+    let mut dropped = Vec::new();
+    for ring in rings {
+        let mut textures = ring.textures.lock().unwrap_or_else(|p| p.into_inner());
+        for slot in textures.iter_mut() {
+            if let Some(entry) = slot.take() {
+                dropped.push(entry);
+            }
+        }
+    }
+    drop(dropped);
+}
 
 /// Select and pin the daemon's actual adapter before constructing a Windows
 /// renderer (including engine::Gpu in the CLI). Only an older/unsupported
@@ -90,6 +125,12 @@ pub fn local_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter> {
     isocast_surfaces::dx12_adapter(instance, None)
 }
 
+/// Select the DX12 adapter matching a LUID already queried from the daemon.
+#[cfg(all(windows, feature = "wgpu"))]
+pub fn adapter_for_luid(instance: &wgpu::Instance, luid: (u32, i32)) -> Result<wgpu::Adapter> {
+    isocast_surfaces::dx12_adapter(instance, Some(luid))
+}
+
 /// Register the actual rendering queue before receiving Windows previews.
 /// The app's renderer must submit through this same queue. A frame must
 /// remain alive until no future render will reference its image; its drop
@@ -116,6 +157,21 @@ pub fn register_gpu(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<()> {
     Ok(())
 }
 
+/// Drop the rendering device and queue registered by [`register_gpu`], along
+/// with cached slot textures on live rings, so a removed GPU (such as after a
+/// Windows TDR) is not kept alive and a replacement may be registered.
+#[cfg(feature = "wgpu")]
+pub fn release_gpu() {
+    #[cfg(windows)]
+    {
+        let old = RENDERING_GPU
+            .get()
+            .and_then(|gpu| gpu.lock().unwrap_or_else(|p| p.into_inner()).take());
+        drop(old);
+        clear_cached_textures();
+    }
+}
+
 /// The rendering device and queue [`register_gpu`] registered, if any: a
 /// [`LocalRing`]'s surfaces are made on that device, and its frames
 /// retired on that queue.
@@ -139,7 +195,6 @@ impl Client {
                 info.transport
             );
         }
-        #[cfg(windows)]
         self.writer
             .set_write_timeout(Some(Duration::from_millis(250)))?;
         Ok(SharedFrames {
@@ -148,6 +203,7 @@ impl Client {
             reader: self.reader,
             line: Vec::new(),
             ring: None,
+            read_timeout: None,
         })
     }
 }
@@ -161,6 +217,8 @@ pub struct SharedFrames {
     /// A line read in part before a timeout.
     line: Vec<u8>,
     ring: Option<Arc<Ring>>,
+    /// Last `SO_RCVTIMEO` / pipe read timeout installed on `reader`.
+    read_timeout: Option<Option<Duration>>,
 }
 
 /// One ring of surfaces, and the textures made of them.
@@ -185,30 +243,15 @@ impl SharedFrames {
     /// all if zero): `Ok(None)` if none came in time. A stream the daemon
     /// ended is an error saying why.
     pub fn next(&mut self, timeout: Option<Duration>) -> Result<Option<SharedFrame>> {
-        let stream = self.reader.get_ref();
+        // Never toggle `O_NONBLOCK` / `PIPE_NOWAIT`: `reader` and `writer`
+        // share the underlying socket/pipe, so non-blocking mode would also
+        // break concurrent `Release` and control writes.
         let poll = timeout == Some(Duration::ZERO);
-        #[cfg(not(windows))]
-        stream.set_nonblocking(poll)?;
-        #[cfg(windows)]
-        {
-            // Never flip the shared pipe to NOWAIT while the GPU-retirement
-            // worker writes releases. Peek first; a fragmented line has a
-            // bounded overlapped read rather than a blocking poll.
-            if poll && self.reader.buffer().is_empty() && !isocast_ipc::readable(stream)? {
-                return Ok(None);
-            }
-            stream.set_read_timeout(if poll {
-                Some(Duration::from_nanos(1))
-            } else {
-                timeout
-            })?;
-        }
-        #[cfg(not(windows))]
         if !poll {
-            stream.set_read_timeout(timeout)?;
+            self.set_read_timeout(timeout)?;
         }
         loop {
-            let event = match self.read_event() {
+            let event = match self.read_event(poll) {
                 Ok(Some(event)) => event,
                 Ok(None) => bail!("isocastd closed the shared frame stream"),
                 Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -236,14 +279,17 @@ impl SharedFrames {
                     }
                     #[cfg(feature = "wgpu")]
                     let textures = Mutex::new(vec![None; surfaces.len()]);
-                    self.ring = Some(Arc::new(Ring {
+                    let next_ring = Arc::new(Ring {
                         identity: next_ring_identity()?,
                         generation: ring.generation,
                         surfaces,
                         #[cfg(feature = "wgpu")]
                         textures,
                         _keep: None,
-                    }));
+                    });
+                    #[cfg(all(windows, feature = "wgpu"))]
+                    track_ring(&next_ring);
+                    self.ring = Some(next_ring);
                 }
                 Event::Frame(frame) => {
                     let release = Release {
@@ -298,14 +344,60 @@ impl SharedFrames {
         SharedController(self.writer.clone())
     }
 
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        if self.read_timeout != Some(timeout) {
+            self.reader.get_ref().set_read_timeout(timeout)?;
+            self.read_timeout = Some(timeout);
+        }
+        Ok(())
+    }
+
+    /// Append up to `remaining` bytes through the next `'\n'` without blocking
+    /// or flipping `O_NONBLOCK` / `PIPE_NOWAIT`. Peeks before every refill so
+    /// a fragmented line returns `WouldBlock` with its prefix kept in `self.line`.
+    fn read_line_nonblocking(&mut self, mut remaining: usize) -> std::io::Result<usize> {
+        let mut total = 0;
+        while remaining > 0 {
+            if self.reader.buffer().is_empty() && !isocast_ipc::readable(self.reader.get_ref())? {
+                return Err(std::io::Error::from(ErrorKind::WouldBlock));
+            }
+            let available = match self.reader.fill_buf() {
+                Ok(buf) => buf,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if available.is_empty() {
+                return Ok(total);
+            }
+            let limit = available.len().min(remaining);
+            let (used, done) = match available[..limit].iter().position(|&b| b == b'\n') {
+                Some(at) => (at + 1, true),
+                None => (limit, false),
+            };
+            self.line.extend_from_slice(&available[..used]);
+            self.reader.consume(used);
+            total += used;
+            remaining -= used;
+            if done {
+                return Ok(total);
+            }
+        }
+        Ok(total)
+    }
+
     /// The next line's event; `None` at the end of the stream. A timeout
     /// keeps what was read of the line for the next call.
-    fn read_event(&mut self) -> std::io::Result<Option<Event>> {
+    fn read_event(&mut self, poll: bool) -> std::io::Result<Option<Event>> {
         loop {
             let remaining = 4097usize.saturating_sub(self.line.len());
-            let read = std::io::Read::take(&mut self.reader, remaining as u64)
-                .read_until(b'\n', &mut self.line)?;
+            let read = if poll {
+                self.read_line_nonblocking(remaining)?
+            } else {
+                std::io::Read::take(&mut self.reader, remaining as u64)
+                    .read_until(b'\n', &mut self.line)?
+            };
             if self.line.len() > 4096 {
+                self.line.clear();
                 return Err(std::io::Error::new(
                     ErrorKind::InvalidData,
                     "shared frame event exceeds 4096 bytes",
@@ -314,24 +406,24 @@ impl SharedFrames {
             if read == 0 && self.line.is_empty() {
                 return Ok(None);
             }
-            let line = std::mem::take(&mut self.line);
+            let parsed = serde_json::from_slice::<Event>(&self.line);
+            self.line.clear();
             // Kinds this build doesn't know (and blank lines) are skipped.
-            if let Ok(event) = serde_json::from_slice::<Event>(&line) {
+            if let Ok(event) = parsed {
                 return Ok(Some(event));
             }
         }
     }
 }
 
-#[cfg(windows)]
 impl Drop for SharedFrames {
     fn drop(&mut self) {
-        // Outstanding GPU-retirement callbacks must not keep a dead viewer's
-        // pipe alive or allow its obsolete slots to be republished.
+        // Outstanding frame leases or GPU-retirement callbacks must not keep a
+        // dead viewer's socket/pipe alive or let obsolete slots be republished.
         let _ = self
             .writer
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .shutdown(std::net::Shutdown::Both);
     }
 }
@@ -364,7 +456,6 @@ fn send(writer: &Mutex<UnixStream>, control: &Control) -> Result<()> {
     line.push(b'\n');
     let mut writer = writer.lock().unwrap();
     let result = writer.write_all(&line);
-    #[cfg(windows)]
     if result.is_err() {
         // A timed-out/partial control message cannot safely be retried as a
         // new line. End this viewer instead of silently losing a slot forever.
@@ -429,17 +520,17 @@ impl LocalRing {
         });
         #[cfg(feature = "wgpu")]
         let textures = Mutex::new(vec![None; surfaces.len()]);
-        Ok(Self {
-            ring: Arc::new(Ring {
-                identity,
-                generation: identity,
-                surfaces,
-                #[cfg(feature = "wgpu")]
-                textures,
-                _keep: keep,
-            }),
-            slots,
-        })
+        let ring = Arc::new(Ring {
+            identity,
+            generation: identity,
+            surfaces,
+            #[cfg(feature = "wgpu")]
+            textures,
+            _keep: keep,
+        });
+        #[cfg(all(windows, feature = "wgpu"))]
+        track_ring(&ring);
+        Ok(Self { ring, slots })
     }
 
     pub fn surfaces(&self) -> &[Surface] {
@@ -646,9 +737,9 @@ impl SharedFrame {
                 .context("call shared::register_gpu before opening a Windows preview")?
                 .lock()
                 .unwrap();
-            if self._release.queue.is_none()
-                || registered.as_ref().is_none_or(|(gpu, _)| gpu != device)
-            {
+            if registered.as_ref().is_none_or(|(gpu, queue)| {
+                gpu != device || self._release.queue.as_ref() != Some(queue)
+            }) {
                 bail!("shared frame must be received after registering its rendering device/queue");
             }
         }
@@ -713,5 +804,114 @@ mod tests {
         // Still an error with a slot free: the producer must fall back.
         ring.slots.retired(slot as usize, Ok(()));
         assert!(ring.take().is_err());
+    }
+
+    #[test]
+    fn newest_keeps_socket_blocking_and_shuts_down_on_drop_or_send_error() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let (client_raw, mut server) = isocast_ipc::LocalStream::pair().unwrap();
+        let writer_raw = client_raw.try_clone().unwrap();
+        let fd = writer_raw.as_raw_fd();
+        let surfaces = (0..2).map(|_| Surface::rgba(16, 16).unwrap()).collect();
+        let ring = Arc::new(Ring {
+            identity: next_ring_identity().unwrap(),
+            generation: 1,
+            surfaces,
+            #[cfg(feature = "wgpu")]
+            textures: Mutex::new(vec![None; 2]),
+            _keep: None,
+        });
+        let mut frames = SharedFrames {
+            info: SharedFrameStream {
+                target: "program".into(),
+                transport: isocast_surfaces::TRANSPORT.into(),
+                service: "test".into(),
+                format: "rgba8unorm".into(),
+                fps: 60,
+                slots: 2,
+                host_time: 0,
+            },
+            reader: BufReader::new(UnixStream::Local(client_raw)),
+            writer: Arc::new(Mutex::new(UnixStream::Local(writer_raw))),
+            line: Vec::new(),
+            ring: Some(ring),
+            read_timeout: None,
+        };
+
+        let f0 = b"{\"frame\":{\"generation\":1,\"slot\":0,\"time\":1}}\n";
+        let f1 = b"{\"frame\":{\"generation\":1,\"slot\":1,\"time\":2}}\n";
+        let f2_head = b"{\"frame\":{\"generation\":1,";
+        let f2_tail = b"\"slot\":0,\"time\":3}}\n";
+        server.write_all(f0).unwrap();
+        server.write_all(f1).unwrap();
+        server.write_all(f2_head).unwrap();
+
+        let newest = frames
+            .newest(Some(Duration::from_millis(200)))
+            .unwrap()
+            .expect("newest frame");
+        assert_eq!(newest.slot(), (1, 1));
+        assert_eq!(newest.time, 2);
+        assert_eq!(frames.read_timeout, Some(Some(Duration::from_millis(200))));
+        assert_eq!(frames.line, f2_head);
+
+        // SAFETY: reading status flags of an open socket owned by `frames`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(flags, -1);
+        assert_eq!(flags & libc::O_NONBLOCK, 0, "O_NONBLOCK leaked onto writer");
+
+        server.write_all(f2_tail).unwrap();
+        let third = frames
+            .next(Some(Duration::ZERO))
+            .unwrap()
+            .expect("completed partial frame");
+        assert_eq!(third.time, 3);
+        assert!(frames.line.is_empty());
+        assert!(frames.line.capacity() >= f2_head.len() + f2_tail.len());
+
+        // Dropping `SharedFrames` shuts down the socket even while live frames
+        // still retain clones of `writer`.
+        drop(frames);
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut drained = Vec::new();
+        server.read_to_end(&mut drained).unwrap();
+        drop((newest, third));
+
+        // A failed `send` on a full send buffer shuts down the stream rather
+        // than silently losing a slot.
+        let (mut tx_raw, mut rx_raw) = isocast_ipc::LocalStream::pair().unwrap();
+        tx_raw.set_nonblocking(true).unwrap();
+        for size in [1024usize, 1] {
+            let chunk = vec![b'x'; size];
+            loop {
+                match tx_raw.write(&chunk) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) => panic!("unexpected fill error: {err}"),
+                }
+            }
+        }
+        let writer = Arc::new(Mutex::new(UnixStream::Local(tx_raw)));
+        assert!(
+            send(
+                &writer,
+                &Control::Release {
+                    generation: 1,
+                    slot: 0,
+                }
+            )
+            .is_err()
+        );
+        rx_raw
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut rest = Vec::new();
+        rx_raw.read_to_end(&mut rest).unwrap();
+        drop(writer);
     }
 }

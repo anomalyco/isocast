@@ -111,17 +111,43 @@ impl EditOptions {
 
 pub(crate) enum EditChange {
     Patch(Value),
-    Setup(Value),
+    /// A whole-setup replacement and the confirmed revision it was built on.
+    /// Never re-stamped onto a newer revision after an external reload.
+    Setup {
+        setup: Value,
+        base: u64,
+    },
 }
 
 /// Called with whether the daemon applied the edit.
 pub type EditDone = Box<dyn FnOnce(&Rc<App>, bool)>;
+
+/// A newly pushed undo step and the redo stack it replaced.
+pub(crate) struct CreatedStep {
+    id: u64,
+    redo: Vec<undo::Step>,
+}
+
+/// An undo or redo step moved across stacks, kept so a failed `Apply` can put
+/// it back instead of dropping the step.
+pub(crate) struct HistoryMove {
+    redo: bool,
+    popped: undo::Step,
+    pushed: u64,
+}
+
+/// Undo-stack change owned by an [`Edit`], rolled back if the edit fails.
+pub(crate) enum UndoRecord {
+    Created(CreatedStep),
+    Step(HistoryMove),
+}
 
 pub(crate) struct Edit {
     pub change: EditChange,
     pub key: Option<String>,
     pub interval: Duration,
     pub retried: bool,
+    pub undo: Option<UndoRecord>,
     pub done: Vec<EditDone>,
 }
 
@@ -151,6 +177,9 @@ pub struct Session {
     pub(crate) shown: Option<Value>,
     /// The daemon's own setup and revision.
     pub(crate) confirmed: Option<Value>,
+    /// A pipelined apply landed across an unseen external revision, so
+    /// `confirmed` is missing that revision until a fresh `Get` installs.
+    pub(crate) confirmed_gap: bool,
     pub revision: u64,
     history: VecDeque<(u64, Rc<Setup>)>,
     pub(crate) queue: VecDeque<Edit>,
@@ -171,6 +200,7 @@ pub struct Session {
     pub(crate) waiting: bool,
     undo: Vec<undo::Step>,
     redo: Vec<undo::Step>,
+    next_step: u64,
     /// The step the newest change here is, while nobody else has made one:
     /// whether it is the last of `redo`, or of `undo`.
     newest: Option<bool>,
@@ -468,12 +498,31 @@ impl Session {
 
     /// The daemon's setup at `revision`.
     pub(crate) fn confirm(&mut self, setup: Option<Value>, revision: u64) {
-        if let Some(value) = &setup
-            && let Ok(typed) = serde_json::from_value::<Setup>(value.clone())
-        {
-            self.history.push_back((revision, Rc::new(typed)));
-            while self.history.len() > HISTORY {
-                self.history.pop_front();
+        let typed = setup
+            .as_ref()
+            .and_then(|value| serde_json::from_value::<Setup>(value.clone()).ok())
+            .map(Rc::new);
+        self.confirm_typed(setup, typed, revision);
+    }
+
+    /// Like [`Self::confirm`], reusing an already-parsed [`Setup`] so a reload
+    /// does not round-trip `Setup -> Value -> Setup`.
+    pub(crate) fn confirm_typed(
+        &mut self,
+        setup: Option<Value>,
+        typed: Option<Rc<Setup>>,
+        revision: u64,
+    ) {
+        if let Some(typed) = typed {
+            if let Some((rev, slot)) = self.history.back_mut()
+                && *rev == revision
+            {
+                *slot = typed;
+            } else {
+                self.history.push_back((revision, typed));
+                while self.history.len() > HISTORY {
+                    self.history.pop_front();
+                }
             }
         }
         self.confirmed = setup;
@@ -487,12 +536,30 @@ impl Session {
         self.queue.clear();
         self.inflight.clear();
         self.retry.clear();
+        self.confirmed_gap = false;
         self.waiting = false;
     }
 
     /// The setup shown: the confirmed one with the edits in flight and
     /// queued applied in order.
     pub(crate) fn recompute(&mut self) {
+        if !self.editing() {
+            if self.confirmed == self.shown {
+                return;
+            }
+            self.setup = match &self.confirmed {
+                Some(v) => self.confirmed_setup().or_else(|| {
+                    serde_json::from_value::<Setup>(v.clone())
+                        .ok()
+                        .map(Rc::new)
+                        .or_else(|| self.setup.clone())
+                }),
+                None => None,
+            };
+            self.shown.clone_from(&self.confirmed);
+            self.refresh_extra();
+            return;
+        }
         let mut value = self.confirmed.clone();
         let sent = self
             .retry
@@ -500,7 +567,7 @@ impl Session {
             .chain(self.inflight.iter().map(|(edit, _)| edit));
         for edit in sent.chain(self.queue.iter()) {
             value = match (&edit.change, value) {
-                (EditChange::Setup(setup), _) => Some(setup.clone()),
+                (EditChange::Setup { setup, .. }, _) => Some(setup.clone()),
                 (EditChange::Patch(patch), Some(doc)) => Some(merge_patch(&doc, patch)),
                 (EditChange::Patch(_), None) => None,
             };
@@ -538,36 +605,119 @@ impl Session {
             .zip(self.setup.as_ref())
             .and_then(|(canvas, setup)| setup.for_canvas(canvas))
             .map(Rc::new);
-        self.extra_shown = canvas
-            .zip(self.shown.as_ref())
-            .filter(|_| self.extra.is_some())
-            .map(|(canvas, shown)| model::canvas_view(shown, canvas));
+        self.extra_shown = if self.extra_edit && self.extra.is_some() {
+            canvas
+                .zip(self.shown.as_ref())
+                .map(|(canvas, shown)| model::canvas_view(shown, canvas))
+        } else {
+            None
+        };
+    }
+
+    fn next_step_id(&mut self) -> u64 {
+        self.next_step = self.next_step.wrapping_add(1);
+        self.next_step
     }
 
     /// Before a change: keep the setup as it was, for undo (a stream of
     /// edits with the same key within 1.5 s counts once, and so does a drag
-    /// on the picture, whose key is its own, however long it takes).
-    pub(crate) fn remember(&mut self, key: Option<&str>) {
+    /// on the picture, whose key is its own, however long it takes). Returns
+    /// the new step's id when one was pushed.
+    pub(crate) fn remember(&mut self, key: Option<&str>) -> Option<u64> {
+        self.remember_edit(key).map(|created| created.id)
+    }
+
+    /// Like [`Self::remember`], also returning the cleared redo stack so a
+    /// refused edit can roll back cleanly.
+    pub(crate) fn remember_edit(&mut self, key: Option<&str>) -> Option<CreatedStep> {
         let now = crate::clock::now();
         let same = match (key, &self.last_undo) {
             (Some(key), Some((last, at))) => {
-                let lately = now - *at < Duration::from_millis(1500);
+                let lately = now.saturating_duration_since(*at) < Duration::from_millis(1500);
                 key == last && (lately || key.starts_with("drag:"))
             }
             _ => false,
         };
         self.last_undo = key.map(|k| (k.to_string(), now));
-        let Some(before) = self.shown.clone().filter(|_| !same) else {
-            return;
-        };
+        if same {
+            return None;
+        }
+        let before = self.shown.clone()?;
+        let id = self.next_step_id();
         self.undo.push(undo::Step {
+            id,
             before,
             after: None,
         });
         if self.undo.len() > 100 {
             self.undo.remove(0);
         }
-        self.redo.clear();
+        let redo = std::mem::take(&mut self.redo);
+        Some(CreatedStep { id, redo })
+    }
+
+    /// Remove a step pushed by [`Self::remember`] whose request failed or did
+    /// not apply, so it cannot capture a subsequent external change.
+    pub(crate) fn cancel_remember(&mut self, id: u64) {
+        if let Some(at) = self.undo.iter().rposition(|step| step.id == id) {
+            let was_last = at + 1 == self.undo.len();
+            self.undo.remove(at);
+            if was_last {
+                self.last_undo = None;
+                if self.newest == Some(false) {
+                    self.newest = None;
+                }
+            }
+        }
+    }
+
+    /// Undo the stack mutation recorded for an edit that was refused or
+    /// dropped before being applied.
+    pub(crate) fn rollback_undo(&mut self, record: UndoRecord, key: Option<&str>) {
+        match record {
+            UndoRecord::Created(created) => {
+                if key.is_some()
+                    && self
+                        .inflight
+                        .iter()
+                        .map(|(edit, _)| edit)
+                        .chain(&self.retry)
+                        .chain(&self.queue)
+                        .any(|edit| edit.key.as_deref() == key)
+                {
+                    return;
+                }
+                if let Some(at) = self.undo.iter().rposition(|step| step.id == created.id) {
+                    let was_last = at + 1 == self.undo.len();
+                    self.undo.remove(at);
+                    if was_last {
+                        self.last_undo = None;
+                        if self.newest == Some(false) {
+                            self.newest = None;
+                        }
+                        if self.redo.is_empty() {
+                            self.redo = created.redo;
+                        }
+                    }
+                }
+            }
+            UndoRecord::Step(moved) => {
+                let (from, to) = if moved.redo {
+                    (&mut self.redo, &mut self.undo)
+                } else {
+                    (&mut self.undo, &mut self.redo)
+                };
+                if let Some(at) = to.iter().rposition(|step| step.id == moved.pushed) {
+                    let was_last = at + 1 == to.len();
+                    to.remove(at);
+                    from.push(moved.popped);
+                    if was_last && self.newest == Some(!moved.redo) {
+                        self.newest = None;
+                    }
+                }
+                self.last_undo = None;
+            }
+        }
     }
 
     /// The change `remember` was for is in the setup shown now.
@@ -605,27 +755,80 @@ impl Session {
     pub(crate) fn forget_undo(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.newest = None;
         self.last_undo = None;
     }
 
     /// The setup without the last change made here, or with the last one
-    /// taken back made again.
-    pub(crate) fn step(&mut self, redo: bool) -> Option<Value> {
+    /// taken back made again, plus a token to adjust or roll back the move.
+    pub(crate) fn step(&mut self, redo: bool) -> Option<(Value, HistoryMove)> {
         let now = self.shown.clone()?;
+        let pushed = self.next_step_id();
         let (from, to) = if redo {
             (&mut self.redo, &mut self.undo)
         } else {
             (&mut self.undo, &mut self.redo)
         };
         // One that changes nothing any more is no step.
-        let next = std::iter::from_fn(|| from.pop()).find_map(|step| step.taken_back(&now))?;
+        let (popped, next) = std::iter::from_fn(|| from.pop())
+            .find_map(|step| step.taken_back(&now).map(|next| (step, next)))?;
         to.push(undo::Step {
+            id: pushed,
             before: now,
             after: Some(next.clone()),
         });
         self.last_undo = None;
         self.newest = Some(!redo);
-        Some(next)
+        Some((
+            next,
+            HistoryMove {
+                redo,
+                popped,
+                pushed,
+            },
+        ))
+    }
+
+    /// Record the adjusted target of a step returned by [`Self::step`] (after
+    /// keeping muted sources muted or preserving `developer`).
+    pub(crate) fn set_step_after(&mut self, moved: &HistoryMove, after: Value) {
+        let to = if moved.redo {
+            &mut self.undo
+        } else {
+            &mut self.redo
+        };
+        if let Some(step) = to.iter_mut().rev().find(|step| step.id == moved.pushed) {
+            step.after = Some(after);
+        }
+    }
+
+    /// Drop the inverse step pushed by [`Self::step`] when adjustments turned
+    /// it into a no-op.
+    pub(crate) fn drop_step(&mut self, moved: &HistoryMove) {
+        let to = if moved.redo {
+            &mut self.undo
+        } else {
+            &mut self.redo
+        };
+        if let Some(at) = to.iter().rposition(|step| step.id == moved.pushed) {
+            let was_last = at + 1 == to.len();
+            to.remove(at);
+            if was_last && self.newest == Some(!moved.redo) {
+                self.newest = None;
+            }
+        }
+    }
+
+    /// Whether `candidate` matches the setup currently shown, ignoring omitted
+    /// default fields.
+    pub(crate) fn is_same_setup(&self, candidate: &Value) -> bool {
+        if self.shown.as_ref() == Some(candidate) {
+            return true;
+        }
+        let Some(current) = self.setup.as_deref() else {
+            return false;
+        };
+        serde_json::from_value::<Setup>(candidate.clone()).is_ok_and(|next| &next == current)
     }
 }
 
