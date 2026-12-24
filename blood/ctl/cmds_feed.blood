@@ -1,0 +1,396 @@
+/// `chat [read --follow]`, `watch`, and `call <method> [json|-]`.
+namespace isocast_ctl
+
+priv fn write_line_checked(mut ctx: Ctx, s: str) -> Result<bool, str>
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    scrubber_seed_env(mut ctx.scrub)
+    let clean = scrub_text(ctx.scrub, s)
+    let b = std.bytes.Bytes.with_capacity(clean.len() + 1)
+    b.push_str(clean)
+    b.push_byte('\n')
+    stdout_bytes(b.view_of())
+}
+
+priv fn format_chat_entry(e: std.json.DocNode) -> str {
+    let site = j_str(e, "site")
+    let ch = j_str(e, "channel")
+    let ty = j_str(e, "type")
+    let out = std.text.with_capacity(96)
+    out.push("$site $ch ")
+    if ty == "message" {
+        let notice = j_str(e, "notice")
+        if !notice.is_empty() { out.push("$notice ") }
+        let author = if e.get("author") is .Some(av) && av.is_object() { j_str(av, "name") } else { "" }
+        out.push("$author: ${j_str(e, "text")}")
+    } else if ty == "removed" {
+        let why = j_str(e, "why")
+        if j_bool(e, "all", false) {
+            out.push("removed all messages ($why)")
+        } else {
+            let au = j_str(e, "author")
+            if !au.is_empty() { out.push("removed messages by $au ($why)") }
+            else { out.push("removed message(s) ($why)") }
+        }
+    } else {
+        out.push(ty)
+    }
+    out
+}
+
+priv fn cmd_chat(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let start: u64 = 0
+    if args.len() > 0 && !args[0].starts_with("-") {
+        if args[0] == "read" {
+            start = 1
+        } else {
+            // Delegate `chat add` / `chat remove` (and any future edit verb).
+            return delegate_exec(ctx.g, false, false)
+        }
+    }
+    let follow = false
+    let parts = false
+    let sites: Vec<str> = []
+    let has_after = false
+    let after: u64 = 0
+    let has_limit = false
+    let limit: u64 = 100
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "--follow" || a == "-f" {
+            follow = true
+            i += 1
+        } else if a == "--parts" {
+            parts = true
+            i += 1
+        } else if a == "--site" {
+            if i + 1 >= args.len() { return usage_err("chat read: --site requires a site name (twitch)") }
+            sites.push(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("--site=") {
+            sites.push(a[7..a.len()].clone())
+            i += 1
+        } else if a == "--after" || a.starts_with("--after=") {
+            let av = if a == "--after" {
+                if i + 1 >= args.len() { return usage_err("chat read: --after requires SEQ") }
+                i += 2
+                args[i - 1].clone()
+            } else {
+                i += 1
+                a[8..a.len()].clone()
+            }
+            after = match parse_u64_flag("--after", av) {
+                .Ok(v) => v,
+                .Err(e) => return usage_err("chat read: $e"),
+            }
+            has_after = true
+        } else if a == "--limit" || a.starts_with("--limit=") {
+            let lv = if a == "--limit" {
+                if i + 1 >= args.len() { return usage_err("chat read: --limit requires 1..1000") }
+                i += 2
+                args[i - 1].clone()
+            } else {
+                i += 1
+                a[8..a.len()].clone()
+            }
+            limit = match parse_u64_flag("--limit", lv) {
+                .Ok(v) => v,
+                .Err(e) => return usage_err("chat read: $e"),
+            }
+            if limit < 1 || limit > 1000 { return usage_err("chat read --limit: must be 1..1000") }
+            has_limit = true
+        } else {
+            return usage_err("chat read: unknown argument \"$a\" (valid: --follow, --site, --after, --limit, --parts, --json)")
+        }
+    }
+    let wait_s: u64 = 0
+    loop {
+        let p = std.bytes.Bytes.new()
+        p.push_byte('{')
+        let first = true
+        if !sites.is_empty() {
+            p.push_str("\"sites\":[")
+            for k in 0..sites.len() {
+                if k > 0 { p.push_byte(',') }
+                std.json.push_str(mut p, sites[k])
+            }
+            p.push_byte(']')
+            first = false
+        }
+        if has_after {
+            if !first { p.push_byte(',') }
+            p.push_str("\"after\":")
+            p.push_u64(after)
+            first = false
+        }
+        if has_limit {
+            if !first { p.push_byte(',') }
+            p.push_str("\"limit\":")
+            p.push_u64(limit)
+            first = false
+        }
+        if parts {
+            if !first { p.push_byte(',') }
+            p.push_str("\"parts\":true")
+            first = false
+        }
+        if wait_s > 0 {
+            if !first { p.push_byte(',') }
+            p.push_str("\"wait_seconds\":")
+            p.push_u64(wait_s)
+        }
+        p.push_byte('}')
+        let r = call_params(mut ctx, "chat_read", p.view_of(), false)
+        if !r.ok { return emit_rpc_err(mut ctx, r) }
+        if ctx.g.json && !follow {
+            return emit_json(mut ctx, r.result.view_of(), false)
+        }
+        let d = match parse_doc(r.result.view_of()) {
+            .Ok(x) => x,
+            .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+        }
+        let root = d.root()
+        if j_bool(root, "missed", false) {
+            if ctx.g.json {
+                match write_line_checked(mut ctx, "{\"type\":\"missed\"}") {
+                    .Ok(true) => {},
+                    .Ok(false) => return EXIT_OK,
+                    .Err(m) => return emit_err(mut ctx, m, EXIT_ERR),
+                }
+            } else {
+                stderr_line("Some chat was missed. Clear older messages.")
+            }
+        }
+        let has_entries = root.get("entries") is .Some(ev) && ev.is_array() && ev.len() > 0
+        if !follow && !has_entries {
+            let nsites = if root.get("sites") is .Some(sv) && sv.is_array() { sv.len() } else { 0 }
+            if nsites == 0 {
+                return stdout_str("No channels. Use `isocast chat add twitch CHANNEL`.\n")
+            }
+            if root.get("sites") is .Some(sv) && sv.is_array() {
+                let it = sv.elems()
+                while it.next(sv) is .Some(s) {
+                    let le = j_str(s, "last_error")
+                    let st = if !le.is_empty() { le } else { j_str(s, "state") }
+                    let _ = write_line_checked(mut ctx, "${j_str(s, "site")} ${j_str(s, "channel")}: $st")
+                }
+            }
+        }
+        if root.get("entries") is .Some(ev) && ev.is_array() {
+            let it = ev.elems()
+            while it.next(ev) is .Some(e) {
+                let wr = if ctx.g.json {
+                    emit_json_raw(mut ctx, e.raw_bytes(), false, false)
+                } else {
+                    write_line_checked(mut ctx, format_chat_entry(e))
+                }
+                match wr {
+                    .Ok(true) => {},
+                    .Ok(false) => return EXIT_OK,
+                    .Err(m) => return emit_err(mut ctx, m, EXIT_ERR),
+                }
+            }
+        }
+        if !follow { break }
+        after = j_u64(root, "next", after)
+        has_after = true
+        if !has_limit {
+            limit = 1000
+            has_limit = true
+        }
+        wait_s = 30
+    }
+    EXIT_OK
+}
+
+priv fn push_kind_csv(flag: str, csv: str, mut out: Vec<str>) -> Result<(), str> {
+    for part in csv.split(",") {
+        let k = part.trim()
+        if k.is_empty() { continue }
+        if !is_valid_event_kind(k) {
+            return .Err("watch $flag: \"$k\" is not a valid event kind (examples: setup_changed, scene_changed, preview_changed, started, stopped, status, stream, marker, warning, levels, cover_changed, chat_changed, replay, replay_saved)")
+        }
+        if !out.contains(k) { out.push(k.clone()) }
+    }
+    .Ok(())
+}
+
+/// Build `watch` JSON params and return whether `levels` is subscribed.
+priv fn build_watch_params(levels: bool, mut kinds: Vec<str>, mut except: Vec<str>, mut out: std.bytes.Bytes) -> bool {
+    if levels {
+        if !kinds.is_empty() && !kinds.contains("levels") { kinds.push("levels") }
+    } else if !kinds.contains("levels") && !except.contains("levels") {
+        except.push("levels")
+    }
+    let inc_levels = !except.contains("levels") && (kinds.is_empty() || kinds.contains("levels"))
+    out.clear()
+    out.push_byte('{')
+    let first = true
+    if !kinds.is_empty() {
+        out.push_str("\"kinds\":[")
+        for i in 0..kinds.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, kinds[i])
+        }
+        out.push_byte(']')
+        first = false
+    }
+    if !except.is_empty() {
+        if !first { out.push_byte(',') }
+        out.push_str("\"except\":[")
+        for i in 0..except.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, except[i])
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    inc_levels
+}
+
+priv fn cmd_watch(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let levels = false
+    let kinds: Vec<str> = []
+    let except: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--levels" {
+            levels = true
+            i += 1
+        } else if a == "--kinds" || a.starts_with("--kinds=") {
+            let kv = if a == "--kinds" {
+                if i + 1 >= args.len() { return usage_err("watch: --kinds requires comma-separated kinds") }
+                i += 2
+                args[i - 1].clone()
+            } else {
+                i += 1
+                a[8..a.len()].clone()
+            }
+            if push_kind_csv("--kinds", kv, mut kinds) is .Err(e) { return usage_err(e) }
+        } else if a == "--except" || a.starts_with("--except=") {
+            let ev = if a == "--except" {
+                if i + 1 >= args.len() { return usage_err("watch: --except requires comma-separated kinds") }
+                i += 2
+                args[i - 1].clone()
+            } else {
+                i += 1
+                a[9..a.len()].clone()
+            }
+            if push_kind_csv("--except", ev, mut except) is .Err(e) { return usage_err(e) }
+        } else {
+            return usage_err("watch: unknown argument \"$a\" (valid: --levels, --kinds A,B, --except A,B, --json)")
+        }
+    }
+    let p = std.bytes.Bytes.new()
+    let inc_levels = build_watch_params(levels, mut kinds, mut except, mut p)
+    // `watch` must be the first request on its connection.
+    conn_close(mut ctx.conn)
+    let r = call_params(mut ctx, "watch", p.view_of(), false)
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    if ctx.g.json {
+        let open = std.bytes.Bytes.with_capacity(r.result.len() + 48)
+        open.push_str("{\"type\":\"watching\",\"live\":")
+        open.push_bytes(r.result.view_of())
+        if inc_levels { open.push_str(",\"levels\":[]") }
+        open.push_byte('}')
+        match emit_json_raw(mut ctx, open.view_of(), false, false) {
+            .Ok(true) => {},
+            .Ok(false) => return EXIT_OK,
+            .Err(m) => return emit_err(mut ctx, m, EXIT_ERR),
+        }
+    } else {
+        let rev: u64 = if parse_doc(r.result.view_of()) is .Ok(d) { j_u64(d.root(), "revision", 0) } else { 0 }
+        match write_line_checked(mut ctx, "Watching isocastd (live setup revision $rev); Ctrl-C to stop.") {
+            .Ok(true) => {},
+            .Ok(false) => return EXIT_OK,
+            .Err(m) => return emit_err(mut ctx, m, EXIT_ERR),
+        }
+    }
+    let line = std.bytes.Bytes.with_capacity(4096)
+    let em = ""
+    loop {
+        let st = conn_read_line(mut ctx.conn, mut line, mut em)
+        if st != 0 {
+            return emit_err(mut ctx, em, EXIT_ERR)
+        }
+        let d = match parse_doc(line.view_of()) {
+            .Ok(x) => x,
+            .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+        }
+        let .Some(ev) = d.root().get("params") else { continue }
+        let wr = if ctx.g.json {
+            emit_json_raw(mut ctx, ev.raw_bytes(), false, false)
+        } else {
+            let ty = j_str(ev, "type")
+            let sc = j_str(ev, "scene")
+            let msg = j_str(ev, "message")
+            let s = if !sc.is_empty() { "$ty: scene=$sc" }
+                else if !msg.is_empty() { "$ty: $msg" }
+                else if ty == "setup_changed" { "setup_changed: revision=${j_u64(ev, "revision", 0)}" }
+                else if ty == "cover_changed" {
+                    let on = if ev.get("cover") is .Some(cv) { j_bool(cv, "on", false) } else { false }
+                    if on { "cover_changed: on" } else { "cover_changed: off" }
+                } else { ty }
+            write_line_checked(mut ctx, s)
+        }
+        match wr {
+            .Ok(true) => {},
+            .Ok(false) => return EXIT_OK,
+            .Err(m) => return emit_err(mut ctx, m, EXIT_ERR),
+        }
+    }
+}
+
+priv fn cmd_call(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    if args.len() == 0 || args.len() > 2 {
+        return usage_err("call: usage `isocast-ctl call <method> [json|-]`")
+    }
+    let method = args[0]
+    if method == "watch" || method == "frames" || method == "shared_frames" {
+        return usage_err("call: \"$method\" is a streaming method; use `isocast-ctl watch` or `isocast frames`")
+    }
+    let is_stream_method = method.starts_with("stream_")
+    let sens = method == "stream_key_set"
+    let compact = std.bytes.Bytes.new()
+    if args.len() == 2 {
+        let raw = if args[1] == "-" {
+            match read_stdin_bounded(MAX_MSG_BYTES) {
+                .Ok(b) => b,
+                .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+            }
+        } else {
+            let b = std.bytes.Bytes.with_capacity(args[1].len())
+            b.push_str(args[1])
+            b
+        }
+        let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+        let doc = std.json.Doc.parse_bytes_with(raw.view_of(), opts) catch {
+            b => {
+                raw.zeroize()
+                return usage_err("call $method: invalid JSON params at byte ${b.offset()}")
+            },
+        }
+        match check_and_learn_json(mut ctx.scrub, doc.root(), is_stream_method, 0) {
+            .Ok(cs) => { if cs { sens = true } },
+            .Err(e) => {
+                raw.zeroize()
+                return usage_err("call $method: $e")
+            },
+        }
+        compact.reserve(raw.len())
+        push_compact_json(doc.root().raw_bytes(), mut compact)
+        if sens { raw.zeroize() }
+    }
+    let r = call_params(mut ctx, method, compact.view_of(), sens)
+    if sens { compact.zeroize() }
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    emit_json(mut ctx, r.result.view_of(), is_stream_method)
+}

@@ -1,0 +1,156 @@
+/// 0o600 size-capped rotating JSONL writer and line-framing engine.
+namespace isocast_log_relay
+
+priv struct SegmentWriter {
+    pub folder: str,
+    pub prefix: str,
+    pub seg: u64,
+    pub seg_bytes: u64,
+    pub max_seg_bytes: u64,
+    pub max_retained: u64,
+    pub fd: i32,
+    pub out: std.bytes.Bytes,
+    pub rec: std.bytes.Bytes,
+}
+
+priv fn open_private_new(path: str) -> Result<i32, std.os.Errno> needs { std.os.Libc } {
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let f = std.os.open(path, flags, PRIVATE_MODE) catch {
+        e => return .Err(e),
+    }
+    .Ok(std.os.into_raw(move f))
+}
+
+priv fn write_all_raw(fd: i32, data: [u8]) -> Result<(), std.os.Errno> needs { std.os.Libc } {
+    let off: u64 = 0
+    let n = data.len()
+    while off < n {
+        let r = try std.os.Libc.write(fd, data[off..n])
+        match r {
+            .Ok(w) => {
+                if w <= 0 { return .Err(std.os.Errno { code: std.os.EIO }) }
+                off += w.to_u64()
+            },
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                return .Err(e)
+            },
+        }
+    }
+    .Ok(())
+}
+
+priv fn writer_open(folder: str, prefix: str, max_seg: u64, max_ret: u64) -> Result<SegmentWriter, std.os.Errno>
+    needs { std.os.Libc }
+{
+    let p = segment_path(folder, prefix, 0)
+    let fd = match open_private_new(p) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(SegmentWriter {
+        folder: folder.clone(),
+        prefix: prefix.clone(),
+        seg: 0,
+        seg_bytes: 0,
+        max_seg_bytes: max_seg,
+        max_retained: max_ret,
+        fd,
+        out: std.bytes.Bytes.with_capacity(4096),
+        rec: std.bytes.Bytes.with_capacity(4096),
+    })
+}
+
+priv fn writer_flush(mut w: SegmentWriter) -> Result<(), std.os.Errno> needs { std.os.Libc } {
+    if w.out.is_empty() { return .Ok(()) }
+    let res = write_all_raw(w.fd, w.out.view_of())
+    w.out.clear()
+    res
+}
+
+priv fn writer_rotate(mut w: SegmentWriter) -> Result<(), std.os.Errno> needs { std.os.Libc } {
+    if writer_flush(mut w) is .Err(e) { return .Err(e) }
+    let next = w.seg + 1
+    let p = segment_path(w.folder, w.prefix, next)
+    let nfd = match open_private_new(p) {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    if w.fd >= 0 {
+        std.os.close_quiet(std.os.from_raw(w.fd))
+    }
+    w.fd = nfd
+    w.seg = next
+    w.seg_bytes = 0
+    if w.max_retained > 0 && next >= w.max_retained {
+        let old_p = segment_path(w.folder, w.prefix, next - w.max_retained)
+        let _ = std.os.Libc.unlink(old_p) catch {
+            std.os.Errno { .. } => 0,
+        }
+    }
+    .Ok(())
+}
+
+/// Commit the formatted record currently in `w.rec`, rotating before the write
+/// if `seg_bytes + rec.len() > max_seg_bytes` (exact `native.rs` parity).
+priv fn writer_commit_rec(mut w: SegmentWriter) -> Result<(), std.os.Errno> needs { std.os.Libc } {
+    let rlen = w.rec.len()
+    if w.seg_bytes > 0 && w.seg_bytes + rlen > w.max_seg_bytes {
+        if writer_rotate(mut w) is .Err(e) { return .Err(e) }
+    }
+    if w.out.len() + rlen > OUT_FLUSH_BYTES {
+        if writer_flush(mut w) is .Err(e) { return .Err(e) }
+    }
+    if rlen >= OUT_FLUSH_BYTES {
+        if write_all_raw(w.fd, w.rec.view_of()) is .Err(e) { return .Err(e) }
+    } else {
+        w.out.push_bytes(w.rec.view_of())
+    }
+    w.seg_bytes += rlen
+    w.rec.clear()
+    .Ok(())
+}
+
+priv fn writer_finish(mut w: SegmentWriter) -> Result<(), std.os.Errno> needs { std.os.Libc } {
+    let fres = writer_flush(mut w)
+    let sres: Result<(), std.os.Errno> = .Ok(())
+    if w.fd >= 0 {
+        let fd = std.os.from_raw(w.fd)
+        w.fd = -1
+        if fres is .Ok(_) {
+            let sr = try std.os.sync(fd)
+            if sr is .Err(e) { sres = .Err(e) }
+        }
+        std.os.close_quiet(move fd)
+    }
+    w.out.zeroize()
+    w.rec.zeroize()
+    if fres is .Err(e) { return .Err(e) }
+    sres
+}
+
+/// Format one JSONL record into `rec` (zero heap allocations in steady state).
+priv fn format_record(
+    cfg: RelayConfig,
+    mut tc: TimeCache,
+    mut red: Redactor,
+    ts: std.time.Timestamp,
+    closed: bool,
+    line: [u8],
+    mut rec: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    rec.clear()
+    rec.push_bytes(cfg.rec_head.view_of())
+    if closed {
+        rec.push_str(MSG_WITHHELD)
+    } else {
+        redact_push_json(mut red, line, mut rec)
+    }
+    rec.push_bytes(cfg.rec_mid.view_of())
+    push_rfc3339_utc(mut tc, ts, mut rec)
+    rec.push_str("\"}\n")
+}
+
+priv fn is_marker(line: [u8], marker: str) -> bool {
+    line.len() == marker.len() && eq_lit(line, 0, marker)
+}

@@ -1,0 +1,390 @@
+/// Lazy, `std.SecureMap`-backed secret scrubber and JSON duplicate-key check.
+///
+/// Touches `std.sys.Random` only when a secret is learned or untrusted JSON
+/// input is validated, keeping `--version` and hot read paths minimal.
+namespace isocast_ctl
+
+priv const REDACTED: str = "[redacted]"
+priv const MAX_SECRETS: u64 = 64
+priv const MIN_SECRET_LEN: u64 = 4
+priv const MAX_SECRET_LEN: u64 = 4096
+
+priv struct Scrubber {
+    pub has_key: bool,
+    pub sip: std.crypto.SipKey,
+    pub seen: std.SecureMap<str, u8>,
+    pub list: Vec<str>,
+    pub pinned: u64,
+    pub evict_at: u64,
+    pub env_seeded: bool,
+}
+
+priv fn scrubber_new() -> Scrubber {
+    let zero: [u8; 16] = [0; 16]
+    let k = std.crypto.SipKey.from_bytes(zero)
+    Scrubber {
+        has_key: false,
+        sip: k,
+        seen: std.SecureMap.with_key<str, u8>(k),
+        list: [],
+        pinned: 0,
+        evict_at: 0,
+        env_seeded: false,
+    }
+}
+
+priv fn scrubber_ensure_key(mut s: Scrubber) needs { std.sys.Random } {
+    if s.has_key { return }
+    if (try std.crypto.SipKey.random()) is .Ok(k) {
+        s.sip = k
+        s.seen = std.SecureMap.with_key<str, u8>(k)
+    }
+    s.has_key = true
+}
+
+priv fn scrubber_seed_env(mut s: Scrubber) needs { std.sys.Env, std.sys.Random } {
+    if s.env_seeded { return }
+    s.env_seeded = true
+    if std.sys.Env.var_non_empty("ISOCAST_STREAM_KEY") is .Some(v) {
+        let t = v.trim()
+        scrubber_learn(mut s, t)
+        std.text.zeroize(mut t)
+        std.text.zeroize(mut v)
+    }
+    if std.sys.Env.var_non_empty("ISOCAST_WEBSOCKET_PASSWORD") is .Some(v) {
+        let t = v.trim()
+        scrubber_learn(mut s, t)
+        std.text.zeroize(mut t)
+        std.text.zeroize(mut v)
+    }
+    s.pinned = s.list.len()
+    s.evict_at = s.pinned
+}
+
+priv fn scrubber_clear(mut s: Scrubber) {
+    for v in mut s.list { std.text.zeroize(mut v) }
+    s.list.clear()
+    s.seen.clear()
+    s.pinned = 0
+    s.evict_at = 0
+}
+
+priv fn scrubber_learn(mut s: Scrubber, val: str) needs { std.sys.Random } {
+    if val.len() < MIN_SECRET_LEN || val.len() > MAX_SECRET_LEN || val == REDACTED { return }
+    scrubber_ensure_key(mut s)
+    if s.seen.contains_str(val) { return }
+    if s.list.len() >= MAX_SECRETS {
+        let slot = if s.evict_at < s.pinned || s.evict_at >= s.list.len() { s.pinned } else { s.evict_at }
+        if slot >= s.list.len() { return }
+        let old = std.mem.replace(mut s.list[slot], val.clone())
+        let _ = s.seen.remove(old)
+        std.text.zeroize(mut old)
+        s.evict_at = slot + 1
+    } else {
+        s.list.push(val.clone())
+    }
+    s.seen.insert(val.clone(), 1)
+}
+
+priv fn is_alnum_b(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit_b(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_b64_b(b: u8) -> bool { is_alnum_b(b) || b == '_' || b == '-' }
+
+priv fn lower_b(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn eq_lit_b(src: [u8], at: u64, lit: str) -> bool {
+    let m = lit.len()
+    if at + m > src.len() { return false }
+    for i in 0..m {
+        if src[at + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn ends_ci(k: str, suf: str) -> bool {
+    let n = k.len()
+    let m = suf.len()
+    if n < m { return false }
+    let s = n - m
+    for i in 0..m {
+        if lower_b(k.byte(s + i)) != suf.byte(i) { return false }
+    }
+    true
+}
+
+priv fn eq_ci(k: str, lit: str) -> bool { k.len() == lit.len() && ends_ci(k, lit) }
+
+/// True for credential JSON keys. `allow_bare_key` is true in `stream` objects
+/// and `stream_key_set` params, false elsewhere so hotkey `"key"` stays visible.
+priv fn is_secret_json_key(k: str, allow_bare_key: bool) -> bool {
+    if k.is_empty() || k.len() > 128 { return false }
+    if allow_bare_key && eq_ci(k, "key") { return true }
+    if eq_ci(k, "stream_key") || eq_ci(k, "streamkey") || eq_ci(k, "stream-key")
+        || eq_ci(k, "password") || eq_ci(k, "passwd") || eq_ci(k, "passphrase")
+        || eq_ci(k, "secret") || eq_ci(k, "token") || eq_ci(k, "authorization")
+        || eq_ci(k, "cookie") || eq_ci(k, "credential") || eq_ci(k, "sdp")
+        || eq_ci(k, "apikey") || eq_ci(k, "api_key") || eq_ci(k, "accesstoken")
+        || eq_ci(k, "refreshtoken") || eq_ci(k, "clientsecret") || eq_ci(k, "private_key")
+    {
+        return true
+    }
+    ends_ci(k, "_stream_key") || ends_ci(k, "_api_key") || ends_ci(k, "_private_key")
+        || ends_ci(k, "_token") || ends_ci(k, "_password") || ends_ci(k, "_passwd")
+        || ends_ci(k, "_passphrase") || ends_ci(k, "_secret") || ends_ci(k, "_credential")
+        || ends_ci(k, "-token") || ends_ci(k, "-password") || ends_ci(k, "-secret")
+        || ends_ci(k, "-key") && !eq_ci(k, "hot-key")
+}
+
+/// Reject duplicate object keys (using `std.SecureMap`) and learn any string
+/// values under sensitive keys. Returns `.Ok(had_sensitive)` or `.Err(msg)`.
+priv fn check_and_learn_json(
+    mut s: Scrubber,
+    node: std.json.DocNode,
+    in_stream: bool,
+    depth: u64,
+) -> Result<bool, str> needs { std.sys.Random } {
+    if depth > 64 { return .Err("JSON nesting exceeds depth 64") }
+    let sens = false
+    if node.is_object() {
+        scrubber_ensure_key(mut s)
+        let keys = std.SecureMap.with_key<str, u8>(s.sip)
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            let ks = f.key_str()
+            if keys.contains_str(ks) {
+                return .Err("duplicate JSON key \"$ks\"")
+            }
+            keys.insert(ks.clone(), 1)
+            if is_secret_json_key(ks, in_stream) {
+                sens = true
+                if f.value.as_str() is .Some(sv) {
+                    scrubber_learn(mut s, sv)
+                    std.text.zeroize(mut sv)
+                }
+            } else if f.value.is_object() || f.value.is_array() {
+                let child_stream = in_stream || eq_ci(ks, "stream") || eq_ci(ks, "destinations")
+                match check_and_learn_json(mut s, f.value, child_stream, depth + 1) {
+                    .Ok(cs) => { if cs { sens = true } },
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+    } else if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if el.is_object() || el.is_array() {
+                match check_and_learn_json(mut s, el, in_stream, depth + 1) {
+                    .Ok(cs) => { if cs { sens = true } },
+                    .Err(e) => return .Err(e),
+                }
+            }
+        }
+    }
+    .Ok(sens)
+}
+
+priv fn find_lit_b(src: [u8], from: u64, lit: str) -> u64 {
+    let n = src.len()
+    let m = lit.len()
+    if m == 0 || from + m > n { return n }
+    let b0 = lit.byte(0)
+    let lim = n - m + 1
+    let i = from
+    while i < lim {
+        let p = std.bytes.find_byte(src, i, lim, b0)
+        if p >= lim { return n }
+        if eq_lit_b(src, p, lit) { return p }
+        i = p + 1
+    }
+    n
+}
+
+priv fn match_live_key(src: [u8], at: u64) -> u64 {
+    let n = src.len()
+    if at + 20 > n || !eq_lit_b(src, at, "live_") { return 0 }
+    if at > 0 && (is_alnum_b(src[at - 1]) || src[at - 1] == '_') { return 0 }
+    let p = at + 5
+    while p < n && is_digit_b(src[p]) { p += 1 }
+    if p - (at + 5) < 4 || p >= n || src[p] != '_' { return 0 }
+    let ks = p + 1
+    let e = ks
+    while e < n && is_b64_b(src[e]) { e += 1 }
+    if e - ks >= 10 { e } else { 0 }
+}
+
+/// Scrub `rtmp(s)://` userinfo, query/fragment, and `/(live|x|app)/<16+>` key
+/// segments while keeping plain ingest server URLs like `rtmps://host/app`.
+priv fn scrub_rtmp_and_live(raw: str) -> str {
+    let has_live = raw.contains("live_")
+    let has_rtmp = raw.contains("://")
+    if !has_live && !has_rtmp { return raw.clone() }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_str(raw)
+    let src = b.view_of()
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if has_rtmp && (src[i] == 'r' || src[i] == 'R')
+            && (i == 0 || !is_alnum_b(src[i - 1]))
+        {
+            let slen: u64 = if i + 8 <= n && std.bytes.eq_ignore_ascii_case(src, i, i + 8, "rtmps://") {
+                8
+            } else if i + 7 <= n && std.bytes.eq_ignore_ascii_case(src, i, i + 7, "rtmp://") {
+                7
+            } else {
+                0
+            }
+            if slen > 0 {
+                let rs = i + slen
+                let end = rs
+                while end < n && src[end] > ' ' && src[end] != '"' && src[end] != '\''
+                    && src[end] != '<' && src[end] != '>' && src[end] != '\\'
+                {
+                    end += 1
+                }
+                let q = rs
+                while q < end && src[q] != '?' && src[q] != '#' { q += 1 }
+                let slash = rs
+                while slash < q && src[slash] != '/' { slash += 1 }
+                let auth = rs
+                let k = rs
+                while k < slash {
+                    if src[k] == '@' { auth = k + 1 }
+                    k += 1
+                }
+                out.push_bytes(src[i..rs])
+                out.push_bytes(src[auth..slash])
+                if slash < q {
+                    let s2 = slash + 1
+                    while s2 < q && src[s2] != '/' { s2 += 1 }
+                    if s2 + 1 < q {
+                        // Keep `/app/` and redact the stream-key tail.
+                        out.push_bytes(src[slash..s2 + 1])
+                        out.push_str(REDACTED)
+                    } else {
+                        out.push_bytes(src[slash..q])
+                    }
+                }
+                i = end
+                continue
+            }
+        }
+        if has_live && src[i] == 'l' {
+            let le = match_live_key(src, i)
+            if le > i {
+                out.push_str(REDACTED)
+                i = le
+                continue
+            }
+        }
+        out.push_byte(src[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Replace learned secrets (longest-first), `live_` stream keys, and RTMP key
+/// tails in a plain text or error string.
+priv fn scrub_text(s: Scrubber, raw: str) -> str {
+    let cur = raw.clone()
+    if !s.list.is_empty() {
+        let order: Vec<u64> = []
+        for i in 0..s.list.len() { order.push(i) }
+        order.sort_by { a, b =>
+            if s.list[a].len() > s.list[b].len() { .Less }
+            else if s.list[a].len() < s.list[b].len() { .Greater }
+            else { .Equal }
+        }
+        for idx in order {
+            let sec = s.list[idx]
+            if sec.len() >= MIN_SECRET_LEN && cur.contains(sec) {
+                cur = cur.replace(sec, REDACTED)
+            }
+        }
+    }
+    scrub_rtmp_and_live(cur)
+}
+
+/// Fast check: could `raw` JSON contain a secret key, learned secret, `live_`,
+/// or `rtmp(s)://` URL? Avoids re-serializing clean `status`/`get` replies.
+priv fn json_may_hold_secret(s: Scrubber, raw: [u8]) -> bool {
+    let n = raw.len()
+    for sec in s.list {
+        if find_lit_b(raw, 0, sec) < n { return true }
+    }
+    if find_lit_b(raw, 0, "live_") < n { return true }
+    if find_lit_b(raw, 0, "rtmp") < n || find_lit_b(raw, 0, "RTMP") < n { return true }
+    if find_lit_b(raw, 0, "stream_key") < n || find_lit_b(raw, 0, "streamkey") < n { return true }
+    if find_lit_b(raw, 0, "\"key\"") < n { return true }
+    if find_lit_b(raw, 0, "password") < n || find_lit_b(raw, 0, "passwd") < n { return true }
+    if find_lit_b(raw, 0, "passphrase") < n || find_lit_b(raw, 0, "secret") < n { return true }
+    if find_lit_b(raw, 0, "token") < n || find_lit_b(raw, 0, "credential") < n { return true }
+    if find_lit_b(raw, 0, "authorization") < n || find_lit_b(raw, 0, "cookie") < n { return true }
+    if find_lit_b(raw, 0, "\"sdp\"") < n || find_lit_b(raw, 0, "api_key") < n { return true }
+    if find_lit_b(raw, 0, "apikey") < n || find_lit_b(raw, 0, "private_key") < n { return true }
+    if find_lit_b(raw, 0, "stream-key") < n || find_lit_b(raw, 0, "Key\"") < n { return true }
+    if find_lit_b(raw, 0, "KEY\"") < n || find_lit_b(raw, 0, "Token\"") < n { return true }
+    if find_lit_b(raw, 0, "Secret\"") < n || find_lit_b(raw, 0, "Password\"") < n { return true }
+    false
+}
+
+priv fn write_scrubbed_node(s: Scrubber, node: std.json.DocNode, in_stream: bool, mut out: std.bytes.Bytes) {
+    if node.is_object() {
+        out.push_byte('{')
+        let first = true
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            if !first { out.push_byte(',') }
+            first = false
+            let ks = f.key_str()
+            std.json.push_str(mut out, ks)
+            out.push_byte(':')
+            if is_secret_json_key(ks, in_stream) && !f.value.is_null() {
+                out.push_str("\"[redacted]\"")
+            } else {
+                let cs = in_stream || eq_ci(ks, "stream") || eq_ci(ks, "destinations")
+                write_scrubbed_node(s, f.value, cs, mut out)
+            }
+        }
+        out.push_byte('}')
+    } else if node.is_array() {
+        out.push_byte('[')
+        let first = true
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if !first { out.push_byte(',') }
+            first = false
+            write_scrubbed_node(s, el, in_stream, mut out)
+        }
+        out.push_byte(']')
+    } else if node.is_str() {
+        let sv = node.as_str() ?? ""
+        let clean = scrub_text(s, sv)
+        std.json.push_str(mut out, clean)
+    } else {
+        out.push_bytes(node.raw_bytes())
+    }
+}
+
+/// If `raw` may contain a secret, writes scrubbed JSON to `out` and returns
+/// true; otherwise returns false so the caller writes `raw` with zero copy.
+priv fn scrub_json_into(s: Scrubber, raw: [u8], in_stream: bool, mut out: std.bytes.Bytes) -> bool {
+    if !json_may_hold_secret(s, raw) { return false }
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(raw, opts) catch {
+        std.json.Bad { .. } => {
+            out.clear()
+            out.push_str("\"[redacted: unreadable response]\"")
+            return true
+        },
+    }
+    out.clear()
+    out.reserve(raw.len())
+    write_scrubbed_node(s, doc.root(), in_stream, mut out)
+    true
+}

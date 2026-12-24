@@ -1,0 +1,353 @@
+/// Zero-allocation, strictly linear-time byte scanners for URLs, sensitive
+/// keys, PEM private-key headers, and standalone credential tokens (D07-07).
+namespace isocast_log_relay
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_word_id(b: u8) -> bool { is_alnum(b) || b == '_' }
+
+priv fn is_key_byte(b: u8) -> bool {
+    is_alnum(b) || b == '_' || b == '-' || b == '.'
+}
+
+priv fn is_b64url(b: u8) -> bool {
+    is_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn is_hws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    is_hws(b) || b == '\n'
+}
+
+priv fn to_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn eq_lit(src: [u8], at: u64, lit: str) -> bool {
+    let m = lit.len()
+    if at + m > src.len() { return false }
+    for i in 0..m {
+        if src[at + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn eq_lit_ci(src: [u8], at: u64, lit: str) -> bool {
+    let m = lit.len()
+    if at + m > src.len() { return false }
+    std.bytes.eq_ignore_ascii_case(src, at, at + m, lit)
+}
+
+priv fn find_lit(src: [u8], from: u64, lit: str) -> u64 {
+    let n = src.len()
+    let m = lit.len()
+    if m == 0 { return from }
+    if from + m > n { return n }
+    let b0 = lit.byte(0)
+    let limit = n - m + 1
+    let i = from
+    while i < limit {
+        let p = std.bytes.find_byte(src, i, limit, b0)
+        if p >= limit { return n }
+        if eq_lit(src, p, lit) { return p }
+        i = p + 1
+    }
+    n
+}
+
+priv fn is_delim_or_camel(src: [u8], ws: u64, we: u64, suf: str) -> bool {
+    let m = suf.len()
+    let len = we - ws
+    if len < m { return false }
+    let start = we - m
+    if !std.bytes.eq_ignore_ascii_case(src, start, we, suf) { return false }
+    if start == ws { return true }
+    let prev = src[start - 1]
+    if prev == '_' || prev == '-' || prev == '.' { return true }
+    // CamelCase suffix (e.g. crashReporterKey, authToken, streamId).
+    is_upper(src[start]) && (is_lower(prev) || is_digit(prev))
+}
+
+/// Zero-alloc sensitive key check covering redact.rs + scan.rs + D07-07 #3.
+priv fn is_sensitive_span(src: [u8], ws: u64, we: u64) -> bool {
+    let len = we - ws
+    if len < 3 || len > 128 { return false }
+    let last = to_lower(src[we - 1])
+    if last == 'y' {
+        return is_delim_or_camel(src, ws, we, "key")
+            || is_delim_or_camel(src, ws, we, "apikey")
+            || is_delim_or_camel(src, ws, we, "streamkey")
+            || is_delim_or_camel(src, ws, we, "crashreporterkey")
+    }
+    if last == 'n' {
+        return is_delim_or_camel(src, ws, we, "token")
+            || is_delim_or_camel(src, ws, we, "authorization")
+            || is_delim_or_camel(src, ws, we, "accesstoken")
+            || is_delim_or_camel(src, ws, we, "refreshtoken")
+    }
+    if last == 'd' {
+        return is_delim_or_camel(src, ws, we, "password")
+            || is_delim_or_camel(src, ws, we, "passwd")
+            || is_delim_or_camel(src, ws, we, "streamid")
+            || is_delim_or_camel(src, ws, we, "ice-pwd")
+            || is_delim_or_camel(src, ws, we, "ice_pwd")
+            || is_delim_or_camel(src, ws, we, "icepwd")
+    }
+    if last == 't' {
+        return is_delim_or_camel(src, ws, we, "secret")
+            || is_delim_or_camel(src, ws, we, "clientsecret")
+    }
+    if last == 'e' {
+        return is_delim_or_camel(src, ws, we, "cookie")
+            || is_delim_or_camel(src, ws, we, "passphrase")
+    }
+    if last == 'l' {
+        return is_delim_or_camel(src, ws, we, "credential")
+    }
+    if last == 's' {
+        return is_delim_or_camel(src, ws, we, "credentials")
+    }
+    if last == 'p' {
+        return is_delim_or_camel(src, ws, we, "sdp")
+    }
+    false
+}
+
+/// Bounded match for `BEGIN (?:[A-Z0-9]{1,16} ){0,4}PRIVATE KEY` (or `END `).
+/// Returns end offset (including optional trailing `-----`), or `0` if none.
+priv fn match_pem_marker(src: [u8], at: u64, is_end: bool) -> u64 {
+    let n = src.len()
+    let p = at
+    if is_end {
+        if !eq_lit(src, p, "END ") { return 0 }
+        p += 4
+    } else {
+        if !eq_lit(src, p, "BEGIN ") { return 0 }
+        p += 6
+    }
+    let words: u64 = 0
+    while words <= 4 {
+        if eq_lit(src, p, "PRIVATE KEY") {
+            let e = p + 11
+            if e < n && is_alnum(src[e]) { return 0 }
+            let d: u64 = 0
+            while e + d < n && d < 5 && src[e + d] == '-' { d += 1 }
+            return if d == 5 { e + 5 } else { e }
+        }
+        if words == 4 { return 0 }
+        let ws = p
+        while p < n && (p - ws) < 16 && (is_upper(src[p]) || is_digit(src[p])) {
+            p += 1
+        }
+        if p == ws || p >= n || src[p] != ' ' { return 0 }
+        p += 1
+        words += 1
+    }
+    0
+}
+
+priv fn is_pem_body_line(src: [u8]) -> bool {
+    let n = src.len()
+    if n == 0 { return true }
+    if eq_lit(src, 0, "Proc-Type:") || eq_lit(src, 0, "DEK-Info:") { return true }
+    if n > 128 { return false }
+    for i in 0..n {
+        let b = src[i]
+        if !(is_alnum(b) || b == '+' || b == '/' || b == '=') { return false }
+    }
+    true
+}
+
+/// Match a standalone fixed-format secret token at `src[at..]` (caller checks
+/// `at == 0 || !is_alnum(src[at - 1])`). Returns end offset or `0`.
+priv fn match_fixed_token(src: [u8], at: u64) -> u64 {
+    let n = src.len()
+    let rem = n - at
+    if rem < 15 { return 0 }
+    let b = src[at]
+    // AWS access key IDs: AKIA / ASIA + 16 [0-9A-Z]
+    if b == 'A' && rem >= 20 {
+        if eq_lit(src, at, "AKIA") || eq_lit(src, at, "ASIA") {
+            let ok = for k in 4..20 {
+                let c = src[at + k]
+                if !(is_upper(c) || is_digit(c)) { break false }
+            } else { true }
+            if ok { return at + 20 }
+        }
+        return 0
+    }
+    // Twitch-style stream key: live_<4+ digits>_<10+ [A-Za-z0-9_-]>
+    if b == 'l' && rem >= 20 && eq_lit(src, at, "live_") {
+        if at > 0 && src[at - 1] == '_' { return 0 }
+        let p = at + 5
+        while p < n && is_digit(src[p]) { p += 1 }
+        if p - (at + 5) < 4 || p >= n || src[p] != '_' { return 0 }
+        let ks = p + 1
+        let e = ks
+        while e < n && is_b64url(src[e]) { e += 1 }
+        if e - ks >= 10 { return e }
+        return 0
+    }
+    // GitHub tokens: gh[pousr]_[A-Za-z0-9]{30,} and github_pat_[A-Za-z0-9_]{30,}
+    if b == 'g' && rem >= 34 && src[at + 1] == 'h' {
+        let c = src[at + 2]
+        if (c == 'p' || c == 'o' || c == 'u' || c == 's' || c == 'r') && src[at + 3] == '_' {
+            let e = at + 4
+            while e < n && is_alnum(src[e]) { e += 1 }
+            if e - (at + 4) >= 30 { return e }
+        }
+        return 0
+    }
+    if b == 'g' && rem >= 41 && eq_lit(src, at, "github_pat_") {
+        let e = at + 11
+        while e < n && is_word_id(src[e]) { e += 1 }
+        if e - (at + 11) >= 30 { return e }
+        return 0
+    }
+    // API keys: sk-[A-Za-z0-9_-]{30,}
+    if b == 's' && rem >= 33 && eq_lit(src, at, "sk-") {
+        let e = at + 3
+        while e < n && is_b64url(src[e]) { e += 1 }
+        if e - (at + 3) >= 30 { return e }
+        return 0
+    }
+    // Slack tokens: xox[bpars]-[A-Za-z0-9-]{10,}
+    if b == 'x' && rem >= 15 && eq_lit(src, at, "xox") {
+        let c = src[at + 3]
+        if (c == 'b' || c == 'p' || c == 'a' || c == 'r' || c == 's') && src[at + 4] == '-' {
+            let e = at + 5
+            while e < n && (is_alnum(src[e]) || src[e] == '-') { e += 1 }
+            if e - (at + 5) >= 10 { return e }
+        }
+        return 0
+    }
+    // JWT: eyJ[b64url]{10,}.[b64url]{10,}.[b64url]{10,}
+    if b == 'e' && rem >= 35 && eq_lit(src, at, "eyJ") {
+        let p = at + 3
+        while p < n && is_b64url(src[p]) { p += 1 }
+        if p - (at + 3) < 10 || p >= n || src[p] != '.' { return 0 }
+        let s2 = p + 1
+        p = s2
+        while p < n && is_b64url(src[p]) { p += 1 }
+        if p - s2 < 10 || p >= n || src[p] != '.' { return 0 }
+        let s3 = p + 1
+        p = s3
+        while p < n && is_b64url(src[p]) { p += 1 }
+        if p - s3 >= 10 { return p }
+        return 0
+    }
+    0
+}
+
+priv fn is_scheme_tail(b: u8) -> bool {
+    is_alnum(b) || b == '+' || b == '.' || b == '-'
+}
+
+priv fn is_url_stop(b: u8) -> bool {
+    b <= ' ' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '\\'
+}
+
+priv fn is_private_scheme(src: [u8], ss: u64, se: u64) -> bool {
+    let len = se - ss
+    if len == 3 {
+        return std.bytes.eq_ignore_ascii_case(src, ss, se, "wss")
+            || std.bytes.eq_ignore_ascii_case(src, ss, se, "srt")
+    }
+    if len == 2 {
+        return std.bytes.eq_ignore_ascii_case(src, ss, se, "ws")
+    }
+    if len == 4 {
+        return std.bytes.eq_ignore_ascii_case(src, ss, se, "http")
+            || std.bytes.eq_ignore_ascii_case(src, ss, se, "rtmp")
+            || std.bytes.eq_ignore_ascii_case(src, ss, se, "rtsp")
+    }
+    if len == 5 {
+        return std.bytes.eq_ignore_ascii_case(src, ss, se, "https")
+            || std.bytes.eq_ignore_ascii_case(src, ss, se, "rtmps")
+            || std.bytes.eq_ignore_ascii_case(src, ss, se, "rtsps")
+    }
+    false
+}
+
+/// Strip userinfo/query/fragment on every scheme and paths on
+/// http(s)/rtmp(s)/ws(s)/rtsp(s)/srt (keeps git+https://host/repo).
+priv fn scrub_urls_into(src: [u8], mut dst: std.bytes.Bytes) -> bool {
+    let n = src.len()
+    if n < 5 { return false }
+    let changed = false
+    let copied: u64 = 0
+    let floor: u64 = 0
+    let i: u64 = 0
+    while i + 3 < n {
+        let p = std.bytes.find_byte(src, i, n - 3, ':')
+        if p >= n - 3 { break }
+        if src[p + 1] != '/' || src[p + 2] != '/' {
+            i = p + 1
+            continue
+        }
+        let ss = p
+        while ss > floor && is_scheme_tail(src[ss - 1]) { ss -= 1 }
+        while ss < p && !is_alpha(src[ss]) { ss += 1 }
+        let rs = p + 3
+        if ss >= p || rs >= n || is_url_stop(src[rs]) {
+            floor = rs
+            i = rs
+            continue
+        }
+        let end = rs
+        while end < n && !is_url_stop(src[end]) { end += 1 }
+        let q = rs
+        while q < end && src[q] != '?' && src[q] != '#' { q += 1 }
+        let slash = rs
+        while slash < q && src[slash] != '/' { slash += 1 }
+        let auth = rs
+        let k = rs
+        while k < slash {
+            if src[k] == '@' { auth = k + 1 }
+            k += 1
+        }
+        let priv_path = slash + 1 < q && is_private_scheme(src, ss, p)
+        let already_red = priv_path && (q - (slash + 1)) == 10 && eq_lit(src, slash + 1, REDACTED)
+        let needs_edit = auth > rs || q < end || (priv_path && !already_red)
+        if needs_edit {
+            if !changed {
+                dst.clear()
+                changed = true
+            }
+            dst.push_bytes(src[copied..rs])
+            dst.push_bytes(src[auth..slash])
+            if slash < q {
+                dst.push_byte('/')
+                if slash + 1 < q {
+                    if priv_path {
+                        dst.push_str(REDACTED)
+                    } else {
+                        dst.push_bytes(src[slash + 1..q])
+                    }
+                }
+            }
+            copied = end
+        }
+        floor = end
+        i = end
+    }
+    if changed && copied < n {
+        dst.push_bytes(src[copied..n])
+    }
+    changed
+}

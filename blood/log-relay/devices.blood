@@ -1,0 +1,227 @@
+/// Zero-alloc UTF-8 lossy decoding, Unicode edge trim, HOME replacement, and
+/// HMAC-SHA256 pseudonymization for USB serial and Bluetooth identifiers.
+namespace isocast_log_relay
+
+priv fn is_unicode_ws(cp: u32) -> bool {
+    cp == 0x20 || (cp >= 0x09 && cp <= 0x0d) || cp == 0x85 || cp == 0xa0
+        || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a)
+        || cp == 0x2028 || cp == 0x2029 || cp == 0x202f
+        || cp == 0x205f || cp == 0x3000
+}
+
+priv fn push_fffd(mut dst: std.bytes.Bytes) {
+    dst.push_byte(0xef)
+    dst.push_byte(0xbf)
+    dst.push_byte(0xbd)
+}
+
+priv fn is_cont(b: u8) -> bool { (b & 0xc0) == 0x80 }
+
+/// Decode one valid UTF-8 sequence starting at `src[i]`; returns byte length
+/// (1..=4) or 0 if invalid.
+priv fn valid_utf8_len(src: [u8], i: u64) -> u64 {
+    let n = src.len()
+    let b0 = src[i]
+    if b0 < 0x80 { return 1 }
+    if b0 >= 0xc2 && b0 <= 0xdf {
+        if i + 1 < n && is_cont(src[i + 1]) { return 2 }
+        return 0
+    }
+    if b0 >= 0xe0 && b0 <= 0xef {
+        if i + 2 >= n || !is_cont(src[i + 1]) || !is_cont(src[i + 2]) { return 0 }
+        let b1 = src[i + 1]
+        if b0 == 0xe0 && b1 < 0xa0 { return 0 }
+        if b0 == 0xed && b1 >= 0xa0 { return 0 }
+        return 3
+    }
+    if b0 >= 0xf0 && b0 <= 0xf4 {
+        if i + 3 >= n || !is_cont(src[i + 1]) || !is_cont(src[i + 2]) || !is_cont(src[i + 3]) {
+            return 0
+        }
+        let b1 = src[i + 1]
+        if b0 == 0xf0 && b1 < 0x90 { return 0 }
+        if b0 == 0xf4 && b1 >= 0x90 { return 0 }
+        return 4
+    }
+    0
+}
+
+priv fn decode_valid_cp(src: [u8], i: u64, len: u64) -> u32 {
+    if len == 1 { return src[i].to_u32() }
+    if len == 2 {
+        return ((src[i] & 0x1f).to_u32() << 6) | (src[i + 1] & 0x3f).to_u32()
+    }
+    if len == 3 {
+        return ((src[i] & 0x0f).to_u32() << 12)
+            | ((src[i + 1] & 0x3f).to_u32() << 6)
+            | (src[i + 2] & 0x3f).to_u32()
+    }
+    ((src[i] & 0x07).to_u32() << 18)
+        | ((src[i + 1] & 0x3f).to_u32() << 12)
+        | ((src[i + 2] & 0x3f).to_u32() << 6)
+        | (src[i + 3] & 0x3f).to_u32()
+}
+
+/// Lossy UTF-8 copy into `dst` (matching Rust `from_utf8_lossy` maximal-subpart
+/// replacement), then trim leading/trailing Unicode whitespace.
+priv fn utf8_lossy_trim_into(src: [u8], mut dst: std.bytes.Bytes) {
+    dst.clear()
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let asc = std.bytes.find_non_ascii(src, i, n)
+        if asc > i {
+            dst.push_bytes(src[i..asc])
+            i = asc
+            if i >= n { break }
+        }
+        let l = valid_utf8_len(src, i)
+        if l > 0 {
+            dst.push_bytes(src[i..i + l])
+            i += l
+        } else {
+            push_fffd(mut dst)
+            // Skip maximal valid prefix of a truncated/broken 3- or 4-byte seq.
+            let b0 = src[i]
+            let step: u64 = 1
+            if b0 >= 0xe0 && b0 <= 0xef && i + 1 < n && is_cont(src[i + 1]) {
+                let b1 = src[i + 1]
+                if !((b0 == 0xe0 && b1 < 0xa0) || (b0 == 0xed && b1 >= 0xa0)) { step = 2 }
+            } else if b0 >= 0xf0 && b0 <= 0xf4 && i + 1 < n && is_cont(src[i + 1]) {
+                let b1 = src[i + 1]
+                if !((b0 == 0xf0 && b1 < 0x90) || (b0 == 0xf4 && b1 >= 0x90)) {
+                    step = if i + 2 < n && is_cont(src[i + 2]) { 3 } else { 2 }
+                }
+            }
+            i += step
+        }
+    }
+    let v = dst.view_of()
+    let m = v.len()
+    let s: u64 = 0
+    while s < m {
+        let l = valid_utf8_len(v, s)
+        if l == 0 || !is_unicode_ws(decode_valid_cp(v, s, l)) { break }
+        s += l
+    }
+    let e = m
+    while e > s {
+        let p = e - 1
+        while p > s && is_cont(v[p]) { p -= 1 }
+        let l = e - p
+        if !is_unicode_ws(decode_valid_cp(v, p, l)) { break }
+        e = p
+    }
+    if e < m { dst.truncate(e) }
+    if s > 0 { dst.consume(s) }
+}
+
+priv fn push_fingerprint(mut r: Redactor, data: [u8], mut dst: std.bytes.Bytes)
+    needs { std.sys.Random }
+{
+    if !r.has_salt && !r.salt_failed {
+        let got = try std.sys.Random.bytes(32)
+        match got {
+            .Ok(bs) => {
+                if bs.len() == 32 {
+                    r.salt.clear()
+                    r.salt.push_bytes(bs.view_of())
+                    r.has_salt = true
+                } else {
+                    r.salt_failed = true
+                }
+            },
+            .Err(_) => { r.salt_failed = true },
+        }
+    }
+    if !r.has_salt {
+        dst.push_str("[private]")
+        return
+    }
+    let tag = std.crypto.hmac_sha256(r.salt.view_of(), data)
+    dst.push_str("[hmac:")
+    for i in 0..32 {
+        let b = tag[i].to_u64()
+        dst.push_byte(std.enc.hex_digit_in(b >> 4, .Lower))
+        dst.push_byte(std.enc.hex_digit_in(b & 15, .Lower))
+    }
+    dst.push_byte(']')
+}
+
+priv fn is_dev_stop(b: u8) -> bool {
+    b <= ' ' || b == '"' || b == '\'' || b == ',' || b == ';'
+        || b == ')' || b == ']' || b == '}' || b == '<' || b == '>'
+}
+
+/// Match an inline USB serial-bearing device ID at `src[at..]` (D07-07 #5).
+/// Returns end offset or 0.
+priv fn match_usb_id(src: [u8], at: u64) -> u64 {
+    let n = src.len()
+    let b = src[at]
+    if b == 'A' && eq_lit(src, at, "AppleUSBAudioEngine:") {
+        let e = at + 20
+        while e < n {
+            let c = src[e]
+            if c == '"' || c == '\'' || c == ';' || c == ')' || c == ']'
+                || c == '}' || c == '<' || c == '>' || c == '\t' || c == '\r' || c == '\n'
+            {
+                break
+            }
+            if c == ',' && (e + 1 >= n || !is_digit(src[e + 1])) { break }
+            e += 1
+        }
+        while e > at + 20 && src[e - 1] == ' ' { e -= 1 }
+        return e
+    }
+    let plen: u64 = 0
+    if b == '/' && eq_lit(src, at, "/dev/v4l/by-id/") {
+        plen = 15
+    } else if b == '\\' && eq_lit_ci(src, at, "\\\\?\\usb#") {
+        plen = 8
+    } else if b == 'a' && eq_lit(src, at, "alsa_input.usb-") {
+        plen = 15
+    } else if b == 'a' && eq_lit(src, at, "alsa_output.usb-") {
+        plen = 16
+    }
+    if plen == 0 { return 0 }
+    let e = at + plen
+    while e < n && !is_dev_stop(src[e]) { e += 1 }
+    e
+}
+
+priv fn is_mac_at(src: [u8], at: u64) -> bool {
+    if at + 17 > src.len() { return false }
+    let sep = src[at + 2]
+    if sep != ':' && sep != '-' && sep != '_' { return false }
+    if !is_hex(src[at]) || !is_hex(src[at + 1]) { return false }
+    let g: u64 = 1
+    while g < 6 {
+        let p = at + g * 3
+        if src[p - 1] != sep || !is_hex(src[p]) || !is_hex(src[p + 1]) { return false }
+        g += 1
+    }
+    true
+}
+
+priv fn scrub_home_into(src: [u8], home: str, mut dst: std.bytes.Bytes) -> bool {
+    let hlen = home.len()
+    if hlen == 0 || src.len() < hlen { return false }
+    let n = src.len()
+    let changed = false
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let p = find_lit(src, i, home)
+        if p >= n { break }
+        if !changed {
+            dst.clear()
+            changed = true
+        }
+        if p > copied { dst.push_bytes(src[copied..p]) }
+        dst.push_byte('~')
+        copied = p + hlen
+        i = copied
+    }
+    if changed && copied < n { dst.push_bytes(src[copied..n]) }
+    changed
+}

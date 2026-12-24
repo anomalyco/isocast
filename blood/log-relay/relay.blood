@@ -1,0 +1,282 @@
+/// Relay config, zero-alloc RFC 3339 timestamp cache, bounded seed-datagram
+/// reassembly, JSONL record formatting, and 0o600 size-capped segment writer.
+namespace isocast_log_relay
+
+priv const RELAY_VERSION: str = "0.0.16"
+priv const SEGMENT_BYTES: u64 = 4 * 1024 * 1024
+priv const MAX_RETAINED_SEGMENTS: u64 = 10
+priv const MAX_LINE_BYTES: u64 = 16384
+priv const MAX_SEED_BYTES: u64 = 65536
+priv const SEED_PKT_CAP: u64 = 2048
+priv const OUT_FLUSH_BYTES: u64 = 65536
+priv const PRIVATE_MODE: u32 = 384 // 0o600
+priv const MARKER_PENDING: str = "\x1eisocast-seed-pending\n"
+priv const MARKER_READY: str = "\x1eisocast-seed-ready\n"
+priv const MSG_WITHHELD: str = "\"[native text withheld: credential seed delivery pending]\""
+priv const MSG_OVERLONG: str = "[native line omitted: exceeds 16 KiB]"
+
+priv struct RelayConfig {
+    pub folder: str,
+    pub prefix: str,
+    pub boot_pending: bool,
+    pub pending_marker: str,
+    pub ready_marker: str,
+    pub rec_head: std.bytes.Bytes,
+    pub rec_mid: std.bytes.Bytes,
+}
+
+/// Exact match for `native.rs::marker_pair` (PR #405).
+priv fn marker_pair(nonce: str) -> (str, str) {
+    if nonce.is_empty() {
+        (MARKER_PENDING.clone(), MARKER_READY.clone())
+    } else {
+        ("\x1eisocast-seed-pending:$nonce\n", "\x1eisocast-seed-ready:$nonce\n")
+    }
+}
+
+priv fn push_pad4(mut s: str, v: u64) {
+    if v < 1000 { s.push("0") }
+    if v < 100 { s.push("0") }
+    if v < 10 { s.push("0") }
+    std.text.push_u64(mut s, v)
+}
+
+priv fn segment_path(folder: str, prefix: str, seg: u64) -> str {
+    let name = std.text.with_capacity(prefix.len() + 16)
+    name.push(prefix)
+    name.push("-")
+    push_pad4(mut name, seg)
+    name.push(".jsonl")
+    std.path.join(folder, name)
+}
+
+priv fn has_bad_launch(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return true }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '\\' || b == 0 { return true }
+    }
+    false
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn parse_relay_config(raw: str, relay_pid: u32) -> Result<RelayConfig, str> {
+    let opts = std.json.ParseOptions { max_depth: 16, surrogates: .Reject }
+    let doc = std.json.Doc.parse_with(raw, opts) catch {
+        std.json.Bad { .. } => return .Err("ISOCAST_NATIVE_RELAY: invalid JSON"),
+    }
+    let root = doc.root()
+    if !root.is_object() { return .Err("ISOCAST_NATIVE_RELAY: expected JSON object") }
+    let folder = match root.get("folder") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if folder.is_empty() || has_nul(folder) {
+        return .Err("ISOCAST_NATIVE_RELAY.folder: missing or invalid string")
+    }
+    let launch = match root.get("launch") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if has_bad_launch(launch) {
+        return .Err("ISOCAST_NATIVE_RELAY.launch: missing or invalid name")
+    }
+    let gen: u64 = if root.get("generation") is .Some(gv) { gv.as_u64() ?? 0 } else { 0 }
+    let boot_pending = if root.get("boot_pending") is .Some(bv) { bv.as_bool() ?? false } else { false }
+    let marker_nonce = if root.get("marker") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+    let (pending_marker, ready_marker) = marker_pair(marker_nonce)
+    let prefix = std.text.with_capacity(launch.len() + 16)
+    prefix.push(launch)
+    prefix.push("-native-")
+    push_pad4(mut prefix, gen)
+
+    // Pre-bake constant JSONL slices matching native.rs fields (sorted keys).
+    let head = std.bytes.Bytes.with_capacity(launch.len() + 128)
+    head.push_str("{\"component\":\"native\",\"fields\":{\"relay_pid\":")
+    head.push_u64(relay_pid.to_u64())
+    head.push_str("},\"launch\":")
+    std.json.push_str(mut head, launch)
+    head.push_str(",\"level\":\"info\",\"message\":")
+
+    let mid = std.bytes.Bytes.with_capacity(128)
+    mid.push_str(",\"pid\":")
+    if root.get("pid") is .Some(pv) {
+        mid.push_bytes(pv.raw_bytes())
+    } else {
+        mid.push_str("null")
+    }
+    mid.push_str(",\"process\":")
+    if root.get("process") is .Some(prv) {
+        mid.push_bytes(prv.raw_bytes())
+    } else {
+        mid.push_str("null")
+    }
+    mid.push_str(",\"thread\":\"native relay\",\"time\":\"")
+
+    .Ok(RelayConfig {
+        folder: folder.clone(),
+        prefix: move prefix,
+        boot_pending,
+        pending_marker: move pending_marker,
+        ready_marker: move ready_marker,
+        rec_head: move head,
+        rec_mid: move mid,
+    })
+}
+
+priv struct TimeCache {
+    pub sec: i64,
+    pub valid: bool,
+    pub stamp: std.bytes.Bytes, // "YYYY-MM-DDTHH:MM:SS"
+}
+
+priv fn time_cache_new() -> TimeCache {
+    TimeCache { sec: 0, valid: false, stamp: std.bytes.Bytes.with_capacity(24) }
+}
+
+priv fn push_digits(mut out: std.bytes.Bytes, val: u64, width: u64) {
+    let div: u64 = 1
+    let k: u64 = 1
+    while k < width {
+        div = div * 10
+        k += 1
+    }
+    let rem = val
+    let i: u64 = 0
+    while i < width {
+        let d = rem / div
+        rem = rem % div
+        div = if div >= 10 { div / 10 } else { 1 }
+        out.push_byte((48 + (d % 10)).to_u8())
+        i += 1
+    }
+}
+
+/// Append RFC 3339 UTC timestamp matching `chrono::Utc::now().to_rfc3339()`.
+priv fn push_rfc3339_utc(mut tc: TimeCache, ts: std.time.Timestamp, mut out: std.bytes.Bytes) {
+    let ns = ts.ns
+    let sec = ns / 1_000_000_000
+    let sub = ns % 1_000_000_000
+    if sub < 0 {
+        sec -= 1
+        sub += 1_000_000_000
+    }
+    if !tc.valid || tc.sec != sec {
+        let dt = std.time.utc(std.time.Timestamp { ns: sec * 1_000_000_000 })
+        tc.stamp.clear()
+        let y = dt.date.year
+        if y < 0 {
+            tc.stamp.push_byte('-')
+            push_digits(mut tc.stamp, (-y).to_u64(), 4)
+        } else {
+            push_digits(mut tc.stamp, y.to_u64(), 4)
+        }
+        tc.stamp.push_byte('-')
+        push_digits(mut tc.stamp, dt.date.month.to_u64(), 2)
+        tc.stamp.push_byte('-')
+        push_digits(mut tc.stamp, dt.date.day.to_u64(), 2)
+        tc.stamp.push_byte('T')
+        push_digits(mut tc.stamp, dt.time.hour.to_u64(), 2)
+        tc.stamp.push_byte(':')
+        push_digits(mut tc.stamp, dt.time.minute.to_u64(), 2)
+        tc.stamp.push_byte(':')
+        push_digits(mut tc.stamp, dt.time.second.to_u64(), 2)
+        tc.sec = sec
+        tc.valid = true
+    }
+    out.push_bytes(tc.stamp.view_of())
+    let nano = sub.to_u64()
+    if nano != 0 {
+        out.push_byte('.')
+        if (nano % 1_000_000) == 0 {
+            push_digits(mut out, nano / 1_000_000, 3)
+        } else if (nano % 1_000) == 0 {
+            push_digits(mut out, nano / 1_000, 6)
+        } else {
+            push_digits(mut out, nano, 9)
+        }
+    }
+    out.push_str("+00:00")
+}
+
+/// Bounded, zeroizing seed-datagram reassembler (D07-04 relay side).
+priv struct SeedReader {
+    pub fd: i32,
+    pub open: bool,
+    pub overflow: bool,
+    pub pkt: std.bytes.Bytes,
+    pub acc: std.bytes.Bytes,
+}
+
+priv fn seed_reader_new(fd: i32) -> SeedReader {
+    let pkt = std.bytes.Bytes.with_capacity(SEED_PKT_CAP)
+    pkt.resize(SEED_PKT_CAP, 0)
+    SeedReader {
+        fd,
+        open: fd >= 0,
+        overflow: false,
+        pkt: move pkt,
+        acc: std.bytes.Bytes.with_capacity(1024),
+    }
+}
+
+priv fn seed_close(mut sr: SeedReader) needs { std.os.Libc } {
+    if sr.open && sr.fd >= 0 {
+        std.os.close_quiet(std.os.from_raw(sr.fd))
+    }
+    sr.fd = -1
+    sr.open = false
+    sr.overflow = false
+    sr.acc.zeroize()
+    sr.acc.clear()
+    sr.pkt.zeroize()
+}
+
+priv fn seed_feed_packet(mut sr: SeedReader, hdr: u8, payload: [u8], mut store: SecretStore) {
+    if (hdr & 0xfc) != 0 { return }
+    let is_last = (hdr & 1) != 0
+    let is_owned = (hdr & 2) != 0
+    if !sr.overflow {
+        if sr.acc.len() + payload.len() > MAX_SEED_BYTES {
+            sr.acc.zeroize()
+            sr.acc.clear()
+            sr.overflow = true
+        } else {
+            sr.acc.push_bytes(payload)
+        }
+    }
+    if !is_last { return }
+    if !sr.overflow {
+        let acc = std.mem.replace(mut sr.acc, std.bytes.Bytes.new())
+        let view = acc.view_of()
+        if (try std.bytes.validate_utf8(view)) is .Ok(_) {
+            if is_owned {
+                let opts = std.json.ParseOptions { max_depth: 4, surrogates: .Reject }
+                if (try std.json.Doc.parse_bytes_with(view, opts)) is .Ok(doc) {
+                    let root = doc.root()
+                    if root.is_array() && root.len() == 3 {
+                        if root.at(0) is .Some(n0) && root.at(1) is .Some(n1) && root.at(2) is .Some(n2) {
+                            if n0.as_str() is .Some(svc) && n1.as_str() is .Some(acct) && n2.as_str() is .Some(key) {
+                                secrets_remember(mut store, svc, acct, key)
+                                std.text.zeroize(mut key)
+                            }
+                        }
+                    }
+                }
+            } else if (try std.text.from_utf8_slice(view)) is .Ok(sec) {
+                secrets_learn(mut store, sec)
+                std.text.zeroize(mut sec)
+            }
+        }
+        sr.acc = move acc
+    }
+    sr.acc.zeroize()
+    sr.acc.clear()
+    sr.overflow = false
+}

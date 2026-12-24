@@ -1,0 +1,378 @@
+/// `source [list|mute|unmute|toggle-mute|show|hide]` subcommands.
+///
+/// Matches `isocast_protocol::source::SourceKind::has_audio` and
+/// `isocast_protocol::change::item_key` (falling back to a full-array patch
+/// when any sibling scene item is unkeyed, so siblings are never dropped).
+namespace isocast_ctl
+
+priv fn source_has_audio(src: std.json.DocNode) -> bool {
+    let k = j_str(src, "kind")
+    match k {
+        "application_audio" | "microphone" | "system_audio" | "media" | "tone" => true,
+        "browser" => j_bool(src, "control_audio", false),
+        _ => false,
+    }
+}
+
+/// Returns `(field_name, value)` matching `change.rs::item_key`, or `("", "")`.
+priv fn scene_item_key(item: std.json.DocNode) -> (str, str) {
+    if item.get("id") is .Some(v) && v.as_str() is .Some(s) { return ("id", s) }
+    if item.get("source") is .Some(v) && v.as_str() is .Some(s) { return ("source", s) }
+    if item.get("scene") is .Some(v) && v.as_str() is .Some(s) { return ("scene", s) }
+    if item.get("kind") is .Some(v) && v.as_str() is .Some(s) { return ("kind", s) }
+    ("", "")
+}
+
+priv fn items_all_keyed(items: std.json.DocNode) -> bool {
+    if !items.is_array() || items.len() == 0 { return false }
+    let it = items.elems()
+    while it.next(items) is .Some(el) {
+        let (kf, _) = scene_item_key(el)
+        if kf.is_empty() { return false }
+    }
+    true
+}
+
+priv fn item_matches(item: std.json.DocNode, target: str) -> bool {
+    if item.get("id") is .Some(v) && v.as_str() is .Some(s) && s == target { return true }
+    if item.get("source") is .Some(v) && v.as_str() is .Some(s) && s == target { return true }
+    false
+}
+
+priv fn collect_item_ids(items: std.json.DocNode, mut out: Vec<str>, depth: u64) {
+    if depth > 16 || !items.is_array() { return }
+    let it = items.elems()
+    while it.next(items) is .Some(el) {
+        let (kf, kv) = scene_item_key(el)
+        if !kf.is_empty() && !out.contains(kv) { out.push(kv.clone()) }
+        if el.get("source") is .Some(sv) && sv.as_str() is .Some(ss) {
+            if !out.contains(ss) { out.push(ss.clone()) }
+        }
+        if el.get("children") is .Some(ch) && ch.is_array() {
+            collect_item_ids(ch, mut out, depth + 1)
+        }
+    }
+}
+
+priv fn write_item_full_with_vis(
+    item: std.json.DocNode,
+    set_vis: bool,
+    vis: bool,
+    has_ch: bool,
+    ch_patch: [u8],
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte('{')
+    let first = true
+    let it = item.fields()
+    while it.next(item) is .Some(f) {
+        let ks = f.key_str()
+        if set_vis && ks == "visible" { continue }
+        if has_ch && ks == "children" { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, ks)
+        out.push_byte(':')
+        push_compact_json(f.value.raw_bytes(), mut out)
+    }
+    if set_vis {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str(if vis { "\"visible\":true" } else { "\"visible\":false" })
+    }
+    if has_ch {
+        if !first { out.push_byte(',') }
+        out.push_str("\"children\":")
+        out.push_bytes(ch_patch)
+    }
+    out.push_byte('}')
+}
+
+/// Build the `items` JSON patch array for `target` -> `visible = vis`.
+/// Returns number of matched items; writes nothing useful if 0.
+priv fn build_items_vis_patch(
+    items: std.json.DocNode,
+    target: str,
+    vis: bool,
+    force_full: bool,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    if depth > 16 || !items.is_array() { return 0 }
+    let keyed = !force_full && items_all_keyed(items)
+    let hits: u64 = 0
+    let first = true
+    out.clear()
+    out.push_byte('[')
+    let it = items.elems()
+    while it.next(items) is .Some(el) {
+        let self_hit = item_matches(el, target)
+        let ch_buf = std.bytes.Bytes.new()
+        let ch_hits: u64 = 0
+        if el.get("children") is .Some(ch) && ch.is_array() {
+            ch_hits = build_items_vis_patch(ch, target, vis, !keyed, depth + 1, mut ch_buf)
+        }
+        if self_hit { hits += 1 }
+        hits += ch_hits
+        if keyed {
+            if self_hit || ch_hits > 0 {
+                let (kf, kv) = scene_item_key(el)
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_byte('{')
+                std.json.push_str(mut out, kf)
+                out.push_byte(':')
+                std.json.push_str(mut out, kv)
+                if self_hit {
+                    out.push_str(if vis { ",\"visible\":true" } else { ",\"visible\":false" })
+                }
+                if ch_hits > 0 {
+                    out.push_str(",\"children\":")
+                    out.push_bytes(ch_buf.view_of())
+                }
+                out.push_byte('}')
+            }
+        } else {
+            if !first { out.push_byte(',') }
+            first = false
+            write_item_full_with_vis(el, self_hit, vis, ch_hits > 0, ch_buf.view_of(), mut out)
+        }
+    }
+    out.push_byte(']')
+    hits
+}
+
+priv fn apply_patch_and_print(mut ctx: Ctx, rev: u64, patch: [u8]) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let p = std.bytes.Bytes.with_capacity(patch.len() + 96)
+    p.push_str("{\"revision\":")
+    p.push_u64(rev)
+    if !ctx.g.by.is_empty() {
+        p.push_str(",\"by\":")
+        std.json.push_str(mut p, ctx.g.by)
+    }
+    p.push_str(",\"patch\":")
+    p.push_bytes(patch)
+    p.push_byte('}')
+    let r = call_params(mut ctx, "apply", p.view_of(), false)
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    if ctx.g.json { return emit_json(mut ctx, r.result.view_of(), false) }
+    let d = match parse_doc(r.result.view_of()) {
+        .Ok(x) => x,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let out = std.text.with_capacity(128)
+    push_applied_text(mut out, d.root())
+    emit_text(mut ctx, out)
+}
+
+priv fn source_list(mut ctx: Ctx) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let gr = call_no_params(mut ctx, "get")
+    if !gr.ok { return emit_rpc_err(mut ctx, gr) }
+    let gd = match parse_doc(gr.result.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let jb = std.bytes.Bytes.new()
+    let tb = std.text.with_capacity(128)
+    jb.push_byte('[')
+    let first = true
+    if gd.root().get("setup") is .Some(su) && su.is_object() {
+        if su.get("sources") is .Some(sv) && sv.is_array() {
+            let it = sv.elems()
+            while it.next(sv) is .Some(s) {
+                let id = j_str(s, "id")
+                let kind = j_str(s, "kind")
+                let name = j_str(s, "name")
+                let ha = source_has_audio(s)
+                let muted = if s.get("audio") is .Some(av) && av.is_object() {
+                    j_bool(av, "muted", false)
+                } else { false }
+                if !first { jb.push_byte(',') }
+                first = false
+                jb.push_str("{\"id\":")
+                std.json.push_str(mut jb, id)
+                jb.push_str(",\"kind\":")
+                std.json.push_str(mut jb, kind)
+                if !name.is_empty() {
+                    jb.push_str(",\"name\":")
+                    std.json.push_str(mut jb, name)
+                }
+                jb.push_str(if ha { ",\"has_audio\":true" } else { ",\"has_audio\":false" })
+                jb.push_str(if muted { ",\"muted\":true}" } else { ",\"muted\":false}" })
+                tb.push("$id ($kind)")
+                if ha { tb.push(if muted { " [muted]" } else { " [unmuted]" }) }
+                if !name.is_empty() && name != id { tb.push(" - $name") }
+                tb.push("\n")
+            }
+        }
+    }
+    jb.push_byte(']')
+    if ctx.g.json { return emit_json(mut ctx, jb.view_of(), false) }
+    if tb.is_empty() { return stdout_str("No sources.\n") }
+    emit_text(mut ctx, tb)
+}
+
+/// `mode`: 0 = unmute, 1 = mute, 2 = toggle.
+priv fn source_mute(mut ctx: Ctx, id: str, mode: u8) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let gr = call_no_params(mut ctx, "get")
+    if !gr.ok { return emit_rpc_err(mut ctx, gr) }
+    let gd = match parse_doc(gr.result.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let rev = j_u64(gd.root(), "revision", 0)
+    let .Some(su) = gd.root().get("setup") else {
+        return emit_err(mut ctx, "there is no live setup; apply one first", EXIT_ERR)
+    }
+    if !su.is_object() {
+        return emit_err(mut ctx, "there is no live setup; apply one first", EXIT_ERR)
+    }
+    let audio_ids: Vec<str> = []
+    let found = false
+    let cur_muted = false
+    if su.get("sources") is .Some(sv) && sv.is_array() {
+        let it = sv.elems()
+        while it.next(sv) is .Some(s) {
+            if source_has_audio(s) {
+                let sid = j_str(s, "id")
+                audio_ids.push(sid.clone())
+                if sid == id {
+                    found = true
+                    if s.get("audio") is .Some(av) && av.is_object() {
+                        cur_muted = j_bool(av, "muted", false)
+                    }
+                }
+            }
+        }
+    }
+    if !found {
+        let valid = if audio_ids.is_empty() { "(none)" } else { std.text.join(audio_ids, ", ") }
+        return emit_err(mut ctx, "sources: no audio source \"$id\"; audio sources: $valid", EXIT_ERR)
+    }
+    let want = if mode == 1 { true } else if mode == 0 { false } else { !cur_muted }
+    let patch = std.bytes.Bytes.new()
+    patch.push_str("{\"sources\":[{\"id\":")
+    std.json.push_str(mut patch, id)
+    patch.push_str(if want { ",\"audio\":{\"muted\":true}}]}" } else { ",\"audio\":{\"muted\":false}}]}" })
+    apply_patch_and_print(mut ctx, rev, patch.view_of())
+}
+
+priv fn source_vis(mut ctx: Ctx, id: str, vis: bool, scene_arg: str, all_scenes: bool) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let gr = call_no_params(mut ctx, "get")
+    if !gr.ok { return emit_rpc_err(mut ctx, gr) }
+    let target_scene = scene_arg.clone()
+    if target_scene.is_empty() && !all_scenes {
+        let sr = call_no_params(mut ctx, "status")
+        if !sr.ok { return emit_rpc_err(mut ctx, sr) }
+        if parse_doc(sr.result.view_of()) is .Ok(sd) {
+            target_scene = j_str(sd.root(), "scene")
+        }
+    }
+    let gd = match parse_doc(gr.result.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let rev = j_u64(gd.root(), "revision", 0)
+    let .Some(su) = gd.root().get("setup") else {
+        return emit_err(mut ctx, "there is no live setup; apply one first", EXIT_ERR)
+    }
+    if !su.is_object() {
+        return emit_err(mut ctx, "there is no live setup; apply one first", EXIT_ERR)
+    }
+    let .Some(scenes) = su.get("scenes") else {
+        return emit_err(mut ctx, "scenes: live setup has no scenes", EXIT_ERR)
+    }
+    let scene_ids: Vec<str> = []
+    let seen_items: Vec<str> = []
+    let scene_found = false
+    let total_hits: u64 = 0
+    let patch = std.bytes.Bytes.new()
+    patch.push_str("{\"scenes\":[")
+    let first = true
+    let it = scenes.elems()
+    while it.next(scenes) is .Some(sc) {
+        let sid = j_str(sc, "id")
+        scene_ids.push(sid.clone())
+        if !all_scenes && !target_scene.is_empty() && sid != target_scene { continue }
+        scene_found = true
+        if sc.get("items") is .Some(items) && items.is_array() {
+            collect_item_ids(items, mut seen_items, 0)
+            let ib = std.bytes.Bytes.new()
+            let h = build_items_vis_patch(items, id, vis, false, 0, mut ib)
+            if h > 0 {
+                total_hits += h
+                if !first { patch.push_byte(',') }
+                first = false
+                patch.push_str("{\"id\":")
+                std.json.push_str(mut patch, sid)
+                patch.push_str(",\"items\":")
+                patch.push_bytes(ib.view_of())
+                patch.push_byte('}')
+            }
+        }
+    }
+    patch.push_str("]}")
+    if !all_scenes && !target_scene.is_empty() && !scene_found {
+        let valid = if scene_ids.is_empty() { "(none)" } else { std.text.join(scene_ids, ", ") }
+        return emit_err(mut ctx, "scenes: no scene \"$target_scene\"; valid scenes: $valid", EXIT_ERR)
+    }
+    if total_hits == 0 {
+        let valid = if seen_items.is_empty() { "(none)" } else { std.text.join(seen_items, ", ") }
+        let scope = if all_scenes || target_scene.is_empty() { "scenes[*].items" } else { "scenes[$target_scene].items" }
+        return emit_err(mut ctx, "$scope: no item or source \"$id\"; valid: $valid", EXIT_ERR)
+    }
+    apply_patch_and_print(mut ctx, rev, patch.view_of())
+}
+
+priv fn cmd_source(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    if args.len() == 0 { return source_list(mut ctx) }
+    let sub = args[0]
+    if sub == "list" {
+        if args.len() > 1 { return usage_err("source list: unexpected argument \"${args[1]}\"") }
+        return source_list(mut ctx)
+    }
+    if sub == "mute" || sub == "unmute" || sub == "toggle-mute" {
+        if args.len() != 2 { return usage_err("source $sub: expected SOURCE_ID") }
+        let mode: u8 = if sub == "mute" { 1 } else if sub == "unmute" { 0 } else { 2 }
+        return source_mute(mut ctx, args[1], mode)
+    }
+    if sub == "show" || sub == "hide" {
+        let id = ""
+        let scene = ""
+        let all_scenes = false
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--scene" {
+                if i + 1 >= args.len() { return usage_err("source $sub: --scene requires a scene id") }
+                scene = args[i + 1].clone()
+                i += 2
+            } else if a.starts_with("--scene=") {
+                scene = a[8..a.len()].clone()
+                i += 1
+            } else if a == "--all-scenes" {
+                all_scenes = true
+                i += 1
+            } else if !a.starts_with("-") && id.is_empty() {
+                id = a.clone()
+                i += 1
+            } else {
+                return usage_err("source $sub: unexpected argument \"$a\" (valid: --scene ID, --all-scenes, --json)")
+            }
+        }
+        if id.is_empty() { return usage_err("source $sub: missing SOURCE_OR_ITEM_ID") }
+        if all_scenes && !scene.is_empty() { return usage_err("source $sub: choose --scene or --all-scenes, not both") }
+        return source_vis(mut ctx, id, sub == "show", scene, all_scenes)
+    }
+    usage_err("source: unknown subcommand \"$sub\" (valid: list, mute, unmute, toggle-mute, show, hide)")
+}

@@ -1,0 +1,233 @@
+/// Shared command context, scrubbed JSON/error output, and concise human
+/// formatters for isocast-ctl.
+namespace isocast_ctl
+
+priv struct Ctx {
+    pub g: GlobalOpts,
+    pub conn: Conn,
+    pub scrub: Scrubber,
+}
+
+priv fn usage_err(msg: str) -> u8 needs { std.os.Libc } {
+    stderr_line("error: $msg")
+    EXIT_USAGE
+}
+
+priv fn emit_err(mut ctx: Ctx, msg: str, code: u8) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    scrubber_seed_env(mut ctx.scrub)
+    let clean = scrub_text(ctx.scrub, msg)
+    stderr_line("error: $clean")
+    code
+}
+
+priv fn emit_rpc_err(mut ctx: Ctx, r: RpcReply) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    let code = if r.unreachable { EXIT_UNREACHABLE } else { EXIT_ERR }
+    let rc = emit_err(mut ctx, r.err, code)
+    if r.code == RPC_METHOD_NOT_FOUND || (r.code == -32600 && r.err.contains("unknown variant")) {
+        stderr_line("hint: isocastd may be older than this isocast-ctl; restart it with `isocast restart`")
+    }
+    rc
+}
+
+priv fn emit_json_raw(mut ctx: Ctx, raw: [u8], in_stream: bool, pretty: bool) -> Result<bool, str>
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    scrubber_seed_env(mut ctx.scrub)
+    let scrubbed = std.bytes.Bytes.new()
+    let did = scrub_json_into(ctx.scrub, raw, in_stream, mut scrubbed)
+    let src = if did { scrubbed.view_of() } else { raw }
+    if pretty {
+        let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+        let opts = std.json.PrettyOptions { indent: 2, max_output: MAX_MSG_BYTES }
+        if (try std.json.format_pretty_into(src, opts, mut out)) is .Ok(_) {
+            out.push_byte('\n')
+            return stdout_bytes(out.view_of())
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len() + 1)
+    out.push_bytes(src)
+    out.push_byte('\n')
+    stdout_bytes(out.view_of())
+}
+
+priv fn emit_json(mut ctx: Ctx, raw: [u8], in_stream: bool) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    let pretty = ctx.g.pretty
+    match emit_json_raw(mut ctx, raw, in_stream, pretty) {
+        .Ok(_) => EXIT_OK,
+        .Err(m) => {
+            stderr_line("error: $m")
+            EXIT_ERR
+        },
+    }
+}
+
+priv fn emit_text(mut ctx: Ctx, text: str) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    scrubber_seed_env(mut ctx.scrub)
+    let clean = scrub_text(ctx.scrub, text)
+    stdout_str(clean)
+}
+
+priv fn j_str(n: std.json.DocNode, k: str) -> str {
+    if n.get(k) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn j_bool(n: std.json.DocNode, k: str, def: bool) -> bool {
+    if n.get(k) is .Some(v) { v.as_bool() ?? def } else { def }
+}
+
+priv fn j_u64(n: std.json.DocNode, k: str, def: u64) -> u64 {
+    if n.get(k) is .Some(v) { v.as_u64() ?? def } else { def }
+}
+
+priv fn j_f64(n: std.json.DocNode, k: str, def: f64) -> f64 {
+    if n.get(k) is .Some(v) { v.as_f64() ?? def } else { def }
+}
+
+priv fn fmt_f1(x: f64) -> str {
+    let s = std.text.with_capacity(16)
+    std.text.push_f64(mut s, x, 1)
+    s
+}
+
+priv fn fmt_f2(x: f64) -> str {
+    let s = std.text.with_capacity(16)
+    std.text.push_f64(mut s, x, 2)
+    s
+}
+
+priv fn parse_doc(raw: [u8]) -> Result<std.json.Doc, str> {
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let d = std.json.Doc.parse_bytes_with(raw, opts) catch {
+        std.json.Bad { .. } => return .Err("unreadable JSON from isocastd"),
+    }
+    .Ok(move d)
+}
+
+priv fn push_cover_text(mut out: str, c: std.json.DocNode) {
+    let sc = j_str(c, "scene")
+    let sees = if sc.is_empty() { "black" } else { "scene \"$sc\"" }
+    if j_bool(c, "on", false) {
+        out.push("covered: viewers see $sees")
+        let since = j_str(c, "since")
+        if !since.is_empty() { out.push(", since $since") }
+        let by = j_str(c, "by")
+        if !by.is_empty() { out.push(", by $by") }
+        let reason = j_str(c, "reason")
+        if !reason.is_empty() { out.push(" ($reason)") }
+        out.push("\n")
+        if c.get("muted") is .Some(mv) && mv.is_array() && mv.len() > 0 {
+            out.push("  muted: ")
+            let first = true
+            let it = mv.elems()
+            while it.next(mv) is .Some(el) {
+                if !first { out.push(", ") }
+                first = false
+                out.push(el.as_str() ?? "")
+            }
+            out.push("\n")
+        }
+    } else {
+        out.push("not covered (`isocast-ctl cover on` would show $sees)\n")
+    }
+    let note = j_str(c, "note")
+    if !note.is_empty() { out.push("  $note\n") }
+}
+
+priv fn push_stream_line(mut out: str, s: std.json.DocNode) {
+    let id = j_str(s, "id")
+    let state = j_str(s, "state")
+    let svc = j_str(s, "service")
+    let srv = j_str(s, "server")
+    let label = if id.is_empty() { "main" } else { id }
+    out.push("stream $label: $state")
+    if !svc.is_empty() { out.push(" ($svc)") }
+    if !srv.is_empty() { out.push(" -> $srv") }
+    if !j_bool(s, "key_set", true) { out.push(" [no key]") }
+    let vkbps = j_f64(s, "video_kbps", 0.0)
+    let drop = j_u64(s, "dropped_frames", 0)
+    if state == "live" || vkbps > 0.0 {
+        out.push(" ${fmt_f1(vkbps)} kb/s, $drop dropped")
+    }
+    let err = j_str(s, "last_error")
+    if !err.is_empty() { out.push(" error: $err") }
+    out.push("\n")
+}
+
+priv fn push_applied_text(mut out: str, a: std.json.DocNode) {
+    if a.get("changes") is .Some(cv) && cv.is_array() {
+        if cv.len() == 0 {
+            out.push("No changes.\n")
+        } else {
+            let it = cv.elems()
+            while it.next(cv) is .Some(ch) {
+                let op = j_str(ch, "op")
+                let path = j_str(ch, "path")
+                let sym = if op == "add" { "+" } else if op == "remove" { "-" } else { "~" }
+                out.push("$sym $path\n")
+            }
+        }
+    }
+    if a.get("notes") is .Some(nv) && nv.is_array() {
+        let it = nv.elems()
+        while it.next(nv) is .Some(el) {
+            out.push("note: ${el.as_str() ?? ""}\n")
+        }
+    }
+    let rev = j_u64(a, "revision", 0)
+    out.push("Live setup is now at revision $rev.\n")
+}
+
+priv fn push_switched_text(mut out: str, s: std.json.DocNode) {
+    let sc = j_str(s, "scene")
+    let cv = j_str(s, "canvas")
+    out.push("Scene \"$sc\" on air")
+    if !cv.is_empty() && cv != "main" { out.push(" (canvas $cv)") }
+    if s.get("transition") is .Some(tv) && tv.is_object() {
+        let k = j_str(tv, "kind")
+        let ms = j_u64(tv, "duration_ms", 0)
+        if !k.is_empty() { out.push(" with $ms ms $k") }
+    }
+    if j_bool(s, "covered", false) { out.push(" [covered]") }
+    out.push("\n")
+    let prev = j_str(s, "preview")
+    if !prev.is_empty() { out.push("Preview: $prev\n") }
+}
+
+priv fn push_replay_text(mut out: str, r: std.json.DocNode) {
+    let cv = j_str(r, "canvas")
+    let state = j_str(r, "state")
+    let secs = j_u64(r, "seconds", 0)
+    if !cv.is_empty() && cv != "main" { out.push("Canvas $cv ") }
+    out.push("Replay buffer $state: keeps $secs s")
+    if state == "running" {
+        let held = fmt_f1(j_f64(r, "buffered_seconds", 0.0))
+        let mb = fmt_f1(j_u64(r, "memory_bytes", 0).to_f64() / 1000000.0)
+        out.push(" ($held s held, $mb MB)")
+    }
+    out.push("\n")
+    let err = j_str(r, "last_error")
+    if !err.is_empty() { out.push("  $err\n") }
+}
+
+priv fn call_no_params(mut ctx: Ctx, method: str) -> RpcReply
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs }
+{
+    let empty = std.bytes.Bytes.new()
+    let by = ctx.g.by.clone()
+    conn_call(mut ctx.conn, method, empty.view_of(), by, false)
+}
+
+priv fn call_params(mut ctx: Ctx, method: str, params: [u8], sensitive: bool) -> RpcReply
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs }
+{
+    let by = ctx.g.by.clone()
+    conn_call(mut ctx.conn, method, params, by, sensitive)
+}
