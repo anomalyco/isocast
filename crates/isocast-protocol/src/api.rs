@@ -681,27 +681,166 @@ impl std::fmt::Debug for WhepAnswer {
     }
 }
 
+macro_rules! define_method_names {
+    ($($variant:ident $( ( $($tuple:tt)* ) )? $( { $($fields:tt)* } )? => $name:literal),* $(,)?) => {
+        const METHOD_NAMES: &[&str] = &[$($name),*];
+
+        #[cfg(test)]
+        const METHOD_VARIANT_NAMES: &[(&str, &str)] = &[
+            $((stringify!($variant), $name)),*
+        ];
+
+        impl Method {
+            /// This method's wire name, as requests and plugin grants spell it
+            /// (`switch_scene`), without serializing its parameters.
+            pub fn name(&self) -> &'static str {
+                match self {
+                    $(Method::$variant $( ( $($tuple)* ) )? $( { $($fields)* } )? => $name,)*
+                }
+            }
+        }
+    };
+}
+
+define_method_names! {
+    Status => "status",
+    Devices => "devices",
+    Get(_) => "get",
+    Plan(_) => "plan",
+    Apply(_) => "apply",
+    HistoryList(_) => "history_list",
+    HistoryDiff(_) => "history_diff",
+    HistoryRestore(_) => "history_restore",
+    HistoryCheckpoint(_) => "history_checkpoint",
+    HistoryUndo(_) => "history_undo",
+    Watch(_) => "watch",
+    Start(_) => "start",
+    Stop(_) => "stop",
+    RequestStop(_) => "request_stop",
+    Split => "split",
+    Pause => "pause",
+    Resume => "resume",
+    Marker { .. } => "marker",
+    RefreshBrowser { .. } => "refresh_browser",
+    SwitchScene { .. } => "switch_scene",
+    Preview { .. } => "preview",
+    Take { .. } => "take",
+    Doctor(_) => "doctor",
+    Tune(_) => "tune",
+    Snapshot(_) => "snapshot",
+    Frame(_) => "frame",
+    Frames(_) => "frames",
+    SharedFrames(_) => "shared_frames",
+    Engine { .. } => "engine",
+    ImportObs(_) => "import_obs",
+    InitSetup(_) => "init_setup",
+    Permissions => "permissions",
+    RequestPermissions(_) => "request_permissions",
+    OpenPermissionSettings { .. } => "open_permission_settings",
+    StreamStart(_) => "stream_start",
+    StreamStop(_) => "stream_stop",
+    StreamKeySet(_) => "stream_key_set",
+    StreamKeyClear(_) => "stream_key_clear",
+    StreamDestinationAdd(_) => "stream_destination_add",
+    StreamDestinationRemove { .. } => "stream_destination_remove",
+    StreamDestinationSet(_) => "stream_destination_set",
+    CanvasAdd(_) => "canvas_add",
+    CanvasSet(_) => "canvas_set",
+    CanvasRemove { .. } => "canvas_remove",
+    Library => "library",
+    LibraryGet(_) => "library_get",
+    LibraryCreate(_) => "library_create",
+    LibraryRename(_) => "library_rename",
+    LibraryDelete(_) => "library_delete",
+    LibrarySwitch(_) => "library_switch",
+    LibraryImport(_) => "library_import",
+    LibraryImportObs(_) => "library_import_obs",
+    PluginList => "plugin_list",
+    PluginAdd(_) => "plugin_add",
+    PluginRemove(_) => "plugin_remove",
+    PluginSetEnabled(_) => "plugin_set_enabled",
+    DataGet(_) => "data_get",
+    DataSet(_) => "data_set",
+    DataDelete(_) => "data_delete",
+    BugReport(_) => "bug_report",
+    Logs(_) => "logs",
+    ReportFile(_) => "report_file",
+    HotkeysGet => "hotkeys_get",
+    HotkeysSet(_) => "hotkeys_set",
+    HotkeysActions => "hotkeys_actions",
+    HotkeysInput(_) => "hotkeys_input",
+    VirtualCameraStart => "virtual_camera_start",
+    VirtualCameraStop => "virtual_camera_stop",
+    VirtualCameraStatus => "virtual_camera_status",
+    VirtualCameraRemove => "virtual_camera_remove",
+    Shutdown => "shutdown",
+    EncoderOptions => "encoder_options",
+    ClearPreview => "clear_preview",
+    ShutdownIfIdle => "shutdown_if_idle",
+    DebugStatus => "debug_status",
+    DebugSet(_) => "debug_set",
+    ListProjects(_) => "list_projects",
+    RenameProject(_) => "rename_project",
+    EstimateCapacity(_) => "estimate_capacity",
+    ObsDiscover(_) => "obs_discover",
+    SpeedTest(_) => "speed_test",
+    Optimize(_) => "optimize",
+    ReplayStart(_) => "replay_start",
+    ReplayStop(_) => "replay_stop",
+    ReplaySave(_) => "replay_save",
+    ReplayStatus(_) => "replay_status",
+    WebsocketStatus => "websocket_status",
+    WebsocketEnable(_) => "websocket_enable",
+    WebsocketDisable => "websocket_disable",
+    RemoteStatus => "remote_status",
+    RemoteEnable(_) => "remote_enable",
+    RemoteDisable => "remote_disable",
+    RemotePairBegin => "remote_pair_begin",
+    RemotePairFinish => "remote_pair_finish",
+    RemoteClients => "remote_clients",
+    RemoteRevoke(_) => "remote_revoke",
+    ClearCanvasPreview { .. } => "clear_canvas_preview",
+    ProjectorOpen(_) => "projector_open",
+    ProjectorClose(_) => "projector_close",
+    ProjectorList => "projector_list",
+    ProjectorPlace(_) => "projector_place",
+    MachineProfile => "machine_profile",
+    MachineCalibrate => "machine_calibrate",
+    MachineCancel => "machine_cancel",
+    GpuAdapter => "gpu_adapter",
+    Hello => "hello",
+    FolderRoots => "folder_roots",
+    FolderRootsSet(_) => "folder_roots_set",
+    TakeExportNle(_) => "take_export_nle",
+    FilesRoots => "files_roots",
+    FilesList(_) => "files_list",
+    WhepOffer(_) => "whep_offer",
+    WhepClose => "whep_close",
+    ScreenPick(_) => "screen_pick",
+    HideApp(_) => "hide_app",
+    UnhideApp(_) => "unhide_app",
+    VirtualCameraInstall => "virtual_camera_install",
+    TemplateList => "template_list",
+    ShowList(_) => "show_list",
+    ShowGet(_) => "show_get",
+    ShowChapters(_) => "show_chapters",
+    TemplateApply(_) => "template_apply",
+    Overview => "overview",
+    ApplyChecked(_) => "apply_checked",
+    CueSet(_) => "cue_set",
+    CueList => "cue_list",
+    CueCancel(_) => "cue_cancel",
+    CueHold(_) => "cue_hold",
+    Cover(_) => "cover",
+    MouseZoom(_) => "mouse_zoom",
+    ChatRead(_) => "chat_read",
+}
+
 /// Every method's name, as requests and plugin grants spell it
 /// (`switch_scene`), in the method table's order.
 pub fn method_names() -> &'static [String] {
     static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    NAMES.get_or_init(|| {
-        let schema = serde_json::to_value(schemars::schema_for!(Method)).unwrap_or_default();
-        let mut names = Vec::new();
-        for variant in schema["oneOf"].as_array().into_iter().flatten() {
-            let method = &variant["properties"]["method"];
-            match (&method["const"], &method["enum"]) {
-                (serde_json::Value::String(name), _) => names.push(name.clone()),
-                (_, serde_json::Value::Array(list)) => names.extend(
-                    list.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(String::from),
-                ),
-                _ => {}
-            }
-        }
-        names
-    })
+    NAMES.get_or_init(|| METHOD_NAMES.iter().copied().map(String::from).collect())
 }
 
 /// A stream key to store. Its `Debug` output leaves the key out.
@@ -2488,28 +2627,31 @@ impl<'de> Deserialize<'de> for Request {
                 "method: give its name as a string",
             ));
         }
+        let into_request = |raw: RawRequest| Self {
+            jsonrpc: raw.jsonrpc,
+            id: raw.id,
+            by: raw.by,
+            method: raw.method,
+        };
+        // Missing or null `params` means `{}` for every method that accepts a
+        // params object (e.g. `doctor`, `start`, `snapshot`). Move `value`
+        // directly without cloning whenever `params` is already non-null.
+        let can_default_params = value.as_object().is_some_and(|obj| {
+            obj.get("params").is_none_or(serde_json::Value::is_null)
+                && obj.get("method").is_some_and(serde_json::Value::is_string)
+        });
+        if !can_default_params {
+            return serde_json::from_value::<RawRequest>(value)
+                .map(into_request)
+                .map_err(serde::de::Error::custom);
+        }
         match serde_json::from_value::<RawRequest>(value.clone()) {
-            Ok(raw) => Ok(Self {
-                jsonrpc: raw.jsonrpc,
-                id: raw.id,
-                by: raw.by,
-                method: raw.method,
-            }),
+            Ok(raw) => Ok(into_request(raw)),
             Err(first_err) => {
-                // Missing or null `params` means `{}` for every method that
-                // accepts a params object (e.g. `doctor`, `start`, `snapshot`).
-                if let Some(obj) = value.as_object_mut()
-                    && obj.get("params").is_none_or(serde_json::Value::is_null)
-                    && obj.get("method").is_some_and(serde_json::Value::is_string)
-                {
+                if let Some(obj) = value.as_object_mut() {
                     obj.insert("params".into(), serde_json::json!({}));
                     if let Ok(raw) = serde_json::from_value::<RawRequest>(value) {
-                        return Ok(Self {
-                            jsonrpc: raw.jsonrpc,
-                            id: raw.id,
-                            by: raw.by,
-                            method: raw.method,
-                        });
+                        return Ok(into_request(raw));
                     }
                 }
                 Err(serde::de::Error::custom(first_err))
@@ -3024,8 +3166,17 @@ pub mod frames {
                     format!("a frame record of {length} bytes"),
                 ));
             }
-            let mut payload = vec![0u8; length - (HEADER - 4)];
-            reader.read_exact(&mut payload)?;
+            let payload_len = length - (HEADER - 4);
+            // Cap initial capacity so a truncated header claiming up to
+            // MAX_RECORD does not pre-allocate 64 MiB before bytes arrive.
+            let mut payload = Vec::with_capacity(payload_len.min(64 * 1024));
+            reader.take(payload_len as u64).read_to_end(&mut payload)?;
+            if payload.len() != payload_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated frame record payload",
+                ));
+            }
             Ok(Some(Self {
                 kind: header[4],
                 seq: u64::from_be_bytes(header[8..16].try_into().unwrap()),
@@ -3053,6 +3204,21 @@ pub mod frames {
             assert_eq!(first.payload, [0, 0, 0, 1, 0x65]);
             assert_eq!(Record::read(&mut reader).unwrap().unwrap().payload, b"bye");
             assert_eq!(Record::read(&mut reader).unwrap(), None);
+
+            // Payloads larger than the 64 KiB initial capacity still round-trip.
+            let large = vec![0xab; 70 * 1024];
+            let encoded = encode(FRAME, 7, 1920, 1080, &large);
+            let mut reader = &encoded[..];
+            assert_eq!(Record::read(&mut reader).unwrap().unwrap().payload, large);
+
+            // A short stream claiming MAX_RECORD fails with UnexpectedEof.
+            let mut truncated = [0u8; HEADER + 3];
+            truncated[..4].copy_from_slice(&(MAX_RECORD as u32).to_be_bytes());
+            let mut reader = &truncated[..];
+            assert_eq!(
+                Record::read(&mut reader).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
         }
     }
 }
@@ -4479,5 +4645,80 @@ mod tests {
             loc.message.contains("template"),
             "expected missing field `template`, got {loc}"
         );
+    }
+
+    #[test]
+    fn method_names_and_method_name_match_schema_and_serde() {
+        let schema = serde_json::to_value(schemars::schema_for!(Method)).unwrap();
+        let mut expected = Vec::new();
+        for variant in schema["oneOf"].as_array().into_iter().flatten() {
+            let method = &variant["properties"]["method"];
+            match (&method["const"], &method["enum"]) {
+                (serde_json::Value::String(name), _) => expected.push(name.clone()),
+                (_, serde_json::Value::Array(list)) => expected.extend(
+                    list.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(String::from),
+                ),
+                _ => {}
+            }
+        }
+        assert_eq!(method_names(), expected.as_slice());
+        assert_eq!(METHOD_VARIANT_NAMES.len(), expected.len());
+        for &(variant, name) in METHOD_VARIANT_NAMES {
+            let mut snake = String::with_capacity(variant.len() + 4);
+            for ch in variant.chars() {
+                if ch.is_ascii_uppercase() {
+                    if !snake.is_empty() {
+                        snake.push('_');
+                    }
+                    snake.push(ch.to_ascii_lowercase());
+                } else {
+                    snake.push(ch);
+                }
+            }
+            assert_eq!(snake, name, "variant {variant}");
+        }
+
+        let mut checked = 0usize;
+        for &name in METHOD_NAMES {
+            let parsed = serde_json::from_value::<Method>(serde_json::json!({ "method": name }))
+                .or_else(|_| {
+                    serde_json::from_value::<Method>(
+                        serde_json::json!({ "method": name, "params": {} }),
+                    )
+                });
+            if let Ok(method) = parsed {
+                assert_eq!(method.name(), name);
+                assert_eq!(serde_json::to_value(&method).unwrap()["method"], name);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 60, "only checked {checked} methods");
+
+        for sample in [
+            serde_json::json!({ "method": "marker", "params": { "label": "hi" } }),
+            serde_json::json!({ "method": "refresh_browser", "params": { "source": "web" } }),
+            serde_json::json!({ "method": "switch_scene", "params": { "scene": "main" } }),
+            serde_json::json!({ "method": "preview", "params": { "scene": "main" } }),
+            serde_json::json!({ "method": "take", "params": {} }),
+            serde_json::json!({ "method": "engine", "params": { "running": true } }),
+            serde_json::json!({ "method": "stream_destination_remove", "params": { "id": "yt" } }),
+            serde_json::json!({ "method": "canvas_remove", "params": { "canvas": "shorts" } }),
+            serde_json::json!({ "method": "clear_canvas_preview", "params": {} }),
+            serde_json::json!({ "method": "plugin_remove", "params": { "id": "x" } }),
+            serde_json::json!({ "method": "bug_report", "params": { "submit": true } }),
+            serde_json::json!({ "method": "cover", "params": { "on": true } }),
+            serde_json::json!({ "method": "mouse_zoom", "params": { "source": "screen" } }),
+            serde_json::json!({ "method": "stream_key_set", "params": { "key": "live_123_abc" } }),
+        ] {
+            let method: Method = serde_json::from_value(sample.clone()).unwrap();
+            let serialized = serde_json::to_value(&method).unwrap();
+            assert_eq!(
+                method.name(),
+                serialized["method"].as_str().unwrap(),
+                "{sample}"
+            );
+        }
     }
 }

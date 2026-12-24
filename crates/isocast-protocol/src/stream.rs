@@ -453,7 +453,7 @@ impl StreamSettings {
         let scale = (f64::from(max_w) / f64::from(width.max(1)))
             .min(f64::from(max_h) / f64::from(height.max(1)))
             .min(1.0);
-        let even = |n: u32| ((f64::from(n) * scale / 2.0).round() as u32 * 2).max(2);
+        let even = |n: u32| ((f64::from(n) * scale / 2.0).round() as u32 * 2).max(16);
         if scale >= 1.0 {
             (width, height)
         } else {
@@ -461,8 +461,9 @@ impl StreamSettings {
         }
     }
 
-    /// The Keychain account the stream key is filed under: the service, or
-    /// for `custom` the server (so each server keeps its own key).
+    /// The Keychain account the stream key is filed under: the bare service
+    /// name for an official RTMPS preset ingest, `{service}:{server}` for an
+    /// overridden or non-TLS preset server, or the server for `custom`.
     pub fn key_account(&self) -> String {
         key_account(self.service, self.server.as_deref())
     }
@@ -471,13 +472,8 @@ impl StreamSettings {
     /// most likely the stream key, pasted with the server. `check` refuses
     /// it, and anything showing the server must hide it.
     pub fn pasted_key(&self) -> Option<String> {
-        let app = self.service.app()?;
         let server = self.server().ok()?;
-        server
-            .app
-            .strip_prefix(&format!("{app}/"))
-            .filter(|key| !key.is_empty())
-            .map(str::to_string)
+        pasted_key_in(self.service, &server).map(str::to_string)
     }
 
     pub(crate) fn check(&self, issues: &mut Issues) {
@@ -626,13 +622,92 @@ impl StreamSettings {
     }
 }
 
+fn pasted_key_in(service: StreamService, server: &ServerUrl) -> Option<&str> {
+    let app = service.app()?;
+    server
+        .app
+        .strip_prefix(app)?
+        .strip_prefix('/')
+        .filter(|key| !key.is_empty())
+}
+
+/// Whether `url` is an official `rtmps://` ingest on port 443 that may share
+/// `service`'s bare credential account.
+fn is_official_preset_ingest(service: StreamService, url: &ServerUrl) -> bool {
+    if !url.secure || url.port != 443 {
+        return false;
+    }
+    let host = url.host.strip_suffix('.').unwrap_or(&url.host);
+    if host.is_empty()
+        || !host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    {
+        return false;
+    }
+    match service {
+        // Excludes arbitrary `*.global-contribute.live-video.net` subdomains:
+        // Kick and third-party AWS IVS channels share that suffix.
+        StreamService::Twitch => {
+            url.app == "app"
+                && (host == "ingest.global-contribute.live-video.net"
+                    || host.ends_with(".contribute.live-video.net")
+                    || host.ends_with(".twitch.tv"))
+        }
+        StreamService::Youtube => {
+            matches!(url.app.as_str(), "live2" | "live2?backup=1")
+                && (matches!(host, "a.rtmps.youtube.com" | "b.rtmps.youtube.com")
+                    || host.ends_with(".rtmp.youtube.com"))
+        }
+        StreamService::Facebook => {
+            url.app == "rtmp" && (host.ends_with(".facebook.com") || host.ends_with(".fbcdn.net"))
+        }
+        // Kick has no single shared host; each channel uses an AWS IVS
+        // `*.global-contribute.live-video.net` host. Keep the bare "kick"
+        // account for those RTMPS hosts until saved "kick" keys are migrated
+        // and key-target callers pass `server` for non-custom services.
+        StreamService::Kick => {
+            matches!(url.app.as_str(), "" | "app")
+                && host != "ingest.global-contribute.live-video.net"
+                && host.ends_with(".global-contribute.live-video.net")
+        }
+        StreamService::Custom => false,
+    }
+}
+
 /// The Keychain account for `service`'s key (see
 /// [`StreamSettings::key_account`]).
 pub fn key_account(service: StreamService, server: Option<&str>) -> String {
-    match (service, server.map(ServerUrl::parse)) {
-        (StreamService::Custom, Some(Ok(server))) => server.to_string(),
-        (StreamService::Custom, _) => server.unwrap_or_default().trim().to_string(),
-        (service, _) => service.id().to_string(),
+    match (service, server) {
+        (StreamService::Custom, Some(raw)) => match ServerUrl::parse(raw) {
+            Ok(url) => url.to_string(),
+            Err(_) => raw.trim().to_string(),
+        },
+        (StreamService::Custom, None) => String::new(),
+        (service, None) => service.id().to_string(),
+        (service, Some(raw)) => match ServerUrl::parse(raw) {
+            Ok(mut url) => {
+                if service == StreamService::Kick && url.app.is_empty() {
+                    url.app = "app".into();
+                }
+                if is_official_preset_ingest(service, &url) {
+                    service.id().to_string()
+                } else {
+                    if let Some(app) = service.app()
+                        && pasted_key_in(service, &url).is_some()
+                    {
+                        url.app = app.into();
+                    }
+                    format!("{}:{url}", service.id())
+                }
+            }
+            Err(_) => format!("{}:{}", service.id(), raw.trim()),
+        },
     }
 }
 
@@ -652,8 +727,7 @@ pub fn destination_key_account(id: &str, service: StreamService, server: Option<
 /// The Keychain account for destination `id`'s key on `canvas`: on the
 /// main canvas [`destination_key_account`]'s, unchanged. The vertical
 /// namespace is a prefix that no preset name or valid RTMP(S) URL can
-/// begin with. A suffix is not safe: a custom application's path can
-/// contain it and collide with another canvas's account.
+/// begin with, keeping it separate from every main-canvas account.
 pub fn canvas_key_account(
     canvas: CanvasId,
     id: &str,
@@ -717,19 +791,26 @@ pub struct ServerUrl {
 impl ServerUrl {
     pub fn parse(url: &str) -> Result<Self, String> {
         let url = url.trim();
+        // Never echo raw input (or its scheme, host suffix, or port) in errors:
+        // callers may accidentally paste a bare stream key or a URL containing one.
         let (scheme, rest) = url
             .split_once("://")
-            .ok_or_else(|| format!("{url:?} is not an rtmp:// or rtmps:// address"))?;
+            .ok_or_else(|| "the address must start with rtmp:// or rtmps://".to_string())?;
         let secure = match scheme.to_ascii_lowercase().as_str() {
             "rtmp" => false,
             "rtmps" => true,
-            _ => {
-                return Err(format!(
-                    "{url:?} uses {scheme}://; streaming needs rtmp:// or rtmps://"
-                ));
-            }
+            _ => return Err("unsupported scheme; streaming needs rtmp:// or rtmps://".into()),
         };
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("the address must not contain whitespace or control characters".into());
+        }
+        let (authority, path) = match rest.find(['/', '?', '#']) {
+            Some(at) if rest.as_bytes()[at] == b'/' => (&rest[..at], &rest[at + 1..]),
+            Some(_) => {
+                return Err("the address must give '/' before any query or fragment".into());
+            }
+            None => (rest, ""),
+        };
         if authority.contains('@') {
             return Err("the address must not contain a user name or password".into());
         }
@@ -738,35 +819,53 @@ impl ServerUrl {
             // An IPv6 address: [::1]:1935.
             let (host, after) = bracketed
                 .split_once(']')
-                .ok_or_else(|| format!("{url:?} has an unclosed [ in its host"))?;
+                .ok_or_else(|| "the address has an unclosed '[' in its host".to_string())?;
+            let ip = host
+                .parse::<std::net::Ipv6Addr>()
+                .map_err(|_| "the address has an invalid IPv6 host".to_string())?;
             let port = match after.strip_prefix(':') {
                 Some(port) => Some(port),
                 None if after.is_empty() => None,
-                None => return Err(format!("{url:?} has something after its host: {after:?}")),
+                None => return Err("the address has unexpected characters after its host".into()),
             };
-            (host.to_string(), port)
+            (ip.to_string(), port)
         } else {
-            match authority.rsplit_once(':') {
-                Some((host, port)) => (host.to_string(), Some(port)),
-                None => (authority.to_string(), None),
+            let (host, port) = match authority.rsplit_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            if host.contains(':') {
+                return Err("an IPv6 host must be enclosed in '[' and ']'".into());
             }
+            if host.contains(['[', ']', '\\']) {
+                return Err("the address has invalid characters in its host".into());
+            }
+            (host.to_ascii_lowercase(), port)
         };
         if host.is_empty() {
-            return Err(format!("{url:?} has no host"));
+            return Err("the address has no host".into());
         }
         let port = match port {
             None => default_port,
-            Some(port) => port
-                .parse::<u16>()
-                .ok()
-                .filter(|port| *port > 0)
-                .ok_or_else(|| format!("{url:?} has a bad port {port:?}"))?,
+            Some(port) => {
+                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("the address has an invalid port; use 1 to 65535".into());
+                }
+                port.parse::<u16>()
+                    .ok()
+                    .filter(|port| *port > 0)
+                    .ok_or_else(|| "the address has an invalid port; use 1 to 65535".to_string())?
+            }
         };
+        let app = path.trim_matches('/');
+        if app.contains(['[', ']']) {
+            return Err("the address application path must not contain '[' or ']'".into());
+        }
         Ok(Self {
             secure,
-            host: host.to_ascii_lowercase(),
+            host,
             port,
-            app: path.trim_matches('/').to_string(),
+            app: app.to_string(),
         })
     }
 
@@ -956,7 +1055,14 @@ impl StreamStatus {
             service: settings.service,
             server: settings
                 .server()
-                .map(|server| server.to_string())
+                .map(|mut server| {
+                    if let Some(app) = settings.service.app()
+                        && pasted_key_in(settings.service, &server).is_some()
+                    {
+                        server.app = app.into();
+                    }
+                    server.to_string()
+                })
                 .unwrap_or_default(),
             key_set,
             since: None,
@@ -1029,10 +1135,36 @@ mod tests {
             "http://example.com/app",
             "rtmp://",
             "rtmp://host:x/app",
+            "rtmp://host:+443/app",
+            "rtmp://host:0/app",
+            "rtmp://host:/app",
+            "rtmp://::1/app",
+            "rtmp://[not-v6]/app",
+            "rtmp://[::1]junk/app",
+            "rtmp://[::1/app",
+            "rtmp://host?q=1",
+            "rtmp://host#frag",
+            "rtmp://host/live [backup]",
+            "rtmp://host/live[backup]",
+            "rtmp://host/live\tapp",
+            "rtmp://host/live\x07app",
             "rtmp://user:pw@host/app",
             "example.com/app",
         ] {
             assert!(ServerUrl::parse(bad).is_err(), "{bad}");
+        }
+        // Parse errors never echo raw input, scheme, host suffix, or port.
+        for secret_input in [
+            "live_123_abc",
+            "live_123_abc://host/app",
+            "rtmp://[::1]live_123_abc/app",
+            "rtmp://[live_123_abc/app",
+            "rtmp://host:live_123_abc/app",
+            "rtmp:///live_123_abc",
+            "rtmp://host/app live_123_abc",
+        ] {
+            let err = ServerUrl::parse(secret_input).unwrap_err();
+            assert!(!err.contains("live_123_abc"), "{secret_input}: {err}");
         }
     }
 
@@ -1121,13 +1253,13 @@ mod tests {
         assert_eq!(youtube.key_account(), "youtube");
         let custom = settings(StreamService::Custom, Some("rtmp://Host:1935/live/"));
         assert_eq!(custom.key_account(), "rtmp://host/live");
-        // A custom application's name can contain the old canvas suffix;
-        // it must not select another canvas's credential account.
+        // Spaces and brackets are rejected in app paths so a custom URL can
+        // never collide with `destination_key_account` or a canvas suffix.
         let named_like_canvas = settings(
             StreamService::Custom,
             Some("rtmp://host/live [vertical canvas]"),
         );
-        assert!(named_like_canvas.server().is_ok());
+        assert!(named_like_canvas.server().is_err());
         assert_ne!(
             named_like_canvas.key_account(),
             canvas_key_account(
@@ -1148,6 +1280,8 @@ mod tests {
         assert_eq!(youtube.output_size((3840, 2160)), (1920, 1080));
         assert_eq!(youtube.output_size((1206, 2622)), (884, 1920));
         assert_eq!(youtube.output_size((2560, 1600)), (1728, 1080));
+        assert_eq!(youtube.output_size((8192, 16)), (1920, 16));
+        assert_eq!(youtube.output_size((16, 8192)), (16, 1920));
         let mut issues = Issues::default();
         settings(StreamService::Facebook, Some("rtmp://example.com/rtmp")).check(&mut issues);
         assert_eq!(issues.0.len(), 1, "{:?}", issues.0);
@@ -1171,10 +1305,115 @@ mod tests {
             .as_deref(),
             Some("live_123_abc")
         );
+        // Offline status strips any pasted preset key as defense in depth.
+        let offline = StreamStatus::offline(
+            &settings(
+                StreamService::Twitch,
+                Some("rtmps://live.twitch.tv/app/live_123_abc"),
+            ),
+            false,
+        );
+        assert_eq!(offline.server, "rtmps://live.twitch.tv/app");
         // A custom server's app may have slashes.
         let mut issues = Issues::default();
         settings(StreamService::Custom, Some("rtmp://host/live/sub")).check(&mut issues);
         assert!(issues.0.is_empty(), "{:?}", issues.0);
+    }
+
+    #[test]
+    fn preset_key_accounts_scope_non_official_and_plaintext_servers() {
+        for (service, url) in [
+            (
+                StreamService::Twitch,
+                "rtmps://ingest.global-contribute.live-video.net/app",
+            ),
+            (
+                StreamService::Twitch,
+                "rtmps://iad05.contribute.live-video.net:443/app/",
+            ),
+            (StreamService::Twitch, "rtmps://live.twitch.tv/app"),
+            (StreamService::Youtube, "rtmps://a.rtmps.youtube.com/live2"),
+            (
+                StreamService::Youtube,
+                "rtmps://b.rtmps.youtube.com/live2?backup=1",
+            ),
+            (StreamService::Youtube, "rtmps://a.rtmp.youtube.com/live2"),
+            (
+                StreamService::Facebook,
+                "rtmps://rtmp-api.facebook.com/rtmp",
+            ),
+            (
+                StreamService::Facebook,
+                "rtmps://live-api-s.facebook.com/rtmp",
+            ),
+            (StreamService::Facebook, "rtmps://edge.fbcdn.net/rtmp"),
+            (
+                StreamService::Kick,
+                "rtmps://fa723fc1b171.global-contribute.live-video.net",
+            ),
+            (
+                StreamService::Kick,
+                "rtmps://fa723fc1b171.global-contribute.live-video.net/app",
+            ),
+        ] {
+            assert_eq!(key_account(service, Some(url)), service.id(), "{url}");
+        }
+        // Third-party AWS IVS, plaintext, non-443, wrong app, and loopback
+        // overrides never reuse the bare preset account.
+        for (service, url, expected) in [
+            (
+                StreamService::Twitch,
+                "rtmps://fa723fc1b171.global-contribute.live-video.net/app",
+                "twitch:rtmps://fa723fc1b171.global-contribute.live-video.net/app",
+            ),
+            (
+                StreamService::Twitch,
+                "rtmp://live.twitch.tv/app",
+                "twitch:rtmp://live.twitch.tv/app",
+            ),
+            (
+                StreamService::Twitch,
+                "rtmps://live.twitch.tv:8443/app",
+                "twitch:rtmps://live.twitch.tv:8443/app",
+            ),
+            (
+                StreamService::Twitch,
+                "rtmps://live.twitch.tv/other",
+                "twitch:rtmps://live.twitch.tv/other",
+            ),
+            (
+                StreamService::Twitch,
+                "rtmp://127.0.0.1:19350/live",
+                "twitch:rtmp://127.0.0.1:19350/live",
+            ),
+            (
+                StreamService::Twitch,
+                "rtmps://evil.invalid/app/live_123_abc",
+                "twitch:rtmps://evil.invalid/app",
+            ),
+            (
+                StreamService::Youtube,
+                "rtmp://a.rtmp.youtube.com/live2",
+                "youtube:rtmp://a.rtmp.youtube.com/live2",
+            ),
+            (
+                StreamService::Facebook,
+                "rtmps://facebook.com.evil.invalid/rtmp",
+                "facebook:rtmps://facebook.com.evil.invalid/rtmp",
+            ),
+            (
+                StreamService::Kick,
+                "rtmps://evil.invalid",
+                "kick:rtmps://evil.invalid/app",
+            ),
+            (
+                StreamService::Kick,
+                "rtmps://ingest.global-contribute.live-video.net/app",
+                "kick:rtmps://ingest.global-contribute.live-video.net/app",
+            ),
+        ] {
+            assert_eq!(key_account(service, Some(url)), expected, "{url}");
+        }
     }
 
     #[test]

@@ -8061,15 +8061,20 @@ iso = {iso}
         let off = r#"{ enabled = false, encoder = { codec = "hevc" } }"#;
         let program_only = setup(", encoder = { bit_depth = 10 }", off);
         assert!(changed(&setup("", off), &program_only).is_empty());
-        // A set 10 reopens every screen, as it always did; the screen's own
-        // 8 keeps only it as it was.
-        let ten = setup("", &iso(", bit_depth = 10"));
-        assert_eq!(changed(&default, &ten), ["screen", "other"]);
+        // A set 10 reopens only screens listed in recording.iso.sources; the
+        // screen's own 8 keeps it at 8 bits.
+        let mut ten = setup("", &iso(", bit_depth = 10"));
+        assert_eq!(changed(&default, &ten), ["screen"]);
         let mut disabled = ten.clone();
         disabled.recording.iso.enabled = false;
         assert!(changed(&default, &disabled).is_empty());
-        assert_eq!(changed(&ten, &disabled), ["screen", "other"]);
-        let ten_own_eight = setup(", encoder = { bit_depth = 8 }", &iso(", bit_depth = 10"));
+        assert_eq!(changed(&ten, &disabled), ["screen"]);
+        let mut ten_own_eight = setup(", encoder = { bit_depth = 8 }", &iso(", bit_depth = 10"));
+        assert!(changed(&default, &ten_own_eight).is_empty());
+        // Once "other" is listed in recording.iso.sources, it reopens too.
+        ten.recording.iso.sources.push("other".into());
+        assert_eq!(changed(&default, &ten), ["screen", "other"]);
+        ten_own_eight.recording.iso.sources.push("other".into());
         assert_eq!(changed(&default, &ten_own_eight), ["other"]);
     }
 
