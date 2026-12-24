@@ -946,9 +946,9 @@ impl Drop for Closing {
 }
 
 /// The monitor sources are heard through, which changes when the setup
-/// picks another device. Kept as `parking_lot::Mutex` to match
-/// `record/engine.rs` construction and callers.
-pub(super) type MonitorSlot = parking_lot::Mutex<Arc<Monitor>>;
+/// picks another device. Uses a poison-recovering `std::sync::Mutex` to
+/// avoid `parking_lot` priority inversion on audio threads.
+pub(super) type MonitorSlot = super::Lock<Arc<Monitor>>;
 
 /// Feeds one audio source to the monitor whenever its settings say it is
 /// heard.

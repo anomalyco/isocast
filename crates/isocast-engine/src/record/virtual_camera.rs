@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::program::{Compositor, Feed};
 use super::scenes::ProgramScenes;
-use crate::cover::{CameraCover, Cover};
+use crate::cover::{CameraCover, Cover, CoverOutput};
 use crate::gpu::{FrameImporter, Gpu, InFlight, PendingFrame};
 use crate::pacing::Wake;
 use crate::render::{Layer, Renderer};
@@ -32,6 +32,18 @@ pub trait CameraSink<F>: Send {
     /// Re-send only an already delivered, converted frame. No input/GPU work.
     fn repeat_last(&mut self) -> Result<bool> {
         Ok(false)
+    }
+    /// Drop any retained or deferred frame so a new reader or `repeat_last`
+    /// cannot observe a pre-cover picture. Sequence numbers stay monotonic.
+    fn clear_last(&mut self) {}
+    /// Attach the shared cover gate before the first `send` so sinks with
+    /// their own reader threads can gate writes with `CoverOutput::begin`.
+    fn set_cover(&mut self, _cover: Arc<Cover>) {}
+    /// Send a frame tagged with the `Cover::times` generation sampled before
+    /// its cover check. Sinks with asynchronous readers override this to drop
+    /// frames invalidated before or during delivery.
+    fn send_with_cover(&mut self, frame: &F, pts: Time, _generation: u64) -> Result<bool> {
+        self.send(frame, pts)
     }
     fn close(&mut self) -> Result<()> {
         Ok(())
@@ -191,11 +203,13 @@ pub(super) fn start<P: Platform>(
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                         let initial = status.lock().clone();
-                        let sink = platform.virtual_camera_sink(
+                        let mut sink = platform.virtual_camera_sink(
                             initial.width,
                             initial.height,
                             initial.fps,
                         )?;
+                        sink.set_cover(cover.clone());
+                        let cover_output = cover.output("the virtual camera", None);
                         let size = (initial.width, initial.height);
                         // Don't compile GPU pipelines at start on a governed camera:
                         // a held camera and a matching program canvas need no draw.
@@ -225,8 +239,10 @@ pub(super) fn start<P: Platform>(
                             ready,
                             size,
                             cover,
+                            cover_output,
                             camera,
                             last_sent: None,
+                            sink_has_last: false,
                         };
                         let result = loop {
                             let result = isocast_diagnostics::contain("camera GPU draw", || {
@@ -248,6 +264,7 @@ pub(super) fn start<P: Platform>(
                             {
                                 output.draw = None;
                                 (output.completed, output.ready) = sync_channel(6);
+                                output.clear_if_stale();
                                 output.sink.retire_video();
                                 while platform.retiring_video() && !stop.load(Ordering::Acquire) {
                                     repeat(&status, &mut output)?;
@@ -318,8 +335,10 @@ struct Output<P: Platform> {
     ready: Receiver<Ready<P::Frame>>,
     size: (u32, u32),
     cover: Arc<Cover>,
+    cover_output: CoverOutput,
     camera: Arc<CameraCover>,
     last_sent: Option<(Time, Option<u64>)>,
+    sink_has_last: bool,
 }
 
 impl<P: Platform> Output<P> {
@@ -329,6 +348,29 @@ impl<P: Platform> Output<P> {
     fn hiding(&self) -> bool {
         (self.cover.is_on() && self.camera.shown.load(Ordering::SeqCst) < self.cover.times())
             || (self.last_sent.is_some() && !can_repeat(&self.cover, self.last_sent))
+    }
+
+    /// Clear the sink's retained picture once when Cover invalidates it, while
+    /// keeping `last_sent` so `hiding()` stays true until a fresh frame lands.
+    fn clear_if_stale(&mut self) {
+        clear_stale_last(
+            &self.cover,
+            self.last_sent,
+            &mut self.sink_has_last,
+            self.sink.as_mut(),
+        );
+    }
+}
+
+fn clear_stale_last<F>(
+    cover: &Cover,
+    last_sent: Option<(Time, Option<u64>)>,
+    sink_has_last: &mut bool,
+    sink: &mut dyn CameraSink<F>,
+) {
+    if *sink_has_last && !can_repeat(cover, last_sent) {
+        sink.clear_last();
+        *sink_has_last = false;
     }
 }
 
@@ -391,6 +433,7 @@ fn run<P: Platform>(
     let mut latencies = Vec::with_capacity(600);
     let mut limit = None;
     loop {
+        output.clear_if_stale();
         if platform.reconnect_live_video() && platform.retiring_video() {
             return Ok(true);
         }
@@ -415,6 +458,7 @@ fn run<P: Platform>(
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
+        output.clear_if_stale();
         // Skip overdue ticks, never replay a backlog into the sink.
         let now = platform.now();
         // A paused preview holds its last picture: not one to be hidden.
@@ -563,10 +607,36 @@ fn overdue(start: u64, end: u64, fps: u32, live_fps: u32) -> u64 {
 }
 
 fn repeat<P: Platform>(status: &Mutex<VirtualCameraStatus>, output: &mut Output<P>) -> Result<()> {
+    output.clear_if_stale();
     if output.hiding() || !can_repeat(&output.cover, output.last_sent) {
         return Ok(());
     }
+    let generation = match output.last_sent {
+        Some((_, Some(generation))) => generation,
+        Some((_, None)) => output.cover.times(),
+        None => return Ok(()),
+    };
+    let Some(write) = output.cover_output.begin(generation) else {
+        output.clear_if_stale();
+        return Ok(());
+    };
+    if !can_repeat(&output.cover, output.last_sent) {
+        clear_stale_last(
+            &output.cover,
+            output.last_sent,
+            &mut output.sink_has_last,
+            output.sink.as_mut(),
+        );
+        return Ok(());
+    }
     let sent = output.sink.repeat_last()?;
+    clear_stale_last(
+        &output.cover,
+        output.last_sent,
+        &mut output.sink_has_last,
+        output.sink.as_mut(),
+    );
+    drop(write);
     let mut status = status.lock();
     if sent {
         status.frames_sent += 1;
@@ -651,6 +721,7 @@ fn receive<P: Platform>(
     latencies: &mut Vec<f64>,
     fps: u32,
 ) -> Result<()> {
+    output.clear_if_stale();
     // A draw queued before the pause must not trigger a new draw or readback.
     if P::CAMERA_IS_MONITOR && crate::governor::monitor_fps(fps) == 0 && !output.hiding() {
         return Ok(());
@@ -692,13 +763,36 @@ fn send<P: Platform>(
     fps: u32,
 ) -> Result<()> {
     // Includes a GPU completion that missed both edges of the cover.
+    output.clear_if_stale();
+    let generation = covered.unwrap_or_else(|| output.cover.times());
+    let Some(write) = output.cover_output.begin(generation) else {
+        output.clear_if_stale();
+        status.lock().frames_dropped += 1;
+        return Ok(());
+    };
     if !can_send(&output.cover, pts, covered) {
+        clear_stale_last(
+            &output.cover,
+            output.last_sent,
+            &mut output.sink_has_last,
+            output.sink.as_mut(),
+        );
         status.lock().frames_dropped += 1;
         return Ok(());
     }
-    let sent = output.sink.send(&buffer, pts)?;
-    let percentiles = if sent {
+    let sent = output.sink.send_with_cover(&buffer, pts, generation)?;
+    if sent {
         output.last_sent = Some((pts, covered));
+        output.sink_has_last = true;
+        clear_stale_last(
+            &output.cover,
+            output.last_sent,
+            &mut output.sink_has_last,
+            output.sink.as_mut(),
+        );
+    }
+    drop(write);
+    let percentiles = if sent {
         if let Some(times) = covered {
             output.camera.shown.fetch_max(times, Ordering::SeqCst);
         }
@@ -813,6 +907,39 @@ mod cadence_tests {
         assert!(camera.running.load(Ordering::SeqCst));
         drop(running);
         assert!(!camera.running.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn clear_stale_last_clears_once_per_cover_invalidation() {
+        use super::*;
+        struct SpySink(usize);
+        impl CameraSink<()> for SpySink {
+            fn send(&mut self, _: &(), _: Time) -> Result<bool> {
+                Ok(true)
+            }
+            fn clear_last(&mut self) {
+                self.0 += 1;
+            }
+        }
+        let gate = Cover::default();
+        let mut sink = SpySink(0);
+        let mut has_last = true;
+        let live = Some((Time::from_nanos(25), None));
+        clear_stale_last(&gate, live, &mut has_last, &mut sink);
+        assert_eq!((sink.0, has_last), (0, true));
+        gate.on(Time::from_nanos(30), false);
+        clear_stale_last(&gate, live, &mut has_last, &mut sink);
+        clear_stale_last(&gate, live, &mut has_last, &mut sink);
+        assert_eq!((sink.0, has_last), (1, false));
+        let gen1 = gate.times();
+        has_last = true;
+        let card1 = Some((Time::from_nanos(30), Some(gen1)));
+        gate.off(Time::from_nanos(31));
+        clear_stale_last(&gate, card1, &mut has_last, &mut sink);
+        assert_eq!((sink.0, has_last), (1, true));
+        gate.on(Time::from_nanos(40), true);
+        clear_stale_last(&gate, card1, &mut has_last, &mut sink);
+        assert_eq!((sink.0, has_last), (2, false));
     }
     #[test]
     fn overdue_counts_only_sends_due_before_the_wake_tick() {

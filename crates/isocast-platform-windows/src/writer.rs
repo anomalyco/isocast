@@ -23,7 +23,7 @@ use crate::encoder::{
     release_if_stale, set_priority, should_hold_iso,
 };
 use crate::{Frame, VideoEncoding, WindowsVideoEncoder};
-use audio::{AudioTrack, MAX_BATCH, MAX_HELD, RATE};
+use audio::{AudioTrack, BLOCK, MAX_BATCH, MAX_HELD, RATE};
 use recovery::{CodecFault, Recovery};
 
 const FRAME_DURATION: u32 = 2000;
@@ -39,6 +39,18 @@ const ADMISSION_WAIT: Duration = Duration::from_millis(100);
 // Admission/no-output retry limit, not a deadline around native COM calls or
 // worker joins; those can block in the provider.
 const DRAIN_WAIT: Duration = Duration::from_secs(5);
+/// Leave 60 s of recording plus 10 s of tail-silence padding before the
+/// container's sample index budget runs out.
+const SPLIT_HEADROOM_SECS: u64 = 70;
+
+pub(crate) fn below_split_headroom(remaining: usize, fps: u32, audio_tracks: usize) -> bool {
+    let video = u64::from(fps.max(1))
+        .saturating_mul(SPLIT_HEADROOM_SECS)
+        .saturating_add(1);
+    let audio_per_track = (u64::from(RATE) * SPLIT_HEADROOM_SECS).div_ceil(BLOCK);
+    let headroom = video.saturating_add(audio_per_track.saturating_mul(audio_tracks as u64));
+    (remaining as u64) < headroom
+}
 
 struct Pending {
     pts: Time,
@@ -344,6 +356,19 @@ impl VideoWriter {
         )?);
         self.decoder_config = Some(config);
         Ok(())
+    }
+
+    fn remaining_sample_budget(&self) -> usize {
+        let mut used = self.accepted;
+        for track in &self.audio {
+            used = used.saturating_add(track.packet_budget(track.input_frames));
+        }
+        let by_input =
+            usize::try_from((mp4::MAX_SAMPLES as u64).saturating_sub(used)).unwrap_or(usize::MAX);
+        match &self.mux {
+            Some(mux) => by_input.min(mux.progress().remaining_samples),
+            None => by_input,
+        }
     }
 
     fn check_budget(&self, video: u64, audio: Option<(usize, u64)>, repeat: bool) -> Result<()> {
@@ -1348,7 +1373,8 @@ impl VideoWriter {
                     )
                 })
                 .min(),
-            remaining_samples: mp4::MAX_SAMPLES - samples as usize,
+            remaining_samples: mp4::MAX_SAMPLES
+                .saturating_sub(usize::try_from(samples).unwrap_or(usize::MAX)),
             accepted_video_frames: 0,
             accepted_audio_packets: packets,
         })
@@ -1629,6 +1655,16 @@ impl FileWriter for VideoWriter {
 
     fn lost_frames(&mut self) -> u64 {
         self.take_losses()
+    }
+
+    fn needs_split(&self) -> bool {
+        !self.closed
+            && self.failed.is_none()
+            && below_split_headroom(
+                self.remaining_sample_budget(),
+                self.spec.video.fps,
+                self.audio.len(),
+            )
     }
 }
 

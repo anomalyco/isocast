@@ -34,7 +34,9 @@ use super::file::{
 };
 use super::frame_stream::{self, FrameFeed};
 use super::iso_frames::IsoFrames;
-use super::mix::{MIX_DELAY, MicFrame, MixEdit, Mixer, ProgramAudio, SourceMeter, StereoMeter};
+use super::mix::{
+    MIX_DELAY, MicFrame, MixEdit, MixWake, MixWakers, Mixer, ProgramAudio, SourceMeter, StereoMeter,
+};
 use super::monitor::{Closing, Monitor, MonitorSlot, Tap};
 use super::pointer_log::PointerLog;
 use super::program::{self, Compositor, DrawOutputs, Feed};
@@ -188,6 +190,7 @@ impl<T> RouteLock<T> {
 pub(crate) struct Routes<F> {
     list: RouteLock<Vec<Route<F>>>,
     next: AtomicU64,
+    mix_wakers: MixWakers,
 }
 
 struct Route<F> {
@@ -213,7 +216,18 @@ impl<F> Default for Routes<F> {
         Self {
             list: RouteLock::new(Vec::new()),
             next: AtomicU64::new(0),
+            mix_wakers: MixWakers::default(),
         }
+    }
+}
+
+impl<F> Routes<F> {
+    pub(super) fn watch_add(&self, wake: &Arc<MixWake>) {
+        self.mix_wakers.watch(wake);
+    }
+
+    pub(super) fn earliest_from(&self) -> Option<Time> {
+        self.list.read().iter().map(|route| route.from).min()
     }
 }
 
@@ -264,6 +278,7 @@ impl<F: Clone> Routes<F> {
             gap,
             recording_audio,
         });
+        self.mix_wakers.notify();
         key
     }
 
@@ -1478,7 +1493,7 @@ impl<P: Platform> Engine<P> {
             program_meter: Arc::default(),
             frame_streams: Arc::default(),
             opus_stream: Mutex::default(),
-            monitor: Arc::new(Mutex::new(monitor)),
+            monitor: Arc::new(Lock::new(monitor)),
             loudest: Critical::new(BTreeMap::new()),
             recording: AtomicBool::new(false),
             audio_stops: Mutex::new(None),
@@ -1670,7 +1685,8 @@ impl<P: Platform> Engine<P> {
         }
         drop(sources);
         drop(stingers);
-        drop(Closing(inner.monitor.lock().clone()));
+        let monitor = inner.monitor.lock().clone();
+        drop(Closing(monitor));
         // A tap holds these routes itself, so they outlive the engine:
         // dropping the outputs is what tells a stream the program ended.
         inner.main.program_video.clear();
@@ -4131,11 +4147,9 @@ fn ensure_mixer<P: Platform>(
             program.clone(),
         );
         mixer.set_filters(inner.control.audio_filters.clone());
+        mixer.set_nudge(tx.clone());
         let (edit, edits) = mpsc::channel();
-        let shared = Arc::new(Shared {
-            epoch,
-            end: AtomicI64::new(i64::MAX),
-        });
+        let shared = Arc::new(Shared::new(epoch));
         let thread = thread::spawn({
             let fault_inner = inner.clone();
             let platform = inner.platform.clone();
@@ -4223,6 +4237,7 @@ fn ensure_mixer<P: Platform>(
         inner.wake.notify_all();
         return;
     }
+    program.wake();
     mixer.inputs = wanted;
     for (track, id, mixed) in connect {
         let source = reader(&id).clone();
@@ -4252,6 +4267,7 @@ fn stop_mixer<P: Platform>(inner: &Inner<P>, mut mixer: MixerRun<P::Frame>) {
         route.source.remove(route.key);
     }
     mixer.shared.stop_at(inner.platform.now());
+    let _ = mixer.tx.try_send(Packet::Skipped { pts: Time::MAX });
     if let Some(thread) = mixer.thread.take() {
         let _ = thread.join();
     }
@@ -7015,10 +7031,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
         (after.ticks_since(engine_epoch, fps).max(0) + 1) as u64,
         fps,
     );
-    let shared = Arc::new(Shared {
-        epoch,
-        end: AtomicI64::new(i64::MAX),
-    });
+    let shared = Arc::new(Shared::new(epoch));
     let mut clock =
         super::pause::RecordingClock::new(epoch, plans.iter().map(|plan| plan.spec.video.fps));
     clock.iso_sources.extend(
@@ -7495,7 +7508,8 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                         })
                         .collect();
                     let mut status = live_status(&current.plans, levels, shared, now, &clock);
-                    status.monitor = inner.monitor.lock().status();
+                    let monitor = inner.monitor.lock().clone();
+                    status.monitor = monitor.status();
                     status.handover = control.handover(now);
                     // While frames or audio are being lost, see whether the
                     // disk is why.
@@ -7572,6 +7586,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                             let drain = at.as_nanos();
                             if drain > 0 {
                                 control.mix_drain_until.fetch_max(drain, Ordering::Release);
+                                control.wake_mixers();
                                 pause_drain_until = drain;
                             }
                             last_committed_pause = Some(at);
@@ -8083,6 +8098,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
             control
                 .mix_drain_until
                 .store(until.as_nanos(), Ordering::Release);
+            control.wake_mixers();
         }
         // Files finish themselves once their last frame and audio arrive.
         // Keep the full capture/mixer allowance for missing or late inputs,
@@ -8628,13 +8644,82 @@ mod tests {
     }
 
     #[test]
+    fn idle_mixer_parks_without_polling_and_wakes_on_output_and_stop() {
+        let platform = inert::Inert::default();
+        let epoch = platform.now();
+        let shared = Arc::new(Shared::new(epoch));
+        let program = Arc::<ProgramAudio<()>>::default();
+        let (tx, input) = sync_channel(MIX_QUEUE_DEPTH);
+        let mut mixer = Mixer::new(
+            Vec::new(),
+            Default::default(),
+            input,
+            Arc::default(),
+            program.clone(),
+        );
+        mixer.set_nudge(tx.clone());
+        let (_edit_tx, edits) = mpsc::channel();
+        let start_calls = platform.now_calls.load(Ordering::Relaxed);
+        let worker = {
+            let platform = platform.clone();
+            let shared = shared.clone();
+            thread::spawn(move || mixer.run(&platform, &shared, 0, None, edits))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while platform.now_calls.load(Ordering::Relaxed) == start_calls {
+            assert!(std::time::Instant::now() < deadline, "mixer never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(20));
+        let parked = platform.now_calls.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            platform.now_calls.load(Ordering::Relaxed),
+            parked,
+            "idle mixer must not poll while parked"
+        );
+        // Jump 1 hour while parked, then attach a route from `epoch`: the mixer
+        // must wake and skip the idle hour (clamped to the 4 s slack floor).
+        platform
+            .clock_offset_ns
+            .store(3_600_000_000_000, Ordering::Relaxed);
+        let attach_at = platform.now();
+        let (out_tx, out_rx) = sync_channel(64);
+        let key = program
+            .routes
+            .add_counted(out_tx.into(), 0, epoch, None, None, false);
+        let first = out_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("attaching an output wakes the idle mixer");
+        let Packet::Audio { pts, .. } = first else {
+            panic!("expected mixed audio block");
+        };
+        assert!(
+            pts >= attach_at - Duration::from_secs(5),
+            "expected idle skip near {}, got {}",
+            attach_at.as_nanos(),
+            pts.as_nanos()
+        );
+        program.routes.remove(key);
+        thread::sleep(Duration::from_millis(30));
+        shared.stop_at(platform.now());
+        let stop_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() {
+            assert!(
+                std::time::Instant::now() < stop_deadline,
+                "idle mixer did not stop"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        worker.join().unwrap();
+        drop(tx);
+    }
+
+    #[test]
     fn a_late_mixer_uses_all_the_audio_that_already_arrived() {
         let platform = inert::Inert::default();
         let epoch = Time::from_nanos(0);
-        let shared = Shared {
-            epoch,
-            end: AtomicI64::new(epoch.add_ticks(5, 100).as_nanos()),
-        };
+        let shared = Shared::with_end(epoch, epoch.add_ticks(5, 100));
         let program = Arc::<ProgramAudio<()>>::default();
         let (tx, output) = sync_channel(5);
         program
@@ -8925,6 +9010,7 @@ iso = {iso}
             pub screen: Option<HideHook>,
             pub hides: bool,
             pub clock_offset_ns: Arc<std::sync::atomic::AtomicI64>,
+            pub now_calls: Arc<std::sync::atomic::AtomicU64>,
         }
 
         impl Inert {
@@ -9050,6 +9136,8 @@ iso = {iso}
 
             fn now(&self) -> Time {
                 static ORIGIN: OnceLock<Instant> = OnceLock::new();
+                self.now_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let nanos = ORIGIN.get_or_init(Instant::now).elapsed().as_nanos();
                 let base = i64::try_from(nanos).unwrap_or(i64::MAX);
                 let extra = self
@@ -9490,10 +9578,7 @@ encoder = { codec = "hevc", quality = 70 }
             epoch,
             Local::now(),
         );
-        let shared = Shared {
-            epoch,
-            end: AtomicI64::new(i64::MAX),
-        };
+        let shared = Shared::new(epoch);
         let s = clock
             .recovery
             .interrupted(

@@ -95,6 +95,12 @@ impl Event {
         Ok(Self(unsafe { CreateEventW(None, false, false, None) }?))
     }
 
+    /// Manual-reset kernel event: once signaled, it stays signaled and wakes
+    /// every concurrent and subsequent waiter.
+    pub(crate) fn manual_reset() -> Result<Self> {
+        Ok(Self(unsafe { CreateEventW(None, true, false, None) }?))
+    }
+
     pub(crate) fn handle(&self) -> HANDLE {
         self.0
     }
@@ -375,6 +381,38 @@ mod tests {
                 |_| Ok(()),
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn manual_reset_event_stays_signaled_unlike_auto_reset() {
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        let auto = Event::new().unwrap();
+        auto.signal();
+        assert_eq!(
+            unsafe { WaitForSingleObject(auto.handle(), 0) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(auto.handle(), 0) },
+            WAIT_TIMEOUT
+        );
+
+        let manual = Event::manual_reset().unwrap();
+        assert_eq!(
+            unsafe { WaitForSingleObject(manual.handle(), 0) },
+            WAIT_TIMEOUT
+        );
+        manual.signal();
+        assert_eq!(
+            unsafe { WaitForSingleObject(manual.handle(), 0) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(manual.handle(), 0) },
+            WAIT_OBJECT_0
         );
     }
 }
