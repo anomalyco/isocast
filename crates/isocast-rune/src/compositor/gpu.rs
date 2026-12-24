@@ -1,5 +1,6 @@
-//! A pipeline per attachment format and one immutable placement per visible
-//! ring and geometry. Bindings cache texture views, never the slot's lease.
+//! A pipeline per attachment format and one reusable placement uniform buffer
+//! per visible mark site. Bindings cache texture views per `(ring, slot)`,
+//! never the slot's lease.
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use rune::wgpu::{self, util::DeviceExt};
 pub(super) struct Video {
     device: Option<DeviceKey>,
     pipelines: HashMap<wgpu::TextureFormat, Pipeline>,
-    #[cfg(windows)]
     registration_error: Option<String>,
+    reset_feeds: bool,
 }
 
 impl Video {
@@ -24,25 +25,32 @@ impl Video {
 
     pub(super) fn release(&mut self) {
         self.pipelines.clear();
+        if self.device.take().is_some() {
+            self.reset_feeds = true;
+        }
+        self.registration_error = None;
+        isocast_client::shared::release_gpu();
     }
 
     /// Returns false when Rune can use its default UI path.
     pub(super) fn render(&mut self, frame: &mut rune::Frame<'_, crate::App>) -> bool {
         let device = frame.device;
+        let queue = frame.queue;
         let key = frame.device_key();
         if self.device.is_some_and(|previous| previous != key) {
             // A host can also move to a new device without a loss callback.
             self.release();
-        } else if self.device.is_none() {
+        }
+        if self.device.is_none() {
             self.device = Some(key);
-            // Also cover a Rune-owned device if the startup adapter was
-            // unavailable. SharedFrame::texture checks the allocation LUID.
-            #[cfg(windows)]
-            {
-                self.registration_error = isocast_client::shared::register_gpu(device, frame.queue)
-                    .err()
-                    .map(|e| format!("{e:#}"));
-            }
+            // Also cover a Rune-owned or post-TDR replacement device.
+            // SharedFrame::texture checks the allocation LUID and queue.
+            self.registration_error = isocast_client::shared::register_gpu(device, queue)
+                .err()
+                .map(|e| format!("{e:#}"));
+        }
+        if std::mem::take(&mut self.reset_feeds) {
+            frame.rt.state.feeds.restart_shared();
         }
 
         if frame.effect_slots().next().is_none() {
@@ -55,28 +63,35 @@ impl Video {
         let clear = frame.rt.clear_color();
         frame.prepare_ui();
         let feeds = &frame.rt.state.feeds;
+        // A multiview can show one mark in more than one place; give each
+        // occurrence its own uniform buffer so `write_buffer` never collides.
+        let mut seen: Vec<(u32, u32)> = Vec::new();
         frame
             .ui
             .draw_with(frame.encoder, frame.target, clear, &mut |pass, site| {
                 let Some(source) = feeds.gpu_frame(site.mark) else {
                     return;
                 };
-                // A replacement device may reuse wgpu ids. The client's cached
-                // slot textures and Windows release queue belong to the original.
-                if self.device != Some(key) {
-                    feeds.gpu_error(site.mark, "The preview GPU changed".into());
-                    return;
-                }
-                #[cfg(windows)]
                 if let Some(error) = &self.registration_error {
                     feeds.gpu_error(site.mark, error.clone());
                     return;
                 }
+                let occurrence = match seen.iter_mut().find(|(mark, _)| *mark == site.mark) {
+                    Some((_, count)) => {
+                        let at = *count;
+                        *count += 1;
+                        at
+                    }
+                    None => {
+                        seen.push((site.mark, 1));
+                        0
+                    }
+                };
                 let pipeline = self
                     .pipelines
                     .entry(site.format)
                     .or_insert_with(|| Pipeline::new(device, site.format));
-                if let Err(error) = pipeline.draw(device, pass, site, source) {
+                if let Err(error) = pipeline.draw(device, queue, pass, site, occurrence, source) {
                     feeds.gpu_error(site.mark, format!("{error:#}"));
                 }
             });
@@ -92,12 +107,14 @@ impl Video {
 struct Pipeline {
     render: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
-    pictures: HashMap<(u64, Placement), Picture>,
+    pictures: HashMap<(u32, u32), Picture>,
 }
 
 struct Picture {
-    placement: wgpu::Buffer,
-    slots: HashMap<u32, wgpu::BindGroup>,
+    buffer: wgpu::Buffer,
+    placement: Placement,
+    ring: u64,
+    slots: HashMap<(u64, u32), wgpu::BindGroup>,
     visible: bool,
 }
 
@@ -152,29 +169,49 @@ impl Pipeline {
     fn draw(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'_>,
         site: &EffectSite<'_>,
+        occurrence: u32,
         frame: Arc<SharedFrame>,
     ) -> anyhow::Result<()> {
         let [_, _, width, height] = site.instance.rect;
         if width <= 0.0 || height <= 0.0 || site.opacity <= 0.0 {
+            crate::preview::release_later(frame);
             return Ok(());
         }
         let (ring, slot) = frame.cache_key();
         let placement = placement(site);
-        let picture = self.pictures.entry((ring, placement)).or_insert_with(|| {
-            let bytes = placement.map(|row| row.map(u32::to_ne_bytes));
-            Picture {
-                placement: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Isocast preview placement"),
-                    contents: bytes.as_flattened().as_flattened(),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                }),
-                slots: HashMap::new(),
-                visible: false,
+        let picture = match self.pictures.entry((site.mark, occurrence)) {
+            Entry::Occupied(entry) => {
+                let picture = entry.into_mut();
+                if picture.placement != placement {
+                    let bytes = placement.map(|row| row.map(u32::to_ne_bytes));
+                    queue.write_buffer(&picture.buffer, 0, bytes.as_flattened().as_flattened());
+                    picture.placement = placement;
+                }
+                if picture.ring != ring {
+                    picture.slots.clear();
+                    picture.ring = ring;
+                }
+                picture
             }
-        });
-        let group = match picture.slots.entry(slot) {
+            Entry::Vacant(entry) => {
+                let bytes = placement.map(|row| row.map(u32::to_ne_bytes));
+                entry.insert(Picture {
+                    buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Isocast preview placement"),
+                        contents: bytes.as_flattened().as_flattened(),
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    }),
+                    placement,
+                    ring,
+                    slots: HashMap::new(),
+                    visible: false,
+                })
+            }
+        };
+        let group = match picture.slots.entry((ring, slot)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let texture = frame.texture(device)?;
@@ -185,7 +222,7 @@ impl Pipeline {
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: picture.placement.as_entire_binding(),
+                            resource: picture.buffer.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -206,7 +243,7 @@ impl Pipeline {
         // Rune submits after this hook. A queue callback here would fence the
         // *previous* submit; a pass callback travels with these exact reads.
         // On Windows SharedFrame's final drop also signals the DX12 fence.
-        pass.on_submitted_work_done(move || drop(frame));
+        pass.on_submitted_work_done(move || crate::preview::release_later(frame));
         Ok(())
     }
 }

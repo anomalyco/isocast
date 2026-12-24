@@ -263,7 +263,23 @@ pub fn init(devices: &Devices, options: &InitOptions) -> Result<Initialized, Str
         ));
         let kind = match permissions.camera {
             Permission::Granted | Permission::NotDetermined | Permission::Unknown => {
-                iso.push("camera".to_string());
+                if camera.suspended {
+                    notes.push(
+                        "The camera is left out of ISO recording while it is suspended so \
+                         recording can start; add \"camera\" to recording.iso.sources once it is \
+                         available."
+                            .into(),
+                    );
+                } else if permissions.camera == Permission::NotDetermined {
+                    notes.push(
+                        "The camera is left out of ISO recording until camera access is granted \
+                         so recording can start; add \"camera\" to recording.iso.sources after \
+                         allowing it."
+                            .into(),
+                    );
+                } else {
+                    iso.push("camera".to_string());
+                }
                 if permissions.camera == Permission::NotDetermined {
                     notes.push(
                         crate::platform_text::select_linux("macOS asks for camera access the first time the camera is used; \
@@ -972,5 +988,53 @@ mod tests {
             })
             .collect();
         assert_eq!(rects, [[40, 40, 1000, 563], [40, 643, 1000, 1237]]);
+    }
+
+    #[test]
+    fn unready_camera_stays_in_scenes_without_iso() {
+        let mut suspended = devices(
+            vec![camera("MacBook Pro Camera", CameraKind::BuiltIn, true)],
+            Permission::Granted,
+        );
+        let made = init(&suspended, &InitOptions::default()).unwrap();
+        assert!(made.problems.is_empty(), "{:?}", made.problems);
+        assert_eq!(made.setup.scenes.len(), 3);
+        assert!(matches!(
+            made.setup.source("camera").unwrap().kind,
+            SourceKind::Camera(_)
+        ));
+        assert_eq!(made.setup.recording.iso.sources, ["screen"]);
+        assert!(
+            made.notes
+                .iter()
+                .any(|n| n.contains("recording.iso.sources"))
+        );
+
+        let mut unasked = devices(
+            vec![camera("Webcam", CameraKind::External, false)],
+            Permission::Granted,
+        );
+        unasked.permissions.camera = Permission::NotDetermined;
+        let made = init(&unasked, &InitOptions::default()).unwrap();
+        assert!(made.problems.is_empty(), "{:?}", made.problems);
+        assert_eq!(made.setup.scenes.len(), 3);
+        assert_eq!(made.setup.recording.iso.sources, ["screen"]);
+        assert!(
+            made.notes
+                .iter()
+                .any(|n| n.contains("recording.iso.sources"))
+        );
+
+        unasked.permissions.camera = Permission::Unknown;
+        let made = init(&unasked, &InitOptions::default()).unwrap();
+        assert!(made.problems.is_empty(), "{:?}", made.problems);
+        assert_eq!(made.setup.recording.iso.sources, ["screen", "camera"]);
+
+        suspended.permissions.screen_recording = Permission::Denied;
+        suspended.permissions.camera = Permission::Unknown;
+        let made = init(&suspended, &InitOptions::default()).unwrap();
+        assert!(made.problems.is_empty(), "{:?}", made.problems);
+        assert!(made.setup.recording.iso.sources.is_empty());
+        assert!(!made.setup.recording.iso.enabled);
     }
 }

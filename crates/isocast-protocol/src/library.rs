@@ -784,6 +784,117 @@ impl Profile {
             governor: Default::default(),
         }
     }
+
+    /// Check this profile's own fields, whatever scene collection it is paired
+    /// with: its version, its extra-canvas ids, and its `vertical` and
+    /// `canvases` outputs (each paired individually with an 8192×8192 stub so
+    /// [`Setup::from_parts`] does not drop them). `canvases` is not capped at
+    /// [`crate::MAX_EXTRA_CANVASES`] because a profile retains parked canvases
+    /// across multiple scene collections.
+    pub fn validate(&self) -> Vec<Issue> {
+        let mut problems = Vec::new();
+        if self.version != SETUP_VERSION {
+            problems.push(Issue {
+                path: "version".into(),
+                message: format!(
+                    "unsupported version {}; expected {SETUP_VERSION}",
+                    self.version
+                ),
+            });
+        }
+        if self
+            .vertical
+            .as_ref()
+            .is_some_and(|v| v.id.as_deref().is_some_and(|id| id != "vertical"))
+        {
+            problems.push(Issue {
+                path: "vertical.id".into(),
+                message: "[vertical]'s id is always `vertical`; leave it out, or move this canvas \
+                          to [[canvases]]"
+                    .into(),
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut valid_canvases = Vec::new();
+        for (i, canvas) in self.canvases.iter().enumerate() {
+            let path = format!("canvases[{i}].id");
+            let Some(id) = canvas.id.as_deref() else {
+                problems.push(Issue {
+                    path,
+                    message: "each [[canvases]] entry needs an id, like \"shorts\"".into(),
+                });
+                continue;
+            };
+            if id != id.trim() {
+                problems.push(Issue {
+                    path,
+                    message: format!(
+                        "canvas {id:?}: a canvas id uses lowercase letters, digits and dashes, at \
+                         most {}",
+                        crate::MAX_CANVAS_ID_LEN
+                    ),
+                });
+                continue;
+            }
+            match crate::CanvasId::parse(id) {
+                Err(message) => problems.push(Issue { path, message }),
+                Ok(parsed) if parsed.is_main() || parsed.is_vertical() => problems.push(Issue {
+                    path,
+                    message: format!(
+                        "{id:?} is reserved: `main` is the setup's canvas and `vertical` its \
+                         [vertical] one; pick another id"
+                    ),
+                }),
+                Ok(parsed) if !seen.insert(parsed) => problems.push(Issue {
+                    path,
+                    message: format!("{id:?} is used by another canvas"),
+                }),
+                Ok(_) => valid_canvases.push((i, canvas)),
+            }
+        }
+        let stub = |id: Option<String>| CollectionVertical {
+            id,
+            name: None,
+            width: 8192,
+            height: 8192,
+            follow_main: true,
+        };
+        let mut base_collection = Collection::blank("", 8192, 8192);
+        base_collection.vertical = self.vertical.as_ref().map(|_| stub(None));
+        let mut base_profile = self.clone();
+        base_profile.canvases.clear();
+        let base_setup = Setup::from_parts(base_collection, base_profile.clone());
+        problems.extend(
+            base_setup
+                .validate()
+                .into_iter()
+                .filter(|issue| part_of(&issue.path) == Some(LibraryKind::Profile)),
+        );
+        // Validate each extra canvas on its own rather than together: a profile
+        // keeps parked canvases across collections, so they may outnumber
+        // MAX_EXTRA_CANVASES or share recording filenames with each other.
+        base_profile.vertical = None;
+        base_profile.stream = None;
+        base_profile.hotkeys = Default::default();
+        base_profile.chat = Default::default();
+        for (i, canvas) in valid_canvases {
+            let mut collection = Collection::blank("", 8192, 8192);
+            collection.canvases = vec![stub(canvas.id.clone())];
+            let mut single = base_profile.clone();
+            single.canvases = vec![canvas.clone()];
+            let setup = Setup::from_parts(collection, single);
+            for mut issue in setup.validate() {
+                if let Some(rest) = issue.path.strip_prefix("canvases[0]")
+                    && part_of(&issue.path) == Some(LibraryKind::Profile)
+                {
+                    let path = format!("canvases[{i}]{rest}");
+                    issue.path = path;
+                    problems.push(issue);
+                }
+            }
+        }
+        problems
+    }
 }
 
 /// Read a collection or profile from TOML, or JSON if `json`; a JSON error
@@ -1228,5 +1339,125 @@ mod tests {
         assert_eq!(setup.validate(), Vec::new());
         assert_eq!(slug("Ryan's Stream (2)", "x"), "ryan-s-stream-2");
         assert_eq!(slug("…", "collection"), "collection");
+    }
+
+    #[test]
+    fn profile_validate_checks_version_and_extra_canvases() {
+        assert_eq!(Profile::starter("Default").validate(), Vec::new());
+
+        let mut bad = Profile::starter("Bad");
+        bad.version = SETUP_VERSION + 1;
+        bad.vertical = Some(ProfileVertical {
+            id: Some("other".into()),
+            fps: Some(0),
+            stream: Some(
+                serde_json::from_value(serde_json::json!({
+                    "service": "twitch",
+                    "server": "rtmp://live.twitch.tv/app/live_secret",
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        });
+        bad.canvases = vec![
+            ProfileVertical::default(),
+            ProfileVertical {
+                id: Some("main".into()),
+                ..Default::default()
+            },
+            ProfileVertical {
+                id: Some("bad_id".into()),
+                ..Default::default()
+            },
+            ProfileVertical {
+                id: Some("shorts".into()),
+                fps: Some(0),
+                stream: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "service": "custom",
+                        "server": "rtmp://u:p@example.com/app",
+                    }))
+                    .unwrap(),
+                ),
+                ..Default::default()
+            },
+            ProfileVertical {
+                id: Some("shorts".into()),
+                ..Default::default()
+            },
+            ProfileVertical {
+                id: Some(" pad ".into()),
+                ..Default::default()
+            },
+        ];
+        let issues = bad.validate();
+        let paths: Vec<&str> = issues.iter().map(|i| i.path.as_str()).collect();
+        for want in [
+            "version",
+            "vertical.id",
+            "vertical.fps",
+            "vertical.stream.server",
+            "canvases[0].id",
+            "canvases[1].id",
+            "canvases[2].id",
+            "canvases[3].fps",
+            "canvases[3].stream.server",
+            "canvases[4].id",
+            "canvases[5].id",
+        ] {
+            assert!(paths.contains(&want), "missing {want} in {issues:?}");
+        }
+        assert!(issues.iter().all(|i| !i.message.contains("live_secret")));
+
+        let mut full = Profile::starter("Full");
+        full.vertical = Some(ProfileVertical {
+            fps: Some(30),
+            recording: Some(VerticalRecording {
+                width: Some(1080),
+                height: Some(1920),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        // Profiles retain parked canvases across collections, so more than
+        // MAX_EXTRA_CANVASES and shared filenames across parked canvases pass.
+        full.canvases = (0..crate::MAX_EXTRA_CANVASES + 4)
+            .map(|i| ProfileVertical {
+                id: Some(format!("c-{i}")),
+                fps: Some(30),
+                recording: Some(VerticalRecording {
+                    filename: "{date} {time} side".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(full.validate(), Vec::new());
+
+        // Entries past MAX_EXTRA_CANVASES are still validated at their index,
+        // and collisions with the main program filename are still caught.
+        let idx = full.canvases.len();
+        full.canvases.push(ProfileVertical {
+            id: Some("c-bad".into()),
+            fps: Some(0),
+            recording: Some(VerticalRecording {
+                filename: full.recording.program.filename.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let issues = full.validate();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == format!("canvases[{idx}].fps")),
+            "{issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.path == format!("canvases[{idx}].recording.filename")),
+            "{issues:?}"
+        );
     }
 }

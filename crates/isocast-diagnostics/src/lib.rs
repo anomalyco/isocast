@@ -20,6 +20,8 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{Value, json};
 
 const SEGMENT_BYTES: u64 = 4 << 20;
+const MAX_CRASH_FILES: u64 = 16;
+const MAX_MARKER_BYTES: u64 = 64 * 1024;
 /// Developer mode's own log budget per process family: its verbose records
 /// and traces never evict the ordinary 40 MB (daemon) history.
 pub const DEVELOPER_BUDGET: u64 = 200 << 20;
@@ -70,10 +72,22 @@ struct Writer {
     partial_line: bool,
 }
 
-/// The same scope in every process; an isolated socket never uses default logs.
-pub fn logs_folder() -> PathBuf {
-    if let Some(socket) = std::env::var_os("ISOCAST_SOCKET") {
+pub(crate) fn isolated() -> bool {
+    std::env::var_os("ISOCAST_SOCKET").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("ISOCAST_LOG_DIR").is_some_and(|v| !v.is_empty())
+}
+
+pub(crate) fn resolve_logs_folder(
+    socket: Option<&std::ffi::OsStr>,
+    log_dir: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    // `ISOCAST_SOCKET` takes precedence because isolated-engine harnesses
+    // (including `scripts/e2e.py`) set both and read `<socket>.logs`.
+    if let Some(socket) = socket.filter(|v| !v.is_empty()) {
         return PathBuf::from(socket).with_extension("logs");
+    }
+    if let Some(dir) = log_dir.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
     }
     let home = isocast_protocol::api::home_folder();
     if cfg!(target_os = "macos") {
@@ -85,10 +99,19 @@ pub fn logs_folder() -> PathBuf {
     }
 }
 
-pub struct Guard;
+/// The same scope in every process; an isolated socket or `ISOCAST_LOG_DIR`
+/// never uses default logs.
+pub fn logs_folder() -> PathBuf {
+    resolve_logs_folder(
+        std::env::var_os("ISOCAST_SOCKET").as_deref(),
+        std::env::var_os("ISOCAST_LOG_DIR").as_deref(),
+    )
+}
+
+pub struct Guard(pub(crate) bool);
 impl Drop for Guard {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
+        if self.0 && !std::thread::panicking() {
             clean_exit();
         }
     }
@@ -96,7 +119,7 @@ impl Drop for Guard {
 
 pub fn init(process: &str, console: bool) -> Guard {
     if LOGGER.get().is_some() {
-        return Guard;
+        return Guard(false);
     }
     let folder = logs_folder();
     let launch = format!(
@@ -137,27 +160,38 @@ pub fn init(process: &str, console: bool) -> Guard {
         Ok(w) => (Some(w), None),
         Err(err) => (None, Some(err.to_string())),
     };
-    let _ = LOGGER.set(Logger {
-        process: process.into(),
-        launch,
-        folder: folder.clone(),
-        console,
-        previous,
-        writer: Mutex::new(writer),
-        developer: Mutex::default(),
-        init_error,
-        previous_failure,
-    });
+    if LOGGER
+        .set(Logger {
+            process: process.into(),
+            launch,
+            folder: folder.clone(),
+            console,
+            previous,
+            writer: Mutex::new(writer),
+            developer: Mutex::default(),
+            init_error,
+            previous_failure,
+        })
+        .is_err()
+    {
+        return Guard(false);
+    }
     if let Ok(key) = std::env::var("ISOCAST_STREAM_KEY") {
         redact::remember_secret("environment", "ISOCAST_STREAM_KEY", key.trim());
+    }
+    if let Ok(password) = std::env::var("ISOCAST_WEBSOCKET_PASSWORD")
+        && !password.is_empty()
+    {
+        redact::remember_secret("ISOCAST_WEBSOCKET_PASSWORD", "env", &password);
     }
     std::panic::set_hook(Box::new(|panic| {
         let thread = std::thread::current();
         let sequence = PANICS.fetch_add(1, Ordering::Relaxed) + 1;
+        // `{:#}` includes frame addresses so stripped binaries stay symbolizable.
         let crash = json!({"panic":panic.to_string().chars().take(8000).collect::<String>(),"thread_id":format!("{:?}",thread.id()),"thread":format!("{:?} {}",thread.id(),thread.name().unwrap_or("unnamed").chars().take(256).collect::<String>()),
             "sequence":sequence,"time":chrono::Utc::now().to_rfc3339(),
             "launch":LOGGER.get().map(|l|&l.launch),
-            "backtrace":std::backtrace::Backtrace::force_capture().to_string().chars().take(32000).collect::<String>()});
+            "backtrace":format!("{:#}", std::backtrace::Backtrace::force_capture()).chars().take(32000).collect::<String>()});
         // A hook runs BEFORE unwind releases guards. Never wait for a mutex
         // here, and never call emit (which takes both redaction/writer locks).
         let safe = redact::panic_value(&crash);
@@ -165,18 +199,47 @@ pub fn init(process: &str, console: bool) -> Guard {
             *last = Some(safe.clone());
         }
         if let Some(log) = LOGGER.get() {
-            if let Ok(mut writer) = log.writer.try_lock()
-                && let Some(writer) = writer.as_mut()
+            let mut sync_file = None;
+            if let Ok(mut guard) = log.writer.try_lock()
+                && let Some(writer) = guard.as_mut()
             {
                 let line = json!({"time":crash["time"],"level":"error","process":log.process,"pid":std::process::id(),
-                    "launch":log.launch,"thread":crash["thread"],"component":"panic","message":"panic captured; unwinding to recovery boundary","fields":safe});
-                let _ = writeln!(writer.file, "{line}");
-                let _ = writer.file.sync_all();
+                    "launch":log.launch,"thread":safe["thread"],"component":"panic","message":"panic captured; unwinding to recovery boundary","fields":safe});
+                if let Ok(mut bytes) = serde_json::to_vec(&line) {
+                    bytes.push(b'\n');
+                    let extra = u64::from(writer.partial_line);
+                    if writer.bytes + extra + bytes.len() as u64 > SEGMENT_BYTES {
+                        let next = writer.segment + 1;
+                        if let Ok(file) = private_file(
+                            &log.folder.join(format!("{}-{next:04}.jsonl", log.launch)),
+                        ) {
+                            writer.file = file;
+                            writer.segment = next;
+                            writer.bytes = 0;
+                            writer.partial_line = false;
+                        }
+                    }
+                    if writer.partial_line
+                        && write_counted(&mut writer.file, b"\n", &mut writer.bytes).is_ok()
+                    {
+                        writer.partial_line = false;
+                    }
+                    if write_counted(&mut writer.file, &bytes, &mut writer.bytes).is_err() {
+                        writer.partial_line = true;
+                    } else if sequence <= MAX_CRASH_FILES {
+                        sync_file = writer.file.try_clone().ok();
+                    }
+                }
             }
-            if let Ok(mut file) = private_file(
-                &log.folder
-                    .join(format!("{}-{sequence:08}.crash.json", log.launch)),
-            ) {
+            if let Some(file) = sync_file {
+                let _ = file.sync_all();
+            }
+            if sequence <= MAX_CRASH_FILES
+                && let Ok(mut file) = private_file(
+                    &log.folder
+                        .join(format!("{}-{sequence:08}.crash.json", log.launch)),
+                )
+            {
                 let _ = writeln!(file, "{safe}");
                 let _ = file.sync_all();
             }
@@ -218,6 +281,7 @@ pub fn init(process: &str, console: bool) -> Guard {
     // thread while it does its work (see `clean_exit`): on the command's
     // path it cost ~1 ms of every `isocast` run (GitHub #4).
     if !console {
+        output::start();
         prune(&folder);
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -244,7 +308,7 @@ pub fn init(process: &str, console: bool) -> Guard {
         prune(&folder);
         *FIRST_PRUNE.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
     }
-    Guard
+    Guard(true)
 }
 
 /// isocastd answered this process (the client calls this): a console
@@ -274,6 +338,55 @@ pub fn private_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+fn open_regular(path: &Path, write: bool) -> std::io::Result<File> {
+    #[cfg(not(unix))]
+    if !path.symlink_metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn open_regular_read(path: &Path) -> std::io::Result<File> {
+    open_regular(path, false)
+}
+
+fn write_counted(file: &mut File, mut buf: &[u8], written: &mut u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match file.write(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole diagnostic record",
+                ));
+            }
+            Ok(n) => {
+                *written += n as u64;
+                buf = &buf[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub fn previous_abnormal() -> Vec<Value> {
     LOGGER
         .get()
@@ -294,7 +407,22 @@ pub fn health() -> Value {
     json!({"native_relay_pid":native::pid(),"native_relay":native::health(),"callback_records_dropped":output::dropped(),"credential_pinned_count":redact::pinned_count(),"credential_cache_evictions":redact::cache_evictions(),"write_errors":ERRORS.load(Ordering::Relaxed),"logging_cpu_ns":cfg!(unix).then(||LOG_CPU_NS.load(Ordering::Relaxed)),"launch":LOGGER.get().map(|l| &l.launch),"mode":if LOGGER.get().is_some_and(|l|l.init_error.is_none()) {"jsonl"} else {"stderr"},"init_error":LOGGER.get().and_then(|l|l.init_error.as_ref()),"previous_logging_failure":LOGGER.get().and_then(|l|l.previous_failure.as_ref()),"previous_abnormal":previous_abnormal(),"open_files":fds::health(),"panics":PANICS.load(Ordering::Relaxed),"developer":developer(),"developer_write_errors":DEVELOPER_ERRORS.load(Ordering::Relaxed),"last_panic":LAST_PANIC.try_lock().ok().and_then(|v|v.clone())})
 }
 
+/// Lock-free logger counters for periodic metrics without scanning `/dev/fd`.
+pub fn log_health_summary() -> Value {
+    json!({
+        "write_errors": ERRORS.load(Ordering::Relaxed),
+        "logging_cpu_ns": cfg!(unix).then(|| LOG_CPU_NS.load(Ordering::Relaxed)),
+        "panics": PANICS.load(Ordering::Relaxed),
+        "mode": if LOGGER.get().is_some_and(|l| l.init_error.is_none()) {
+            "jsonl"
+        } else {
+            "stderr"
+        },
+    })
+}
+
 pub fn clean_exit() {
+    native::shutdown();
     poll::flush(true);
     let Some(log) = LOGGER.get() else { return };
     if log.console && !DAEMON_ANSWERED.load(Ordering::Relaxed) {
@@ -357,7 +485,7 @@ pub fn contain<T>(name: &str, run: impl FnOnce() -> T) -> Result<T, String> {
             .cloned()
             .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
             .unwrap_or_else(|| "non-string panic".into());
-        format!("{name} panicked: {detail}")
+        redact::Redactor::default().text(&format!("{name} panicked: {detail}"))
     })
 }
 
@@ -424,6 +552,9 @@ pub fn emit_developer(level: &str, component: &str, message: &str, fields: Value
         return;
     };
     let mut dev = log.developer.lock().unwrap_or_else(|p| p.into_inner());
+    if !developer() {
+        return;
+    }
     let mut rotated = false;
     let result = (|| -> std::io::Result<()> {
         if dev.file.is_none() || dev.bytes + bytes.len() as u64 > SEGMENT_BYTES {
@@ -508,18 +639,30 @@ fn encode(
     message: &str,
     fields: Value,
 ) -> Option<Vec<u8>> {
-    let mut redactor = redact::Redactor::default();
-    // Learn credentials before sanitizing the message as it may echo a field.
-    let fields = redactor.value(&fields);
-    let mut message = redactor.text(message);
+    thread_local! {
+        static REDACTOR: std::cell::RefCell<redact::Redactor> =
+            std::cell::RefCell::new(redact::Redactor::default());
+    }
+    let thread = std::thread::current();
+    let scrub = |redactor: &mut redact::Redactor| {
+        // Learn credentials before sanitizing the message as it may echo a field.
+        let fields = redactor.value(&fields);
+        let message = redactor.text(message);
+        let thread_name = thread.name().map(|name| redactor.text(name));
+        (fields, message, thread_name)
+    };
+    let (fields, mut message, thread_name) = REDACTOR
+        .try_with(|cell| cell.try_borrow_mut().ok().map(|mut r| scrub(&mut r)))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| scrub(&mut redact::Redactor::default()));
     if message.len() > 32 * 1024 {
         message = message.chars().take(8000).collect::<String>()
             + " [message truncated at 8000 characters]";
     }
-    let thread = std::thread::current();
     let record = json!({"time":chrono::Utc::now().to_rfc3339(),"level":level,"process":log.process,
         "pid":std::process::id(),"launch":log.launch,"thread":format!("{:?}",thread.id()),
-        "thread_name":thread.name(),"component":component,"message":message,"fields":fields});
+        "thread_name":thread_name,"component":component,"message":message,"fields":fields});
     let Ok(mut bytes) = serde_json::to_vec(&record) else {
         return None;
     };
@@ -554,8 +697,9 @@ pub fn emit(level: &str, component: &str, message: &str, fields: Value) {
     let Some(bytes) = encode(log, level, component, message, fields) else {
         return;
     };
-    let mut writer = log.writer.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(writer) = writer.as_mut() else {
+    let mut guard = log.writer.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(writer) = guard.as_mut() else {
+        drop(guard);
         // Only the daemon's stderr is a log file. Console processes already
         // printed the one human warning; never put JSONL in a terminal.
         if !log.console {
@@ -566,7 +710,8 @@ pub fn emit(level: &str, component: &str, message: &str, fields: Value) {
     let mut rotated = false;
     let recovering = writer.partial_line;
     let result = (|| -> std::io::Result<()> {
-        if writer.bytes + bytes.len() as u64 > SEGMENT_BYTES {
+        let extra = u64::from(writer.partial_line);
+        if writer.bytes + extra + bytes.len() as u64 > SEGMENT_BYTES {
             let next = writer.segment + 1;
             let file = private_file(&log.folder.join(format!("{}-{next:04}.jsonl", log.launch)))?;
             writer.file = file;
@@ -576,34 +721,43 @@ pub fn emit(level: &str, component: &str, message: &str, fields: Value) {
             rotated = true;
         }
         if writer.partial_line {
-            writer.file.write_all(b"\n")?;
-            writer.bytes += 1;
+            write_counted(&mut writer.file, b"\n", &mut writer.bytes)?;
             writer.partial_line = false;
         }
         budget_write_delay(component, message);
-        writer.file.write_all(&bytes)?;
-        writer.bytes += bytes.len() as u64;
+        write_counted(&mut writer.file, &bytes, &mut writer.bytes)?;
         // Unbuffered File: every complete line reaches the OS immediately.
         if level == "error" {
             writer.file.flush()?;
         }
         Ok(())
     })();
-    if let Err(error) = &result {
+    let failure = if let Err(error) = &result {
         writer.partial_line = true;
         let count = ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
-        if count == 1 || count.is_multiple_of(100) {
-            persist_failure(log, &error.to_string(), count, false);
-        }
+        (count == 1 || count.is_multiple_of(100)).then(|| (error.to_string(), count, false))
     } else if recovering {
-        persist_failure(log, "logging resumed", ERRORS.load(Ordering::Relaxed), true);
+        Some((
+            String::from("logging resumed"),
+            ERRORS.load(Ordering::Relaxed),
+            true,
+        ))
+    } else {
+        None
+    };
+    let notify_maintenance = if rotated || writer.last_prune.elapsed() > Duration::from_secs(30) {
+        writer.last_prune = Instant::now();
+        true
+    } else {
+        false
+    };
+    drop(guard);
+    if let Some((error, count, recovered)) = failure {
+        persist_failure(log, &error, count, recovered);
     }
     LOG_CPU_NS.fetch_add(thread_cpu_ns().saturating_sub(cpu), Ordering::Relaxed);
-    if rotated || writer.last_prune.elapsed() > Duration::from_secs(30) {
-        writer.last_prune = Instant::now();
-        if let Some(tx) = MAINTENANCE.get() {
-            let _ = tx.try_send(());
-        }
+    if notify_maintenance && let Some(tx) = MAINTENANCE.get() {
+        let _ = tx.try_send(());
     }
 }
 
@@ -612,6 +766,8 @@ fn health_path(process: &str) -> PathBuf {
 }
 
 fn persist_failure(log: &Logger, error: &str, count: u64, recovered: bool) {
+    static HEALTH_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = HEALTH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let path = health_path(&log.process);
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut options = OpenOptions::new();
@@ -619,7 +775,7 @@ fn persist_failure(log: &Logger, error: &str, count: u64, recovered: bool) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     if let Ok(mut file) = options.open(&temp) {
         let prior = std::fs::read(&path)
@@ -644,8 +800,10 @@ fn persist_failure(log: &Logger, error: &str, count: u64, recovered: bool) {
             events.drain(..events.len() - 5);
         }
         let value = json!({"events":events});
-        if writeln!(file, "{value}").is_ok() {
-            let _ = std::fs::rename(temp, path);
+        let wrote = writeln!(file, "{value}").is_ok();
+        drop(file);
+        if !wrote || std::fs::rename(&temp, path).is_err() {
+            let _ = std::fs::remove_file(&temp);
         }
     }
 }
@@ -741,14 +899,18 @@ fn abnormal_runs(folder: &Path, process: &str) -> Vec<Value> {
         .rev()
         .filter(|p| p.extension().is_some_and(|e| e == "run"))
     {
-        let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) else {
+        let Ok(mut file) = open_regular(path, true) else {
             continue;
         };
         if file.try_lock().is_err() {
             continue;
         }
         let mut text = String::new();
-        if file.read_to_string(&mut text).is_err() {
+        if (&mut file)
+            .take(MAX_MARKER_BYTES)
+            .read_to_string(&mut text)
+            .is_err()
+        {
             continue;
         }
         let Some(value) = text
@@ -797,7 +959,7 @@ fn prune(folder: &Path) {
             "developer"
         } else if name.contains("-isocastd") {
             "daemon"
-        } else if name.contains("-isocast-ui") {
+        } else if name.contains("-isocast-ui") || name.contains("-isocast-rune") {
             "ui"
         } else if name.contains("-isocast-app") {
             "app"
@@ -814,13 +976,15 @@ fn prune(folder: &Path) {
         .rev()
         .filter(|p| p.extension().is_some_and(|e| e == "run"))
     {
-        let Ok(mut marker) = OpenOptions::new().read(true).write(true).open(path) else {
+        let Ok(mut marker) = open_regular(path, true) else {
             continue;
         };
         let launch = path.file_stem().unwrap().to_string_lossy().into_owned();
         let active = marker.try_lock().is_err();
         let mut text = String::new();
-        let _ = marker.read_to_string(&mut text);
+        let _ = (&mut marker)
+            .take(MAX_MARKER_BYTES)
+            .read_to_string(&mut text);
         let crash_files = files
             .iter()
             .filter(|p| {
@@ -938,7 +1102,7 @@ fn prune(folder: &Path) {
             }
         }
         if path.extension().is_some_and(|e| e == "run") {
-            let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            let Ok(file) = open_regular(&path, true) else {
                 continue;
             };
             if file.try_lock().is_err() {

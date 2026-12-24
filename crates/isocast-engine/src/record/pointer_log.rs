@@ -7,6 +7,7 @@
 //! does of the pictures, and never what came before. It can't fail or hold
 //! up a recording: a file that can't be written is reported once and left.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
 use std::path::Path;
@@ -32,12 +33,16 @@ pub(super) struct PointerLog {
     /// What was written of each source's path: up to when, and the last
     /// take that has it.
     written: BTreeMap<String, (Time, Option<Time>)>,
+    /// Sources whose last written instant was still covered, so a `cover.off`
+    /// landing on that exact boundary emits its resume point on the next batch.
+    covered_end: BTreeSet<String>,
     /// The takes that keep a source's path: one set up to zoom later on
     /// doesn't reach back into a take that is over.
     kept: BTreeSet<(Time, String)>,
     next: Option<Time>,
-    /// The current take's file, and that take's start.
-    file: Option<(Time, std::fs::File)>,
+    /// Open files keyed by take start, so a second source finishing an earlier
+    /// take's tail after a split never creates a duplicate `(2).pointer.jsonl`.
+    files: BTreeMap<Time, std::fs::File>,
     failed: bool,
 }
 
@@ -78,11 +83,15 @@ impl PointerLog {
         takes: &mut [Take],
         clock: &RecordingClock,
     ) -> Result<bool> {
+        if self.failed {
+            return Ok(false);
+        }
         let mut began = false;
         let oldest = takes.first().map_or(until, |take| take.epoch);
         for (source, pointer, clicks, _) in zooms.tracked(oldest) {
             let first = Time::from_nanos(i64::MIN);
             let (from, mut has) = self.written.get(&source).copied().unwrap_or((first, None));
+            let mut was_covered = self.covered_end.contains(&source);
             let until = until.min(pointer.known_until());
             if until <= from {
                 continue;
@@ -96,7 +105,7 @@ impl PointerLog {
                 let end = take
                     .end
                     .unwrap_or(Time::MAX)
-                    .min(until + Duration::from_nanos(1));
+                    .min(Time::from_nanos(until.as_nanos().saturating_add(1)));
                 let new = has != Some(take.epoch);
                 if end <= from || new && !self.kept.contains(&(take.epoch, source.clone())) {
                     continue;
@@ -110,37 +119,48 @@ impl PointerLog {
                     continue;
                 }
                 let covered = cover.spans(from, end);
+                let resumed_at_from = !new && was_covered && !within(&covered, from);
                 let mut clicks = clicks.clone();
-                clicks.retain(|click| !within(&covered, click.at));
                 let cuts = clock.state.read();
+                clicks.retain(|click| !within(&covered, click.at) && !cuts.paused(click.at));
+                let visible = unpaused(uncovered(&samples, &covered), &covered, &cuts);
+                let starting = (new || resumed_at_from) && !cuts.paused(from);
                 let start = cuts.map(take.epoch);
                 let seconds = |at| round(cuts.map(at).saturating_since(start).as_secs_f64());
-                let line = path(
-                    &source,
-                    from,
-                    new,
-                    end,
-                    &uncovered(&samples, &covered),
-                    &clicks,
-                    seconds,
-                );
+                let line = path(&source, from, starting, end, &visible, &clicks, seconds);
+                let last_at = Time::from_nanos(end.as_nanos().saturating_sub(1));
+                was_covered = within(&covered, last_at);
                 drop(cuts);
                 has = Some(take.epoch);
                 if !line.points.is_empty() || !line.clicks.is_empty() {
-                    self.append(take, &line)
+                    began |= self
+                        .append(take, &line)
                         .inspect_err(|_| self.failed = true)?;
-                    began |= new;
                 }
+            }
+            if was_covered {
+                self.covered_end.insert(source.clone());
+            } else {
+                self.covered_end.remove(&source);
             }
             self.written.insert(source, (until, has));
         }
+        self.files.retain(|epoch, _| {
+            takes.iter().any(|take| {
+                take.epoch == *epoch
+                    && (!take.finalized
+                        || take
+                            .end
+                            .is_none_or(|end| self.written.values().any(|&(at, _)| at < end)))
+            })
+        });
         Ok(began)
     }
 
     /// Give the current take's path a file again: its folder was deleted and
     /// has been made again.
     pub fn put_back(&mut self, take: &mut Take) -> Result<()> {
-        let Some((_, file)) = self.file.as_mut().filter(|(of, _)| *of == take.epoch) else {
+        let Some(file) = self.files.get_mut(&take.epoch) else {
             return Ok(());
         };
         let there = take.pointer.as_ref();
@@ -157,19 +177,33 @@ impl PointerLog {
         Ok(())
     }
 
-    fn append(&mut self, take: &mut Take, line: &PointerPath) -> Result<()> {
-        if self.file.as_ref().is_none_or(|(of, _)| *of != take.epoch) {
-            let (name, file) = create(&take.manifest_path)?;
-            take.pointer = Some(name);
-            self.file = Some((take.epoch, file));
-        }
-        let (_, file) = self.file.as_mut().expect("opened above");
+    fn append(&mut self, take: &mut Take, line: &PointerPath) -> Result<bool> {
+        let mut created = false;
+        let file = match self.files.entry(take.epoch) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let file = if let Some(name) = &take.pointer {
+                    std::fs::File::options()
+                        .read(true)
+                        .append(true)
+                        .open(take.manifest_path.with_file_name(name))
+                        .with_context(|| format!("could not reopen the pointer's path {name}"))?
+                } else {
+                    let (name, file) = create(&take.manifest_path)?;
+                    take.pointer = Some(name);
+                    created = true;
+                    file
+                };
+                entry.insert(file)
+            }
+        };
         let mut line = serde_json::to_vec(line)?;
         line.push(b'\n');
         file.write_all(&line).with_context(|| {
             let name = take.pointer.as_deref().unwrap_or_default();
             format!("could not add to the pointer's path {name}")
-        })
+        })?;
+        Ok(created)
     }
 }
 
@@ -212,9 +246,36 @@ fn uncovered(samples: &[PointerSample], covered: &[Span]) -> Vec<PointerSample> 
             position: None,
         });
         if let Some(end) = end
+            && !within(covered, end)
             && let Some(last) = samples.iter().rev().find(|sample| sample.at <= end)
         {
             out.push(PointerSample { at: end, ..*last });
+        }
+    }
+    out.sort_by_key(|sample| sample.at);
+    out
+}
+
+/// Drop samples taken during an open pause; move those from a closed pause to
+/// its resume instant (unless covered there) so only the post-pause position
+/// is kept.
+fn unpaused(
+    samples: Vec<PointerSample>,
+    covered: &[Span],
+    cuts: &super::pause::Cuts,
+) -> Vec<PointerSample> {
+    let mut out = Vec::with_capacity(samples.len());
+    for sample in samples {
+        if !cuts.paused(sample.at) {
+            out.push(sample);
+            continue;
+        }
+        let resume = cuts.host_time(cuts.map(sample.at));
+        if !cuts.paused(resume) && !within(covered, resume) {
+            out.push(PointerSample {
+                at: resume,
+                ..sample
+            });
         }
     }
     out.sort_by_key(|sample| sample.at);
@@ -479,6 +540,132 @@ mod tests {
         assert_eq!(points(&takes[2]).last(), Some(&(1.0, Some(0.6))));
         let clicks = lines(&takes[2]).into_iter().flat_map(|line| line.clicks);
         assert!(clicks.count() > 5);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn adjacent_covers_boundary_uncover_pauses_and_split_files() {
+        let at = |ms: i64| Time::from_nanos(ms * 1_000_000);
+        let sample = |ms: i64, x: f64| PointerSample {
+            at: at(ms),
+            position: Some([x, 0.5]),
+        };
+
+        // Adjacent spans [100, 200) and [200, 300) must not emit a resume at 200.
+        let samples = [sample(50, 0.1), sample(150, 0.2), sample(250, 0.3)];
+        let spans = [(at(100), Some(at(200))), (at(200), Some(at(300)))];
+        let out = uncovered(&samples, &spans);
+        assert!(
+            out.iter()
+                .filter(|s| s.at == at(200))
+                .all(|s| s.position.is_none()),
+            "{out:?}"
+        );
+        assert!(out.contains(&sample(300, 0.3)), "{out:?}");
+
+        // Open pause drops samples; closed pause moves them to the resume time.
+        let clock = RecordingClock::new(at(0), std::iter::once(60));
+        let pause_at = clock.change(true, at(100), None).unwrap();
+        let during = pause_at + Duration::from_millis(50);
+        let kept = unpaused(
+            vec![PointerSample {
+                at: during,
+                position: Some([0.4, 0.5]),
+            }],
+            &[],
+            &clock.state.read(),
+        );
+        assert!(kept.is_empty(), "{kept:?}");
+        let resume_at = clock.change(false, at(500), None).unwrap();
+        let kept = unpaused(
+            vec![PointerSample {
+                at: during,
+                position: Some([0.4, 0.5]),
+            }],
+            &[],
+            &clock.state.read(),
+        );
+        assert_eq!(
+            kept,
+            [PointerSample {
+                at: resume_at,
+                position: Some([0.4, 0.5]),
+            }]
+        );
+
+        // Exact-boundary `cover.off(from)` between two batches emits resume at `from`,
+        // and interleaved appends across two takes reuse each take's own file.
+        let folder =
+            std::env::temp_dir().join(format!("isocast-pointer-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mk_take = |n: usize, ms: i64| {
+            Take::begin(
+                TakePlan {
+                    plans: Vec::new(),
+                    manifest_path: folder.join(format!("{n}.session.json")),
+                },
+                at(ms),
+                Local::now(),
+            )
+        };
+        let mut t1 = mk_take(1, 0);
+        let mut t2 = mk_take(2, 1000);
+        let mut log = PointerLog::default();
+        let empty = path("a", at(0), false, at(0), &[], &[], |_| 0.0);
+        assert!(log.append(&mut t1, &empty).unwrap());
+        assert!(log.append(&mut t2, &empty).unwrap());
+        assert!(!log.append(&mut t1, &empty).unwrap());
+        assert_eq!(t1.pointer.as_deref(), Some("1.pointer.jsonl"));
+        assert_eq!(t2.pointer.as_deref(), Some("2.pointer.jsonl"));
+
+        let now = Arc::new(AtomicI64::new(2000));
+        let read = now.clone();
+        let pointer = Arc::new(Pointer::new(
+            (1920, 1080),
+            Box::new(move |_| PointerReading {
+                sample: PointerSample {
+                    at: at(read.load(Ordering::SeqCst)),
+                    position: Some([0.25, 0.5]),
+                },
+                clicked: None,
+            }),
+            Mouse,
+        ));
+        let (zooms, cover) = (Zooms::default(), Cover::default());
+        zooms.follow(&setup());
+        zooms.source("screen").attach(pointer.clone());
+        let plain_clock = RecordingClock::new(at(0), std::iter::once(60));
+        let mut takes = vec![mk_take(3, 0)];
+        let mut log = PointerLog::default();
+        cover.on(at(1000), false);
+        log.poll(at(0), &zooms, &cover, &mut takes, &plain_clock)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pointer.known_until() < at(2000) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        log.write(at(2000), &zooms, &cover, &mut takes, &plain_clock)
+            .unwrap();
+        cover.off(at(2000));
+        pointer.want(true);
+        now.store(2500, Ordering::SeqCst);
+        while pointer.known_until() < at(2500) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        log.write(at(2500), &zooms, &cover, &mut takes, &plain_clock)
+            .unwrap();
+        pointer.close();
+        let text =
+            std::fs::read_to_string(folder.join(takes[0].pointer.as_ref().unwrap())).unwrap();
+        let pts: Vec<_> = text
+            .lines()
+            .map(|l| serde_json::from_str::<PointerPath>(l).unwrap())
+            .flat_map(|l| l.points)
+            .collect();
+        assert!(pts.contains(&(2.0, Some(0.25), Some(0.5))), "{pts:?}");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

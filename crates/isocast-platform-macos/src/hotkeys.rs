@@ -15,9 +15,28 @@ use std::time::Duration;
 
 use isocast_engine::hotkeys::{Edge, GlobalHotkeys, Key, OnKey};
 use isocast_protocol::hotkeys::{Phase, Registration};
+use objc2::encode::{Encoding, RefEncode};
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::{class, msg_send, runtime::AnyObject};
 
 type Ref = *mut c_void;
+
+/// Opaque `struct __CGEvent` so `msg_send!` passes the `^{__CGEvent=}`
+/// encoding that `+[NSEvent eventWithCGEvent:]` requires in debug builds.
+#[repr(C)]
+struct RawCGEvent {
+    _private: [u8; 0],
+}
+
+// SAFETY: `CGEventRef` is CoreGraphics' opaque `struct __CGEvent *`.
+unsafe impl RefEncode for RawCGEvent {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
+}
+
+/// `NSEventTypeSystemDefined` (`NX_SYSDEFINED`).
+const NSEVENT_TYPE_SYSTEM_DEFINED: usize = 14;
+/// `NX_SUBTYPE_AUX_CONTROL_BUTTONS` (media keys).
+const NX_SUBTYPE_AUX_CONTROL_BUTTONS: i16 = 8;
 #[repr(C)]
 #[derive(Default)]
 struct HotKeyId {
@@ -311,23 +330,17 @@ unsafe extern "C" fn media_event(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
                 for key in &native.media {
                     native.send(&key.binding, Phase::Release);
                 }
-                CGEventTapEnable(native.tap, true);
+                if !native.tap.is_null() {
+                    CGEventTapEnable(native.tap, true);
+                }
                 return;
             }
-            if kind != 14 || event.is_null() {
+            if kind != NSEVENT_TYPE_SYSTEM_DEFINED as u32 || event.is_null() {
                 return;
             }
-            let ns: *mut AnyObject = msg_send![class!(NSEvent), eventWithCGEvent: event];
-            if ns.is_null() {
+            let Some((code, state)) = media_key_data(event) else {
                 return;
-            }
-            let subtype: i16 = msg_send![ns, subtype];
-            if subtype != 8 {
-                return;
-            }
-            let data: isize = msg_send![ns, data1];
-            let code = (data >> 16) & 0xffff;
-            let state = (data >> 8) & 0xff;
+            };
             if state != 0x0a && state != 0x0b {
                 return;
             }
@@ -361,6 +374,42 @@ unsafe extern "C" fn media_event(_: Ref, kind: u32, event: Ref, _: Ref) -> Ref {
         });
     }
     event
+}
+
+/// Decode `(key_code, key_state)` from a `CGEventRef` when it is a
+/// system-defined media-key event.
+///
+/// # Safety
+///
+/// If non-null, `event` must be a valid `CGEventRef` for the duration of this
+/// call.
+pub(crate) unsafe fn media_key_data(event: *const c_void) -> Option<(isize, isize)> {
+    if event.is_null() {
+        return None;
+    }
+    autoreleasepool(|_| {
+        let cg: *const RawCGEvent = event.cast();
+        // SAFETY: `event` is a valid `CGEventRef`; `eventWithCGEvent:` returns
+        // a nullable autoreleased `NSEvent`, retained here into `Retained`.
+        let ns: Option<Retained<AnyObject>> =
+            unsafe { msg_send![class!(NSEvent), eventWithCGEvent: cg] };
+        let ns = ns?;
+        // `subtype` and `data1` throw `NSInternalInconsistencyException` unless
+        // the event is `NSEventTypeSystemDefined`.
+        // SAFETY: `ns` is a valid `NSEvent` instance.
+        let event_type: usize = unsafe { msg_send![&*ns, type] };
+        if event_type != NSEVENT_TYPE_SYSTEM_DEFINED {
+            return None;
+        }
+        // SAFETY: `ns` is an `NSEventTypeSystemDefined` event.
+        let subtype: i16 = unsafe { msg_send![&*ns, subtype] };
+        if subtype != NX_SUBTYPE_AUX_CONTROL_BUTTONS {
+            return None;
+        }
+        // SAFETY: `ns` is an `NSEventTypeSystemDefined` event.
+        let data: isize = unsafe { msg_send![&*ns, data1] };
+        Some(((data >> 16) & 0xffff, (data >> 8) & 0xff))
+    })
 }
 
 fn key_code(key: &str) -> Option<u32> {

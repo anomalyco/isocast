@@ -3,8 +3,9 @@
 //! restart afterwards.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use isocast_protocol::SourceKind;
@@ -163,6 +164,7 @@ fn index(kind: PermissionKind) -> usize {
 pub(crate) fn answered(kind: PermissionKind, granted: bool, after: Duration) {
     let unasked = !granted && after < Duration::from_millis(600) && graphic_session();
     UNASKED[index(kind)].store(unasked, Ordering::Relaxed);
+    invalidate_preflight_cache();
 }
 
 /// Whether this process runs in a login session that can show windows
@@ -189,13 +191,37 @@ fn graphic_session() -> bool {
 /// [`granted_after_restart`]).
 pub const PREFLIGHT_ARG: &str = "--preflight-permissions";
 
-/// The preflight child's exit status: a bit (by `PermissionKind::ALL`
-/// index) for each permission that is *not* granted, so 0 is all of them.
+/// Tag in the upper nibble of the preflight child's exit status so ordinary
+/// exit codes (`0`, `1` failure, `2` usage, `101` panic, `255` unreadable)
+/// never decode as a valid permission bitmask.
+const PREFLIGHT_TAG: u8 = 0x40;
+const PREFLIGHT_MASK: u8 = (1 << KINDS) - 1;
+const _: () = assert!(KINDS <= 4);
+
+/// How long a `granted_after_restart` child result is reused across callers.
+const PREFLIGHT_TTL: Duration = Duration::from_secs(3);
+
+type PreflightEntry = (u64, Instant, Option<[bool; KINDS]>);
+static PREFLIGHT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PREFLIGHT_CACHE: Mutex<Option<PreflightEntry>> = Mutex::new(None);
+
+fn invalidate_preflight_cache() {
+    PREFLIGHT_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The preflight child's exit status: [`PREFLIGHT_TAG`] ORed with a bit (by
+/// `PermissionKind::ALL` index) for each permission that is *not* granted.
 pub(crate) fn preflight_status(permissions: &Permissions) -> u8 {
-    PermissionKind::ALL
+    let bits = PermissionKind::ALL
         .into_iter()
         .filter(|kind| permissions.get(*kind) != Permission::Granted)
-        .fold(0, |bits, kind| bits | 1 << index(kind))
+        .fold(0, |bits, kind| bits | 1 << index(kind));
+    PREFLIGHT_TAG | bits
+}
+
+fn decode_preflight_status(code: u8) -> Option<[bool; KINDS]> {
+    ((code & !PREFLIGHT_MASK) == PREFLIGHT_TAG)
+        .then(|| std::array::from_fn(|i| code & (1 << i) == 0))
 }
 
 /// Which permissions a fresh isocastd process would see granted (by
@@ -207,6 +233,9 @@ pub(crate) fn preflight_status(permissions: &Permissions) -> u8 {
 /// isocastd's responsibility, so it is checked as the engine's bundle,
 /// afresh (as its own child it inherited the stale answer: measured on
 /// base M2, macOS 27).
+///
+/// Cached for [`PREFLIGHT_TTL`] and coalesced under a mutex so concurrent
+/// opens or status polls share a single child spawn.
 fn granted_after_restart() -> Option<[bool; KINDS]> {
     let exe = std::env::current_exe().ok()?;
     if exe
@@ -215,17 +244,24 @@ fn granted_after_restart() -> Option<[bool; KINDS]> {
     {
         return None;
     }
-    match spawn_disclaimed(&exe, PREFLIGHT_ARG) {
-        Ok(pid) => {
-            let bits = wait_status(pid, Duration::from_secs(3))?;
-            (bits < 1 << KINDS).then(|| std::array::from_fn(|i| bits & (1 << i) == 0))
-        }
+    let mut cache = PREFLIGHT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = PREFLIGHT_EPOCH.load(Ordering::Acquire);
+    if let Some((cached_epoch, at, value)) = *cache
+        && cached_epoch == epoch
+        && at.elapsed() < PREFLIGHT_TTL
+    {
+        return value;
+    }
+    let value = match spawn_disclaimed(&exe, PREFLIGHT_ARG) {
+        Ok(pid) => wait_status(pid, Duration::from_secs(3)).and_then(decode_preflight_status),
         Err(error) => {
             isocast_diagnostics::diagnostic!("warn";
                 "permissions: could not check the permissions afresh: {error}");
             None
         }
-    }
+    };
+    *cache = Some((epoch, Instant::now(), value));
+    value
 }
 
 /// Start `exe arg` as its own responsible process, its output discarded.
@@ -303,23 +339,60 @@ fn spawn_disclaimed(exe: &Path, arg: &str) -> std::io::Result<libc::pid_t> {
 /// Wait up to `limit` for `pid` to exit: its exit status, or `None` if it
 /// was killed by a signal or took longer (then it is killed and reaped).
 fn wait_status(pid: libc::pid_t, limit: Duration) -> Option<u8> {
-    let deadline = std::time::Instant::now() + limit;
-    loop {
-        let mut status = 0;
-        // SAFETY: our own child; WNOHANG never blocks.
-        let done = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if done == pid {
-            return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status) as u8);
-        }
-        if done < 0 || std::time::Instant::now() >= deadline {
-            // SAFETY: our own child, still unreaped.
+    wait_status_with(
+        pid,
+        limit,
+        |pid, options| {
+            let mut status = 0;
+            // SAFETY: our own child pid and a valid out-parameter.
+            let done = unsafe { libc::waitpid(pid, &mut status, options) };
+            if done < 0 {
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            } else {
+                Ok((done, status))
+            }
+        },
+        |pid| {
+            // SAFETY: our own child, still unreaped (never called on ECHILD).
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
-                libc::waitpid(pid, &mut status, 0);
             }
+        },
+    )
+}
+
+fn wait_status_with(
+    pid: libc::pid_t,
+    limit: Duration,
+    mut waitpid: impl FnMut(
+        libc::pid_t,
+        libc::c_int,
+    ) -> std::result::Result<(libc::pid_t, libc::c_int), i32>,
+    mut kill: impl FnMut(libc::pid_t),
+) -> Option<u8> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match waitpid(pid, libc::WNOHANG) {
+            Ok((done, status)) if done == pid => {
+                return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status) as u8);
+            }
+            Ok(_) => {}
+            Err(libc::EINTR) => continue,
+            // Already reaped (or SIGCHLD ignored): never SIGKILL a possibly recycled PID.
+            Err(libc::ECHILD) => return None,
+            Err(_) => {
+                kill(pid);
+                while matches!(waitpid(pid, 0), Err(libc::EINTR)) {}
+                return None;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            kill(pid);
+            while matches!(waitpid(pid, 0), Err(libc::EINTR)) {}
             return None;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 
@@ -338,7 +411,10 @@ pub(crate) fn live_report(permissions: Permissions) -> PermissionsReport {
         && PermissionKind::ALL.into_iter().any(|kind| {
             !matches!(
                 permissions.get(kind),
-                Permission::Granted | Permission::NotDetermined | Permission::Unknown
+                Permission::Granted
+                    | Permission::NotDetermined
+                    | Permission::Restricted
+                    | Permission::Unknown
             )
         });
     let fresh = missing.then(granted_after_restart).flatten();
@@ -490,6 +566,7 @@ pub(crate) fn open_settings(permission: PermissionKind) -> Result<String> {
     if !status.success() {
         bail!("`open {url}` failed ({status})");
     }
+    invalidate_preflight_cache();
     Ok(url.into())
 }
 
@@ -505,7 +582,15 @@ mod tests {
             microphone: Permission::NotDetermined,
             system_audio: Permission::Granted,
         };
-        assert_eq!(preflight_status(&denied), 0b110);
+        let code = preflight_status(&denied);
+        assert_eq!(code, PREFLIGHT_TAG | 0b110);
+        assert_eq!(
+            decode_preflight_status(code),
+            Some([true, false, false, true])
+        );
+        for bad in [0, 1, 2, 15, 0x30, 0x50, 101, 255] {
+            assert_eq!(decode_preflight_status(bad), None, "code {bad}");
+        }
         let report = report_with(denied, [false, true, false, false]);
         assert_eq!(report.details[1].action, PermissionAction::Restart);
         assert_eq!(report.details[2].action, PermissionAction::Request);
@@ -548,5 +633,106 @@ mod tests {
                 .settings_url
                 .ends_with("Privacy_AudioCapture")
         );
+    }
+
+    #[test]
+    fn wait_status_handles_eintr_and_echild_without_killing() {
+        let mut killed = 0;
+        let mut calls = 0;
+        let code = wait_status_with(
+            42,
+            Duration::from_secs(1),
+            |pid, _| {
+                calls += 1;
+                if calls == 1 {
+                    Err(libc::EINTR)
+                } else {
+                    Ok((pid, (PREFLIGHT_TAG as i32) << 8))
+                }
+            },
+            |_| killed += 1,
+        );
+        assert_eq!(code, Some(PREFLIGHT_TAG));
+        assert_eq!(killed, 0);
+
+        let code = wait_status_with(
+            42,
+            Duration::from_secs(1),
+            |_, _| Err(libc::ECHILD),
+            |_| killed += 1,
+        );
+        assert_eq!(code, None);
+        assert_eq!(killed, 0);
+
+        let mut reaps = 0;
+        let code = wait_status_with(
+            42,
+            Duration::ZERO,
+            |pid, opts| {
+                if opts == libc::WNOHANG {
+                    Ok((0, 0))
+                } else {
+                    reaps += 1;
+                    if reaps == 1 {
+                        Err(libc::EINTR)
+                    } else {
+                        Ok((pid, 0))
+                    }
+                }
+            },
+            |_| killed += 1,
+        );
+        assert_eq!(code, None);
+        assert_eq!(killed, 1);
+        assert_eq!(reaps, 2);
+    }
+
+    #[test]
+    fn network_parse_prefix_respects_sa_len_and_strips_kame_scope() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        // Truncated IPv4 /24 netmask (7 bytes: trailing zero octet omitted).
+        let v4_addr: [u8; 8] = [8, libc::AF_INET as u8, 0, 0, 192, 168, 1, 10];
+        let v4_mask: [u8; 7] = [7, 0, 0, 0, 255, 255, 255];
+        let empty_mask: [u8; 1] = [0];
+        let wrong_family: [u8; 8] = [8, libc::AF_INET6 as u8, 0, 0, 255, 255, 255, 0];
+        // SAFETY: each slice has length >= its leading sa_len.max(1).
+        unsafe {
+            assert_eq!(
+                crate::network::parse_prefix(v4_addr.as_ptr().cast(), v4_mask.as_ptr().cast()),
+                Some((IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 24))
+            );
+            assert_eq!(
+                crate::network::parse_prefix(v4_addr.as_ptr().cast(), empty_mask.as_ptr().cast()),
+                None
+            );
+            assert_eq!(
+                crate::network::parse_prefix(v4_addr.as_ptr().cast(), wrong_family.as_ptr().cast()),
+                None
+            );
+        }
+
+        // KAME-scoped fe80:000b::1 with a truncated 16-byte /64 netmask.
+        let mut v6_addr = [0u8; 24];
+        v6_addr[0] = 24;
+        v6_addr[1] = libc::AF_INET6 as u8;
+        v6_addr[8..12].copy_from_slice(&[0xfe, 0x80, 0x00, 0x0b]);
+        v6_addr[23] = 1;
+        let mut v6_mask = [0u8; 16];
+        v6_mask[0] = 16;
+        v6_mask[1] = libc::AF_INET6 as u8;
+        v6_mask[8..16].fill(0xff);
+        // SAFETY: both buffers have length >= their leading sa_len.
+        let prefix = unsafe {
+            crate::network::parse_prefix(v6_addr.as_ptr().cast(), v6_mask.as_ptr().cast())
+        }
+        .unwrap();
+        assert_eq!(
+            prefix,
+            (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), 64)
+        );
+        assert!(isocast_protocol::remote::on_link(
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)),
+            &[prefix]
+        ));
     }
 }

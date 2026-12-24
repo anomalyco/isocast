@@ -3,7 +3,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,50 @@ pub(crate) use isocast_engine::record::pressure::{
     EncoderPressure, PRIORITY_OUTPUTS, PRIORITY_PRESSURE,
 };
 
+/// Update a protected writer's [`EncoderPressure`] without letting audio-only
+/// drains, `skip_video`, `poll_device`, or refused frames refresh `last_feed`.
+/// Callers pass `fed_video = true` only when a frame was submitted to the
+/// encoder or accepted into a non-held queue.
+pub(crate) fn update_encoder_pressure(
+    priority: &mut EncoderPressure,
+    fed_video: bool,
+    stalled: bool,
+) {
+    if fed_video {
+        priority.set(stalled);
+    } else if !stalled && priority.is_stalled() {
+        priority.clear();
+    }
+}
+
+/// Whether to set an explicit `LookAheadFrames = 0` for HEVC on macOS 15+.
+///
+/// Automatic look-ahead can batch concurrent HEVC sessions below real time on
+/// multi-engine M4+ chips (measured on M4 Max), whereas forcing zero regressed
+/// the base M2. Gate on Apple M4 or newer with at least two encode engines
+/// (Max/Ultra) so M1–M3 and single-engine chips keep their defaults until
+/// separately qualified.
+pub(crate) fn disable_hevc_lookahead() -> bool {
+    static DISABLE: OnceLock<bool> = OnceLock::new();
+    *DISABLE.get_or_init(|| {
+        objc2::available!(macos = 15.0)
+            && crate::system::sysctl_string("machdep.cpu.brand_string")
+                .is_some_and(|brand| disable_hevc_lookahead_for_chip(&brand))
+    })
+}
+
+fn disable_hevc_lookahead_for_chip(brand: &str) -> bool {
+    let brand = brand.trim();
+    let Some(rest) = brand.strip_prefix("Apple M") else {
+        return false;
+    };
+    let digits = rest.split_whitespace().next().unwrap_or_default();
+    let Ok(generation) = digits.parse::<u32>() else {
+        return false;
+    };
+    generation >= 4 && isocast_engine::estimate::chip(brand).engines >= 2
+}
+
 /// How far apart hardware sessions get their first pictures, and in what
 /// order. VideoToolbox places a session on one of the chip's video encode
 /// engines when it gets its first picture, by what the engines are doing
@@ -82,9 +126,9 @@ pub(crate) use isocast_engine::record::pressure::{
 /// Started 17 ms or more apart the placement is deterministic and depends
 /// on the order of sizes: largest first (4K, 4K, 1080p, 1080p) or
 /// alternating was right in 120 of 120 trials, a 4K last after a 1080p
-/// wrong in 120 of 120; 10 ms apart 3% went wrong, 5 ms apart 22%. So the
-/// program goes first, then the other files from the largest down, this
-/// far apart. Pictures a session is waiting for stay queued, so nothing is
+/// wrong in 120 of 120; 10 ms apart 3% went wrong, 5 ms apart 22%. So
+/// sessions start from the largest down, with protected outputs breaking
+/// ties, this far apart. Pictures a session is waiting for stay queued, so nothing is
 /// dropped; the last of four sessions waits three gaps.
 const ENCODER_START_GAP: Duration = Duration::from_millis(25);
 /// How long a session waits for others of its take to ask before it goes
@@ -115,16 +159,20 @@ fn encoder_starts() -> std::sync::MutexGuard<'static, EncoderStarts> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A session's place in the start order: protected outputs first, then
-/// by size, largest first.
+/// A session's place in the start order: largest frame first (so a 4K ISO
+/// does not start after a 1080p stream or vertical canvas; #41), with canvas
+/// priority (`Main`, extra canvases, then ISOs) breaking ties. Packed in
+/// big-endian key order so the `(u8, u32)` signature and `<` order hold.
 pub(crate) fn encoder_start_rank(canvas: Option<CanvasId>, width: u32, height: u32) -> (u8, u32) {
+    let tier: u8 = match canvas {
+        Some(CanvasId::Main) => 0,
+        Some(_) => 1,
+        None => 2,
+    };
+    let inv_pixels = u32::MAX - width.saturating_mul(height);
     (
-        match canvas {
-            Some(CanvasId::Main) => 0,
-            Some(_) => 1,
-            None => 2,
-        },
-        u32::MAX - width.saturating_mul(height),
+        (inv_pixels >> 24) as u8,
+        (inv_pixels << 8) | u32::from(tier),
     )
 }
 
@@ -278,14 +326,17 @@ impl AssetWriter {
             Container::Mp4 => unsafe { AVFileTypeMPEG4 },
         }
         .context("AVFoundation is missing a file type constant")?;
-        let writer = unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, file_type) }
-            .map_err(|err| ns_error(&err))?;
-        unsafe { writer.setMovieFragmentInterval(CMTime::new(FRAGMENT_SECONDS, 1)) };
+        let writer =
+            catch(|| unsafe { AVAssetWriter::assetWriterWithURL_fileType_error(&url, file_type) })?
+                .map_err(|err| ns_error(&err))?;
+        catch(|| unsafe { writer.setMovieFragmentInterval(CMTime::new(FRAGMENT_SECONDS, 1)) })?;
 
         let timescale = video_timescale(spec.video.fps);
         let video_type = unsafe { AVMediaTypeVideo }.context("missing AVMediaTypeVideo")?;
         let settings = video_settings(&spec.video);
-        if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&settings), video_type) } {
+        if !catch(|| unsafe {
+            writer.canApplyOutputSettings_forMediaType(Some(&settings), video_type)
+        })? {
             bail!(
                 "AVAssetWriter rejected {:?} recording settings at {}×{} {} fps in {:?}; check encoder size, rate, bit depth and container compatibility",
                 spec.video.encoder.codec,
@@ -329,13 +380,13 @@ impl AssetWriter {
             });
         }
 
-        if !unsafe { writer.startWriting() } {
+        if !catch(|| unsafe { writer.startWriting() })? {
             return Err(writer_error(&writer).context("could not start writing"));
         }
         // What it made must be a plain file with one name: a link put in
         // its place meanwhile would send the recording elsewhere.
         if let Some(problem) = not_plain(&spec.path) {
-            unsafe { writer.cancelWriting() };
+            let _ = catch(|| unsafe { writer.cancelWriting() });
             bail!("{path}: {problem}; not recording into it");
         }
         Ok(Self {
@@ -400,10 +451,10 @@ impl FileWriter for AssetWriter {
         if self
             .priority
             .as_ref()
-            .is_some_and(|p| p.is_stalled() && p.stale(fps))
+            .is_some_and(|p| p.is_stalled() && p.stale(fps) && (!self.gated || !p.held()))
             && self.start.is_some()
             && !self.pending_video.is_empty()
-            && let Err(err) = autoreleasepool(|_| self.drain_ready())
+            && let Err(err) = autoreleasepool(|_| self.drain_ready(false))
         {
             if let Some(priority) = &mut self.priority {
                 priority.clear();
@@ -426,7 +477,7 @@ impl FileWriter for AssetWriter {
     }
 
     fn skip_video(&mut self, _pts: Time) -> Result<()> {
-        autoreleasepool(|_| self.drain_ready()).inspect_err(|_| {
+        autoreleasepool(|_| self.drain_ready(false)).inspect_err(|_| {
             if let Some(priority) = &mut self.priority {
                 priority.clear();
             }
@@ -454,11 +505,11 @@ impl FileWriter for AssetWriter {
     }
 
     fn cancel(self) {
-        let owned = autoreleasepool(|_| unsafe {
-            if self.writer.status() == AVAssetWriterStatus::Unknown {
+        let owned = autoreleasepool(|_| {
+            if unsafe { self.writer.status() } == AVAssetWriterStatus::Unknown {
                 return false;
             }
-            self.writer.cancelWriting();
+            let _ = catch(|| unsafe { self.writer.cancelWriting() });
             true
         });
         // Never remove a path the writer did not open.
@@ -487,7 +538,12 @@ impl AssetWriter {
                 }
             })
         {
-            self.drain_ready()?;
+            self.drain_ready(false)?;
+            if self.pending_video.len() <= 2
+                && let Some(priority) = &mut self.priority
+            {
+                priority.clear();
+            }
             return Ok(false);
         }
         // Pictures waiting for the session's start all fit, and the ISO
@@ -508,29 +564,29 @@ impl AssetWriter {
             && self.last_video.is_some()
             && PRIORITY_PRESSURE.load(Ordering::Relaxed) > 0
         {
-            self.drain_ready()?;
+            self.drain_ready(false)?;
             return Ok(false);
         }
         if self.pending_video.len() >= limit {
-            self.drain_ready()?;
+            self.drain_ready(false)?;
             if self.pending_video.len() >= limit {
                 return Ok(false);
             }
         }
         let time = self.media_time(pts, self.timescale);
         let Some(frame) = crate::FramePool::copy_native(&mut self.frame_pool, &frame.0)? else {
-            self.drain_ready()?;
+            self.drain_ready(false)?;
             return Ok(false);
         };
         self.pending_video.push_back((frame.clone(), time));
         self.last_video = Some((frame, time));
-        self.drain_ready()?;
+        self.drain_ready(true)?;
         Ok(true)
     }
 
     fn append_samples(&mut self, track: usize, samples: &[f32], pts: Time) -> Result<bool> {
         if self.audio[track].pending.len() == PENDING_AUDIO {
-            self.drain_ready()?;
+            self.drain_ready(false)?;
             if self.audio[track].pending.len() == PENDING_AUDIO {
                 return Ok(false);
             }
@@ -539,7 +595,7 @@ impl AssetWriter {
         let audio = &mut self.audio[track];
         let buffer = audio_sample_buffer(&audio.format, audio.channels, samples, time)?;
         audio.pending.push_back(buffer);
-        self.drain_ready()?;
+        self.drain_ready(false)?;
         Ok(true)
     }
 
@@ -565,8 +621,9 @@ impl AssetWriter {
     /// causing 100 ms timeouts and overflowing the shared packet channel
     /// (especially with a microphone's 4 ms chunks). Keep each input ordered,
     /// but let ready audio pass stalled video, and vice versa.
-    fn drain_ready(&mut self) -> Result<()> {
+    fn drain_ready(&mut self, video_fed: bool) -> Result<()> {
         self.check_failed()?;
+        let mut submitted_any = false;
         loop {
             let mut progressed = false;
             for audio in &mut self.audio {
@@ -600,6 +657,7 @@ impl AssetWriter {
                         writer_error(&self.writer).context("could not append a video frame")
                     );
                 }
+                submitted_any = true;
                 progressed = true;
             }
             if !progressed {
@@ -607,10 +665,14 @@ impl AssetWriter {
                     self.backlog = false;
                 }
                 // Pictures waiting for the start slot are not a stall.
+                // AVAssetWriter cannot report whether ProRes is hardware or
+                // software, so keep non-H.26x writers protected here.
                 if let Some(priority) = &mut self.priority
                     && self.encoding
                 {
-                    priority.set(self.pending_video.len() > 2);
+                    let fed_video =
+                        submitted_any || (video_fed && (!self.gated || !priority.held()));
+                    update_encoder_pressure(priority, fed_video, self.pending_video.len() > 2);
                 }
                 return Ok(());
             }
@@ -636,7 +698,7 @@ impl AssetWriter {
         let mut video_finished = false;
         let mut audio_finished = vec![false; self.audio.len()];
         loop {
-            self.drain_ready()?;
+            self.drain_ready(false)?;
             // Mark drained inputs independently: the remaining inputs may
             // need this signal before they can accept their final buffers.
             if self.pending_video.is_empty() && !video_finished {
@@ -653,6 +715,7 @@ impl AssetWriter {
                 break;
             }
             if Instant::now() >= deadline {
+                let _ = catch(|| unsafe { self.writer.cancelWriting() });
                 bail!(
                     "the file encoder did not drain within 10 seconds: {}",
                     self.path.display()
@@ -664,17 +727,43 @@ impl AssetWriter {
         let handler = RcBlock::new(move || {
             let _ = done.send(());
         });
-        catch(|| unsafe {
+        if let Err(err) = catch(|| unsafe {
             self.writer.endSessionAtSourceTime(end);
             self.writer.finishWritingWithCompletionHandler(&handler);
-        })?;
-        wait.recv()
-            .context("AVAssetWriter never reported finishing")?;
+        }) {
+            let _ = catch(|| unsafe { self.writer.cancelWriting() });
+            return Err(err);
+        }
+        // Drop our copy so `wait` disconnects immediately if AVFoundation
+        // releases the completion block without invoking it.
+        drop(handler);
+        if let Err(err) = wait_for_finish(&wait, FINISH_WAIT, &self.path) {
+            let _ = catch(|| unsafe { self.writer.cancelWriting() });
+            return Err(err);
+        }
         if unsafe { self.writer.status() } != AVAssetWriterStatus::Completed {
             return Err(writer_error(&self.writer).context("could not finish the file"));
         }
         isocast_diagnostics::debug!("writer: finished, {repeated} tail frames repeated");
         Ok(repeated)
+    }
+}
+
+fn wait_for_finish(
+    wait: &mpsc::Receiver<()>,
+    timeout: Duration,
+    path: &std::path::Path,
+) -> Result<()> {
+    match wait.recv_timeout(timeout) {
+        Ok(()) => Ok(()),
+        Err(mpsc::RecvTimeoutError::Timeout) => bail!(
+            "AVAssetWriter did not finish within {} seconds: {}",
+            timeout.as_secs(),
+            path.display()
+        ),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            bail!("AVAssetWriter never reported finishing: {}", path.display())
+        }
     }
 }
 
@@ -754,10 +843,6 @@ fn video_settings(video: &VideoTrackSpec) -> Retained<NSDictionary<NSString, Any
         // above; this trades compression efficiency for a recoverable timeline.
         let reorder = NSNumber::new_bool(false);
         let lookahead = NSNumber::new_u32(0);
-        // The M4 Max's automatic look-ahead can batch concurrent sessions
-        // below real time even though its default reads back as zero. An
-        // explicit zero fixes that measured mode. The base M2 regresses with
-        // this hint, so leave other chips on their default until qualified.
         // Use the public VT key's string value to keep loading on macOS 14.
         let lookahead_key = NSString::from_str("LookAheadFrames");
         let mut properties = unsafe {
@@ -769,11 +854,7 @@ fn video_settings(video: &VideoTrackSpec) -> Retained<NSDictionary<NSString, Any
             ]
         };
         let mut property_values: Vec<&AnyObject> = vec![&quality, &fps, &interval, &reorder];
-        if video.encoder.codec == Codec::Hevc
-            && objc2::available!(macos = 15.0)
-            && crate::system::sysctl_string("machdep.cpu.brand_string").as_deref()
-                == Some("Apple M4 Max")
-        {
+        if video.encoder.codec == Codec::Hevc && disable_hevc_lookahead() {
             properties.push(&lookahead_key);
             property_values.push(&lookahead);
         }
@@ -894,7 +975,7 @@ pub(crate) fn audio_sample_buffer(
 }
 
 pub(crate) fn add_input(writer: &AVAssetWriter, input: &AVAssetWriterInput) -> Result<()> {
-    if !unsafe { writer.canAddInput(input) } {
+    if !catch(|| unsafe { writer.canAddInput(input) })? {
         bail!("AVAssetWriter refused a {} track", unsafe {
             input.mediaType()
         });
@@ -1055,5 +1136,99 @@ mod tests {
                 .expect_err("audio on a writer that never started must throw");
             assert!(error.to_string().contains("exception"), "{error:#}");
         });
+    }
+
+    #[test]
+    fn encoder_start_rank_orders_largest_first_then_canvas() {
+        let iso_8k = encoder_start_rank(None, 7680, 4320);
+        let main_4k = encoder_start_rank(Some(CanvasId::Main), 3840, 2160);
+        let iso_4k = encoder_start_rank(None, 3840, 2160);
+        let main_1080 = encoder_start_rank(Some(CanvasId::Main), 1920, 1080);
+        let vert_1080 = encoder_start_rank(Some(CanvasId::Vertical), 1080, 1920);
+        let iso_1080 = encoder_start_rank(None, 1920, 1080);
+        let zero = encoder_start_rank(None, 0, 0);
+        let huge = encoder_start_rank(Some(CanvasId::Main), u32::MAX, u32::MAX);
+        assert!(huge < iso_8k);
+        assert!(iso_8k < main_4k);
+        assert!(main_4k < iso_4k);
+        assert!(iso_4k < main_1080);
+        assert!(main_1080 < vert_1080);
+        assert!(vert_1080 < iso_1080);
+        assert!(iso_1080 < zero);
+    }
+
+    #[test]
+    fn hevc_lookahead_disabled_only_on_multi_engine_m4_plus() {
+        for chip in [
+            "Apple M4 Max",
+            "Apple M4 Ultra",
+            "Apple M5 Max",
+            "Apple M5 Ultra",
+            "Apple M6 Max",
+        ] {
+            assert!(disable_hevc_lookahead_for_chip(chip), "{chip}");
+        }
+        for chip in [
+            "Apple M1",
+            "Apple M2",
+            "Apple M2 Max",
+            "Apple M3 Max",
+            "Apple M4",
+            "Apple M4 Pro",
+            "Apple M5",
+            "Apple M5 Pro",
+            "Apple M",
+            "",
+        ] {
+            assert!(!disable_hevc_lookahead_for_chip(chip), "{chip}");
+        }
+    }
+
+    #[test]
+    fn update_encoder_pressure_only_refreshes_feed_on_video() {
+        let mut pressure = EncoderPressure::new(CanvasId::Vertical);
+        // Use 10 fps (300 ms stale window) so scheduler jitter cannot flake
+        // the post-feed freshness check.
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("monotonic uptime");
+        pressure.set_at(true, past);
+        assert!(pressure.is_stalled());
+        assert!(pressure.stale(10));
+
+        // Audio-only / refused drains while still stalled must not refresh
+        // `last_feed` or clear `stalled` early.
+        update_encoder_pressure(&mut pressure, false, true);
+        assert!(pressure.is_stalled());
+        assert!(pressure.stale(10));
+
+        // Once no longer stalled, a non-video drain clears without refreshing.
+        update_encoder_pressure(&mut pressure, false, false);
+        assert!(!pressure.is_stalled());
+        assert!(pressure.stale(10));
+
+        // A real video feed refreshes `last_feed`.
+        update_encoder_pressure(&mut pressure, true, true);
+        assert!(pressure.is_stalled());
+        assert!(!pressure.stale(10));
+    }
+
+    #[test]
+    fn wait_for_finish_handles_disconnect_and_timeout() {
+        let path = std::path::Path::new("take.mov");
+        let (tx, rx) = mpsc::channel();
+        let handler: RcBlock<dyn Fn()> = RcBlock::new(move || {
+            let _ = tx.send(());
+        });
+        drop(handler);
+        let err = wait_for_finish(&rx, Duration::from_secs(1), path).unwrap_err();
+        assert!(
+            err.to_string().contains("never reported finishing"),
+            "{err:#}"
+        );
+
+        let (_tx, rx) = mpsc::channel::<()>();
+        let err = wait_for_finish(&rx, Duration::from_millis(10), path).unwrap_err();
+        assert!(err.to_string().contains("did not finish"), "{err:#}");
     }
 }

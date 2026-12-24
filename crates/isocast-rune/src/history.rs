@@ -376,7 +376,7 @@ fn put_back(
     only: Option<HistoryOnly>,
     done: impl FnOnce(&mut App, Result<HistoryRestored, CallError>) + 'static,
 ) {
-    s.session.remember(None);
+    let step = s.session.remember(None);
     s.history.heard = notice::Heard::default();
     let params = HistoryRestoreParams {
         version,
@@ -391,6 +391,8 @@ fn put_back(
         {
             s.history.made(restored.version.as_deref(), revision + 1);
             s.reload();
+        } else if let Some(id) = step {
+            s.session.cancel_remember(id);
         }
         done(s, result);
     });

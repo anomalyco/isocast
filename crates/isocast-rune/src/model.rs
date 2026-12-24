@@ -280,6 +280,7 @@ pub fn canvas_view(shown: &Value, canvas: CanvasId) -> Value {
         object.remove("canvases");
     }
     if let Some(scenes) = out["scenes"].as_array_mut() {
+        let mut letterboxed = None;
         for scene in scenes {
             let own = arrangement_json(scene, canvas).clone();
             let Some(object) = scene.as_object_mut() else {
@@ -297,7 +298,8 @@ pub fn canvas_view(shown: &Value, canvas: CanvasId) -> Value {
                     None => object.remove("layout"),
                 };
             } else if let Some(items) = object.get("items") {
-                let fitted = fitted_items(shown, canvas, items);
+                let boxed = letterboxed.get_or_insert_with(|| letterboxed_scenes(shown, canvas));
+                let fitted = fitted_items_with(shown, canvas, items, boxed);
                 object.insert("items".into(), fitted);
             }
         }
@@ -330,6 +332,27 @@ pub fn canvas_items(shown: &Value, scene: &str, canvas: CanvasId) -> Vec<Value> 
 /// inside it and centred, as `Setup::for_canvas` does (#109). Unchanged
 /// if they don't parse (the daemon says why).
 fn fitted_items(shown: &Value, canvas: CanvasId, items: &Value) -> Value {
+    let letterboxed = letterboxed_scenes(shown, canvas);
+    fitted_items_with(shown, canvas, items, &letterboxed)
+}
+
+fn letterboxed_scenes(shown: &Value, canvas: CanvasId) -> Vec<String> {
+    shown["scenes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|scene| serde_json::from_value::<isocast_protocol::Scene>(scene.clone()).ok())
+        .filter(|scene| scene.letterboxed_on(canvas))
+        .map(|scene| scene.id)
+        .collect()
+}
+
+fn fitted_items_with(
+    shown: &Value,
+    canvas: CanvasId,
+    items: &Value,
+    letterboxed: &[String],
+) -> Value {
     let size = |value: &Value, key: &str, default: u64| {
         value.get(key).and_then(Value::as_u64).unwrap_or(default) as u32
     };
@@ -346,14 +369,6 @@ fn fitted_items(shown: &Value, canvas: CanvasId, items: &Value) -> Value {
     else {
         return items.clone();
     };
-    let letterboxed: Vec<String> = shown["scenes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|scene| serde_json::from_value::<isocast_protocol::Scene>(scene.clone()).ok())
-        .filter(|scene| scene.letterboxed_on(canvas))
-        .map(|scene| scene.id)
-        .collect();
     isocast_protocol::fit_items(&mut typed, from, to, &|id| {
         letterboxed.iter().any(|scene| scene == id)
     });
@@ -374,6 +389,7 @@ pub fn route_canvas(shown: &Value, canvas: CanvasId, patch: Value) -> Value {
     let Some(entries) = patch["scenes"].as_array() else {
         return patch;
     };
+    let mut letterboxed = None;
     let routed: Vec<Value> = entries
         .iter()
         .map(|entry| {
@@ -393,7 +409,13 @@ pub fn route_canvas(shown: &Value, canvas: CanvasId, patch: Value) -> Value {
             let arrangement = if arrangement_json(scene, canvas).is_object() {
                 json!({ "items": items })
             } else {
-                let base = fitted_items(shown, canvas, scene.get("items").unwrap_or(&json!([])));
+                let boxed = letterboxed.get_or_insert_with(|| letterboxed_scenes(shown, canvas));
+                let base = fitted_items_with(
+                    shown,
+                    canvas,
+                    scene.get("items").unwrap_or(&json!([])),
+                    boxed,
+                );
                 let made = isocast_protocol::change::merge_patch(
                     &json!({ "items": base }),
                     &json!({ "items": items }),

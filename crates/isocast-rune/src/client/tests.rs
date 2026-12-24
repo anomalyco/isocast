@@ -325,3 +325,447 @@ fn what_ends_by_itself_is_said_until_it_is_dismissed_or_on_again() {
     desk.settle();
     assert!(!desk.says("Your stream ended"));
 }
+
+#[test]
+fn pipelined_revision_gap_blocks_stale_setup_and_keeps_external_mute() {
+    use crate::daemon::Update;
+    use isocast_protocol::api::RpcError;
+
+    let mut desk = Desk::new();
+    let move_x = |x: i64| json!({"scenes": [{"id": "main", "items": [{"id": "camera-inset", "rect": {"x": x}}]}]});
+    desk.rt.update(|s, _| s.edit_live(move_x(100), "drag:1"));
+    desk.wait(0.02);
+    let (e1, p1) = desk.asks("apply");
+    assert_eq!(p1["revision"], 10);
+    desk.rt.update(|s, _| s.edit_live(move_x(200), "drag:1"));
+    desk.settle();
+    let (e2, p2) = desk.asks("apply");
+    assert_eq!(p2["revision"], 11);
+
+    // An external hotkey mutes mic and an agent adds a scene at rev 11.
+    let stale_copy = desk.setup.clone();
+    desk.setup = merge_patch(&desk.setup, &mic(true));
+    desk.setup = merge_patch(
+        &desk.setup,
+        &json!({"scenes": [{"id": "agent", "name": "Agent", "items": []}]}),
+    );
+    desk.revision = 11;
+    desk.refuse(
+        e1,
+        RpcError::WRONG_STATE,
+        "the live setup is at revision 11, not 10; plan the change again",
+    );
+
+    // E2 matches rev 11 and returns rev 12. Deliver it without auto-answering
+    // the triggered `get` so we can verify immediate undo/replace_setup blocking.
+    desk.setup = merge_patch(&desk.setup, &move_x(200));
+    desk.revision = 12;
+    desk.rt.update(|s, _| {
+        s.update_client(Update::Reply {
+            id: e2,
+            result: Ok(json!({"revision": 12, "changes": [], "notes": []})),
+        });
+        assert!(s.session.confirmed_gap);
+        assert!(s.client.reading_setup);
+        s.undo();
+        s.replace_setup(stale_copy);
+        assert!(s.session.queue.is_empty());
+        assert!(s.session.inflight.is_empty());
+    });
+
+    // Completing the reload clears the gap without baking rev 11 into undo.
+    desk.settle();
+    assert!(!desk.rt.state.session.confirmed_gap);
+    assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+    undo(&mut desk);
+    assert!(muted(&desk), "undo after revision gap unmuted mic");
+    assert_eq!(
+        names(&desk.setup["scenes"]),
+        ["main", "intro", "brb", "agent"]
+    );
+    assert_eq!(
+        desk.setup["scenes"][0]["items"][1]["rect"]["x"],
+        json!(1392)
+    );
+}
+
+#[test]
+fn queued_setup_is_dropped_when_reload_advances_revision() {
+    let mut desk = Desk::new();
+    hide(&mut desk);
+
+    // Queue an undo while a `get` for an external hotkey mute is in flight.
+    desk.setup = merge_patch(&desk.setup, &mic(true));
+    desk.revision += 1;
+    desk.rt.update(|s, _| {
+        s.reload();
+        assert!(s.client.reading_setup);
+        s.undo();
+        assert_eq!(s.session.queue.len(), 1);
+    });
+    desk.settle();
+    assert!(
+        desk.calls.is_empty(),
+        "stale undo was re-stamped: {:?}",
+        desk.calls
+    );
+    assert!(muted(&desk));
+    assert!(hidden(&desk));
+
+    // The rolled-back undo step remains and now merges cleanly against rev 12.
+    undo(&mut desk);
+    assert!(!hidden(&desk));
+    assert!(muted(&desk));
+
+    // Same for `replace_setup` queued while `reading_setup`.
+    let stale = desk.setup.clone();
+    desk.setup = merge_patch(
+        &desk.setup,
+        &json!({"scenes": [{"id": "agent", "name": "Agent", "items": []}]}),
+    );
+    desk.revision += 1;
+    desk.rt.update(|s, _| {
+        s.reload();
+        s.replace_setup(stale);
+    });
+    desk.settle();
+    assert!(
+        desk.calls.is_empty(),
+        "stale replace_setup was re-stamped: {:?}",
+        desk.calls
+    );
+    assert_eq!(
+        names(&desk.setup["scenes"]),
+        ["main", "intro", "brb", "agent"]
+    );
+}
+
+#[test]
+fn keep_muted_covers_starting_busy_and_replay_and_surfaces_notes() {
+    use isocast_protocol::api::EngineState;
+    use isocast_protocol::replay::{ReplayState, ReplayStatus};
+
+    for case in 0..6 {
+        let mut desk = Desk::new();
+        edit(&mut desk, mic(true));
+        desk.rt.update(|s, _| match case {
+            0 => s.session.status.as_mut().unwrap().state = EngineState::Starting,
+            1 => s.session.busy_record = true,
+            2 => s.session.busy_stream = true,
+            3 => s.session.busy_canvas_stream = true,
+            4 => {
+                s.session.replay = Some(ReplayStatus {
+                    state: ReplayState::Running,
+                    seconds: 30,
+                    ..ReplayStatus::default()
+                });
+            }
+            _ => {
+                s.session.canvases.push(
+                    serde_json::from_value(json!({
+                        "id": "vertical",
+                        "name": "Vertical",
+                        "canvas": {"width": 1080, "height": 1920, "fps": 30},
+                        "follow_main": true,
+                        "recorded": false,
+                        "replay": {"canvas": "vertical", "state": "running", "seconds": 30}
+                    }))
+                    .unwrap(),
+                );
+            }
+        });
+        desk.rt.update(|s, _| s.undo());
+        desk.settle();
+        assert!(desk.calls.is_empty(), "case {case} sent a no-op apply");
+        assert!(muted(&desk), "case {case} unmuted mic");
+        desk.shows("Mic stays muted");
+    }
+
+    // Combined edit: undo keeps mic muted, updates redo.after, and surfaces notes.
+    let mut desk = Desk::new();
+    let both = merge_patch(&serde_json::from_str(HIDE).unwrap(), &mic(true));
+    edit(&mut desk, both);
+    desk.rt.update(|s, _| {
+        s.session.busy_stream = true;
+        s.undo();
+    });
+    desk.settle();
+    let (id, params) = desk.asks("apply");
+    desk.setup = params["setup"].clone();
+    desk.revision += 1;
+    desk.answer(
+        id,
+        json!({"revision": desk.revision, "changes": [], "notes": ["Messages stays hidden in Desk"]}),
+    );
+    assert!(!hidden(&desk) && muted(&desk));
+    desk.shows("Mic stays muted");
+    desk.shows("Messages stays hidden in Desk");
+
+    // Because redo.after kept `muted: true`, an external unmute survives redo.
+    desk.rt.update(|s, _| s.session.busy_stream = false);
+    elsewhere(&mut desk, &mic(false));
+    redo(&mut desk);
+    assert!(hidden(&desk));
+    assert!(!muted(&desk), "redo.after was not updated after keep_muted");
+}
+
+#[test]
+fn undo_merges_omitted_defaults_checks_kind_unique_keys_order_and_f32() {
+    // Omitted default `Source.audio` keeps a concurrent mute when undoing gain.
+    let mut desk = Desk::new();
+    edit(
+        &mut desk,
+        json!({"sources": [{"id": "mic", "audio": {"gain_db": -3.0}}]}),
+    );
+    elsewhere(&mut desk, &mic(true));
+    undo(&mut desk);
+    assert!(muted(&desk), "undo wiped concurrent mute on default audio");
+    assert_eq!(desk.setup["sources"][3]["audio"]["gain_db"], json!(0.0));
+
+    // Omitted empty `filters` keeps a concurrently added filter without
+    // widening `f32` `0.6` in the session's JSON.
+    let mut desk = Desk::new();
+    edit(
+        &mut desk,
+        json!({"sources": [{"id": "camera", "filters": [{"id": "a", "kind": "sharpen", "sharpness": 0.6}]}]}),
+    );
+    elsewhere(
+        &mut desk,
+        &json!({"sources": [{"id": "camera", "filters": [{"id": "b", "kind": "sharpen", "sharpness": 0.6}]}]}),
+    );
+    desk.rt.update(|s, _| {
+        s.undo();
+        let filters = &s.session.setup_json().unwrap()["sources"][0]["filters"];
+        assert_eq!(names(filters), ["b"]);
+        assert_eq!(filters[0]["sharpness"], json!(0.6));
+    });
+    accept(&mut desk);
+    assert_eq!(names(&desk.setup["sources"][0]["filters"]), ["b"]);
+
+    // Duplicate-key (id-less same-kind) filters keep `now` instead of mis-merging.
+    let mut desk = Desk::new();
+    let mut dupes = desk.setup.clone();
+    dupes["sources"][0]["filters"] = json!([
+        {"kind": "sharpen", "sharpness": 0.25},
+        {"kind": "sharpen", "sharpness": 0.5}
+    ]);
+    desk.rt.update(|s, _| s.replace_setup(dupes));
+    accept(&mut desk);
+    desk.setup["sources"][0]["filters"] = json!([
+        {"kind": "sharpen", "sharpness": 0.25},
+        {"kind": "sharpen", "sharpness": 0.75}
+    ]);
+    desk.changed("dupes");
+    desk.wait(1.);
+    undo(&mut desk);
+    let filters = desk.setup["sources"][0]["filters"].as_array().unwrap();
+    assert_eq!(filters.len(), 2);
+    assert_eq!(filters[1]["sharpness"], json!(0.75));
+
+    // Concurrent `kind` swap keeps the new variant without old-variant fields.
+    let mut desk = Desk::new();
+    edit(&mut desk, json!({"sources": [{"id": "camera", "fps": 24}]}));
+    desk.setup["sources"][0] =
+        json!({"id": "camera", "name": "Camera", "kind": "color", "color": "#112233"});
+    desk.changed("swap");
+    desk.wait(1.);
+    undo(&mut desk);
+    assert_eq!(desk.setup["sources"][0]["kind"], "color");
+    assert!(desk.setup["sources"][0].get("fps").is_none());
+
+    // Disjoint reorder made elsewhere is preserved instead of reverted.
+    let mut desk = Desk::new();
+    elsewhere(
+        &mut desk,
+        &json!({"scenes": [{"id": "d", "name": "D", "items": []}]}),
+    );
+    let mut moved = desk.setup.clone();
+    moved["scenes"].as_array_mut().unwrap().swap(0, 1);
+    desk.rt.update(|s, _| s.replace_setup(moved));
+    accept(&mut desk);
+    desk.setup["scenes"].as_array_mut().unwrap().swap(2, 3);
+    desk.changed("reorder");
+    desk.wait(1.);
+    undo(&mut desk);
+    assert_eq!(names(&desk.setup["scenes"]), ["intro", "main", "d", "brb"]);
+}
+
+#[test]
+fn undo_rolls_back_on_failed_apply_and_failed_history_restore() {
+    use isocast_protocol::api::RpcError;
+
+    let mut desk = Desk::new();
+    hide(&mut desk);
+    // A stale undo keeps its step on the undo stack.
+    desk.rt.update(|s, _| s.undo());
+    desk.settle();
+    let (id, _) = desk.asks("apply");
+    desk.refuse(id, RpcError::WRONG_STATE, "revision changed");
+    assert!(hidden(&desk));
+    undo(&mut desk);
+    assert!(!hidden(&desk));
+
+    // A refused edit removes its phantom step and restores the redo stack.
+    desk.rt.update(|s, _| s.edit(mic(true)));
+    desk.settle();
+    let (id, _) = desk.asks("apply");
+    desk.refuse(id, RpcError::FAILED, "refused");
+    redo(&mut desk);
+    assert!(hidden(&desk));
+
+    // A failed HistoryRestore pops its dangling step instead of capturing the
+    // next external change.
+    let mut desk = Desk::new();
+    let ver = |id: &str, rev: u64| {
+        json!({
+            "id": id, "at": "2026-12-20T10:00:00Z", "by": "app", "origin": "local",
+            "message": "", "summary": ["Change"], "revision": rev, "collection": "show"
+        })
+    };
+    desk.rt.update(|s, _| crate::history::open(s));
+    desk.settle();
+    let (id, _) = desk.asks("history_list");
+    desk.answer(
+        id,
+        json!({"versions": [ver("v2", 10), ver("v1", 9)], "more": false}),
+    );
+    let (id, _) = desk.asks("history_restore");
+    desk.answer(
+        id,
+        json!({"applied": false, "changes": [], "version": null}),
+    );
+    desk.click("history:version:v1");
+    let (id, _) = desk.asks("history_restore");
+    desk.answer(
+        id,
+        json!({"applied": false, "changes": [{"path": "canvas.fps", "before": 30, "after": 60}], "version": null}),
+    );
+    desk.click("history:restore");
+    let (id, params) = desk.asks("history_restore");
+    assert_eq!(params["dry_run"], false);
+    desk.refuse(id, RpcError::WRONG_STATE, "revision changed");
+    desk.rt.update(|s, _| s.close_dialog());
+    desk.calls.clear();
+    elsewhere(&mut desk, &mic(true));
+    undo(&mut desk);
+    assert!(muted(&desk), "failed restore captured external mute");
+}
+
+#[test]
+fn early_stop_streaming_stops_late_canvas_and_never_suppresses_stop() {
+    let one = |canvas: &str, state: &str| {
+        json!({"id": "main", "canvas": canvas, "service": "custom",
+            "server": "rtmp://127.0.0.1/live", "state": state,
+            "enabled": true, "key_set": true})
+    };
+    let mut desk = Desk::new();
+    desk.setup["stream"] = json!({"service": "custom", "server": "rtmp://127.0.0.1/live"});
+    desk.status["stream"] = one("main", "offline");
+    desk.status["vertical_streams"] = json!([one("vertical", "offline")]);
+    desk.changed("streams");
+    desk.wait(4.);
+    desk.calls.clear();
+
+    // Start both canvases, then immediately stop (<500 ms) once main is live.
+    desk.click("controls-stream");
+    let (start_main, p_main) = desk.asks("stream_start");
+    let (start_vert, p_vert) = desk.asks("stream_start");
+    assert!(p_main.is_null());
+    assert_eq!(p_vert["canvas"], "vertical");
+
+    desk.event(json!({"type": "stream", "stream": one("main", "live")}));
+    desk.settle();
+    desk.click("controls-stream");
+    let (stop_main, _) = desk.asks("stream_stop");
+    let (stop_vert, sp_vert) = desk.asks("stream_stop");
+    assert_eq!(sp_vert["canvas"], "vertical");
+
+    desk.refuse(start_main, -32000, "stopped");
+    desk.answer(stop_main, one("main", "offline"));
+    desk.answer(stop_vert, one("vertical", "offline"));
+    assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+
+    // Late vertical StreamStart returning active triggers an immediate stop.
+    desk.answer(start_vert, one("vertical", "live"));
+    let (_, late_stop) = desk.asks("stream_stop");
+    assert_eq!(late_stop["canvas"], "vertical");
+
+    // Stop Recording right after Start Recording (<500 ms) is never suppressed.
+    desk.click("controls-record");
+    let (start_rec, _) = desk.asks("start");
+    desk.status["state"] = json!("recording");
+    desk.answer(start_rec, json!({"files": []}));
+    desk.click("controls-record");
+    desk.asks("request_stop");
+}
+
+#[test]
+fn disconnect_keeps_offline_bug_report_and_levels_redraw_only_on_peak_change() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    use isocast_protocol::api::{AudioLevel, Event, Method};
+    use isocast_protocol::diagnostics::BugReportParams;
+
+    use crate::daemon::{Link, Update};
+
+    let mut desk = Desk::new();
+    let offline_ok = Rc::new(Cell::new(None));
+    let online_ok = Rc::new(Cell::new(None));
+    let off = offline_ok.clone();
+    let on = online_ok.clone();
+    let slot = Arc::new(Mutex::new(Some(vec![AudioLevel {
+        source: "mic".into(),
+        rms_db: -10.0,
+        peak_db: -10.0,
+        channels: None,
+    }])));
+    let slot_ref = slot.clone();
+    desk.rt.update(move |s, _| {
+        s.client.levels = Some(slot_ref);
+        s.call(
+            Method::BugReport(BugReportParams {
+                preview_id: Some("app-1".into()),
+                ..BugReportParams::default()
+            }),
+            move |_, res| off.set(Some(res.is_ok())),
+        );
+        s.call(Method::Devices, move |_, res| on.set(Some(res.is_ok())));
+    });
+    desk.settle();
+    let (report_id, _) = desk.asks("bug_report");
+    let _ = desk.asks("devices");
+    // Re-populate buffered levels right before disconnect.
+    *slot.lock().unwrap() = Some(vec![AudioLevel {
+        source: "mic".into(),
+        rms_db: -5.0,
+        peak_db: -5.0,
+        channels: None,
+    }]);
+    desk.reconnect(Update::Link(Link::Disconnected, String::new()));
+    assert_eq!(online_ok.get(), Some(false));
+    assert_eq!(offline_ok.get(), None, "offline report was cancelled");
+    assert!(slot.lock().unwrap().is_none());
+    assert!(desk.rt.state.session.levels.is_empty());
+    desk.answer(report_id, json!({}));
+    assert_eq!(offline_ok.get(), Some(true));
+
+    // Properties redraws on Levels only when the inspected source's db_text changes.
+    let pkt = |peak_db: f64| Event::Levels {
+        levels: vec![AudioLevel {
+            source: "mic".into(),
+            rms_db: peak_db,
+            peak_db,
+            channels: None,
+        }],
+    };
+    desk.rt.update(|s, _| {
+        s.dialog = "properties".into();
+        s.arg = "camera".into();
+        assert!(!s.event(pkt(-12.0)));
+        s.arg = "mic".into();
+        assert!(!s.event(pkt(-12.01)));
+        assert!(s.event(pkt(-11.5)));
+    });
+}

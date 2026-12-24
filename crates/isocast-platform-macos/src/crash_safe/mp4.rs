@@ -15,9 +15,10 @@
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{IoSlice, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -35,6 +36,20 @@ pub const AAC_PRIMING: u64 = 2112;
 pub const MOVIE_TIMESCALE: u32 = 48_000;
 /// Where the `mdat` header is written at the end: right after `ftyp`.
 const PLACEHOLDER: usize = 16;
+/// First byte written over the type of an unaccepted trailing box before
+/// recovery appends `moov`, so a second crash cannot make a torn `moof`/`mdat`
+/// look complete (matches `isocast-mux`).
+const ABANDONED_KIND: u8 = b'!';
+/// Largest initial `moov` or single `moof` body read into memory at recovery.
+/// Final `moov` boxes are checked by scanning child headers and are not capped.
+const MAX_INDEX_BOX: u64 = 64 << 20;
+/// Upper bound on tracks in a fragmented `moov`.
+const MAX_TRACKS: usize = 64;
+/// Upper bound on direct children scanned in a candidate `moov`.
+const MAX_MOOV_CHILDREN: usize = 256;
+/// Upper bound on total samples retained during recovery across all tracks
+/// (~18 h at 60 fps + 4 AAC tracks with the compact index).
+const MAX_RECOVER_SAMPLES: usize = 16_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
@@ -73,16 +88,171 @@ pub struct FragmentTrack<'a> {
     pub data: &'a [u8],
 }
 
+/// Compact per-track sample index for the final `moov` (~4.6 B/sample instead
+/// of 32 B/sample for `Vec<Sample>`). Each sample's duration is stretched to
+/// the next sample's decode time as samples arrive, so gaps from dropped
+/// frames stay in place and Stop and recovery agree.
+#[derive(Debug, Clone, Default)]
+struct TrackIndex {
+    sizes: Vec<u32>,
+    /// Run-length-encoded durations for every sample except the newest one.
+    durations: Vec<(u32, u32)>,
+    /// Sum of durations in `durations` (excludes `last_duration`).
+    durations_sum: u64,
+    /// Contiguous runs of samples stored back to back: `(offset, count)`.
+    chunks: Vec<(u64, u32)>,
+    next_offset: Option<u64>,
+    track_sync: bool,
+    has_non_sync: bool,
+    /// 1-based sync sample indices, populated once a non-sync sample appears.
+    syncs: Vec<u32>,
+    first_time: u64,
+    last_time: u64,
+    last_duration: u32,
+}
+
+impl TrackIndex {
+    fn new(track_sync: bool) -> Self {
+        Self {
+            track_sync,
+            ..Self::default()
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sizes.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.sizes.len()
+    }
+
+    fn media_duration(&self) -> u64 {
+        if self.is_empty() {
+            0
+        } else {
+            self.durations_sum
+                .saturating_add(u64::from(self.last_duration))
+        }
+    }
+
+    fn end_time(&self) -> u64 {
+        if self.is_empty() {
+            0
+        } else {
+            self.first_time.saturating_add(self.media_duration())
+        }
+    }
+
+    fn push(&mut self, sample: Sample) {
+        if self.sizes.is_empty() {
+            self.first_time = sample.time;
+        } else {
+            let prev = if sample.time > self.last_time {
+                (sample.time - self.last_time).min(u64::from(u32::MAX)) as u32
+            } else {
+                self.last_duration
+            };
+            match self.durations.last_mut() {
+                Some((count, duration)) if *duration == prev && *count < u32::MAX => *count += 1,
+                _ => self.durations.push((1, prev)),
+            }
+            self.durations_sum = self.durations_sum.saturating_add(u64::from(prev));
+        }
+        self.last_time = sample.time;
+        self.last_duration = sample.duration;
+
+        let index = self.sizes.len() as u32;
+        if self.track_sync {
+            if !sample.sync {
+                if !self.has_non_sync {
+                    self.has_non_sync = true;
+                    self.syncs.extend(1..=index);
+                }
+            } else if self.has_non_sync {
+                self.syncs.push(index + 1);
+            }
+        }
+
+        if self.next_offset == Some(sample.offset)
+            && let Some(last) = self.chunks.last_mut()
+            && last.1 < u32::MAX
+        {
+            last.1 += 1;
+        } else {
+            self.chunks.push((sample.offset, 1));
+        }
+        self.next_offset = sample.offset.checked_add(u64::from(sample.size));
+        self.sizes.push(sample.size);
+    }
+
+    fn estimated_stbl_bytes(&self) -> usize {
+        self.sizes
+            .len()
+            .saturating_mul(4)
+            .saturating_add(self.durations.len().saturating_mul(8))
+            .saturating_add(self.chunks.len().saturating_mul(20))
+            .saturating_add(self.syncs.len().saturating_mul(4))
+            .saturating_add(256)
+    }
+
+    fn write_stts(&self, out: &mut Vec<u8>) {
+        if self.is_empty() {
+            out.extend_from_slice(&0u32.to_be_bytes());
+            return;
+        }
+        let merge_last = self
+            .durations
+            .last()
+            .is_some_and(|&(count, d)| d == self.last_duration && count < u32::MAX);
+        let entries = self.durations.len() + usize::from(!merge_last);
+        out.extend_from_slice(&(entries as u32).to_be_bytes());
+        let last_idx = self.durations.len().wrapping_sub(1);
+        for (i, &(count, duration)) in self.durations.iter().enumerate() {
+            let count = if merge_last && i == last_idx {
+                count + 1
+            } else {
+                count
+            };
+            out.extend_from_slice(&count.to_be_bytes());
+            out.extend_from_slice(&duration.to_be_bytes());
+        }
+        if !merge_last {
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(&self.last_duration.to_be_bytes());
+        }
+    }
+
+    #[cfg(test)]
+    fn sample_offset(&self, target: usize) -> u64 {
+        let mut seen = 0usize;
+        for &(chunk_offset, count) in &self.chunks {
+            let count = count as usize;
+            if target < seen + count {
+                let mut at = chunk_offset;
+                for &size in &self.sizes[seen..target] {
+                    at += u64::from(size);
+                }
+                return at;
+            }
+            seen += count;
+        }
+        panic!("sample index {target} out of bounds ({seen})");
+    }
+}
+
 /// The file being written.
 pub struct Writer {
     file: File,
     container: Container,
     tracks: Vec<Track>,
-    /// Every sample written so far, per track, for the final `moov`.
-    samples: Vec<Vec<Sample>>,
+    /// Compact index of every sample written so far, per track, for `moov`.
+    samples: Vec<TrackIndex>,
     len: u64,
     sequence: u32,
     moov_written: bool,
+    /// Whether every write so far has been flushed with `sync()` (`F_FULLFSYNC`).
+    synced: AtomicBool,
     /// Creation and modification time of the movie and its tracks
     /// ([`movie_time`]).
     created: u64,
@@ -130,13 +300,17 @@ impl Writer {
             len: head.len() as u64,
             sequence: 0,
             moov_written: false,
+            synced: AtomicBool::new(false),
             created: movie_time(created),
         })
     }
 
     /// The tracks, once every format is known; before the first fragment.
     pub fn set_tracks(&mut self, tracks: Vec<Track>) {
-        self.samples = tracks.iter().map(|_| Vec::new()).collect();
+        self.samples = tracks
+            .iter()
+            .map(|t| TrackIndex::new(matches!(t.kind, TrackKind::Video { .. })))
+            .collect();
         self.tracks = tracks;
     }
 
@@ -151,74 +325,130 @@ impl Writer {
     pub fn write_fragment(&mut self, tracks: &[FragmentTrack<'_>], video_shift: u64) -> Result<()> {
         if !self.moov_written {
             let moov = moov(self.container, &self.tracks, None, 0, self.created);
+            self.synced.store(false, Ordering::Relaxed);
             self.file.write_all(&moov)?;
-            self.len += moov.len() as u64;
+            self.len = self
+                .len
+                .checked_add(moov.len() as u64)
+                .context("file length overflow")?;
             self.moov_written = true;
         }
         if tracks.iter().all(|t| t.samples.is_empty()) {
             return Ok(());
         }
-        self.sequence += 1;
+        for (index, track) in tracks.iter().enumerate() {
+            if self.samples[index]
+                .len()
+                .saturating_add(track.samples.len())
+                > u32::MAX as usize
+            {
+                bail!(
+                    "track {} exceeds the MP4 32-bit sample count limit",
+                    index + 1
+                );
+            }
+        }
+        let next_sequence = self
+            .sequence
+            .checked_add(1)
+            .context("fragment sequence overflow")?;
         let moof_offset = self.len;
-        let data_len: usize = tracks.iter().map(|t| t.data.len()).sum();
-        // Build the moof twice: once to learn its size (the data offsets
-        // are relative to its start), once for real.
-        let sizes: Vec<u64> = tracks.iter().map(|t| t.data.len() as u64).collect();
-        let draft = moof(self.sequence, &self.tracks, tracks, &sizes, 0, video_shift);
-        let moof = moof(
-            self.sequence,
+        let mut data_len = 0u64;
+        for track in tracks {
+            data_len = data_len
+                .checked_add(track.data.len() as u64)
+                .context("fragment data length overflow")?;
+        }
+        let mdat_hdr_len: u64 = if data_len.saturating_add(8) > u64::from(u32::MAX) {
+            16
+        } else {
+            8
+        };
+        let mdat_size = data_len
+            .checked_add(mdat_hdr_len)
+            .context("fragment mdat size overflow")?;
+        let mut head = moof(
+            next_sequence,
             &self.tracks,
             tracks,
-            &sizes,
-            draft.len() as u64 + 8,
+            mdat_hdr_len,
             video_shift,
-        );
-        debug_assert_eq!(draft.len(), moof.len());
-        let mut head = moof;
-        head.extend_from_slice(&box_header(b"mdat", data_len as u64 + 8));
-        self.file.write_all(&head)?;
-        let mut offset = moof_offset + head.len() as u64;
+        )?;
+        head.extend_from_slice(&box_header(b"mdat", mdat_size));
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + tracks.len());
+        parts.push(&head);
+        for track in tracks {
+            if !track.data.is_empty() {
+                parts.push(track.data);
+            }
+        }
+        self.synced.store(false, Ordering::Relaxed);
+        write_all_vectored(&mut self.file, &mut parts)?;
+        self.sequence = next_sequence;
+        let mut offset = moof_offset
+            .checked_add(head.len() as u64)
+            .context("file length overflow")?;
         for (index, track) in tracks.iter().enumerate() {
-            if track.data.is_empty() {
-                continue;
+            if !track.samples.is_empty() {
+                let mut at = offset;
+                for &(size, time, duration, sync) in track.samples {
+                    self.samples[index].push(Sample {
+                        offset: at,
+                        size,
+                        time,
+                        duration,
+                        sync,
+                    });
+                    at = at
+                        .checked_add(u64::from(size))
+                        .context("sample offset overflow")?;
+                }
             }
-            self.file.write_all(track.data)?;
-            let mut at = offset;
-            for &(size, time, duration, sync) in track.samples {
-                self.samples[index].push(Sample {
-                    offset: at,
-                    size,
-                    time,
-                    duration,
-                    sync,
-                });
-                at += u64::from(size);
-            }
-            offset += track.data.len() as u64;
+            offset = offset
+                .checked_add(track.data.len() as u64)
+                .context("file length overflow")?;
         }
         self.len = offset;
         Ok(())
     }
 
-    /// Flush the file through to the drive. Rust's `sync_data` is
-    /// `fcntl(F_FULLFSYNC)` on Apple platforms (a drive-cache flush, what a
-    /// power loss needs), so there is no weaker variant to choose here; it
-    /// costs tens of milliseconds on some drives, which is why it runs on
-    /// commit and finish and not per fragment.
+    /// Flush the file through to the drive (`fcntl(F_FULLFSYNC)` via Rust's
+    /// `sync_data` on Apple platforms). Skips redundant flushes when nothing
+    /// has been written since the last successful `sync`.
     pub fn sync(&self) -> Result<()> {
-        self.file.sync_data().context("fsync")
+        if self.synced.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.file.sync_data().context("fsync")?;
+        self.synced.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Issue an `F_BARRIERFSYNC` ordering barrier (falling back to `sync_data`
+    /// only on `ENOTSUP`, `EINVAL`, or `ENOTTY`). Skipped when already synced.
+    pub fn barrier_sync(&self) -> Result<()> {
+        if self.synced.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        barrier_sync(&self.file).context("barrier fsync")
     }
 
     /// Append the final `moov` for a movie `duration` long (movie
-    /// timescale) and make the file an ordinary movie.
-    pub fn finish(mut self, duration: u64) -> Result<()> {
+    /// timescale) and make the file an ordinary movie. Uses one
+    /// `F_BARRIERFSYNC` to order `moov` before the 16-byte `mdat` header
+    /// patch, then one full `F_FULLFSYNC` afterwards. Borrows `&mut self` so
+    /// the caller can still run [`Self::recover_in_place`] on failure.
+    pub fn finish(&mut self, duration: u64) -> Result<()> {
         if !self.moov_written {
             let moov = moov(self.container, &self.tracks, None, 0, self.created);
+            self.synced.store(false, Ordering::Relaxed);
             self.file.write_all(&moov)?;
-            self.len += moov.len() as u64;
+            self.len = self
+                .len
+                .checked_add(moov.len() as u64)
+                .context("file length overflow")?;
             self.moov_written = true;
         }
-        fix_durations(&mut self.samples);
         let start = ftyp(self.container, true).len() as u64;
         let moov = moov(
             self.container,
@@ -227,63 +457,155 @@ impl Writer {
             duration,
             self.created,
         );
-        finalize(&mut self.file, self.len, start, &moov)?;
+        self.synced.store(false, Ordering::Relaxed);
+        finalize(&mut self.file, self.len, start, &moov, false)?;
         self.sync()
     }
 
     /// See [`isocast_engine::FileWriter::keep`].
     pub fn keep(&mut self, keeper: &mut Keeper, finishing: bool) -> std::io::Result<Option<Kept>> {
-        if finishing {
-            keeper.settle(&mut self.file)
+        let kept = if finishing {
+            keeper.settle(&mut self.file)?
         } else {
-            Ok(keeper.check(&mut self.file))
+            keeper.check(&mut self.file)
+        };
+        if kept.as_ref().is_some_and(|k| k.back.is_some()) {
+            self.synced.store(false, Ordering::Relaxed);
+        }
+        Ok(kept)
+    }
+
+    /// Finish the open file directly from its fragments while keeping its
+    /// descriptor and advisory lock, so a file moved during recording is
+    /// still repaired rather than reopening a stale path.
+    pub(super) fn recover_in_place(&mut self) -> Result<Option<Recovered>> {
+        recover(&mut self.file)
+    }
+
+    /// Remove `path` only if it still refers to this open file's `(dev, ino)`,
+    /// so a replacement file put at `path` is never deleted.
+    pub(super) fn remove_if_same(&self, path: &Path) {
+        let (Ok(ours), Ok(entry)) = (self.file.metadata(), std::fs::symlink_metadata(path)) else {
+            return;
+        };
+        if ours.dev() == entry.dev() && ours.ino() == entry.ino() {
+            let _ = std::fs::remove_file(path);
         }
     }
 
-    /// Give up on the file (its writer failed): the descriptor is closed so
-    /// a repair can reopen the path.
-    pub fn abandon(self) {}
-
     #[cfg(test)]
-    fn samples(&self, track: usize) -> &[Sample] {
-        &self.samples[track]
+    fn sample_offset(&self, track: usize, index: usize) -> u64 {
+        self.samples[track].sample_offset(index)
     }
 }
 
-/// Make every sample last until the next one of its track: the times are
-/// what the encoder delivered (and what the fragments' `tfdt` carry), so a
-/// gap where frames were dropped stretches the picture before it instead
-/// of pulling everything after it earlier. The last sample keeps its own
-/// duration. Stop and recovery both go through this, so they agree.
-fn fix_durations(samples: &mut [Vec<Sample>]) {
-    for track in samples {
-        for i in 0..track.len().saturating_sub(1) {
-            let next = track[i + 1].time;
-            if next > track[i].time {
-                track[i].duration = (next - track[i].time).min(u64::from(u32::MAX)) as u32;
+/// Order earlier writes before later ones without forcing a whole-drive cache
+/// flush (`F_FULLFSYNC`). Falls back to `sync_data` only when the filesystem
+/// does not support `F_BARRIERFSYNC`, propagating real I/O errors.
+fn barrier_sync(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: the borrowed `File` keeps its descriptor open for the call.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)
+        ) {
+            return file.sync_data();
+        }
+        return Err(err);
+    }
+}
+
+/// Write every slice in `parts` in order using bounded `write_vectored`
+/// batches (well below macOS `IOV_MAX`), handling short writes and `EINTR`.
+fn write_all_vectored(file: &mut File, parts: &mut [&[u8]]) -> std::io::Result<()> {
+    const BATCH: usize = 16;
+    let mut idx = 0;
+    loop {
+        while idx < parts.len() && parts[idx].is_empty() {
+            idx += 1;
+        }
+        if idx == parts.len() {
+            return Ok(());
+        }
+        let written = {
+            let mut iov = [IoSlice::new(&[]); BATCH];
+            let mut count = 0;
+            for part in &parts[idx..] {
+                if part.is_empty() {
+                    continue;
+                }
+                iov[count] = IoSlice::new(part);
+                count += 1;
+                if count == BATCH {
+                    break;
+                }
+            }
+            file.write_vectored(&iov[..count])
+        };
+        let mut rem = match written {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole fragment",
+                ));
+            }
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        while rem > 0 && idx < parts.len() {
+            if rem >= parts[idx].len() {
+                rem -= parts[idx].len();
+                idx += 1;
+            } else {
+                parts[idx] = &parts[idx][rem..];
+                rem = 0;
             }
         }
     }
 }
 
+fn is_enospc(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.raw_os_error() == Some(libc::ENOSPC))
+    })
+}
+
 /// Append the final `moov` at `len` (the end of the fragments) and patch
 /// the placeholder into an `mdat` spanning everything in between.
-fn finalize(file: &mut File, len: u64, start: u64, moov: &[u8]) -> Result<()> {
+fn finalize(file: &mut File, len: u64, start: u64, moov: &[u8], full_sync: bool) -> Result<()> {
+    let mdat_size = len.checked_sub(start).context("mdat size underflow")?;
     file.seek(SeekFrom::Start(len))?;
     file.write_all(moov)?;
-    // The data region must be whole on disk before the header says it is
-    // one box. The patch is one 16-byte write; should it tear (a crash in
-    // the middle of it), `recover` recognises any state of those bytes.
-    file.sync_data()?;
-    file.write_all_at(&mdat_header(len - start), start)?;
+    // The data region and `moov` must be ordered on disk before the header
+    // says it is one box. The patch is one 16-byte write; should it tear (a
+    // crash in the middle of it), `recover` recognises any state of those
+    // bytes. Normal `finish` uses `F_BARRIERFSYNC` here and one full
+    // `F_FULLFSYNC` after; `recover` uses a full `sync_data` before patching.
+    if full_sync {
+        file.sync_data()?;
+    } else {
+        barrier_sync(file)?;
+    }
+    file.write_all_at(&mdat_header(mdat_size), start)?;
     Ok(())
 }
 
-fn mdat_header(size: u64) -> Vec<u8> {
-    let mut header = Vec::with_capacity(PLACEHOLDER);
-    header.extend_from_slice(&1u32.to_be_bytes());
-    header.extend_from_slice(b"mdat");
-    header.extend_from_slice(&size.to_be_bytes());
+fn mdat_header(size: u64) -> [u8; PLACEHOLDER] {
+    let mut header = [0u8; PLACEHOLDER];
+    header[0..4].copy_from_slice(&1u32.to_be_bytes());
+    header[4..8].copy_from_slice(b"mdat");
+    header[8..16].copy_from_slice(&size.to_be_bytes());
     header
 }
 
@@ -410,7 +732,7 @@ pub fn open_for_repair(folder: &Path, name: &OsStr) -> Result<File> {
         libc::openat(
             dir.as_raw_fd(),
             cname.as_ptr(),
-            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -483,117 +805,117 @@ pub fn open_for_repair(folder: &Path, name: &OsStr) -> Result<File> {
 /// a regular file inside the folder it owns is ever modified.
 pub fn recover(file: &mut File) -> Result<Option<Recovered>> {
     let len = file.metadata()?.len();
-    if len < 8 {
-        return Ok(None);
+    if len > i64::MAX as u64 {
+        bail!("media file exceeds supported offsets");
     }
-    // Ours, byte for byte: the `ftyp` this writer puts first (with its
-    // own brand) and nothing else; its measured size is where the
-    // placeholder starts.
-    let (ftyp_size, kind, _) = read_header(file, 0, len)?;
-    if &kind != b"ftyp" || ftyp_size < 16 || ftyp_size + PLACEHOLDER as u64 > len {
-        return Ok(None);
-    }
-    let head = read_range(file, 0, ftyp_size)?;
-    let Some(container) = [Container::Mov, Container::Mp4]
-        .into_iter()
-        .find(|container| ftyp(*container, true) == head)
-    else {
-        return Ok(None);
-    };
-    let probe = ftyp_size + PLACEHOLDER as u64;
-    let mut placeholder = [0u8; PLACEHOLDER];
-    file.read_exact_at(&mut placeholder, ftyp_size)?;
-    if len == probe && placeholder == placeholder_bytes()[..] {
-        bail!(
-            "no picture reached the file before the recording was interrupted (a take \
-             shorter than two frames is not kept)"
-        );
-    }
-    if probe + 8 > len {
-        return Ok(None);
-    }
-    // Ours: the fragmented moov right behind the placeholder (or, for a
-    // file killed before its first fragment, the pristine placeholder with
-    // nothing behind it).
-    let (first_size, first_kind, first_header) = read_header(file, probe, len)?;
-    let ours = &first_kind == b"moov"
-        && first_size >= first_header
-        && probe + first_size <= len
-        && find_box(
-            &read_range(file, probe + first_header, first_size - first_header)?,
-            b"mvex",
-        )
-        .is_some();
-    if !ours {
-        if placeholder == placeholder_bytes()[..] && &first_kind != b"moov" {
-            bail!(
-                "no picture reached the file before the recording was interrupted (a take \
-                 shorter than two frames is not kept)"
-            );
-        }
-        return Ok(None);
-    }
-    // A complete final moov where the header's length field points (the
-    // field may have landed before the type did, or after; the scan below
-    // may not reach it past a fragment the crash cut short).
-    let pointed = ftyp_size.checked_add(u64::from_be_bytes(placeholder[8..].try_into().unwrap()));
-    let final_moov = |at: u64| -> Result<bool> {
-        if at < probe + 8 || at + 8 > len {
-            return Ok(false);
-        }
-        let (size, kind, header) = read_header(file, at, len)?;
-        Ok(&kind == b"moov"
-            && size >= header
-            && at + size <= len
-            && find_box(&read_range(file, at + header, size - header)?, b"mvex").is_none())
-    };
-    let mut moov_at = match pointed {
-        Some(at) if final_moov(at)? => Some(at),
-        _ => None,
-    };
-    // The boxes behind the placeholder, up to the first one cut short.
-    let mut top = Vec::new();
-    let mut pos = probe;
-    while pos + 8 <= len {
-        let (size, kind, header) = read_header(file, pos, len)?;
-        if size < header || pos + size > len {
-            break;
-        }
-        top.push((kind, pos, header, size));
-        pos += size;
-    }
-    // A crash during `finish`: the final moov is complete, only the patch
-    // is missing (or torn). The same patch repeated is a no-op.
-    let mut fragmented = None;
-    for (kind, pos, header, size) in &top {
-        if kind == b"moov" {
-            let body = read_range(file, pos + header, size - header)?;
-            if find_box(&body, b"mvex").is_some() {
-                fragmented = Some((*pos, body));
-            } else if moov_at.is_none() {
-                moov_at = Some(*pos);
+    // Ours, byte for byte: fixed-size `ftyp` prefix reads so a foreign file's
+    // `ftyp` size cannot request a large allocation or fail on >64 MiB.
+    let mut matched = None;
+    for container in [Container::Mov, Container::Mp4] {
+        let expected = ftyp(container, true);
+        let expected_len = expected.len() as u64;
+        if len >= expected_len {
+            let mut actual = vec![0u8; expected.len()];
+            file.read_exact_at(&mut actual, 0)?;
+            if actual == expected {
+                matched = Some((container, expected_len));
+                break;
             }
         }
     }
-    if let Some(at) = moov_at {
-        let header = mdat_header(at - ftyp_size);
-        if placeholder[..] == header[..] {
-            return Ok(None);
-        }
-        file.write_all_at(&header, ftyp_size)?;
-        file.sync_data()?;
-        return Ok(Some(Recovered {
-            fragments: 0,
-            tracks: Vec::new(),
-            rebuilt: false,
-        }));
+    let Some((container, ftyp_size)) = matched else {
+        return Ok(None);
+    };
+    let probe = ftyp_size
+        .checked_add(PLACEHOLDER as u64)
+        .context("offset overflow")?;
+    if len < probe {
+        return Ok(None);
     }
-    let Some((_, moov_body)) = fragmented else {
+    let mut placeholder = [0u8; PLACEHOLDER];
+    file.read_exact_at(&mut placeholder, ftyp_size)?;
+    if len == probe && placeholder == placeholder_bytes() {
         bail!(
             "no picture reached the file before the recording was interrupted (a take \
              shorter than two frames is not kept)"
         );
+    }
+    if len.saturating_sub(probe) < 8 {
+        return Ok(None);
+    }
+    // Ours: the fragmented moov right behind the placeholder (checked via
+    // direct child headers so already-finished files avoid loading bodies).
+    let Some(first_shape) = inspect_moov(file, probe, len)?.filter(|s| s.has_mvex) else {
+        if placeholder == placeholder_bytes() {
+            let (_, first_kind, _) = read_header(file, probe, len)?;
+            if &first_kind != b"moov" {
+                bail!(
+                    "no picture reached the file before the recording was interrupted (a take \
+                     shorter than two frames is not kept)"
+                );
+            }
+        }
+        return Ok(None);
     };
+    let first_fragment = probe
+        .checked_add(first_shape.size)
+        .context("offset overflow")?;
+    // Fast path: check a complete final `moov` where the placeholder's length
+    // field points without scanning every fragment or loading `stsz` into RAM.
+    let pointed_len = u64::from_be_bytes([
+        placeholder[8],
+        placeholder[9],
+        placeholder[10],
+        placeholder[11],
+        placeholder[12],
+        placeholder[13],
+        placeholder[14],
+        placeholder[15],
+    ]);
+    if let Some(at) = ftyp_size.checked_add(pointed_len)
+        && is_final_moov(file, at, first_fragment, len)?
+    {
+        return patch_final_moov(file, ftyp_size, &placeholder, at);
+    }
+    // Walk top-level headers behind the initial `moov` with no allocations to
+    // find an unpatched trailing final `moov` (a crash during `finish`) and
+    // bound the complete `moof`+`mdat` prefix.
+    let mut pos = first_fragment;
+    let mut scan_end = first_fragment;
+    let mut moov_at = None;
+    while len.saturating_sub(pos) >= 8 {
+        let (size, kind, header) = read_header(file, pos, len)?;
+        if kind[0] == ABANDONED_KIND || size < header || size > len - pos {
+            break;
+        }
+        if &kind == b"moov" {
+            if is_final_moov(file, pos, first_fragment, len)? {
+                moov_at = Some(pos);
+            }
+            break;
+        }
+        if &kind != b"moof" {
+            break;
+        }
+        let mdat_pos = pos + size;
+        if len.saturating_sub(mdat_pos) < 8 {
+            break;
+        }
+        let (mdat_size, mdat_kind, mdat_hdr) = read_header(file, mdat_pos, len)?;
+        if &mdat_kind != b"mdat" || mdat_size < mdat_hdr || mdat_size > len - mdat_pos {
+            break;
+        }
+        pos = mdat_pos + mdat_size;
+        scan_end = pos;
+    }
+    if let Some(at) = moov_at {
+        return patch_final_moov(file, ftyp_size, &placeholder, at);
+    }
+    let moov_body = read_range(
+        file,
+        probe + first_shape.header,
+        first_shape.size - first_shape.header,
+    )?;
     let tracks = parse_tracks(&moov_body)?;
     let created = parse_created(&moov_body);
     if tracks.is_empty() {
@@ -602,77 +924,93 @@ pub fn recover(file: &mut File) -> Result<Option<Recovered>> {
     let has_audio = tracks
         .iter()
         .any(|t| matches!(t.kind, TrackKind::Audio { .. }));
-    let mut samples: Vec<Vec<Sample>> = tracks.iter().map(|_| Vec::new()).collect();
-    let mut fragments = 0;
-    let mut end = ftyp_size + PLACEHOLDER as u64;
-    let mut index = 0;
-    while index < top.len() {
-        let (kind, pos, header, size) = top[index];
-        index += 1;
-        if &kind != b"moof" {
-            end = end.max(pos + size);
-            continue;
+    let mut samples: Vec<TrackIndex> = tracks
+        .iter()
+        .map(|t| TrackIndex::new(matches!(t.kind, TrackKind::Video { .. })))
+        .collect();
+    let mut fragments = 0u32;
+    let mut total_samples = 0usize;
+    let mut end = first_fragment;
+    let mut pos = first_fragment;
+    while pos < scan_end {
+        let (size, kind, header) = read_header(file, pos, scan_end)?;
+        if &kind != b"moof" || size < header || size > scan_end - pos {
+            break;
         }
-        let Some(&(mdat_kind, mdat_pos, mdat_header, mdat_size)) = top.get(index) else {
+        let mdat_pos = pos + size;
+        let (mdat_size, mdat_kind, mdat_hdr) = read_header(file, mdat_pos, scan_end)?;
+        if &mdat_kind != b"mdat" || mdat_size < mdat_hdr || mdat_size > scan_end - mdat_pos {
+            break;
+        }
+        let body_len = size - header;
+        if body_len > MAX_INDEX_BOX {
+            break;
+        }
+        // Keep I/O errors propagating; only malformed `moof` contents end the
+        // accepted prefix so earlier valid fragments are still recovered.
+        let body = read_range(file, pos + header, body_len)?;
+        let data_start = mdat_pos + mdat_hdr;
+        let data_end = mdat_pos + mdat_size;
+        let budget = MAX_RECOVER_SAMPLES.saturating_sub(total_samples);
+        let Ok(parsed) = parse_moof(&body, pos, &tracks, data_end - data_start, budget) else {
             break;
         };
-        if &mdat_kind != b"mdat" {
+        if parsed.is_empty() {
             break;
         }
-        let body = read_range(file, pos + header, size - header)?;
-        let data = mdat_pos + mdat_header..mdat_pos + mdat_size;
-        let mut whole = true;
-        for (track, sample) in parse_moof(&body, pos, &tracks)? {
-            let shift = match tracks[track].kind {
-                TrackKind::Video { .. } if has_audio => video_shift(tracks[track].timescale),
-                _ => 0,
+        let shift_for = |track: usize| match tracks[track].kind {
+            TrackKind::Video { .. } if has_audio => video_shift(tracks[track].timescale),
+            _ => 0,
+        };
+        // Validate every sample in this `moof` before retaining any of them.
+        let whole = parsed.iter().all(|&(track, sample)| {
+            let Some(sample_end) = sample.offset.checked_add(u64::from(sample.size)) else {
+                return false;
             };
-            if sample.offset < data.start || sample.offset + u64::from(sample.size) > data.end {
-                whole = false;
-                break;
-            }
-            samples[track].push(Sample {
-                time: sample.time.saturating_sub(shift),
-                ..sample
-            });
-        }
+            let time = sample.time.saturating_sub(shift_for(track));
+            sample.offset >= data_start
+                && sample_end <= data_end
+                && time.checked_add(u64::from(sample.duration)).is_some()
+        });
         if !whole {
             break;
         }
-        fragments += 1;
-        end = mdat_pos + mdat_size;
-        index += 1;
+        for &(track, sample) in &parsed {
+            samples[track].push(Sample {
+                time: sample.time.saturating_sub(shift_for(track)),
+                ..sample
+            });
+        }
+        total_samples += parsed.len();
+        fragments = fragments.saturating_add(1);
+        end = data_end;
+        pos = data_end;
     }
-    if samples.iter().all(Vec::is_empty) {
+    if samples.iter().all(TrackIndex::is_empty) {
         bail!("no complete fragment reached the file before the recording was interrupted");
     }
-    fix_durations(&mut samples);
-    // Each kept track presents all the media it has (after the priming
-    // an audio track skips); the movie is as long as the longest of them,
-    // so sound recorded after the last saved picture, or with no picture
-    // at all, stays presented.
+    // Each kept track presents all the media it has (after the priming an
+    // audio track skips); the movie is as long as the longest of them, so
+    // sound recorded after the last saved picture, or with no picture at all,
+    // stays presented.
     let report: Vec<RecoveredTrack> = tracks
         .iter()
         .zip(&samples)
-        .map(|(t, s)| {
-            let media = s
-                .last()
-                .map_or(0, |last| last.time + u64::from(last.duration));
-            RecoveredTrack {
-                video: matches!(t.kind, TrackKind::Video { .. }),
-                samples: s.len(),
-                seconds: media.saturating_sub(t.skip) as f64 / f64::from(t.timescale),
-            }
+        .map(|(t, s)| RecoveredTrack {
+            video: matches!(t.kind, TrackKind::Video { .. }),
+            samples: s.len(),
+            seconds: s.end_time().saturating_sub(t.skip) as f64 / f64::from(t.timescale),
         })
         .collect();
-    let longest = report
+    let duration = tracks
         .iter()
-        .filter(|t| t.samples > 0)
-        .map(|t| t.seconds)
-        .fold(0.0f64, f64::max);
-    let duration = (longest * f64::from(MOVIE_TIMESCALE)).round() as u64;
+        .zip(&samples)
+        .filter(|(_, s)| !s.is_empty())
+        .map(|(t, s)| movie_ticks(s.end_time().saturating_sub(t.skip), t.timescale))
+        .max()
+        .unwrap_or(0);
     let moov = moov(container, &tracks, Some(&samples), duration, created);
-    finalize(file, len.max(end), ftyp_size, &moov)?;
+    seal_and_finalize(file, len, end, ftyp_size, &moov)?;
     file.sync_data()?;
     Ok(Some(Recovered {
         fragments,
@@ -687,63 +1025,215 @@ pub fn video_shift(timescale: u32) -> u64 {
     AAC_PRIMING * u64::from(timescale) / u64::from(MOVIE_TIMESCALE)
 }
 
+fn patch_final_moov(
+    file: &mut File,
+    ftyp_size: u64,
+    placeholder: &[u8; PLACEHOLDER],
+    at: u64,
+) -> Result<Option<Recovered>> {
+    let mdat_size = at.checked_sub(ftyp_size).context("mdat size underflow")?;
+    let header = mdat_header(mdat_size);
+    if *placeholder == header {
+        return Ok(None);
+    }
+    // The prior process may have crashed between writing `moov` and syncing
+    // it; make `moov` and media durable before publishing the header patch.
+    file.sync_data()?;
+    file.write_all_at(&header, ftyp_size)?;
+    file.sync_data()?;
+    Ok(Some(Recovered {
+        fragments: 0,
+        tracks: Vec::new(),
+        rebuilt: false,
+    }))
+}
+
+fn seal_and_finalize(
+    file: &mut File,
+    len: u64,
+    end: u64,
+    ftyp_size: u64,
+    moov: &[u8],
+) -> Result<()> {
+    let mut append_at = len.max(end);
+    let mut seal_err = None;
+    if append_at > end {
+        // Seal the first unaccepted trailing box with a single-byte marker
+        // before appending `moov`, so a crash mid-repair can never let a
+        // truncated `mdat` swallow the appended `moov` on the next launch.
+        let marker_at = end.checked_add(4).context("offset overflow")?;
+        let min_len = marker_at.checked_add(1).context("offset overflow")?;
+        match file.write_all_at(&[ABANDONED_KIND], marker_at) {
+            Ok(()) => {
+                file.sync_data()?;
+                // Sealing a tail shorter than 5 bytes extends the file; do
+                // not overwrite the marker by seeking to the old length.
+                let current = file.metadata()?.len();
+                if current < append_at.max(min_len) {
+                    bail!("media file shrank during recovery");
+                }
+                append_at = current;
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ENOSPC) => {
+                seal_err = Some(anyhow::Error::from(err));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let result = match seal_err {
+        Some(err) => Err(err),
+        None => finalize(file, append_at, ftyp_size, moov, true),
+    };
+    if let Err(err) = result {
+        if append_at > end && is_enospc(&err) {
+            // Reclaim the rejected trailing bytes and retry directly at `end`.
+            file.sync_data()?;
+            file.set_len(end)?;
+            file.sync_data()?;
+            finalize(file, end, ftyp_size, moov, true)?;
+        } else {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+struct MoovShape {
+    header: u64,
+    size: u64,
+    has_mvhd: bool,
+    has_trak: bool,
+    has_mvex: bool,
+    exact: bool,
+}
+
+/// Inspect a `moov` box by reading only its direct child headers.
+fn inspect_moov(file: &File, at: u64, len: u64) -> Result<Option<MoovShape>> {
+    if len.saturating_sub(at) < 8 {
+        return Ok(None);
+    }
+    let (size, kind, header) = read_header(file, at, len)?;
+    if &kind != b"moov" || size < header || size > len - at {
+        return Ok(None);
+    }
+    let end = at + size;
+    let mut pos = at + header;
+    let mut count = 0usize;
+    let mut has_mvhd = false;
+    let mut has_trak = false;
+    let mut has_mvex = false;
+    let mut exact = true;
+    while pos < end {
+        if count >= MAX_MOOV_CHILDREN || end - pos < 8 {
+            exact = false;
+            break;
+        }
+        let (child_size, child_kind, child_header) = read_header(file, pos, end)?;
+        if child_size < child_header || child_size > end - pos {
+            exact = false;
+            break;
+        }
+        match &child_kind {
+            b"mvhd" => has_mvhd = true,
+            b"trak" => has_trak = true,
+            b"mvex" => has_mvex = true,
+            _ => {}
+        }
+        pos += child_size;
+        count += 1;
+    }
+    exact &= pos == end;
+    Ok(Some(MoovShape {
+        header,
+        size,
+        has_mvhd,
+        has_trak,
+        has_mvex,
+        exact,
+    }))
+}
+
+fn is_final_moov(file: &File, at: u64, first_fragment: u64, len: u64) -> Result<bool> {
+    if at < first_fragment {
+        return Ok(false);
+    }
+    let Some(shape) = inspect_moov(file, at, len)? else {
+        return Ok(false);
+    };
+    Ok(at.checked_add(shape.size) == Some(len)
+        && shape.exact
+        && shape.has_mvhd
+        && shape.has_trak
+        && !shape.has_mvex)
+}
+
+fn movie_ticks(ticks: u64, timescale: u32) -> u64 {
+    if timescale == 0 {
+        return 0;
+    }
+    let scaled = u128::from(ticks) * u128::from(MOVIE_TIMESCALE) / u128::from(timescale);
+    scaled.min(u128::from(u64::MAX)) as u64
+}
+
 fn read_header(file: &File, pos: u64, len: u64) -> Result<(u64, [u8; 4], u64)> {
+    if len.saturating_sub(pos) < 8 {
+        return Ok((0, [0; 4], 8));
+    }
     let mut head = [0u8; 8];
     file.read_exact_at(&mut head, pos)?;
-    let mut size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+    let raw = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
     let kind = [head[4], head[5], head[6], head[7]];
-    let mut header = 8;
-    if size == 1 {
-        if pos + 16 > len {
-            return Ok((0, kind, 16));
+    match raw {
+        // This writer never emits size-0 (extend-to-EOF) boxes; rejecting them
+        // prevents a zeroed/torn header from swallowing trailing bytes.
+        0 => Ok((0, kind, 8)),
+        1 => {
+            if len.saturating_sub(pos) < 16 {
+                return Ok((0, kind, 16));
+            }
+            let mut large = [0u8; 8];
+            file.read_exact_at(&mut large, pos + 8)?;
+            Ok((u64::from_be_bytes(large), kind, 16))
         }
-        let mut large = [0u8; 8];
-        file.read_exact_at(&mut large, pos + 8)?;
-        size = u64::from_be_bytes(large);
-        header = 16;
-    } else if size == 0 {
-        size = len - pos;
+        n => Ok((u64::from(n), kind, 8)),
     }
-    Ok((size, kind, header))
 }
 
 fn read_range(file: &File, pos: u64, len: u64) -> Result<Vec<u8>> {
-    if len > (64 << 20) {
+    if len > MAX_INDEX_BOX {
         bail!("a {len}-byte index box is not plausible");
     }
-    let mut data = vec![0u8; len as usize];
+    let n = usize::try_from(len).context("index box size overflow")?;
+    let mut data = vec![0u8; n];
     file.read_exact_at(&mut data, pos)?;
     Ok(data)
 }
 
-/// Children of a box body: (kind, body range).
+/// Children of a box body: (kind, body slice, start offset).
 fn children(body: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8], usize)> {
     let mut pos = 0usize;
     std::iter::from_fn(move || {
-        if pos + 8 > body.len() {
-            return None;
-        }
-        let size = u32::from_be_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
-        let kind: [u8; 4] = body[pos + 4..pos + 8].try_into().unwrap();
-        let (size, header) = match size {
+        let head = body.get(pos..pos.checked_add(8)?)?;
+        let raw = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let kind = [head[4], head[5], head[6], head[7]];
+        let (size, header) = match raw {
+            0 => return None,
             1 => {
-                if pos + 16 > body.len() {
-                    return None;
-                }
-                (
-                    u64::from_be_bytes(body[pos + 8..pos + 16].try_into().unwrap()) as usize,
-                    16,
-                )
+                let ext = body.get(pos.checked_add(8)?..pos.checked_add(16)?)?;
+                let large = u64::from_be_bytes(ext.try_into().ok()?);
+                (usize::try_from(large).ok()?, 16usize)
             }
-            0 => (body.len() - pos, 8),
-            n => (n, 8),
+            n => (usize::try_from(n).ok()?, 8usize),
         };
-        if size < header || pos + size > body.len() {
+        if size < header {
             return None;
         }
+        let content_start = pos.checked_add(header)?;
+        let end = pos.checked_add(size)?;
+        let slice = body.get(content_start..end)?;
         let start = pos;
-        pos += size;
-        Some((kind, &body[start + header..start + size], start))
+        pos = end;
+        Some((kind, slice, start))
     })
 }
 
@@ -752,18 +1242,18 @@ fn find_box<'a>(body: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
 }
 
 fn be32(data: &[u8], at: usize) -> Option<u32> {
-    data.get(at..at + 4)
-        .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+    let bytes: [u8; 4] = data.get(at..at.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
 }
 
 fn be64(data: &[u8], at: usize) -> Option<u64> {
-    data.get(at..at + 8)
-        .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
+    let bytes: [u8; 8] = data.get(at..at.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_be_bytes(bytes))
 }
 
 fn be16(data: &[u8], at: usize) -> Option<u16> {
-    data.get(at..at + 2)
-        .map(|b| u16::from_be_bytes(b.try_into().unwrap()))
+    let bytes: [u8; 2] = data.get(at..at.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_be_bytes(bytes))
 }
 
 /// The creation time a `moov`'s `mvhd` carries ([`movie_time`]), 0 if none.
@@ -786,26 +1276,45 @@ fn parse_tracks(moov: &[u8]) -> Result<Vec<Track>> {
         if &kind != b"trak" {
             continue;
         }
+        if tracks.len() >= MAX_TRACKS {
+            bail!("too many tracks in fragment index");
+        }
         let tkhd = find_box(trak, b"tkhd").context("a track without tkhd")?;
-        let version = tkhd.first().copied().unwrap_or(0);
-        let (id_at, size_at) = if version == 1 { (20, 88) } else { (12, 76) };
-        let id = be32(tkhd, id_at).context("tkhd")? as usize;
+        let (id_at, size_at) = match tkhd.first().copied() {
+            Some(0) => (12, 76),
+            Some(1) => (20, 88),
+            _ => bail!("unsupported tkhd version"),
+        };
+        let id = usize::try_from(be32(tkhd, id_at).context("tkhd")?).context("tkhd id")?;
         let mdia = find_box(trak, b"mdia").context("a track without mdia")?;
         let mdhd = find_box(mdia, b"mdhd").context("mdhd")?;
-        let timescale = if mdhd.first().copied().unwrap_or(0) == 1 {
-            be32(mdhd, 20)
-        } else {
-            be32(mdhd, 12)
+        let timescale = match mdhd.first().copied() {
+            Some(0) => be32(mdhd, 12),
+            Some(1) => be32(mdhd, 20),
+            _ => bail!("unsupported mdhd version"),
         }
         .context("mdhd timescale")?;
+        if timescale == 0 {
+            bail!("mdhd timescale is zero");
+        }
         let hdlr = find_box(mdia, b"hdlr").context("hdlr")?;
-        let handler: [u8; 4] = hdlr.get(8..12).context("hdlr type")?.try_into().unwrap();
+        let handler: [u8; 4] = hdlr
+            .get(8..12)
+            .and_then(|b| b.try_into().ok())
+            .context("hdlr type")?;
         let minf = find_box(mdia, b"minf").context("minf")?;
         let stbl = find_box(minf, b"stbl").context("stbl")?;
         let stsd = find_box(stbl, b"stsd").context("stsd")?;
-        let entry_len = be32(stsd, 8).context("stsd entry")? as usize;
+        let entry_len =
+            usize::try_from(be32(stsd, 8).context("stsd entry")?).context("stsd entry size")?;
+        if entry_len < 8 {
+            bail!("stsd entry is shorter than its header");
+        }
+        let entry_end = 8usize
+            .checked_add(entry_len)
+            .context("stsd entry overflow")?;
         let sample_entry = stsd
-            .get(8..8 + entry_len)
+            .get(8..entry_end)
             .context("stsd entry is cut short")?
             .to_vec();
         let kind = match &handler {
@@ -823,8 +1332,8 @@ fn parse_tracks(moov: &[u8]) -> Result<Vec<Track>> {
             ),
         };
         let skip = match kind {
-            TrackKind::Audio { .. } if &sample_entry[4..8] == b"mp4a" => {
-                AAC_PRIMING * u64::from(timescale) / u64::from(MOVIE_TIMESCALE)
+            TrackKind::Audio { .. } if sample_entry.get(4..8) == Some(b"mp4a".as_slice()) => {
+                AAC_PRIMING
             }
             _ => 0,
         };
@@ -846,26 +1355,35 @@ fn parse_tracks(moov: &[u8]) -> Result<Vec<Track>> {
 }
 
 /// The samples a `moof` at `moof_offset` describes, as (track index, sample).
-fn parse_moof(moof: &[u8], moof_offset: u64, tracks: &[Track]) -> Result<Vec<(usize, Sample)>> {
+fn parse_moof(
+    moof: &[u8],
+    moof_offset: u64,
+    tracks: &[Track],
+    data_len: u64,
+    budget: usize,
+) -> Result<Vec<(usize, Sample)>> {
     let mut out = Vec::new();
+    let mut used_data = 0u64;
     for (kind, traf, _) in children(moof) {
         if &kind != b"traf" {
             continue;
         }
         let tfhd = find_box(traf, b"tfhd").context("tfhd")?;
         let flags = be32(tfhd, 0).context("tfhd")? & 0xff_ffff;
-        let track_id = be32(tfhd, 4).context("tfhd track")? as usize;
+        let track_id =
+            usize::try_from(be32(tfhd, 4).context("tfhd track")?).context("tfhd track")?;
         let track = track_id
             .checked_sub(1)
             .filter(|i| *i < tracks.len())
             .context("tfhd names an unknown track")?;
-        let mut at = 8;
+        let mut at = 8usize;
         let mut base = moof_offset;
         if flags & 0x1 != 0 {
             base = be64(tfhd, at).context("tfhd base")?;
             at += 8;
         }
         if flags & 0x2 != 0 {
+            let _ = be32(tfhd, at).context("tfhd sample description")?;
             at += 4;
         }
         let mut default_duration = 0;
@@ -883,10 +1401,10 @@ fn parse_moof(moof: &[u8], moof_offset: u64, tracks: &[Track]) -> Result<Vec<(us
             default_flags = be32(tfhd, at).context("tfhd flags")?;
         }
         let tfdt = find_box(traf, b"tfdt").context("tfdt")?;
-        let mut time = if tfdt.first().copied().unwrap_or(0) == 1 {
-            be64(tfdt, 4).context("tfdt")?
-        } else {
-            u64::from(be32(tfdt, 4).context("tfdt")?)
+        let mut time = match tfdt.first().copied() {
+            Some(0) => u64::from(be32(tfdt, 4).context("tfdt")?),
+            Some(1) => be64(tfdt, 4).context("tfdt")?,
+            _ => bail!("unsupported tfdt version"),
         };
         for (kind, trun, _) in children(traf) {
             if &kind != b"trun" {
@@ -894,7 +1412,7 @@ fn parse_moof(moof: &[u8], moof_offset: u64, tracks: &[Track]) -> Result<Vec<(us
             }
             let flags = be32(trun, 0).context("trun")? & 0xff_ffff;
             let count = be32(trun, 4).context("trun count")?;
-            let mut at = 8;
+            let mut at = 8usize;
             let mut offset = base;
             if flags & 0x1 != 0 {
                 let data_offset = be32(trun, at).context("trun offset")? as i32;
@@ -905,9 +1423,37 @@ fn parse_moof(moof: &[u8], moof_offset: u64, tracks: &[Track]) -> Result<Vec<(us
             }
             let mut first_flags = None;
             if flags & 0x4 != 0 {
-                first_flags = be32(trun, at);
+                first_flags = Some(be32(trun, at).context("trun first flags")?);
                 at += 4;
             }
+            let row_bytes = usize::from(flags & 0x100 != 0) * 4
+                + usize::from(flags & 0x200 != 0) * 4
+                + usize::from(flags & 0x400 != 0) * 4
+                + usize::from(flags & 0x800 != 0) * 4;
+            let count_usize = usize::try_from(count).context("trun count overflow")?;
+            let remaining = trun.len().checked_sub(at).context("trun is cut short")?;
+            if row_bytes > 0 {
+                let needed = count_usize
+                    .checked_mul(row_bytes)
+                    .context("trun size overflow")?;
+                if needed > remaining {
+                    bail!("trun sample table is cut short");
+                }
+            } else if count > 0 {
+                if default_size == 0 {
+                    bail!("trun specifies zero-sized default samples");
+                }
+                let span = u64::from(count)
+                    .checked_mul(u64::from(default_size))
+                    .context("trun data overflow")?;
+                if span > data_len.saturating_sub(used_data) {
+                    bail!("trun default samples exceed mdat");
+                }
+            }
+            if count_usize > budget.saturating_sub(out.len()) {
+                bail!("fragment exceeds sample budget");
+            }
+            out.reserve(count_usize);
             for i in 0..count {
                 let mut duration = default_duration;
                 let mut size = default_size;
@@ -925,6 +1471,7 @@ fn parse_moof(moof: &[u8], moof_offset: u64, tracks: &[Track]) -> Result<Vec<(us
                     at += 4;
                 }
                 if flags & 0x800 != 0 {
+                    let _ = be32(trun, at).context("trun composition offset")?;
                     at += 4;
                 }
                 if i == 0
@@ -932,6 +1479,18 @@ fn parse_moof(moof: &[u8], moof_offset: u64, tracks: &[Track]) -> Result<Vec<(us
                 {
                     sample_flags = first;
                 }
+                used_data = used_data
+                    .checked_add(u64::from(size))
+                    .context("trun data overflow")?;
+                if used_data > data_len {
+                    bail!("trun samples exceed mdat");
+                }
+                let next_offset = offset
+                    .checked_add(u64::from(size))
+                    .context("sample offset overflow")?;
+                let next_time = time
+                    .checked_add(u64::from(duration))
+                    .context("sample time overflow")?;
                 out.push((
                     track,
                     Sample {
@@ -942,8 +1501,8 @@ fn parse_moof(moof: &[u8], moof_offset: u64, tracks: &[Track]) -> Result<Vec<(us
                         sync: sample_flags & 0x1_0000 == 0,
                     },
                 ));
-                offset += u64::from(size);
-                time += u64::from(duration);
+                offset = next_offset;
+                time = next_time;
             }
         }
     }
@@ -954,7 +1513,7 @@ fn parse_moof(moof: &[u8], moof_offset: u64, tracks: &[Track]) -> Result<Vec<(us
 
 fn box_header(kind: &[u8; 4], size: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(16);
-    if size > u32::MAX as u64 {
+    if size > u64::from(u32::MAX) {
         out.extend_from_slice(&1u32.to_be_bytes());
         out.extend_from_slice(kind);
         out.extend_from_slice(&size.to_be_bytes());
@@ -966,16 +1525,54 @@ fn box_header(kind: &[u8; 4], size: u64) -> Vec<u8> {
 }
 
 fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-    let mut out = box_header(kind, body.len() as u64 + 8);
+    let body_len = body.len() as u64;
+    let header_len = if body_len.saturating_add(8) > u64::from(u32::MAX) {
+        16
+    } else {
+        8
+    };
+    let mut out = Vec::with_capacity(header_len + body.len());
+    out.extend_from_slice(&box_header(kind, body_len + header_len as u64));
     out.extend_from_slice(body);
     out
 }
 
 fn full(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
-    let mut inner = Vec::with_capacity(body.len() + 4);
-    inner.extend_from_slice(&((u32::from(version) << 24) | (flags & 0xff_ffff)).to_be_bytes());
-    inner.extend_from_slice(body);
-    boxed(kind, &inner)
+    let mut out = Vec::with_capacity(body.len() + 12);
+    push_full(&mut out, kind, version, flags, |out| {
+        out.extend_from_slice(body);
+    });
+    out
+}
+
+/// Append a box directly into `out`, patching its size in place so nested
+/// `moov`/`moof` builders avoid repeated full-table copies.
+fn push_box(out: &mut Vec<u8>, kind: &[u8; 4], body: impl FnOnce(&mut Vec<u8>)) {
+    let start = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(kind);
+    body(out);
+    let size = out.len() - start;
+    if let Ok(size32) = u32::try_from(size) {
+        out[start..start + 4].copy_from_slice(&size32.to_be_bytes());
+    } else {
+        let total = size as u64 + 8;
+        out[start..start + 4].copy_from_slice(&1u32.to_be_bytes());
+        out.splice(start + 8..start + 8, total.to_be_bytes());
+    }
+}
+
+fn push_full(
+    out: &mut Vec<u8>,
+    kind: &[u8; 4],
+    version: u8,
+    flags: u32,
+    body: impl FnOnce(&mut Vec<u8>),
+) {
+    push_box(out, kind, |out| {
+        out.extend_from_slice(&((u32::from(version) << 24) | (flags & 0xff_ffff)).to_be_bytes());
+        body(out);
+    });
 }
 
 fn placeholder() -> Vec<u8> {
@@ -1024,37 +1621,58 @@ fn ftyp(container: Container, fragments: bool) -> Vec<u8> {
 fn moov(
     container: Container,
     tracks: &[Track],
-    samples: Option<&[Vec<Sample>]>,
+    samples: Option<&[TrackIndex]>,
     duration: u64,
     created: u64,
 ) -> Vec<u8> {
-    let mut body = mvhd(duration, tracks.len() as u32 + 1, created);
+    let mut timings = Vec::with_capacity(tracks.len());
+    let mut mvhd_duration = duration;
+    let mut cap = 256usize;
     for (index, track) in tracks.iter().enumerate() {
-        let samples = samples.map(|s| s[index].as_slice());
-        if samples.is_some_and(<[Sample]>::is_empty) {
-            continue;
-        }
-        body.extend(trak(
-            container,
-            index as u32 + 1,
-            track,
-            samples,
-            duration,
-            created,
-        ));
+        let track_samples = samples.map(|s| &s[index]);
+        let timing = if track_samples.is_some_and(TrackIndex::is_empty) {
+            None
+        } else {
+            let t = track_timing(track, track_samples, duration);
+            mvhd_duration = mvhd_duration.max(t.tkhd_duration);
+            cap = cap
+                .saturating_add(512)
+                .saturating_add(track.sample_entry.len())
+                .saturating_add(track_samples.map_or(0, TrackIndex::estimated_stbl_bytes));
+            Some(t)
+        };
+        timings.push(timing);
     }
-    if samples.is_none() {
-        let mut mvex = Vec::new();
-        for index in 0..tracks.len() {
-            let mut trex = Vec::new();
-            trex.extend_from_slice(&(index as u32 + 1).to_be_bytes());
-            trex.extend_from_slice(&1u32.to_be_bytes());
-            trex.extend_from_slice(&[0u8; 12]);
-            mvex.extend(full(b"trex", 0, 0, &trex));
+    let mut out = Vec::with_capacity(cap);
+    push_box(&mut out, b"moov", |out| {
+        out.extend_from_slice(&mvhd(mvhd_duration, tracks.len() as u32 + 1, created));
+        for (index, track) in tracks.iter().enumerate() {
+            let Some(timing) = timings[index] else {
+                continue;
+            };
+            push_trak(
+                out,
+                container,
+                index as u32 + 1,
+                track,
+                samples.map(|s| &s[index]),
+                timing,
+                created,
+            );
         }
-        body.extend(boxed(b"mvex", &mvex));
-    }
-    boxed(b"moov", &body)
+        if samples.is_none() {
+            push_box(out, b"mvex", |out| {
+                for index in 0..tracks.len() {
+                    push_full(out, b"trex", 0, 0, |out| {
+                        out.extend_from_slice(&(index as u32 + 1).to_be_bytes());
+                        out.extend_from_slice(&1u32.to_be_bytes());
+                        out.extend_from_slice(&[0u8; 12]);
+                    });
+                }
+            });
+        }
+    });
+    out
 }
 
 const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
@@ -1064,7 +1682,7 @@ const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
 pub fn movie_time(time: SystemTime) -> u64 {
     const UNIX_FROM_1904: u64 = 2_082_844_800;
     time.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() + UNIX_FROM_1904)
+        .map_or(0, |d| d.as_secs().saturating_add(UNIX_FROM_1904))
 }
 
 /// Whether a header needs version 1 (64-bit times and duration).
@@ -1105,67 +1723,125 @@ fn mvhd(duration: u64, next_track: u32, created: u64) -> Vec<u8> {
     full(b"mvhd", u8::from(v1), 0, &body)
 }
 
-fn trak(
+#[derive(Clone, Copy)]
+struct TrackTiming {
+    media_duration: u64,
+    tkhd_duration: u64,
+    /// `Some((leading_empty, active, media_skip))` when a valid `elst` applies.
+    edit: Option<(u64, u64, i64)>,
+}
+
+fn track_timing(track: &Track, samples: Option<&TrackIndex>, duration: u64) -> TrackTiming {
+    let Some(samples) = samples else {
+        return TrackTiming {
+            media_duration: 0,
+            tkhd_duration: 0,
+            edit: None,
+        };
+    };
+    let media_duration = samples.media_duration();
+    let first = samples.first_time;
+    let end = samples.end_time();
+    // The edit presents the movie's duration, or as much of this track as its
+    // media actually covers after the priming it skips. `stts` always starts
+    // at zero, so a late first sample becomes a leading empty edit (-1).
+    let available = movie_ticks(end.saturating_sub(track.skip), track.timescale);
+    let presented = duration.min(available);
+    let leading = movie_ticks(first.saturating_sub(track.skip), track.timescale);
+    let skip = track.skip.saturating_sub(first);
+    let media_active = movie_ticks(media_duration.saturating_sub(skip), track.timescale);
+    let active = presented.saturating_sub(leading).min(media_active);
+    if active > 0
+        && skip < media_duration
+        && let Ok(skip_i64) = i64::try_from(skip)
+    {
+        TrackTiming {
+            media_duration,
+            tkhd_duration: leading.saturating_add(active),
+            edit: Some((leading, active, skip_i64)),
+        }
+    } else {
+        // Omit invalid zero-duration or priming-only edit lists (whose
+        // `media_time` would land at or past `mdhd.duration`), while keeping
+        // the track's stored packets intact for early-crash recovery.
+        TrackTiming {
+            media_duration,
+            tkhd_duration: movie_ticks(media_duration, track.timescale),
+            edit: None,
+        }
+    }
+}
+
+fn push_edit(out: &mut Vec<u8>, v1: bool, duration: u64, media_time: i64) {
+    if v1 {
+        out.extend_from_slice(&duration.to_be_bytes());
+        out.extend_from_slice(&media_time.to_be_bytes());
+    } else {
+        out.extend_from_slice(&(duration as u32).to_be_bytes());
+        out.extend_from_slice(&(media_time as i32).to_be_bytes());
+    }
+    out.extend_from_slice(&0x1_0000u32.to_be_bytes());
+}
+
+fn push_trak(
+    out: &mut Vec<u8>,
     container: Container,
     id: u32,
     track: &Track,
-    samples: Option<&[Sample]>,
-    duration: u64,
+    samples: Option<&TrackIndex>,
+    timing: TrackTiming,
     created: u64,
-) -> Vec<u8> {
-    let media_duration = samples.map_or(0, |s| {
-        s.last()
-            .map_or(0, |last| last.time + u64::from(last.duration))
-    });
-    // The edit presents the movie's duration, or as much of this track as
-    // its media actually covers after the priming it skips (a track that
-    // ended early, in a recovered file, must not claim sound it lacks).
-    let available = media_duration.saturating_sub(track.skip) * u64::from(MOVIE_TIMESCALE)
-        / u64::from(track.timescale);
-    let presented = if samples.is_some() {
-        duration.min(available)
-    } else {
-        0
-    };
-    let mut body = tkhd(id, track, presented, created);
-    if samples.is_some() {
-        let mut elst = Vec::new();
-        let v1 = presented > u64::from(u32::MAX) || track.skip > u64::from(u32::MAX);
-        elst.extend_from_slice(&1u32.to_be_bytes());
-        if v1 {
-            elst.extend_from_slice(&presented.to_be_bytes());
-            elst.extend_from_slice(&(track.skip as i64).to_be_bytes());
-        } else {
-            elst.extend_from_slice(&(presented as u32).to_be_bytes());
-            elst.extend_from_slice(&(track.skip as u32).to_be_bytes());
+) {
+    push_box(out, b"trak", |out| {
+        out.extend_from_slice(&tkhd(id, track, timing.tkhd_duration, created));
+        if let Some((leading, active, skip)) = timing.edit {
+            let v1 = leading > u64::from(u32::MAX)
+                || active > u64::from(u32::MAX)
+                || skip > i64::from(i32::MAX);
+            push_box(out, b"edts", |out| {
+                push_full(out, b"elst", u8::from(v1), 0, |out| {
+                    let entries: u32 = if leading > 0 { 2 } else { 1 };
+                    out.extend_from_slice(&entries.to_be_bytes());
+                    if leading > 0 {
+                        push_edit(out, v1, leading, -1);
+                    }
+                    push_edit(out, v1, active, skip);
+                });
+            });
         }
-        elst.extend_from_slice(&0x1_0000u32.to_be_bytes());
-        body.extend(boxed(b"edts", &full(b"elst", u8::from(v1), 0, &elst)));
-    }
-    let mut mdia = mdhd(track.timescale, media_duration, created);
-    let (handler, name): (&[u8; 4], &str) = match track.kind {
-        TrackKind::Video { .. } => (b"vide", "VideoHandler"),
-        TrackKind::Audio { .. } => (b"soun", "SoundHandler"),
-    };
-    mdia.extend(hdlr(container, handler, name));
-    let mut minf = match track.kind {
-        TrackKind::Video { .. } => full(b"vmhd", 0, 1, &[0u8; 8]),
-        TrackKind::Audio { .. } => full(b"smhd", 0, 0, &[0u8; 4]),
-    };
-    if container == Container::Mov {
-        minf.extend(hdlr(container, b"alis", "DataHandler"));
-    }
-    let dref_entry = match container {
-        Container::Mov => full(b"alis", 0, 1, &[]),
-        Container::Mp4 => full(b"url ", 0, 1, &[]),
-    };
-    let mut dref = 1u32.to_be_bytes().to_vec();
-    dref.extend(dref_entry);
-    minf.extend(boxed(b"dinf", &full(b"dref", 0, 0, &dref)));
-    minf.extend(stbl(track, samples));
-    mdia.extend(boxed(b"minf", &minf));
-    body.extend(boxed(b"mdia", &mdia));
-    boxed(b"trak", &body)
+        push_box(out, b"mdia", |out| {
+            out.extend_from_slice(&mdhd(track.timescale, timing.media_duration, created));
+            let (handler, name): (&[u8; 4], &str) = match track.kind {
+                TrackKind::Video { .. } => (b"vide", "VideoHandler"),
+                TrackKind::Audio { .. } => (b"soun", "SoundHandler"),
+            };
+            out.extend_from_slice(&hdlr(container, handler, name));
+            push_box(out, b"minf", |out| {
+                match track.kind {
+                    TrackKind::Video { .. } => {
+                        push_full(out, b"vmhd", 0, 1, |out| out.extend_from_slice(&[0u8; 8]));
+                    }
+                    TrackKind::Audio { .. } => {
+                        push_full(out, b"smhd", 0, 0, |out| out.extend_from_slice(&[0u8; 4]));
+                    }
+                }
+                if container == Container::Mov {
+                    out.extend_from_slice(&hdlr(container, b"alis", "DataHandler"));
+                }
+                push_box(out, b"dinf", |out| {
+                    push_full(out, b"dref", 0, 0, |out| {
+                        out.extend_from_slice(&1u32.to_be_bytes());
+                        let entry = match container {
+                            Container::Mov => b"alis",
+                            Container::Mp4 => b"url ",
+                        };
+                        push_full(out, entry, 0, 1, |_| {});
+                    });
+                });
+                push_stbl(out, track, samples);
+            });
+        });
+    });
 }
 
 fn tkhd(id: u32, track: &Track, duration: u64, created: u64) -> Vec<u8> {
@@ -1241,107 +1917,95 @@ fn hdlr(container: Container, handler: &[u8; 4], name: &str) -> Vec<u8> {
     full(b"hdlr", 0, 0, &body)
 }
 
-fn stbl(track: &Track, samples: Option<&[Sample]>) -> Vec<u8> {
-    let mut body = Vec::new();
-    let mut stsd = 1u32.to_be_bytes().to_vec();
-    stsd.extend_from_slice(&track.sample_entry);
-    body.extend(full(b"stsd", 0, 0, &stsd));
-    let samples = samples.unwrap_or(&[]);
-    // AAC: every packet is in a "roll" group with distance -1, so
-    // AVFoundation decodes from the packet before the edit's start instead
-    // of skipping to the first whole packet after it (what AVAssetWriter
-    // writes; without it AVAssetReader began the audio 64 ms late).
-    if track.skip > 0 && !samples.is_empty() {
-        let mut sgpd = b"roll".to_vec();
-        sgpd.extend_from_slice(&2u32.to_be_bytes());
-        sgpd.extend_from_slice(&1u32.to_be_bytes());
-        sgpd.extend_from_slice(&(-1i16).to_be_bytes());
-        body.extend(full(b"sgpd", 1, 0, &sgpd));
-        let mut sbgp = b"roll".to_vec();
-        sbgp.extend_from_slice(&1u32.to_be_bytes());
-        sbgp.extend_from_slice(&(samples.len() as u32).to_be_bytes());
-        sbgp.extend_from_slice(&1u32.to_be_bytes());
-        body.extend(full(b"sbgp", 0, 0, &sbgp));
-    }
-    // stts: runs of equal durations.
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    for sample in samples {
-        match runs.last_mut() {
-            Some((count, duration)) if *duration == sample.duration => *count += 1,
-            _ => runs.push((1, sample.duration)),
+fn push_stbl(out: &mut Vec<u8>, track: &Track, samples: Option<&TrackIndex>) {
+    push_box(out, b"stbl", |out| {
+        push_full(out, b"stsd", 0, 0, |out| {
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(&track.sample_entry);
+        });
+        let count = samples.map_or(0, TrackIndex::len);
+        // AAC: every packet is in a "roll" group with distance -1, so
+        // AVFoundation decodes from the packet before the edit's start instead
+        // of skipping to the first whole packet after it (what AVAssetWriter
+        // writes; without it AVAssetReader began the audio 64 ms late).
+        if track.skip > 0 && count > 0 {
+            push_full(out, b"sgpd", 1, 0, |out| {
+                out.extend_from_slice(b"roll");
+                out.extend_from_slice(&2u32.to_be_bytes());
+                out.extend_from_slice(&1u32.to_be_bytes());
+                out.extend_from_slice(&(-1i16).to_be_bytes());
+            });
+            push_full(out, b"sbgp", 0, 0, |out| {
+                out.extend_from_slice(b"roll");
+                out.extend_from_slice(&1u32.to_be_bytes());
+                out.extend_from_slice(&(count as u32).to_be_bytes());
+                out.extend_from_slice(&1u32.to_be_bytes());
+            });
         }
-    }
-    let mut stts = (runs.len() as u32).to_be_bytes().to_vec();
-    for (count, duration) in &runs {
-        stts.extend_from_slice(&count.to_be_bytes());
-        stts.extend_from_slice(&duration.to_be_bytes());
-    }
-    body.extend(full(b"stts", 0, 0, &stts));
-    if matches!(track.kind, TrackKind::Video { .. }) && samples.iter().any(|s| !s.sync) {
-        let syncs: Vec<u32> = samples
+        push_full(out, b"stts", 0, 0, |out| match samples {
+            Some(samples) => samples.write_stts(out),
+            None => out.extend_from_slice(&0u32.to_be_bytes()),
+        });
+        if matches!(track.kind, TrackKind::Video { .. })
+            && let Some(samples) = samples
+            && samples.has_non_sync
+        {
+            push_full(out, b"stss", 0, 0, |out| {
+                out.extend_from_slice(&(samples.syncs.len() as u32).to_be_bytes());
+                for &s in &samples.syncs {
+                    out.extend_from_slice(&s.to_be_bytes());
+                }
+            });
+        }
+        let chunks: &[(u64, u32)] = samples.map_or(&[], |s| s.chunks.as_slice());
+        push_full(out, b"stsc", 0, 0, |out| {
+            let count_pos = out.len();
+            out.extend_from_slice(&0u32.to_be_bytes());
+            let mut entries = 0u32;
+            let mut prev = None;
+            for (i, &(_, run)) in chunks.iter().enumerate() {
+                if prev != Some(run) {
+                    out.extend_from_slice(&(i as u32 + 1).to_be_bytes());
+                    out.extend_from_slice(&run.to_be_bytes());
+                    out.extend_from_slice(&1u32.to_be_bytes());
+                    prev = Some(run);
+                    entries += 1;
+                }
+            }
+            out[count_pos..count_pos + 4].copy_from_slice(&entries.to_be_bytes());
+        });
+        push_full(out, b"stsz", 0, 0, |out| {
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(count as u32).to_be_bytes());
+            if let Some(samples) = samples {
+                for &size in &samples.sizes {
+                    out.extend_from_slice(&size.to_be_bytes());
+                }
+            }
+        });
+        // 32-bit chunk offsets unless the file needs more: AVFoundation reads
+        // the fragments of an unfinished movie only after an (empty) `stco`,
+        // not a `co64` (one sample, then nothing, with `co64`), and small
+        // finished files are then also what every reader expects.
+        if chunks
             .iter()
-            .enumerate()
-            .filter(|(_, s)| s.sync)
-            .map(|(i, _)| i as u32 + 1)
-            .collect();
-        let mut stss = (syncs.len() as u32).to_be_bytes().to_vec();
-        for s in syncs {
-            stss.extend_from_slice(&s.to_be_bytes());
-        }
-        body.extend(full(b"stss", 0, 0, &stss));
-    }
-    // Chunks: runs of samples stored back to back.
-    let mut chunks: Vec<(u64, u32)> = Vec::new();
-    let mut expected: Option<u64> = None;
-    for sample in samples {
-        if expected == Some(sample.offset) {
-            chunks.last_mut().expect("a chunk").1 += 1;
+            .all(|&(offset, _)| offset <= u64::from(u32::MAX))
+        {
+            push_full(out, b"stco", 0, 0, |out| {
+                out.extend_from_slice(&(chunks.len() as u32).to_be_bytes());
+                for &(offset, _) in chunks {
+                    out.extend_from_slice(&(offset as u32).to_be_bytes());
+                }
+            });
         } else {
-            chunks.push((sample.offset, 1));
+            push_full(out, b"co64", 0, 0, |out| {
+                out.extend_from_slice(&(chunks.len() as u32).to_be_bytes());
+                for &(offset, _) in chunks {
+                    out.extend_from_slice(&offset.to_be_bytes());
+                }
+            });
         }
-        expected = Some(sample.offset + u64::from(sample.size));
-    }
-    let mut stsc_runs: Vec<(u32, u32)> = Vec::new();
-    for (i, (_, count)) in chunks.iter().enumerate() {
-        match stsc_runs.last() {
-            Some((_, last)) if last == count => {}
-            _ => stsc_runs.push((i as u32 + 1, *count)),
-        }
-    }
-    let mut stsc = (stsc_runs.len() as u32).to_be_bytes().to_vec();
-    for (first, count) in &stsc_runs {
-        stsc.extend_from_slice(&first.to_be_bytes());
-        stsc.extend_from_slice(&count.to_be_bytes());
-        stsc.extend_from_slice(&1u32.to_be_bytes());
-    }
-    body.extend(full(b"stsc", 0, 0, &stsc));
-    let mut stsz = 0u32.to_be_bytes().to_vec();
-    stsz.extend_from_slice(&(samples.len() as u32).to_be_bytes());
-    for sample in samples {
-        stsz.extend_from_slice(&sample.size.to_be_bytes());
-    }
-    body.extend(full(b"stsz", 0, 0, &stsz));
-    // 32-bit chunk offsets unless the file needs more: AVFoundation reads
-    // the fragments of an unfinished movie only after an (empty) `stco`,
-    // not a `co64` (one sample, then nothing, with `co64`), and small
-    // finished files are then also what every reader expects.
-    if chunks
-        .iter()
-        .all(|(offset, _)| *offset <= u64::from(u32::MAX))
-    {
-        let mut stco = (chunks.len() as u32).to_be_bytes().to_vec();
-        for (offset, _) in &chunks {
-            stco.extend_from_slice(&(*offset as u32).to_be_bytes());
-        }
-        body.extend(full(b"stco", 0, 0, &stco));
-    } else {
-        let mut co64 = (chunks.len() as u32).to_be_bytes().to_vec();
-        for (offset, _) in &chunks {
-            co64.extend_from_slice(&offset.to_be_bytes());
-        }
-        body.extend(full(b"co64", 0, 0, &co64));
-    }
-    boxed(b"stbl", &body)
+    });
 }
 
 /// Sample flags of a video sample in a `trun`.
@@ -1355,47 +2019,86 @@ fn sample_flags(sync: bool) -> u32 {
     }
 }
 
+/// Build a `moof` in one pass, patching each `trun`'s `data_offset` once the
+/// box's final size is known.
 fn moof(
     sequence: u32,
     tracks: &[Track],
     fragment: &[FragmentTrack<'_>],
-    sizes: &[u64],
-    data_start: u64,
+    mdat_hdr_len: u64,
     video_shift: u64,
-) -> Vec<u8> {
-    let mut body = full(b"mfhd", 0, 0, &sequence.to_be_bytes());
-    let mut data_offset = data_start;
+) -> Result<Vec<u8>> {
+    let mut cap = 64usize;
     for (index, part) in fragment.iter().enumerate() {
         if part.samples.is_empty() {
-            data_offset += sizes[index];
             continue;
         }
-        let track = &tracks[index];
-        let video = matches!(track.kind, TrackKind::Video { .. });
-        let mut traf = Vec::new();
-        // tfhd: default-base-is-moof, sample description 1.
-        let mut tfhd = (index as u32 + 1).to_be_bytes().to_vec();
-        tfhd.extend_from_slice(&1u32.to_be_bytes());
-        traf.extend(full(b"tfhd", 0, 0x2_0002, &tfhd));
+        let video = matches!(tracks[index].kind, TrackKind::Video { .. });
         let shift = if video { video_shift } else { 0 };
-        let first_time = part.samples[0].1 + shift;
-        traf.extend(full(b"tfdt", 1, 0, &first_time.to_be_bytes()));
-        // trun: data offset, per-sample duration and size (and flags for video).
-        let flags = if video { 0x701 } else { 0x301 };
-        let mut trun = (part.samples.len() as u32).to_be_bytes().to_vec();
-        trun.extend_from_slice(&(data_offset as u32).to_be_bytes());
-        for &(size, _, duration, sync) in part.samples {
-            trun.extend_from_slice(&duration.to_be_bytes());
-            trun.extend_from_slice(&size.to_be_bytes());
-            if video {
-                trun.extend_from_slice(&sample_flags(sync).to_be_bytes());
-            }
-        }
-        traf.extend(full(b"trun", 0, flags, &trun));
-        body.extend(boxed(b"traf", &traf));
-        data_offset += sizes[index];
+        part.samples[0]
+            .1
+            .checked_add(shift)
+            .context("fragment decode time overflow")?;
+        let row = if video { 12 } else { 8 };
+        cap = cap
+            .saturating_add(64)
+            .saturating_add(part.samples.len().saturating_mul(row));
     }
-    boxed(b"moof", &body)
+    let mut out = Vec::with_capacity(cap.saturating_add(mdat_hdr_len as usize));
+    let mut patches: Vec<(usize, u64)> = Vec::with_capacity(fragment.len());
+    let mut rel_offset = 0u64;
+    push_box(&mut out, b"moof", |out| {
+        push_full(out, b"mfhd", 0, 0, |out| {
+            out.extend_from_slice(&sequence.to_be_bytes());
+        });
+        for (index, part) in fragment.iter().enumerate() {
+            if part.samples.is_empty() {
+                rel_offset += part.data.len() as u64;
+                continue;
+            }
+            let video = matches!(tracks[index].kind, TrackKind::Video { .. });
+            let shift = if video { video_shift } else { 0 };
+            let first_time = part.samples[0].1 + shift;
+            let flags = if video { 0x701 } else { 0x301 };
+            push_box(out, b"traf", |out| {
+                // tfhd: default-base-is-moof, sample description 1.
+                push_full(out, b"tfhd", 0, 0x2_0002, |out| {
+                    out.extend_from_slice(&(index as u32 + 1).to_be_bytes());
+                    out.extend_from_slice(&1u32.to_be_bytes());
+                });
+                push_full(out, b"tfdt", 1, 0, |out| {
+                    out.extend_from_slice(&first_time.to_be_bytes());
+                });
+                // trun: data offset, per-sample duration and size (and flags for video).
+                push_full(out, b"trun", 0, flags, |out| {
+                    out.extend_from_slice(&(part.samples.len() as u32).to_be_bytes());
+                    patches.push((out.len(), rel_offset));
+                    out.extend_from_slice(&0u32.to_be_bytes());
+                    for &(size, _, duration, sync) in part.samples {
+                        out.extend_from_slice(&duration.to_be_bytes());
+                        out.extend_from_slice(&size.to_be_bytes());
+                        if video {
+                            out.extend_from_slice(&sample_flags(sync).to_be_bytes());
+                        }
+                    }
+                });
+            });
+            rel_offset += part.data.len() as u64;
+        }
+    });
+    let data_start = (out.len() as u64)
+        .checked_add(mdat_hdr_len)
+        .context("fragment offset overflow")?;
+    // Checking `i32::try_from` also guarantees `out.len() <= i32::MAX`, so no
+    // 64-bit `largesize` splice occurred to shift any `patch_pos`.
+    for (patch_pos, rel) in patches {
+        let offset = data_start
+            .checked_add(rel)
+            .and_then(|v| i32::try_from(v).ok())
+            .context("fragment trun data_offset exceeds i32::MAX")?;
+        out[patch_pos..patch_pos + 4].copy_from_slice(&offset.to_be_bytes());
+    }
+    Ok(out)
 }
 
 // Sample entries.
@@ -1587,7 +2290,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let written: Vec<Sample> = writer.samples(0).to_vec();
+        let second_fragment_offset = writer.sample_offset(0, 30);
         drop(writer);
         // A fourth fragment the crash cut in half.
         {
@@ -1628,7 +2331,7 @@ mod tests {
         };
         let stco = find_box(&stbl_video, b"stco").unwrap();
         let second_chunk = u64::from(be32(stco, 12).unwrap());
-        assert_eq!(second_chunk, written[30].offset);
+        assert_eq!(second_chunk, second_fragment_offset);
         assert_eq!(data[second_chunk as usize], 1);
         // stts spans the gap: 59 frames of 1000, one of 11000, 30 of 1000.
         let stts = find_box(&stbl_video, b"stts").unwrap();
@@ -1902,5 +2605,563 @@ mod tests {
             assert!(open_for_repair(&dir.join("owner"), OsStr::new(bad)).is_err());
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn write_one_video_fragment(path: &Path) -> u64 {
+        let mut writer = Writer::create(path, Container::Mov, SystemTime::now()).unwrap();
+        writer.set_tracks(tracks());
+        let video = [(4u32, 0u64, 1000u32, true), (4, 1000, 1000, false)];
+        writer
+            .write_fragment(
+                &[
+                    FragmentTrack {
+                        samples: &video,
+                        data: &[0x11; 8],
+                    },
+                    FragmentTrack {
+                        samples: &[],
+                        data: &[],
+                    },
+                ],
+                video_shift(60_000),
+            )
+            .unwrap();
+        writer.len
+    }
+
+    #[test]
+    fn double_crash_seals_truncated_mdat_and_short_tail() {
+        let dir = std::env::temp_dir().join(format!("isocast-mp4-dcrash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("take.mov");
+        let end = write_one_video_fragment(&path);
+        // Append a second fragment whose `mdat` header claims 200 bytes of
+        // payload while only 100 bytes landed (the appended `moov` is larger
+        // than the missing 100 bytes).
+        let ts = tracks();
+        let video2 = [(200u32, 2000u64, 1000u32, true)];
+        let dummy = [0x22u8; 200];
+        let frag2 = moof(
+            2,
+            &ts,
+            &[
+                FragmentTrack {
+                    samples: &video2,
+                    data: &dummy,
+                },
+                FragmentTrack {
+                    samples: &[],
+                    data: &[],
+                },
+            ],
+            8,
+            video_shift(60_000),
+        )
+        .unwrap();
+        {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(&frag2).unwrap();
+            file.write_all(&box_header(b"mdat", 208)).unwrap();
+            file.write_all(&[0x22u8; 100]).unwrap();
+        }
+        let first = recover(&path).unwrap().unwrap();
+        assert_eq!(first.fragments, 1);
+        assert_eq!(first.pictures(), Some(2));
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes[end as usize + 4], ABANDONED_KIND);
+        // Simulate a crash right before the 16-byte header patch landed (with
+        // the first recovery's `moov` already extending past the torn `mdat`).
+        let ftyp_len = ftyp(Container::Mov, true).len();
+        bytes[ftyp_len..ftyp_len + PLACEHOLDER].copy_from_slice(&placeholder_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let second = recover(&path).unwrap().unwrap();
+        assert_eq!(second.fragments, 1);
+        assert_eq!(second.pictures(), Some(2));
+        assert!(recover(&path).unwrap().is_none());
+
+        // A tail shorter than 5 bytes is also sealed without overwriting `!`.
+        let short = dir.join("short.mov");
+        let short_end = write_one_video_fragment(&short);
+        {
+            let mut file = OpenOptions::new().append(true).open(&short).unwrap();
+            file.write_all(&[0x00, 0x00]).unwrap();
+        }
+        let rec = recover(&short).unwrap().unwrap();
+        assert_eq!(rec.fragments, 1);
+        let short_bytes = std::fs::read(&short).unwrap();
+        assert_eq!(short_bytes[short_end as usize + 4], ABANDONED_KIND);
+        let kinds: Vec<[u8; 4]> = children(&short_bytes).map(|(k, ..)| k).collect();
+        assert_eq!(kinds, [*b"ftyp", *b"mdat", *b"moov"]);
+        assert!(recover(&short).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_or_oob_trailing_moof_keeps_prior_fragments_only() {
+        let dir = std::env::temp_dir().join(format!("isocast-mp4-oob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ts = tracks();
+
+        // Sample 0 fits in `mdat`, sample 1 runs past it: neither may be kept.
+        let path = dir.join("oob.mov");
+        write_one_video_fragment(&path);
+        let video2 = [(4u32, 2000u64, 1000u32, true), (4, 3000, 1000, false)];
+        let frag2 = moof(
+            2,
+            &ts,
+            &[
+                FragmentTrack {
+                    samples: &video2,
+                    data: &[0x33; 8],
+                },
+                FragmentTrack {
+                    samples: &[],
+                    data: &[],
+                },
+            ],
+            8,
+            video_shift(60_000),
+        )
+        .unwrap();
+        {
+            let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(&frag2).unwrap();
+            file.write_all(&boxed(b"mdat", &[0x33; 4])).unwrap();
+        }
+        let rec = recover(&path).unwrap().unwrap();
+        assert_eq!(rec.fragments, 1);
+        assert_eq!(rec.pictures(), Some(2));
+
+        // Malformed trailing `moof` (missing `tfhd`) stops the scan cleanly.
+        let bad = dir.join("bad.mov");
+        write_one_video_fragment(&bad);
+        {
+            let mut file = OpenOptions::new().append(true).open(&bad).unwrap();
+            file.write_all(&boxed(b"moof", &boxed(b"traf", &[])))
+                .unwrap();
+            file.write_all(&boxed(b"mdat", &[0x44; 4])).unwrap();
+        }
+        let rec = recover(&bad).unwrap().unwrap();
+        assert_eq!(rec.fragments, 1);
+        assert_eq!(rec.pictures(), Some(2));
+
+        // A `moov` without `trak` or not ending at EOF is not accepted as final.
+        let fake = dir.join("fake.mov");
+        write_one_video_fragment(&fake);
+        {
+            let mut file = OpenOptions::new().append(true).open(&fake).unwrap();
+            file.write_all(&boxed(b"moov", &mvhd(800, 2, 0))).unwrap();
+        }
+        let rec = recover(&fake).unwrap().unwrap();
+        assert!(rec.rebuilt);
+        assert_eq!(rec.fragments, 1);
+
+        // Two 4-byte samples whose total fits an 8-byte `mdat`, shifted by +4
+        // so sample 0 is in-bounds and sample 1 overflows `data_end`.
+        let shifted = dir.join("shifted.mov");
+        write_one_video_fragment(&shifted);
+        let mut shifted_moof = frag2;
+        let orig_off = (shifted_moof.len() as u32 + 8).to_be_bytes();
+        let pos = shifted_moof
+            .windows(4)
+            .position(|w| w == orig_off)
+            .expect("trun data_offset");
+        let new_off = (shifted_moof.len() as u32 + 12).to_be_bytes();
+        shifted_moof[pos..pos + 4].copy_from_slice(&new_off);
+        {
+            let mut file = OpenOptions::new().append(true).open(&shifted).unwrap();
+            file.write_all(&shifted_moof).unwrap();
+            file.write_all(&boxed(b"mdat", &[0x55; 8])).unwrap();
+        }
+        let rec = recover(&shifted).unwrap().unwrap();
+        assert_eq!(rec.fragments, 1);
+        assert_eq!(rec.pictures(), Some(2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_isoc_inputs_do_not_panic_loop_or_oom() {
+        // `children()` rejects wrapping 64-bit `largesize` and `size == 0`.
+        let mut buf = boxed(b"free", &[]);
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(b"junk");
+        buf.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(children(&buf).count(), 1);
+        assert_eq!(children(&[0, 0, 0, 0, b'f', b'r', b'e', b'e']).count(), 0);
+
+        // `parse_tracks()` rejects zero timescale and short `stsd` entries.
+        let mut ts = tracks();
+        ts[0].timescale = 0;
+        let m = moov(Container::Mov, &ts, None, 0, 0);
+        assert!(parse_tracks(&m[8..]).is_err());
+        let mut ts = tracks();
+        ts[1].sample_entry = 4u32.to_be_bytes().to_vec();
+        let m = moov(Container::Mov, &ts, None, 0, 0);
+        assert!(parse_tracks(&m[8..]).is_err());
+
+        // `parse_moof()` rejects `u32::MAX` zero-row `trun`, truncated `0x4` /
+        // `0x800` fields, and `tfdt` overflow without allocating.
+        let ts = tracks();
+        let make_moof =
+            |default_size: u32, tfdt: u64, trun_flags: u32, count: u32, extra: &[u8]| {
+                let mut tfhd = 1u32.to_be_bytes().to_vec();
+                tfhd.extend_from_slice(&default_size.to_be_bytes());
+                let mut trun = count.to_be_bytes().to_vec();
+                trun.extend_from_slice(extra);
+                let mut traf = full(b"tfhd", 0, 0x10, &tfhd);
+                traf.extend(full(b"tfdt", 1, 0, &tfdt.to_be_bytes()));
+                traf.extend(full(b"trun", 0, trun_flags, &trun));
+                boxed(b"traf", &traf)
+            };
+        assert!(parse_moof(&make_moof(0, 0, 0, u32::MAX, &[]), 0, &ts, 64, 1024).is_err());
+        assert!(parse_moof(&make_moof(1, 0, 0, u32::MAX, &[]), 0, &ts, 64, 1024).is_err());
+        assert!(parse_moof(&make_moof(4, 0, 0x800, 1, &[]), 0, &ts, 64, 1024).is_err());
+        assert!(parse_moof(&make_moof(4, 0, 0x4, 0, &[]), 0, &ts, 64, 1024).is_err());
+        assert!(
+            parse_moof(
+                &make_moof(4, u64::MAX - 1, 0x100, 1, &10u32.to_be_bytes()),
+                0,
+                &ts,
+                64,
+                1024,
+            )
+            .is_err()
+        );
+
+        // `recover()` handles wrapping `largesize`, `size == 0`, huge
+        // placeholder offset, and a foreign `ftyp` claiming 128 MiB.
+        let dir = std::env::temp_dir().join(format!("isocast-mp4-mal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wrap.mov");
+        let end = write_one_video_fragment(&path);
+        {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let ftyp_len = ftyp(Container::Mov, true).len() as u64;
+            file.write_all_at(&(u64::MAX - ftyp_len - 2).to_be_bytes(), ftyp_len + 8)
+                .unwrap();
+            file.seek(SeekFrom::End(0)).unwrap();
+            file.write_all(&1u32.to_be_bytes()).unwrap();
+            file.write_all(b"moof").unwrap();
+            file.write_all(&(u64::MAX - end + 1).to_be_bytes()).unwrap();
+        }
+        assert_eq!(recover(&path).unwrap().unwrap().fragments, 1);
+
+        let zero = dir.join("zero.mov");
+        write_one_video_fragment(&zero);
+        {
+            let mut file = OpenOptions::new().append(true).open(&zero).unwrap();
+            file.write_all(&[0, 0, 0, 0, b'm', b'o', b'o', b'f', 0, 0])
+                .unwrap();
+        }
+        assert_eq!(recover(&zero).unwrap().unwrap().fragments, 1);
+
+        let foreign = dir.join("huge-ftyp.mp4");
+        let mut head = (128u32 << 20).to_be_bytes().to_vec();
+        head.extend_from_slice(b"ftypisom\0\0\0\0isom");
+        {
+            let mut file = File::create(&foreign).unwrap();
+            file.write_all(&head).unwrap();
+            file.set_len((128u64 << 20) + 32).unwrap();
+        }
+        assert!(recover(&foreign).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn late_first_frame_and_priming_only_audio_elst() {
+        let dir = std::env::temp_dir().join(format!("isocast-mp4-elst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("late.mov");
+        let mut writer = Writer::create(&path, Container::Mov, SystemTime::now()).unwrap();
+        writer.set_tracks(tracks());
+        // Video starts 10 frames late (10_000 / 60_000 s = 8_000 movie ticks);
+        // audio has only 1 priming packet (1024 < 2112).
+        let video = [(4u32, 10_000u64, 1000u32, true), (4, 11_000, 1000, false)];
+        let audio = [(3u32, 0u64, 1024u32, true)];
+        writer
+            .write_fragment(
+                &[
+                    FragmentTrack {
+                        samples: &video,
+                        data: &[1; 8],
+                    },
+                    FragmentTrack {
+                        samples: &audio,
+                        data: &[2; 3],
+                    },
+                ],
+                video_shift(60_000),
+            )
+            .unwrap();
+        drop(writer);
+
+        let rec = recover(&path).unwrap().unwrap();
+        assert_eq!(rec.tracks[0].samples, 2);
+        assert_eq!(rec.tracks[1].samples, 1);
+        let data = std::fs::read(&path).unwrap();
+        let final_moov = find_box(&data, b"moov").unwrap();
+        let traks: Vec<&[u8]> = children(final_moov)
+            .filter(|(k, ..)| k == b"trak")
+            .map(|(_, b, _)| b)
+            .collect();
+        assert_eq!(traks.len(), 2);
+        // Video: mdhd.duration == sum(stts) == 2000; elst = [(8000, -1), (1600, 0)].
+        let v_mdhd = find_box(find_box(traks[0], b"mdia").unwrap(), b"mdhd").unwrap();
+        assert_eq!(be32(v_mdhd, 16), Some(2000));
+        let v_elst = find_box(find_box(traks[0], b"edts").unwrap(), b"elst").unwrap();
+        assert_eq!(be32(v_elst, 4), Some(2));
+        assert_eq!(be32(v_elst, 8), Some(8000));
+        assert_eq!(be32(v_elst, 12).map(|v| v as i32), Some(-1));
+        assert_eq!(be32(v_elst, 20), Some(1600));
+        assert_eq!(be32(v_elst, 24).map(|v| v as i32), Some(0));
+        // Priming-only audio keeps its packet and omits the invalid `edts`/`elst`.
+        assert!(find_box(traks[1], b"edts").is_none());
+
+        // `skip > i32::MAX` promotes `elst` to version 1.
+        let mut ts = tracks();
+        let big_skip = i32::MAX as u64 + 1;
+        ts[1].skip = big_skip;
+        let mut idx = [TrackIndex::new(true), TrackIndex::new(false)];
+        idx[1].push(Sample {
+            offset: 0,
+            size: 4,
+            time: 0,
+            duration: u32::MAX,
+            sync: true,
+        });
+        let m = moov(Container::Mov, &ts, Some(&idx), u64::from(u32::MAX), 0);
+        let trak = find_box(&m[8..], b"trak").unwrap();
+        let elst = find_box(find_box(trak, b"edts").unwrap(), b"elst").unwrap();
+        assert_eq!(elst[0], 1);
+        assert_eq!(be64(elst, 16), Some(big_skip));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compact_index_sync_and_finished_fast_path() {
+        let mut mixed = TrackIndex::new(true);
+        for (i, sync) in [true, false, true].into_iter().enumerate() {
+            mixed.push(Sample {
+                offset: i as u64 * 4,
+                size: 4,
+                time: i as u64 * 1000,
+                duration: 1000,
+                sync,
+            });
+        }
+        assert!(mixed.has_non_sync);
+        assert_eq!(mixed.syncs, [1, 3]);
+        assert_eq!(mixed.chunks, [(0, 3)]);
+
+        let mut intra = TrackIndex::new(true);
+        for i in 0..3u64 {
+            intra.push(Sample {
+                offset: i * 10,
+                size: 4,
+                time: i * 1000,
+                duration: 1000,
+                sync: true,
+            });
+        }
+        assert!(!intra.has_non_sync);
+        assert!(intra.syncs.is_empty());
+        assert_eq!(intra.chunks.len(), 3);
+
+        // A finished file with a >64 MiB sparse final `moov` passes the
+        // header-only fast path without reading `moov` into memory.
+        let dir = std::env::temp_dir().join(format!("isocast-mp4-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.mov");
+        let ftyp_bytes = ftyp(Container::Mov, true);
+        let init_moov = moov(Container::Mov, &tracks(), None, 0, 0);
+        let moov_pos = (ftyp_bytes.len() + PLACEHOLDER + init_moov.len()) as u64;
+        let mvhd_bytes = mvhd(800, 2, 0);
+        let trak_size = (65u64 << 20) - 8 - mvhd_bytes.len() as u64;
+        let final_size = 65u64 << 20;
+        {
+            let mut file = File::create(&path).unwrap();
+            file.write_all(&ftyp_bytes).unwrap();
+            file.write_all(&mdat_header(moov_pos - ftyp_bytes.len() as u64))
+                .unwrap();
+            file.write_all(&init_moov).unwrap();
+            file.write_all(&box_header(b"moov", final_size)).unwrap();
+            file.write_all(&mvhd_bytes).unwrap();
+            file.write_all(&box_header(b"trak", trak_size)).unwrap();
+            file.set_len(moov_pos + final_size).unwrap();
+        }
+        assert!(recover(&path).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recover_in_place_repairs_moved_file_and_remove_if_same_spares_replacement() {
+        let dir = std::env::temp_dir().join(format!("isocast-mp4-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("take.mov");
+        let moved = dir.join("renamed.mov");
+        let mut writer = Writer::create(&orig, Container::Mov, SystemTime::now()).unwrap();
+        writer.set_tracks(tracks());
+        let video = [(4u32, 0u64, 1000u32, true)];
+        writer
+            .write_fragment(
+                &[
+                    FragmentTrack {
+                        samples: &video,
+                        data: &[0x77; 4],
+                    },
+                    FragmentTrack {
+                        samples: &[],
+                        data: &[],
+                    },
+                ],
+                video_shift(60_000),
+            )
+            .unwrap();
+        writer.barrier_sync().unwrap();
+        std::fs::rename(&orig, &moved).unwrap();
+        std::fs::write(&orig, b"replacement").unwrap();
+        writer.remove_if_same(&orig);
+        assert_eq!(std::fs::read(&orig).unwrap(), b"replacement");
+        let rec = writer.recover_in_place().unwrap().unwrap();
+        assert_eq!(rec.fragments, 1);
+        assert_eq!(rec.pictures(), Some(1));
+        drop(writer);
+        assert!(recover(&moved).unwrap().is_none());
+
+        let empty = dir.join("empty.mov");
+        let empty_writer = Writer::create(&empty, Container::Mov, SystemTime::now()).unwrap();
+        empty_writer.remove_if_same(&empty);
+        assert!(!empty.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn split_drained_and_fragment_reuse_preserve_valid_media() {
+        use std::collections::VecDeque;
+        let mut queue: VecDeque<Result<(u32, bool)>> = VecDeque::from([
+            Ok((1, true)),
+            Ok((2, false)),
+            Err(anyhow::anyhow!("boom")),
+            Ok((3, false)),
+            Ok((4, true)),
+            Ok((5, false)),
+        ]);
+        let mut need_sync = false;
+        let (ok, err) =
+            super::super::encoder::split_drained(&mut queue, &mut need_sync, |&(_, sync)| sync);
+        assert_eq!(ok, [(1, true), (2, false), (4, true), (5, false)]);
+        assert!(err.unwrap().to_string().contains("boom"));
+        assert!(!need_sync);
+
+        // `need_sync` carries across drains until the next sync frame.
+        queue.push_back(Err(anyhow::anyhow!("second")));
+        let (ok, err) =
+            super::super::encoder::split_drained(&mut queue, &mut need_sync, |&(_, sync)| sync);
+        assert!(ok.is_empty() && err.is_some() && need_sync);
+        queue.extend([Ok((6, false)), Ok((7, true))]);
+        let (ok, err) =
+            super::super::encoder::split_drained(&mut queue, &mut need_sync, |&(_, sync)| sync);
+        assert_eq!(ok, [(7, true)]);
+        assert!(err.is_none() && !need_sync);
+
+        let mut frag = super::super::Fragment {
+            video: vec![(7, 0, 1000, true)],
+            video_data: b"writtenheld".to_vec(),
+            video_len: 7,
+            bytes: 7,
+        };
+        frag.video_data
+            .reserve(super::super::FRAGMENT_RETAIN_BYTES + (4 << 20));
+        frag.clear_written();
+        assert!(frag.video.is_empty());
+        assert_eq!(frag.video_len, 0);
+        assert_eq!(frag.bytes, 0);
+        assert_eq!(frag.video_data, b"held");
+        assert!(frag.video_data.capacity() <= super::super::FRAGMENT_RETAIN_BYTES);
+    }
+
+    #[test]
+    fn encoder_output_wakes_on_drop_and_surfaces_null_refcon_error() {
+        use std::ffi::c_void;
+        use std::ptr;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use isocast_engine::FramePool;
+        use objc2_video_toolbox::VTEncodeInfoFlags;
+
+        use super::super::encoder::{Output, encoded, split_drained};
+
+        let output = Arc::new(Output::new(30, 60_000));
+        output.in_flight.store(1, Ordering::Release);
+        let refcon = Arc::as_ptr(&output) as *mut c_void;
+
+        // Null frame refcon error is surfaced without decrementing in_flight.
+        unsafe {
+            encoded(
+                refcon,
+                ptr::null_mut(),
+                -12903,
+                VTEncodeInfoFlags(0),
+                ptr::null_mut(),
+            );
+        }
+        assert_eq!(output.in_flight.load(Ordering::Acquire), 1);
+        let mut need_sync = false;
+        let (ok, err) = {
+            let mut guard = output.lock_frames();
+            split_drained(&mut guard, &mut need_sync, |f| f.sync)
+        };
+        assert!(ok.is_empty());
+        assert!(err.unwrap().to_string().contains("-12903"));
+
+        // Non-null unknown cookie is ignored (already handled synchronously).
+        unsafe {
+            encoded(
+                refcon,
+                0xdeadusize as *mut c_void,
+                -12903,
+                VTEncodeInfoFlags(0),
+                ptr::null_mut(),
+            );
+        }
+        assert!(output.lock_frames().is_empty());
+        assert_eq!(output.in_flight.load(Ordering::Acquire), 1);
+
+        // A FrameDropped callback decrements in_flight under the lock and wakes
+        // `wait_for_slot`.
+        let mut pool = crate::frames::FramePool::new(64, 64).unwrap();
+        let frame = pool.draw(&mut |pixels, _| pixels.fill(0)).unwrap().unwrap();
+        let submitted = output.health.submit();
+        let cookie = output.sources.insert(frame, submitted) as usize;
+        let worker_out = Arc::clone(&output);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            unsafe {
+                encoded(
+                    Arc::as_ptr(&worker_out) as *mut c_void,
+                    cookie as *mut c_void,
+                    0,
+                    VTEncodeInfoFlags::FrameDropped,
+                    ptr::null_mut(),
+                );
+            }
+        });
+        let started = Instant::now();
+        output.wait_for_slot(1, Duration::from_secs(5));
+        handle.join().unwrap();
+        assert_eq!(output.in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(output.dropped.load(Ordering::Relaxed), 1);
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

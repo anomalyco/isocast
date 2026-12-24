@@ -2,12 +2,10 @@
 //! and how long a small test write takes there now compared with when the
 //! take started. Drop warnings use it to say when the disk is the cause.
 
-use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use isocast_protocol::api::LiveDisk;
@@ -15,14 +13,21 @@ use isocast_protocol::api::LiveDisk;
 use super::FilePlan;
 use crate::{Platform, Time};
 
-/// The scratch file test writes go to, in the recording's folder.
-const PROBE_FILE: &str = ".isocast-disk-probe";
+/// Prefix for the unique scratch file test writes go to, in the recording's folder.
+#[cfg(target_os = "macos")]
+const PROBE_PREFIX: &str = ".isocast-disk-probe";
 /// Test writes per measurement; the median counts, as single writes vary.
+#[cfg(target_os = "macos")]
 const PROBES: usize = 3;
 /// The least time between measurements while frames are being dropped.
+#[cfg(target_os = "macos")]
 const PROBE_INTERVAL: Duration = Duration::from_secs(2);
 /// How far back the files' write rate is measured.
 const RATE_WINDOW: Duration = Duration::from_secs(5);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Test writes in the recording's folder, on a thread of their own (a slow
 /// disk may take seconds to answer): one when the take starts, then more
@@ -43,40 +48,50 @@ struct ProbeState {
 impl DiskProbe {
     pub(super) fn start<P: Platform>(platform: &P, folder: &Path) -> Self {
         let state = Arc::new((Mutex::new(ProbeState::default()), Condvar::new()));
-        let platform = platform.clone();
-        let path = folder.join(PROBE_FILE);
-        let shared = state.clone();
-        // Detached, so a write that never returns (a network share gone
-        // away) can't hold up the end of the recording.
-        let failed = state.clone();
-        #[cfg(not(windows))]
-        let failed_path = path.clone();
-        let _ = isocast_diagnostics::spawn(
-            "disk probe",
-            move || probe(&platform, &path, &shared),
-            move |_| {
-                *failed.0.lock() = ProbeState {
-                    done: true,
-                    ..Default::default()
-                };
-                failed.1.notify_all();
-                #[cfg(not(windows))]
-                let _ = std::fs::remove_file(failed_path);
-            },
-        );
+        #[cfg(target_os = "macos")]
+        {
+            let platform = platform.clone();
+            let folder = folder.to_path_buf();
+            let shared = state.clone();
+            // Detached, so a write that never returns (a network share gone
+            // away) can't hold up the end of the recording.
+            let failed = state.clone();
+            let _ = isocast_diagnostics::spawn(
+                "disk probe",
+                move || probe(&platform, &folder, &shared),
+                move |_| {
+                    *lock(&failed.0) = ProbeState {
+                        done: true,
+                        ..Default::default()
+                    };
+                    failed.1.notify_all();
+                },
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Only macOS implements `Platform::write_latency`; skip spawning a
+            // thread or touching a probe file where it is a no-op.
+            let _ = (platform, folder);
+            lock(&state.0).done = true;
+        }
         Self { state }
     }
 
-    /// Measure again (at most every [`PROBE_INTERVAL`]).
+    /// Measure again (at most every two seconds).
     pub(super) fn want(&self) {
         let (state, wake) = &*self.state;
-        state.lock().wanted = true;
-        wake.notify_one();
+        let mut guard = lock(state);
+        if !guard.done && !guard.wanted {
+            guard.wanted = true;
+            drop(guard);
+            wake.notify_one();
+        }
     }
 
     /// The test write times at the start and lately, in ms.
     fn latencies(&self) -> (Option<f64>, Option<f64>, Option<u64>) {
-        let state = self.state.0.lock();
+        let state = lock(&self.state.0);
         let ms = |d: Option<Duration>| d.map(|d| d.as_secs_f64() * 1000.0);
         (ms(state.at_start), ms(state.latest), state.latest_at)
     }
@@ -85,46 +100,86 @@ impl DiskProbe {
 impl Drop for DiskProbe {
     fn drop(&mut self) {
         let (state, wake) = &*self.state;
-        state.lock().done = true;
+        lock(state).done = true;
         wake.notify_one();
     }
 }
 
-fn probe<P: Platform>(platform: &P, path: &Path, shared: &(Mutex<ProbeState>, Condvar)) {
+#[cfg(target_os = "macos")]
+struct OwnedProbe {
+    path: std::path::PathBuf,
+    _file: std::fs::File,
+}
+
+#[cfg(target_os = "macos")]
+impl OwnedProbe {
+    fn create(folder: &Path) -> Option<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        for _ in 0..8 {
+            let path = crate::space::owned_temp_name(folder, PROBE_PREFIX);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(file) => return Some(Self { path, _file: file }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for OwnedProbe {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe<P: Platform>(platform: &P, folder: &Path, shared: &(Mutex<ProbeState>, Condvar)) {
+    let (state, wake) = shared;
+    if lock(state).done {
+        return;
+    }
+    let Some(owned) = OwnedProbe::create(folder) else {
+        lock(state).done = true;
+        return;
+    };
     let measure = || {
         let mut times: Vec<Duration> = (0..PROBES)
-            .filter_map(|_| platform.write_latency(path))
+            .filter_map(|_| platform.write_latency(&owned.path))
             .collect();
         times.sort();
         times.get(times.len() / 2).copied()
     };
-    let (state, wake) = shared;
     let initial = measure();
-    state.lock().at_start = initial;
+    lock(state).at_start = initial;
     loop {
         {
-            let mut guard = state.lock();
-            while !guard.wanted && !guard.done {
-                wake.wait(&mut guard);
-            }
+            let guard = lock(state);
+            let mut guard = wake
+                .wait_while(guard, |s| !s.wanted && !s.done)
+                .unwrap_or_else(|e| e.into_inner());
             if guard.done {
                 break;
             }
             guard.wanted = false;
         }
         let latest = measure();
-        {
-            let mut state = state.lock();
-            state.latest = latest;
-            state.latest_at = latest.map(|_| crate::governor::clock_ms());
+        let mut guard = lock(state);
+        guard.latest = latest;
+        guard.latest_at = latest.map(|_| crate::governor::clock_ms());
+        let (guard, _) = wake
+            .wait_timeout_while(guard, PROBE_INTERVAL, |s| !s.done)
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.done {
+            break;
         }
-        thread::sleep(PROBE_INTERVAL);
     }
-    // Windows has no latency-write implementation yet: it has never owned
-    // this pathname. A future native probe must clean up its owned HANDLE,
-    // not let a pathname-only unlink remove an existing or replaced file.
-    #[cfg(not(windows))]
-    let _ = std::fs::remove_file(path);
 }
 
 /// The take's files' sizes over the last [`RATE_WINDOW`].

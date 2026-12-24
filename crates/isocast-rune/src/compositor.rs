@@ -65,13 +65,10 @@ pub fn windows_gpu() -> anyhow::Result<rune::Gpu> {
     // Keep Rune's DX12 presentation system and shader compiler, but match
     // the daemon's actual adapter LUID, not the display's preferred adapter.
     let instance = rune::Gpu::instance();
-    let adapter = if crate::engine::is_local()
-        && let Ok(mut client) = crate::daemon::connect()
-    {
-        shared::adapter(&mut client, &instance)?
+    let adapter = if crate::engine::is_local() {
+        daemon_adapter(&instance).map_or_else(|| shared::local_adapter(&instance), Ok)?
     } else {
-        // Remote or disconnected: let the window open. A later local
-        // connection still has to pass the LUID check at texture import.
+        // Remote: let the window open with this machine's adapter.
         shared::local_adapter(&instance)?
     };
     let limits = adapter.limits();
@@ -107,4 +104,60 @@ pub fn windows_gpu() -> anyhow::Result<rune::Gpu> {
         rune::Gpu::try_from_wgpu(instance, adapter, device, queue).map_err(anyhow::Error::msg)?;
     shared::register_gpu(&gpu.device, &gpu.queue)?;
     Ok(gpu)
+}
+
+/// Ask an already-running local daemon for its DX12 adapter LUID without
+/// launching it or blocking on a version handoff. Any error, absence or
+/// timeout falls back to `shared::local_adapter` so the window still opens;
+/// a later shared preview still verifies the LUID at texture import.
+#[cfg(windows)]
+fn daemon_adapter(instance: &rune::wgpu::Instance) -> Option<rune::wgpu::Adapter> {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    let (tx, rx) = mpsc::channel();
+    let deadline = Instant::now() + TIMEOUT;
+    std::thread::Builder::new()
+        .name("preview gpu probe".into())
+        .spawn(move || {
+            let result = isocast_client::Client::connect_local().and_then(|client| {
+                let Some(mut client) = client else {
+                    return Ok(None);
+                };
+                let value = client.call_value_until("gpu_adapter", None, deadline)?;
+                let luid: Option<(u32, i32)> = serde_json::from_value(value)?;
+                Ok(luid)
+            });
+            let _ = tx.send(result);
+        })
+        .ok()?;
+    let luid = match rx.recv_timeout(TIMEOUT) {
+        Ok(Ok(Some(luid))) => luid,
+        Ok(Ok(None)) => return None,
+        Ok(Err(error)) => {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "could not query daemon GPU adapter, using local adapter: {error:#}"
+            );
+            return None;
+        }
+        Err(_) => {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "timed out querying daemon GPU adapter, using local adapter"
+            );
+            return None;
+        }
+    };
+    match isocast_client::shared::adapter_for_luid(instance, luid) {
+        Ok(adapter) => Some(adapter),
+        Err(error) => {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "daemon GPU adapter unavailable, using local adapter: {error:#}"
+            );
+            None
+        }
+    }
 }

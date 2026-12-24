@@ -19,16 +19,20 @@
 //!   where the picture is, at the speed it has.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use isocast_protocol::Setup;
 use isocast_protocol::manifest::ZoomSpan;
 use isocast_protocol::zoom::{MouseZoom, zoomable};
-use parking_lot::Mutex;
 
 use crate::Time;
+use crate::cover::Cover;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// How stiff the spring in and out is (1/s): 99% there in 0.4 s.
 const ZOOM_RATE: f64 = 16.0;
@@ -67,6 +71,9 @@ const ONE_PRESS: Duration = Duration::from_millis(20);
 
 /// The readings kept. They are only made when the pointer moved.
 const KEPT: usize = 1024;
+
+/// Maximum zoom switch entries retained per source.
+const MAX_SWITCHES: usize = 4096;
 
 /// Where the pointer was from a moment on, as fractions of the screen's
 /// width and height; `None` while it was on another display.
@@ -123,6 +130,7 @@ pub struct Pointer {
     clock: Box<dyn PointerClock>,
     /// The size of the capture's pictures.
     pub(crate) size: (u32, u32),
+    cover: OnceLock<Arc<Cover>>,
     wanted: Mutex<Wanted>,
     track: Mutex<Track>,
 }
@@ -157,14 +165,21 @@ impl Pointer {
             read,
             clock: Box::new(clock),
             size,
+            cover: OnceLock::new(),
             wanted: Mutex::default(),
             track: Mutex::default(),
         }
     }
 
+    /// Associate the session's [`Cover`] so live click rings never reveal
+    /// presses made while the program was covered.
+    pub(crate) fn set_cover(&self, cover: Arc<Cover>) {
+        let _ = self.cover.set(cover);
+    }
+
     /// Keep reading it for a while, with `clicks` too.
     pub(crate) fn want(self: &Arc<Self>, clicks: bool) {
-        let mut wanted = self.wanted.lock();
+        let mut wanted = lock(&self.wanted);
         wanted.until = Some(Instant::now() + READ_ON);
         wanted.clicks = clicks;
         if wanted.running || wanted.closed {
@@ -180,17 +195,30 @@ impl Pointer {
     /// Its capture ended (the display was unplugged, say). What is left of
     /// the picture holds still until the source opens again.
     pub(crate) fn close(&self) {
-        self.wanted.lock().closed = true;
+        lock(&self.wanted).closed = true;
     }
 
     fn follow(&self) {
+        // Clear `running` on unwind so a panicking reader cannot permanently
+        // disable tracking; disarmed under the lock on normal exit so it
+        // cannot clear a newly spawned successor thread's flag.
+        struct Running<'a>(Option<&'a Mutex<Wanted>>);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                if let Some(wanted) = self.0 {
+                    lock(wanted).running = false;
+                }
+            }
+        }
+        let mut running = Running(Some(&self.wanted));
         self.clock.begin();
         loop {
             let clicks = {
-                let mut wanted = self.wanted.lock();
+                let mut wanted = lock(&self.wanted);
                 let done = wanted.until.is_none_or(|until| Instant::now() >= until);
                 if done || wanted.closed {
                     wanted.running = false;
+                    running.0 = None;
                     return;
                 }
                 wanted.clicks
@@ -202,27 +230,27 @@ impl Pointer {
 
     fn sample(&self, clicks: bool) {
         let reading = (self.read)(clicks);
-        self.track.lock().add(reading);
+        lock(&self.track).add(reading);
     }
 
     fn newest(&self) -> Option<Time> {
-        self.track.lock().samples.back().map(|sample| sample.at)
+        lock(&self.track).read
     }
 
     /// Up to when every move and press is known: a press is only noticed at
     /// the reading after it.
     pub(crate) fn known_until(&self) -> Time {
-        if self.wanted.lock().closed {
+        if lock(&self.wanted).closed {
             return Time::MAX;
         }
-        let read = self.track.lock().read;
+        let read = lock(&self.track).read;
         read.unwrap_or(Time::from_nanos(i64::MIN))
     }
 
     /// The readings after `from`, and before them the last one on this
     /// screen and the last one at all: where the pointer was at `from`.
     pub(crate) fn since(&self, from: Time) -> Vec<PointerSample> {
-        let track = self.track.lock();
+        let track = lock(&self.track);
         let new = track.samples.partition_point(|sample| sample.at <= from);
         let mut out = Vec::with_capacity(track.samples.len() - new + 2);
         if let Some(now) = new.checked_sub(1).map(|i| track.samples[i]) {
@@ -237,13 +265,27 @@ impl Pointer {
     }
 
     fn click(&self, at: Time) -> Option<Click> {
-        let track = self.track.lock();
-        let last = track.clicks.iter().rev().find(|click| click.at <= at)?;
-        (at.saturating_since(last.at) < RING).then_some(*last)
+        let last = {
+            let track = lock(&self.track);
+            *track.clicks.iter().rev().find(|click| click.at <= at)?
+        };
+        if at.saturating_since(last.at) >= RING {
+            return None;
+        }
+        if let Some(cover) = self.cover.get() {
+            let gate = cover.until();
+            if last.at < gate {
+                let next = Time::from_nanos(last.at.as_nanos().saturating_add(1));
+                if gate == Time::MAX || !cover.spans(last.at, next).is_empty() {
+                    return None;
+                }
+            }
+        }
+        Some(last)
     }
 
     pub(crate) fn clicks_since(&self, from: Time) -> Vec<Click> {
-        let track = self.track.lock();
+        let track = lock(&self.track);
         let new = track.clicks.partition_point(|click| click.at <= from);
         track.clicks.range(new..).copied().collect()
     }
@@ -275,7 +317,9 @@ impl Track {
         // frame later at most: pointers stop to click. Where one from
         // before anybody looked was made isn't known.
         if let Some(position) = sample.position
-            && before.is_some_and(|before| at + ONE_PRESS > before)
+            && before.is_some_and(|before| {
+                at + ONE_PRESS > before && sample.at.saturating_since(before) < RING
+            })
             && sample.at.saturating_since(at) < RING
         {
             if track.clicks.len() == 64 {
@@ -509,11 +553,27 @@ impl Motion {
                 self.follow(settings);
             }
         }
-        // A reading can arrive late: it counts from when it does.
+        // A reading or switch can arrive late (for example while `switch()`
+        // sampled the pointer): reconcile with the latest switch at or before
+        // `from` so a late toggle is never dropped.
         let (from, read) = (self.at, self.read);
-        let mut switches = switches
+        let late = switches
             .iter()
-            .filter(|switch| switch.at > from && switch.at <= to)
+            .rev()
+            .find(|switch| switch.at <= from)
+            .copied()
+            .filter(|switch| switch.on != self.on)
+            .map(|switch| Switch {
+                at: from,
+                on: switch.on,
+            });
+        let mut switches = late
+            .iter()
+            .chain(
+                switches
+                    .iter()
+                    .filter(|switch| switch.at > from && switch.at <= to),
+            )
             .peekable();
         let mut samples = samples
             .iter()
@@ -635,12 +695,12 @@ impl SourceZoom {
     }
 
     pub fn is_on(&self) -> bool {
-        self.state.lock().is_on()
+        lock(&self.state).is_on()
     }
 
     /// The source's capture opened, or opened again.
     pub(crate) fn attach(&self, pointer: Arc<Pointer>) {
-        self.state.lock().pointer = Some(pointer);
+        lock(&self.state).pointer = Some(pointer);
     }
 
     /// What `at` needs of it. Reads the pointer if it is on. `map` says,
@@ -652,15 +712,23 @@ impl SourceZoom {
         at: Time,
         map: impl FnOnce((u32, u32)) -> [[f64; 2]; 2],
     ) -> Zooming {
-        let state = self.state.lock();
-        let settings = state.settings.unwrap_or_default();
         // Enough of the past for a view that hasn't been drawn before.
         let from = Time::from_nanos(at.as_nanos().saturating_sub(UNSEEN.as_nanos() as i64));
+        let (settings, is_on, pointer, switches) = {
+            let state = lock(&self.state);
+            let recent = state.switches.partition_point(|switch| switch.at <= from);
+            (
+                state.settings.unwrap_or_default(),
+                state.is_on(),
+                state.pointer.clone(),
+                state.switches[recent.saturating_sub(1)..].to_vec(),
+            )
+        };
         let (mut samples, mut click) = (Vec::new(), None);
         let mut scale = [[1.0; 2], [0.0; 2]];
-        if let Some(pointer) = &state.pointer {
+        if let Some(pointer) = &pointer {
             scale = map(pointer.size);
-            if state.is_on() {
+            if is_on && (settings.follow || settings.clicks) {
                 pointer.want(settings.clicks);
             }
             samples = pointer.since(from);
@@ -668,7 +736,6 @@ impl SourceZoom {
                 click = pointer.click(at);
             }
         }
-        let recent = state.switches.partition_point(|switch| switch.at <= from);
         let place = |p: [f64; 2]| std::array::from_fn(|i| p[i] * scale[0][i] + scale[1][i]);
         for sample in &mut samples {
             sample.position = sample.position.map(place);
@@ -677,7 +744,7 @@ impl SourceZoom {
             source,
             zoom: self.clone(),
             settings,
-            switches: state.switches[recent.saturating_sub(1)..].to_vec(),
+            switches,
             samples,
             click: click.map(|click| Click {
                 position: place(click.position),
@@ -688,29 +755,38 @@ impl SourceZoom {
 
     /// See [`Zooms::switch`].
     fn switch(&self, mut at: Time, on: Option<bool>) -> (bool, bool) {
-        let _switching = self.switching.lock();
-        let (on, settings, pointer) = {
-            let state = self.state.lock();
+        let _switching = lock(&self.switching);
+        let (on, clicks, pointer) = {
+            let state = lock(&self.state);
             let on = on.unwrap_or(!state.is_on());
             if state.is_on() == on {
                 return (on, false);
             }
             let settings = state.settings.unwrap_or_default();
-            (on, settings, state.pointer.clone())
+            (on, settings.clicks, state.pointer.clone())
         };
         // Where the pointer is as the key goes down, not at the next frame.
         // Reading it can take a while: never while a drawing thread waits.
         if on && let Some(pointer) = pointer {
-            pointer.sample(settings.clicks);
-            pointer.want(settings.clicks);
+            pointer.sample(clicks);
+            pointer.want(clicks);
             at = at.max(pointer.newest().unwrap_or(at));
         }
-        let mut state = self.state.lock();
+        let mut state = lock(&self.state);
+        if let Some(last) = state.switches.last() {
+            at = at.max(last.at);
+        }
+        let settings = state.settings.unwrap_or_default();
+        if state.switches.len() >= MAX_SWITCHES {
+            let drop_count = state.switches.len() + 1 - MAX_SWITCHES;
+            state.switches.drain(..drop_count);
+            state.set.drain(..drop_count);
+        }
         state.switches.push(Switch { at, on });
         state.set.push(settings);
         let until = match on {
             true => i64::MAX,
-            false => (at + SETTLES).as_nanos(),
+            false => at.as_nanos().saturating_add(SETTLES.as_nanos() as i64),
         };
         self.until.store(until, Ordering::Release);
         (on, true)
@@ -742,8 +818,8 @@ impl Zooming {
             .take_if(|motion| at.saturating_since(motion.at) >= UNSEEN)
             .is_none()
             && motion.is_some();
-        let mut state = self.zoom.state.lock();
         if !known {
+            let state = lock(&self.zoom.state);
             *motion = state
                 .views
                 .iter()
@@ -757,17 +833,19 @@ impl Zooming {
             }
             None => motion.insert(Motion::new(at, view, settings, switches, samples)),
         };
-        match state.views.iter_mut().find(|kept| kept.view.same(&view)) {
-            Some(kept) if kept.at < motion.at => *kept = motion.clone(),
-            Some(_) => {}
-            None => {
-                state
-                    .views
-                    .retain(|kept| at.saturating_since(kept.at) < UNSEEN);
-                state.views.push(motion.clone());
+        {
+            let mut state = lock(&self.zoom.state);
+            match state.views.iter_mut().find(|kept| kept.view.same(&view)) {
+                Some(kept) if kept.at < motion.at => *kept = motion.clone(),
+                Some(_) => {}
+                None => {
+                    state
+                        .views
+                        .retain(|kept| at.saturating_since(kept.at) < UNSEEN);
+                    state.views.push(motion.clone());
+                }
             }
         }
-        drop(state);
         let mut zoom = motion.zoom()?;
         zoom.ring = self.click.map(|click| {
             let through = at.saturating_since(click.at).as_secs_f32() / RING.as_secs_f32();
@@ -792,11 +870,11 @@ impl Zooms {
     /// `setup` is live from now on: its sources' settings apply to zooms
     /// under way, and the zooms of sources that left are forgotten.
     pub fn follow(&self, setup: &Setup) {
-        let mut zooms = self.0.lock();
+        let mut zooms = lock(&self.0);
         zooms.retain(|id, _| setup.source(id).is_some_and(|s| zoomable(&s.kind)));
         for source in setup.sources.iter().filter(|s| zoomable(&s.kind)) {
             let zoom = zooms.entry(source.id.clone()).or_default();
-            let mut state = zoom.state.lock();
+            let mut state = lock(&zoom.state);
             state.settings = source.mouse_zoom;
             if state.is_on()
                 && let Some(set) = state.set.last_mut()
@@ -807,7 +885,7 @@ impl Zooms {
     }
 
     pub(crate) fn source(&self, id: &str) -> Arc<SourceZoom> {
-        self.0.lock().entry(id.to_owned()).or_default().clone()
+        lock(&self.0).entry(id.to_owned()).or_default().clone()
     }
 
     /// Switch source `id`'s zoom at `at` (`None`: the other way). Returns
@@ -820,7 +898,7 @@ impl Zooms {
 
     /// The sources zoomed now.
     pub fn on(&self) -> Vec<String> {
-        let zooms = self.0.lock();
+        let zooms = lock(&self.0);
         let on = zooms.iter().filter(|(_, zoom)| zoom.is_on());
         on.map(|(id, _)| id.clone()).collect()
     }
@@ -829,11 +907,11 @@ impl Zooms {
     /// their clicks or not, and since when: from its start those of sources
     /// set up to zoom, and of others from their first zoom in it.
     pub(crate) fn tracked(&self, epoch: Time) -> Vec<(String, Arc<Pointer>, bool, Time)> {
-        let zooms = self.0.lock();
+        let zooms = lock(&self.0);
         zooms
             .iter()
             .filter_map(|(id, zoom)| {
-                let state = zoom.state.lock();
+                let state = lock(&zoom.state);
                 let from = match state.settings {
                     Some(_) => epoch,
                     None => state.zoomed_since(epoch)?,
@@ -852,10 +930,10 @@ impl Zooms {
         until: Time,
         seconds: impl Fn(Time) -> f64,
     ) -> Vec<ZoomSpan> {
-        let zooms = self.0.lock();
+        let zooms = lock(&self.0);
         let mut spans = Vec::new();
         for (id, zoom) in zooms.iter() {
-            let state = zoom.state.lock();
+            let state = lock(&zoom.state);
             for (i, (switch, settings)) in state.switches.iter().zip(&state.set).enumerate() {
                 let end = state.switches.get(i + 1).map(|next| next.at);
                 if !switch.on || switch.at >= until || end.is_some_and(|end| end <= from) {
@@ -1274,7 +1352,7 @@ mod tests {
         // What a picture asks, and what a recording does all along.
         assert!(!source.live(at(1.0)));
         assert!(zooms.tracked(at(0.0)).is_empty());
-        assert!(!screen.wanted.lock().running);
+        assert!(!lock(&screen.wanted).running);
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         zooms.switch("screen", at(2.0), None);
         assert!(source.live(at(2.0)) && zooms.tracked(at(0.0)).len() == 1);
@@ -1289,7 +1367,7 @@ mod tests {
         zooms.source("screen").attach(Arc::new(Pointer::new(
             (1920, 1080),
             Box::new(move |_| {
-                seen.store(looked.0.try_lock().is_some(), Ordering::SeqCst);
+                seen.store(looked.0.try_lock().is_ok(), Ordering::SeqCst);
                 PointerReading {
                     sample: pointer(0.0, 0.5, 0.5),
                     clicked: None,
@@ -1298,10 +1376,7 @@ mod tests {
             NoClock,
         )));
         // Its thread reads on by itself: only the press's own reading counts.
-        zooms
-            .source("screen")
-            .state
-            .lock()
+        lock(&zooms.source("screen").state)
             .pointer
             .as_ref()
             .unwrap()
@@ -1327,7 +1402,8 @@ mod tests {
         });
         assert_eq!(on, 400);
         let source = zooms.source("screen");
-        let switches = &source.state.lock().switches;
+        let state = lock(&source.state);
+        let switches = &state.switches;
         assert_eq!(switches.len(), 800);
         assert!(switches.windows(2).all(|pair| pair[0].on != pair[1].on));
     }
@@ -1400,7 +1476,73 @@ mod tests {
         assert_eq!(since(2.0), Some(at(2.0)), "it begins zoomed");
         assert_eq!(since(5.0), Some(at(7.0)));
         assert_eq!(since(8.0), None, "the zooms were in takes before it");
-        zooms.source("screen").state.lock().settings = Some(MouseZoom::default());
+        lock(&zooms.source("screen").state).settings = Some(MouseZoom::default());
         assert_eq!(since(8.0), Some(at(8.0)), "set up to zoom");
+    }
+
+    #[test]
+    fn covered_clicks_are_hidden_panic_clears_running_and_late_switch_applies() {
+        let cover = Arc::new(Cover::default());
+        let p = Pointer::new(
+            (1920, 1080),
+            Box::new(|_| PointerReading {
+                sample: pointer(0.0, 0.5, 0.5),
+                clicked: None,
+            }),
+            NoClock,
+        );
+        p.set_cover(cover.clone());
+        cover.on(at(1.0), false);
+        cover.off(at(1.2));
+        {
+            let mut track = lock(&p.track);
+            track.clicks.push_back(Click {
+                at: at(1.1),
+                position: [0.3, 0.4],
+            });
+        }
+        // 100 ms before Cover lifted, still inside RING (450 ms): suppressed.
+        assert_eq!(p.click(at(1.25)), None);
+        lock(&p.track).clicks.push_back(Click {
+            at: at(1.2),
+            position: [0.6, 0.7],
+        });
+        assert_eq!(p.click(at(1.25)).map(|c| c.at), Some(at(1.2)));
+        cover.on(at(1.3), false);
+        assert_eq!(p.click(at(1.35)), None);
+
+        // A panicking reader clears `wanted.running` so tracking can restart.
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = calls.clone();
+        let flaky = Arc::new(Pointer::new(
+            (1920, 1080),
+            Box::new(move |_| {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("boom");
+                }
+                PointerReading {
+                    sample: pointer(2.0, 0.5, 0.5),
+                    clicked: None,
+                }
+            }),
+            NoClock,
+        ));
+        {
+            let mut wanted = lock(&flaky.wanted);
+            wanted.until = Some(Instant::now() + Duration::from_secs(5));
+            wanted.running = true;
+        }
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| flaky.follow()));
+        assert!(panicked.is_err());
+        assert!(!lock(&flaky.wanted).running);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A switch arriving with `switch.at <= motion.at` still takes effect.
+        let settings = MouseZoom::default();
+        let samples = [pointer(0.0, 0.8, 0.2)];
+        let mut motion = Motion::new(at(1.0), WHOLE, &settings, &[], &samples);
+        assert!(motion.zoom().is_none());
+        motion.advance(at(1.5), WHOLE, &settings, &[on(0.99)], &samples);
+        assert!(motion.zoom().is_some());
     }
 }

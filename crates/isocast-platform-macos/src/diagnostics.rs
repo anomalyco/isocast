@@ -117,7 +117,11 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How often `Sampler::sample` queries `powerd` via `IOPSCopyPowerSourcesInfo`.
+const POWER_EVERY: Duration = Duration::from_secs(15);
+const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 pub fn encoder_metrics() -> Value {
     crate::stream::diagnostics()
@@ -125,7 +129,8 @@ pub fn encoder_metrics() -> Value {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    // Darwin `Boolean` is `unsigned char` (`u8`), not Rust `bool`.
+    fn AXIsProcessTrusted() -> u8;
 }
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
@@ -139,7 +144,8 @@ unsafe extern "C" {
         options: u32,
         iterator: *mut u32,
     ) -> i32;
-    fn IOObjectConformsTo(object: u32, class: *const i8) -> bool;
+    // Darwin `boolean_t` is 4 bytes (`c_int` on arm64, `c_uint` on x86_64).
+    fn IOObjectConformsTo(object: u32, class: *const i8) -> mach2::boolean::boolean_t;
     fn IOIteratorNext(iterator: u32) -> u32;
     fn IOObjectRelease(object: u32) -> i32;
     fn IORegistryEntryCreateCFProperty(
@@ -161,21 +167,18 @@ unsafe extern "C" {
     fn CFArrayGetTypeID() -> usize;
     fn CFDictionaryGetTypeID() -> usize;
     fn CFNumberGetTypeID() -> usize;
+    fn CFStringGetTypeID() -> usize;
     fn CFArrayGetCount(array: *const c_void) -> isize;
     fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
     fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
-    fn CFNumberGetValue(number: *const c_void, kind: isize, value: *mut c_void) -> bool;
-    fn CFStringGetCString(
-        value: *const c_void,
-        buffer: *mut i8,
-        size: isize,
-        encoding: u32,
-    ) -> bool;
+    // Darwin `Boolean` is `unsigned char` (`u8`), not Rust `bool`.
+    fn CFNumberGetValue(number: *const c_void, kind: isize, value: *mut c_void) -> u8;
+    fn CFStringGetCString(value: *const c_void, buffer: *mut i8, size: isize, encoding: u32) -> u8;
 }
 
 pub fn permissions() -> Value {
     json!({"capture": crate::devices::permissions().map(|p|serde_json::to_value(p).unwrap_or_default()).unwrap_or_else(|e|json!({"error":e.to_string()})),
-        "accessibility":unsafe { AXIsProcessTrusted() },"accessibility_scope":"this process; no request made"})
+        "accessibility":unsafe { AXIsProcessTrusted() != 0 },"accessibility_scope":"this process; no request made"})
 }
 
 pub fn inventory() -> Value {
@@ -197,12 +200,13 @@ pub fn power() -> Value {
                 let kind = IOPSGetProvidingPowerSourceType(info);
                 let mut buffer = [0i8; 128];
                 if !kind.is_null()
+                    && CFGetTypeID(kind) == CFStringGetTypeID()
                     && CFStringGetCString(
                         kind,
                         buffer.as_mut_ptr(),
                         buffer.len() as isize,
-                        0x08000100,
-                    )
+                        CF_STRING_ENCODING_UTF8,
+                    ) != 0
                 {
                     source = Some(
                         CStr::from_ptr(buffer.as_ptr())
@@ -276,7 +280,11 @@ fn is_vt_service(pid: i32) -> bool {
 pub struct Sampler {
     previous: HashMap<i32, (u64, u64, u64)>,
     at: Option<Instant>,
-    vt: Vec<i32>,
+    /// Known VideoToolbox XPC services as `(pid, ri_proc_start_abstime)` so a
+    /// recycled PID is dropped instead of misreported between scans.
+    vt: Vec<(i32, u64)>,
+    fds: Vec<MaybeUninit<libc::proc_fdinfo>>,
+    power: Option<(Instant, Value)>,
     scans: u64,
     gpu: GpuMeter,
 }
@@ -286,33 +294,46 @@ impl Sampler {
         let now = Instant::now();
         let seconds = self.at.map(|t| now.duration_since(t).as_secs_f64());
         self.at = Some(now);
-        // Discover services every 5 s, read already known PIDs every second.
+        // Discover VT services every 5 s; re-walk AGX every 30 s (or every 5 s
+        // while no client is attached yet), reading known handles each tick.
         if self.scans.is_multiple_of(5) {
             self.vt = pids()
                 .into_iter()
                 .filter(|pid| is_vt_service(*pid))
+                .filter_map(|pid| usage(pid).map(|r| (pid, r.ri_proc_start_abstime)))
                 .collect();
-            self.gpu.discover();
+            if self.gpu.clients.is_empty() || self.scans.is_multiple_of(30) {
+                self.gpu.discover();
+            }
         }
         self.scans += 1;
         let pid = std::process::id() as i32;
         let process = self.process(pid, seconds);
         let relay_pid = isocast_diagnostics::native::pid().map(|p| p as i32);
         let relay = relay_pid.map(|p| self.process(p, seconds));
-        let total_cpu = process["cpu_percent_one_core"]
-            .as_f64()
-            .and_then(|cpu| match &relay {
-                Some(r) => r["cpu_percent_one_core"].as_f64().map(|other| cpu + other),
-                None => Some(cpu),
-            });
-        let vt = self
-            .vt
-            .clone()
-            .into_iter()
-            .map(|pid| self.process(pid, seconds))
-            .collect::<Vec<_>>();
-        self.previous
-            .retain(|p, _| *p == pid || Some(*p) == relay_pid || self.vt.contains(p));
+        let total_cpu = process["cpu_percent_one_core"].as_f64().map(|cpu| {
+            let other = relay
+                .as_ref()
+                .and_then(|r| r["cpu_percent_one_core"].as_f64())
+                .unwrap_or(0.0);
+            cpu + other
+        });
+        let known_vt = std::mem::take(&mut self.vt);
+        let mut vt = Vec::with_capacity(known_vt.len());
+        for (vt_pid, started) in known_vt {
+            match usage(vt_pid) {
+                Some(r) if r.ri_proc_start_abstime == started => {
+                    self.vt.push((vt_pid, started));
+                    vt.push(self.process_usage(vt_pid, r, seconds));
+                }
+                _ => {
+                    self.previous.remove(&vt_pid);
+                }
+            }
+        }
+        self.previous.retain(|p, _| {
+            *p == pid || Some(*p) == relay_pid || self.vt.iter().any(|(vt_pid, _)| vt_pid == p)
+        });
         let mut task = MaybeUninit::<libc::proc_taskinfo>::zeroed();
         let threads = unsafe {
             (libc::proc_pidinfo(
@@ -329,28 +350,38 @@ impl Sampler {
         // The size-only query is an allocation estimate (45 slots for a real
         // three-FD process), not the number of open files. Count returned rows.
         let open_files = if fd_bytes > 0 {
-            let mut fds = vec![
-                MaybeUninit::<libc::proc_fdinfo>::zeroed();
-                fd_bytes as usize / size_of::<libc::proc_fdinfo>() + 16
-            ];
+            let needed = fd_bytes as usize / size_of::<libc::proc_fdinfo>() + 16;
+            if self.fds.len() < needed {
+                self.fds.resize(needed, MaybeUninit::zeroed());
+            }
             let bytes = unsafe {
                 libc::proc_pidinfo(
                     pid,
                     libc::PROC_PIDLISTFDS,
                     0,
-                    fds.as_mut_ptr().cast(),
-                    (fds.len() * size_of::<libc::proc_fdinfo>()) as i32,
+                    self.fds.as_mut_ptr().cast(),
+                    (self.fds.len() * size_of::<libc::proc_fdinfo>()) as i32,
                 )
             };
             (bytes > 0).then_some(bytes as usize / size_of::<libc::proc_fdinfo>())
         } else {
             None
         };
+        let power_state = match &self.power {
+            Some((at, cached)) if now.saturating_duration_since(*at) < POWER_EVERY => {
+                cached.clone()
+            }
+            _ => {
+                let fresh = power();
+                self.power = Some((now, fresh.clone()));
+                fresh
+            }
+        };
         let disk = crate::volume(folder).map(|v|json!({"free_bytes":v.free_bytes,"file_system":v.file_system,"network":v.network})).unwrap_or_else(|e|json!({"error":e.to_string()}));
         json!({"process":process,"native_relay":relay,"daemon_total_cpu_percent_one_core":total_cpu,"threads":threads,"open_files":open_files,
             "vt_services":vt,"vt_scope":"system-wide; service attribution to a client is not available through libproc",
             "gpu_time_ns":self.gpu.total(),"gpu_scope":"AGX accumulatedGPUTime for this PID; null when driver counters are unavailable",
-            "disk":disk,"power":power()})
+            "disk":disk,"power":power_state})
     }
 
     fn process(&mut self, pid: i32, seconds: Option<f64>) -> Value {
@@ -358,6 +389,10 @@ impl Sampler {
             self.previous.remove(&pid);
             return json!({"pid":pid,"unavailable":true});
         };
+        self.process_usage(pid, r, seconds)
+    }
+
+    fn process_usage(&mut self, pid: i32, r: libc::rusage_info_v4, seconds: Option<f64>) -> Value {
         // proc_pid_rusage CPU values are Mach ticks, unlike getrusage/timeval
         // and CLOCK_THREAD_CPUTIME_ID. Apple silicon commonly uses 125/3 ns.
         let ticks = r.ri_user_time.saturating_add(r.ri_system_time);
@@ -394,10 +429,43 @@ fn mach_nanoseconds(ticks: u64) -> Option<u64> {
     )
 }
 
+/// Owned, immutable `CFString` property key (never null).
+struct CfKey(*const c_void);
+
+// SAFETY: `CFStringCreateWithCString` produces an immutable, atomically
+// reference-counted `CFString` safe to read and release from any thread.
+unsafe impl Send for CfKey {}
+unsafe impl Sync for CfKey {}
+
+impl CfKey {
+    fn new(name: &CStr) -> Option<Self> {
+        // SAFETY: `name` is a valid NUL-terminated UTF-8 string.
+        let raw = unsafe {
+            CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), CF_STRING_ENCODING_UTF8)
+        };
+        (!raw.is_null()).then_some(Self(raw))
+    }
+}
+
+impl Drop for CfKey {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: owned +1 non-null CFString from `CFStringCreateWithCString`.
+            unsafe {
+                CFRelease(self.0);
+            }
+        }
+    }
+}
+
 /// Cache only this daemon's GPU registry clients; no subprocess per sample.
 #[derive(Default)]
 struct GpuMeter {
     clients: Vec<u32>,
+    prefix: Vec<u8>,
+    creator_key: Option<CfKey>,
+    usage_key: Option<CfKey>,
+    time_key: Option<CfKey>,
 }
 impl Drop for GpuMeter {
     fn drop(&mut self) {
@@ -410,39 +478,56 @@ impl Drop for GpuMeter {
 }
 impl GpuMeter {
     fn discover(&mut self) {
+        if self.creator_key.is_none() {
+            self.creator_key = CfKey::new(c"IOUserClientCreator");
+        }
+        let Some(key) = &self.creator_key else {
+            return;
+        };
+        if self.prefix.is_empty() {
+            self.prefix = format!("pid {},", std::process::id()).into_bytes();
+        }
         let mut clients = Vec::new();
+        // SAFETY: IOKit and CoreFoundation handles are checked for 0/null and
+        // CF type IDs before use, and every owned reference is released.
         unsafe {
-            let key = CFStringCreateWithCString(
-                std::ptr::null(),
-                c"IOUserClientCreator".as_ptr(),
-                0x08000100,
-            );
+            let matching = IOServiceMatching(c"AGXAccelerator".as_ptr());
+            let gpu = if matching.is_null() {
+                0
+            } else {
+                // Consumes one reference to `matching`.
+                IOServiceGetMatchingService(0, matching)
+            };
             let mut iterator = 0;
-            let gpu = IOServiceGetMatchingService(0, IOServiceMatching(c"AGXAccelerator".as_ptr()));
+            // `AGXDeviceUserClient` attaches directly under `AGXAccelerator`
+            // (options = 0 avoids walking deeper subtrees).
             if gpu != 0
-                && IORegistryEntryCreateIterator(gpu, c"IOService".as_ptr(), 1, &mut iterator) == 0
+                && IORegistryEntryCreateIterator(gpu, c"IOService".as_ptr(), 0, &mut iterator) == 0
             {
+                let string_type = CFStringGetTypeID();
                 loop {
                     let entry = IOIteratorNext(iterator);
                     if entry == 0 {
                         break;
                     }
-                    if !IOObjectConformsTo(entry, c"AGXDeviceUserClient".as_ptr()) {
+                    if IOObjectConformsTo(entry, c"AGXDeviceUserClient".as_ptr()) == 0 {
                         IOObjectRelease(entry);
                         continue;
                     }
-                    let creator = IORegistryEntryCreateCFProperty(entry, key, std::ptr::null(), 0);
+                    let creator =
+                        IORegistryEntryCreateCFProperty(entry, key.0, std::ptr::null(), 0);
                     let mut buffer = [0i8; 512];
                     let ours = !creator.is_null()
+                        && CFGetTypeID(creator) == string_type
                         && CFStringGetCString(
                             creator,
                             buffer.as_mut_ptr(),
                             buffer.len() as isize,
-                            0x08000100,
-                        )
+                            CF_STRING_ENCODING_UTF8,
+                        ) != 0
                         && CStr::from_ptr(buffer.as_ptr())
                             .to_bytes()
-                            .starts_with(format!("pid {},", std::process::id()).as_bytes());
+                            .starts_with(&self.prefix);
                     if !creator.is_null() {
                         CFRelease(creator);
                     }
@@ -457,7 +542,6 @@ impl GpuMeter {
             if gpu != 0 {
                 IOObjectRelease(gpu);
             }
-            CFRelease(key);
         }
         for old in std::mem::replace(&mut self.clients, clients) {
             unsafe {
@@ -465,34 +549,44 @@ impl GpuMeter {
             }
         }
     }
-    fn total(&self) -> Option<u64> {
+    fn total(&mut self) -> Option<u64> {
+        if self.clients.is_empty() {
+            return None;
+        }
+        if self.usage_key.is_none() {
+            self.usage_key = CfKey::new(c"AppUsage");
+        }
+        if self.time_key.is_none() {
+            self.time_key = CfKey::new(c"accumulatedGPUTime");
+        }
+        let (Some(usage_key), Some(time_key)) = (&self.usage_key, &self.time_key) else {
+            return None;
+        };
         let mut total = 0u64;
         let mut found = false;
+        // SAFETY: keys are non-null CFStrings; returned CF objects are checked
+        // for null and exact CFTypeID before reading and released after use.
         unsafe {
-            let usage_key =
-                CFStringCreateWithCString(std::ptr::null(), c"AppUsage".as_ptr(), 0x08000100);
-            let time_key = CFStringCreateWithCString(
-                std::ptr::null(),
-                c"accumulatedGPUTime".as_ptr(),
-                0x08000100,
-            );
+            let array_type = CFArrayGetTypeID();
+            let dict_type = CFDictionaryGetTypeID();
+            let number_type = CFNumberGetTypeID();
             for client in &self.clients {
                 let usage =
-                    IORegistryEntryCreateCFProperty(*client, usage_key, std::ptr::null(), 0);
+                    IORegistryEntryCreateCFProperty(*client, usage_key.0, std::ptr::null(), 0);
                 if usage.is_null() {
                     continue;
                 }
-                if CFGetTypeID(usage) == CFArrayGetTypeID() {
+                if CFGetTypeID(usage) == array_type {
                     for i in 0..CFArrayGetCount(usage) {
                         let entry = CFArrayGetValueAtIndex(usage, i);
-                        if CFGetTypeID(entry) != CFDictionaryGetTypeID() {
+                        if entry.is_null() || CFGetTypeID(entry) != dict_type {
                             continue;
                         }
-                        let number = CFDictionaryGetValue(entry, time_key);
+                        let number = CFDictionaryGetValue(entry, time_key.0);
                         let mut value = 0i64;
                         if !number.is_null()
-                            && CFGetTypeID(number) == CFNumberGetTypeID()
-                            && CFNumberGetValue(number, 4, (&raw mut value).cast())
+                            && CFGetTypeID(number) == number_type
+                            && CFNumberGetValue(number, 4, (&raw mut value).cast()) != 0
                         {
                             total = total.saturating_add(value.max(0) as u64);
                             found = true;
@@ -501,8 +595,6 @@ impl GpuMeter {
                 }
                 CFRelease(usage);
             }
-            CFRelease(usage_key);
-            CFRelease(time_key);
         }
         found.then_some(total)
     }

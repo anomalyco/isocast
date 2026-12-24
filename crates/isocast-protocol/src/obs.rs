@@ -16,17 +16,122 @@
 //! [`Options::content_size`]); anything else is assumed and noted.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::devices::Devices;
-use crate::stream::{AUDIO_BITRATES, StreamService, StreamSettings};
+use crate::stream::{AUDIO_BITRATES, ServerUrl, StreamService, StreamSettings};
 use crate::*;
 
 mod shortcuts;
+
+/// Largest OBS scene collection JSON read into memory (16 MiB).
+const MAX_COLLECTION_BYTES: u64 = 16 * 1024 * 1024;
+/// Largest OBS INI or profile/plugin JSON config read into memory (1 MiB).
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+/// Most expanded scene items kept across one OBS import.
+const MAX_IMPORTED_ITEMS: usize = 10_000;
+
+/// Read a regular UTF-8 file of at most `limit` bytes. Checks `metadata`
+/// before opening so FIFOs and special files are refused without blocking
+/// (this crate stays on `std` without `libc`), then re-checks the opened file
+/// and caps the read with `Read::take`.
+fn read_text_bounded(path: &Path, limit: u64) -> io::Result<String> {
+    let check = |meta: &std::fs::Metadata| -> io::Result<()> {
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        if meta.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file is larger than {limit} bytes"),
+            ));
+        }
+        Ok(())
+    };
+    check(&std::fs::metadata(path)?)?;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    check(&meta)?;
+    let cap = usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file is larger than {limit} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+/// Resolve `path` and require it to stay inside the already-canonical `real_root`.
+fn contained_path(real_root: &Path, path: &Path) -> io::Result<PathBuf> {
+    let real = std::fs::canonicalize(path)?;
+    if !real.starts_with(real_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "symlink points outside the OBS folder",
+        ));
+    }
+    Ok(real)
+}
+
+/// Read a bounded regular UTF-8 file at `path`, refusing symlinks that resolve
+/// outside `root`.
+fn read_text_within(root: &Path, path: &Path, limit: u64) -> io::Result<String> {
+    let real_root = std::fs::canonicalize(root)?;
+    let real = contained_path(&real_root, path)?;
+    read_text_bounded(&real, limit)
+}
+
+/// The OBS root of a profile folder shaped `<root>/basic/profiles/<name>`.
+fn obs_root_of(folder: &Path) -> Option<&Path> {
+    folder.file_name()?;
+    let profiles = folder.parent()?;
+    if profiles.file_name()?.to_str()? != "profiles" {
+        return None;
+    }
+    let basic = profiles.parent()?;
+    if basic.file_name()?.to_str()? != "basic" {
+        return None;
+    }
+    basic.parent().filter(|root| !root.as_os_str().is_empty())
+}
+
+/// Whether `name` is a single plain entry name with no path separators, drive
+/// prefix, NUL, or `.`/`..` component.
+fn is_bare_name(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\', ':', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn parse_obs_stream(
+    service: &Value,
+    video_kbps: Option<u32>,
+    audio_kbps: Option<u32>,
+) -> ObsStream {
+    let settings = service.get("settings").unwrap_or(&Value::Null);
+    ObsStream {
+        kind: text(service, "type").unwrap_or("rtmp_common").to_string(),
+        service: text(settings, "service").map(str::to_string),
+        server: text(settings, "server")
+            .filter(|s| !s.is_empty() && *s != "auto")
+            .map(str::to_string),
+        video_kbps,
+        audio_kbps,
+    }
+}
 
 /// What [`import`] made of a scene collection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -162,43 +267,48 @@ impl Profile {
     /// kept.
     fn read_stream(&mut self, folder: &Path) {
         self.read_plugins(folder);
+        self.read_service(folder);
+    }
+
+    /// Read `service.json` and `streamEncoder.json` from inside `folder`,
+    /// refusing escaping symlinks, non-regular files and oversized configs.
+    fn read_service(&mut self, folder: &Path) {
+        let Ok(real_folder) = std::fs::canonicalize(folder) else {
+            return;
+        };
         let read = |name: &str| -> Option<Value> {
-            serde_json::from_str(&std::fs::read_to_string(folder.join(name)).ok()?).ok()
+            let real = contained_path(&real_folder, &folder.join(name)).ok()?;
+            serde_json::from_str(&read_text_bounded(&real, MAX_CONFIG_BYTES).ok()?).ok()
         };
         let Some(service) = read("service.json") else {
             return;
         };
-        let settings = service.get("settings").unwrap_or(&Value::Null);
         let encoder = read("streamEncoder.json");
         let video = encoder
             .as_ref()
             .and_then(|e| int(e, "bitrate"))
             .and_then(|b| u32::try_from(b).ok())
             .or(self.stream_video_kbps);
-        self.stream = Some(ObsStream {
-            kind: text(&service, "type").unwrap_or("rtmp_common").to_string(),
-            service: text(settings, "service").map(str::to_string),
-            server: text(settings, "server")
-                .filter(|s| !s.is_empty() && *s != "auto")
-                .map(str::to_string),
-            video_kbps: video,
-            audio_kbps: self.stream_audio_kbps,
-        });
+        self.stream = Some(parse_obs_stream(&service, video, self.stream_audio_kbps));
     }
 
     /// Aitum Multistream's outputs for this profile and Vertical Canvas's
     /// canvases (#84), from OBS's `plugin_config` (three folders above the
     /// profile's: `basic/profiles/<name>`). Keys are never kept.
     fn read_plugins(&mut self, folder: &Path) {
-        let Some(root) = folder
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
+        let Some(lexical_root) = obs_root_of(folder).and_then(|r| std::fs::canonicalize(r).ok())
         else {
             return;
         };
+        let Ok(real_folder) = std::fs::canonicalize(folder) else {
+            return;
+        };
+        let Some(root) = obs_root_of(&real_folder).filter(|r| *r == lexical_root.as_path()) else {
+            return;
+        };
         let read = |path: &str| -> Option<Value> {
-            serde_json::from_str(&std::fs::read_to_string(root.join(path)).ok()?).ok()
+            let real = contained_path(root, &root.join(path)).ok()?;
+            serde_json::from_str(&read_text_bounded(&real, MAX_CONFIG_BYTES).ok()?).ok()
         };
         let kbps = |value: &Value, key: &str| {
             int(value, key)
@@ -478,7 +588,7 @@ fn recording_settings(
             FALLBACK_FOLDER.into()
         }
     };
-    let container = match profile.and_then(|p| p.container.as_deref()) {
+    let mut container = match profile.and_then(|p| p.container.as_deref()) {
         Some(format) if format.contains("mp4") => Container::Mp4,
         Some(format) if format.contains("mov") => Container::Mov,
         Some(format) => {
@@ -497,6 +607,16 @@ fn recording_settings(
         Some(e) if e.contains("prores") => Codec::Prores422,
         _ => Codec::platform_default(),
     };
+    if !codec.containers().contains(&container) {
+        findings.unsupported(
+            "profile recording format",
+            profile
+                .and_then(|p| p.container.as_deref())
+                .unwrap_or("mp4"),
+            "ProRes recordings require .mov; .mov chosen",
+        );
+        container = Container::Mov;
+    }
     let filename = match profile.and_then(|p| p.filename.as_deref()) {
         Some(format) => {
             let converted = format
@@ -509,6 +629,16 @@ fn recording_settings(
                     format!(
                         "{format:?} uses codes Isocast doesn't have; it names files \
                          \"{{date}} {{time}}\" (like OBS's default)"
+                    ),
+                );
+                default_program_filename()
+            } else if unsafe_filename(&converted) {
+                findings.unsupported(
+                    "profile file name format",
+                    "FilenameFormatting",
+                    format!(
+                        "{format:?} must be a single file name without path separators or \
+                         unsupported characters; using \"{{date}} {{time}}\""
                     ),
                 );
                 default_program_filename()
@@ -553,17 +683,160 @@ fn program_size(
     }
 }
 
+/// Whether a converted OBS `FilenameFormatting` cannot safely name a single
+/// file inside `recording.folder` on every supported OS.
+fn unsafe_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed == "."
+        || name.contains("..")
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
+}
+
+/// Remove `userinfo@`, `?query`, and `#fragment` from a URL without keeping
+/// any of the stripped text. Returns `(cleaned, redacted)`.
+fn strip_url_secrets(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    let end = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
+    let mut redacted = end < trimmed.len();
+    let without_query = &trimmed[..end];
+    let Some((scheme, rest)) = without_query.split_once("://") else {
+        if let Some((_, after)) = without_query.rsplit_once('@') {
+            return (after.to_string(), true);
+        }
+        return (without_query.to_string(), redacted);
+    };
+    let (authority, path) = match rest.find(['/', '\\']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, after)) => {
+            redacted = true;
+            after
+        }
+        None => authority,
+    };
+    (format!("{scheme}://{host_port}{path}"), redacted)
+}
+
+/// Only the `scheme://host[:port]` of `raw` (no userinfo, path, query, or
+/// fragment), or `"[redacted]"` when a non-empty string has no `scheme://`.
+fn redact_url_origin(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let (cleaned, _) = strip_url_secrets(raw);
+    let Some((scheme, rest)) = cleaned.split_once("://") else {
+        return "[redacted]".into();
+    };
+    let authority = match rest.find(['/', '\\']) {
+        Some(i) => &rest[..i],
+        None => rest,
+    };
+    format!("{scheme}://{authority}")
+}
+
+fn is_subdomain(host: &str, domain: &str) -> bool {
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        && host
+            .strip_suffix(domain)
+            .and_then(|prefix| prefix.strip_suffix('.'))
+            .is_some_and(|prefix| !prefix.is_empty() && !prefix.ends_with('.'))
+}
+
+fn is_twitch_host(host: &str) -> bool {
+    host == "ingest.global-contribute.live-video.net"
+        || is_subdomain(host, "contribute.live-video.net")
+        || host == "twitch.tv"
+        || is_subdomain(host, "twitch.tv")
+}
+
+fn is_kick_ivs_host(host: &str) -> bool {
+    host != "ingest.global-contribute.live-video.net"
+        && is_subdomain(host, "global-contribute.live-video.net")
+}
+
+fn host_preset(host: &str) -> Option<StreamService> {
+    if is_twitch_host(host) {
+        Some(StreamService::Twitch)
+    } else if is_subdomain(host, "youtube.com") {
+        Some(StreamService::Youtube)
+    } else if is_subdomain(host, "facebook.com") {
+        Some(StreamService::Facebook)
+    } else if is_kick_ivs_host(host) || is_subdomain(host, "kick.com") {
+        Some(StreamService::Kick)
+    } else {
+        None
+    }
+}
+
+fn preset_allows_host(service: StreamService, host: &str) -> bool {
+    match service {
+        StreamService::Twitch => is_twitch_host(host),
+        StreamService::Youtube => is_subdomain(host, "youtube.com"),
+        StreamService::Facebook => is_subdomain(host, "facebook.com"),
+        StreamService::Kick => is_kick_ivs_host(host) || is_subdomain(host, "kick.com"),
+        StreamService::Custom => true,
+    }
+}
+
+fn strip_pasted_key(service: StreamService, server: &str) -> Option<String> {
+    let probe: StreamSettings = serde_json::from_value(serde_json::json!({
+        "service": service,
+        "server": server,
+    }))
+    .ok()?;
+    let key = probe.pasted_key()?;
+    let mut parsed = probe.server().ok()?;
+    // `pasted_key()` is the suffix after `{app}/`, so `len - (key.len() + 1)`
+    // lands on the ASCII `/`.
+    parsed
+        .app
+        .truncate(parsed.app.len().saturating_sub(key.len() + 1));
+    Some(parsed.to_string())
+}
+
+/// Strip userinfo, query/fragment, and any preset `pasted_key()` from a stream
+/// server URL. Non-RTMP or malformed URLs are reduced to `scheme://host[:port]`
+/// (or `"[redacted]"` without a scheme) so paths and tokens cannot leak.
+fn sanitize_server(service: Option<StreamService>, raw: &str) -> (String, bool) {
+    let (cleaned, mut redacted) = strip_url_secrets(raw);
+    let Ok(parsed) = ServerUrl::parse(&cleaned) else {
+        let origin = redact_url_origin(raw);
+        let changed = redacted || origin != raw.trim();
+        return (origin, changed);
+    };
+    let mut out = cleaned;
+    for candidate in [
+        service.filter(|s| *s != StreamService::Custom),
+        host_preset(&parsed.host),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(stripped) = strip_pasted_key(candidate, &out) {
+            out = stripped;
+            redacted = true;
+        }
+    }
+    (out, redacted)
+}
+
 /// The profile's stream service, as a setup's stream (without the key,
 /// which stays in OBS).
 fn stream_settings(profile: &Profile, findings: &mut Findings) -> Option<StreamSettings> {
     let obs = profile.stream.clone()?;
-    let service = match (obs.kind.as_str(), obs.service.as_deref()) {
-        ("rtmp_custom", _) => "custom",
+    let declared = match (obs.kind.as_str(), obs.service.as_deref()) {
+        ("rtmp_custom", _) => StreamService::Custom,
         ("rtmp_common", Some(name)) => match name.to_lowercase() {
-            n if n.starts_with("twitch") => "twitch",
-            n if n.starts_with("youtube") => "youtube",
-            n if n.starts_with("kick") => "kick",
-            n if n.starts_with("facebook") => "facebook",
+            n if n.starts_with("twitch") => StreamService::Twitch,
+            n if n.starts_with("youtube") => StreamService::Youtube,
+            n if n.starts_with("kick") => StreamService::Kick,
+            n if n.starts_with("facebook") => StreamService::Facebook,
             _ => {
                 findings.unsupported(
                     "profile stream",
@@ -574,21 +847,51 @@ fn stream_settings(profile: &Profile, findings: &mut Findings) -> Option<StreamS
             }
         },
         (kind, _) => {
-            let kind = kind.to_string();
             findings.unsupported(
                 "profile stream",
-                &kind,
+                kind,
                 "only RTMP and RTMPS streaming is available",
             );
             return None;
         }
     };
-    let mut settings = serde_json::json!({ "service": service });
-    if let Some(server) = &obs.server {
+    let mut service = declared;
+    let mut server = None;
+    if let Some(raw) = &obs.server {
+        let (clean, redacted) = sanitize_server(Some(declared), raw);
+        if redacted {
+            findings.notes.push(
+                "removed credentials, query parameters or a pasted stream key from the stream \
+                 server address; set the key with `isocast stream key set`"
+                    .into(),
+            );
+        }
+        if declared != StreamService::Custom
+            && !ServerUrl::parse(&clean).is_ok_and(|u| preset_allows_host(declared, &u.host))
+        {
+            service = StreamService::Custom;
+            findings.notes.push(format!(
+                "profile stream server {clean} is not a known {} ingest host; imported as a \
+                 custom server so it does not reuse a saved {} stream key",
+                declared.id(),
+                declared.id()
+            ));
+        }
+        server = Some(clean);
+    }
+    let mut settings = serde_json::json!({ "service": service.id() });
+    if let Some(server) = &server {
         settings["server"] = server.as_str().into();
     }
-    if let Some(kbps) = obs.video_kbps.filter(|k| (100..=100_000).contains(k)) {
-        settings["video_bitrate_kbps"] = kbps.into();
+    if let Some(kbps) = obs.video_kbps.filter(|k| *k > 0) {
+        let clamped = kbps.clamp(200, 50_000);
+        if clamped != kbps {
+            findings.notes.push(format!(
+                "stream video bitrate {kbps} kb/s is outside 200 to 50000 kb/s; clamped to \
+                 {clamped} kb/s"
+            ));
+        }
+        settings["video_bitrate_kbps"] = clamped.into();
     }
     if let Some(kbps) = obs.audio_kbps.filter(|k| AUDIO_BITRATES.contains(k)) {
         settings["audio_bitrate_kbps"] = kbps.into();
@@ -597,32 +900,40 @@ fn stream_settings(profile: &Profile, findings: &mut Findings) -> Option<StreamS
     findings.notes.push(format!(
         "the profile streams to {}; its stream key stays in OBS: set it with `isocast stream key \
          set` (MCP: set_stream_key)",
-        obs.server.as_deref().unwrap_or(service)
+        stream.server.as_deref().unwrap_or_else(|| service.id())
     ));
     Some(stream)
 }
 
-/// A plugin output's service and server: a preset when its server is one
-/// of the services' (Twitch, YouTube, Kick, Facebook), else custom. None
-/// for what isn't RTMP or RTMPS (WHIP, SRT).
-fn plugin_service(server: &str) -> Option<(StreamService, Option<String>)> {
-    let lower = server.to_ascii_lowercase();
-    if !(lower.starts_with("rtmp://") || lower.starts_with("rtmps://")) {
-        return None;
+/// A plugin output's service, server (omitted only when it matches the
+/// preset's default), and whether credentials/query/a pasted key were removed.
+/// None for what isn't a valid RTMP or RTMPS URL (WHIP, SRT).
+fn plugin_service(server: &str) -> Option<(StreamService, Option<String>, bool)> {
+    let (stripped, _) = strip_url_secrets(server);
+    ServerUrl::parse(&stripped).ok()?;
+    let (clean, redacted) = sanitize_server(None, server);
+    let mut parsed = ServerUrl::parse(&clean).ok()?;
+    let service = if is_twitch_host(&parsed.host) {
+        StreamService::Twitch
+    } else if is_subdomain(&parsed.host, "youtube.com") {
+        StreamService::Youtube
+    } else if is_subdomain(&parsed.host, "facebook.com") && parsed.secure {
+        StreamService::Facebook
+    } else if is_subdomain(&parsed.host, "kick.com") && parsed.secure {
+        StreamService::Kick
+    } else {
+        StreamService::Custom
+    };
+    if service == StreamService::Custom && is_kick_ivs_host(&parsed.host) && parsed.app.is_empty() {
+        // Kick and Amazon IVS stream URLs are often copied without `/app`.
+        parsed.app = "app".into();
     }
-    Some(
-        if lower.contains("twitch.tv") || lower.contains("live-video.net") {
-            (StreamService::Twitch, None)
-        } else if lower.contains("youtube.com") {
-            (StreamService::Youtube, None)
-        } else if lower.contains("facebook.com") {
-            (StreamService::Facebook, None)
-        } else if lower.contains("kick") {
-            (StreamService::Kick, Some(server.to_string()))
-        } else {
-            (StreamService::Custom, Some(server.to_string()))
-        },
-    )
+    let is_default = service
+        .default_server()
+        .and_then(|d| ServerUrl::parse(d).ok())
+        .as_ref()
+        == Some(&parsed);
+    Some((service, (!is_default).then(|| parsed.to_string()), redacted))
 }
 
 /// Plugin outputs as destinations of `stream` (made, with the first as
@@ -639,7 +950,7 @@ fn plugin_destinations(
     use crate::stream::{MAX_DESTINATIONS, StreamDestination};
     let mut imported = 0;
     for output in outputs {
-        let Some((service, server)) = plugin_service(&output.server) else {
+        let Some((service, server, redacted)) = plugin_service(&output.server) else {
             findings.unsupported(
                 format!("{what} output {:?}", output.name),
                 "stream_server",
@@ -647,6 +958,13 @@ fn plugin_destinations(
             );
             continue;
         };
+        if redacted {
+            findings.notes.push(format!(
+                "{what} output {:?}: removed credentials, query parameters or a pasted stream key \
+                 from its server address; set the key with `isocast stream key set`",
+                output.name
+            ));
+        }
         let size = output.size.filter(|(w, h)| {
             (16..=4096).contains(w)
                 && (16..=4096).contains(h)
@@ -754,6 +1072,17 @@ fn plugin_canvases(
             );
             continue;
         }
+        if canvases.len() + usize::from(vertical.is_some()) >= crate::MAX_EXTRA_CANVASES {
+            findings.unsupported(
+                format!("Vertical Canvas {}", i + 1),
+                "canvases",
+                format!(
+                    "at most {} canvases besides the main one (the vertical one included)",
+                    crate::MAX_EXTRA_CANVASES
+                ),
+            );
+            continue;
+        }
         let mut canvas = if i == 0 {
             crate::VerticalCanvas::default()
         } else {
@@ -823,6 +1152,9 @@ pub struct ImportedProfile {
     pub notes: Vec<String>,
     /// The basic.ini read.
     pub path: PathBuf,
+    /// Whether `profile.stream` came from `service.json` rather than a
+    /// promoted plugin output such as Aitum Multistream.
+    pub stream_from_service_json: bool,
 }
 
 /// Read an OBS profile (`profile`: its name, folder or basic.ini path)
@@ -833,21 +1165,23 @@ pub fn import_profile(profile: &str, home: Option<&str>) -> Result<ImportedProfi
     let home_path = home.map(PathBuf::from);
     let obs = home_path.as_deref().map(obs_folder);
     let (path, read) = read_profile(profile, home_path.as_deref(), obs.as_deref())?;
-    let (profile, findings) = profile_from(&read, &path, home);
+    let (profile, findings, stream_from_service_json) = profile_from(&read, &path, home);
     Ok(ImportedProfile {
         profile,
         unsupported: findings.unsupported,
         notes: findings.notes,
         path,
+        stream_from_service_json,
     })
 }
 
-/// An Isocast profile from a parsed OBS profile read from `path`.
+/// An Isocast profile from a parsed OBS profile read from `path`, plus whether
+/// `profile.stream` came from `service.json`.
 fn profile_from(
     obs: &Profile,
     path: &Path,
     home: Option<&str>,
-) -> (crate::library::Profile, Findings) {
+) -> (crate::library::Profile, Findings, bool) {
     use crate::library::{ProfileCanvas, ProfileIso, ProfileProgram, ProfileRecording};
     let mut findings = Findings::default();
     let fps = frame_rate(None, Some(obs), &mut findings.notes);
@@ -857,6 +1191,7 @@ fn profile_from(
         None => (None, None),
     };
     let mut stream = stream_settings(obs, &mut findings);
+    let stream_from_service_json = stream.is_some();
     let mut audio = AudioSetup::default();
     profile_extras(obs, &mut stream, &mut audio, &mut findings);
     plugin_destinations(
@@ -945,7 +1280,7 @@ fn profile_from(
         vertical: profile_vertical,
         canvases: profile_canvases,
     };
-    (profile, findings)
+    (profile, findings, stream_from_service_json)
 }
 
 /// OBS's common frame rates, as its profiles write them.
@@ -1109,9 +1444,15 @@ pub fn discover(obs: &Path) -> Discovery {
     if !found.found {
         return found;
     }
+    let Ok(real_obs) = std::fs::canonicalize(obs) else {
+        return found;
+    };
     let global = ["user.ini", "global.ini"]
         .iter()
-        .filter_map(|file| std::fs::read_to_string(obs.join(file)).ok())
+        .filter_map(|file| {
+            let real = contained_path(&real_obs, &obs.join(file)).ok()?;
+            read_text_bounded(&real, MAX_CONFIG_BYTES).ok()
+        })
         .collect::<Vec<_>>();
     let setting = |key: &str| {
         global.iter().find_map(|text| {
@@ -1123,17 +1464,41 @@ pub fn discover(obs: &Path) -> Discovery {
     let current_collection = setting("SceneCollectionFile=");
     let current_profile = setting("ProfileDir=");
 
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(obs.join("basic/profiles"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
+    let profiles_dir = obs.join("basic/profiles");
+    let mut entries: Vec<PathBuf> = if contained_path(&real_obs, &profiles_dir).is_ok() {
+        std::fs::read_dir(&profiles_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_type()
+                    .is_ok_and(|kind| kind.is_dir() || kind.is_symlink())
+            })
+            .map(|entry| entry.path())
+            .collect()
+    } else {
+        Vec::new()
+    };
     entries.sort();
+    let mut loaded_profiles: Vec<(PathBuf, Profile)> = Vec::new();
     for folder in entries {
         let path = folder.join("basic.ini");
-        let text = match std::fs::read_to_string(&path) {
+        match contained_path(&real_obs, &folder) {
+            Ok(real_folder) if !real_folder.is_dir() => continue,
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                found.errors.push(FoundError {
+                    file: path.display().to_string(),
+                    message: format!("couldn't read the profile: {err}"),
+                });
+                continue;
+            }
+            Err(_) => continue,
+        }
+        let text = match contained_path(&real_obs, &path)
+            .and_then(|real| read_text_bounded(&real, MAX_CONFIG_BYTES))
+        {
             Ok(text) => text,
             Err(err) => {
                 found.errors.push(FoundError {
@@ -1144,19 +1509,26 @@ pub fn discover(obs: &Path) -> Discovery {
             }
         };
         let mut profile = Profile::parse(&text);
-        profile.read_stream(&folder);
+        profile.read_service(&folder);
         let dir = dir_name(&path).to_string();
         let name = if profile.name.is_empty() {
             dir.clone()
         } else {
             profile.name.clone()
         };
-        let stream = profile.stream.as_ref().map(|s| FoundStream {
-            service: stream_settings(&profile, &mut Findings::default()).map(|s| s.service),
-            obs_service: s.service.clone().unwrap_or_else(|| s.kind.clone()),
-            server: s.server.clone(),
-            video_kbps: s.video_kbps,
-            key_in_file: plain_stream_key(&path).is_some(),
+        let stream = profile.stream.as_ref().map(|s| {
+            let mapped = stream_settings(&profile, &mut Findings::default());
+            let server = mapped
+                .as_ref()
+                .and_then(|m| m.server.clone())
+                .or_else(|| s.server.as_deref().map(|raw| sanitize_server(None, raw).0));
+            FoundStream {
+                service: mapped.map(|m| m.service),
+                obs_service: s.service.clone().unwrap_or_else(|| s.kind.clone()),
+                server,
+                video_kbps: s.video_kbps,
+                key_in_file: plain_stream_key(&path).is_some(),
+            }
         });
         found.profiles.push(FoundProfile {
             summary: profile_summary(&profile, stream.as_ref()),
@@ -1174,21 +1546,28 @@ pub fn discover(obs: &Path) -> Discovery {
             recording_folder: profile.folder.clone(),
             stream,
         });
+        loaded_profiles.push((path, profile));
     }
     found
         .profiles
         .sort_by(|a, b| b.current.cmp(&a.current).then(a.name.cmp(&b.name)));
 
-    let mut files: Vec<PathBuf> = std::fs::read_dir(obs.join("basic/scenes"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
-        .collect();
+    let scenes_dir = obs.join("basic/scenes");
+    let mut files: Vec<PathBuf> = if contained_path(&real_obs, &scenes_dir).is_ok() {
+        std::fs::read_dir(&scenes_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect()
+    } else {
+        Vec::new()
+    };
     files.sort();
     for file in files {
-        let read = std::fs::read_to_string(&file)
+        let read = contained_path(&real_obs, &file)
+            .and_then(|real| read_text_bounded(&real, MAX_COLLECTION_BYTES))
             .map_err(|err| format!("couldn't read the scene collection: {err}"))
             .and_then(|text| {
                 serde_json::from_str::<Value>(&text)
@@ -1224,8 +1603,13 @@ pub fn discover(obs: &Path) -> Discovery {
             .iter()
             .filter(|s| !matches!(kind(s).as_str(), "scene" | "group"))
             .count();
-        let profile =
-            find_profile(obs, &name, resolution(&json)).map(|(path, _)| path.display().to_string());
+        let profile = pick_profile(
+            &loaded_profiles,
+            current_profile.as_deref(),
+            &name,
+            resolution(&json),
+        )
+        .map(|(path, _)| path.display().to_string());
         found.collections.push(FoundCollection {
             current: current_collection.as_deref() == Some(stem.as_str()),
             name,
@@ -1245,9 +1629,18 @@ pub fn discover(obs: &Path) -> Discovery {
 /// (`profile`: its basic.ini), if it does. Never log or show it.
 pub fn plain_stream_key(profile: &Path) -> Option<String> {
     let folder = profile.parent()?;
-    let file = std::fs::read_to_string(folder.join("service.json")).ok()?;
+    let file = read_text_within(folder, &folder.join("service.json"), MAX_CONFIG_BYTES).ok()?;
     let json: Value = serde_json::from_str(&file).ok()?;
-    let key = text(json.get("settings")?, "key")?.trim();
+    let settings = json.get("settings")?;
+    // Return service.json's key only when service.json itself produces an
+    // importable stream, so callers cannot bind it to a promoted plugin output
+    // (such as Aitum Multistream).
+    let probe = Profile {
+        stream: Some(parse_obs_stream(&json, None, None)),
+        ..Profile::default()
+    };
+    stream_settings(&probe, &mut Findings::default())?;
+    let key = text(settings, "key")?.trim();
     (!key.is_empty()).then(|| key.to_string())
 }
 
@@ -1348,7 +1741,7 @@ fn read_collection_file(
     let home = options.home.map(PathBuf::from);
     let obs = home.as_deref().map(obs_folder);
     let path = collection_path(collection, home.as_deref(), obs.as_deref())?;
-    let text = std::fs::read_to_string(&path)
+    let text = read_text_bounded(&path, MAX_COLLECTION_BYTES)
         .map_err(|err| format!("could not read {}: {err}", path.display()))?;
     let json: Value = serde_json::from_str(&text)
         .map_err(|err| format!("{} is not JSON: {err}", path.display()))?;
@@ -1388,40 +1781,54 @@ fn collection_path(
     if path.is_absolute() && path.is_file() {
         return Ok(path);
     }
-    let named = obs.map(|obs| obs.join("basic/scenes").join(format!("{collection}.json")));
-    match named {
-        Some(named) if !collection.contains('/') && named.is_file() => Ok(named),
-        _ => {
-            let available = obs
-                .map(|obs| names_in(&obs.join("basic/scenes"), "json"))
-                .unwrap_or_default();
-            let problem = if path.is_dir() {
-                format!(
-                    "{collection:?} is a folder; give a scene collection's .json file or a \
-                     collection's name"
-                )
-            } else if path.exists() {
-                format!("{collection:?} is not a scene collection file")
-            } else if path.is_relative() && collection.contains('/') {
-                format!(
-                    "there is no file at {collection:?} in isocastd's folder; give the \
-                     collection file's absolute path"
-                )
-            } else if collection.contains('/') {
-                format!("there is no file at {collection:?}")
-            } else {
-                format!("{collection:?} is neither a file nor the name of an OBS scene collection")
-            };
-            Err(format!(
-                "{problem}{}",
-                if available.is_empty() {
-                    String::new()
-                } else {
-                    format!("; OBS has: {}", available.join(", "))
-                }
-            ))
+    let real_obs = obs.and_then(|obs| std::fs::canonicalize(obs).ok());
+    if is_bare_name(collection)
+        && let (Some(obs), Some(real_obs)) = (obs, real_obs.as_deref())
+    {
+        let named = obs.join("basic/scenes").join(format!("{collection}.json"));
+        if let Ok(real_named) = contained_path(real_obs, &named)
+            && real_named.is_file()
+        {
+            return Ok(named);
         }
     }
+    let available = match (obs, real_obs.as_deref()) {
+        (Some(obs), Some(real_obs)) => {
+            let scenes = obs.join("basic/scenes");
+            if contained_path(real_obs, &scenes).is_ok() {
+                names_in(&scenes, "json")
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+    let has_sep = collection.contains(['/', '\\']);
+    let problem = if path.is_absolute() && path.is_dir() {
+        format!(
+            "{collection:?} is a folder; give a scene collection's .json file or a \
+             collection's name"
+        )
+    } else if path.is_absolute() && path.exists() {
+        format!("{collection:?} is not a scene collection file")
+    } else if path.is_relative() && has_sep {
+        format!(
+            "there is no file at {collection:?} in isocastd's folder; give the \
+             collection file's absolute path"
+        )
+    } else if has_sep {
+        format!("there is no file at {collection:?}")
+    } else {
+        format!("{collection:?} is neither a file nor the name of an OBS scene collection")
+    };
+    Err(format!(
+        "{problem}{}",
+        if available.is_empty() {
+            String::new()
+        } else {
+            format!("; OBS has: {}", available.join(", "))
+        }
+    ))
 }
 
 /// The stems of the files with `extension` in `folder`, sorted.
@@ -1452,30 +1859,29 @@ fn read_profile(
 ) -> Result<(PathBuf, Profile), String> {
     let path = expand(profile, home);
     // As for collections: only an absolute path is a file.
-    let path = if path.is_absolute() && path.is_file() {
-        path
+    let (path, text) = if path.is_absolute() && path.is_file() {
+        let text = read_text_bounded(&path, MAX_CONFIG_BYTES)
+            .map_err(|err| format!("could not read {}: {err}", path.display()))?;
+        (path, text)
     } else if path.is_absolute() && path.join("basic.ini").is_file() {
-        path.join("basic.ini")
+        let ini = path.join("basic.ini");
+        let text = read_text_within(&path, &ini, MAX_CONFIG_BYTES)
+            .map_err(|err| format!("could not read {}: {err}", ini.display()))?;
+        (ini, text)
     } else {
-        let all = obs.map(profiles).unwrap_or_default();
-        return all
-            .into_iter()
-            .find(|(path, p)| p.name == profile || dir_name(path) == profile)
-            .ok_or_else(|| {
-                let names: Vec<String> = obs
-                    .map(profiles)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(_, p)| p.name)
-                    .collect();
-                format!(
-                    "no OBS profile {profile:?}; give a basic.ini path or one of: {}",
-                    names.join(", ")
-                )
-            });
+        let mut all = obs.map(profiles).unwrap_or_default();
+        if let Some(i) = all
+            .iter()
+            .position(|(path, p)| p.name == profile || dir_name(path) == profile)
+        {
+            return Ok(all.swap_remove(i));
+        }
+        let names: Vec<String> = all.into_iter().map(|(_, p)| p.name).collect();
+        return Err(format!(
+            "no OBS profile {profile:?}; give a basic.ini path or one of: {}",
+            names.join(", ")
+        ));
     };
-    let text = std::fs::read_to_string(&path)
-        .map_err(|err| format!("could not read {}: {err}", path.display()))?;
     let mut profile = Profile::parse(&text);
     if let Some(folder) = path.parent() {
         profile.read_stream(folder);
@@ -1493,15 +1899,27 @@ fn dir_name(path: &Path) -> &str {
 
 /// Every profile in OBS's folder, with its `basic.ini` path.
 fn profiles(obs: &Path) -> Vec<(PathBuf, Profile)> {
-    let mut found: Vec<(PathBuf, Profile)> = std::fs::read_dir(obs.join("basic/profiles"))
+    let Ok(real_obs) = std::fs::canonicalize(obs) else {
+        return Vec::new();
+    };
+    let profiles_dir = obs.join("basic/profiles");
+    if contained_path(&real_obs, &profiles_dir).is_err() {
+        return Vec::new();
+    }
+    let mut found: Vec<(PathBuf, Profile)> = std::fs::read_dir(&profiles_dir)
         .into_iter()
         .flatten()
         .flatten()
-        .map(|entry| entry.path().join("basic.ini"))
-        .filter_map(|path| {
-            let text = std::fs::read_to_string(&path).ok()?;
+        .filter_map(|entry| {
+            let folder = entry.path();
+            if !contained_path(&real_obs, &folder).ok()?.is_dir() {
+                return None;
+            }
+            let path = folder.join("basic.ini");
+            let real_path = contained_path(&real_obs, &path).ok()?;
+            let text = read_text_bounded(&real_path, MAX_CONFIG_BYTES).ok()?;
             let mut profile = Profile::parse(&text);
-            profile.read_stream(path.parent()?);
+            profile.read_stream(&folder);
             Some((path, profile))
         })
         .collect();
@@ -1518,26 +1936,30 @@ fn find_profile(
 ) -> Option<(PathBuf, Profile)> {
     let all = profiles(obs);
     let current = ["user.ini", "global.ini"].iter().find_map(|file| {
-        let text = std::fs::read_to_string(obs.join(file)).ok()?;
+        let text = read_text_within(obs, &obs.join(file), MAX_CONFIG_BYTES).ok()?;
         text.lines()
             .find_map(|line| line.trim().strip_prefix("ProfileDir="))
-            .map(str::to_string)
+            .map(|value| value.trim().to_string())
     });
+    pick_profile(&all, current.as_deref(), collection, resolution).cloned()
+}
+
+fn pick_profile<'a>(
+    all: &'a [(PathBuf, Profile)],
+    current: Option<&str>,
+    collection: &str,
+    resolution: Option<(u32, u32)>,
+) -> Option<&'a (PathBuf, Profile)> {
     let fits = |p: &Profile| resolution.is_none() || p.canvas == resolution;
-    let pick = |test: &dyn Fn(&Path, &Profile) -> bool| {
-        all.iter()
-            .find(|(path, p)| test(path, p) && fits(p))
-            .cloned()
-    };
     // A profile named like the collection is meant for it, whatever its
     // canvas (Rebase.json is 720×1280, its profile's canvas 1768×3840).
-    let named = all
-        .iter()
+    all.iter()
         .find(|(path, p)| p.name == collection || dir_name(path) == collection)
-        .cloned();
-    named
-        .or_else(|| pick(&|path, _| Some(dir_name(path)) == current.as_deref()))
-        .or_else(|| pick(&|_, _| true))
+        .or_else(|| {
+            all.iter()
+                .find(|(path, p)| Some(dir_name(path)) == current && fits(p))
+        })
+        .or_else(|| all.iter().find(|(_, p)| fits(p)))
 }
 
 /// The canvas size the collection was saved with (OBS 31 and later write
@@ -1709,8 +2131,10 @@ struct Importer<'a, 'v> {
     by_name: HashMap<&'v str, usize>,
     targets: Vec<Target>,
     sizes: HashMap<usize, Option<(f64, f64)>>,
+    source_ids: IdSet,
     sources: Vec<Source>,
     scenes: Vec<Scene>,
+    items_truncated: bool,
     iso: Vec<String>,
     /// Source Record's "different audio" source, by recorded source.
     iso_audio: BTreeMap<String, Vec<String>>,
@@ -1809,8 +2233,10 @@ impl<'a, 'v> Importer<'a, 'v> {
             by_uuid,
             by_name,
             sizes: HashMap::new(),
+            source_ids: IdSet::with_reserved(crate::RESERVED_SOURCE_IDS),
             sources: Vec::new(),
             scenes: Vec::new(),
+            items_truncated: false,
             iso: Vec::new(),
             iso_audio: BTreeMap::new(),
             iso_encoder: None,
@@ -1848,26 +2274,30 @@ impl<'a, 'v> Importer<'a, 'v> {
 
     /// Give every scene an id, in OBS's scene order.
     fn name_scenes(&mut self) {
-        let order: Vec<&str> = self
+        let mut order: HashMap<&str, usize> = HashMap::new();
+        for (pos, name) in self
             .collection
             .get("scene_order")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(|s| text(s, "name"))
-            .collect();
+            .enumerate()
+        {
+            order.entry(name).or_insert(pos);
+        }
         let mut scenes: Vec<usize> = (0..self.objects.len())
             .filter(|&i| self.objects[i].base_kind() == "scene")
             .collect();
         scenes.sort_by_key(|&i| {
             order
-                .iter()
-                .position(|name| *name == self.objects[i].name)
+                .get(self.objects[i].name)
+                .copied()
                 .unwrap_or(usize::MAX)
         });
-        let mut ids = HashSet::new();
+        let mut ids = IdSet::default();
         for i in scenes {
-            let id = unique_id(self.objects[i].name, "scene", &mut ids);
+            let id = ids.unique(self.objects[i].name, "scene");
             self.targets[i] = Target::Scene(id.clone());
             self.scenes.push(Scene {
                 id,
@@ -1893,11 +2323,13 @@ impl<'a, 'v> Importer<'a, 'v> {
                 return;
             }
         };
-        let mut taken: HashSet<String> = self.sources.iter().map(|s| s.id.clone()).collect();
-        taken.extend(crate::RESERVED_SOURCE_IDS.iter().map(|id| id.to_string()));
-        let id = unique_id(obs.name, "source", &mut taken);
+        let id = self.source_ids.unique(obs.name, "source");
         let audio = if kind.has_audio() {
-            self.audio_settings(obs, !self.global_audio.contains(&i))
+            self.audio_settings(
+                obs,
+                !self.global_audio.contains(&i),
+                matches!(kind, SourceKind::SystemAudio(_)),
+            )
         } else {
             AudioSettings::default()
         };
@@ -1940,7 +2372,12 @@ impl<'a, 'v> Importer<'a, 'v> {
     }
 
     /// Volume, mute and sync offset, and what can't come over yet.
-    fn audio_settings(&mut self, obs: Obs<'v>, follow_scene: bool) -> AudioSettings {
+    fn audio_settings(
+        &mut self,
+        obs: Obs<'v>,
+        follow_scene: bool,
+        system_audio: bool,
+    ) -> AudioSettings {
         let volume = number(obs.json, "volume").unwrap_or(1.0);
         let mut gain_db = if volume > 0.0 {
             20.0 * volume.log10()
@@ -1972,16 +2409,14 @@ impl<'a, 'v> Importer<'a, 'v> {
             _ => Monitoring::Off,
         };
         // Hearing system audio through the speakers would feed back.
-        let monitor = match (monitor, obs.base_kind()) {
-            (Monitoring::Off, _) => Monitoring::Off,
-            (_, "coreaudio_output_capture" | "sck_audio_capture") => {
-                self.notes.push(format!(
-                    "{}: monitoring desktop audio would feed back; left off",
-                    obs.label()
-                ));
-                Monitoring::Off
-            }
-            (monitor, _) => monitor,
+        let monitor = if monitor != Monitoring::Off && system_audio {
+            self.notes.push(format!(
+                "{}: monitoring desktop audio would feed back; left off",
+                obs.label()
+            ));
+            Monitoring::Off
+        } else {
+            monitor
         };
         AudioSettings {
             follow_scene,
@@ -2156,12 +2591,22 @@ impl<'a, 'v> Importer<'a, 'v> {
                 },
                 _ => SourceKind::SystemAudio(SystemAudioSource::default()),
             },
-            "color_source" => SourceKind::Color(ColorSource {
-                color: obs_color(int(s, "color").unwrap_or(0xFFFF_FFFF), true),
-                width: int(s, "width").filter(|w| *w > 0).map(|w| w as u32),
-                height: int(s, "height").filter(|h| *h > 0).map(|h| h as u32),
-                placeholder_for: None,
-            }),
+            "color_source" => {
+                let side = |key: &str| int(s, key).filter(|n| *n > 0).map(|n| n.min(8192) as u32);
+                let (width, height) = match (side("width"), side("height")) {
+                    (None, None) => (None, None),
+                    (w, h) => (
+                        Some(w.unwrap_or_else(|| self.from.0.clamp(1, 8192))),
+                        Some(h.unwrap_or_else(|| self.from.1.clamp(1, 8192))),
+                    ),
+                };
+                SourceKind::Color(ColorSource {
+                    color: obs_color(int(s, "color").unwrap_or(0xFFFF_FFFF), true),
+                    width,
+                    height,
+                    placeholder_for: None,
+                })
+            }
             "image_source" => match text(s, "file").filter(|f| !f.is_empty()) {
                 Some(file) => SourceKind::Image(ImageSource {
                     path: self.path(file),
@@ -2175,10 +2620,14 @@ impl<'a, 'v> Importer<'a, 'v> {
             "text_gdiplus" => self.text_gdiplus(&label, s),
             "ffmpeg_source" => {
                 if flag(s, "is_local_file") == Some(false) {
-                    return Err(format!(
-                        "it plays a network stream ({}), which Isocast can't open yet",
-                        text(s, "input").unwrap_or_default()
-                    ));
+                    let origin = redact_url_origin(text(s, "input").unwrap_or_default());
+                    return Err(if origin.is_empty() {
+                        "it plays a network stream, which Isocast can't open yet".into()
+                    } else {
+                        format!(
+                            "it plays a network stream ({origin}), which Isocast can't open yet"
+                        )
+                    });
                 }
                 let Some(file) = text(s, "local_file").filter(|f| !f.is_empty()) else {
                     return Err("no media file chosen".into());
@@ -2596,6 +3045,9 @@ impl<'a, 'v> Importer<'a, 'v> {
         let Some(entries) = obs.json.get("filters").and_then(Value::as_array) else {
             return;
         };
+        if entries.is_empty() {
+            return;
+        }
         let (id, video, label) = match self.targets[i].clone() {
             Target::Source { id, video, .. } => (id, video, obs.label()),
             Target::Scene(id) => (id, true, format!("scene {:?}", obs.name)),
@@ -2615,8 +3067,8 @@ impl<'a, 'v> Importer<'a, 'v> {
         let scene = matches!(self.targets[i], Target::Scene(_));
         let mut filters = Vec::new();
         let mut audio_filters = Vec::new();
-        let mut keys = HashSet::new();
-        let mut audio_keys = HashSet::new();
+        let mut keys = IdSet::default();
+        let mut audio_keys = IdSet::default();
         for json in entries {
             let filter = Obs::new(json);
             self.counts.obs_filters += 1;
@@ -2643,9 +3095,10 @@ impl<'a, 'v> Importer<'a, 'v> {
                     );
                     continue;
                 }
-                match self.audio_filter_kind(&where_, filter) {
+                match self.audio_filter_kind(&where_, &id, filter) {
                     Ok(kind) => {
-                        let key = unique_id(filter.name, kind.label(), &mut audio_keys);
+                        let fallback = slug(kind.label(), "filter");
+                        let key = audio_keys.unique(filter.name, &fallback);
                         audio_filters.push(AudioFilter {
                             id: (key != kind.label()).then_some(key),
                             enabled,
@@ -2672,7 +3125,8 @@ impl<'a, 'v> Importer<'a, 'v> {
                         self.unsupported(where_, filter.kind, reason);
                         continue;
                     }
-                    let key = unique_id(filter.name, kind.label(), &mut keys);
+                    let fallback = slug(kind.label(), "filter");
+                    let key = keys.unique(filter.name, &fallback);
                     filters.push(Filter {
                         id: (key != kind.label()).then_some(key),
                         enabled,
@@ -2706,6 +3160,7 @@ impl<'a, 'v> Importer<'a, 'v> {
     fn audio_filter_kind(
         &mut self,
         where_: &str,
+        owner_id: &str,
         filter: Obs<'v>,
     ) -> Result<AudioFilterKind, String> {
         let s = filter.settings;
@@ -2755,12 +3210,22 @@ impl<'a, 'v> Importer<'a, 'v> {
                     && let Some(name) =
                         text(s, "sidechain_source").filter(|n| !n.is_empty() && *n != "none")
                 {
-                    match self.by_name.get(name).map(|&i| self.targets[i].clone()) {
-                        Some(Target::Source { id, .. }) => {
+                    let sidechain = self
+                        .by_name
+                        .get(name)
+                        .and_then(|&i| match &self.targets[i] {
+                            Target::Source {
+                                id, audio: true, ..
+                            } if id != owner_id => Some(id.clone()),
+                            _ => None,
+                        });
+                    match sidechain {
+                        Some(id) => {
                             spec.insert("sidechain_source".into(), Value::from(id));
                         }
-                        _ => self.notes.push(format!(
-                            "{where_}: its sidechain {name:?} isn't an imported source; left out"
+                        None => self.notes.push(format!(
+                            "{where_}: its sidechain {name:?} isn't another imported audio \
+                             source; left out"
                         )),
                     }
                 }
@@ -3395,8 +3860,9 @@ impl<'a, 'v> Importer<'a, 'v> {
             }
             let private = obs.json.get("private_settings").unwrap_or(&Value::Null);
             let transition = self.scene_transition(&label, private, transitions);
-            let mut keys = HashSet::new();
-            let items = self.items(obs.name, obs.settings, canvas, &mut keys, 0);
+            let mut keys = IdSet::default();
+            let mut active = Vec::new();
+            let items = self.items(obs.name, obs.settings, canvas, &mut keys, &mut active);
             if let Some(scene) = self.scenes.iter_mut().find(|s| s.id == id) {
                 scene.items = items;
                 scene.transition = transition;
@@ -3410,8 +3876,8 @@ impl<'a, 'v> Importer<'a, 'v> {
         scene: &str,
         settings: &'v Value,
         space: Space,
-        keys: &mut HashSet<String>,
-        depth: u32,
+        keys: &mut IdSet,
+        active: &mut Vec<usize>,
     ) -> Vec<SceneItem> {
         let mut out = Vec::new();
         let items = settings.get("items").and_then(Value::as_array);
@@ -3419,6 +3885,22 @@ impl<'a, 'v> Importer<'a, 'v> {
             // Copies of a group's items kept for old versions of OBS.
             if flag(item, "group_item_backup") == Some(true) {
                 continue;
+            }
+            if self.counts.items >= MAX_IMPORTED_ITEMS
+                || self.counts.obs_items >= MAX_IMPORTED_ITEMS * 4
+            {
+                if !self.items_truncated {
+                    self.items_truncated = true;
+                    self.unsupported(
+                        format!("scene {scene:?}"),
+                        "scene_item",
+                        format!(
+                            "stopped importing items at the {MAX_IMPORTED_ITEMS}-item limit; \
+                             remaining items were left out"
+                        ),
+                    );
+                }
+                break;
             }
             self.counts.obs_items += 1;
             let name = text(item, "name").unwrap_or_default();
@@ -3437,7 +3919,7 @@ impl<'a, 'v> Importer<'a, 'v> {
                     video: false,
                     audio: true,
                 } => {
-                    let key = unique_id(&id, "source", keys);
+                    let key = keys.unique(&id, "source");
                     out.push(SceneItem {
                         id: (key != id).then_some(key),
                         source: Some(id),
@@ -3490,6 +3972,14 @@ impl<'a, 'v> Importer<'a, 'v> {
                     (None, Some(id), Some(size))
                 }
                 Target::Group => {
+                    if active.contains(&index) {
+                        self.unsupported(
+                            label,
+                            "group",
+                            "group contains itself; the cyclic item was left out",
+                        );
+                        continue;
+                    }
                     let s = self.objects[index].settings;
                     let size = (
                         number(s, "cx").unwrap_or(f64::from(self.from.0)).max(1.0),
@@ -3502,29 +3992,51 @@ impl<'a, 'v> Importer<'a, 'v> {
             self.item_extras(&label, item);
             let natural = source
                 .clone()
-                .or(nested.clone())
+                .or_else(|| nested.clone())
                 .unwrap_or_else(|| slug(name, "group"));
-            let mut key = natural.clone();
-            let mut n = 2;
-            while keys.contains(&key) {
-                key = format!("{natural}-{n}");
-                n += 1;
-            }
-            keys.insert(key.clone());
+            let key = keys.claim(natural.clone());
             let group = matches!(self.targets[index], Target::Group);
-            let children = if let (true, Some(size)) = (group && depth < MAX_NESTING, size) {
-                let inner = Space {
-                    kx: placed.size.0 / size.0,
-                    ky: placed.size.1 / size.1,
-                    ox: 0.0,
-                    oy: 0.0,
-                };
+            // Count before recursing so `counts.items` never exceeds `MAX_IMPORTED_ITEMS`.
+            self.counts.items += 1;
+            let children = if group {
                 let settings = self.objects[index].settings;
-                self.items(scene, settings, inner, keys, depth + 1)
+                if active.len() >= MAX_NESTING as usize {
+                    let has_children =
+                        settings
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .is_some_and(|list| {
+                                list.iter()
+                                    .any(|child| flag(child, "group_item_backup") != Some(true))
+                            });
+                    if has_children {
+                        self.unsupported(
+                            label.clone(),
+                            "group",
+                            format!(
+                                "groups are nested deeper than {MAX_NESTING} levels; deeper items \
+                                 were left out"
+                            ),
+                        );
+                    }
+                    Vec::new()
+                } else if let Some(size) = size {
+                    let inner = Space {
+                        kx: placed.size.0 / size.0,
+                        ky: placed.size.1 / size.1,
+                        ox: 0.0,
+                        oy: 0.0,
+                    };
+                    active.push(index);
+                    let children = self.items(scene, settings, inner, keys, active);
+                    active.pop();
+                    children
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             };
-            self.counts.items += 1;
             out.push(SceneItem {
                 id: (group || key != natural).then_some(key),
                 source,
@@ -4270,18 +4782,42 @@ fn audio_filter(kind: &str) -> Option<&'static str> {
     })
 }
 
-/// A stable id from an OBS name: lowercase letters, digits and dashes,
-/// made unique among `taken` with a number.
-fn unique_id(name: &str, fallback: &str, taken: &mut HashSet<String>) -> String {
-    let base = slug(name, fallback);
-    let mut id = base.clone();
-    let mut n = 2;
-    while taken.contains(&id) {
-        id = format!("{base}-{n}");
-        n += 1;
+/// Taken ids with a per-base next suffix so repeated names stay O(1)
+/// amortized instead of reprobing from 2 on every collision.
+#[derive(Default)]
+struct IdSet {
+    taken: HashSet<String>,
+    next: HashMap<String, usize>,
+}
+
+impl IdSet {
+    fn with_reserved(reserved: impl IntoIterator<Item = &'static str>) -> Self {
+        Self {
+            taken: reserved.into_iter().map(str::to_string).collect(),
+            next: HashMap::new(),
+        }
     }
-    taken.insert(id.clone());
-    id
+
+    /// Claim `base` if free, otherwise the first free `{base}-{n}` from 2.
+    fn claim(&mut self, base: String) -> String {
+        if self.taken.insert(base.clone()) {
+            return base;
+        }
+        let n = self.next.entry(base.clone()).or_insert(2);
+        loop {
+            let candidate = format!("{base}-{n}");
+            *n += 1;
+            if self.taken.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
+    /// A stable id from an OBS name: lowercase letters, digits and dashes,
+    /// made unique with a numeric suffix.
+    fn unique(&mut self, name: &str, fallback: &str) -> String {
+        self.claim(slug(name, fallback))
+    }
 }
 
 /// `name` in lowercase letters, digits and dashes; `fallback` if nothing is
@@ -5517,7 +6053,7 @@ ReplayBuffer={"ReplayBuffer.Save":[{"key":"OBS_KEY_NUM3"}]}
 OBSBasic.StartStreaming={"bindings":[]}
 "#,
         );
-        let (profile, findings) = profile_from(&obs, Path::new("Show/basic.ini"), None);
+        let (profile, findings, _) = profile_from(&obs, Path::new("Show/basic.ini"), None);
         assert!(findings.unsupported.iter().all(|u| u.kind != "hotkey"));
         let (keys, warnings) = profile.hotkeys.usable();
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -5633,7 +6169,7 @@ OBSBasic.StartStreaming={"bindings":[{"key":"OBS_KEY_F16"}]}
 OBSBasic.Transition={"bindings":[{"key":"OBS_KEY_F17","command":"do not run"}]}
 "#,
         );
-        let (profile, findings) = profile_from(&obs, Path::new("Show/basic.ini"), None);
+        let (profile, findings, _) = profile_from(&obs, Path::new("Show/basic.ini"), None);
         assert!(profile.hotkeys.is_absent());
         let skipped: Vec<_> = findings
             .unsupported
@@ -5737,5 +6273,579 @@ OBSBasic.Transition={"bindings":[{"key":"OBS_KEY_F17","command":"do not run"}]}
             (4500, 128)
         );
         assert!(!serde_json::to_string(&imported).unwrap().contains("live_x"));
+    }
+
+    #[test]
+    fn group_cycles_deep_nesting_and_dags_are_bounded() {
+        let cycle_items: Vec<Value> = (0..10)
+            .map(|_| json!({ "name": "Loop", "source_uuid": "g" }))
+            .collect();
+        let mut cyclic = collection(json!([scene(
+            "S",
+            json!([{ "name": "Loop", "source_uuid": "g" }])
+        )]));
+        cyclic["groups"] = json!([{
+            "name": "Loop", "uuid": "g", "id": "group",
+            "settings": { "cx": 100, "cy": 100, "items": cycle_items }
+        }]);
+        let imported = run(cyclic);
+        assert_eq!(imported.counts.items, 1);
+        assert!(imported.problems.is_empty(), "{:?}", imported.problems);
+        assert!(
+            imported
+                .unsupported
+                .iter()
+                .any(|u| u.kind == "group" && u.reason.contains("contains itself"))
+        );
+
+        // 10-deep chain exceeds MAX_NESTING (8) and reports truncation.
+        let mut chain_groups = Vec::new();
+        for i in 0..10 {
+            let child = if i == 9 {
+                json!({ "name": "A", "source_uuid": "a" })
+            } else {
+                json!({ "name": format!("G{}", i + 1), "source_uuid": format!("g{}", i + 1) })
+            };
+            chain_groups.push(json!({
+                "name": format!("G{i}"), "uuid": format!("g{i}"), "id": "group",
+                "settings": { "cx": 100, "cy": 100, "items": [child] }
+            }));
+        }
+        let mut deep = collection(json!([
+            image("A", "a"),
+            scene("S", json!([{ "name": "G0", "source_uuid": "g0" }])),
+        ]));
+        deep["groups"] = Value::Array(chain_groups);
+        let imported = run(deep);
+        assert!(imported.problems.is_empty(), "{:?}", imported.problems);
+        assert!(
+            imported
+                .unsupported
+                .iter()
+                .any(|u| u.kind == "group" && u.reason.contains("nested deeper than"))
+        );
+
+        // 9-level 10-way diamond DAG stops at MAX_IMPORTED_ITEMS.
+        let mut dag_groups = Vec::new();
+        for i in 0..9 {
+            let refs: Vec<Value> = (0..10)
+                .map(|_| {
+                    if i == 8 {
+                        json!({ "name": "A", "source_uuid": "a" })
+                    } else {
+                        json!({
+                            "name": format!("D{}", i + 1),
+                            "source_uuid": format!("d{}", i + 1),
+                        })
+                    }
+                })
+                .collect();
+            dag_groups.push(json!({
+                "name": format!("D{i}"), "uuid": format!("d{i}"), "id": "group",
+                "settings": { "cx": 100, "cy": 100, "items": refs }
+            }));
+        }
+        let mut dag = collection(json!([
+            image("A", "a"),
+            scene("S", json!([{ "name": "D0", "source_uuid": "d0" }])),
+        ]));
+        dag["groups"] = Value::Array(dag_groups);
+        let imported = run(dag);
+        assert_eq!(imported.counts.items, MAX_IMPORTED_ITEMS);
+        assert!(imported.problems.is_empty(), "{:?}", imported.problems);
+        let cap_notes = imported
+            .unsupported
+            .iter()
+            .filter(|u| u.kind == "scene_item" && u.reason.contains("limit"))
+            .count();
+        assert_eq!(cap_notes, 1);
+
+        // Repeated names stay linear via per-base suffix counters.
+        let mut ids = IdSet::with_reserved(crate::RESERVED_SOURCE_IDS);
+        assert_eq!(ids.unique("program", "source"), "program-2");
+        for i in 0..10_000 {
+            let got = ids.unique("Dup", "source");
+            if i == 0 {
+                assert_eq!(got, "dup");
+            } else if i == 9_999 {
+                assert_eq!(got, "dup-10000");
+            }
+        }
+    }
+
+    #[test]
+    fn stream_key_origin_preset_hosts_plugin_service_and_redaction() {
+        use StreamService::{Custom, Facebook, Twitch, Youtube};
+        let root =
+            std::env::temp_dir().join(format!("isocast-obs-p02-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let whip_dir = root.join("basic/profiles/Whip");
+        let tw_dir = root.join("basic/profiles/Tw");
+        let ms_dir = root.join("plugin_config/aitum-multistream");
+        std::fs::create_dir_all(&whip_dir).unwrap();
+        std::fs::create_dir_all(&tw_dir).unwrap();
+        std::fs::create_dir_all(&ms_dir).unwrap();
+        std::fs::write(whip_dir.join("basic.ini"), "[General]\nName=Whip\n").unwrap();
+        std::fs::write(
+            whip_dir.join("service.json"),
+            r#"{"type":"whip_custom","settings":{"server":"https://u:p@whip.example/v1/bearer_tok?k=qval#frag_tok","key":"whip_tok"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ms_dir.join("config.json"),
+            r#"{"profiles":[{"name":"Whip","outputs":[{"name":"T","stream_server":"rtmps://ingest.global-contribute.live-video.net/app"}]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(tw_dir.join("basic.ini"), "[General]\nName=Tw\n").unwrap();
+        std::fs::write(
+            tw_dir.join("service.json"),
+            r#"{"type":"rtmp_common","settings":{"service":"Twitch","server":"rtmps://u:p@live.twitch.tv/app/pasted_tok?sig=qval#frag_tok","key":"tw_tok"}}"#,
+        )
+        .unwrap();
+
+        // Unsupported service.json + promoted Multistream output must not bind whip_tok.
+        let whip = import_profile(whip_dir.to_str().unwrap(), None).unwrap();
+        assert_eq!(whip.profile.stream.as_ref().unwrap().service, Twitch);
+        assert!(!whip.stream_from_service_json);
+        assert_eq!(plain_stream_key(&whip.path), None);
+
+        // Supported service.json keeps its origin and key.
+        let tw = import_profile(tw_dir.to_str().unwrap(), None).unwrap();
+        assert!(tw.stream_from_service_json);
+        assert_eq!(plain_stream_key(&tw.path).as_deref(), Some("tw_tok"));
+        assert_eq!(
+            tw.profile.stream.as_ref().unwrap().server.as_deref(),
+            Some("rtmps://live.twitch.tv/app")
+        );
+
+        // discover() redacts userinfo, query/fragment, pasted keys and WHIP paths.
+        let found = discover(&root);
+        let found_json = serde_json::to_string(&found).unwrap();
+        for leak in [
+            "u:p",
+            "pasted_tok",
+            "bearer_tok",
+            "qval",
+            "frag_tok",
+            "whip_tok",
+            "tw_tok",
+        ] {
+            assert!(!found_json.contains(leak), "leaked {leak} in {found_json}");
+        }
+        let found_whip = found.profiles.iter().find(|p| p.name == "Whip").unwrap();
+        let ws = found_whip.stream.as_ref().unwrap();
+        assert_eq!(ws.service, None);
+        assert_eq!(ws.server.as_deref(), Some("https://whip.example"));
+        assert!(!ws.key_in_file);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Unknown preset host is downgraded to Custom and redacted everywhere.
+        let evil = Profile {
+            stream: Some(ObsStream {
+                kind: "rtmp_common".into(),
+                service: Some("Twitch".into()),
+                server: Some("rtmps://u:p@evil.example/app/pasted_tok?sig=qval#frag_tok".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let sizes = |_: &SourceKind| None;
+        let imported = import(
+            &collection(json!([{
+                "name": "Net",
+                "id": "ffmpeg_source",
+                "settings": {
+                    "is_local_file": false,
+                    "input": "srt://u:p@media.example:9000/secret_path?passphrase=sval#frag_tok"
+                }
+            }])),
+            &Options {
+                canvas: None,
+                fps: Some(30),
+                profile: Some(&evil),
+                devices: None,
+                content_size: &sizes,
+                home: None,
+            },
+        )
+        .unwrap();
+        let stream = imported.setup.stream.as_ref().unwrap();
+        assert_eq!(stream.service, Custom);
+        assert_eq!(stream.server.as_deref(), Some("rtmps://evil.example/app"));
+        assert!(
+            imported.unsupported[0]
+                .reason
+                .contains("srt://media.example:9000")
+        );
+        let raw = serde_json::to_string(&imported).unwrap();
+        for leak in [
+            "u:p",
+            "pasted_tok",
+            "qval",
+            "frag_tok",
+            "secret_path",
+            "passphrase",
+            "sval",
+        ] {
+            assert!(!raw.contains(leak), "leaked {leak} in {raw}");
+        }
+
+        // Strict host matching in plugin_service.
+        let cases = [
+            (
+                "rtmps://ingest.global-contribute.live-video.net/app",
+                Some((Twitch, None, false)),
+            ),
+            (
+                "rtmps://iad05.contribute.live-video.net/app",
+                Some((
+                    Twitch,
+                    Some("rtmps://iad05.contribute.live-video.net/app"),
+                    false,
+                )),
+            ),
+            (
+                "rtmps://abc.global-contribute.live-video.net",
+                Some((
+                    Custom,
+                    Some("rtmps://abc.global-contribute.live-video.net/app"),
+                    false,
+                )),
+            ),
+            (
+                "rtmps://abc.global-contribute.live-video.net/app/pasted_tok",
+                Some((
+                    Custom,
+                    Some("rtmps://abc.global-contribute.live-video.net/app"),
+                    true,
+                )),
+            ),
+            (
+                "rtmps://a.rtmps.youtube.com/live2",
+                Some((Youtube, None, false)),
+            ),
+            (
+                "rtmps://b.rtmps.youtube.com/live2",
+                Some((Youtube, Some("rtmps://b.rtmps.youtube.com/live2"), false)),
+            ),
+            (
+                "rtmps://rtmp-api.facebook.com:443/rtmp/",
+                Some((Facebook, None, false)),
+            ),
+            (
+                "rtmps://live-api-s.facebook.com:443/rtmp/",
+                Some((
+                    Facebook,
+                    Some("rtmps://live-api-s.facebook.com/rtmp"),
+                    false,
+                )),
+            ),
+            (
+                "rtmp://kickoff.local/live",
+                Some((Custom, Some("rtmp://kickoff.local/live"), false)),
+            ),
+            (
+                "rtmps://attacker.example/kick/app",
+                Some((Custom, Some("rtmps://attacker.example/kick/app"), false)),
+            ),
+            (
+                "rtmps://evil.example/twitch.tv",
+                Some((Custom, Some("rtmps://evil.example/twitch.tv"), false)),
+            ),
+            ("https://example.com/whip", None),
+            ("rtmps://evil.example\\@live.twitch.tv/app", None),
+        ];
+        for (url, want) in cases {
+            let got = plugin_service(url);
+            let got = got.as_ref().map(|(s, u, r)| (*s, u.as_deref(), *r));
+            assert_eq!(got, want, "{url}");
+        }
+    }
+
+    #[test]
+    fn paths_symlinks_and_bounded_reads_are_confined() {
+        let base = std::env::temp_dir().join(format!("isocast-obs-p02-fs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let obs = base.join("obs");
+        let outside = base.join("outside");
+        let scenes = obs.join("basic/scenes");
+        let prof = obs.join("basic/profiles/Main");
+        let wrong = obs.join("other/profiles/Main");
+        let ms = obs.join("plugin_config/aitum-multistream");
+        for dir in [&scenes, &prof, &wrong, &ms, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(
+            ms.join("config.json"),
+            r#"{"profiles":[{"name":"Main","outputs":[{"name":"T","stream_server":"rtmps://ingest.global-contribute.live-video.net/app"}]}]}"#,
+        )
+        .unwrap();
+        // Only `<root>/basic/profiles/<name>` may read `<root>/plugin_config`.
+        let mut wrong_profile = Profile::parse("[General]\nName=Main\n");
+        wrong_profile.read_stream(&wrong);
+        assert!(wrong_profile.multistream.is_empty());
+
+        std::fs::write(scenes.join("Main.json"), r#"{"name":"Main","sources":[]}"#).unwrap();
+        std::fs::write(prof.join("basic.ini"), "[General]\nName=Main\n").unwrap();
+        assert_eq!(
+            collection_path("Main", None, Some(&obs)).unwrap(),
+            scenes.join("Main.json")
+        );
+        for bad in [
+            "", ".", "..", "../Main", "..\\Main", "C:Main", "a/b", "a\0b",
+        ] {
+            assert!(
+                collection_path(bad, None, Some(&obs)).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+
+        // Bounded regular-file reader.
+        let small = base.join("small.txt");
+        std::fs::write(&small, "12345").unwrap();
+        assert_eq!(read_text_bounded(&small, 5).unwrap(), "12345");
+        assert!(read_text_bounded(&small, 4).is_err());
+        assert!(read_text_bounded(&base, 1024).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let ext_service = outside.join("service.json");
+            std::fs::write(
+                &ext_service,
+                r#"{"type":"rtmp_common","settings":{"service":"Twitch","key":"ext_tok"}}"#,
+            )
+            .unwrap();
+            symlink(&ext_service, prof.join("service.json")).unwrap();
+            let mut p = Profile::parse("[General]\nName=Main\n");
+            p.read_stream(&prof);
+            assert!(p.stream.is_none());
+            assert_eq!(p.multistream.len(), 1);
+            assert_eq!(plain_stream_key(&prof.join("basic.ini")), None);
+
+            // Escaping plugin_config symlink is ignored.
+            std::fs::remove_dir_all(obs.join("plugin_config")).unwrap();
+            let ext_plugins = outside.join("plugin_config/aitum-multistream");
+            std::fs::create_dir_all(&ext_plugins).unwrap();
+            std::fs::write(
+                ext_plugins.join("config.json"),
+                r#"{"profiles":[{"name":"Main","outputs":[{"name":"T","stream_server":"rtmps://ingest.global-contribute.live-video.net/app"}]}]}"#,
+            )
+            .unwrap();
+            symlink(outside.join("plugin_config"), obs.join("plugin_config")).unwrap();
+            let mut p2 = Profile::parse("[General]\nName=Main\n");
+            p2.read_stream(&prof);
+            assert!(p2.multistream.is_empty());
+
+            // Escaping scene and profile symlinks are blocked in discover/collection_path.
+            let ext_scene = outside.join("Escape.json");
+            std::fs::write(&ext_scene, r#"{"name":"Escape","sources":[]}"#).unwrap();
+            symlink(&ext_scene, scenes.join("Escape.json")).unwrap();
+            assert!(collection_path("Escape", None, Some(&obs)).is_err());
+
+            let ext_prof = outside.join("EscapeProf");
+            std::fs::create_dir_all(&ext_prof).unwrap();
+            std::fs::write(ext_prof.join("basic.ini"), "[General]\nName=EscapeProf\n").unwrap();
+            symlink(&ext_prof, obs.join("basic/profiles/EscapeProf")).unwrap();
+
+            let found = discover(&obs);
+            assert!(found.collections.iter().all(|c| c.name != "Escape"));
+            assert!(found.profiles.iter().all(|p| p.name != "EscapeProf"));
+            assert_eq!(found.collections.len(), 1);
+            assert_eq!(found.profiles.len(), 1);
+            assert_eq!(
+                found.collections[0].profile.as_deref(),
+                Some(prof.join("basic.ini").to_str().unwrap())
+            );
+            assert!(found.errors.len() >= 2, "{:?}", found.errors);
+
+            assert!(read_text_bounded(Path::new("/dev/zero"), 1024).is_err());
+            let fifo = base.join("pipe");
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                assert!(read_text_bounded(&fifo, 1024).is_err());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn filename_formatting_and_valid_obs_patterns_pass_validation() {
+        for bad in [
+            "..\\..\\evil",
+            "C:evil",
+            "%CCYY-%MM-%DD/%hh-%mm-%ss",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "a\0b",
+            "a\nb",
+            "..",
+            ".",
+            "   ",
+        ] {
+            let p = Profile {
+                filename: Some(bad.into()),
+                ..Default::default()
+            };
+            let mut findings = Findings::default();
+            let (_, _, _, filename) = recording_settings(Some(&p), None, &mut findings);
+            assert_eq!(filename, default_program_filename(), "{bad:?}");
+            assert!(
+                findings
+                    .unsupported
+                    .iter()
+                    .any(|u| u.kind == "FilenameFormatting"),
+                "{bad:?}"
+            );
+        }
+
+        let obs_profile = Profile {
+            name: "Full".into(),
+            container: Some("mp4".into()),
+            encoder: Some("apple_prores".into()),
+            stream: Some(ObsStream {
+                kind: "rtmp_common".into(),
+                service: Some("Twitch".into()),
+                video_kbps: Some(80_000),
+                ..Default::default()
+            }),
+            plugin_canvases: (0..10)
+                .map(|_| PluginCanvas {
+                    width: 1080,
+                    height: 1920,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let sizes = |_: &SourceKind| None;
+        let imported = import(
+            &collection(json!([
+                { "name": "Win Out", "id": "wasapi_output_capture", "monitoring_type": 2, "settings": {} },
+                { "name": "Linux Out", "id": "pulse_output_capture", "monitoring_type": 1, "settings": {} },
+                { "name": "Music", "id": "sck_audio_capture", "monitoring_type": 2,
+                  "settings": { "type": 1, "application": "com.apple.Music" } },
+                { "name": "Wide", "id": "color_source_v3", "settings": { "width": 640 },
+                  "filters": [
+                      { "name": "色補正", "id": "color_filter_v2", "settings": {} },
+                      { "name": "色補正", "id": "color_filter_v2", "settings": {} },
+                  ] },
+                { "name": "Tall", "id": "color_source_v3", "settings": { "height": 360 } },
+                { "name": "Huge", "id": "color_source_v3", "settings": { "width": 99_999 } },
+                { "name": "Mic", "id": "coreaudio_input_capture", "settings": {},
+                  "filters": [
+                      { "name": "ゲート", "id": "noise_gate_filter", "settings": {} },
+                      { "name": "ゲート", "id": "noise_gate_filter", "settings": {} },
+                      { "name": "Self", "id": "compressor_filter",
+                        "settings": { "sidechain_source": "Mic" } },
+                      { "name": "Video", "id": "compressor_filter",
+                        "settings": { "sidechain_source": "Wide" } },
+                      { "name": "Duck", "id": "compressor_filter",
+                        "settings": { "sidechain_source": "Music" } },
+                  ] },
+                scene("S", json!([])),
+            ])),
+            &Options {
+                canvas: None,
+                fps: Some(30),
+                profile: Some(&obs_profile),
+                devices: None,
+                content_size: &sizes,
+                home: None,
+            },
+        )
+        .unwrap();
+        assert!(imported.problems.is_empty(), "{:?}", imported.problems);
+        let setup = &imported.setup;
+        assert_eq!(
+            setup.source("win-out").unwrap().audio.monitor,
+            Monitoring::Off
+        );
+        assert_eq!(
+            setup.source("linux-out").unwrap().audio.monitor,
+            Monitoring::Off
+        );
+        assert_eq!(
+            setup.source("music").unwrap().audio.monitor,
+            Monitoring::MonitorAndOutput
+        );
+        assert!(matches!(
+            setup.source("wide").unwrap().kind,
+            SourceKind::Color(ColorSource {
+                width: Some(640),
+                height: Some(1080),
+                ..
+            })
+        ));
+        assert!(matches!(
+            setup.source("tall").unwrap().kind,
+            SourceKind::Color(ColorSource {
+                width: Some(1920),
+                height: Some(360),
+                ..
+            })
+        ));
+        assert!(matches!(
+            setup.source("huge").unwrap().kind,
+            SourceKind::Color(ColorSource {
+                width: Some(8192),
+                height: Some(1080),
+                ..
+            })
+        ));
+        let vkeys: Vec<&str> = setup
+            .source("wide")
+            .unwrap()
+            .filters
+            .iter()
+            .map(Filter::key)
+            .collect();
+        assert_eq!(vkeys, ["color-correction", "color-correction-2"]);
+        let mic_filters = &setup.source("mic").unwrap().audio_filters;
+        assert_eq!(mic_filters[0].key(), "noise-gate");
+        assert_eq!(mic_filters[1].key(), "noise-gate-2");
+        assert_eq!(mic_filters[2].sidechain(), None);
+        assert_eq!(mic_filters[3].sidechain(), None);
+        assert_eq!(mic_filters[4].sidechain(), Some("music"));
+        assert_eq!(
+            (
+                setup.recording.program.encoder.codec,
+                setup.recording.program.encoder.container
+            ),
+            (Codec::Prores422, Container::Mov)
+        );
+        assert_eq!(setup.stream.as_ref().unwrap().video_bitrate_kbps, 50_000);
+        assert!(setup.vertical.is_some());
+        assert_eq!(setup.canvases.len(), crate::MAX_EXTRA_CANVASES - 1);
+
+        let low = Profile {
+            stream: Some(ObsStream {
+                kind: "rtmp_common".into(),
+                service: Some("Twitch".into()),
+                video_kbps: Some(100),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut findings = Findings::default();
+        assert_eq!(
+            stream_settings(&low, &mut findings)
+                .unwrap()
+                .video_bitrate_kbps,
+            200
+        );
+        assert!(findings.notes.iter().any(|n| n.contains("clamped to 200")));
+
+        let (lib_profile, _, from_service) =
+            profile_from(&obs_profile, Path::new("Full/basic.ini"), None);
+        assert!(from_service);
+        assert_eq!(lib_profile.validate(), Vec::new());
     }
 }

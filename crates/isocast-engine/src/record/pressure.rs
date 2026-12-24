@@ -5,8 +5,8 @@
 //! admission happens here in the engine, before an ISO frame is drawn for
 //! its file ([`IsoCredit`]), so a refused tick costs no GPU work (#29).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use isocast_protocol::CanvasId;
@@ -22,6 +22,44 @@ static MAIN_OUTPUTS: AtomicUsize = AtomicUsize::new(0);
 static MAIN_PRESSURE: AtomicUsize = AtomicUsize::new(0);
 static VERTICAL_SHARE: AtomicU32 = AtomicU32::new(1000);
 static STALL_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+const CUT_COOLDOWN: Duration = Duration::from_millis(100);
+const RECOVER_COOLDOWN: Duration = Duration::from_millis(500);
+const UNSET: i64 = i64::MIN;
+
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Process-wide cooldown timestamps (nanoseconds from `EPOCH`, `UNSET` before
+/// the first adjustment). Cuts and recoveries stay separate per share so
+/// healthy `set(false)` calls never block an immediate cut, secondary guards
+/// cannot starve vertical cuts, and multiple guards cannot compound within one
+/// window.
+static LAST_ISO_CUT: AtomicI64 = AtomicI64::new(UNSET);
+static LAST_VERT_CUT: AtomicI64 = AtomicI64::new(UNSET);
+static LAST_ISO_RECOVER: AtomicI64 = AtomicI64::new(UNSET);
+static LAST_VERT_RECOVER: AtomicI64 = AtomicI64::new(UNSET);
+
+fn stamp(now: Instant) -> i64 {
+    let epoch = *EPOCH.get_or_init(|| now);
+    if now >= epoch {
+        (now - epoch).as_nanos().min(i64::MAX as u128) as i64
+    } else {
+        // Keep `i64::MIN` strictly reserved for `UNSET`.
+        -((epoch - now).as_nanos().min(i64::MAX as u128) as i64)
+    }
+}
+
+fn cooldown_elapsed(slot: &AtomicI64, now: i64, gap: Duration) -> bool {
+    let last = slot.load(Ordering::Relaxed);
+    last == UNSET || (now >= last && i128::from(now) - i128::from(last) >= gap.as_nanos() as i128)
+}
+
+fn claim_cooldown(slot: &AtomicI64, now: i64, gap: Duration) -> bool {
+    let gap = gap.as_nanos() as i128;
+    slot.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        (last == UNSET || (now >= last && i128::from(now) - i128::from(last) >= gap)).then_some(now)
+    })
+    .is_ok()
+}
 
 pub fn snapshot() -> (usize, u32, u64) {
     (
@@ -81,7 +119,6 @@ pub const STALE_FRAMES: u32 = 3;
 pub struct EncoderPressure {
     pub canvas: CanvasId,
     stalled: bool,
-    adjusted: Instant,
     last_feed: Option<Instant>,
     credit: u32,
     refused: u64,
@@ -92,14 +129,17 @@ impl EncoderPressure {
     pub fn new(canvas: CanvasId) -> Self {
         if PRIORITY_OUTPUTS.fetch_add(1, Ordering::Relaxed) == 0 {
             ISO_SHARE.store(1000, Ordering::Relaxed);
+            LAST_ISO_CUT.store(UNSET, Ordering::Relaxed);
+            LAST_ISO_RECOVER.store(UNSET, Ordering::Relaxed);
         }
         if canvas.is_main() && MAIN_OUTPUTS.fetch_add(1, Ordering::Relaxed) == 0 {
             VERTICAL_SHARE.store(1000, Ordering::Relaxed);
+            LAST_VERT_CUT.store(UNSET, Ordering::Relaxed);
+            LAST_VERT_RECOVER.store(UNSET, Ordering::Relaxed);
         }
         Self {
             canvas,
             stalled: false,
-            adjusted: Instant::now(),
             last_feed: None,
             credit: 0,
             refused: 0,
@@ -205,43 +245,48 @@ impl EncoderPressure {
     }
 
     fn update(&mut self, stalled: bool, now: Instant) {
-        if stalled
-            && (!self.stalled
-                || now.saturating_duration_since(self.adjusted) >= Duration::from_millis(100))
-        {
-            STALL_EVENTS.fetch_add(1, Ordering::Relaxed);
-            if self.canvas.is_main() && ISO_SHARE.load(Ordering::Relaxed) <= 100 {
+        let at = stamp(now);
+        if stalled {
+            let iso_low = ISO_SHARE.load(Ordering::Relaxed) <= 100;
+            let cut_vert = self.canvas.is_main()
+                && iso_low
+                && claim_cooldown(&LAST_VERT_CUT, at, CUT_COOLDOWN);
+            if cut_vert {
                 let _ = VERTICAL_SHARE.try_update(Ordering::Relaxed, Ordering::Relaxed, |share| {
                     Some(share * 3 / 4)
                 });
             }
-            let _ = ISO_SHARE.try_update(Ordering::Relaxed, Ordering::Relaxed, |share| {
-                Some(share * 3 / 4)
-            });
-            self.adjusted = now;
-        } else if !stalled
-            && PRIORITY_PRESSURE.load(Ordering::Relaxed) == 0
-            && now.saturating_duration_since(self.adjusted) >= Duration::from_millis(500)
-        {
-            let _ = ISO_SHARE.try_update(Ordering::Relaxed, Ordering::Relaxed, |share| {
-                Some((share + 10).min(1000))
-            });
-            if self.canvas.is_main() {
+            let cut_iso = claim_cooldown(&LAST_ISO_CUT, at, CUT_COOLDOWN);
+            if cut_iso {
+                let _ = ISO_SHARE.try_update(Ordering::Relaxed, Ordering::Relaxed, |share| {
+                    Some(share * 3 / 4)
+                });
+            }
+            if cut_iso || cut_vert {
+                STALL_EVENTS.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            // Skip claiming `LAST_*_RECOVER` when already at 1000, and keep
+            // `LAST_*_CUT` untouched so a healthy update never delays a cut.
+            if PRIORITY_PRESSURE.load(Ordering::Relaxed) == 0
+                && ISO_SHARE.load(Ordering::Relaxed) < 1000
+                && cooldown_elapsed(&LAST_ISO_CUT, at, RECOVER_COOLDOWN)
+                && claim_cooldown(&LAST_ISO_RECOVER, at, RECOVER_COOLDOWN)
+            {
+                let _ = ISO_SHARE.try_update(Ordering::Relaxed, Ordering::Relaxed, |share| {
+                    Some((share + 10).min(1000))
+                });
+            }
+            if self.canvas.is_main()
+                && MAIN_PRESSURE.load(Ordering::Relaxed) == 0
+                && VERTICAL_SHARE.load(Ordering::Relaxed) < 1000
+                && cooldown_elapsed(&LAST_VERT_CUT, at, RECOVER_COOLDOWN)
+                && claim_cooldown(&LAST_VERT_RECOVER, at, RECOVER_COOLDOWN)
+            {
                 let _ = VERTICAL_SHARE.try_update(Ordering::Relaxed, Ordering::Relaxed, |share| {
                     Some((share + 10).min(1000))
                 });
             }
-            self.adjusted = now;
-        }
-        if self.canvas.is_main()
-            && !stalled
-            && MAIN_PRESSURE.load(Ordering::Relaxed) == 0
-            && now.saturating_duration_since(self.adjusted) >= Duration::from_millis(500)
-        {
-            let _ = VERTICAL_SHARE.try_update(Ordering::Relaxed, Ordering::Relaxed, |share| {
-                Some((share + 10).min(1000))
-            });
-            self.adjusted = now;
         }
         if stalled != self.stalled {
             if stalled {
@@ -314,5 +359,62 @@ mod tests {
         let vert_mid = VERTICAL_SHARE.load(Ordering::Relaxed);
         assert!(!main.release_if_stale_at(last + Duration::from_millis(1200), 60, true));
         assert!(VERTICAL_SHARE.load(Ordering::Relaxed) > vert_mid);
+    }
+
+    #[test]
+    fn flapping_and_multiple_guards_share_separate_cooldowns() {
+        let _guard = LOCK.lock();
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut main = EncoderPressure::new(CanvasId::Main);
+        // Healthy update at 1000 leaves recovery unset and never blocks a cut.
+        main.set_at(false, ms(0));
+        assert_eq!(LAST_ISO_RECOVER.load(Ordering::Relaxed), UNSET);
+        main.set_at(true, ms(5));
+        assert_eq!(ISO_SHARE.load(Ordering::Relaxed), 750);
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 1);
+
+        // Rapid flapping toggles pressure immediately without extra cuts.
+        for (off, on) in [(16, 20), (32, 40), (50, 60)] {
+            main.set_at(false, ms(off));
+            assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 0);
+            main.set_at(true, ms(on));
+            assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 1);
+        }
+        let mut other = EncoderPressure::new(CanvasId::Main);
+        other.set_at(true, ms(70));
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 2);
+        assert_eq!(ISO_SHARE.load(Ordering::Relaxed), 750);
+
+        main.set_at(false, ms(80));
+        other.set_at(false, ms(80));
+        assert_eq!(PRIORITY_PRESSURE.load(Ordering::Relaxed), 0);
+        main.set_at(false, ms(200));
+        assert_eq!(ISO_SHARE.load(Ordering::Relaxed), 750);
+        main.set_at(false, ms(505));
+        assert_eq!(ISO_SHARE.load(Ordering::Relaxed), 760);
+        other.set_at(false, ms(510));
+        assert_eq!(ISO_SHARE.load(Ordering::Relaxed), 760);
+        // A recent recovery does not delay an immediate cut.
+        main.set_at(true, ms(515));
+        assert_eq!(ISO_SHARE.load(Ordering::Relaxed), 570);
+
+        // A secondary guard claiming the ISO cut cooldown cannot starve vertical.
+        ISO_SHARE.store(99, Ordering::Relaxed);
+        let mut vert = EncoderPressure::new(CanvasId::Vertical);
+        vert.set_at(true, ms(700));
+        assert_eq!(ISO_SHARE.load(Ordering::Relaxed), 74);
+        assert_eq!(VERTICAL_SHARE.load(Ordering::Relaxed), 1000);
+        main.set_at(true, ms(710));
+        assert_eq!(ISO_SHARE.load(Ordering::Relaxed), 74);
+        assert_eq!(VERTICAL_SHARE.load(Ordering::Relaxed), 750);
+
+        // Resetting from 0 -> 1 clears both shares and cooldowns.
+        drop((main, other, vert));
+        assert_eq!(PRIORITY_OUTPUTS.load(Ordering::Relaxed), 0);
+        let mut fresh = EncoderPressure::new(CanvasId::Main);
+        fresh.set_at(true, ms(720));
+        assert_eq!(ISO_SHARE.load(Ordering::Relaxed), 750);
+        assert_eq!(VERTICAL_SHARE.load(Ordering::Relaxed), 1000);
     }
 }

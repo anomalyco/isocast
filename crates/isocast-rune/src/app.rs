@@ -129,6 +129,7 @@ impl App {
             initial_wait: Duration::from_millis(wait),
             ..Self::default()
         };
+        state.feeds.set_headless(headless);
         projectors::init(&mut state, projector.map(str::to_owned));
         if !headless && projector.is_none() {
             state.layout = desktop::Layout::load();
@@ -144,10 +145,26 @@ impl App {
 
     /// The end of a double-click on `button`, which would undo what its start
     /// did: stop and start again, so that a show just ended is live once more.
+    /// Only an accepted press updates the timestamp, so rapid repeated clicks
+    /// cannot extend the window indefinitely.
     pub fn pressed_twice(&mut self, button: impl Into<Cow<'static, str>>) -> bool {
+        let button = button.into();
         let now = clock::now();
-        let last = self.pressed.insert(button.into(), now);
-        last.is_some_and(|at| now - at < DOUBLE_CLICK)
+        if self
+            .pressed
+            .get(&button)
+            .is_some_and(|at| now.saturating_duration_since(*at) < DOUBLE_CLICK)
+        {
+            return true;
+        }
+        self.pressed.insert(button, now);
+        false
+    }
+
+    /// Record an accepted press that must never be suppressed (such as Stop),
+    /// so a rapid follow-up click cannot immediately restart the output.
+    pub fn note_pressed(&mut self, button: impl Into<Cow<'static, str>>) {
+        self.pressed.insert(button.into(), clock::now());
     }
 
     pub fn connected(&self) -> bool {
@@ -323,7 +340,11 @@ fn pump(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if changed {
         s.palette.changed(true);
     }
+    let was_paced = s.feeds.is_paced();
     let pictures = s.feeds.poll(now, tx);
+    if was_paced && !s.feeds.is_paced() {
+        client::wake_if_pending(s);
+    }
     if pictures {
         s.palette.changed(false);
     }
