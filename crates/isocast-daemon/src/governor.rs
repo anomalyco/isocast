@@ -1,12 +1,19 @@
 //! One sampler/decision owner, outside media callbacks and without disk I/O.
 use crate::{Daemon, streams::Output};
 use isocast_engine::Platform;
-use isocast_engine::governor::canvas_slot;
-use isocast_engine::governor::{Controller, Sample};
-use isocast_protocol::{CanvasId, PROGRAM, api::Event, stream::StreamState};
+use isocast_engine::governor::{Controller, MemoryPressure, Sample, canvas_slot};
+use isocast_protocol::{
+    CanvasId, PROGRAM,
+    api::{Event, LiveStatus},
+    governor::GovernorSettings,
+    stream::StreamState,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
+
+const ACTIVE_INTERVAL: Duration = Duration::from_millis(100);
+const IDLE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Previous {
@@ -18,6 +25,7 @@ struct Previous {
     streams: HashMap<String, (Option<String>, u64)>,
     stalls: u64,
     progressed: Option<Instant>,
+    cpu_late: bool,
 }
 
 /// Cheap lifecycle/pressure probe. No setup, status strings, engine stats or
@@ -87,13 +95,20 @@ fn activity(daemon: &Daemon) -> (Activity, bool) {
 
 /// A replay buffer of a canvas besides main runs.
 fn extra_replay(state: &crate::State) -> bool {
-    state
-        .setup
-        .as_ref()
-        .map(|setup| setup.extra_canvas_ids())
-        .unwrap_or_default()
-        .into_iter()
-        .any(|canvas| state.replay.active_on(canvas))
+    if !state.replay.active() {
+        return false;
+    }
+    let Some(setup) = state.setup.as_ref() else {
+        return false;
+    };
+    (setup.vertical.is_some() && state.replay.active_on(CanvasId::Vertical))
+        || setup.canvases.iter().any(|canvas| {
+            canvas
+                .id
+                .as_deref()
+                .and_then(|id| CanvasId::parse(id).ok())
+                .is_some_and(|id| state.replay.active_on(id))
+        })
 }
 
 pub(super) fn start(daemon: &Arc<Daemon>) {
@@ -125,13 +140,20 @@ pub(super) fn start(daemon: &Arc<Daemon>) {
                             });
                         }
                     }
+                    // A busy background build with zero drops and on-time
+                    // clocks must not wake 10 Hz engine.info() sampling.
+                    // MemoryPressure::Warning only blocks recovery, when
+                    // controller.needs_poll() is already true.
+                    let cpu_sensitive = controller.has_recent_loss() || previous.cpu_late;
                     pressure |= isocast_engine::governor::is_software_renderer()
                         || crate::platform::native()
                             .governor_headroom()
                             .is_some_and(|sample| {
                                 sample.encoder_threatened
-                                    || sample.memory_pressed()
-                                    || sample.cpu_percent.is_some_and(|cpu| cpu >= 90.0)
+                                    || sample.memory_pressure == Some(MemoryPressure::Critical)
+                                    || sample.thermal_state >= 2
+                                    || (cpu_sensitive
+                                        && sample.cpu_percent.is_some_and(|cpu| cpu >= 90.0))
                             });
                 } else if last_activity.is_some_and(Activity::active) {
                     // Clear stale native warning/health once, not on idle ticks.
@@ -141,7 +163,13 @@ pub(super) fn start(daemon: &Arc<Daemon>) {
                     }
                 }
                 let native = isocast_engine::record::pressure::snapshot();
-                pressure |= native.0 > 0 || native.2 != previous.stalls;
+                if active {
+                    pressure |= native.0 > 0 || native.2 != previous.stalls;
+                } else {
+                    previous.stalls = native.2;
+                    previous.progressed = None;
+                    previous.cpu_late = false;
+                }
                 if last_activity != Some(activity)
                     || controller.needs_poll()
                     || active && activity.enabled && pressure
@@ -153,7 +181,11 @@ pub(super) fn start(daemon: &Arc<Daemon>) {
                 }
                 last_activity = Some(activity);
                 drop(daemon);
-                std::thread::sleep(Duration::from_millis(100));
+                if active || activity.session.is_some() || controller.needs_poll() {
+                    std::thread::sleep(ACTIVE_INTERVAL);
+                } else {
+                    controller.wait_idle(IDLE_INTERVAL);
+                }
             }
         },
         move |_| {
@@ -168,12 +200,110 @@ pub(super) fn start(daemon: &Arc<Daemon>) {
     }
 }
 
-fn sample(
-    daemon: &Daemon,
-    previous: &mut Previous,
-) -> (isocast_protocol::governor::GovernorSettings, Sample) {
+struct SetupSnapshot {
+    settings: GovernorSettings,
+    canvas_fps: u32,
+    recent_seconds: f64,
+    program_enabled: bool,
+    iso_enabled: bool,
+    /// Every canvas besides main (#84): `(id, program file name, recording enabled)`.
+    extras: Vec<(CanvasId, String, bool)>,
+}
+
+impl SetupSnapshot {
+    fn from_setup(setup: Option<&isocast_protocol::Setup>) -> Self {
+        let Some(setup) = setup else {
+            return Self {
+                settings: GovernorSettings::default(),
+                canvas_fps: 30,
+                recent_seconds: 1.0,
+                program_enabled: false,
+                iso_enabled: false,
+                extras: Vec::new(),
+            };
+        };
+        let extras = setup
+            .extra_canvas_ids()
+            .into_iter()
+            .map(|canvas| {
+                let enabled = setup
+                    .extra_canvas(canvas)
+                    .and_then(|v| v.recording.as_ref())
+                    .is_some_and(|p| p.enabled);
+                (canvas, canvas.program(), enabled)
+            })
+            .collect();
+        Self {
+            settings: setup.governor.clone(),
+            canvas_fps: setup.canvas.fps,
+            recent_seconds: (3.0 / f64::from(setup.canvas.fps.max(1))).max(1.5),
+            program_enabled: setup.recording.program.enabled,
+            iso_enabled: setup.recording.iso.enabled && !setup.recording.iso.sources.is_empty(),
+            extras,
+        }
+    }
+}
+
+struct LiveSnapshot {
+    has_program: bool,
+    has_iso: bool,
+    recorded_extras: Vec<CanvasId>,
+    prores_files: u32,
+    software_prores_files: u32,
+    frames: u64,
+    disk: Option<(Option<u64>, bool)>,
+}
+
+impl LiveSnapshot {
+    fn from_live(live: &LiveStatus, extras: &[(CanvasId, String, bool)]) -> Self {
+        let mut has_program = false;
+        let mut has_iso = false;
+        let mut recorded_extras = Vec::new();
+        let mut prores_files = 0;
+        let mut software_prores_files = 0;
+        let mut frames = 0u64;
+        for file in &live.files {
+            if file.source == PROGRAM {
+                has_program = true;
+            } else if let Some((canvas, _, _)) =
+                extras.iter().find(|(_, name, _)| *name == file.source)
+            {
+                if !recorded_extras.contains(canvas) {
+                    recorded_extras.push(*canvas);
+                }
+            } else {
+                has_iso = true;
+            }
+            if file.codec.is_some_and(|codec| {
+                !matches!(
+                    codec,
+                    isocast_protocol::Codec::H264 | isocast_protocol::Codec::Hevc
+                )
+            }) {
+                prores_files += 1;
+                software_prores_files += u32::from(file.hardware_accelerated == Some(false));
+            }
+            frames += file.frames;
+        }
+        Self {
+            has_program,
+            has_iso,
+            recorded_extras,
+            prores_files,
+            software_prores_files,
+            frames,
+            disk: live
+                .disk
+                .as_ref()
+                .map(|disk| (disk.measured_at_ms, disk.behind())),
+        }
+    }
+}
+
+fn sample(daemon: &Daemon, previous: &mut Previous) -> (GovernorSettings, Sample) {
     let (setup, engine, session, ready, live, streams, replay, secondary_replay, monitors) = {
         let state = daemon.state.read();
+        let setup = SetupSnapshot::from_setup(state.setup.as_ref());
         let streams = state
             .streams
             .iter()
@@ -187,43 +317,48 @@ fn sample(
                     .then(|| (id.clone(), status, stream.governor_congestion()))
             })
             .collect::<Vec<_>>();
+        let secondary_replay = if state.replay.active() {
+            setup
+                .extras
+                .iter()
+                .filter_map(|(canvas, _, _)| state.replay.active_on(*canvas).then_some(*canvas))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let replay = [
+            state.replay.active_on(CanvasId::Main),
+            !secondary_replay.is_empty(),
+        ];
+        let live = state.session.as_ref().and_then(|s| {
+            s.live
+                .lock()
+                .as_ref()
+                .map(|live| LiveSnapshot::from_live(live, &setup.extras))
+        });
         (
-            state.setup.clone(),
+            setup,
             state.engine.clone(),
             state.session.as_ref().map(|s| s.id),
             state
                 .session
                 .as_ref()
                 .is_some_and(|s| s.files.lock().is_some()),
-            state.session.as_ref().and_then(|s| s.live.lock().clone()),
+            live,
             streams,
-            [state.replay.active_on(CanvasId::Main), extra_replay(&state)],
-            state
-                .setup
-                .as_ref()
-                .map(|setup| setup.extra_canvas_ids())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|canvas| state.replay.active_on(*canvas))
-                .collect::<Vec<_>>(),
+            replay,
+            secondary_replay,
             state
                 .wanted_at
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(3)),
         )
     };
-    let settings = setup
-        .as_ref()
-        .map(|s| s.governor.clone())
-        .unwrap_or_default();
     let mut sample = Sample {
-        canvas_fps: setup.as_ref().map_or(30, |setup| setup.canvas.fps),
+        canvas_fps: setup.canvas_fps,
         has_monitors: monitors,
         ..Default::default()
     };
     let (pressure, iso, stalls) = isocast_engine::record::pressure::snapshot();
-    sample.encoder_pressure = pressure > 0 || stalls != previous.stalls;
-    sample.native_iso_percent = iso;
-    previous.stalls = stalls;
     sample.headroom = crate::platform::native().governor_headroom();
     let pause = engine
         .as_ref()
@@ -233,47 +368,22 @@ fn sample(
     // A take keeps its original files when the editable setup changes.
     // Use those files, not a newly disabled program/ISO checkbox.
     sample.main_protected = recording
-        && live.as_ref().map_or_else(
-            || setup.as_ref().is_some_and(|s| s.recording.program.enabled),
-            |live| live.files.iter().any(|f| f.source == PROGRAM),
-        );
-    // Every canvas besides main (#84): `[vertical]` and `[[canvases]]`,
-    // with their program files' names (never ISO files).
-    let extras: Vec<CanvasId> = setup
-        .as_ref()
-        .map(|s| s.extra_canvas_ids())
-        .unwrap_or_default();
-    let programs: Vec<String> = std::iter::once(PROGRAM.to_string())
-        .chain(extras.iter().map(|c| c.program()))
-        .collect();
-    let is_program = |source: &str| programs.iter().any(|p| p == source);
-    sample.secondary_canvases = extras
-        .iter()
-        .copied()
-        .filter(|canvas| {
-            recording
-                && live.as_ref().map_or_else(
-                    || {
-                        setup
-                            .as_ref()
-                            .and_then(|s| s.extra_canvas(*canvas))
-                            .and_then(|v| v.recording.as_ref())
-                            .is_some_and(|p| p.enabled)
-                    },
-                    |live| live.files.iter().any(|f| f.source == canvas.program()),
-                )
-        })
-        .collect();
+        && live
+            .as_ref()
+            .map_or(setup.program_enabled, |live| live.has_program);
+    sample.secondary_canvases = if !recording {
+        Vec::new()
+    } else if let Some(live) = &live {
+        live.recorded_extras.clone()
+    } else {
+        setup
+            .extras
+            .iter()
+            .filter_map(|(canvas, _, enabled)| enabled.then_some(*canvas))
+            .collect()
+    };
     sample.vertical_protected = !sample.secondary_canvases.is_empty();
-    sample.has_isos = recording
-        && live.as_ref().map_or_else(
-            || {
-                setup
-                    .as_ref()
-                    .is_some_and(|s| s.recording.iso.enabled && !s.recording.iso.sources.is_empty())
-            },
-            |live| live.files.iter().any(|f| !is_program(&f.source)),
-        );
+    sample.has_isos = recording && live.as_ref().map_or(setup.iso_enabled, |live| live.has_iso);
     let mut progressed = false;
     sample.has_stream = !streams.is_empty();
     let mut live_stream = false;
@@ -321,40 +431,48 @@ fn sample(
             sample.secondary_canvases.push(canvas);
         }
     }
-    sample.active = ready || sample.has_stream || replay.iter().any(|on| *on);
+    let replay_active = replay.iter().any(|on| *on);
+    sample.active = ready || sample.has_stream || replay_active;
     sample.live_stream = live_stream;
-    sample.paused = (!ready || paused) && !live_stream && !replay.iter().any(|on| *on);
+    sample.paused = (!ready || paused) && !live_stream && !replay_active;
     sample.has_vertical = sample.vertical_protected;
+    let active_session = session.filter(|_| ready);
+    let new_session = active_session.is_some()
+        && active_session != previous.session
+        && !live_stream
+        && !replay_active;
+    if !sample.active || new_session {
+        previous.stalls = stalls;
+        previous.progressed = None;
+        previous.cpu_late = false;
+        previous.main.0 = false;
+        previous.canvases.clear();
+        progressed = false;
+    }
+    sample.encoder_pressure = pressure > 0 || stalls != previous.stalls;
+    sample.native_iso_percent = iso;
+    previous.stalls = stalls;
     if let Some(live) = &live {
-        for file in &live.files {
-            if file.codec.is_some_and(|codec| {
-                !matches!(
-                    codec,
-                    isocast_protocol::Codec::H264 | isocast_protocol::Codec::Hevc
-                )
-            }) {
-                sample.prores_files += 1;
-                sample.software_prores_files += u32::from(file.hardware_accelerated == Some(false));
-            }
+        sample.prores_files = live.prores_files;
+        sample.software_prores_files = live.software_prores_files;
+        if active_session.is_some() && previous.session == active_session && !paused {
+            progressed |= live.frames > previous.record_frames;
         }
-        let frames = live.files.iter().map(|f| f.frames).sum::<u64>();
-        if previous.session == session && !paused {
-            progressed |= frames > previous.record_frames;
-        }
-        previous.record_frames = frames;
+        previous.record_frames = live.frames;
         // Live dropped-frame totals include delayed, deliberately refused
         // vertical pictures. Never reinterpret those totals as new loss on
         // restoration/pinning or a take reset. File/encoder/route producers
         // publish new unintended losses with owner-local admission provenance.
-        sample.disk_behind = live.disk.as_ref().and_then(|disk| {
-            disk.measured_at_ms
+        sample.disk_behind = live.disk.and_then(|(measured_at_ms, behind)| {
+            measured_at_ms
                 .filter(|at| isocast_engine::governor::clock_ms().saturating_sub(*at) < 5000)
-                .map(|_| disk.behind())
+                .map(|_| behind)
         });
     } else {
         sample.disk_behind = Some(false);
+        previous.record_frames = 0;
     }
-    previous.session = session;
+    previous.session = active_session;
     if let Some(engine) = engine.filter(|_| sample.active) {
         let info = engine.info();
         let main = (
@@ -374,7 +492,7 @@ fn sample(
             .retain(|id, _| info.canvases.iter().any(|c| c.id == *id));
         for canvas in &info.canvases {
             let current = (
-                sample.vertical_protected,
+                sample.secondary_canvases.contains(&canvas.id),
                 canvas.program_frames,
                 canvas.missed_frames,
             );
@@ -388,27 +506,31 @@ fn sample(
             previous.canvases.insert(canvas.id, current);
         }
         let budget = 1_000_000.0 / f64::from(info.canvas.fps.max(1));
-        sample.gpu_late = sample.protected_loss && info.compositor.gpu_wait_us.p99 > budget;
+        sample.gpu_late = info.compositor.gpu_wait_us.p99 > budget;
         sample.cpu_late = info.clocks.iter().any(|c| {
-            (c.id == PROGRAM && sample.main_protected
-                || c.id != PROGRAM && is_program(&c.id) && sample.vertical_protected)
-                && c.wake_lateness_us.p99 > c.period_ms * 1500.0
+            c.wake_lateness_us.p99 > c.period_ms * 1500.0
+                && ((c.id == PROGRAM && sample.main_protected)
+                    || sample
+                        .secondary_canvases
+                        .iter()
+                        .any(|canvas| c.id == canvas.program()))
         });
+        previous.cpu_late = sample.cpu_late;
         // Async GPU latency may exceed one frame while throughput still fits.
         sample.gpu_headroom = info.compositor.gpu_wait_us.p99 < budget * 1.4;
     } else {
         sample.gpu_headroom = true;
         previous.main.0 = false;
         previous.canvases.clear();
+        previous.cpu_late = false;
     }
-    if progressed {
+    if !sample.active || sample.paused {
+        previous.progressed = None;
+    } else if progressed {
         previous.progressed = Some(Instant::now());
     }
-    let recent = setup
-        .as_ref()
-        .map_or(1.0, |s| (3.0 / f64::from(s.canvas.fps.max(1))).max(1.5));
     sample.progressed = previous
         .progressed
-        .is_some_and(|at| at.elapsed().as_secs_f64() < recent);
-    (settings, sample)
+        .is_some_and(|at| at.elapsed().as_secs_f64() < setup.recent_seconds);
+    (setup.settings, sample)
 }

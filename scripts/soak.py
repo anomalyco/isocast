@@ -53,6 +53,7 @@ import fcntl
 import json
 import ntpath
 import os
+import plistlib
 import queue
 import random
 import re
@@ -110,6 +111,7 @@ DROP_BURST_FRAMES = 10
 MAX_DROP_BURSTS = 200
 BUSY_CPU_PERCENT = 25.0
 BUSY_GPU_PERCENT = 20
+BUSY_AGX_MS_PER_S = 50.0  # 5% average over a sample window
 
 STOP = threading.Event()   # end the session early (fatal failure or signal)
 LOCK = threading.Lock()
@@ -123,6 +125,11 @@ def now():
 
 def _proc_basename(name):
     return ntpath.basename(str(name).strip()) or str(name).strip()
+
+
+def _free_gb(path):
+    vfs = os.statvfs(path)
+    return round(vfs.f_bavail * vfs.f_frsize / 1e9, 2)
 
 
 def append(name, record):
@@ -353,14 +360,128 @@ def _nvidia_contenders(ignore_pids):
     return info or None
 
 
+def _macos_gpu_snapshot():
+    """Read IOAccelerator utilization and AGXDeviceUserClient GPU time (ns).
+
+    Best-effort IOKit registry read via ioreg with a short timeout; never
+    signals or pauses target processes. Returns (util_pct, clients, timed_out).
+    """
+    ioreg = shutil.which("ioreg")
+    if not ioreg:
+        return None, None, False
+    try:
+        res = subprocess.run([ioreg, "-r", "-c", "IOAccelerator", "-a", "-l", "-d", "2"],
+                             capture_output=True, timeout=2, check=False)
+    except subprocess.TimeoutExpired:
+        return None, None, True
+    except (OSError, subprocess.SubprocessError):
+        return None, None, False
+    if res.returncode or not res.stdout.strip():
+        return None, None, False
+    try:
+        entries = plistlib.loads(res.stdout)
+    except Exception:  # noqa: BLE001
+        return None, None, False
+    if not isinstance(entries, list):
+        return None, None, False
+    util = None
+    clients = {}
+    for accel in entries:
+        if not isinstance(accel, dict):
+            continue
+        perf = accel.get("PerformanceStatistics")
+        if isinstance(perf, dict):
+            dev = perf.get("Device Utilization %")
+            if isinstance(dev, (int, float)) and not isinstance(dev, bool):
+                pct = int(round(dev))
+                util = pct if util is None else max(util, pct)
+        for child in accel.get("IORegistryEntryChildren") or []:
+            if not isinstance(child, dict):
+                continue
+            if child.get("IOObjectClass") != "AGXDeviceUserClient" and "AppUsage" not in child:
+                continue
+            creator = child.get("IOUserClientCreator")
+            if not isinstance(creator, str):
+                continue
+            match = re.match(r"pid\s+(\d+),\s*(.+)", creator)
+            if not match:
+                continue
+            pid = int(match.group(1))
+            name = _proc_basename(match.group(2))
+            used = 0
+            for usage in child.get("AppUsage") or []:
+                if isinstance(usage, dict):
+                    ns = usage.get("accumulatedGPUTime")
+                    if isinstance(ns, int) and not isinstance(ns, bool) and ns > 0:
+                        used += ns
+            entry_id = child.get("IORegistryEntryID")
+            if isinstance(entry_id, int) and not isinstance(entry_id, bool):
+                clients[entry_id] = (pid, name, used)
+            else:
+                key = ("pid", pid)
+                prev = clients.get(key)
+                clients[key] = (pid, name, used + (prev[2] if prev else 0))
+    return util, clients, False
+
+
+def _macos_gpu_contenders(snap, ignore_pids):
+    if snap is None:
+        return None
+    prev_clients, cur_clients, util, dt, timed_out = snap
+    if timed_out:
+        return {"timeout": True, "source": "ioreg"}
+    info = {}
+    if util is not None:
+        info["gpu_percent"] = util
+    if prev_clients is not None and cur_clients is not None and dt > 0:
+        by_pid = {}
+        for key, (pid, name, ns) in cur_clients.items():
+            if pid in ignore_pids:
+                continue
+            old = prev_clients.get(key)
+            delta = (ns - old[2]) if (old is not None and old[0] == pid) else ns
+            if delta <= 0:
+                continue
+            cur = by_pid.get(pid)
+            by_pid[pid] = (name, delta + (cur[1] if cur else 0))
+        rows = []
+        for pid, (name, delta_ns) in by_pid.items():
+            ms_per_s = delta_ns / (dt * 1e6)
+            if ms_per_s < BUSY_AGX_MS_PER_S:
+                continue
+            rows.append({
+                "pid": pid,
+                "name": name,
+                "gpu_ms_per_s": round(ms_per_s, 1),
+                "gpu_percent": int(round(min(100.0, ms_per_s / 10.0))),
+            })
+        rows.sort(key=lambda r: r["gpu_ms_per_s"], reverse=True)
+        if rows:
+            info["processes"] = rows[:5]
+    return info or None
+
+
 class ProcessSampler:
-    """Track other CPU-heavy and encoder-using processes during drop bursts."""
+    """Track other CPU-heavy and GPU/encoder-using processes during drop bursts."""
 
     def __init__(self):
         self.prev = None
         self.prev_t = None
+        self.prev_gpu = None
+        self.prev_gpu_t = None
 
     def poll(self, t):
+        if sys.platform == "darwin":
+            util, cur, timed_out = _macos_gpu_snapshot()
+            sampled_at = time.monotonic()
+            if timed_out:
+                return (None, None, None, 0.0, True)
+            if cur is None:
+                return (None, None, util, 0.0, False) if util is not None else None
+            prev, prev_t = self.prev_gpu, self.prev_gpu_t
+            self.prev_gpu, self.prev_gpu_t = cur, sampled_at
+            dt = sampled_at - prev_t if prev_t is not None and sampled_at > prev_t else 0.0
+            return (prev, cur, util, dt, False)
         if sys.platform != "win32":
             return None
         try:
@@ -398,7 +519,8 @@ class ProcessSampler:
         busy = {}
         if cpu:
             busy["cpu"] = cpu
-        gpu = _nvidia_contenders(ignore_pids)
+        gpu = (_macos_gpu_contenders(snap, ignore_pids)
+               if sys.platform == "darwin" else _nvidia_contenders(ignore_pids))
         if gpu:
             busy["gpu"] = gpu
         return busy
@@ -412,16 +534,21 @@ def format_busy(busy):
     g = busy.get("gpu") or {}
     gparts = []
     if "gpu_percent" in g or "encoder_percent" in g:
-        gparts.append(f"total {g.get('gpu_percent', '?')}% gpu / {g.get('encoder_percent', '?')}% enc")
+        if "encoder_percent" in g:
+            gparts.append(f"total {g.get('gpu_percent', '?')}% gpu / {g['encoder_percent']}% enc")
+        else:
+            gparts.append(f"total {g['gpu_percent']}% gpu")
     for r in g.get("processes") or []:
         tags = []
         if "encoder_percent" in r:
             tags.append(f"{r['encoder_percent']}% enc")
-        if "gpu_percent" in r:
+        if "gpu_ms_per_s" in r:
+            tags.append(f"{r['gpu_ms_per_s']:.0f} ms/s gpu")
+        elif "gpu_percent" in r:
             tags.append(f"{r['gpu_percent']}% gpu")
         gparts.append(f"{r['name']} ({', '.join(tags)})")
     if g.get("timeout"):
-        gparts.append("nvidia-smi timed out")
+        gparts.append(f"{g.get('source', 'nvidia-smi')} timed out")
     return cpu, ("; ".join(gparts) or "none")
 
 
@@ -615,10 +742,9 @@ class Soak:
         rec.update(process_metrics(self.e.process.pid) or {})
         live = s.get("live") or {}
         disk = live.get("disk") or {}
-        vfs = os.statvfs(self.root)
         rec.update(state=s.get("state"), paused=live.get("paused"),
                    cpu_percent=round(s["cpu_percent"], 1) if s.get("cpu_percent") is not None else None,
-                   free_gb=round(vfs.f_bavail * vfs.f_frsize / 1e9, 2),
+                   free_gb=_free_gb(self.root),
                    write_MBps=round(disk.get("write_bytes_per_second", 0) / 1e6, 3) if disk else None,
                    disk_latency_ms=disk.get("latency_ms"),
                    outputs={f.get("source"): [f.get("frames"), f.get("dropped_frames"), f.get("audio_dropouts")]
@@ -829,15 +955,18 @@ class Soak:
         session_start = now()
         self.takes.append(started["manifest"])
         log(f"recording; {planned / 3600:.2f} h planned, take 1 {Path(started['manifest']).name}")
-        if self.stream_on:
+        self.stream_started = False
+        if self.stream_on and not STOP.is_set():
             self.receiver_thread = threading.Thread(target=self.receive, daemon=True)
             self.receiver_thread.start()
-            time.sleep(1)
-            if self.args.receiver:
-                e2e.until(self.remote_listening, 60, f"the receiver on {self.args.receiver}")
-            if self.call("stream_start", None) is not None:
-                self.stream_expected = True
-                log(f"streaming to the receiver on {self.receiver.get('host') or 'this Mac'}")
+            if not STOP.wait(1):
+                if self.args.receiver:
+                    e2e.until(self.remote_listening, 60, f"the receiver on {self.args.receiver}")
+                if not STOP.is_set():
+                    self.stream_started = True
+                    if self.call("stream_start", None) is not None:
+                        self.stream_expected = True
+                        log(f"streaming to the receiver on {self.receiver.get('host') or 'this Mac'}")
         nxt = {"split": SPLIT_MIN * 60 * scale, "pause": PAUSE_MIN * 60 * scale * 0.5,
                "marker": MARKER_MIN * 60 * scale, "scene": rng.uniform(*SCENE_MIN) * 60 * scale}
         scenes = [sc["id"] for sc in cfg["scenes"]]
@@ -1078,7 +1207,7 @@ def analyze(soak, report_stop, args):
     final = getattr(soak, "stream_final", None)
     a["stream"] = final
     a["receiver"] = soak.receiver["connections"]
-    if soak.stream_on:
+    if soak.stream_on and getattr(soak, "stream_started", False):
         conns = soak.receiver["connections"]
         if final is None:
             fail("stream", "no final stream report")
@@ -1338,8 +1467,13 @@ def main():
                 e2e.require(planned > 60, "not enough time before --deadline for a soak")
             args.work.mkdir(parents=True, exist_ok=True)
             root = Path(tempfile.mkdtemp(prefix="soak-", dir=args.work)).resolve()
-            vfs = os.statvfs(root)
-            report["free_gb_at_start"] = round(vfs.f_bavail * vfs.f_frsize / 1e9, 1)
+            free_gb = _free_gb(root)
+            report["free_gb_at_start"] = round(free_gb, 1)
+            if free_gb < args.min_free_gb:
+                report["stream"] = False
+                report["stream_reason"] = "not started (low disk)"
+                fail("disk", f"free space {free_gb} GB is under {args.min_free_gb} GB before start", fatal=True)
+                return 1
             engine = e2e.Engine(root, args.daemon)
             cfg = scene_setup(root, caps["record_codec"])
             soak = Soak(args, engine, caps, root)
@@ -1364,15 +1498,20 @@ def main():
                 e2e.require(args.no_stream, "the hardware profile needs a hardware H.264 encoder to stream")
             engine.apply(cfg)
             report["planned_minutes"] = round(planned / 60, 1)
+            free_gb = _free_gb(root)
+            if free_gb < args.min_free_gb:
+                fail("disk", f"free space {free_gb} GB is under {args.min_free_gb} GB before start", fatal=True)
+                return 1
             log(f"soak: {planned / 60:.1f} min, codec {caps['record_codec']}, stream {soak.stream_on}, "
                 f"seed {args.seed}, engine {root}")
             _, stop_report = soak.run(cfg, planned)
             report["session_minutes"] = round(getattr(soak, "session_seconds", 0) / 60, 1)
             report["analysis"] = analyze(soak, stop_report, args)
             signalled = any(f["kind"] == "interrupted" for f in FAILS)
+            low_disk = any(f["kind"] == "disk" and "free space" in f["message"] for f in FAILS)
             if PROFILE["strict"] and not args.no_crash_tests:
-                if soak.lost or signalled or engine.process.poll() is not None:
-                    log("crash tests skipped: the engine was lost or the run was interrupted")
+                if soak.lost or signalled or low_disk or engine.process.poll() is not None:
+                    log("crash tests skipped: the engine was lost, disk is low, or the run was interrupted")
                 else:
                     report["crash_tests"] = []
                     for label, paused in (("recording", False), ("paused", True)):
