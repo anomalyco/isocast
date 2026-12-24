@@ -475,7 +475,7 @@ fn replay_event(state: ReplayState) -> ObsEvent {
 }
 
 /// The OBS events between two setups.
-fn diff(old: &World, new: &World) -> Vec<ObsEvent> {
+pub(crate) fn diff(old: &World, new: &World) -> Vec<ObsEvent> {
     let mut out = Vec::new();
     // Scenes.
     let old_scenes: HashSet<&str> = old.scenes().iter().map(|s| s.id.as_str()).collect();
