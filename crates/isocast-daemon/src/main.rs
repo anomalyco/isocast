@@ -901,10 +901,14 @@ fn handle_tracked(
             audit.response(&refused);
             continue;
         }
-        let restricted = !caller.is_local() || scope.is_some();
+        let _caller = scope.as_ref().map(PluginCaller::set);
+        let _entered = callers::enter(caller.clone());
         let program = request.as_ref().is_ok_and(|request| match &request.method {
             Method::Snapshot(params) => {
-                restricted || (params.source.is_none() && params.scene.is_none() && !params.preview)
+                (params.source.is_none() && params.scene.is_none() && !params.preview) || {
+                    let _request_by = callers::enter_request_by(request.by.clone());
+                    !callers::is_local_unrestricted()
+                }
             }
             Method::Frame(params) => {
                 matches!(CanvasId::from_target(&params.target), Some((_, false)))
@@ -916,8 +920,6 @@ fn handle_tracked(
             request.as_ref().map(|request| &request.method),
             Ok(Method::RemotePairBegin)
         );
-        let _caller = scope.as_ref().map(PluginCaller::set);
-        let _entered = callers::enter(caller.clone());
         let response = match request {
             Ok(Request {
                 id,
@@ -1589,7 +1591,7 @@ struct Daemon {
     /// short finalizes recordings through the emergency stop.
     state: Critical<State>,
     /// Signalled when the engine has started, failed to start, or stopped.
-    engine_ready: Condvar,
+    engine_ready: std::sync::Condvar,
     /// The revision of the live setup last written to each collection and
     /// profile file. Held while writing them, so library changes and saves
     /// don't overlap.
@@ -3950,14 +3952,14 @@ impl Daemon {
         };
         let preview = state.preview.clone();
         drop(state);
-        let local_owner = callers::is_local_owner();
+        let local_owner = callers::is_local_unrestricted();
         let is_program = params.source.is_none() && params.scene.is_none() && !params.preview;
         if covered && !local_owner && !is_program {
             return Err(RpcError {
                 code: RpcError::NOT_PERMITTED,
                 message: "Cover is on; snapshots of sources, scenes and preview are refused from \
-                          plugins and other computers while covered (turn Cover off, or request \
-                          the program snapshot with no source or scene)"
+                          MCP clients, plugins and other computers while covered (turn Cover off, \
+                          or request the program snapshot with no source or scene)"
                     .into(),
             });
         }
@@ -4089,6 +4091,12 @@ impl Daemon {
                 };
                 let Some(id) = id else {
                     if covered && !params.preview {
+                        if !local_owner {
+                            return Err(failed(anyhow::anyhow!(
+                                "the program is covered and black (cover.scene isn't set), so \
+                                 there is nothing to draw"
+                            )));
+                        }
                         return Err(failed(anyhow::anyhow!(
                             "the program is covered and black (cover.scene isn't set), so there \
                              is nothing to draw; give a scene: {}",
@@ -9854,6 +9862,48 @@ encoder = { codec = "hevc", quality = 70 }
                 })
                 .unwrap_err();
             assert_eq!(err.code, RpcError::NOT_PERMITTED);
+        }
+        // Local MCP callers are also refused named source/scene/preview
+        // snapshots while covered (and virtual_camera_install), while the bare
+        // program snapshot passes the Cover gate and local non-MCP callers stay
+        // unrestricted.
+        for label in ["mcp", "mcp:test"] {
+            let _mcp = callers::enter_request_by(Some(label.into()));
+            for params in [
+                SnapshotParams {
+                    source: Some("test-pattern".into()),
+                    ..Default::default()
+                },
+                SnapshotParams {
+                    scene: Some("live".into()),
+                    ..Default::default()
+                },
+                SnapshotParams {
+                    preview: true,
+                    ..Default::default()
+                },
+            ] {
+                let err = daemon.snapshot(params).unwrap_err();
+                assert_eq!(err.code, RpcError::NOT_PERMITTED, "{label}: {err:?}");
+            }
+            let program = daemon.snapshot(SnapshotParams::default()).unwrap_err();
+            assert_eq!(program.code, RpcError::WRONG_STATE, "{label}: {program:?}");
+            let install = daemon.virtual_camera_install().unwrap_err();
+            assert_eq!(
+                install.code,
+                RpcError::NOT_PERMITTED,
+                "{label}: {install:?}"
+            );
+        }
+        for label in [None, Some("app"), Some("cli")] {
+            let _by = callers::enter_request_by(label.map(str::to_string));
+            let err = daemon
+                .snapshot(SnapshotParams {
+                    scene: Some("live".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(err.code, RpcError::WRONG_STATE, "{label:?}: {err:?}");
         }
     }
 

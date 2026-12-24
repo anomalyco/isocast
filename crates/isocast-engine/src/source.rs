@@ -3155,7 +3155,7 @@ fn media<P: Platform>(
     settings: &MediaSource,
     setup: &Setup,
     timeline: &Arc<Timeline>,
-    stinger: Option<(MediaInfo, Arc<parking_lot::Mutex<StingerAudio>>)>,
+    stinger: Option<(MediaInfo, Arc<crate::record::Lock<StingerAudio>>)>,
 ) -> Result<Opened<P>> {
     let files: Vec<std::path::PathBuf> = settings.files.iter().map(|f| expand_home(f)).collect();
     // Every file is checked now, so a missing one fails before recording.
@@ -3465,7 +3465,7 @@ pub(crate) fn stinger<P: Platform>(
     id: &str,
     file: &str,
     timeline: &Arc<Timeline>,
-    sound: &Arc<parking_lot::Mutex<StingerAudio>>,
+    sound: &Arc<crate::record::Lock<StingerAudio>>,
 ) -> Result<Stinger<P>> {
     let kind = SourceKind::Media(MediaSource {
         files: vec![file.to_string()],
@@ -3502,7 +3502,7 @@ fn stinger_native<P: Platform>(
     id: &str,
     file: &str,
     timeline: &Arc<Timeline>,
-    sound: Arc<parking_lot::Mutex<StingerAudio>>,
+    sound: Arc<crate::record::Lock<StingerAudio>>,
 ) -> Result<Stinger<P>> {
     let info = platform.media_info(&expand_home(file))?;
     if info.video.is_none() {
@@ -3539,7 +3539,7 @@ struct Playlist {
     repeat: bool,
     /// Play from the start each time it comes on air, and only then.
     restart: bool,
-    stinger: Option<Arc<parking_lot::Mutex<StingerAudio>>>,
+    stinger: Option<Arc<crate::record::Lock<StingerAudio>>>,
     /// When this source instance opened, so reopening while already on air
     /// starts from now in A/V sync instead of replaying past time.
     opened_at: Time,

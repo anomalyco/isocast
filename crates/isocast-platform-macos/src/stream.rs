@@ -523,7 +523,12 @@ impl VideoEncoder for H264Encoder {
     }
 
     fn encode(&mut self, input: &PixelBuffer, pts: Time, keyframe: bool) -> Result<()> {
-        let Some(frame) = input.retain(isocast_engine::FrameUse::Auxiliary) else {
+        let usage = if self.low_latency {
+            isocast_engine::FrameUse::Auxiliary
+        } else {
+            isocast_engine::FrameUse::Streaming
+        };
+        let Some(frame) = input.retain(usage) else {
             self.output.dropped.fetch_add(1, Ordering::Relaxed);
             self.output.sync_drops.fetch_add(1, Ordering::Relaxed);
             return Ok(());

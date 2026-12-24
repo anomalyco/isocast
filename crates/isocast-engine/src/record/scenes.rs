@@ -12,10 +12,10 @@
 //! a canvas frame however often it changes; text read from a file is
 //! looked at twice a second.
 
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -374,13 +374,14 @@ fn run<F: Clone>(
                 match wait {
                     Some(wait) => {
                         let timeout = input.wait_for(&shared.wake, wait);
-                        // A file text content shows changed: resolve.
-                        if timeout.timed_out()
-                            && !input.data
-                            && resolver.contents.reads_files()
-                            && resolver.contents.files_changed()
-                        {
-                            input.data = true;
+                        // A file text content shows changed: stat off the lock.
+                        if timeout.timed_out() && !input.data && resolver.contents.reads_files() {
+                            drop(input);
+                            let changed = resolver.contents.files_changed();
+                            input = shared.input.lock();
+                            if changed {
+                                input.data = true;
+                            }
                         }
                     }
                     None => input.wait(&shared.wake),

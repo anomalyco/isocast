@@ -519,6 +519,13 @@ impl Daemon {
         &self,
         params: FolderRootsSetParams,
     ) -> Result<FolderRoots, RpcError> {
+        if !callers::is_local_unrestricted() {
+            return Err(refused(format!(
+                "folder_roots_set: MCP clients, plugins and other computers can't change allowed \
+                 folders; run `isocast roots set` on {}",
+                callers::machine_name()
+            )));
+        }
         if let Some(folders) = &params.folders {
             for (i, folder) in folders.iter().enumerate() {
                 let path = expand_home(folder);
@@ -1367,9 +1374,51 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
         });
         let _mcp = callers::enter_request_by(Some("mcp:test".into()));
 
-        // MCP cannot promote a recording folder into saved roots.
+        // MCP cannot promote a recording folder or change folder_roots_set.
         daemon.note_local_recording_folder(&outside.to_string_lossy());
         assert!(daemon.roots.saved().recording_folders.is_empty());
+        let set_err = daemon
+            .folder_roots_set(FolderRootsSetParams {
+                folders: Some(vec![outside.to_string_lossy().into_owned()]),
+            })
+            .unwrap_err();
+        assert_eq!(set_err.code, RpcError::NOT_PERMITTED, "{set_err:?}");
+        assert_eq!(
+            daemon.roots.saved().folders,
+            Some(vec![allowed.to_string_lossy().into_owned()])
+        );
+
+        // apply_checked dry_run enforces folder roots for MCP callers too.
+        let dry_err = daemon
+            .apply_checked(isocast_protocol::api::ApplyCheckedParams {
+                revision: None,
+                setup: Some(serde_json::json!({
+                    "version": 1,
+                    "name": "Dry Run",
+                    "canvas": { "width": 640, "height": 360, "fps": 30 },
+                    "sources": [{ "id": "bg", "kind": "color", "color": "#1a2b3c" }],
+                    "scenes": [{
+                        "id": "s1",
+                        "name": "One",
+                        "items": [{
+                            "source": "bg",
+                            "rect": { "x": 0, "y": 0, "width": 640, "height": 360 }
+                        }]
+                    }],
+                    "recording": {
+                        "folder": outside.to_string_lossy(),
+                        "program": { "enabled": true, "encoder": { "codec": "hevc" }, "audio": [] }
+                    }
+                })),
+                patch: None,
+                message: None,
+                by: None,
+                wait_seconds: None,
+                pictures: false,
+                dry_run: true,
+            })
+            .unwrap_err();
+        assert_eq!(dry_err.code, RpcError::NOT_PERMITTED, "{dry_err:?}");
 
         // Setup changes: inside allowed root passes; outside and developer fail.
         let mut old = Setup::quick(&["test-pattern".into()]).unwrap();

@@ -321,13 +321,7 @@ impl Scope {
     /// the plugin was removed or turned off. Checked on the request as
     /// parsed, so the method checked is the one that runs.
     pub fn refusal(&self, method: &Method) -> Option<String> {
-        let value = serde_json::to_value(method).ok();
-        let name = value
-            .as_ref()
-            .and_then(|value| value.get("method"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("?");
-        self.method_refusal(name)
+        self.method_refusal(method.name())
             .or_else(|| self.data_refusal(method))
             .or_else(|| match method {
                 Method::BugReport(params) if params.submit => Some(format!(

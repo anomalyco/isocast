@@ -788,7 +788,7 @@ struct Inner<P: Platform> {
     /// Physical camera and microphone ids claimed by running/opening sources,
     /// so USB port-change fallback never steals a device another source uses.
     device_claims: Arc<Mutex<crate::device_match::DeviceClaims>>,
-    wake: Condvar,
+    wake: std::sync::Condvar,
     /// Event-driven wait counters (leaf lock: never hold while locking another mutex).
     wait_state: Mutex<WaitState>,
     wait_cv: Condvar,
@@ -1485,7 +1485,7 @@ impl<P: Platform> Engine<P> {
             wanted: Critical::new(false),
             opening: Mutex::new(HashSet::new()),
             device_claims: Arc::default(),
-            wake: Condvar::new(),
+            wake: std::sync::Condvar::new(),
             wait_state: Mutex::new(WaitState::default()),
             wait_cv: Condvar::new(),
             camera_source: Mutex::new(None),
