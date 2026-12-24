@@ -1,0 +1,697 @@
+/// Non-blocking Unix-socket I/O and per-tile `shared_frames` state machine.
+/// Keeps every displayed IOSurface slot until its replacement has been
+/// committed AND flushed by Core Animation AND `IOSurfaceIsInUse` returns 0,
+/// so neither torn frames nor pre-Cover frames can ever be released early.
+namespace projector
+
+pub const FEED_INBOX_CAP: u64 = 8192
+pub const FEED_OUTBOX_CAP: u64 = 2048
+pub const MAX_RETIRED: u64 = 24
+pub const PENDING_SEQ: u64 = std.u64.MAX
+pub const FETCH_TIMEOUT_MS: u32 = 2000
+pub const WITHDRAWN_TIMEOUT_NS: u64 = 2000000000 // 2 s
+pub const BACKOFF_MIN_MS: u64 = 100
+pub const BACKOFF_MAX_MS: u64 = 3000
+
+@derive(Copy, Eq)
+pub enum IoStep {
+    Moved(u64)
+    Blocked
+    Eof
+    Failed
+}
+
+pub fn fd_connect_unix(path: str) -> i32 needs { std.os.Libc } {
+    try {
+        let fd = std.os.unix_connect_nonblocking(path)?
+        std.os.into_raw(move fd)
+    } catch {
+        std.os.Errno { .. } => -1
+    }
+}
+
+pub fn fd_close(raw: i32) needs { std.os.Libc } {
+    if raw >= 0 {
+        std.os.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+/// Reads up to `max_bytes` into `into` without exceeding `into`'s spare space
+/// when the caller passes `cap - len`.
+pub fn fd_read_some(raw: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { std.os.Libc } {
+    if max_bytes == 0 { return .Blocked }
+    let f = std.os.from_raw(raw)
+    let res: IoStep = loop (tries: u64 = 0) {
+        let step: Option<IoStep> = try {
+            let n = into.read_from_fd_upto(f, max_bytes)?
+            .Some(if n == 0 { .Eof } else { .Moved(n) })
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { .Some(.Blocked) }
+                else if code == std.os.EINTR && tries < 4 { .None }
+                else { .Some(.Failed) }
+            }
+        }
+        if step is .Some(s) { break s }
+        continue(tries + 1)
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+/// Writes `outbox` to `raw` until empty or `EAGAIN`, consuming written bytes.
+/// Updates `kqueue` write interest only when `watching_write` transitions.
+pub fn fd_flush(tag: u32, raw: i32, mut outbox: std.bytes.Bytes, mut watching_write: bool) -> bool needs { std.os.Libc, MacHost } {
+    if raw < 0 { return false }
+    let total = outbox.len()
+    let at: u64 = 0
+    let ok = true
+    while at < total {
+        let slice = outbox.view_range(at, total)
+        let r: i64 = try {
+            std.os.Libc.write(raw, slice)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { -2 }
+                else if code == std.os.EINTR { -3 }
+                else { -1 }
+            }
+        }
+        if r > 0 {
+            at += r.to_u64()
+        } else if r == -3 {
+            continue
+        } else if r == -2 {
+            break
+        } else {
+            ok = false
+            break
+        }
+    }
+    if at > 0 { outbox.consume(at) }
+    if !ok { return false }
+    let need_w = !outbox.is_empty()
+    if need_w != watching_write {
+        watching_write = need_w
+        let _ = MacHost.watch_fd(tag, raw, 1, if need_w { 1 } else { 0 })
+    }
+    true
+}
+
+pub fn next_backoff_ms(cur: u64) -> u64 {
+    if cur < BACKOFF_MIN_MS { return BACKOFF_MIN_MS }
+    let doubled = cur * 2
+    if doubled > BACKOFF_MAX_MS { BACKOFF_MAX_MS } else { doubled }
+}
+
+@derive(Copy, Eq)
+pub struct HeldSlot {
+    pub generation: u64 = 0
+    pub slot: u32 = 0
+    pub handle: u32 = 0
+    pub owns_handle: bool = false
+    pub replace_seq: u64 = 0
+    pub retired_at_ns: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum FeedPhase {
+    Idle
+    AwaitingReply
+    Streaming
+    Backoff
+}
+
+pub struct Stats {
+    pub start_ns: u64 = 0
+    pub first_frame_ns: u64 = 0
+    pub frames_rx: u64 = 0
+    pub frames_presented: u64 = 0
+    pub frames_distinct: u64 = 0
+    pub frames_skipped: u64 = 0
+    pub frames_released: u64 = 0
+    pub commits: u64 = 0
+    pub rings_fetched: u64 = 0
+    pub rings_refused: u64 = 0
+    pub reconnects: u64 = 0
+    pub warm_allocs_base: u64 = 0
+    pub warm_bytes_base: u64 = 0
+    pub warm_armed: bool = false
+    pub warm_frames: u64 = 0
+    pub last_ring_w: u32 = 0
+    pub last_ring_h: u32 = 0
+    pub last_ring_fmt: u32 = 0
+    pub ring_event_pending: bool = false
+    pub first_frame_pending: bool = false
+}
+
+pub struct Feed {
+    pub tile_idx: u32
+    pub target: str = ""
+    pub is_program: bool = false
+    pub want_w: u32 = 960
+    pub want_h: u32 = 540
+    pub want_fps: u32 = 60
+    pub sent_w: u32 = 0
+    pub sent_h: u32 = 0
+    pub sent_fps: u32 = 0
+    pub slots_cfg: u32 = DEFAULT_SLOTS
+    pub default_cs: u32 = CS_SRGB
+    pub stream_cs: u32 = CS_SRGB
+
+    pub phase: FeedPhase = .Idle
+    pub fd: i32 = -1
+    pub watching_write: bool = false
+    pub service: str = ""
+    pub inbox: std.bytes.Bytes
+    pub outbox: std.bytes.Bytes
+
+    pub ring_gen: u64 = 0
+    pub ring_slots: u32 = 0
+    pub ring_w: u32 = 0
+    pub ring_h: u32 = 0
+    pub ring_fmt: u32 = 0
+    pub ring_handles: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    pub withdrawn_gen: u64 = 0
+    pub withdrawn_at_ns: u64 = 0
+
+    pub has_staged: bool = false
+    pub staged: HeldSlot = HeldSlot {}
+    pub staged_time_ns: u64 = 0
+    pub has_showing: bool = false
+    pub showing: HeldSlot = HeldSlot {}
+    pub retired: Vec<HeldSlot>
+    pub reap_delay_ms: u64 = 25
+    pub last_reap_ns: u64 = 0
+    pub last_present_ns: u64 = 0
+    pub last_time_ns: u64 = 0
+    pub ever_presented: bool = false
+    pub has_message: bool = false
+    pub last_error: str = ""
+
+    pub retry_at_ns: u64 = 0
+    pub backoff_ms: u64 = 0
+    pub ever_connected: bool = false
+    pub bufs_ready: bool = false
+    pub fetch_handles: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    pub fetch_meta: [u32; 4] = [0, 0, 0, 0]
+}
+
+pub fn Feed.new(tile_idx: u32, slots_cfg: u32, default_cs: u32) -> Feed {
+    Feed {
+        tile_idx,
+        slots_cfg,
+        default_cs,
+        stream_cs: default_cs,
+        inbox: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        retired: Vec.new(),
+    }
+}
+
+priv fn Feed.ensure_buffers(mut f: Feed) {
+    if f.inbox.cap() < FEED_INBOX_CAP { f.inbox.reserve(FEED_INBOX_CAP - f.inbox.len()) }
+    if f.outbox.cap() < FEED_OUTBOX_CAP { f.outbox.reserve(FEED_OUTBOX_CAP - f.outbox.len()) }
+    if !f.bufs_ready {
+        f.retired = Vec.with_capacity(MAX_RETIRED)
+        f.bufs_ready = true
+    }
+}
+
+priv fn Feed.release_all_handles(mut f: Feed) needs { MacHost } {
+    if f.has_staged && f.staged.owns_handle {
+        MacHost.surface_release(f.staged.handle)
+    }
+    f.has_staged = false
+    f.staged = HeldSlot {}
+    f.staged_time_ns = 0
+    if f.has_showing && f.showing.owns_handle {
+        MacHost.surface_release(f.showing.handle)
+    }
+    f.has_showing = false
+    f.showing = HeldSlot {}
+    for i in 0..f.retired.len() {
+        if f.retired[i].owns_handle {
+            MacHost.surface_release(f.retired[i].handle)
+        }
+    }
+    f.retired.clear()
+    for i in 0..f.ring_slots.to_u64() {
+        if f.ring_handles[i] != 0 {
+            MacHost.surface_release(f.ring_handles[i])
+            f.ring_handles[i] = 0
+        }
+    }
+    f.ring_gen = 0
+    f.ring_slots = 0
+    f.withdrawn_gen = 0
+    f.withdrawn_at_ns = 0
+}
+
+pub fn Feed.close(mut f: Feed, clear_layer: bool) needs { std.os.Libc, MacHost } {
+    if f.fd >= 0 {
+        MacHost.unwatch_fd(f.tile_idx)
+        fd_close(f.fd)
+        f.fd = -1
+    }
+    f.watching_write = false
+    f.inbox.clear()
+    f.outbox.clear()
+    if clear_layer {
+        MacHost.tile_set_surface(f.tile_idx, 0)
+    }
+    f.release_all_handles()
+    f.phase = .Idle
+    f.sent_w = 0
+    f.sent_h = 0
+    f.sent_fps = 0
+    f.reap_delay_ms = 25
+}
+
+pub fn Feed.set_message(mut f: Feed, msg: str) needs { MacHost } {
+    if msg.is_empty() {
+        if f.has_message {
+            MacHost.tile_set_message(f.tile_idx, "")
+            f.has_message = false
+        }
+        return
+    }
+    MacHost.tile_set_message(f.tile_idx, msg)
+    f.has_message = true
+}
+
+pub fn Feed.fail_backoff(mut f: Feed, reason: str, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+    let was_conn = f.ever_connected
+    f.close(true)
+    if was_conn { stats.reconnects += 1 }
+    f.backoff_ms = next_backoff_ms(f.backoff_ms)
+    f.retry_at_ns = now_ns + f.backoff_ms * 1000000
+    f.phase = .Backoff
+    f.last_error = reason.clone()
+    f.set_message(reason)
+}
+
+pub fn Feed.connect(mut f: Feed, socket: str, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+    if f.target.is_empty() { return }
+    f.ensure_buffers()
+    let raw = fd_connect_unix(socket)
+    if raw < 0 {
+        f.fail_backoff("Waiting for isocastd…", now_ns, mut stats)
+        return
+    }
+    f.fd = raw
+    f.watching_write = false
+    f.inbox.clear()
+    f.outbox.clear()
+    if MacHost.watch_fd(f.tile_idx, raw, 1, 0) == 0 {
+        f.fail_backoff("Could not watch socket", now_ns, mut stats)
+        return
+    }
+    let w = if f.want_w < 16 { 16 } else { f.want_w }
+    let h = if f.want_h < 16 { 16 } else { f.want_h }
+    let fps = if f.want_fps < 1 { 30 } else if f.want_fps > 60 { 60 } else { f.want_fps }
+    encode_shared_frames(mut f.outbox, 1, f.target, w, h, fps, f.slots_cfg)
+    f.sent_w = w
+    f.sent_h = h
+    f.sent_fps = fps
+    f.phase = .AwaitingReply
+    if !fd_flush(f.tile_idx, f.fd, mut f.outbox, mut f.watching_write) {
+        f.fail_backoff("Lost connection to isocastd", now_ns, mut stats)
+    }
+}
+
+pub fn Feed.send_want_updates(mut f: Feed, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+    if !(f.phase is .Streaming) || f.fd < 0 { return }
+    let w = if f.want_w < 16 { 16 } else { f.want_w }
+    let h = if f.want_h < 16 { 16 } else { f.want_h }
+    let fps = if f.want_fps < 1 { 1 } else if f.want_fps > 60 { 60 } else { f.want_fps }
+    let dirty = false
+    if w != f.sent_w || h != f.sent_h {
+        encode_size(mut f.outbox, w, h)
+        f.sent_w = w
+        f.sent_h = h
+        dirty = true
+    }
+    if fps != f.sent_fps {
+        encode_fps(mut f.outbox, fps)
+        f.sent_fps = fps
+        dirty = true
+    }
+    if dirty && !fd_flush(f.tile_idx, f.fd, mut f.outbox, mut f.watching_write) {
+        f.fail_backoff("Lost connection to isocastd", now_ns, mut stats)
+    }
+}
+
+priv fn Feed.install_ring(mut f: Feed, rm: RingMsg, update_aspect: bool, now_ns: u64, mut stats: Stats) -> bool needs { std.os.Libc, MacHost } {
+    let cs: u32 = if rm.color_space >= 0 { rm.color_space.to_u32() } else { f.stream_cs }
+    let rc = MacHost.surface_fetch_ring(
+        f.service,
+        rm.token,
+        rm.slots,
+        cs,
+        FETCH_TIMEOUT_MS,
+        mut f.fetch_handles,
+        mut f.fetch_meta,
+    )
+    if rc == FETCH_REFUSED {
+        // Rapid resize replaced this ring before we fetched it. Keep showing
+        // the prior ring and wait gracefully for the successor `ring` event.
+        stats.rings_refused += 1
+        f.withdrawn_gen = rm.generation
+        f.withdrawn_at_ns = now_ns
+        return true
+    }
+    if rc != FETCH_OK {
+        f.fail_backoff(fetch_error_text(rc), now_ns, mut stats)
+        return false
+    }
+    // Transfer ownership of any still-displayed or still-retired handles from
+    // the outgoing ring; release unused outgoing handles immediately.
+    let old_gen = f.ring_gen
+    for k in 0..f.ring_slots.to_u64() {
+        let h = f.ring_handles[k]
+        f.ring_handles[k] = 0
+        if h == 0 { continue }
+        let ku = k.to_u32()
+        let kept = false
+        if f.has_showing && f.showing.generation == old_gen && f.showing.slot == ku {
+            f.showing.owns_handle = true
+            kept = true
+        } else if f.has_staged && f.staged.generation == old_gen && f.staged.slot == ku {
+            f.staged.owns_handle = true
+            kept = true
+        } else {
+            for j in 0..f.retired.len() {
+                if f.retired[j].generation == old_gen && f.retired[j].slot == ku {
+                    f.retired[j].owns_handle = true
+                    kept = true
+                    break
+                }
+            }
+        }
+        if !kept { MacHost.surface_release(h) }
+    }
+    for k in 0..rm.slots.to_u64() {
+        f.ring_handles[k] = f.fetch_handles[k]
+        f.fetch_handles[k] = 0
+    }
+    f.ring_gen = rm.generation
+    f.ring_slots = rm.slots
+    f.ring_w = f.fetch_meta[0]
+    f.ring_h = f.fetch_meta[1]
+    f.ring_fmt = f.fetch_meta[2]
+    f.withdrawn_gen = 0
+    f.withdrawn_at_ns = 0
+    stats.rings_fetched += 1
+    stats.last_ring_w = f.ring_w
+    stats.last_ring_h = f.ring_h
+    stats.last_ring_fmt = f.ring_fmt
+    stats.ring_event_pending = true
+    if update_aspect && f.ring_w > 0 && f.ring_h > 0 {
+        MacHost.tile_set_aspect(f.tile_idx, f.ring_w.to_f64() / f.ring_h.to_f64())
+    }
+    true
+}
+
+/// Stages the newest frame without touching CALayer yet, so multiview can
+/// commit several tiles in one CATransaction. Any superseded staged slot was
+/// never assigned to a CALayer and is released immediately.
+priv fn Feed.stage_frame(mut f: Feed, fm: FrameMsg, mut stats: Stats) needs { MacHost } {
+    if fm.generation != f.ring_gen || fm.slot >= f.ring_slots {
+        encode_release(mut f.outbox, fm.generation, fm.slot)
+        stats.frames_released += 1
+        return
+    }
+    if f.has_staged && f.staged.generation == fm.generation && f.staged.slot == fm.slot {
+        return
+    }
+    if f.has_showing && f.showing.generation == fm.generation && f.showing.slot == fm.slot {
+        return
+    }
+    let handle = f.ring_handles[fm.slot.to_u64()]
+    if handle == 0 {
+        encode_release(mut f.outbox, fm.generation, fm.slot)
+        stats.frames_released += 1
+        return
+    }
+    if f.has_staged {
+        encode_release(mut f.outbox, f.staged.generation, f.staged.slot)
+        stats.frames_released += 1
+        stats.frames_skipped += 1
+        if f.staged.owns_handle { MacHost.surface_release(f.staged.handle) }
+    }
+    f.staged = HeldSlot {
+        generation: fm.generation,
+        slot: fm.slot,
+        handle,
+        owns_handle: false,
+        replace_seq: 0,
+        retired_at_ns: 0,
+    }
+    f.staged_time_ns = fm.time_ns
+    f.has_staged = true
+}
+
+/// Assigns the staged frame to `f`'s CALayer, retiring the prior displayed
+/// slot with `PENDING_SEQ` (caller must commit and call `stamp_commit`).
+pub fn Feed.flush_staged(mut f: Feed, now_ns: u64, mut stats: Stats) -> bool needs { std.os.Libc, MacHost } {
+    if !f.has_staged || f.fd < 0 { return false }
+    let next = f.staged
+    let time_ns = f.staged_time_ns
+    f.has_staged = false
+    f.staged = HeldSlot {}
+    f.staged_time_ns = 0
+    if f.has_showing {
+        if f.retired.len() >= MAX_RETIRED {
+            if next.owns_handle { MacHost.surface_release(next.handle) }
+            // Never release a possibly-in-use slot early; reset stream cleanly.
+            f.fail_backoff("Surface retirement queue full", now_ns, mut stats)
+            return false
+        }
+        let prev = f.showing
+        prev.replace_seq = PENDING_SEQ
+        prev.retired_at_ns = now_ns
+        f.retired.push(prev)
+    }
+    MacHost.tile_set_surface(f.tile_idx, next.handle)
+    f.showing = next
+    f.has_showing = true
+    f.reap_delay_ms = f.base_reap_ms()
+    if f.has_message { f.set_message("") }
+    if !f.last_error.is_empty() { f.last_error = "" }
+    if !f.ever_presented || time_ns != f.last_time_ns {
+        stats.frames_distinct += 1
+    }
+    f.last_time_ns = time_ns
+    f.last_present_ns = now_ns
+    f.ever_presented = true
+    stats.frames_presented += 1
+    if stats.first_frame_ns == 0 {
+        stats.first_frame_ns = now_ns
+        stats.first_frame_pending = true
+    }
+    if stats.warm_armed {
+        stats.warm_frames += 1
+    }
+    true
+}
+
+/// Drains all available bytes on `f.fd`, staging the newest `frame` event
+/// and releasing any skipped unshown slots at once.
+pub fn Feed.on_readable(mut f: Feed, update_aspect: bool, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+    if f.fd < 0 { return }
+    let reads: u64 = 0
+    while reads < 16 && f.fd >= 0 {
+        reads += 1
+        let spare = if f.inbox.len() < FEED_INBOX_CAP { FEED_INBOX_CAP - f.inbox.len() } else { 0 }
+        let step = fd_read_some(f.fd, mut f.inbox, spare)
+        let saw_eof = step is .Eof
+        if step is .Failed {
+            f.fail_backoff("Lost connection to isocastd", now_ns, mut stats)
+            return
+        }
+        let blocked = step is .Blocked
+        if blocked && f.inbox.is_empty() { break }
+
+        let n = f.inbox.len()
+        let at: u64 = 0
+        while at < n {
+            let nl = std.bytes.find_byte(f.inbox, at, n, '\n')
+            if nl == n { break }
+            let line_len = nl - at
+            if line_len > MAX_SHARED_LINE {
+                f.fail_backoff("shared_frames event exceeded 4096 bytes", now_ns, mut stats)
+                return
+            }
+            let end_ix = if line_len > 0 && f.inbox.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+            if f.phase is .AwaitingReply {
+                let rep = parse_stream_reply(f.inbox.view_range(at, end_ix))
+                match rep {
+                    .Ok(info) => {
+                        f.service = info.service
+                        f.stream_cs = if info.color_space >= 0 { info.color_space.to_u32() } else { f.default_cs }
+                        f.phase = .Streaming
+                        f.backoff_ms = 0
+                        f.ever_connected = true
+                        f.send_want_updates(now_ns, mut stats)
+                        if f.fd < 0 { return }
+                    }
+                    .Err(msg) => {
+                        f.fail_backoff(msg, now_ns, mut stats)
+                        return
+                    }
+                }
+            } else {
+                let ev = parse_shared_event(f.inbox.view_range(at, end_ix))
+                match ev {
+                    .Frame(fm) => {
+                        stats.frames_rx += 1
+                        f.stage_frame(fm, mut stats)
+                    }
+                    .Ring(rm) => {
+                        if !f.install_ring(rm, update_aspect, now_ns, mut stats) {
+                            return
+                        }
+                    }
+                    .End(why) => {
+                        f.fail_backoff(why, now_ns, mut stats)
+                        return
+                    }
+                    .Ignore => {}
+                }
+            }
+            at = nl + 1
+        }
+        if at > 0 { f.inbox.consume(at) }
+        if f.inbox.len() > MAX_SHARED_LINE {
+            f.fail_backoff("shared_frames event exceeded 4096 bytes", now_ns, mut stats)
+            return
+        }
+        if saw_eof {
+            f.fail_backoff("Reconnecting to isocastd…", now_ns, mut stats)
+            return
+        }
+        if blocked { break }
+    }
+    if f.fd >= 0 && !f.outbox.is_empty() {
+        if !fd_flush(f.tile_idx, f.fd, mut f.outbox, mut f.watching_write) {
+            f.fail_backoff("Lost connection to isocastd", now_ns, mut stats)
+        }
+    }
+}
+
+pub fn Feed.on_writable(mut f: Feed, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+    if f.fd < 0 { return }
+    if !fd_flush(f.tile_idx, f.fd, mut f.outbox, mut f.watching_write) {
+        f.fail_backoff("Lost connection to isocastd", now_ns, mut stats)
+    }
+}
+
+pub fn Feed.stamp_commit(mut f: Feed, seq: u64) {
+    for i in 0..f.retired.len() {
+        if f.retired[i].replace_seq == PENDING_SEQ {
+            f.retired[i].replace_seq = seq
+        }
+    }
+}
+
+/// Releases retired slots only after their replacement transaction has been
+/// committed AND flushed by Core Animation AND WindowServer no longer holds
+/// the IOSurface (`IOSurfaceIsInUse == 0`).
+pub fn Feed.reap_retired(mut f: Feed, committed_seq: u64, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+    if f.retired.is_empty() || f.fd < 0 { return }
+    let i: u64 = 0
+    let freed_any = false
+    let saw_in_use = false
+    while i < f.retired.len() {
+        let e = f.retired[i]
+        if e.replace_seq != PENDING_SEQ && committed_seq >= e.replace_seq {
+            if MacHost.surface_in_use(e.handle) == 0 {
+                encode_release(mut f.outbox, e.generation, e.slot)
+                stats.frames_released += 1
+                if e.owns_handle { MacHost.surface_release(e.handle) }
+                let last = f.retired.len() - 1
+                if i < last { f.retired[i] = f.retired[last] }
+                let _ = f.retired.pop() ?? HeldSlot {}
+                freed_any = true
+            } else {
+                saw_in_use = true
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    if freed_any {
+        f.reap_delay_ms = f.base_reap_ms()
+        f.last_reap_ns = now_ns
+        if !fd_flush(f.tile_idx, f.fd, mut f.outbox, mut f.watching_write) {
+            f.fail_backoff("Lost connection to isocastd", now_ns, mut stats)
+        }
+    } else if saw_in_use && now_ns >= f.last_reap_ns + f.reap_delay_ms * 1000000 {
+        f.last_reap_ns = now_ns
+        let next = f.reap_delay_ms * 2
+        f.reap_delay_ms = if next > 100 { 100 } else { next }
+    }
+}
+
+priv fn Feed.base_reap_ms(f: Feed) -> u64 {
+    let fps: u64 = if f.want_fps < 1 { 30 } else { f.want_fps.to_u64() }
+    let ms = (1000 / fps) + 10
+    if ms < 25 { 25 } else if ms > 50 { 50 } else { ms }
+}
+
+/// True when WindowServer still holds an already-replaced, already-committed
+/// IOSurface past `min_age_ns` (macOS 27 WindowServer caches one prior
+/// CALayer IOSurface for ~1 s after window open or idle-to-active transitions).
+pub fn Feed.has_pinned_retired(f: Feed, committed_seq: u64, now_ns: u64, min_age_ns: u64) -> bool needs { MacHost } {
+    for i in 0..f.retired.len() {
+        let e = f.retired[i]
+        if e.replace_seq != PENDING_SEQ && committed_seq >= e.replace_seq && now_ns >= e.retired_at_ns + min_age_ns {
+            if MacHost.surface_in_use(e.handle) != 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn Feed.held_current(f: Feed) -> u32 {
+    let n: u32 = if f.has_showing && f.showing.generation == f.ring_gen { 1 } else { 0 }
+    if f.has_staged && f.staged.generation == f.ring_gen { n += 1 }
+    for i in 0..f.retired.len() {
+        if f.retired[i].generation == f.ring_gen { n += 1 }
+    }
+    n
+}
+
+/// True when a staged frame should not wait for the multiview coalesce window
+/// (ring transition or ring nearly full).
+pub fn Feed.staged_urgent(f: Feed) -> bool {
+    if !f.has_staged { return false }
+    if f.staged.generation != f.ring_gen { return true }
+    f.ring_slots >= 2 && f.held_current() + 1 >= f.ring_slots
+}
+
+pub fn Feed.reap_wait_ms(f: Feed, cover_urgent: bool) -> i32 {
+    if f.retired.is_empty() || f.fd < 0 { return -1 }
+    if cover_urgent && f.is_program { return 4 }
+    for i in 0..f.retired.len() {
+        if f.retired[i].generation != f.ring_gen { return 4 }
+    }
+    if f.ring_slots >= 2 && f.held_current() + 1 >= f.ring_slots { return 4 }
+    f.reap_delay_ms.to_i32()
+}
+
+pub fn Feed.tick(mut f: Feed, socket: str, paused: bool, now_ns: u64, mut stats: Stats) needs { std.os.Libc, MacHost } {
+    if paused || f.target.is_empty() { return }
+    if f.phase is .Idle {
+        f.connect(socket, now_ns, mut stats)
+    } else if f.phase is .Backoff {
+        if now_ns >= f.retry_at_ns {
+            f.connect(socket, now_ns, mut stats)
+        }
+    } else if f.phase is .Streaming && f.withdrawn_gen != 0 {
+        if now_ns >= f.withdrawn_at_ns + WITHDRAWN_TIMEOUT_NS {
+            f.fail_backoff("Ring offer expired; reconnecting…", now_ns, mut stats)
+        }
+    }
+}

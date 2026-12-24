@@ -1,0 +1,1197 @@
+/// `isocast-projector` entry point and single-threaded, event-driven coordinator.
+/// Zero `PoolTasks`, zero `std.sync.Mutex`, zero `sched_yield`, zero polling,
+/// zero `CAMetalLayer` / Metal device.
+namespace projector
+
+priv const RESIZE_DEBOUNCE_NS: u64 = 100000000 // 100 ms
+priv const AWAY_GRACE_NS: u64 = 500000000      // 500 ms
+priv const PLACE_DEBOUNCE_NS: u64 = 500000000  // 500 ms
+priv const COVER_URGENT_NS: u64 = 1500000000   // 1.5 s
+priv const COVER_PIN_WAIT_NS: u64 = 100000000  // 100 ms (~6 vsyncs at 60 Hz)
+priv const COVER_BLANK_WAIT_NS: u64 = 40000000 // 40 ms (>2 vsyncs) after clearing to black
+priv const COALESCE_MIN_NS: u64 = 2000000      // 2 ms (1/4 of 120 Hz is 2.08 ms)
+priv const COALESCE_MAX_NS: u64 = 4500000      // 4.5 ms (1/4 of 60 Hz is 4.17 ms)
+priv const CTRL_READ_CHUNK: u64 = 16384
+
+/// Multiview CATransaction coalesce window: 1/4 of the display refresh period,
+/// clamped to [2 ms, 4.5 ms]. Used only when >1 tile is actively streaming and
+/// no Cover, clear, or UI update is pending.
+pub fn coalesce_window_ns(refresh_hz: u32) -> u64 {
+    let hz: u64 = if refresh_hz < 24 { 60 } else { refresh_hz.to_u64() }
+    let q = 1000000000 / (hz * 4)
+    if q < COALESCE_MIN_NS { COALESCE_MIN_NS } else if q > COALESCE_MAX_NS { COALESCE_MAX_NS } else { q }
+}
+
+@derive(Copy, Eq)
+priv enum RpcKind {
+    Status
+    Get
+    Action
+}
+
+@derive(Copy)
+priv struct PendingRpc {
+    id: u64
+    kind: RpcKind
+}
+
+priv struct CtrlConn {
+    tag: u32
+    fd: i32 = -1
+    watching_write: bool = false
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    backoff_ms: u64 = 0
+    retry_at_ns: u64 = 0
+}
+
+priv fn CtrlConn.new(tag: u32) -> CtrlConn {
+    CtrlConn {
+        tag,
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(1024),
+    }
+}
+
+priv fn CtrlConn.close(mut c: CtrlConn) needs { std.os.Libc, MacHost } {
+    if c.fd >= 0 {
+        MacHost.unwatch_fd(c.tag)
+        fd_close(c.fd)
+        c.fd = -1
+    }
+    c.watching_write = false
+    c.inbox.clear()
+    c.outbox.clear()
+}
+
+priv fn CtrlConn.fail(mut c: CtrlConn, now_ns: u64) needs { std.os.Libc, MacHost } {
+    c.close()
+    c.backoff_ms = next_backoff_ms(c.backoff_ms)
+    c.retry_at_ns = now_ns + c.backoff_ms * 1000000
+}
+
+priv fn CtrlConn.connect(mut c: CtrlConn, socket: str, now_ns: u64) -> bool needs { std.os.Libc, MacHost } {
+    let raw = fd_connect_unix(socket)
+    if raw < 0 {
+        c.fail(now_ns)
+        return false
+    }
+    c.fd = raw
+    c.watching_write = false
+    c.inbox.clear()
+    c.outbox.clear()
+    if MacHost.watch_fd(c.tag, raw, 1, 0) == 0 {
+        c.fail(now_ns)
+        return false
+    }
+    true
+}
+
+priv fn CtrlConn.flush(mut c: CtrlConn, now_ns: u64) -> bool needs { std.os.Libc, MacHost } {
+    if c.fd < 0 { return false }
+    if !fd_flush(c.tag, c.fd, mut c.outbox, mut c.watching_write) {
+        c.fail(now_ns)
+        return false
+    }
+    true
+}
+
+priv struct App {
+    cfg: Config
+    has_spec: bool
+    session: SessionState
+    has_status: bool = false
+    plans: Vec<TilePlan>
+    feeds: Vec<Feed>
+    watch: CtrlConn
+    rpc: CtrlConn
+    next_rpc_id: u64 = 1
+    pending_rpc: Vec<PendingRpc>
+    get_in_flight: bool = false
+    get_wanted_rev: u64 = 0
+    stdin_buf: std.bytes.Bytes
+    display_ids: Vec<str>
+    title: str = ""
+
+    win_w: u32 = 960
+    win_h: u32 = 540
+    is_fullscreen: bool = false
+    is_minimized: bool = false
+    has_initial_geom: bool = false
+    resize_at_ns: u64 = 0
+    away_at_ns: u64 = 0
+    paused: bool = false
+    place_at_ns: u64 = 0
+    cover_urgent_until_ns: u64 = 0
+    cover_on_ns: u64 = 0
+    cover_blanked_ns: u64 = 0
+    cover_cycled: bool = false
+    flush_next_tx: bool = false
+    commit_at_ns: u64 = 0
+    coalesce_ns: u64 = 4166666
+    quit: bool = false
+
+    stats: Stats
+    stats_buf: std.bytes.Bytes
+    place_rect: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    place_disp: [u8; 64] = [
+        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    ]
+}
+
+priv fn App.emit_err(mut a: App) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_err_bytes_no_sigpipe(a.stats_buf)?; true } catch { std.sys.IoError { .. } => false }
+    a.stats_buf.clear()
+}
+
+priv fn App.emit_stats(mut a: App, kind: str, now_ns: u64) needs { std.sys.Stdio, MacHost } {
+    let allocs = std.perf.heap_allocs()
+    let hbytes = std.perf.heap_bytes()
+    let warm_a = if a.stats.warm_armed && allocs >= a.stats.warm_allocs_base {
+        allocs - a.stats.warm_allocs_base
+    } else { 0 }
+    let warm_b = if a.stats.warm_armed && hbytes >= a.stats.warm_bytes_base {
+        hbytes - a.stats.warm_bytes_base
+    } else { 0 }
+    let ff_us = if a.stats.first_frame_ns >= a.stats.start_ns && a.stats.first_frame_ns > 0 {
+        (a.stats.first_frame_ns - a.stats.start_ns) / 1000
+    } else { 0 }
+    let up_ms = if now_ns >= a.stats.start_ns { (now_ns - a.stats.start_ns) / 1000000 } else { 0 }
+    let b = std.mem.replace(mut a.stats_buf, std.bytes.Bytes.new())
+    b.clear()
+    b.push_str("{\"event\":")
+    std.json.push_str(mut b, kind)
+    b.push_str(",\"wid\":")
+    b.push_u64(MacHost.window_id())
+    b.push_str(",\"uptime_ms\":")
+    b.push_u64(up_ms)
+    b.push_str(",\"first_frame_us\":")
+    b.push_u64(ff_us)
+    b.push_str(",\"rx\":")
+    b.push_u64(a.stats.frames_rx)
+    b.push_str(",\"presented\":")
+    b.push_u64(a.stats.frames_presented)
+    b.push_str(",\"distinct\":")
+    b.push_u64(a.stats.frames_distinct)
+    b.push_str(",\"skipped\":")
+    b.push_u64(a.stats.frames_skipped)
+    b.push_str(",\"released\":")
+    b.push_u64(a.stats.frames_released)
+    b.push_str(",\"commits\":")
+    b.push_u64(a.stats.commits)
+    b.push_str(",\"rings\":")
+    b.push_u64(a.stats.rings_fetched)
+    b.push_str(",\"rings_refused\":")
+    b.push_u64(a.stats.rings_refused)
+    b.push_str(",\"reconnects\":")
+    b.push_u64(a.stats.reconnects)
+    b.push_str(",\"ring_w\":")
+    b.push_u64(a.stats.last_ring_w.to_u64())
+    b.push_str(",\"ring_h\":")
+    b.push_u64(a.stats.last_ring_h.to_u64())
+    b.push_str(",\"ring_fmt\":")
+    b.push_u64(a.stats.last_ring_fmt.to_u64())
+    b.push_str(",\"live_surfaces\":")
+    b.push_u64(MacHost.surface_live_count().to_u64())
+    b.push_str(",\"paused\":")
+    b.push_str(if a.paused { "true" } else { "false" })
+    b.push_str(",\"cover\":")
+    b.push_str(if a.session.cover_on { "true" } else { "false" })
+    b.push_str(",\"heap_allocs\":")
+    b.push_u64(allocs)
+    b.push_str(",\"warm_frames\":")
+    b.push_u64(a.stats.warm_frames)
+    b.push_str(",\"warm_heap_allocs\":")
+    b.push_u64(warm_a)
+    b.push_str(",\"warm_heap_bytes\":")
+    b.push_u64(warm_b)
+    b.push_str("}\n")
+    a.stats_buf = b
+    a.emit_err()
+}
+
+priv fn App.rpc_send_status(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    if a.rpc.fd < 0 { return }
+    let id = a.next_rpc_id
+    a.next_rpc_id += 1
+    encode_simple_rpc(mut a.rpc.outbox, id, "status")
+    a.pending_rpc.push(PendingRpc { id, kind: .Status })
+    let _ = a.rpc.flush(now_ns)
+}
+
+priv fn App.rpc_send_get(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    if a.rpc.fd < 0 || a.get_in_flight { return }
+    let id = a.next_rpc_id
+    a.next_rpc_id += 1
+    encode_simple_rpc(mut a.rpc.outbox, id, "get")
+    a.pending_rpc.push(PendingRpc { id, kind: .Get })
+    a.get_in_flight = true
+    let _ = a.rpc.flush(now_ns)
+}
+
+priv fn App.ensure_rpc(mut a: App, now_ns: u64) -> bool needs { std.os.Libc, MacHost } {
+    if a.rpc.fd >= 0 { return true }
+    if a.rpc.connect(a.cfg.socket, now_ns) {
+        a.rpc.backoff_ms = 0
+        a.pending_rpc.clear()
+        a.get_in_flight = false
+        return true
+    }
+    false
+}
+
+priv fn App.sync_tiles(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    if !a.has_spec { return }
+    let multi = a.cfg.spec.view is .Multiview
+    MacHost.set_multiview(if multi { 1 } else { 0 })
+    let new_title = window_title(a.session, a.cfg.spec, a.cfg.title_override)
+    if new_title != a.title {
+        MacHost.set_title(new_title)
+        a.title = new_title
+    }
+    a.plans = build_tile_plans(a.session, a.cfg.spec, a.cfg.fps_override, a.has_status)
+    let count = a.plans.len()
+    for i in 0..MAX_TILES {
+        let iu = i.to_u32()
+        if i < count {
+            let p = a.plans[i]
+            // Preserve a single source feed's actual ring aspect once fetched.
+            let aspect = if !multi && (a.cfg.spec.view is .Source) && a.feeds[i].ring_w > 0 && a.feeds[i].ring_h > 0 {
+                a.feeds[i].ring_w.to_f64() / a.feeds[i].ring_h.to_f64()
+            } else {
+                p.aspect
+            }
+            MacHost.tile_config(iu, p.rect.x, p.rect.y, p.rect.w, p.rect.h, aspect, p.flags, p.tally, p.tag, p.name)
+        } else {
+            MacHost.tile_config(iu, 0.0, 0.0, 0.0, 0.0, 1.0, 0, TALLY_NONE, "", "")
+        }
+    }
+    MacHost.relayout()
+
+    for i in 0..MAX_TILES {
+        if i < count {
+            let target = a.plans[i].target.clone()
+            let is_prog = a.plans[i].is_program
+            let fps = a.plans[i].fps
+            let ph = a.plans[i].placeholder.clone()
+            let packed = MacHost.tile_pixel_size(i.to_u32())
+            let pw = (packed >> 32).to_u32()
+            let ph_px = (packed & 0xFFFFFFFF).to_u32()
+            let f = std.mem.replace(mut a.feeds[i], Feed.new(i.to_u32(), a.cfg.slots, a.cfg.color_space))
+            f.is_program = is_prog
+            f.want_w = if pw < 16 { 16 } else { pw }
+            f.want_h = if ph_px < 16 { 16 } else { ph_px }
+            f.want_fps = fps
+            if f.target != target {
+                f.close(true)
+                f.target = target
+                f.backoff_ms = 0
+                f.retry_at_ns = 0
+                f.ever_presented = false
+                f.ever_connected = false
+                f.last_error = ""
+                f.set_message(ph)
+                if !a.paused && !f.target.is_empty() {
+                    f.connect(a.cfg.socket, now_ns, mut a.stats)
+                }
+            } else if f.target.is_empty() {
+                f.set_message(ph)
+            } else if !a.paused {
+                f.send_want_updates(now_ns, mut a.stats)
+            }
+            a.feeds[i] = f
+        } else {
+            let f = std.mem.replace(mut a.feeds[i], Feed.new(i.to_u32(), a.cfg.slots, a.cfg.color_space))
+            if !f.target.is_empty() || f.fd >= 0 {
+                f.close(true)
+                f.target = ""
+                f.set_message("")
+            }
+            a.feeds[i] = f
+        }
+    }
+}
+
+priv fn App.apply_resize(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    a.resize_at_ns = 0
+    if !a.has_spec || a.paused { return }
+    let st = std.mem.replace(mut a.stats, Stats {})
+    let count = a.plans.len()
+    for f in mut a.feeds {
+        let i = f.tile_idx.to_u64()
+        if i >= count || f.target.is_empty() { continue }
+        let packed = MacHost.tile_pixel_size(f.tile_idx)
+        let pw = (packed >> 32).to_u32()
+        let ph = (packed & 0xFFFFFFFF).to_u32()
+        f.want_w = if pw < 16 { 16 } else { pw }
+        f.want_h = if ph < 16 { 16 } else { ph }
+        f.send_want_updates(now_ns, mut st)
+    }
+    a.stats = st
+}
+
+priv fn App.pause_feeds(mut a: App, clear_program: bool) needs { std.os.Libc, MacHost } {
+    a.away_at_ns = 0
+    a.commit_at_ns = 0
+    if a.paused {
+        if clear_program {
+            for f in mut a.feeds {
+                if f.is_program { MacHost.tile_set_surface(f.tile_idx, 0) }
+            }
+        }
+        return
+    }
+    a.paused = true
+    for f in mut a.feeds {
+        if f.fd >= 0 || !(f.phase is .Idle) {
+            f.close(clear_program && f.is_program)
+        }
+    }
+}
+
+priv fn App.resume_feeds(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    a.away_at_ns = 0
+    if !a.paused { return }
+    a.paused = false
+    let st = std.mem.replace(mut a.stats, Stats {})
+    let sock = a.cfg.socket.clone()
+    let count = a.plans.len()
+    for f in mut a.feeds {
+        let i = f.tile_idx.to_u64()
+        if i >= count || f.target.is_empty() { continue }
+        let packed = MacHost.tile_pixel_size(f.tile_idx)
+        let pw = (packed >> 32).to_u32()
+        let ph = (packed & 0xFFFFFFFF).to_u32()
+        f.want_w = if pw < 16 { 16 } else { pw }
+        f.want_h = if ph < 16 { 16 } else { ph }
+        f.backoff_ms = 0
+        f.retry_at_ns = 0
+        f.connect(sock, now_ns, mut st)
+    }
+    a.stats = st
+}
+
+priv fn App.on_cover_changed(mut a: App, rev: u64, on: bool, scene: str, now_ns: u64) needs { std.os.Libc, MacHost } {
+    if rev < a.session.cover_rev { return }
+    let was_on = a.session.cover_on
+    a.session.cover_rev = rev
+    a.session.cover_on = on
+    a.session.cover_scene = scene.clone()
+    if on {
+        a.cover_urgent_until_ns = now_ns + COVER_URGENT_NS
+        if !was_on {
+            a.cover_on_ns = now_ns
+            a.cover_blanked_ns = 0
+            a.cover_cycled = false
+        }
+        a.flush_next_tx = true
+        if a.paused || a.away_at_ns != 0 {
+            // Never let a hidden/occluded projector keep a pre-Cover picture or
+            // stall isocastd's Cover confirmation deadline.
+            a.pause_feeds(true)
+        }
+    } else {
+        a.cover_urgent_until_ns = 0
+        a.cover_on_ns = 0
+        a.cover_blanked_ns = 0
+        a.cover_cycled = false
+    }
+    if was_on != on && (a.cfg.spec.view is .Multiview) {
+        a.sync_tiles(now_ns)
+    }
+}
+
+priv fn App.on_watch_disconnect(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    a.watch.fail(now_ns)
+    a.session.cover_rev = 0
+    a.has_status = false
+    MacHost.surface_invalidate_service()
+    if a.paused {
+        for f in mut a.feeds {
+            if f.is_program { MacHost.tile_set_surface(f.tile_idx, 0) }
+        }
+    }
+}
+
+priv fn App.on_watch_readable(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    if a.watch.fd < 0 { return }
+    let need_sync = false
+    let reads: u64 = 0
+    while reads < 16 && a.watch.fd >= 0 {
+        reads += 1
+        let step = fd_read_some(a.watch.fd, mut a.watch.inbox, CTRL_READ_CHUNK)
+        let saw_eof = step is .Eof
+        if step is .Failed { a.on_watch_disconnect(now_ns); return }
+        let blocked = step is .Blocked
+        if blocked && a.watch.inbox.is_empty() { break }
+
+        let n = a.watch.inbox.len()
+        let at: u64 = 0
+        while at < n {
+            let nl = std.bytes.find_byte(a.watch.inbox, at, n, '\n')
+            if nl == n { break }
+            if nl - at > MAX_CTRL_LINE { a.on_watch_disconnect(now_ns); return }
+            let end_ix = if nl > at && a.watch.inbox.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+            let msg = parse_watch_line(a.watch.inbox.view_range(at, end_ix), mut a.session)
+            match msg {
+                .Live => {
+                    a.watch.backoff_ms = 0
+                    need_sync = true
+                    if a.ensure_rpc(now_ns) { a.rpc_send_status(now_ns) }
+                    for f in mut a.feeds {
+                        if f.phase is .Backoff { f.retry_at_ns = now_ns }
+                    }
+                }
+                .SetupChanged(rev) => {
+                    if rev > a.session.revision {
+                        a.get_wanted_rev = rev
+                        if a.ensure_rpc(now_ns) { a.rpc_send_get(now_ns) }
+                    }
+                }
+                .SceneChanged(sc) => {
+                    if a.session.program_scene != sc {
+                        a.session.program_scene = sc
+                        if a.cfg.spec.view is .Multiview { need_sync = true }
+                    }
+                }
+                .PreviewChanged(sc) => {
+                    if a.session.preview_scene != sc {
+                        a.session.preview_scene = sc
+                        if a.cfg.spec.view is .Multiview | .Preview { need_sync = true }
+                    }
+                }
+                .PreviewCleared => {
+                    if !a.session.preview_scene.is_empty() {
+                        a.session.preview_scene = ""
+                        if a.cfg.spec.view is .Multiview | .Preview { need_sync = true }
+                    }
+                }
+                .CanvasScene { canvas, scene } => {
+                    let ix = a.session.find_extra(canvas)
+                    if ix >= 0 {
+                        a.session.extras[ix.to_u64()].scene = scene
+                        need_sync = true
+                    }
+                }
+                .CanvasPreview { canvas, scene } => {
+                    let ix = a.session.find_extra(canvas)
+                    if ix >= 0 {
+                        a.session.extras[ix.to_u64()].preview = scene
+                        need_sync = true
+                    }
+                }
+                .CoverChanged { rev, on, scene } => {
+                    a.on_cover_changed(rev, on, scene, now_ns)
+                }
+                .Error(_) => { a.on_watch_disconnect(now_ns); return }
+                .Ignore => {}
+            }
+            at = nl + 1
+        }
+        if at > 0 { a.watch.inbox.consume(at) }
+        if a.watch.inbox.len() > MAX_CTRL_LINE || saw_eof {
+            a.on_watch_disconnect(now_ns)
+            return
+        }
+        if blocked { break }
+    }
+    if need_sync { a.sync_tiles(now_ns) }
+}
+
+priv fn App.take_rpc_kind(mut a: App, id: u64) -> Option<RpcKind> {
+    for i in 0..a.pending_rpc.len() {
+        if a.pending_rpc[i].id == id {
+            let k = a.pending_rpc[i].kind
+            let last = a.pending_rpc.len() - 1
+            if i < last { a.pending_rpc[i] = a.pending_rpc[last] }
+            let _ = a.pending_rpc.pop() ?? PendingRpc { id: 0, kind: .Action }
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn App.on_rpc_line(mut a: App, line: [u8], now_ns: u64) -> bool needs { std.os.Libc, std.sys.Stdio, MacHost } {
+    if line.is_empty() { return false }
+    let parsed: (u64, bool, str) = try {
+        let c = std.json.Cursor.new(line)
+        let id = c.u64_or("id", 0)?
+        if c.opt_field("error")? is .Some(err) {
+            (id, false, err.str_or("message", "rpc error")?)
+        } else {
+            (id, true, "")
+        }
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    let .Some(kind) = a.take_rpc_kind(parsed.0) else { return false }
+    if kind is .Get { a.get_in_flight = false }
+    if !parsed.1 {
+        let msg = parsed.2
+        if kind is .Action { std.sys.Stdio.eprintln("isocast-projector: $msg") }
+        return false
+    }
+    if kind is .Action { return false }
+    let changed: bool = try {
+        let c = std.json.Cursor.new(line)
+        let .Some(res) = c.opt_field("result")? else { return false }
+        if kind is .Status {
+            let ok = apply_status_result(mut a.session, res)
+            if ok {
+                a.has_status = true
+                if a.session.cover_on && (a.paused || a.away_at_ns != 0) {
+                    a.pause_feeds(true)
+                    a.flush_next_tx = true
+                }
+            }
+            ok
+        } else {
+            apply_live_result(mut a.session, res)
+        }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if (kind is .Get) && a.get_wanted_rev > a.session.revision {
+        a.rpc_send_get(now_ns)
+    }
+    changed
+}
+
+priv fn App.on_rpc_readable(mut a: App, now_ns: u64) needs { std.os.Libc, std.sys.Stdio, MacHost } {
+    if a.rpc.fd < 0 { return }
+    let need_sync = false
+    let reads: u64 = 0
+    while reads < 16 && a.rpc.fd >= 0 {
+        reads += 1
+        let step = fd_read_some(a.rpc.fd, mut a.rpc.inbox, CTRL_READ_CHUNK)
+        let saw_eof = step is .Eof
+        if step is .Failed {
+            a.rpc.fail(now_ns)
+            a.pending_rpc.clear()
+            a.get_in_flight = false
+            return
+        }
+        let blocked = step is .Blocked
+        if blocked && a.rpc.inbox.is_empty() { break }
+
+        let buf = std.mem.replace(mut a.rpc.inbox, std.bytes.Bytes.new())
+        let n = buf.len()
+        let at: u64 = 0
+        let too_long = false
+        while at < n {
+            let nl = std.bytes.find_byte(buf, at, n, '\n')
+            if nl == n { break }
+            if nl - at > MAX_CTRL_LINE { too_long = true; break }
+            let end_ix = if nl > at && buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+            if a.on_rpc_line(buf.view_range(at, end_ix), now_ns) { need_sync = true }
+            at = nl + 1
+        }
+        if at > 0 { buf.consume(at) }
+        if buf.len() > MAX_CTRL_LINE { too_long = true }
+        a.rpc.inbox = buf
+        if too_long || saw_eof {
+            a.rpc.fail(now_ns)
+            a.pending_rpc.clear()
+            a.get_in_flight = false
+            return
+        }
+        if blocked { break }
+    }
+    if need_sync { a.sync_tiles(now_ns) }
+}
+
+priv fn App.apply_controller(mut a: App, move upd: ControllerUpdate, now_ns: u64) needs { std.os.Libc, MacHost } {
+    let first = !a.has_spec
+    let moved = first || a.cfg.spec.placement != upd.spec.placement
+    let content_changed = first || !a.cfg.spec.same_content(upd.spec)
+    let need_report = moved || !upd.spec.shown
+    a.display_ids = upd.display_ids
+    a.cfg.spec = upd.spec
+    a.has_spec = true
+    if moved {
+        if !a.cfg.spec.placement.fullscreen {
+            let _ = MacHost.set_fullscreen(0, "", 1)
+            if a.cfg.spec.placement.has_frame {
+                let fr = a.cfg.spec.placement.frame
+                MacHost.set_frame(fr.x, fr.y, fr.width, fr.height)
+            }
+        } else {
+            let ok = MacHost.set_fullscreen(1, a.cfg.spec.placement.display, 1)
+            if ok == 0 {
+                // Requested display is absent; exit so controller keeps its placement.
+                a.quit = true
+                return
+            }
+        }
+    }
+    if content_changed { a.sync_tiles(now_ns) }
+    if need_report { a.place_at_ns = now_ns + PLACE_DEBOUNCE_NS }
+}
+
+priv fn App.on_stdin_readable(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    let latest: Option<ControllerUpdate> = .None
+    let reads: u64 = 0
+    while reads < 16 {
+        reads += 1
+        let step = fd_read_some(0, mut a.stdin_buf, CTRL_READ_CHUNK)
+        let saw_eof = step is .Eof
+        if step is .Failed { a.quit = true; return }
+        let blocked = step is .Blocked
+        if blocked && a.stdin_buf.is_empty() { break }
+
+        let n = a.stdin_buf.len()
+        let at: u64 = 0
+        while at < n {
+            let nl = std.bytes.find_byte(a.stdin_buf, at, n, '\n')
+            if nl == n { break }
+            if nl - at > MAX_CTRL_LINE { a.quit = true; return }
+            let end_ix = if nl > at && a.stdin_buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+            let .Some(u) = parse_projectors_line(a.stdin_buf.view_range(at, end_ix), a.cfg.owner_id) else {
+                a.quit = true
+                return
+            }
+            latest = .Some(move u)
+            at = nl + 1
+        }
+        if at > 0 { a.stdin_buf.consume(at) }
+        if a.stdin_buf.len() > MAX_CTRL_LINE || saw_eof {
+            a.quit = true
+            return
+        }
+        if blocked { break }
+    }
+    match move latest {
+        .Some(u) => a.apply_controller(move u, now_ns)
+        .None => {}
+    }
+}
+
+priv fn App.report_placement(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    a.place_at_ns = 0
+    if a.cfg.owner_id.is_empty() || !a.has_spec { return }
+    if !a.ensure_rpc(now_ns) {
+        a.place_at_ns = now_ns + PLACE_DEBOUNCE_NS
+        return
+    }
+    let dn = MacHost.get_placement(mut a.place_rect, mut a.place_disp).to_u64()
+    if a.place_rect[5] > 0.5 || a.place_rect[2] <= 0.0 || a.place_rect[3] <= 0.0 { return }
+    let is_fs = a.place_rect[4] > 0.5
+    let raw_disp: [u8] = a.place_disp
+    let disp = std.bytes.to_str(raw_disp[0..dn]) ?? ""
+    // Preserve daemon's display id spelling when present.
+    for i in 0..a.display_ids.len() {
+        if std.text.eq_ignore_ascii_case(a.display_ids[i], disp) {
+            disp = a.display_ids[i].clone()
+            break
+        }
+    }
+    if is_fs && a.cfg.spec.placement.fullscreen && !a.cfg.spec.placement.display.is_empty() {
+        if !std.text.eq_ignore_ascii_case(disp, a.cfg.spec.placement.display) {
+            return
+        }
+    }
+    let pl = Placement {
+        fullscreen: is_fs,
+        display: if disp.is_empty() { a.cfg.spec.placement.display.clone() } else { disp },
+        has_frame: if is_fs { a.cfg.spec.placement.has_frame } else { true },
+        frame: if is_fs {
+            a.cfg.spec.placement.frame
+        } else {
+            FrameRect { x: a.place_rect[0], y: a.place_rect[1], width: a.place_rect[2], height: a.place_rect[3] }
+        },
+    }
+    if a.cfg.spec.shown && a.cfg.spec.placement == pl { return }
+    a.cfg.spec.shown = true
+    let id = a.next_rpc_id
+    a.next_rpc_id += 1
+    encode_projector_place(mut a.rpc.outbox, id, a.cfg.spec.id, pl)
+    a.cfg.spec.placement = pl
+    a.pending_rpc.push(PendingRpc { id, kind: .Action })
+    let _ = a.rpc.flush(now_ns)
+}
+
+priv fn App.choose_scene(mut a: App, scene_id: str, now_ns: u64) needs { std.os.Libc, MacHost } {
+    if scene_id.is_empty() || !a.ensure_rpc(now_ns) { return }
+    let studio = a.session.studio()
+    if studio {
+        if a.session.preview_scene == scene_id { return }
+        let id = a.next_rpc_id
+        a.next_rpc_id += 1
+        encode_preview(mut a.rpc.outbox, id, scene_id)
+        a.pending_rpc.push(PendingRpc { id, kind: .Action })
+    } else {
+        if a.session.program_scene == scene_id { return }
+        let id = a.next_rpc_id
+        a.next_rpc_id += 1
+        encode_switch_scene(mut a.rpc.outbox, id, scene_id, false)
+        a.pending_rpc.push(PendingRpc { id, kind: .Action })
+    }
+    let _ = a.rpc.flush(now_ns)
+}
+
+priv fn App.cut_scene(mut a: App, scene_id: str, now_ns: u64) needs { std.os.Libc, MacHost } {
+    if scene_id.is_empty() || !a.ensure_rpc(now_ns) { return }
+    let id = a.next_rpc_id
+    a.next_rpc_id += 1
+    if a.session.studio() {
+        // First click already staged `scene_id`; stage if needed, then cut via take.
+        if a.session.preview_scene != scene_id {
+            encode_preview(mut a.rpc.outbox, id, scene_id)
+            a.pending_rpc.push(PendingRpc { id, kind: .Action })
+            let tid = a.next_rpc_id
+            a.next_rpc_id += 1
+            encode_take(mut a.rpc.outbox, tid, true)
+            a.pending_rpc.push(PendingRpc { id: tid, kind: .Action })
+        } else {
+            encode_take(mut a.rpc.outbox, id, true)
+            a.pending_rpc.push(PendingRpc { id, kind: .Action })
+        }
+    } else {
+        encode_switch_scene(mut a.rpc.outbox, id, scene_id, true)
+        a.pending_rpc.push(PendingRpc { id, kind: .Action })
+    }
+    let _ = a.rpc.flush(now_ns)
+}
+
+priv fn App.on_click(mut a: App, tile_idx: u64, clicks: u64, now_ns: u64) needs { std.os.Libc, MacHost } {
+    if tile_idx >= a.plans.len() { return }
+    let role = a.plans[tile_idx].role
+    match role {
+        .Single => {
+            if clicks >= 2 {
+                let _ = MacHost.set_fullscreen(if a.is_fullscreen { 0 } else { 1 }, "", 0)
+            }
+        }
+        .Preview => {
+            if clicks >= 2 && a.session.studio() && a.ensure_rpc(now_ns) {
+                let id = a.next_rpc_id
+                a.next_rpc_id += 1
+                encode_take(mut a.rpc.outbox, id, false)
+                a.pending_rpc.push(PendingRpc { id, kind: .Action })
+                let _ = a.rpc.flush(now_ns)
+            }
+        }
+        .Scene => {
+            let sid = a.plans[tile_idx].scene_id.clone()
+            if clicks >= 2 { a.cut_scene(sid, now_ns) } else { a.choose_scene(sid, now_ns) }
+        }
+        _ => {}
+    }
+}
+
+priv fn App.handle_event(mut a: App, kind: u64, ea: u64, eb: u64, ec: u64, now_ns: u64) needs { std.os.Libc, std.sys.Stdio, MacHost } {
+    if kind == EV_QUIT {
+        a.quit = true
+    } else if kind == EV_GEOMETRY {
+        let flags = ec & 0xFFFFFFFF
+        let was_fs = a.is_fullscreen
+        a.is_fullscreen = (flags & GEOM_FULLSCREEN) != 0
+        a.is_minimized = (flags & GEOM_MINIMIZED) != 0
+        a.win_w = ea.to_u32()
+        a.win_h = eb.to_u32()
+        if (flags & GEOM_SCREEN) != 0 {
+            a.coalesce_ns = coalesce_window_ns(MacHost.screen_refresh_hz())
+        }
+        if !a.is_minimized && ea > 0 && eb > 0 {
+            if (flags & (GEOM_RESIZED | GEOM_SCREEN)) != 0 {
+                if !a.has_initial_geom {
+                    a.has_initial_geom = true
+                    a.apply_resize(now_ns)
+                } else {
+                    a.resize_at_ns = now_ns + RESIZE_DEBOUNCE_NS
+                }
+            }
+            if !a.cfg.owner_id.is_empty() && a.has_spec {
+                let entered_fs = a.is_fullscreen && !was_fs
+                a.place_at_ns = if entered_fs { now_ns } else { now_ns + PLACE_DEBOUNCE_NS }
+            }
+        }
+    } else if kind == EV_VISIBILITY {
+        if ea == 0 {
+            if eb != 0 {
+                a.pause_feeds(a.session.cover_on)
+            } else if !a.paused && a.away_at_ns == 0 {
+                a.away_at_ns = now_ns + AWAY_GRACE_NS
+            }
+        } else {
+            a.resume_feeds(now_ns)
+        }
+    } else if kind == EV_CLICK {
+        a.on_click(ea, eb, now_ns)
+    } else if kind == EV_KEY_SCENE {
+        if (a.cfg.spec.view is .Multiview) && ea < a.session.scenes.len() {
+            let sid = a.session.scenes[ea].id.clone()
+            a.choose_scene(sid, now_ns)
+        }
+    } else if kind == EV_KEY_FS {
+        if ea == 0 {
+            if a.is_fullscreen { let _ = MacHost.set_fullscreen(0, "", 0) }
+        } else {
+            let _ = MacHost.set_fullscreen(if a.is_fullscreen { 0 } else { 1 }, "", 0)
+        }
+    } else if kind == EV_STATS_SIG {
+        a.emit_stats("snapshot", now_ns)
+    } else if kind == EV_DISPLAYS {
+        a.coalesce_ns = coalesce_window_ns(MacHost.screen_refresh_hz())
+        if !a.cfg.owner_id.is_empty() && a.has_spec && a.cfg.spec.placement.fullscreen && !a.cfg.spec.placement.display.is_empty() {
+            if MacHost.has_display(a.cfg.spec.placement.display, 1) == 0 {
+                a.quit = true
+            }
+        }
+    }
+}
+
+priv fn min_wait_us(cur: i64, cand: i64) -> i64 {
+    if cand < 0 { return cur }
+    if cur < 0 || cand < cur { cand } else { cur }
+}
+
+priv fn deadline_us(at_ns: u64, now_ns: u64) -> i64 {
+    if at_ns == 0 { return -1 }
+    if at_ns <= now_ns { return 0 }
+    let us = (at_ns - now_ns + 999) / 1000
+    if us > 60000000 { 60000000 } else { us.to_i64() }
+}
+
+priv fn App.compute_timeout_us(a: App, now_ns: u64) -> i64 {
+    let t: i64 = -1
+    t = min_wait_us(t, deadline_us(a.commit_at_ns, now_ns))
+    t = min_wait_us(t, deadline_us(a.resize_at_ns, now_ns))
+    t = min_wait_us(t, deadline_us(a.away_at_ns, now_ns))
+    t = min_wait_us(t, deadline_us(a.place_at_ns, now_ns))
+    if a.watch.fd < 0 {
+        t = min_wait_us(t, deadline_us(a.watch.retry_at_ns, now_ns))
+    }
+    if a.rpc.fd < 0 && !a.has_status {
+        t = min_wait_us(t, deadline_us(a.rpc.retry_at_ns, now_ns))
+    }
+    let cover_urgent = a.cover_urgent_until_ns > now_ns
+    if !a.paused {
+        for f in a.feeds {
+            if f.target.is_empty() { continue }
+            if f.phase is .Backoff {
+                t = min_wait_us(t, deadline_us(f.retry_at_ns, now_ns))
+            } else if f.phase is .Streaming {
+                let rms = f.reap_wait_ms(cover_urgent)
+                if rms >= 0 { t = min_wait_us(t, rms.to_i64() * 1000) }
+                if f.withdrawn_gen != 0 {
+                    t = min_wait_us(t, deadline_us(f.withdrawn_at_ns + WITHDRAWN_TIMEOUT_NS, now_ns))
+                }
+            }
+        }
+    }
+    t
+}
+
+/// When Cover is on and WindowServer holds a retired pre-Cover IOSurface in
+/// its ~1 s idle-purge cache long after the covered frame was committed and
+/// flushed, replace the program stream instead of sending an early `release`.
+/// That drops isocastd's old ring without ever letting it overwrite an in-use
+/// IOSurface, while keeping the covered frame (or flushed black) on screen.
+priv fn App.cycle_cover_pinned(mut a: App, committed_seq: u64, now_ns: u64) needs { std.os.Libc, MacHost } {
+    let black_cover = a.session.cover_scene.is_empty()
+    let cov_ns = a.cover_on_ns
+    let need_blank_wait = false
+    let any_pinned = false
+    for f in a.feeds {
+        if f.is_program && (f.phase is .Streaming) && f.has_pinned_retired(committed_seq, now_ns, COVER_PIN_WAIT_NS) {
+            any_pinned = true
+            if f.last_present_ns < cov_ns { need_blank_wait = true }
+        }
+    }
+    if !any_pinned { return }
+    if need_blank_wait && a.cover_blanked_ns == 0 {
+        for f in a.feeds {
+            if f.is_program && f.last_present_ns < cov_ns {
+                MacHost.tile_set_surface(f.tile_idx, 0)
+            }
+        }
+        a.stats.commits = MacHost.tx_commit(1)
+        a.cover_blanked_ns = now_ns
+        return
+    }
+    if need_blank_wait && now_ns < a.cover_blanked_ns + COVER_BLANK_WAIT_NS { return }
+    a.cover_cycled = true
+    let st = std.mem.replace(mut a.stats, Stats {})
+    let sock = a.cfg.socket.clone()
+    for f in mut a.feeds {
+        if f.is_program && (f.phase is .Streaming) && f.has_pinned_retired(committed_seq, now_ns, COVER_PIN_WAIT_NS) {
+            let clear = black_cover || f.last_present_ns < cov_ns
+            f.close(clear)
+            f.connect(sock, now_ns, mut st)
+        }
+    }
+    a.stats = st
+    a.flush_next_tx = true
+}
+
+priv fn App.tick_control(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    if a.watch.fd < 0 && now_ns >= a.watch.retry_at_ns {
+        if a.watch.connect(a.cfg.socket, now_ns) {
+            encode_watch(mut a.watch.outbox, 1)
+            let _ = a.watch.flush(now_ns)
+        }
+    }
+    if a.rpc.fd < 0 && !a.has_status && now_ns >= a.rpc.retry_at_ns {
+        if a.ensure_rpc(now_ns) {
+            a.rpc_send_status(now_ns)
+        }
+    }
+    if a.away_at_ns != 0 && now_ns >= a.away_at_ns {
+        a.pause_feeds(a.session.cover_on)
+    }
+    if a.resize_at_ns != 0 && now_ns >= a.resize_at_ns {
+        a.apply_resize(now_ns)
+    }
+    if a.place_at_ns != 0 && now_ns >= a.place_at_ns {
+        a.report_placement(now_ns)
+    }
+    if a.cover_urgent_until_ns != 0 && now_ns >= a.cover_urgent_until_ns {
+        a.cover_urgent_until_ns = 0
+    }
+}
+
+priv fn App.maybe_commit(mut a: App, now_ns: u64) needs { std.os.Libc, MacHost } {
+    let active_tiles: u64 = 0
+    let staged_tiles: u64 = 0
+    let urgent_staged = false
+    for f in a.feeds {
+        if f.target.is_empty() { continue }
+        if f.phase is .Streaming { active_tiles += 1 }
+        if f.has_staged {
+            staged_tiles += 1
+            if f.staged_urgent() { urgent_staged = true }
+        }
+    }
+    let tx_state = MacHost.tx_pending() // 0=none, 1=UI/layout, 2=clear/black-out
+    let cover_now = a.session.cover_on || a.cover_urgent_until_ns > now_ns
+    let hard_flush = a.flush_next_tx || tx_state == 2 || (cover_now && (staged_tiles > 0 || tx_state != 0))
+    a.flush_next_tx = false
+    if staged_tiles == 0 {
+        a.commit_at_ns = 0
+        if hard_flush || tx_state != 0 {
+            a.stats.commits = MacHost.tx_commit(if hard_flush { 1 } else { 0 })
+        }
+        return
+    }
+    let immediate = hard_flush || tx_state != 0 || cover_now || a.paused ||
+        active_tiles <= 1 || a.stats.first_frame_ns == 0 ||
+        urgent_staged || staged_tiles >= active_tiles
+    if !immediate && a.commit_at_ns == 0 {
+        a.commit_at_ns = now_ns + a.coalesce_ns
+    }
+    // 250 us slack avoids an extra micro-sleep when CFRunLoop returns slightly early.
+    if !immediate && now_ns + 250000 < a.commit_at_ns { return }
+    a.commit_at_ns = 0
+    let any_presented = false
+    let st = std.mem.replace(mut a.stats, Stats {})
+    for f in mut a.feeds {
+        if f.has_staged && f.flush_staged(now_ns, mut st) {
+            any_presented = true
+        }
+    }
+    a.stats = st
+    let post_tx = MacHost.tx_pending()
+    let flush_now: u32 = if hard_flush || post_tx == 2 { 1 } else { 0 }
+    if any_presented || flush_now != 0 || post_tx != 0 {
+        let seq = MacHost.tx_commit(flush_now)
+        a.stats.commits = seq
+        if any_presented {
+            for f in mut a.feeds {
+                if !f.retired.is_empty() { f.stamp_commit(seq) }
+            }
+        }
+    }
+}
+
+priv fn App.run(mut a: App) needs { std.os.Libc, std.sys.Stdio, MacHost } {
+    let now_ns = MacHost.now_ns()
+    a.coalesce_ns = coalesce_window_ns(MacHost.screen_refresh_hz())
+    if !a.cfg.owner_id.is_empty() {
+        let _ = MacHost.watch_fd(TAG_STDIN, 0, 1, 0)
+    }
+    if a.cfg.fullscreen && a.has_spec {
+        if MacHost.set_fullscreen(1, a.cfg.display, 0) == 0 {
+            let d = a.cfg.display
+            std.sys.Stdio.eprintln("isocast-projector: display '$d' not found; using current display")
+            let _ = MacHost.set_fullscreen(1, "", 0)
+        }
+    }
+    // Start control connections and (for standalone) the initial tile feed(s)
+    // immediately so startup-to-first-frame is a single round-trip.
+    a.tick_control(now_ns)
+    if a.has_spec {
+        a.sync_tiles(now_ns)
+        a.stats.commits = MacHost.tx_commit(0)
+    }
+    if a.cfg.stats { a.emit_stats("ready", now_ns) }
+
+    let masks: Vec<u64> = Vec.with_capacity(4)
+    for _ in 0..4 { masks.push(0) }
+    let evs: Vec<u64> = Vec.with_capacity(EV_BATCH * EV_WORDS)
+    for _ in 0..(EV_BATCH * EV_WORDS) { evs.push(0) }
+
+    while !a.quit {
+        let timeout_us = a.compute_timeout_us(now_ns)
+        let hold_feeds: u32 = if a.commit_at_ns > now_ns + 250000 && !a.paused && !a.session.cover_on && a.cover_urgent_until_ns <= now_ns && !a.flush_next_tx { 1 } else { 0 }
+        let n_ev = MacHost.wait(timeout_us, hold_feeds, mut masks, mut evs).to_u64()
+        let rmask = masks[0]
+        let wmask = masks[1]
+        let committed_seq = masks[2]
+        now_ns = masks[3]
+
+        for i in 0..n_ev {
+            let base = i * EV_WORDS
+            a.handle_event(evs[base], evs[base + 1], evs[base + 2], evs[base + 3], now_ns)
+            if a.quit { break }
+        }
+        if a.quit { break }
+
+        if (rmask & (1 << TAG_STDIN.to_u64())) != 0 {
+            a.on_stdin_readable(now_ns)
+            if a.quit { break }
+        }
+        if (wmask & (1 << TAG_WATCH.to_u64())) != 0 { let _ = a.watch.flush(now_ns) }
+        if (rmask & (1 << TAG_WATCH.to_u64())) != 0 { a.on_watch_readable(now_ns) }
+        if (wmask & (1 << TAG_RPC.to_u64())) != 0 { let _ = a.rpc.flush(now_ns) }
+        if (rmask & (1 << TAG_RPC.to_u64())) != 0 { a.on_rpc_readable(now_ns) }
+
+        let update_aspect = a.has_spec && (a.cfg.spec.view is .Source)
+        let st = std.mem.replace(mut a.stats, Stats {})
+        let paused = a.paused
+        let need_tick = false
+        for f in mut a.feeds {
+            if f.target.is_empty() { continue }
+            let bit: u64 = 1 << f.tile_idx.to_u64()
+            if (wmask & bit) != 0 { f.on_writable(now_ns, mut st) }
+            if !f.retired.is_empty() { f.reap_retired(committed_seq, now_ns, mut st) }
+            if (rmask & bit) != 0 {
+                f.on_readable(update_aspect, now_ns, mut st)
+            }
+            if !paused && ((f.phase is .Idle) || (f.phase is .Backoff && now_ns >= f.retry_at_ns) || (f.withdrawn_gen != 0 && now_ns >= f.withdrawn_at_ns + WITHDRAWN_TIMEOUT_NS)) {
+                need_tick = true
+            }
+        }
+        a.stats = st
+
+        a.tick_control(now_ns)
+        if a.session.cover_on && !a.paused && !a.cover_cycled && a.cover_on_ns > 0 && now_ns >= a.cover_on_ns + COVER_PIN_WAIT_NS {
+            a.cycle_cover_pinned(committed_seq, now_ns)
+        }
+        if need_tick && !a.paused {
+            let st2 = std.mem.replace(mut a.stats, Stats {})
+            let sock = a.cfg.socket.clone()
+            for f in mut a.feeds {
+                f.tick(sock, false, now_ns, mut st2)
+            }
+            a.stats = st2
+        }
+
+        a.maybe_commit(now_ns)
+
+        if a.cfg.stats {
+            if a.stats.ring_event_pending {
+                a.stats.ring_event_pending = false
+                a.emit_stats("ring", now_ns)
+            }
+            if a.stats.first_frame_pending {
+                a.stats.first_frame_pending = false
+                a.emit_stats("first_frame", now_ns)
+            }
+        } else {
+            a.stats.ring_event_pending = false
+            a.stats.first_frame_pending = false
+        }
+
+        if !a.stats.warm_armed && a.has_status && a.stats.frames_presented >= 20 {
+            a.stats.warm_allocs_base = std.perf.heap_allocs()
+            a.stats.warm_bytes_base = std.perf.heap_bytes()
+            a.stats.warm_frames = 0
+            a.stats.warm_armed = true
+        }
+    }
+
+    if a.cfg.stats { a.emit_stats("exit", MacHost.now_ns()) }
+    for f in mut a.feeds { f.close(true) }
+    a.watch.close()
+    a.rpc.close()
+    if !a.cfg.owner_id.is_empty() { MacHost.unwatch_fd(TAG_STDIN) }
+    MacHost.shutdown()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc, MacHost } {
+        let start_ns = MacHost.now_ns()
+        let args = std.os.args()
+        let env_sock = std.sys.Env.var("ISOCAST_SOCKET") ?? ""
+        let env_home = std.sys.Env.var("HOME") ?? ""
+        let env_owner = std.sys.Env.var("ISOCAST_PROJECTOR_ID") ?? ""
+        let env_stats = (std.sys.Env.var("ISOCAST_PROJECTOR_STATS") ?? "") == "1"
+
+        let cfg = match parse_args(args, env_sock, env_home, env_owner, env_stats) {
+            .Ok(c) => c
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("isocast-projector: $msg")
+                return 2
+            }
+        }
+        if cfg.exit_help {
+            let _ = try { std.sys.Stdio.write_out(usage_text())?; true } catch { std.sys.IoError { .. } => false }
+            return 0
+        }
+        if cfg.exit_version {
+            let line = "isocast-projector ${VERSION}\n"
+            let _ = try { std.sys.Stdio.write_out(line)?; true } catch { std.sys.IoError { .. } => false }
+            return 0
+        }
+
+        let owned = !cfg.owner_id.is_empty()
+        let session = SessionState {}
+        let init_title = window_title(session, cfg.spec, cfg.title_override)
+        let ok = MacHost.init(
+            init_title,
+            cfg.width_pt,
+            cfg.height_pt,
+            if cfg.always_on_top { 1 } else { 0 },
+            if owned { 1 } else { 0 },
+            cfg.display,
+        )
+        if ok == 0 {
+            std.sys.Stdio.eprintln("isocast-projector: failed to initialize macOS window host")
+            return 1
+        }
+
+        let feeds: Vec<Feed> = Vec.with_capacity(MAX_TILES)
+        for i in 0..MAX_TILES {
+            feeds.push(Feed.new(i.to_u32(), cfg.slots, cfg.color_space))
+        }
+        let app = App {
+            has_spec: !owned,
+            win_w: cfg.width_pt,
+            win_h: cfg.height_pt,
+            cfg,
+            session,
+            plans: Vec.with_capacity(10),
+            feeds,
+            watch: CtrlConn.new(TAG_WATCH),
+            rpc: CtrlConn.new(TAG_RPC),
+            pending_rpc: Vec.with_capacity(16),
+            stdin_buf: if owned { std.bytes.Bytes.with_capacity(4096) } else { std.bytes.Bytes.new() },
+            display_ids: [],
+            title: init_title,
+            stats: Stats { start_ns },
+            stats_buf: std.bytes.Bytes.with_capacity(512),
+        }
+        app.run()
+        0
+    }
+}
+
+test "coalesce_window_ns tracks quarter refresh within bounds" {
+    assert coalesce_window_ns(60) == 4166666
+    assert coalesce_window_ns(120) == 2083333
+    assert coalesce_window_ns(240) == 2000000
+    assert coalesce_window_ns(30) == 4500000
+    assert coalesce_window_ns(0) == 4166666
+}

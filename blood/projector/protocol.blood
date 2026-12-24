@@ -1,0 +1,590 @@
+/// JSON-RPC and `shared_frames` wire protocol (zero-alloc on the per-frame path).
+namespace projector
+
+pub const MAX_SHARED_LINE: u64 = 4096
+pub const MAX_CTRL_LINE: u64 = 1048576 // 1 MiB for `get`/`watch` Live setup snapshots
+
+@derive(Copy, Eq)
+pub struct RingMsg {
+    pub generation: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub slots: u32 = 0
+    pub color_space: i32 = -1 // -1 = inherit stream/CLI default
+    pub token: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+@derive(Copy, Eq)
+pub struct FrameMsg {
+    pub generation: u64 = 0
+    pub slot: u32 = 0
+    pub time_ns: u64 = 0
+    pub has_revision: bool = false
+    pub revision: u64 = 0
+}
+
+pub enum SharedEvent {
+    Frame(FrameMsg)
+    Ring(RingMsg)
+    End(str)
+    Ignore
+}
+
+pub struct StreamInfo {
+    pub transport: str = ""
+    pub service: str = ""
+    pub format: str = ""
+    pub fps: u32 = 0
+    pub slots: u32 = 0
+    pub color_space: i32 = -1
+}
+
+priv fn hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_i32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10).to_i32() }
+    -1
+}
+
+pub fn parse_hex_token(raw: [u8]) -> Option<[u8; 16]> {
+    if raw.len() != 32 { return .None }
+    let out: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..16 {
+        let hi = hex_nibble(raw[i * 2])
+        let lo = hex_nibble(raw[i * 2 + 1])
+        if hi < 0 || lo < 0 { return .None }
+        out[i] = ((hi * 16) + lo).to_u8()
+    }
+    .Some(out)
+}
+
+priv fn parse_cs_raw(raw: [u8]) -> i32 {
+    if std.json.key_eq(raw, "p3") || std.json.key_eq(raw, "display-p3") || std.json.key_eq(raw, "display_p3") {
+        return CS_P3.to_i32()
+    }
+    if std.json.key_eq(raw, "srgb") || std.json.key_eq(raw, "rec709") {
+        return CS_SRGB.to_i32()
+    }
+    -1
+}
+
+priv fn parse_frame_obj(obj: std.json.Cursor) -> SharedEvent fails { std.json.Bad } {
+    let c = obj
+    let msg = FrameMsg {}
+    let has_gen = false
+    let has_slot = false
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("generation") {
+            msg.generation = f.value.as_u64()?
+            has_gen = true
+        } else if f.key_eq("slot") {
+            let s = f.value.as_u64()?
+            if s >= MAX_SLOTS { return .Ignore }
+            msg.slot = s.to_u32()
+            has_slot = true
+        } else if f.key_eq("time") {
+            msg.time_ns = f.value.as_u64()?
+        } else if f.key_eq("revision") {
+            if !(f.value.kind()? is .Null) {
+                msg.revision = f.value.as_u64()?
+                msg.has_revision = true
+            }
+        }
+    }
+    if !has_gen || !has_slot { return .Ignore }
+    .Frame(msg)
+}
+
+priv fn parse_ring_obj(obj: std.json.Cursor) -> SharedEvent fails { std.json.Bad } {
+    let c = obj
+    let msg = RingMsg {}
+    let has_gen = false
+    let has_tok = false
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("generation") {
+            msg.generation = f.value.as_u64()?
+            has_gen = true
+        } else if f.key_eq("width") {
+            let w = f.value.as_u64()?
+            if w == 0 || w > 8192 { return .Ignore }
+            msg.width = w.to_u32()
+        } else if f.key_eq("height") {
+            let h = f.value.as_u64()?
+            if h == 0 || h > 8192 { return .Ignore }
+            msg.height = h.to_u32()
+        } else if f.key_eq("slots") {
+            let s = f.value.as_u64()?
+            if s == 0 || s > MAX_SLOTS { return .Ignore }
+            msg.slots = s.to_u32()
+        } else if f.key_eq("token") {
+            let raw = f.value.as_str_raw()?
+            let .Some(tok) = parse_hex_token(raw) else { return .Ignore }
+            msg.token = tok
+            has_tok = true
+        } else if f.key_eq("color_space") {
+            if f.value.kind()? is .Str {
+                msg.color_space = parse_cs_raw(f.value.as_str_raw()?)
+            }
+        }
+    }
+    if !has_gen || !has_tok || msg.slots == 0 { return .Ignore }
+    .Ring(msg)
+}
+
+/// Parses one `shared_frames` event line with zero heap allocations for
+/// `frame`, `ring`, and unknown/blank lines.
+pub fn parse_shared_event(line: [u8]) -> SharedEvent {
+    if line.is_empty() { return .Ignore }
+    try {
+        let c = std.json.Cursor.new(line)
+        if c.at_end() { return .Ignore }
+        let .Some(f) = c.next_field()? else { return .Ignore }
+        if f.key_eq("frame") {
+            return parse_frame_obj(f.value)?
+        }
+        if f.key_eq("ring") {
+            return parse_ring_obj(f.value)?
+        }
+        if f.key_eq("end") {
+            return .End(f.value.as_str()?)
+        }
+        .Ignore
+    } catch {
+        std.json.Bad { .. } => .Ignore
+    }
+}
+
+pub fn parse_stream_reply(line: [u8]) -> Result<StreamInfo, str> {
+    try {
+        let c = std.json.Cursor.new(line)
+        if c.opt_field("error")? is .Some(err) {
+            let msg = err.str_or("message", "shared_frames refused")?
+            return .Err(msg)
+        }
+        let .Some(res) = c.opt_field("result")? else {
+            return .Err("shared_frames: missing result")
+        }
+        let info = StreamInfo {
+            transport: res.str_or("transport", "")?,
+            service: res.str_or("service", "")?,
+            format: res.str_or("format", "")?,
+            fps: res.u64_or("fps", 30)?.to_u32(),
+            slots: res.u64_or("slots", 4)?.to_u32(),
+        }
+        if res.opt_str_raw("color_space")? is .Some(cs) {
+            info.color_space = parse_cs_raw(cs)
+        }
+        if info.transport != "iosurface-mach" {
+            let tr = info.transport
+            return .Err("unsupported transport '$tr' (expected iosurface-mach)")
+        }
+        if info.service.is_empty() {
+            return .Err("shared_frames: empty Mach service name")
+        }
+        .Ok(move info)
+    } catch {
+        std.json.Bad { .. } => .Err("shared_frames: malformed reply JSON")
+    }
+}
+
+// --- Zero-alloc encoders into a caller-owned Bytes buffer ---
+
+pub fn encode_release(mut out: std.bytes.Bytes, generation: u64, slot: u32) {
+    out.push_str("{\"release\":{\"generation\":")
+    out.push_u64(generation)
+    out.push_str(",\"slot\":")
+    out.push_u64(slot.to_u64())
+    out.push_str("}}\n")
+}
+
+pub fn encode_fps(mut out: std.bytes.Bytes, fps: u32) {
+    let clamped: u32 = if fps < 1 { 1 } else if fps > 60 { 60 } else { fps }
+    out.push_str("{\"fps\":")
+    out.push_u64(clamped.to_u64())
+    out.push_str("}\n")
+}
+
+pub fn encode_size(mut out: std.bytes.Bytes, max_w: u32, max_h: u32) {
+    let w: u32 = if max_w < 16 { 16 } else { max_w }
+    let h: u32 = if max_h < 16 { 16 } else { max_h }
+    out.push_str("{\"size\":{\"max_width\":")
+    out.push_u64(w.to_u64())
+    out.push_str(",\"max_height\":")
+    out.push_u64(h.to_u64())
+    out.push_str("}}\n")
+}
+
+pub fn encode_shared_frames(mut out: std.bytes.Bytes, id: u64, target: str, max_w: u32, max_h: u32, fps: u32, slots: u32) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"by\":\"projector\",\"method\":\"shared_frames\",\"params\":{\"target\":")
+    std.json.push_str(mut out, target)
+    out.push_str(",\"max_width\":")
+    out.push_u64((if max_w < 16 { 16 } else { max_w }).to_u64())
+    out.push_str(",\"max_height\":")
+    out.push_u64((if max_h < 16 { 16 } else { max_h }).to_u64())
+    out.push_str(",\"fps\":")
+    out.push_u64((if fps < 1 { 1 } else if fps > 60 { 60 } else { fps }).to_u64())
+    out.push_str(",\"slots\":")
+    out.push_u64((if slots < 2 { 2 } else if slots > 8 { 8 } else { slots }).to_u64())
+    out.push_str(",\"filtered\":true}}\n")
+}
+
+priv fn push_f64_1(mut out: std.bytes.Bytes, v: f64) {
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let tenths = (av * 10.0 + 0.5).to_u64()
+    if neg && tenths > 0 { out.push_byte('-') }
+    out.push_u64(tenths / 10)
+    let rem = tenths % 10
+    if rem != 0 {
+        out.push_byte('.')
+        out.push_u64(rem)
+    }
+}
+
+pub fn encode_watch(mut out: std.bytes.Bytes, id: u64) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"by\":\"projector\",\"method\":\"watch\",\"params\":{\"kinds\":[\"setup_changed\",\"scene_changed\",\"preview_changed\",\"preview_cleared\",\"canvas_scene_changed\",\"canvas_preview_changed\",\"cover_changed\"]}}\n")
+}
+
+pub fn encode_simple_rpc(mut out: std.bytes.Bytes, id: u64, method: str) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"by\":\"projector\",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str("}\n")
+}
+
+pub fn encode_preview(mut out: std.bytes.Bytes, id: u64, scene: str) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"by\":\"projector\",\"method\":\"preview\",\"params\":{\"scene\":")
+    std.json.push_str(mut out, scene)
+    out.push_str("}}\n")
+}
+
+pub fn encode_switch_scene(mut out: std.bytes.Bytes, id: u64, scene: str, cut: bool) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"by\":\"projector\",\"method\":\"switch_scene\",\"params\":{\"scene\":")
+    std.json.push_str(mut out, scene)
+    if cut { out.push_str(",\"transition\":{\"kind\":\"cut\"}") }
+    out.push_str("}}\n")
+}
+
+pub fn encode_take(mut out: std.bytes.Bytes, id: u64, cut: bool) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"by\":\"projector\",\"method\":\"take\",\"params\":")
+    if cut { out.push_str("{\"transition\":{\"kind\":\"cut\"}}") } else { out.push_str("{}") }
+    out.push_str("}\n")
+}
+
+pub fn encode_projector_place(mut out: std.bytes.Bytes, id: u64, proj_id: str, pl: Placement) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"by\":\"projector\",\"method\":\"projector_place\",\"params\":{\"id\":")
+    std.json.push_str(mut out, proj_id)
+    out.push_str(",\"placement\":{\"fullscreen\":")
+    out.push_str(if pl.fullscreen { "true" } else { "false" })
+    if !pl.display.is_empty() {
+        out.push_str(",\"display\":")
+        std.json.push_str(mut out, pl.display)
+    }
+    if pl.has_frame {
+        out.push_str(",\"frame\":{\"x\":")
+        push_f64_1(mut out, pl.frame.x)
+        out.push_str(",\"y\":")
+        push_f64_1(mut out, pl.frame.y)
+        out.push_str(",\"width\":")
+        push_f64_1(mut out, pl.frame.width)
+        out.push_str(",\"height\":")
+        push_f64_1(mut out, pl.frame.height)
+        out.push_byte('}')
+    }
+    out.push_str("},\"shown\":true}}\n")
+}
+
+// --- Control-plane JSON decoders ---
+
+priv fn parse_extra_canvas(c: std.json.Cursor, fallback_id: str, main_fps: u32, prev: [CanvasInfo]) -> Option<CanvasInfo> fails { std.json.Bad } {
+    let id = c.str_or("id", fallback_id)?
+    if id.is_empty() || id == "main" { return .None }
+    let info = CanvasInfo {
+        id: id.clone(),
+        name: c.str_or("name", "")?,
+        width: c.u64_or("width", 1080)?.to_u32(),
+        height: c.u64_or("height", 1920)?.to_u32(),
+        fps: c.u64_or("fps", main_fps.to_u64())?.to_u32(),
+    }
+    for i in 0..prev.len() {
+        if prev[i].id == id {
+            info.scene = prev[i].scene.clone()
+            info.preview = prev[i].preview.clone()
+            break
+        }
+    }
+    .Some(move info)
+}
+
+pub fn apply_live_result(mut s: SessionState, res: std.json.Cursor) -> bool {
+    try {
+        s.revision = res.u64_or("revision", s.revision)?
+        let .Some(setup) = res.opt_field("setup")? else {
+            s.has_setup = false
+            s.scenes.clear()
+            s.sources.clear()
+            s.extras.clear()
+            return true
+        }
+        s.has_setup = true
+        if setup.opt_field("canvas")? is .Some(cv) {
+            s.canvas_w = cv.u64_or("width", 1920)?.to_u32()
+            s.canvas_h = cv.u64_or("height", 1080)?.to_u32()
+            s.canvas_fps = cv.u64_or("fps", 60)?.to_u32()
+        }
+        s.scenes.clear()
+        if setup.opt_field("scenes")? is .Some(arr) {
+            let it = arr
+            while it.next_elem()? is .Some(sc) {
+                let id = sc.str_or("id", "")?
+                if !id.is_empty() {
+                    let name = sc.str_or("name", "")?
+                    s.scenes.push(NamedItem { id, name })
+                }
+            }
+        }
+        s.sources.clear()
+        if setup.opt_field("sources")? is .Some(arr) {
+            let it = arr
+            while it.next_elem()? is .Some(src) {
+                let id = src.str_or("id", "")?
+                if !id.is_empty() {
+                    let name = src.str_or("name", "")?
+                    s.sources.push(NamedItem { id, name })
+                }
+            }
+        }
+        let next_extras: Vec<CanvasInfo> = []
+        if setup.opt_field("vertical")? is .Some(vc) {
+            if parse_extra_canvas(vc, "vertical", s.canvas_fps, s.extras)? is .Some(ci) {
+                next_extras.push(move ci)
+            }
+        }
+        if setup.opt_field("canvases")? is .Some(arr) {
+            let it = arr
+            while it.next_elem()? is .Some(ec) {
+                if parse_extra_canvas(ec, "", s.canvas_fps, s.extras)? is .Some(ci) {
+                    next_extras.push(move ci)
+                }
+            }
+        }
+        s.extras = next_extras
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+pub fn apply_status_result(mut s: SessionState, res: std.json.Cursor) -> bool {
+    try {
+        s.program_scene = res.str_or("scene", "")?
+        s.preview_scene = res.str_or("preview", "")?
+        if res.opt_field("cover")? is .Some(cv) {
+            let rev = cv.u64_or("revision", s.cover_rev)?
+            if rev >= s.cover_rev {
+                s.cover_rev = rev
+                s.cover_on = cv.bool_or("on", false)?
+                s.cover_scene = cv.str_or("scene", "")?
+            }
+        }
+        if res.opt_field("canvases")? is .Some(arr) {
+            let it = arr
+            while it.next_elem()? is .Some(cs) {
+                let id = cs.str_or("id", "")?
+                let ix = s.find_extra(id)
+                if ix >= 0 {
+                    let u = ix.to_u64()
+                    s.extras[u].scene = cs.str_or("scene", "")?
+                    s.extras[u].preview = cs.str_or("preview", "")?
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+pub enum WatchMsg {
+    Live
+    SetupChanged(u64)
+    SceneChanged(str)
+    PreviewChanged(str)
+    PreviewCleared
+    CanvasScene { canvas: str, scene: str }
+    CanvasPreview { canvas: str, scene: str }
+    CoverChanged { rev: u64, on: bool, scene: str }
+    Error(str)
+    Ignore
+}
+
+pub fn parse_watch_line(line: [u8], mut s: SessionState) -> WatchMsg {
+    if line.is_empty() { return .Ignore }
+    try {
+        let c = std.json.Cursor.new(line)
+        if c.opt_field("error")? is .Some(err) {
+            return .Error(err.str_or("message", "watch failed")?)
+        }
+        if c.opt_field("result")? is .Some(res) {
+            if apply_live_result(mut s, res) { return .Live }
+            return .Ignore
+        }
+        let .Some(params) = c.opt_field("params")? else { return .Ignore }
+        let .Some(ty) = params.opt_str_raw("type")? else { return .Ignore }
+        if std.json.key_eq(ty, "setup_changed") {
+            return .SetupChanged(params.u64_or("revision", 0)?)
+        }
+        if std.json.key_eq(ty, "scene_changed") {
+            return .SceneChanged(params.str_or("scene", "")?)
+        }
+        if std.json.key_eq(ty, "preview_changed") {
+            return .PreviewChanged(params.str_or("scene", "")?)
+        }
+        if std.json.key_eq(ty, "preview_cleared") {
+            return .PreviewCleared
+        }
+        if std.json.key_eq(ty, "canvas_scene_changed") {
+            return .CanvasScene {
+                canvas: params.str_or("canvas", "")?,
+                scene: params.str_or("scene", "")?,
+            }
+        }
+        if std.json.key_eq(ty, "canvas_preview_changed") {
+            return .CanvasPreview {
+                canvas: params.str_or("canvas", "")?,
+                scene: params.str_or("scene", "")?,
+            }
+        }
+        if std.json.key_eq(ty, "cover_changed") {
+            let .Some(cv) = params.opt_field("cover")? else { return .Ignore }
+            return .CoverChanged {
+                rev: cv.u64_or("revision", 0)?,
+                on: cv.bool_or("on", false)?,
+                scene: cv.str_or("scene", "")?,
+            }
+        }
+        .Ignore
+    } catch {
+        std.json.Bad { .. } => .Ignore
+    }
+}
+
+pub struct ControllerUpdate {
+    pub spec: ProjectorSpec
+    pub display_ids: Vec<str>
+}
+
+/// Parses one `Projectors` JSONL line from `isocast-rune` (stdin when
+/// `ISOCAST_PROJECTOR_ID` is set). Returns `.None` on malformed JSON,
+/// wrong count, or mismatched projector id (caller exits cleanly).
+pub fn parse_projectors_line(line: [u8], want_id: str) -> Option<ControllerUpdate> {
+    try {
+        let c = std.json.Cursor.new(line)
+        let .Some(arr) = c.opt_field("projectors")? else { return .None }
+        let it = arr
+        let .Some(po) = it.next_elem()? else { return .None }
+        let id = po.str_or("id", "")?
+        if id != want_id { return .None }
+        let vs = po.str_or("view", "program")?
+        let view: ViewKind = if vs == "program" { .Program }
+            else if vs == "preview" { .Preview }
+            else if vs == "scene" { .Scene }
+            else if vs == "source" { .Source }
+            else if vs == "multiview" { .Multiview }
+            else { return .None }
+        let lay_s = po.str_or("layout", "top-8")?
+        let layout = LayoutKind.parse(lay_s) ?? .Top8
+        let spec = ProjectorSpec {
+            id,
+            view,
+            canvas: po.str_or("canvas", "main")?,
+            scene: po.str_or("scene", "")?,
+            source: po.str_or("source", "")?,
+            layout,
+            vertical: po.bool_or("vertical", false)?,
+            shown: po.bool_or("shown", false)?,
+        }
+        if po.opt_field("canvases")? is .Some(ca) {
+            let cit = ca
+            while cit.next_elem()? is .Some(ce) {
+                spec.canvases.push(ce.as_str()?)
+            }
+        }
+        if po.opt_field("placement")? is .Some(pl) {
+            spec.placement.fullscreen = pl.bool_or("fullscreen", false)?
+            spec.placement.display = pl.str_or("display", "")?
+            if pl.opt_field("frame")? is .Some(fr) {
+                spec.placement.has_frame = true
+                spec.placement.frame = FrameRect {
+                    x: fr.f64_or("x", 0.0)?,
+                    y: fr.f64_or("y", 0.0)?,
+                    width: fr.f64_or("width", 960.0)?,
+                    height: fr.f64_or("height", 540.0)?,
+                }
+            }
+        }
+        if it.next_elem()? is .Some(_) { return .None }
+        let display_ids: Vec<str> = []
+        if c.opt_field("displays")? is .Some(da) {
+            let dit = da
+            while dit.next_elem()? is .Some(de) {
+                let did = de.str_or("id", "")?
+                if !did.is_empty() { display_ids.push(did) }
+            }
+        }
+        .Some(ControllerUpdate { spec, display_ids })
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_zero_alloc_frame(frame_line: [u8], ring_line: [u8], mut out: std.bytes.Bytes) -> bool {
+    let ev = parse_shared_event(frame_line)
+    let .Frame(fm) = ev else { return false }
+    if fm.generation != 3 || fm.slot != 2 || fm.time_ns != 987654321 || !fm.has_revision || fm.revision != 7 {
+        return false
+    }
+    let rev = parse_shared_event(ring_line)
+    let .Ring(rm) = rev else { return false }
+    if rm.generation != 4 || rm.width != 1920 || rm.height != 1080 || rm.slots != 5 {
+        return false
+    }
+    if rm.token[0] != 0x0a || rm.token[15] != 0xff { return false }
+    out.clear()
+    encode_release(mut out, fm.generation, fm.slot)
+    out.len() == 38
+}
+
+test "shared_frames frame, ring, and release are zero-alloc" {
+    let fl: str = "{\"frame\":{\"generation\":3,\"slot\":2,\"time\":987654321,\"revision\":7}}"
+    let rl: str = "{\"ring\":{\"generation\":4,\"width\":1920,\"height\":1080,\"slots\":5,\"token\":\"0a0000000000000000000000000000ff\"}}"
+    let out = std.bytes.Bytes.with_capacity(128)
+    let before = std.perf.heap_allocs()
+    assert check_zero_alloc_frame(fl, rl, mut out)
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert (out.to_str() ?? "") == "{\"release\":{\"generation\":3,\"slot\":2}}\n"
+}
+
+test "parse_projectors_line validates id and placement" {
+    let line: str = "{\"projectors\":[{\"id\":\"p-1\",\"view\":\"multiview\",\"canvas\":\"main\",\"layout\":\"2x2\",\"placement\":{\"fullscreen\":false,\"frame\":{\"x\":10,\"y\":20,\"width\":800,\"height\":600}},\"shown\":false}],\"displays\":[{\"id\":\"ABC\"}]}"
+    let .Some(u) = parse_projectors_line(line, "p-1") else { assert false; return }
+    assert u.spec.view is .Multiview && u.spec.layout is .Grid2
+    assert u.spec.placement.has_frame && u.spec.placement.frame.width == 800.0
+    assert u.display_ids.len() == 1 && u.display_ids[0] == "ABC"
+    assert parse_projectors_line(line, "p-2").is_none()
+}
