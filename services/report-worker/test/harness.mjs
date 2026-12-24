@@ -4,7 +4,7 @@
 
 import { spawn } from "node:child_process";
 import { generateKeyPairSync, createSign, createVerify, randomBytes } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -40,6 +40,12 @@ export function fakeGitHub(appPublicKey, accessJwk) {
     if (url.pathname === "/_fail") {
       state.failNext = true;
       return send(200, {});
+    }
+    if (url.pathname === "/_seed_issue" && req.method === "POST") {
+      const issue = JSON.parse(body);
+      const number = state.issues.length + 1;
+      state.issues.push({ number, state: "open", labels: ["bug", "from-app"], ...issue, html_url: `https://github.com/anomalyco/isocast/issues/${number}` });
+      return send(201, state.issues.at(-1));
     }
     if (url.pathname === "/cdn-cgi/access/certs") return send(200, { keys: [accessJwk] });
     if (url.pathname === "/repos/anomalyco/isocast/installation" && req.method === "GET") {
@@ -129,7 +135,7 @@ export function accessJwt(h, { aud = "test-aud", exp = Date.now() / 1000 + 300 }
   return `${head}.${claims}.${b64url(sign.sign(h.accessKey))}`;
 }
 
-export async function start({ port = 8787, persist } = {}) {
+export async function start({ port = 8787, persist, vars = {} } = {}) {
   // GitHub hands out PKCS#1 PEM files; use the same format here.
   const app = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const access = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -146,18 +152,23 @@ export async function start({ port = 8787, persist } = {}) {
     `GITHUB_APP_PRIVATE_KEY="${pem.trim().replace(/\n/g, "\\n")}"\nMAINTAINER_TOKEN="${maintainerToken}"\n`,
     { mode: 0o600 },
   );
+  const localWrangler = join(here, "../node_modules/.bin/wrangler");
+  const extraVars = Object.entries(vars).flatMap(([k, v]) => ["--var", `${k}:${v}`]);
   const wrangler = spawn(
-    join(here, "../node_modules/.bin/wrangler"),
+    existsSync(localWrangler) ? localWrangler : "wrangler",
     [
       "dev",
+      "--local",
       "--ip", "127.0.0.1",
       "--port", String(port),
+      "--inspector-port", "0",
       "--persist-to", persist ?? join(dir, "state"),
       "--env-file", envFile,
       "--var", `GITHUB_API:${fakeUrl}`,
       "--var", "GITHUB_APP_ID:12345",
       "--var", `ACCESS_TEAM_DOMAIN:${fakeUrl}`,
       "--var", "ACCESS_AUD:test-aud",
+      ...extraVars,
       "--show-interactive-dev-session=false",
     ],
     { cwd: join(here, ".."), env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" }, stdio: ["ignore", "pipe", "pipe"] },
@@ -184,15 +195,18 @@ export async function start({ port = 8787, persist } = {}) {
     log: () => log,
     state: async () => (await fetch(`${fakeUrl}/_state`)).json(),
     failNext: () => fetch(`${fakeUrl}/_fail`),
+    seedIssue: async (issue) => (await fetch(`${fakeUrl}/_seed_issue`, { method: "POST", body: JSON.stringify(issue) })).json(),
     /** Keys in the local R2 bucket. */
     objects: async () => {
       const r = await (await fetch(`${workerUrl}/cdn-cgi/local/explorer/api/r2/buckets/isocast-bug-reports/objects`)).json();
       return (r.result?.objects ?? r.result ?? []).map((o) => o.key);
     },
     stop: async () => {
-      wrangler.kill("SIGTERM");
+      const exited = wrangler.exitCode !== null ? Promise.resolve() : new Promise((r) => wrangler.once("exit", r));
+      if (wrangler.exitCode === null) wrangler.kill("SIGTERM");
       fake.server.close();
-      await new Promise((r) => wrangler.once("exit", r));
+      await exited;
+      rmSync(dir, { recursive: true, force: true });
     },
   };
 }
