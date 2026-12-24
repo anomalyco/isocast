@@ -207,7 +207,7 @@ MAIN_QUERY = """
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) { object(expression: "main") { ... on Commit {
     history(first: 20) { nodes { oid messageHeadline committedDate
-      checkSuites(first: 25) { nodes { id status conclusion createdAt workflowRun { event url workflow { name } } } }
+      checkSuites(last: 50) { nodes { id status conclusion createdAt workflowRun { event url workflow { name } } } }
     } } } } }
 }"""
 FAILED_JOBS_QUERY = """
@@ -343,7 +343,7 @@ def cmd_pr(a):
     if not branch or branch == "main":
         raise Refused(f"pr: run from a lane's branch, not {branch or 'a detached HEAD'}")
     lane = branch.rsplit("/", 1)[-1]
-    if not LANE_RE.match(lane) or lane.endswith(".lock"):
+    if not LANE_RE.match(lane) or lane.endswith(".lock") or lane in ("full", "windows"):
         raise Refused(f"pr: branch {branch} doesn't make a valid ci/<lane> name")
     if git("status", "--porcelain", cwd=top):
         raise Refused("pr: the worktree has uncommitted changes; commit them (pr.sh publishes commits only)")
@@ -525,10 +525,13 @@ def qa_verdict(pr):
 def gate_state(main, tip):
     """What the gate said about TIP merged with MAIN: green, red or -."""
     tree = merge_tree(main, tip) if main and tip else None
-    evidence = tree and gate_module().read_evidence(tree)
+    gate = gate_module()
+    evidence = tree and gate.read_evidence(tree)
     if not evidence or evidence.get("partial"):
         return "-"
-    return "green" if all(p["ok"] for p in evidence["parts"]) else "red"
+    if any(p.get("ok") is not True for p in evidence.get("parts") or []):
+        return "red"
+    return "green" if gate.evidence_problem(evidence, tree, gate.names()) is None else "-"
 
 
 def cmd_prs(a):
@@ -720,14 +723,14 @@ def main_worktree():
 
 
 def merge_message(pr, proof, hw_evidence):
-    lines = [f"Merge {pr['marker']['branch']}: {pr['title']} (#{pr['number']})", "",
-             "What and why:", pr["what"], "", "Verified:", pr["verified"], "", proof]
-    if pr["hw"] != "none":
-        lines += [f"Hardware ({pr['hw']}): {hw_evidence[pr['number']]}"]
-    lines += ["", f"PR: {pr['url']}"]
-    text = "\n".join(lines) + "\n"
-    real_text(text, f"the merge message for #{pr['number']}")
-    return text
+    # Check human-authored fields, not `proof`: a retried test's first_failure
+    # line can legitimately contain Rust types like <dyn Error> or {{...}}.
+    authored = [f"Merge {pr['marker']['branch']}: {pr['title']} (#{pr['number']})", "",
+                "What and why:", pr["what"], "", "Verified:", pr["verified"]]
+    hw_lines = [f"Hardware ({pr['hw']}): {hw_evidence[pr['number']]}"] if pr["hw"] != "none" else []
+    real_text("\n".join(authored + hw_lines), f"the merge message for #{pr['number']}")
+    lines = [*authored, "", proof, *hw_lines, "", f"PR: {pr['url']}"]
+    return "\n".join(lines) + "\n"
 
 
 class MergeLock:
@@ -886,19 +889,33 @@ def land_tested(train, group, wt, base, evidence, hw_evidence):
         message += '\nWith their STATE notes.\n'
     scan_text(message, 'the public commit message')
     mwt = main_worktree()
-    if mwt and git('status', '--porcelain', '--untracked-files=no', cwd=mwt):
-        raise Refused(f"the main checkout {mwt} has uncommitted changes; main is left at {base[:12]}")
+    if mwt:
+        if git('status', '--porcelain', '--untracked-files=no', cwd=mwt):
+            raise Refused(f"the main checkout {mwt} has uncommitted changes; main is left at {base[:12]}")
+        untracked = set(git('ls-files', '--others', '--exclude-standard', cwd=mwt).splitlines())
+        incoming = set(git('diff', '--name-only', '--diff-filter=A', base, merged).splitlines())
+        clashes = sorted(untracked & incoming)
+        if clashes:
+            raise Refused(f"the main checkout {mwt} has untracked files the merge would overwrite "
+                          f"({', '.join(clashes[:5])}); main is left at {base[:12]}")
     if rev('main') != base:
         return False
     # The public half of the proof: no machine names.
     public_proof = (f"Tested before merging, as the exact merged tree {tree[:12]}: "
                     f"{', '.join(p['name'] for p in evidence['parts'])}. CI, Engine E2E and Windows run on main.")
+    # Write the WAL record before moving main so a SIGKILL after ff recovers;
+    # roll it back only when the ff itself failed without advancing main.
     train.save(phase='landing', receipt=dict(base=base, merged=merged, notes=notes_ref, message=message.strip(),
                prs=[{k: p[k] for k in ('number', 'snapshot', 'state_notes')} for p in group], proof=public_proof))
-    if mwt:
-        git('merge', '--ff-only', merged, cwd=mwt)
-    else:
-        git('update-ref', 'refs/heads/main', merged, base)
+    try:
+        if mwt:
+            git('merge', '--ff-only', merged, cwd=mwt)
+        else:
+            git('update-ref', 'refs/heads/main', merged, base)
+    except Refused:
+        if not ancestor(merged, rev('main')):
+            train.save(phase='ready', receipt=None)
+        raise
     log(f"merge: main is now {merged[:12]}")
     finish_landing(train, wt)
     return True
@@ -999,9 +1016,10 @@ def cmd_merge(a):
         n, _, text = item.partition("=")
         if not n.isdigit() or not text.strip():
             raise Refused(f"merge: --hw takes N=EVIDENCE (what hw-batch ran and found), not {item!r}")
-        hw_evidence[int(n)] = text.strip()
+        hw_evidence[int(n)] = real_text(text.strip(), f"--hw {n}")
     with (contextlib.nullcontext() if a.dry_run else MergeLock()) as lock:
-        key = hashlib.sha256(json.dumps(vars(a), sort_keys=True).encode()).hexdigest()[:24]
+        key_args = {k: v for k, v in vars(a).items() if k != "dry_run"}
+        key = hashlib.sha256(json.dumps(key_args, sort_keys=True).encode()).hexdigest()[:24]
         path = os.path.join(CI_DIR, f'merge-{key}.json')
         for other in sorted(glob.glob(os.path.join(CI_DIR, 'merge-*.json'))):
             prior = Train(other, lock)
@@ -1011,7 +1029,8 @@ def cmd_merge(a):
                 raise Refused(f'merge: dry run: unfinished {prior["phase"]} in {other}; recovery required')
             if prior['phase'] == 'landing' and rev('main') == prior['receipt']['base']:
                 if other != path:
-                    raise Refused(f'merge: unfinished pre-fast-forward journal {other}; repeat its original command')
+                    orig = f" ({' '.join(prior['argv'])})" if prior.get('argv') else ''
+                    raise Refused(f'merge: unfinished pre-fast-forward journal {other}; repeat its original command{orig}')
                 # Before the ff: this command merges and checks again.
                 prior.save(phase='ready', receipt=None)
             else:
@@ -1022,7 +1041,8 @@ def cmd_merge(a):
             log("merge: main is red: land its fix first, and nothing else on top of it")
         train = Train(path, lock, a.numbers)
         if train['phase'] == 'new':
-            train.save(phase='ready', queue=[train['numbers']], notes=state_notes_ref(a.notes) if a.notes else None)
+            train.save(phase='ready', queue=[train['numbers']], notes=state_notes_ref(a.notes) if a.notes else None,
+                       argv=sys.argv[1:])
         elif train['phase'] == 'done' and train['refused']:
             # Retry the outstanding subset after fixes, never PRs already landed.
             pending = [n for n in train['numbers'] if n not in train.get('landed', [])]

@@ -49,56 +49,172 @@ else
     rm "$work/tree.tar"
 fi
 
-# 2. Refuse secrets and AI attribution.
-apple_password='(^|[^a-z-])[a-z]{4}-[a-z]{4}-[a-z]{4}-[a-z]{4}([^a-z-]|$)'
-patterns=(
-    "$apple_password"
-    'AKIA[0-9A-Z]{16}'                           # AWS access keys
-    'gh[pousr]_[A-Za-z0-9]{30,}'                 # GitHub tokens
-    'github_pat_[A-Za-z0-9_]{30,}'
-    'sk-[A-Za-z0-9_-]{30,}'                      # API keys
-    'BEGIN [A-Z ]*PRIVATE KEY'
-    'rtmps?://[^ "]*/(live|x|app)/[A-Za-z0-9_-]{16,}'  # stream URLs with a key
-    'Co-Authored-By:'
-    'Generated with \[?Claude'
-    '[0-9]{12}, profile `'                       # an AWS account number in notes
-)
-hits=0
-for p in "${patterns[@]}"; do
-    # grep exits 0 on a match, 1 on none and 2 on an error: anything but
-    # "none" refuses, so a broken scan can never pass for a clean one.
-    rc=0
-    # Report filenames, never the matching credential itself.
-    grep -R -I -l -E --exclude=Cargo.lock --exclude=publish-snapshot.sh \
-        -e "$p" "$staging" >"$work/hits" 2>&1 || rc=$?
-    if [ "$rc" = 0 ] && [ "$p" = "$apple_password" ]; then
-        # One public Rune crate has the shape of an Apple app-specific password.
-        # Recheck its notices without that name, including the rest of the line.
-        while IFS= read -r path; do
-            case "$path" in
-                "$staging/THIRD_PARTY_NOTICES"|"$staging/scripts/third-party-notices.sh")
-                    sed 's/rune-tiny-skia-path/[crate]/g' "$path" >"$work/notices"
-                    check=0
-                    grep -E -e "$p" "$work/notices" >/dev/null || check=$?
-                    [ "$check" = 1 ] && continue
-                    ;;
-            esac
-            printf '%s\n' "$path"
-        done <"$work/hits" >"$work/confirmed"
-        [ -s "$work/confirmed" ] || continue
-        mv "$work/confirmed" "$work/hits"
-    fi
-    if [ "$rc" = 0 ]; then
-        echo "publish: refused, a file matches /$p/:" >&2
-        head -5 "$work/hits" >&2
-        hits=1
-    elif [ "$rc" != 1 ]; then
-        echo "publish: refused, the scan for /$p/ failed:" >&2
-        head -3 "$work/hits" >&2
-        hits=1
-    fi
-done
-[ "$hits" = 0 ] || exit 1
+# 2. Refuse secrets, secret-like filenames, unexpected binaries and AI attribution.
+# Scans raw bytes (no grep -I NUL-byte skip) and excludes only the exact path
+# scripts/publish-snapshot.sh. Reports filenames, never the matching secret.
+scan_tree() {
+    python3 -B - "$1" <<'PY'
+import os, posixpath, re, stat, sys
+
+root = os.path.abspath(sys.argv[1])
+SECRET_EXTS = {
+    ".p12", ".pfx", ".p8", ".pem", ".key", ".provisionprofile", ".mobileprovision",
+    ".keychain", ".keychain-db", ".jks", ".keystore", ".kdbx",
+}
+SECRET_NAMES = {
+    ".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials.json",
+}
+# One public Rune crate has the shape of an Apple app-specific password.
+RUNE_CRATE_ALLOW = {"Cargo.lock", "THIRD_PARTY_NOTICES", "scripts/third-party-notices.sh"}
+APPLE_PW = "(^|[^a-z-])[a-z]{4}-[a-z]{4}-[a-z]{4}-[a-z]{4}([^a-z-]|$)"
+PATTERNS = [
+    (APPLE_PW, re.compile(rb"(?:^|[^a-z-])[a-z]{4}-[a-z]{4}-[a-z]{4}-[a-z]{4}(?:[^a-z-]|$)", re.M)),
+    ("(AKIA|ASIA)[0-9A-Z]{16}", re.compile(rb"(?:AKIA|ASIA)[0-9A-Z]{16}")),
+    ("gh[pousr]_[A-Za-z0-9]{30,}", re.compile(rb"gh[pousr]_[A-Za-z0-9]{30,}")),
+    ("github_pat_[A-Za-z0-9_]{30,}", re.compile(rb"github_pat_[A-Za-z0-9_]{30,}")),
+    ("sk-[A-Za-z0-9_-]{30,}", re.compile(rb"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{30,}")),
+    ("xox[baprs]-[A-Za-z0-9-]{10,}", re.compile(rb"xox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("AIza[0-9A-Za-z_-]{35}", re.compile(rb"AIza[0-9A-Za-z_-]{35}")),
+    ("AGE-SECRET-KEY-1...", re.compile(rb"AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{20,}")),
+    ("BEGIN [A-Z0-9 ]*PRIVATE KEY", re.compile(rb"BEGIN [A-Z0-9 ]*PRIVATE KEY")),
+    ("rtmps?://.../(live|x|app)/<key>", re.compile(rb'rtmps?://[^ "\r\n\x00]*/(?:live|x|app)/[A-Za-z0-9_-]{16,}')),
+    ("co-authored-by:", re.compile(rb"co-authored-by:", re.I)),
+    ("generated with [?claude", re.compile(rb"generated with \[?claude", re.I)),
+    ("[0-9]{12}, profile `", re.compile(rb"[0-9]{12}, profile `")),
+]
+
+
+def allowed_binary(ext, data):
+    if ext == ".png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return data.startswith(b"\xff\xd8\xff")
+    if ext == ".gif":
+        return data.startswith((b"GIF87a", b"GIF89a"))
+    if ext == ".webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if ext == ".ico":
+        return data.startswith(b"\x00\x00\x01\x00")
+    if ext == ".icns":
+        return data.startswith(b"icns")
+    if ext == ".wasm":
+        return data.startswith(b"\x00asm")
+    if ext == ".woff":
+        return data.startswith(b"wOFF")
+    if ext == ".woff2":
+        return data.startswith(b"wOF2")
+    if ext in (".ttf", ".otf"):
+        return data[:4] in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf")
+    if ext in (".mp4", ".m4a", ".mov"):
+        return len(data) >= 12 and data[4:8] == b"ftyp"
+    if ext == ".wav":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+    if ext == ".flac":
+        return data.startswith(b"fLaC")
+    if ext == ".ogg":
+        return data.startswith(b"OggS")
+    if ext in (".mkv", ".webm"):
+        return data.startswith(b"\x1a\x45\xdf\xa3")
+    return False
+
+
+def is_secret_name(name):
+    lower = name.lower()
+    if lower in SECRET_NAMES:
+        return True
+    if lower.startswith(".env.") and lower not in (".env.example", ".env.sample"):
+        return True
+    _, ext = os.path.splitext(lower)
+    return ext in SECRET_EXTS
+
+
+errors = []
+bad_names = []
+bad_bins = []
+bad_links = []
+matches = {label: [] for label, _ in PATTERNS}
+
+
+def on_error(exc):
+    errors.append(str(exc))
+
+
+for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_error):
+    dirnames.sort()
+    filenames.sort()
+    # Check symlinked directories without traversing them.
+    for dname in list(dirnames):
+        full = os.path.join(dirpath, dname)
+        if os.path.islink(full):
+            filenames.append(dname)
+            dirnames.remove(dname)
+    for fname in filenames:
+        full = os.path.join(dirpath, fname)
+        rel = os.path.relpath(full, root).replace(os.sep, "/")
+        if is_secret_name(fname):
+            bad_names.append(full)
+        try:
+            st = os.lstat(full)
+        except OSError as exc:
+            errors.append(f"{full}: {exc}")
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                target = os.readlink(full)
+            except OSError as exc:
+                errors.append(f"{full}: {exc}")
+                continue
+            norm = posixpath.normpath(posixpath.join(posixpath.dirname(rel), target))
+            if os.path.isabs(target) or norm == ".." or norm.startswith("../"):
+                bad_links.append(full)
+            data = os.fsencode(target)
+        elif stat.S_ISREG(st.st_mode):
+            if rel == "scripts/publish-snapshot.sh":
+                continue
+            try:
+                with open(full, "rb") as fh:
+                    data = fh.read()
+            except OSError as exc:
+                errors.append(f"{full}: {exc}")
+                continue
+            if b"\x00" in data:
+                _, ext = os.path.splitext(fname.lower())
+                if not allowed_binary(ext, data):
+                    bad_bins.append(full)
+        else:
+            errors.append(f"{full}: unsupported non-regular file")
+            continue
+        for label, rx in PATTERNS:
+            hay = data
+            if label == APPLE_PW and rel in RUNE_CRATE_ALLOW:
+                hay = data.replace(b"rune-tiny-skia-path", b"[crate]")
+            if rx.search(hay):
+                matches[label].append(full)
+
+failed = False
+for heading, items in (
+    ("publish: refused, scan error:", errors),
+    ("publish: refused, secret-like filename:", bad_names),
+    ("publish: refused, escaping or absolute symlink:", bad_links),
+    ("publish: refused, unexpected binary file (contains NUL byte):", bad_bins),
+):
+    if items:
+        print(heading, file=sys.stderr)
+        for item in items[:5]:
+            print(item, file=sys.stderr)
+        failed = True
+for label, _ in PATTERNS:
+    items = matches[label]
+    if items:
+        print(f"publish: refused, a file matches /{label}/:", file=sys.stderr)
+        for item in items[:5]:
+            print(item, file=sys.stderr)
+        failed = True
+sys.exit(1 if failed else 0)
+PY
+}
+scan_tree "$staging"
 if [ -n "$scan_only" ]; then
     echo "publish: snapshot scan passed"
     exit 0
@@ -113,24 +229,49 @@ fi
 # By content: an edit that keeps the size and falls in the same second as the
 # last snapshot looks unchanged to rsync's quick check.
 rsync -a --checksum --delete --exclude .git "$staging"/ "$public"/
-git -C "$public" add -A
+git -C "$public" add -A --force
 if git -C "$public" diff --cached --quiet; then
     echo "publish: nothing changed since the last snapshot"
 else
-    # Credit outside contributors: their commits since the last snapshot
-    # become Co-authored-by trailers, so GitHub shows them on the public
-    # commit (the public history is one snapshot commit per publish).
+    # Credit outside human contributors: their commits since the last recorded
+    # snapshot become Co-authored-by trailers (no unbounded/arbitrary fallback
+    # when no prior marker exists). Filter bots/AI agents and scan both the
+    # commit message and raw author lines before adding the trailer prefix.
     me="$(git -C "$here" config user.email)"
     last="$(cat "$public/.git/isocast-published" 2>/dev/null || true)"
-    range="$ref"
+    mkdir -p "$work/msg"
+    printf '%s\n' "$message" >"$work/msg/message.txt"
+    trailers=
     if [ -n "$last" ] && git -C "$here" cat-file -e "$last^{commit}" 2>/dev/null; then
-        range="$last..$ref"
-    else
-        range="$ref~50..$ref"
+        git -C "$here" log --no-merges --format='%an <%ae>' "$last..$ref" >"$work/raw-authors.txt"
+        python3 -B - "$me" "$work/raw-authors.txt" >"$work/msg/authors.txt" <<'PY'
+import re, sys
+me = sys.argv[1].strip().lower()
+valid = re.compile(r"^([^<>\r\n\x00-\x1f]+) <([^<>\s@\r\n\x00-\x1f]+@[^<>\s@\r\n\x00-\x1f]+\.[^<>\s@\r\n\x00-\x1f]+)>$")
+bot_email = re.compile(
+    r"\[bot\]|@(?:anthropic|openai|cursor|deepseek)\.com$|^noreply@google\.com$|"
+    r"^(?:copilot|codex|claude|opencode|gemini|deepseek)(?:[+.-]|@)",
+    re.I,
+)
+bot_name = re.compile(r"\[bot\]|^(?:claude|copilot|codex|opencode|gemini|deepseek)$", re.I)
+seen = set()
+with open(sys.argv[2], encoding="utf-8", errors="replace") as fh:
+    for raw in fh:
+        line = raw.rstrip("\r\n").strip()
+        m = valid.match(line)
+        if not m:
+            continue
+        name, email = m.group(1).strip(), m.group(2).lower()
+        if not name or email == me or bot_email.search(email) or bot_name.search(name):
+            continue
+        seen.add(f"{name} <{m.group(2)}>")
+for line in sorted(seen):
+    print(line)
+PY
     fi
-    trailers="$(git -C "$here" log --no-merges --format='%an <%ae>' "$range" 2>/dev/null |
-        { grep -v -F "<$me>" || true; } | sort -u | sed 's/^/Co-authored-by: /')"
-    if [ -n "$trailers" ]; then
+    scan_tree "$work/msg"
+    if [ -s "$work/msg/authors.txt" ]; then
+        trailers="$(sed 's/^/Co-authored-by: /' "$work/msg/authors.txt")"
         message="$(printf '%s\n\n%s' "$message" "$trailers")"
     fi
     git -C "$public" -c user.name="$(git -C "$here" config user.name)" \

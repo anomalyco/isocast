@@ -81,18 +81,23 @@ end;
 function FilesInUse(): Boolean;
 var
   Found: TFindRec;
+  Ext: String;
 begin
   Result := False;
   if FindFirst(ExpandConstant('{app}\*'), Found) then begin
     try
       repeat
-        if (CompareText(Found.Name, 'isocast.exe') = 0) or
-           (CompareText(Found.Name, 'isocastd.exe') = 0) or
-           (CompareText(Found.Name, 'isocast-ui.exe') = 0) or
-           (CompareText(ExtractFileExt(Found.Name), '.dll') = 0) then begin
-          if FileInUse(ExpandConstant('{app}\') + Found.Name) then begin
-            Result := True;
-            Exit;
+        if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then begin
+          Ext := ExtractFileExt(Found.Name);
+          { Check every packaged executable (including capture, browser and
+            updater helpers) except Inno's own unins*.exe, plus every DLL. }
+          if ((CompareText(Ext, '.exe') = 0) and
+              (CompareText(Copy(Found.Name, 1, 5), 'unins') <> 0)) or
+             (CompareText(Ext, '.dll') = 0) then begin
+            if FileInUse(ExpandConstant('{app}\') + Found.Name) then begin
+              Result := True;
+              Exit;
+            end;
           end;
         end;
       until not FindNext(Found);
@@ -113,33 +118,14 @@ begin
   Log(Format('Idle shutdown: %s, code %d', [Client, Code]));
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
-  Result := '';
-  if FileInUse(ExpandConstant('{app}\isocast-ui.exe')) or
-     FileInUse(ExpandConstant('{app}\isocast.exe')) then begin
-    Result := 'Close Isocast and any running Isocast CLI commands before installing. Setup never closes them for you.';
-    Exit;
-  end;
-  { Use the incoming CLI: older installations may not have this command.
-    Extract its app-local runtime too, without changing installed files. }
-  ExtractTemporaryFiles('{app}\isocast.exe');
-  ExtractTemporaryFiles('{app}\*.dll');
-  if not StopIdleDaemon(ExpandConstant('{tmp}\') + '{app}\isocast.exe') then begin
-    Result := 'The recording engine is busy or could not be reached. Stop all Isocast work, then retry. No application files have been changed.';
-    Exit;
-  end;
-  if FilesInUse() then
-    Result := 'An Isocast executable or DLL is still in use. Close its clients, then retry. Setup never terminates a process.';
-end;
-
 function WaitForClientsToClose(): Boolean;
 var
   Attempt: Integer;
 begin
   { A just-finished CLI can still fail the exclusive-open probe with
     ERROR_SHARING_VIOLATION. Give clients time to release their images;
-    a client that stays open must still block uninstall. }
+    a client that stays open must still block install or uninstall. }
+  Result := False;
   for Attempt := 0 to 20 do begin
     if Attempt > 0 then Sleep(100);
     Result := not FileInUse(ExpandConstant('{app}\isocast-ui.exe')) and
@@ -148,24 +134,52 @@ begin
   end;
 end;
 
-function InitializeUninstall(): Boolean;
+function WaitForFilesToClose(): Boolean;
 var
   Attempt: Integer;
+begin
+  { The CLI waits for the IPC endpoint, not for Windows to unmap the
+    process image and its DLLs. Never retry a refused shutdown. }
+  Result := False;
+  for Attempt := 0 to 50 do begin
+    if Attempt > 0 then Sleep(100);
+    Result := not FilesInUse();
+    if Result then Exit;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  { Fresh installs and folders with no mapped image skip unpacking the solid
+    archive to run an idle shutdown. }
+  if not FilesInUse() then Exit;
+  if not WaitForClientsToClose() then begin
+    Result := 'Close Isocast and any running Isocast CLI commands before installing. Setup never closes them for you.';
+    Exit;
+  end;
+  if not FilesInUse() then Exit;
+  { Use the incoming CLI: older installations may not have this command.
+    Extract its app-local runtime too, without changing installed files. }
+  ExtractTemporaryFiles('{app}\isocast.exe');
+  ExtractTemporaryFiles('{app}\*.dll');
+  if not StopIdleDaemon(ExpandConstant('{tmp}\') + '{app}\isocast.exe') then begin
+    Result := 'The recording engine is busy or could not be reached. Stop all Isocast work, then retry. No application files have been changed.';
+    Exit;
+  end;
+  if not WaitForFilesToClose() then
+    Result := 'An Isocast executable or DLL is still in use. Close its clients, then retry. Setup never terminates a process.';
+end;
+
+function InitializeUninstall(): Boolean;
 begin
   { Removing an unused/broken installation must not depend on its CLI still
     being runnable. If no packaged image is in use, no process is affected. }
   Result := not FilesInUse();
   if Result then Exit;
   if WaitForClientsToClose() then
-    if StopIdleDaemon(ExpandConstant('{app}\isocast.exe')) then begin
-      { The CLI waits for the IPC endpoint, not for Windows to unmap the
-        process image and its DLLs. Never retry a refused shutdown. }
-      for Attempt := 0 to 50 do begin
-        if Attempt > 0 then Sleep(100);
-        Result := not FilesInUse();
-        if Result then Exit;
-      end;
-    end;
+    if StopIdleDaemon(ExpandConstant('{app}\isocast.exe')) then
+      Result := WaitForFilesToClose();
   if not Result then
     SuppressibleMsgBox('Close Isocast and stop all recording, streaming, replay, camera and export work before uninstalling. The engine must accept an idle shutdown. Recordings and settings are kept.', mbError, MB_OK, IDOK);
 end;
