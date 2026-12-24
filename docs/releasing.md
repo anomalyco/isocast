@@ -589,8 +589,10 @@ an Apple ID app-specific password. Rotate it once the hosted run works:
      version's new features are added, and anything still unreleased sits
      under "coming";
    - the screenshots show this version's app: retake any that changed (new
-     buttons, dialogs, layout) from the release build with `scripts/snapshot.sh` against an isolated
-     engine;
+     buttons, dialogs, layout) with `scripts/snapshot.sh` against an isolated
+     engine, using a default-features (`tooling`) build of `isocast-rune`
+     (e.g. `cargo build --release`), not `scripts/release.sh`'s
+     `--no-default-features` binary;
    - the Isocast vs OBS table, FAQ, requirements and benchmark numbers are
      still true; every image link resolves and has alt text.
    Commit it as `README: <version>` (or "README checked for <version>, no

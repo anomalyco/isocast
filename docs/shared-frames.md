@@ -5,7 +5,7 @@ pictures (the program, studio mode's preview, a source) without the
 pixels ever being copied, encoded or decoded: `isocastd`'s GPU draws each
 frame into a surface in GPU memory that the client's GPU then samples in
 place. Method `shared_frames` (`isocast_protocol::api`); the H.264
-`frames` stream stays for the web app, remote clients and the CLI.
+`frames` stream stays for remote API clients, WHEP and the CLI (`isocast frames`).
 
 ## How it works
 

@@ -87,7 +87,7 @@ The engine helper gets these hardened-runtime exceptions
 
 - `device.camera`: AVFoundation camera/capture-card recording.
 - `device.audio-input`: microphone and audio-interface recording.
-- `cs.allow-unsigned-executable-memory`: Wasmtime 49's compiled plugin code
+- `cs.allow-unsigned-executable-memory`: Wasmtime 52's compiled plugin code
   uses `mmap` then `mprotect(RX)`. The narrower `cs.allow-jit` applies to
   `MAP_JIT`, which this Wasmtime version does not use. It is not sufficient
   here, so it is not added. There is no library-validation bypass, debugger
@@ -111,10 +111,14 @@ The engine helper carries the virtual camera's system extension; the first
 **Start Virtual Camera** asks macOS to activate it, and **Remove Virtual
 Camera…** deactivates it (see `docs/virtual-camera.md`).
 
-The native app (`isocast-rune`) is the default, controlled by the one `app_target`
-assignment in `scripts/release.sh`. `ISOCAST_APP_TARGET=isocast-app` opts
-into the retired web UI explicitly, matching `scripts/app-dev.sh`.
-The three executables retain distinct names even on case-insensitive disks.
+The native app (`isocast-rune`) is the only supported desktop app target;
+`ISOCAST_APP_TARGET` in `scripts/release.sh` and `scripts/app-dev.sh`
+rejects any other value now that the retired web UI has been removed.
+`scripts/release.sh` builds `isocast-rune` with `--no-default-features`
+(omitting the default `tooling` feature required by `--snapshot` in dev
+builds) and stages it as `isocast-ui`. The three executables
+(`isocast-ui`, `isocast` and `Isocast Engine`) retain distinct names even
+on case-insensitive disks.
 
 Once per signing Mac, the owner restores the notarytool profile interactively
 (notarytool prompts for Apple ID and an app-specific password; do not put

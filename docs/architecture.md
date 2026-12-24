@@ -55,10 +55,9 @@
 | `isocast-platform-linux` | Linux capture, NVENC / OpenH264 encoding, file writing, devices |
 | `isocast-mux` | Portable crash-safe fragmented MP4/MOV muxer (Windows and Linux) and deleted-file `Keeper` |
 | `isocast-daemon` | `isocastd`: the engine process and its control socket |
-| `isocast-client` | The client side of the socket, used by the CLI and apps |
+| `isocast-client` | The client side of the socket, used by the CLI and app |
 | `isocast-cli` | The `isocast` command and its MCP server |
 | `isocast-rune` | The app, Isocast.app, in Rune (installed as `isocast-ui`) |
-| `isocast-app` | The retired web-view app (not built by default; removed after the alpha week) |
 | `isocast-surfaces` | Shared GPU surfaces between processes |
 
 Platform code lives in `isocast-platform-macos`, `isocast-platform-windows`
