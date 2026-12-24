@@ -38,6 +38,9 @@ pub(crate) struct Contents {
     texts: Vec<(TextSource, String)>,
     /// The data keys the content of this resolve shows.
     keys: HashSet<Arc<str>>,
+    /// Bound data values snapshotted on first read within the current resolve
+    /// so layout and rasterisation never see torn values.
+    data_values: HashMap<Arc<str>, String>,
     /// Problems already warned about.
     warned: HashSet<String>,
     /// New problems, for warnings.
@@ -72,6 +75,7 @@ impl Contents {
         self.round += 1;
         self.texts.clear();
         self.keys.clear();
+        self.data_values.clear();
         self.raster = std::time::Duration::ZERO;
     }
 
@@ -82,6 +86,7 @@ impl Contents {
         self.images.retain(|_, (_, used)| *used == round);
         self.files.retain(|_, (_, _, used)| *used == round);
         self.sizes.retain(|_, (_, used)| *used == round);
+        self.data_values.clear();
         let (pictures, bytes) = self
             .pictures
             .values()
@@ -133,8 +138,14 @@ impl Contents {
             return text.clone();
         }
         if let Some(key) = &settings.data {
-            self.keys.insert(key.as_str().into());
-            return data.text(key);
+            if let Some(value) = self.data_values.get(key.as_str()) {
+                return value.clone();
+            }
+            let key_arc: Arc<str> = key.as_str().into();
+            let value = data.text(key);
+            self.keys.insert(key_arc.clone());
+            self.data_values.insert(key_arc, value.clone());
+            return value;
         }
         let Some(file) = &settings.file else {
             return String::new();
@@ -263,13 +274,14 @@ impl Contents {
             ContentKind::Text(settings) => {
                 let text = self.text(settings, data);
                 let mut drawn = settings.clone();
-                drawn.text = Some(text);
+                // Keep `drawn.text = None` while measuring so `text_size` hits
+                // the entry `Sizer::leaf` cached during layout.
+                drawn.text = None;
                 drawn.file = None;
                 drawn.data = None;
                 if item.layout.is_some() && settings.width.zip(settings.height).is_none() {
-                    let text = drawn.text.as_deref().unwrap_or_default();
                     if settings.wrap_width.is_none() {
-                        let own = self.text_size(&drawn, text);
+                        let own = self.text_size(&drawn, &text);
                         if own.0 > rect.width {
                             drawn.wrap_width = Some(wrap_width(&drawn, rect.width as f32));
                         }
@@ -281,6 +293,7 @@ impl Contents {
                             .clamp(1, isocast_protocol::MAX_PICTURE_DIMENSION),
                     );
                 }
+                drawn.text = Some(text);
                 let key = key_of(("text", settings_key(&drawn)));
                 if let Some((picture, used)) = self.pictures.get_mut(&key) {
                     *used = round;
@@ -515,5 +528,30 @@ items = [
             super::tests::compiled(&setup, &data).contents[0].key,
             before
         );
+    }
+
+    #[test]
+    fn bound_data_values_are_snapshotted_per_round() {
+        let data = DataStore::new();
+        data.set(
+            [("title".to_string(), serde_json::json!("one"))].into(),
+            None,
+        )
+        .unwrap();
+        let settings: TextSource = serde_json::from_str(r#"{"data":"title"}"#).unwrap();
+        let mut contents = Contents::default();
+        contents.begin();
+        assert_eq!(contents.text(&settings, &data), "one");
+        data.set(
+            [("title".to_string(), serde_json::json!("two"))].into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(contents.text(&settings, &data), "one");
+        contents.end();
+        assert!(contents.keys().contains("title"));
+
+        contents.begin();
+        assert_eq!(contents.text(&settings, &data), "two");
     }
 }

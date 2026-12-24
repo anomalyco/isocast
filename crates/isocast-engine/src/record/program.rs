@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use isocast_protocol::zoom::ZoomedItem;
-use isocast_protocol::{Crop, Filter, ItemTransition, MatteLayout, Stinger, TransitionKind};
+use isocast_protocol::{
+    Crop, Filter, FilterKind, ItemTransition, MatteLayout, Stinger, TransitionKind,
+};
 
 use super::scenes::{MaskUse, ProgramScenes};
 use super::{Changing, OnAir};
@@ -25,6 +27,7 @@ use crate::filter::{Filters, MaskKey};
 use crate::gpu::{FrameImporter, Gpu, GpuFrame, InFlight, PendingFrame};
 use crate::render::{Affine, Layer, Rect, Renderer};
 use crate::scene::ItemLook;
+use crate::source::FrameSlot;
 use crate::temporal::{GpuRingFrame, TemporalItemState, TemporalRings};
 use crate::transition::{self, Overlay, Transitions, stinger_id};
 use crate::ycbcr::ToYCbCr;
@@ -40,6 +43,12 @@ pub(super) enum Feed {
 
 /// The encoder frame and BGRA monitor picture, and whether they were reused.
 type Drawn<F> = (PendingFrame<(F, Option<F>)>, bool);
+
+/// Output frames and encoded commands ready for `in_flight.submit`.
+type Prepared<F> = (F, Option<F>, wgpu::CommandEncoder);
+
+/// A temporal item's bound source id and playback cursor.
+type TemporalEntry = (Arc<str>, TemporalItemState<GpuRingFrame>);
 
 pub(super) struct Compositor<P: Platform> {
     gpu: Gpu,
@@ -81,25 +90,37 @@ pub(super) struct Compositor<P: Platform> {
     frames: Vec<Option<SourceFrame<P::Frame>>>,
     /// A refused replacement must release the persistent input owners at
     /// the next batch boundary, never in the middle of queued mask work.
-    evict_inputs: bool,
+    evict_inputs: [bool; 2],
     input_refused: bool,
     /// The sources the frame being drawn shows (source indexes).
     needed: Vec<u32>,
+    /// The sources each feed last needed, so Studio Mode does not evict the
+    /// other feed's auxiliary inputs on alternating ticks.
+    needed_by_feed: [Vec<u32>; 2],
     /// Their frames' times, to compare with those a feed last drew.
     seen: Vec<(u32, Time)>,
+    /// Sampled temporal item timestamps for the frame being drawn.
+    temporal_seen: Vec<(u32, Option<Time>)>,
+    /// Scratch list of active scenes (and their nested scenes) for the draw.
+    active_scenes: Vec<usize>,
     /// What each feed drew last, to send again while nothing changes.
     shown: [Shown<P::Frame>; 2],
     /// Views of the frames the canvas is converted into, by their luma
     /// texture (frame pools recycle a few), and when each was last used.
     targets: Vec<(wgpu::Texture, wgpu::TextureView, wgpu::TextureView, u64)>,
+    /// Draw count when `targets` was last swept for expired entries.
+    targets_pruned_at: u64,
     /// Canvases for the two scenes of a transition, made on first use.
     scratch: Option<[(wgpu::Texture, wgpu::TextureView); 2]>,
     filters: Filters,
-    transitions: Transitions,
+    /// Transition pipelines and WGSL cache, built lazily so multiview tiles,
+    /// scene virtual cameras, and single-scene setups skip compiling them.
+    transitions: Option<Transitions>,
     /// The stinger video playing, if one is.
     stinger: Option<Playing>,
-    /// Canvases for a stinger's picture and matte, made on first use.
-    overlays: Option<[wgpu::Texture; 2]>,
+    /// Canvases for a stinger's picture and (only when used) matte, made on
+    /// first use and released once no stinger is active.
+    overlays: [Option<wgpu::Texture>; 2],
     /// Items being shown or hidden with a transition, by node.
     items: HashMap<NodeId, ItemChange>,
     /// Their looks at the frame being drawn.
@@ -136,7 +157,10 @@ pub(super) struct Compositor<P: Platform> {
     in_flight: InFlight,
     protected_inputs: bool,
     /// Last frames for video sources kept alive only by exiting items.
-    ghost_frames: HashMap<Arc<str>, SourceFrame<P::Frame>>,
+    ghost_frames: HashMap<Arc<str>, GhostFrame<P::Frame>>,
+    /// Upper bound on when every currently active `exit` animation (including
+    /// in off-air scenes) has finished, so expired exits can be freed globally.
+    exits_until: Option<Time>,
     /// Stateful, interruptible tracker for `move` transitions.
     move_tracker: transition::MoveTracker,
     /// Tracks whether the outgoing scene canvas was frozen on tick 0.
@@ -146,8 +170,11 @@ pub(super) struct Compositor<P: Platform> {
     frozen_move: Option<FrozenMove>,
     /// Opt-in per-source GPU frame ring buffers (empty unless `history_frames > 0`).
     temporal_rings: TemporalRings,
-    /// Per-(feed, item) temporal playback cursors and frozen frames.
-    temporal_items: HashMap<(Feed, NodeId), TemporalItemState<GpuRingFrame>>,
+    /// Per-(feed, item) temporal playback cursors and frozen frames, paired
+    /// with the source id they were sampled from.
+    temporal_items: HashMap<(Feed, NodeId), TemporalEntry>,
+    /// True for scene-monitor tiles created via [`Compositor::with_size`].
+    is_tile: bool,
     /// The scene id a covered program without a cover scene is "on": none's.
     black: Arc<str>,
     /// MAX on the safe scene, otherwise the earliest admissible screen capture.
@@ -178,6 +205,19 @@ struct SourceFrame<F> {
     /// Carried over from scenes adopted before: its filters may have
     /// changed, so `picture` is made again.
     stale: bool,
+    /// Presentation tick when `picture` was last run through filters.
+    filtered_at: Time,
+}
+
+/// Retained state for a video source removed from `compiled.sources` while an
+/// exiting item still references it.
+struct GhostFrame<F> {
+    frame: Option<SourceFrame<F>>,
+    /// Hold `frame` without refreshing raw frames from `inputs.all` (set for
+    /// filtered sources, and after a slot swap or screen-edge clear).
+    hold_only: bool,
+    /// Capture slot the ghost came from, to detect slot swaps.
+    slot: Option<Arc<FrameSlot<F>>>,
 }
 
 /// What a feed drew last.
@@ -192,6 +232,7 @@ struct Shown<F> {
     scene: Option<usize>,
     generation: u64,
     seen: Vec<(u32, Time)>,
+    temporal_seen: Vec<(u32, Option<Time>)>,
 }
 
 impl<F> Default for Shown<F> {
@@ -205,6 +246,7 @@ impl<F> Default for Shown<F> {
             scene: None,
             generation: 0,
             seen: Vec::new(),
+            temporal_seen: Vec::new(),
         }
     }
 }
@@ -222,6 +264,8 @@ struct OnAirKey {
 
 /// An item's show or hide transition under way.
 struct ItemChange {
+    /// The scene containing the item (index in `CompiledScenes::list`).
+    scene: usize,
     /// The source it shows (an index), whose frames it still needs while
     /// hiding.
     source: Option<u32>,
@@ -303,7 +347,7 @@ impl<P: Platform> Compositor<P> {
     /// A compositor drawing on `gpu`, shared with others (the scene feeds'
     /// compositors, one per watched scene, share one device).
     pub(super) fn with_gpu(platform: &P, canvas: (u32, u32), gpu: Gpu) -> Result<Self> {
-        Self::with_size(platform, canvas, canvas, gpu)
+        Self::build(platform, canvas, canvas, gpu, false)
     }
 
     pub(super) fn with_size(
@@ -312,30 +356,38 @@ impl<P: Platform> Compositor<P> {
         size: (u32, u32),
         gpu: Gpu,
     ) -> Result<Self> {
+        Self::build(platform, canvas, size, gpu, true)
+    }
+
+    fn build(
+        platform: &P,
+        canvas: (u32, u32),
+        size: (u32, u32),
+        gpu: Gpu,
+        is_tile: bool,
+    ) -> Result<Self> {
         // DX12 compiles these independent shader families at pipeline creation.
-        // Overlap that startup work, but join it before returning: a recording
-        // must never pay for an unprepared filter/transition on a frame tick.
+        // Overlap that startup work for program canvases, while scene-monitor
+        // tiles skip `Transitions` and leave `gpu.first_canvas` for the program.
         #[cfg(windows)]
-        let (
-            renderer,
-            CanvasPasses {
-                mut filters,
-                transitions,
-            },
-        ) = {
+        let (renderer, mut filters, transitions) = if is_tile {
+            let renderer = Renderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm);
+            let filters = Filters::new(&gpu, renderer.format(), true);
+            (renderer, filters, None)
+        } else {
             let picture = || Renderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm);
             let prepared = gpu.first_canvas.lock().take();
-            match prepared {
+            let (renderer, passes) = match prepared {
                 Some(passes) => (picture(), passes),
                 None => CanvasPasses::alongside(&gpu, picture),
-            }
+            };
+            (renderer, passes.filters, Some(passes.transitions))
         };
         #[cfg(not(windows))]
         let (renderer, mut filters, transitions) = {
             let renderer = Renderer::new(&gpu, wgpu::TextureFormat::Bgra8Unorm);
             let filters = Filters::new(&gpu, renderer.format(), true);
-            let transitions = Transitions::new(&gpu, renderer.format());
-            (renderer, filters, transitions)
+            (renderer, filters, None)
         };
         filters.use_masks(true);
         #[cfg(windows)]
@@ -369,17 +421,21 @@ impl<P: Platform> Compositor<P> {
             inputs: None,
             list: None,
             frames: Vec::new(),
-            evict_inputs: false,
+            evict_inputs: [false; 2],
             input_refused: false,
             needed: Vec::new(),
+            needed_by_feed: Default::default(),
             seen: Vec::new(),
+            temporal_seen: Vec::new(),
+            active_scenes: Vec::new(),
             shown: Default::default(),
             targets: Vec::new(),
+            targets_pruned_at: 0,
             scratch: None,
             filters,
             transitions,
             stinger: None,
-            overlays: None,
+            overlays: [None, None],
             items: HashMap::new(),
             looks: Vec::new(),
             zooming: Vec::new(),
@@ -397,11 +453,13 @@ impl<P: Platform> Compositor<P> {
             in_flight: InFlight::default(),
             protected_inputs: false,
             ghost_frames: HashMap::new(),
+            exits_until: None,
             move_tracker: transition::MoveTracker::default(),
             freeze_gate: transition::FreezeGate::default(),
             frozen_move: None,
             temporal_rings: TemporalRings::new(),
             temporal_items: HashMap::new(),
+            is_tile,
             black: "".into(),
             cover_until: Time::from_nanos(i64::MIN),
         })
@@ -466,6 +524,7 @@ impl<P: Platform> Compositor<P> {
         if let Some(old) = &self.inputs {
             let old = old.compiled.clone();
             self.start_item_changes(&old, &compiled, at);
+            self.note_exit_deadline(&old, &compiled, at);
         }
         match &mut self.list {
             Some(list) => list.adopt(&self.gpu, &self.renderer, compiled.clone(), at),
@@ -492,13 +551,33 @@ impl<P: Platform> Compositor<P> {
             .as_ref()
             .map(DrawList::exit_sources)
             .unwrap_or_default();
+        let mut swapped_any = false;
         if let Some(old) = &self.inputs {
             for (index, id) in old.compiled.sources.iter().enumerate() {
                 let Some(new) = compiled.source_index(id).map(|new| new as usize) else {
-                    if exit_sources.iter().any(|s| s == id)
-                        && let Some(frame) = self.frames[index].take()
-                    {
-                        self.ghost_frames.insert(id.clone(), frame);
+                    if exit_sources.iter().any(|s| s == id) {
+                        let filtered = old.filters[index].iter().any(|f| f.enabled);
+                        let old_slot = old.slots[index].clone();
+                        let swapped = old_slot.as_ref().is_some_and(|os| {
+                            scenes
+                                .all
+                                .iter()
+                                .find(|(s, _)| s.as_str() == &**id)
+                                .is_some_and(|(_, ns)| !Arc::ptr_eq(os, ns))
+                        });
+                        let taken = self.frames[index].take();
+                        let frame = if swapped { None } else { taken };
+                        if swapped && let Some(list) = &mut self.list {
+                            list.set_ghost_picture(id.clone(), None);
+                        }
+                        self.ghost_frames.insert(
+                            id.clone(),
+                            GhostFrame {
+                                frame,
+                                hold_only: filtered || swapped,
+                                slot: if swapped { None } else { old_slot },
+                            },
+                        );
                     }
                     continue;
                 };
@@ -506,15 +585,39 @@ impl<P: Platform> Compositor<P> {
                     (Some(old), Some(new)) => Arc::ptr_eq(old, new),
                     _ => false,
                 };
-                if same && let Some(mut frame) = self.frames[index].take() {
-                    frame.stale = true;
-                    frames[new] = Some(frame);
+                if same {
+                    if let Some(mut frame) = self.frames[index].take() {
+                        frame.stale = true;
+                        frames[new] = Some(frame);
+                    }
+                } else {
+                    let had_old = old.slots[index].is_some() || self.frames[index].is_some();
+                    forget_source_filters(&mut self.filters, &old.compiled, index as u32, id);
+                    forget_source_filters(&mut self.filters, &compiled, new as u32, id);
+                    swapped_any |= had_old;
                 }
             }
         }
-        self.ghost_frames
-            .retain(|id, _| exit_sources.iter().any(|s| s == id));
+        if swapped_any {
+            self.freeze_gate.clear();
+            self.frozen_move = None;
+            if let Some(transitions) = &mut self.transitions {
+                transitions.clear_feedback();
+            }
+        }
+        if let Some(list) = &mut self.list {
+            for id in &exit_sources {
+                if compiled.source_index(id).is_some() {
+                    list.set_ghost_picture(id.clone(), None);
+                }
+            }
+        }
+        self.ghost_frames.retain(|id, _| {
+            compiled.source_index(id).is_none() && exit_sources.iter().any(|s| s == id)
+        });
         self.frames = frames;
+        self.needed_by_feed[0].clear();
+        self.needed_by_feed[1].clear();
         self.told = vec![None; compiled.sources.len()];
         // Mask pictures no source reads any more are let go.
         let masks: Vec<MaskKey> = (scenes.masks.iter().flatten())
@@ -522,10 +625,8 @@ impl<P: Platform> Compositor<P> {
             .collect();
         self.filters.retain_masks(|key| masks.contains(key));
         // Keep temporal ring buffers only for running, opted-in sources whose
-        // capture slot and depth still match, bounded globally by
-        // `TOTAL_RING_BUDGET`. Stopped sources (`slots[i].is_none()`), removed
-        // sources, or sources whose `history_frames` dropped to 0 release their
-        // rings and VRAM immediately.
+        // capture slot still matches (resizing depth in place), bounded
+        // globally by `TOTAL_RING_BUDGET` and the shared byte budget.
         let mut requested_rings: Vec<(Arc<str>, u32)> = Vec::new();
         let mut slot_unchanged: HashMap<Arc<str>, bool> = HashMap::new();
         for (new_idx, (id, &depth)) in compiled
@@ -553,50 +654,85 @@ impl<P: Platform> Compositor<P> {
         }
         self.temporal_rings
             .sync_sources(&requested_rings, &slot_unchanged);
-        self.temporal_items.retain(|(_, node_id), _| {
+        self.temporal_items.retain(|(_, node_id), (prev_src, _)| {
             compiled.temporal.iter().any(|t| {
+                let src = &compiled.sources[t.source as usize];
                 t.node_id == *node_id
-                    && self
-                        .temporal_rings
-                        .contains_key(&compiled.sources[t.source as usize])
+                    && src == prev_src
+                    && slot_unchanged.get(src).copied().unwrap_or(false)
+                    && self.temporal_rings.contains_key(src)
             })
         });
-        // Release WGSL filter feedback textures and cached shader entries
-        // (including failed ones) for removed sources or dropped shader files.
+        if let Some(list) = &mut self.list {
+            for (ti, item) in compiled.temporal.iter().enumerate() {
+                let src = &compiled.sources[item.source as usize];
+                if !slot_unchanged.get(src).copied().unwrap_or(false) {
+                    list.set_temporal_picture(ti as u32, None);
+                }
+            }
+        }
+        // Release source filter chains, delays, cached assets, and WGSL shader
+        // state for removed or disabled filters.
+        self.filters.retain_sources(
+            |source_id| {
+                compiled
+                    .source_index(source_id)
+                    .is_some_and(|idx| scenes.filters[idx as usize].iter().any(|f| f.enabled))
+            },
+            |source_id, fkey| {
+                compiled.source_index(source_id).is_some_and(|idx| {
+                    scenes.filters[idx as usize].iter().any(|f| {
+                        f.enabled && f.key() == fkey && matches!(f.kind, FilterKind::RenderDelay(_))
+                    })
+                })
+            },
+        );
+        self.filters.retain_assets(
+            scenes
+                .filters
+                .iter()
+                .flat_map(|filters| filters.iter())
+                .chain(
+                    compiled
+                        .scenes
+                        .iter()
+                        .flat_map(|scene| scene.filters.iter()),
+                ),
+        );
         self.filters.retain_shader_state(
             |source_id| {
                 compiled.source_index(source_id).is_some_and(|idx| {
-                    scenes.filters[idx as usize].iter().any(|f| {
-                        f.enabled && matches!(f.kind, isocast_protocol::FilterKind::Shader(_))
-                    })
+                    scenes.filters[idx as usize]
+                        .iter()
+                        .any(|f| f.enabled && matches!(f.kind, FilterKind::Shader(_)))
                 })
             },
             |file| {
                 scenes.filters.iter().any(|filters| {
                     filters.iter().any(|f| {
-                        f.enabled
-                            && matches!(&f.kind, isocast_protocol::FilterKind::Shader(s) if s.file == file)
+                        f.enabled && matches!(&f.kind, FilterKind::Shader(s) if s.file == file)
                     })
                 }) || compiled.scenes.iter().any(|scene| {
                     scene.filters.iter().any(|f| {
-                        f.enabled
-                            && matches!(&f.kind, isocast_protocol::FilterKind::Shader(s) if s.file == file)
+                        f.enabled && matches!(&f.kind, FilterKind::Shader(s) if s.file == file)
                     })
                 })
             },
         );
-        self.transitions
-            .retain_shaders(|file| scenes.shader_transitions.iter().any(|f| f == file));
-        // Pre-compile configured WGSL filter and transition shaders off the
-        // compositor hot path so switches and edits never stall.
+        // Pre-compile configured WGSL filter shaders off the compositor hot
+        // path; transition shaders are prewarmed only once `transitions` exists
+        // so multiview tiles and scene virtual cameras never compile them.
         for filters in &scenes.filters {
             self.filters.prewarm_shaders(&self.gpu, filters);
         }
         for scene in compiled.scenes.iter() {
             self.filters.prewarm_shaders(&self.gpu, &scene.filters);
         }
-        for file in &scenes.shader_transitions {
-            self.transitions.prewarm_shader(&self.gpu, file);
+        if let Some(transitions) = &self.transitions {
+            transitions.retain_shaders(|file| scenes.shader_transitions.iter().any(|f| f == file));
+            for file in &scenes.shader_transitions {
+                transitions.prewarm_shader(&self.gpu, file);
+            }
         }
         self.inputs = Some(scenes);
         true
@@ -611,47 +747,109 @@ impl<P: Platform> Compositor<P> {
             .iter()
             .map(|node| (node.id, node.visible))
             .collect();
-        let after: HashMap<NodeId, usize> = new
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| (node.id, index))
-            .collect();
+        let mut after: HashMap<NodeId, (usize, usize)> = HashMap::with_capacity(new.nodes.len());
+        for (scene_idx, scene) in new.list.iter().enumerate() {
+            for index in scene.nodes.clone() {
+                after.insert(new.nodes[index].id, (scene_idx, index));
+            }
+        }
         self.items.retain(|id, change| match after.get(id) {
-            Some(&index) => {
+            Some(&(scene_idx, index)) => {
+                change.scene = scene_idx;
                 change.source = new.nodes[index].source;
                 true
             }
             None => false,
         });
-        for node in &new.nodes {
-            let Some(&was) = before.get(&node.id) else {
-                continue;
-            };
-            if was == node.visible {
-                continue;
-            }
-            let transition = match node.visible {
-                true => node.show,
-                false => node.hide,
-            };
-            match transition {
-                Some(transition) => {
-                    self.items.insert(
-                        node.id,
-                        ItemChange {
-                            source: node.source,
-                            showing: node.visible,
-                            began: at,
-                            transition,
-                        },
-                    );
+        for (scene_idx, scene) in new.list.iter().enumerate() {
+            for index in scene.nodes.clone() {
+                let node = &new.nodes[index];
+                let Some(&was) = before.get(&node.id) else {
+                    continue;
+                };
+                if was == node.visible {
+                    continue;
                 }
-                None => {
-                    self.items.remove(&node.id);
+                let transition = match node.visible {
+                    true => node.show,
+                    false => node.hide,
+                };
+                match transition {
+                    Some(transition) => {
+                        self.items.insert(
+                            node.id,
+                            ItemChange {
+                                scene: scene_idx,
+                                source: node.source,
+                                showing: node.visible,
+                                began: at,
+                                transition,
+                            },
+                        );
+                    }
+                    None => {
+                        self.items.remove(&node.id);
+                    }
                 }
             }
         }
+    }
+
+    fn note_exit_deadline(&mut self, old: &CompiledScenes, new: &CompiledScenes, at: Time) {
+        if !old.nodes.iter().any(|node| node.exit.is_some()) {
+            return;
+        }
+        let mut new_shown = vec![false; new.nodes.len()];
+        let mut shown_ids = std::collections::HashSet::with_capacity(new.nodes.len());
+        for (ni, node) in new.nodes.iter().enumerate() {
+            let shown = node.parent.is_none_or(|p| new_shown[p]) && node.visible;
+            new_shown[ni] = shown;
+            if shown {
+                shown_ids.insert(node.id);
+            }
+        }
+        let mut max_dur: Option<i64> = None;
+        for node in &old.nodes {
+            if let Some(exit_idx) = node.exit
+                && !shown_ids.contains(&node.id)
+            {
+                let dur = old.item_anims[exit_idx as usize].capped_duration_ns();
+                if dur > 0 {
+                    max_dur = Some(max_dur.map_or(dur, |prev| prev.max(dur)));
+                }
+            }
+        }
+        if let Some(dur) = max_dur {
+            let end = Time::from_nanos(at.as_nanos().saturating_add(dur));
+            self.exits_until = Some(self.exits_until.map_or(end, |prev| prev.max(end)));
+        }
+    }
+
+    /// Free all lingering exit ghosts (including those in off-air scenes) once
+    /// every exit animation's capped finish time has passed.
+    fn prune_expired_exits(&mut self, tick: Time) {
+        if let Some(until) = self.exits_until
+            && tick >= until
+        {
+            self.exits_until = None;
+            if let Some(list) = &mut self.list {
+                list.end_exits();
+            }
+            self.ghost_frames.clear();
+        }
+    }
+
+    fn ensure_transitions(&mut self) {
+        if self.transitions.is_some() {
+            return;
+        }
+        let transitions = Transitions::new(&self.gpu, self.renderer.format());
+        if let Some(inputs) = &self.inputs {
+            for file in &inputs.shader_transitions {
+                transitions.prewarm_shader(&self.gpu, file);
+            }
+        }
+        self.transitions = Some(transitions);
     }
 
     /// What a covered program shows: the setup's cover scene, whole and at
@@ -659,6 +857,8 @@ impl<P: Platform> Compositor<P> {
     /// what an edit just took out of the scene.
     pub(super) fn covered(&mut self) -> OnAir {
         self.items.clear();
+        self.exits_until = None;
+        self.ghost_frames.clear();
         if let Some(list) = &mut self.list {
             list.end_exits();
         }
@@ -707,16 +907,20 @@ impl<P: Platform> Compositor<P> {
     }
 
     fn forget_pictures(&mut self) {
-        self.clear_inputs(false);
+        self.clear_inputs(false, None);
         for shown in &mut self.shown {
             shown.frame = None;
             shown.picture = None;
+            shown.seen.clear();
+            shown.temporal_seen.clear();
         }
+        self.needed_by_feed[0].clear();
+        self.needed_by_feed[1].clear();
         self.filters.forget_pictures();
-        self.filters.retain_masks(|_| false);
         self.temporal_rings.clear();
         self.temporal_items.clear();
         self.ghost_frames.clear();
+        self.exits_until = None;
         self.items.clear();
         if let Some(list) = &mut self.list {
             list.end_exits();
@@ -724,7 +928,11 @@ impl<P: Platform> Compositor<P> {
                 list.set_temporal_picture(index as u32, None);
             }
         }
-        self.transitions.clear_feedback();
+        if let Some(transitions) = &mut self.transitions {
+            transitions.clear_feedback();
+        }
+        self.overlays = [None, None];
+        self.scratch = None;
         self.move_tracker.clear();
         self.freeze_gate.clear();
         self.frozen_move = None;
@@ -749,37 +957,87 @@ impl<P: Platform> Compositor<P> {
     /// frame goes back to the pool. The preview's scene, drawn again, comes
     /// on air again.
     pub(super) fn forget(&mut self, feed: Feed) {
-        self.shown[feed as usize].frame = None;
-        self.shown[feed as usize].picture = None;
+        let idx = feed as usize;
+        self.shown[idx].frame = None;
+        self.shown[idx].picture = None;
+        self.shown[idx].seen.clear();
+        self.shown[idx].temporal_seen.clear();
+        self.needed_by_feed[idx].clear();
+        self.evict_inputs[idx] = false;
         if feed == Feed::Preview {
             self.starts[Feed::Preview as usize].clear();
+            self.temporal_items.retain(|(f, _), _| *f != Feed::Preview);
         }
         if self.shown.iter().all(|shown| shown.frame.is_none()) {
-            self.clear_inputs(false);
+            self.clear_inputs(false, None);
+            self.overlays = [None, None];
+            self.scratch = None;
+            self.pictures.clear();
+            self.targets.clear();
+            if self.picture != self.private_picture {
+                self.picture = self.private_picture.clone();
+                self.picture_view = self.picture.create_view(&Default::default());
+                self.picture_bound = bind(&self.gpu, self.to_ycbcr.as_ref(), &self.picture);
+            }
         }
     }
 
     /// Bindings may not sample an evicted native buffer after it is recycled.
     /// Earlier submissions have their own input holds through completion.
-    fn clear_inputs(&mut self, auxiliary_only: bool) {
-        let mut cleared = false;
+    fn clear_inputs(&mut self, auxiliary_only: bool, keep_feed: Option<Feed>) {
+        let mut affected = [false; 2];
         if let Some(list) = &mut self.list {
             for (source, frame) in self.frames.iter_mut().enumerate() {
-                if auxiliary_only && frame.as_ref().is_none_or(|frame| !frame.auxiliary) {
+                let src = source as u32;
+                if auxiliary_only
+                    && (frame.as_ref().is_none_or(|frame| !frame.auxiliary)
+                        || keep_feed
+                            .is_some_and(|keep| self.needed_by_feed[keep as usize].contains(&src)))
+                {
                     continue;
                 }
-                list.set_picture(source as u32, None);
-                cleared |= frame.take().is_some();
+                list.set_picture(src, None);
+                if frame.take().is_some() {
+                    for (f, flag) in affected.iter_mut().enumerate() {
+                        if self.shown[f].seen.iter().any(|(s, _)| *s == src)
+                            || self.needed_by_feed[f].contains(&src)
+                        {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+            if !auxiliary_only || keep_feed.is_none() {
+                for (id, ghost) in &mut self.ghost_frames {
+                    if auxiliary_only && ghost.frame.as_ref().is_none_or(|frame| !frame.auxiliary) {
+                        continue;
+                    }
+                    if ghost.frame.take().is_some() {
+                        list.set_ghost_picture(id.clone(), None);
+                        affected = [true, true];
+                    }
+                }
             }
         }
-        if cleared {
-            // Re-importing even an unchanged picture may submit filter/mask
-            // work. Do not take the unfenced reuse shortcut after eviction.
-            for shown in &mut self.shown {
-                shown.seen.clear();
+        // Re-importing even an unchanged picture may submit filter/mask work.
+        // Do not take the unfenced reuse shortcut on affected feeds.
+        for (f, flag) in affected.into_iter().enumerate() {
+            if flag {
+                self.shown[f].seen.clear();
+                self.shown[f].temporal_seen.clear();
             }
         }
-        self.evict_inputs = false;
+        if !auxiliary_only {
+            self.evict_inputs = [false; 2];
+        }
+    }
+
+    fn fence_inputs(&mut self, inputs: Vec<P::Frame>) {
+        if !inputs.is_empty() && !self.gpu.is_lost() {
+            let encoder = self.gpu.device.create_command_encoder(&Default::default());
+            let done = self.in_flight.submit(&self.gpu, encoder.finish());
+            done.then(move |_| drop(inputs));
+        }
     }
 
     /// Note that `feed` shows `scenes` (by id) at `tick`: those it didn't
@@ -860,8 +1118,10 @@ impl<P: Platform> Compositor<P> {
         if !self.in_flight.available()? {
             return Ok(None);
         }
-        if self.evict_inputs {
-            self.clear_inputs(true);
+        if self.evict_inputs[feed as usize] {
+            self.evict_inputs[feed as usize] = false;
+            let keep = (feed == Feed::Preview).then_some(Feed::Program);
+            self.clear_inputs(true, keep);
             // Yield this draw's admission turn to owners waiting without a
             // cache. Immediate reacquisition can let the same first sixteen
             // scenes monopolize capacity forever at a common frame rate.
@@ -870,6 +1130,7 @@ impl<P: Platform> Compositor<P> {
             }
         }
         self.input_refused = false;
+        self.prune_expired_exits(tick);
         let mut changing = on_air.and_then(|on_air| on_air.from.as_ref());
         let mut scene = self.scene(on_air.map(|on_air| &*on_air.scene));
         let mut from = changing.and_then(|changing| self.scene(Some(&changing.scene)));
@@ -886,23 +1147,32 @@ impl<P: Platform> Compositor<P> {
             changing = None;
             self.gather(scene, from);
         }
+        self.needed_by_feed[feed as usize].clone_from(&self.needed);
         // Hidden auxiliary inputs have no replacement attempts of their own;
-        // retaining them here could starve another, still-visible scene.
-        let mut cleared = false;
+        // retaining them here could starve another, still-visible scene. Keep
+        // inputs still needed by the other Studio Mode feed.
+        let mut affected = [false; 2];
         if let Some(list) = &mut self.list {
             for (source, frame) in self.frames.iter_mut().enumerate() {
+                let src = source as u32;
                 if frame.as_ref().is_some_and(|frame| frame.auxiliary)
-                    && !self.needed.contains(&(source as u32))
+                    && !self.needed_by_feed[0].contains(&src)
+                    && !self.needed_by_feed[1].contains(&src)
                 {
-                    list.set_picture(source as u32, None);
+                    list.set_picture(src, None);
                     *frame = None;
-                    cleared = true;
+                    for (f, flag) in affected.iter_mut().enumerate() {
+                        if self.shown[f].seen.iter().any(|(s, _)| *s == src) {
+                            *flag = true;
+                        }
+                    }
                 }
             }
         }
-        if cleared {
-            for shown in &mut self.shown {
-                shown.seen.clear();
+        for (f, flag) in affected.into_iter().enumerate() {
+            if flag {
+                self.shown[f].seen.clear();
+                self.shown[f].temporal_seen.clear();
             }
         }
         self.gather_zooms(limit);
@@ -918,7 +1188,12 @@ impl<P: Platform> Compositor<P> {
                 self.move_tracker.clear();
                 self.freeze_gate.clear();
                 self.frozen_move = None;
-                self.transitions.clear_feedback();
+                if let Some(transitions) = &mut self.transitions {
+                    transitions.clear_feedback();
+                }
+                if self.stinger.is_none() {
+                    self.overlays = [None, None];
+                }
             }
             if let Some(scene) = scene {
                 self.animate(feed, scene, tick);
@@ -940,94 +1215,121 @@ impl<P: Platform> Compositor<P> {
             && shown.generation == generation
             && shown.scene == scene
             && shown.seen == self.seen
-            && shown.rgb == rgb
+            && shown.temporal_seen == self.temporal_seen
+            && (!rgb || shown.rgb)
         {
-            return Ok(Some((frame.clone(), true)));
+            let reused = frame.clone();
+            if let Some(list) = &mut self.list {
+                list.take_animated();
+            }
+            return Ok(Some((reused, true)));
         }
-        let monitor = rgb;
-        // Without a conversion the program's frame is the BGRA canvas
-        // itself, also handed to monitors: one frame drawn, not two.
-        let direct = feed == Feed::Program && self.to_ycbcr.is_none();
-        let rgb = if monitor && !direct {
-            self.rgb_pool.take()?
-        } else {
-            None
-        };
-        let canvas = match feed {
-            Feed::Program => self.pool.take()?,
-            Feed::Preview => rgb.clone(),
-        };
-        let rgb = match direct && monitor {
-            true => canvas.clone(),
-            false => rgb,
-        };
-        // Cached imports do not retain their CVPixelBuffers. Hold every
-        // sampled source through completion, including filters submitted
-        // above even if no output buffer is available.
+        // Cached imports do not retain their CVPixelBuffers. Collect before any
+        // fallible pool/target/transition step so every `None` or `Err` exit
+        // fences work already submitted by `update_frames` or `draw_transition`.
         let inputs: Vec<_> = self
             .frames
             .iter()
             .flatten()
-            .chain(self.ghost_frames.values())
+            .chain(self.ghost_frames.values().filter_map(|g| g.frame.as_ref()))
             .map(|frame| frame._frame.clone())
             .collect();
-        // Keep showing the last completed picture while input capacity is
-        // reclaimed; never publish a black/partial replacement on refusal.
-        let canvas = canvas.filter(|_| !self.input_refused && (!monitor || rgb.is_some()));
-        let Some(canvas) = canvas else {
-            let encoder = self.gpu.device.create_command_encoder(&Default::default());
-            let done = self.in_flight.submit(&self.gpu, encoder.finish());
-            done.then(move |_| drop(inputs));
-            return Ok(None);
+        let monitor = rgb;
+        // Without a conversion the program's frame is the BGRA canvas
+        // itself, also handed to monitors: one frame drawn, not two.
+        let direct = feed == Feed::Program && self.to_ycbcr.is_none();
+        let prepared = (|| -> Result<Option<Prepared<P::Frame>>> {
+            // Keep showing the last completed picture while input capacity is
+            // reclaimed; never publish a black/partial replacement on refusal.
+            if self.input_refused {
+                return Ok(None);
+            }
+            let rgb = if monitor && !direct {
+                self.rgb_pool.take()?
+            } else {
+                None
+            };
+            let canvas = match feed {
+                Feed::Program => self.pool.take()?,
+                Feed::Preview => rgb.clone(),
+            };
+            let rgb = match direct && monitor {
+                true => canvas.clone(),
+                false => rgb,
+            };
+            // On `Feed::Program`, an empty `rgb_pool` falls back to
+            // `private_picture` below instead of dropping the encoder's frame.
+            let canvas = canvas.filter(|_| feed == Feed::Program || rgb.is_some());
+            let Some(canvas) = canvas else {
+                return Ok(None);
+            };
+            if let Some(list) = &mut self.list {
+                list.next_tick();
+                list.take_draws();
+            }
+            match (direct, &rgb) {
+                (true, _) => self.picture_target(&canvas)?,
+                (false, Some(rgb)) => self.picture_target(rgb)?,
+                (false, None) => {
+                    if self.picture != self.private_picture {
+                        self.picture = self.private_picture.clone();
+                        self.picture_view = self.picture.create_view(&Default::default());
+                        self.picture_bound = bind(&self.gpu, self.to_ycbcr.as_ref(), &self.picture);
+                    }
+                    if !monitor && self.shown[Feed::Preview as usize].frame.is_none() {
+                        self.pictures.clear();
+                    }
+                }
+            }
+            let ycbcr = if feed == Feed::Program && !direct {
+                Some(self.target_views(&canvas)?)
+            } else {
+                None
+            };
+            let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+            match changing {
+                None => {
+                    let view = self.picture_view.clone();
+                    self.encode_scene(&mut encoder, scene, &view, tick);
+                }
+                Some(changing) => {
+                    self.draw_transition(feed, changing, scene, from, tick, limit)?;
+                }
+            }
+            if let (Some((luma, chroma)), Some(to_ycbcr), Some(bound)) =
+                (ycbcr, &self.to_ycbcr, &self.picture_bound)
+            {
+                to_ycbcr.encode(&mut encoder, bound, &luma, &chroma);
+            }
+            Ok(Some((canvas, rgb, encoder)))
+        })();
+        let (canvas, rgb, encoder) = match prepared {
+            Ok(Some(ready)) => ready,
+            Ok(None) => {
+                self.fence_inputs(inputs);
+                return Ok(None);
+            }
+            Err(err) => {
+                self.fence_inputs(inputs);
+                return Err(err);
+            }
         };
-        if let Some(list) = &mut self.list {
-            list.next_tick();
-            list.take_draws();
-        }
-        match (direct, &rgb) {
-            (true, _) => self.picture_target(&canvas)?,
-            (false, Some(rgb)) => self.picture_target(rgb)?,
-            (false, None) if self.picture != self.private_picture => {
-                self.picture = self.private_picture.clone();
-                self.picture_view = self.picture.create_view(&Default::default());
-                self.picture_bound = bind(&self.gpu, self.to_ycbcr.as_ref(), &self.picture);
-            }
-            (false, None) => {}
-        }
-        let ycbcr = if feed == Feed::Program && !direct {
-            Some(self.target_views(&canvas)?)
-        } else {
-            None
-        };
-        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        match changing {
-            None => {
-                let view = self.picture_view.clone();
-                self.encode_scene(&mut encoder, scene, &view, tick);
-            }
-            Some(changing) => {
-                self.draw_transition(feed, changing, scene, from, tick, limit)?;
-            }
-        }
-        if let (Some((luma, chroma)), Some(to_ycbcr), Some(bound)) =
-            (ycbcr, &self.to_ycbcr, &self.picture_bound)
-        {
-            to_ycbcr.encode(&mut encoder, bound, &luma, &chroma);
-        }
         let done = self.in_flight.submit(&self.gpu, encoder.finish());
         done.then(move |_| drop(inputs));
         self.draws = self.list.as_mut().map_or(0, DrawList::take_draws);
         self.animated = self.list.as_mut().map_or(0, DrawList::take_animated);
+        let has_rgb = rgb.is_some();
         let canvas = PendingFrame::new((canvas, rgb), done);
         let shown = &mut self.shown[feed as usize];
         shown.frame = Some(canvas.clone());
         shown.picture = Some(self.picture.clone());
         shown.changing = changing.is_some();
-        shown.rgb = monitor;
+        shown.rgb = has_rgb;
         shown.version = version;
         shown.generation = generation;
         shown.scene = scene;
         std::mem::swap(&mut shown.seen, &mut self.seen);
+        std::mem::swap(&mut shown.temporal_seen, &mut self.temporal_seen);
         Ok(Some((canvas, false)))
     }
 
@@ -1087,10 +1389,20 @@ impl<P: Platform> Compositor<P> {
                 need(&mut self.needed, masks, compiled, source, 0);
             }
         }
-        // Items hiding with a transition still show their sources.
-        for change in self.items.values().filter(|change| !change.showing) {
-            if let Some(source) = change.source {
-                need(&mut self.needed, masks, compiled, source, 0);
+        // Items hiding with a transition in a drawn scene still show their sources.
+        if !self.items.is_empty() {
+            let is_active = |sc: usize| {
+                [scene, from]
+                    .into_iter()
+                    .flatten()
+                    .any(|root| root == sc || compiled.list[root].nested.contains(&(sc as u32)))
+            };
+            for change in self.items.values().filter(|change| !change.showing) {
+                if is_active(change.scene)
+                    && let Some(source) = change.source
+                {
+                    need(&mut self.needed, masks, compiled, source, 0);
+                }
             }
         }
         // Items playing an `exit` animation still need their sources if present.
@@ -1116,10 +1428,25 @@ impl<P: Platform> Compositor<P> {
         limit: Time,
     ) -> Result<bool> {
         self.seen.clear();
+        self.temporal_seen.clear();
         let (Some(inputs), Some(list)) = (self.inputs.clone(), self.list.as_mut()) else {
             return Ok(false);
         };
         let compiled = list.compiled().clone();
+        self.active_scenes.clear();
+        if !compiled.temporal.is_empty() {
+            for sc in [scene, from].into_iter().flatten() {
+                if !self.active_scenes.contains(&sc) {
+                    self.active_scenes.push(sc);
+                }
+                for &nested in &compiled.list[sc].nested {
+                    let nested = nested as usize;
+                    if !self.active_scenes.contains(&nested) {
+                        self.active_scenes.push(nested);
+                    }
+                }
+            }
+        }
         let mut moving = false;
         self.remade.clear();
         self.remade.resize(compiled.sources.len(), false);
@@ -1179,11 +1506,23 @@ impl<P: Platform> Compositor<P> {
                     slot.screen_edge.get().is_some() || slot.inactive_screen()
                 }) =>
                 {
-                    if self.frames[index].take().is_some() {
+                    let had_frame = self.frames[index].take().is_some();
+                    let had_mask = forget_source_filters(&mut self.filters, &compiled, source, id);
+                    if had_frame || had_mask {
                         self.remade[index] = true;
-                        let key = MaskKey::Source(id.to_string());
-                        self.filters.retain_masks(|k| k != &key);
-                        self.temporal_rings.clear_source(&compiled.sources[index]);
+                    }
+                    let source_id = &compiled.sources[index];
+                    self.temporal_rings.clear_source(source_id);
+                    self.temporal_items.retain(|_, (src, _)| src != source_id);
+                    for (ti, item) in compiled.temporal.iter().enumerate() {
+                        if item.source == source {
+                            list.set_temporal_picture(ti as u32, None);
+                        }
+                    }
+                    self.freeze_gate.clear();
+                    self.frozen_move = None;
+                    if let Some(transitions) = &mut self.transitions {
+                        transitions.clear_feedback();
                     }
                 }
                 Some((frame, at)) if self.frames[index].as_ref().is_none_or(|f| f.at != at) => {
@@ -1201,7 +1540,7 @@ impl<P: Platform> Compositor<P> {
                                 .as_ref()
                                 .is_some_and(|frame| frame.auxiliary)
                         {
-                            self.evict_inputs = true;
+                            self.evict_inputs[feed as usize] = true;
                         }
                         continue;
                     };
@@ -1224,8 +1563,19 @@ impl<P: Platform> Compositor<P> {
                             if let Some(slot) = &inputs.slots[index] {
                                 slot.stop(reason);
                             }
-                            if self.frames[index].take().is_some() {
+                            let had_frame = self.frames[index].take().is_some();
+                            let had_mask =
+                                forget_source_filters(&mut self.filters, &compiled, source, id);
+                            if had_frame || had_mask {
                                 self.remade[index] = true;
+                            }
+                            let source_id = &compiled.sources[index];
+                            self.temporal_rings.clear_source(source_id);
+                            self.temporal_items.retain(|_, (src, _)| src != source_id);
+                            for (ti, item) in compiled.temporal.iter().enumerate() {
+                                if item.source == source {
+                                    list.set_temporal_picture(ti as u32, None);
+                                }
                             }
                             list.set_picture(source, None);
                             continue;
@@ -1251,37 +1601,50 @@ impl<P: Platform> Compositor<P> {
                         group,
                         cached,
                         stale: false,
+                        filtered_at: tick,
                     });
                 }
-                // The same frame: only moving filters (or new ones, or
-                // its masks' pictures) change its picture.
-                _ if inputs.moving[index]
-                    || masks_changed
-                    || self.frames[index].as_ref().is_some_and(|frame| frame.stale) =>
-                {
+                // The same frame: upgrade an auxiliary lease when protected,
+                // and re-filter only for new filters, changed masks, or moving
+                // filters not yet evaluated at this `tick` (avoids double-
+                // stepping shaders across Studio Mode feeds).
+                _ => {
                     if let Some(current) = &mut self.frames[index] {
-                        current.stale = false;
-                        self.remade[index] = true;
-                        current.picture = filtered(
-                            &mut self.filters,
-                            &self.gpu,
-                            &self.renderer,
-                            id,
-                            &current.imported,
-                            filters,
-                            tick,
-                        );
-                        current.group = group(
-                            list,
-                            &self.gpu,
-                            &self.renderer,
-                            &current.imported,
-                            &current.picture,
-                            current.cached,
-                        );
+                        if self.protected_inputs
+                            && current.auxiliary
+                            && let Some(retained) =
+                                P::retain_frame(&current._frame, crate::FrameUse::Composition)
+                        {
+                            current._frame = retained;
+                            current.auxiliary = false;
+                        }
+                        if masks_changed
+                            || current.stale
+                            || (inputs.moving[index] && current.filtered_at != tick)
+                        {
+                            current.stale = false;
+                            current.filtered_at = tick;
+                            self.remade[index] = true;
+                            current.picture = filtered(
+                                &mut self.filters,
+                                &self.gpu,
+                                &self.renderer,
+                                id,
+                                &current.imported,
+                                filters,
+                                tick,
+                            );
+                            current.group = group(
+                                list,
+                                &self.gpu,
+                                &self.renderer,
+                                &current.imported,
+                                &current.picture,
+                                current.cached,
+                            );
+                        }
                     }
                 }
-                _ => {}
             }
             moving |= inputs.moving[index] || masks_changed;
             let current = self.frames[index].as_ref();
@@ -1301,14 +1664,28 @@ impl<P: Platform> Compositor<P> {
             );
             if inputs.history_frames[index] > 0
                 && let Some(frame) = current
+                && (!self.is_tile
+                    || compiled.temporal.iter().any(|t| {
+                        t.source == source && self.active_scenes.contains(&(t.scene as usize))
+                    }))
             {
-                self.temporal_rings.push_frame(
-                    &compiled.sources[index],
-                    &self.gpu,
-                    &self.renderer,
-                    &frame.picture,
-                    frame.at,
-                );
+                if self.remade[index] {
+                    self.temporal_rings.push_remade_frame(
+                        &compiled.sources[index],
+                        &self.gpu,
+                        &self.renderer,
+                        &frame.picture,
+                        frame.at,
+                    );
+                } else {
+                    self.temporal_rings.push_frame(
+                        &compiled.sources[index],
+                        &self.gpu,
+                        &self.renderer,
+                        &frame.picture,
+                        frame.at,
+                    );
+                }
             }
             if let Some(frame) = current {
                 self.seen.push((source, frame.at));
@@ -1328,75 +1705,118 @@ impl<P: Platform> Compositor<P> {
         // air (or transitioning from, including nested scenes). Inactive scenes'
         // temporal cursors/frozen snapshots are cleared so switching to a scene
         // anchors `freeze` / `speed` at switch time instead of startup.
-        let mut active_scenes: Vec<usize> = Vec::new();
-        for sc in [scene, from].into_iter().flatten() {
-            if !active_scenes.contains(&sc) {
-                active_scenes.push(sc);
-            }
-            for &nested in &compiled.list[sc].nested {
-                let nested = nested as usize;
-                if !active_scenes.contains(&nested) {
-                    active_scenes.push(nested);
+        if !compiled.temporal.is_empty() {
+            for (ti, item) in compiled.temporal.iter().enumerate() {
+                let key = (feed, item.node_id);
+                let item_scene = item.scene as usize;
+                if !self.active_scenes.contains(&item_scene)
+                    || !node_is_shown(&compiled, item_scene, item.node_id, &self.items)
+                {
+                    self.temporal_items.remove(&key);
+                    list.set_temporal_picture(ti as u32, None);
+                    continue;
                 }
-            }
-        }
-        for (ti, item) in compiled.temporal.iter().enumerate() {
-            let key = (feed, item.node_id);
-            if !active_scenes.contains(&(item.scene as usize)) {
-                self.temporal_items.remove(&key);
-                continue;
-            }
-            let source_id = &compiled.sources[item.source as usize];
-            let had_state = self.temporal_items.contains_key(&key);
-            let sampled = self
-                .temporal_rings
-                .get(source_id)
-                .filter(|gpu_ring| !gpu_ring.ring().is_empty())
-                .and_then(|gpu_ring| {
-                    let state = self
-                        .temporal_items
-                        .entry(key)
-                        .or_insert_with(|| TemporalItemState::new(tick, item.settings));
-                    state.try_sample(gpu_ring.ring(), item.settings, tick, |slot| {
-                        match slot.deep_copy(&self.gpu, &self.renderer) {
-                            Ok(copy) => Some(copy),
-                            Err(err) => {
-                                isocast_diagnostics::diagnostic!(
-                                    "warn";
-                                    "isocastd: temporal freeze copy skipped for source {source_id:?}: {err}"
-                                );
-                                None
-                            }
+                let source_id = &compiled.sources[item.source as usize];
+                let sampled = self
+                    .temporal_rings
+                    .get(source_id)
+                    .filter(|gpu_ring| !gpu_ring.ring().is_empty())
+                    .and_then(|gpu_ring| {
+                        let (prev_src, state) =
+                            self.temporal_items.entry(key).or_insert_with(|| {
+                                (
+                                    source_id.clone(),
+                                    TemporalItemState::new(tick, item.settings),
+                                )
+                            });
+                        if prev_src != source_id {
+                            *prev_src = source_id.clone();
+                            *state = TemporalItemState::new(tick, item.settings);
                         }
-                    })
-                });
-            let captured_first = !had_state && sampled.is_some();
-            list.set_temporal_picture(
-                ti as u32,
-                sampled.map(|(_, slot)| (&slot.frame, slot.group.clone())),
-            );
-            if !item.settings.freeze || captured_first {
-                moving = true;
+                        state.try_sample(gpu_ring.ring(), item.settings, tick, |slot| {
+                            match slot.deep_copy(&self.gpu, &self.renderer) {
+                                Ok(copy) => Some(copy),
+                                Err(err) => {
+                                    isocast_diagnostics::diagnostic!(
+                                        "warn";
+                                        "isocastd: temporal freeze copy skipped for source {source_id:?}: {err}"
+                                    );
+                                    None
+                                }
+                            }
+                        })
+                    });
+                self.temporal_seen
+                    .push((ti as u32, sampled.map(|(at, _)| at)));
+                if sampled.is_some() && self.remade[item.source as usize] {
+                    moving = true;
+                }
+                list.set_temporal_picture(
+                    ti as u32,
+                    sampled.map(|(_, slot)| (&slot.frame, slot.group.clone())),
+                );
             }
+        } else if !self.temporal_items.is_empty() {
+            self.temporal_items.retain(|(f, _), _| *f != feed);
         }
-        // Keep sources of removed exiting items updated from `inputs.all` (or
-        // their last retained frame if the source itself left the setup).
+        // Keep sources of removed exiting items updated from `inputs.all` when
+        // unfiltered; filtered exiting sources hold their last filtered frame
+        // so masks, crops, keys, and shaders are never stripped mid-exit.
         let exit_sources = list.exit_sources();
         self.ghost_frames.retain(|id, _| {
             compiled.source_index(id).is_none() && exit_sources.iter().any(|s| s == id)
         });
         for id in exit_sources {
             if compiled.source_index(&id).is_some() {
+                list.set_ghost_picture(id, None);
                 continue;
             }
-            if let Some((_, slot)) = inputs
+            let slot_in_all = inputs
                 .all
                 .iter()
                 .find(|(slot_id, _)| slot_id.as_str() == &*id)
-                && let Some((frame, at)) = slot.viewer_frame(Some(limit), self.cover_until)
+                .map(|(_, slot)| slot);
+            let newest =
+                slot_in_all.and_then(|slot| slot.viewer_frame(Some(limit), self.cover_until));
+            let (hold_only, slot_swapped, old_screen_cleared) = match self.ghost_frames.get(&id) {
+                Some(ghost) => {
+                    let swapped = match (&ghost.slot, slot_in_all) {
+                        (Some(old_slot), Some(new_slot)) => !Arc::ptr_eq(old_slot, new_slot),
+                        _ => false,
+                    };
+                    let old_cleared = slot_in_all.is_none()
+                        && ghost.slot.as_ref().is_some_and(|slot| {
+                            slot.viewer_frame(Some(limit), self.cover_until).is_none()
+                                && (slot.screen_edge.get().is_some() || slot.inactive_screen())
+                        });
+                    (ghost.hold_only, swapped, old_cleared)
+                }
+                None => (false, false, false),
+            };
+            let screen_cleared = old_screen_cleared
+                || (newest.is_none()
+                    && slot_in_all.is_some_and(|slot| {
+                        slot.screen_edge.get().is_some() || slot.inactive_screen()
+                    }));
+            if slot_swapped || screen_cleared {
+                if let Some(ghost) = self.ghost_frames.get_mut(&id) {
+                    if ghost.frame.take().is_some() {
+                        moving = true;
+                    }
+                    ghost.hold_only = true;
+                    if slot_swapped {
+                        ghost.slot = None;
+                    }
+                }
+                list.set_ghost_picture(id, None);
+                continue;
+            }
+            if !hold_only
+                && let Some((frame, at)) = newest
                 && self
                     .ghost_frames
                     .get(&id)
+                    .and_then(|ghost| ghost.frame.as_ref())
                     .is_none_or(|existing| existing.at != at)
             {
                 let usage = if self.protected_inputs {
@@ -1420,6 +1840,12 @@ impl<P: Platform> Compositor<P> {
                                 "warn";
                                 "isocastd: exiting source {id:?} skipped on GPU import error: {err:#}"
                             );
+                            if let Some(ghost) = self.ghost_frames.get_mut(&id)
+                                && ghost.frame.take().is_some()
+                            {
+                                moving = true;
+                            }
+                            list.set_ghost_picture(id, None);
                             continue;
                         }
                     };
@@ -1427,20 +1853,29 @@ impl<P: Platform> Compositor<P> {
                     let grp = group(list, &self.gpu, &self.renderer, &imported, &picture, cached);
                     self.ghost_frames.insert(
                         id.clone(),
-                        SourceFrame {
-                            _frame: frame,
-                            auxiliary: usage == crate::FrameUse::Auxiliary,
-                            at,
-                            imported,
-                            picture,
-                            group: grp,
-                            cached,
-                            stale: false,
+                        GhostFrame {
+                            frame: Some(SourceFrame {
+                                _frame: frame,
+                                auxiliary: usage == crate::FrameUse::Auxiliary,
+                                at,
+                                imported,
+                                picture,
+                                group: grp,
+                                cached,
+                                stale: false,
+                                filtered_at: tick,
+                            }),
+                            hold_only: false,
+                            slot: slot_in_all.cloned(),
                         },
                     );
+                    moving = true;
                 }
             }
-            let current = self.ghost_frames.get(&id);
+            let current = self
+                .ghost_frames
+                .get(&id)
+                .and_then(|ghost| ghost.frame.as_ref());
             list.set_ghost_picture(
                 id,
                 current.map(|frame| (&frame.picture, frame.group.clone())),
@@ -1523,10 +1958,20 @@ impl<P: Platform> Compositor<P> {
         let count = self.count;
         if let Some(target) = self.targets.iter_mut().find(|target| target.0 == luma) {
             target.3 = count;
-            return Ok((target.1.clone(), target.2.clone()));
+            let views = (target.1.clone(), target.2.clone());
+            // Rate-limited TTL sweep on hits so retired pool surfaces do not
+            // stay pinned when every subsequent frame hits the cache.
+            if count.saturating_sub(self.targets_pruned_at) >= 60 {
+                self.targets_pruned_at = count;
+                self.targets
+                    .retain(|target| count.saturating_sub(target.3) < 600);
+            }
+            return Ok(views);
         }
         // Views of frames the pool no longer hands out go.
-        self.targets.retain(|target| count - target.3 < 600);
+        self.targets_pruned_at = count;
+        self.targets
+            .retain(|target| count.saturating_sub(target.3) < 600);
         let views = (
             luma.create_view(&Default::default()),
             chroma.create_view(&Default::default()),
@@ -1548,6 +1993,22 @@ impl<P: Platform> Compositor<P> {
         tick: Time,
         out: &mut Vec<Arc<str>>,
     ) -> bool {
+        self.prune_expired_exits(tick);
+        // Only program canvases call `visible()`; warm `Transitions` before a
+        // transition or while idle on multi-scene / shader-transition setups so
+        // live recordings avoid a first-switch compile stall, while multiview
+        // tiles, scene virtual cameras, and single-scene setups skip it.
+        if self.transitions.is_none()
+            && !self.is_tile
+            && (on_air.is_some_and(|o| o.from.is_some())
+                || ahead.is_some_and(|o| o.from.is_some())
+                || (!self.protected_inputs
+                    && self.inputs.as_ref().is_some_and(|inputs| {
+                        !inputs.shader_transitions.is_empty() || inputs.compiled.list.len() > 1
+                    })))
+        {
+            self.ensure_transitions();
+        }
         let stinger = |on_air: Option<&OnAir>| {
             let changing = on_air?.from.as_ref()?;
             let TransitionKind::Stinger(stinger) = &changing.transition.kind else {
@@ -1682,6 +2143,9 @@ impl<P: Platform> Compositor<P> {
             };
             if let Some(submission) = self.draw_move(feed, from, scene, spec, tick) {
                 self.freeze_gate.clear();
+                if let Some(transitions) = &mut self.transitions {
+                    transitions.clear_feedback();
+                }
                 return Ok(submission);
             }
             self.move_tracker.clear();
@@ -1708,11 +2172,15 @@ impl<P: Platform> Compositor<P> {
                 .as_ref()
                 .is_some_and(|s| s.version == shown.version)
         {
-            let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-            self.transitions
-                .encode_blit(&self.gpu, &mut encoder, picture, &before);
+            let picture = picture.clone();
             // A cached import does not retain its pooled surface.
             let held = frame.clone();
+            self.ensure_transitions();
+            let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+            self.transitions
+                .as_ref()
+                .expect("initialized above")
+                .encode_blit(&self.gpu, &mut encoder, &picture, &before);
             let commands = encoder.finish();
             commands.on_submitted_work_done(move || drop(held));
             self.gpu.queue.submit([commands]);
@@ -1768,19 +2236,45 @@ impl<P: Platform> Compositor<P> {
                 progress,
                 self.canvas,
             );
+            if let Some(transitions) = &mut self.transitions {
+                transitions.clear_feedback();
+            }
             return Ok(self
                 .renderer
                 .render(&self.gpu, &self.picture, &layers, self.canvas));
         }
-        let overlays;
+        let overlay_textures;
         let overlay = match kind {
-            TransitionKind::Stinger(stinger) => {
-                overlays = self.overlays()?.clone();
-                Some(self.stinger_overlay(stinger, changing, limit, &overlays)?)
-            }
+            TransitionKind::Stinger(stinger) => match self.overlays(stinger.matte.is_some()) {
+                Ok(textures) => {
+                    overlay_textures = textures;
+                    Some(self.stinger_overlay(
+                        stinger,
+                        changing,
+                        limit,
+                        &overlay_textures.0,
+                        overlay_textures.1.as_ref(),
+                    )?)
+                }
+                Err(err) => {
+                    if self.gpu.is_lost() {
+                        return Err(err);
+                    }
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "isocastd: stinger overlay skipped on GPU allocation error: {err:#}"
+                    );
+                    Some(default_stinger_overlay(stinger, changing))
+                }
+            },
             _ => None,
         };
-        Ok(self.transitions.draw_at(
+        self.ensure_transitions();
+        let transitions = self.transitions.as_mut().expect("initialized above");
+        if !matches!(kind, TransitionKind::Shader(_)) {
+            transitions.clear_feedback();
+        }
+        Ok(transitions.draw_at(
             &self.gpu,
             &self.picture,
             &before,
@@ -1804,18 +2298,14 @@ impl<P: Platform> Compositor<P> {
         stinger: &Stinger,
         changing: &Changing,
         limit: Time,
-        overlays: &'a [wgpu::Texture; 2],
+        picture_tex: &'a wgpu::Texture,
+        matte_tex: Option<&'a wgpu::Texture>,
     ) -> Result<Overlay<'a>> {
         let length = std::time::Duration::from_millis(changing.transition.duration_ms.into());
         let cut_point = stinger
             .cut_point_ms
             .map_or(length / 2, |ms| std::time::Duration::from_millis(ms.into()));
-        let mut overlay = Overlay {
-            picture: None,
-            matte: None,
-            cut: changing.progress * length.as_secs_f32() >= cut_point.as_secs_f32(),
-            invert: stinger.matte.is_some_and(|matte| matte.invert),
-        };
+        let mut overlay = default_stinger_overlay(stinger, changing);
         let id = stinger_id(&stinger.file);
         let Some(playing) = self
             .stinger
@@ -1845,7 +2335,19 @@ impl<P: Platform> Compositor<P> {
         let Some(frame) = P::retain_frame(&frame, usage) else {
             return Ok(overlay);
         };
-        let frame = self.importer.import(&frame)?;
+        let frame = match self.importer.import(&frame) {
+            Ok(frame) => frame,
+            Err(err) => {
+                if self.gpu.is_lost() {
+                    return Err(err);
+                }
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "isocastd: stinger {id:?} frame skipped on GPU import error: {err:#}"
+                );
+                return Ok(overlay);
+            }
+        };
         let (width, height) = (frame.width, frame.height);
         let halves = stinger.matte.map(|matte| match matte.layout {
             MatteLayout::SideBySide => (
@@ -1882,22 +2384,22 @@ impl<P: Platform> Compositor<P> {
         let layer = Layer::rect(&frame, picture, whole, 1.0);
         self.renderer.render_on(
             &self.gpu,
-            &overlays[0],
+            picture_tex,
             &[layer],
             self.canvas,
             wgpu::Color::TRANSPARENT,
         );
-        overlay.picture = Some(&overlays[0]);
-        if let Some(matte) = matte {
+        overlay.picture = Some(picture_tex);
+        if let (Some(matte), Some(matte_tex)) = (matte, matte_tex) {
             let layer = Layer::rect(&frame, matte, whole, 1.0);
             self.renderer.render_on(
                 &self.gpu,
-                &overlays[1],
+                matte_tex,
                 &[layer],
                 self.canvas,
                 wgpu::Color::TRANSPARENT,
             );
-            overlay.matte = Some(&overlays[1]);
+            overlay.matte = Some(matte_tex);
         }
         Ok(overlay)
     }
@@ -2091,15 +2593,26 @@ impl<P: Platform> Compositor<P> {
         )
     }
 
-    fn overlays(&mut self) -> Result<&[wgpu::Texture; 2]> {
+    fn overlays(&mut self, need_matte: bool) -> Result<(wgpu::Texture, Option<wgpu::Texture>)> {
         let (gpu, canvas) = (&self.gpu, self.canvas);
         let format = self.renderer.format();
-        if self.overlays.is_none() {
-            let a = crate::scene::canvas_texture(gpu, format, canvas)?;
-            let b = crate::scene::canvas_texture(gpu, format, canvas)?;
-            self.overlays = Some([a, b]);
+        if self.overlays[0].is_none() {
+            self.overlays[0] = Some(crate::scene::canvas_texture(gpu, format, canvas)?);
         }
-        Ok(self.overlays.as_ref().expect("initialized above"))
+        if need_matte {
+            if self.overlays[1].is_none() {
+                self.overlays[1] = Some(crate::scene::canvas_texture(gpu, format, canvas)?);
+            }
+        } else {
+            self.overlays[1] = None;
+        }
+        let picture = self.overlays[0].clone().expect("initialized above");
+        let matte = if need_matte {
+            self.overlays[1].clone()
+        } else {
+            None
+        };
+        Ok((picture, matte))
     }
 
     fn scratch(&mut self) -> Result<&[(wgpu::Texture, wgpu::TextureView); 2]> {
@@ -2123,6 +2636,67 @@ impl<P: Platform> Drop for Compositor<P> {
         // On timeout InFlight cancels delivery, but GPU callbacks retain
         // the native buffers until it is actually safe to release them.
         let _ = self.in_flight.drain();
+    }
+}
+
+fn default_stinger_overlay<'a>(stinger: &Stinger, changing: &Changing) -> Overlay<'a> {
+    let length = std::time::Duration::from_millis(changing.transition.duration_ms.into());
+    let cut_point = stinger
+        .cut_point_ms
+        .map_or(length / 2, |ms| std::time::Duration::from_millis(ms.into()));
+    Overlay {
+        picture: None,
+        matte: None,
+        cut: changing.progress * length.as_secs_f32() >= cut_point.as_secs_f32(),
+        invert: stinger.matte.is_some_and(|matte| matte.invert),
+    }
+}
+
+/// Clear delayed frames, shader feedback, and cached masks for `id` and for
+/// any scene in `compiled` that displays `source`. Returns `true` if `id`'s
+/// own cached mask picture was removed.
+fn forget_source_filters(
+    filters: &mut Filters,
+    compiled: &CompiledScenes,
+    source: u32,
+    id: &str,
+) -> bool {
+    let removed = filters.forget_source(id);
+    for scene in &compiled.list {
+        if scene.sources.contains(&source) {
+            if let Some(key) = &scene.filter_key {
+                filters.forget_source(key);
+            }
+            filters.retain_masks(|k| !matches!(k, MaskKey::Scene(s) if s.as_str() == &*scene.id));
+        }
+    }
+    removed
+}
+
+/// Whether `node_id` (and every ancestor in `scene`) is currently visible or
+/// mid show/hide transition in `items`.
+fn node_is_shown(
+    compiled: &CompiledScenes,
+    scene: usize,
+    node_id: NodeId,
+    items: &HashMap<NodeId, ItemChange>,
+) -> bool {
+    let Some(mut idx) = compiled.list[scene]
+        .nodes
+        .clone()
+        .find(|&ni| compiled.nodes[ni].id == node_id)
+    else {
+        return false;
+    };
+    loop {
+        let node = &compiled.nodes[idx];
+        if !node.visible && !items.contains_key(&node.id) {
+            return false;
+        }
+        match node.parent {
+            Some(parent) => idx = parent,
+            None => return true,
+        }
     }
 }
 

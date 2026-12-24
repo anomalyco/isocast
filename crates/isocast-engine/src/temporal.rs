@@ -11,7 +11,8 @@
 //! panicking.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use isocast_protocol::{ItemTemporal, MAX_HISTORY_FRAMES, MAX_TOTAL_HISTORY_FRAMES};
 
@@ -27,6 +28,64 @@ pub const MAX_RING_BYTES_PER_SOURCE: usize = 1024 * 1024 * 1024;
 /// Maximum combined temporal ring buffer VRAM across all opted-in video
 /// sources (2 GiB total).
 pub const MAX_TOTAL_RING_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Shared byte budget across all temporal ring buffers and frozen `deep_copy`
+/// snapshots in a process (or an isolated test instance).
+pub(crate) struct TemporalByteBudget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl TemporalByteBudget {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            limit,
+        })
+    }
+
+    /// Process-wide 2 GiB budget shared across every [`TemporalRings::new`].
+    pub(crate) fn global() -> Arc<Self> {
+        static GLOBAL: LazyLock<Arc<TemporalByteBudget>> =
+            LazyLock::new(|| TemporalByteBudget::new(MAX_TOTAL_RING_BYTES));
+        GLOBAL.clone()
+    }
+
+    fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<BudgetLease> {
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes).filter(|&next| next <= self.limit)?;
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return Some(BudgetLease {
+                        budget: self.clone(),
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
+struct BudgetLease {
+    budget: Arc<TemporalByteBudget>,
+    bytes: usize,
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
 
 /// Bytes per pixel for compositor ring textures (`Bgra8Unorm` / `Rgba8Unorm`).
 const RING_BYTES_PER_PIXEL: usize = 4;
@@ -183,6 +242,18 @@ impl<T> TemporalRing<T> {
         }
         let idx = self.slot_index(0);
         let evicted = self.slots[idx].take().map(|s| s.value);
+        self.len -= 1;
+        evicted
+    }
+
+    /// Drop and return the newest buffered frame, if any.
+    pub fn pop_latest(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let idx = self.slot_index(self.len - 1);
+        let evicted = self.slots[idx].take().map(|s| s.value);
+        self.head = idx;
         self.len -= 1;
         evicted
     }
@@ -376,11 +447,12 @@ impl<T> TemporalItemState<T> {
     ///
     /// - If `settings` changed since the last tick, resets the playback anchor
     ///   to `tick` and clears any previous frozen snapshot.
-    /// - `freeze = true`: captures the frame at `(activated_at - delay_ms)` on
-    ///   first availability via `capture_freeze` and holds that exact copy until
-    ///   `freeze` is turned off or settings change.
+    /// - `freeze = true` or `speed == 0.0`: captures the frame at
+    ///   `(activated_at - delay_ms)` on first availability via `capture_freeze`
+    ///   and holds that exact copy until settings change, so it never drifts at
+    ///   1× once the ring wraps.
     /// - `speed == 1.0`: samples the closest buffered frame to `(tick - delay_ms)`.
-    /// - `speed != 1.0` (`0.0..=2.0`): advances from `(activated_at - delay_ms)`
+    /// - Other `speed` (`0.0..=2.0`): advances from `(activated_at - delay_ms)`
     ///   at `speed * elapsed`, sample-and-hold, so `speed = 0.5` advances 1
     ///   source frame every 2 ticks.
     pub fn sample<'a>(
@@ -402,18 +474,26 @@ impl<T> TemporalItemState<T> {
         tick: Time,
         capture_freeze: impl FnOnce(&T) -> Option<T>,
     ) -> Option<(Time, &'a T)> {
-        if self.settings != settings {
+        let same_settings = self.settings.delay_ms == settings.delay_ms
+            && self.settings.freeze == settings.freeze
+            && self.settings.speed.to_bits() == settings.speed.to_bits();
+        if !same_settings {
             self.activated_at = tick;
             self.settings = settings;
             self.frozen = None;
             self.freeze_failed = false;
         }
         let delay_ns = i64::from(settings.delay_ms) * 1_000_000;
-        if settings.freeze {
+        if settings.freeze || settings.speed == 0.0 {
             if self.frozen.is_none() && !self.freeze_failed {
                 let target =
                     Time::from_nanos(self.activated_at.as_nanos().saturating_sub(delay_ns));
-                if let Some((at, value)) = ring.sample_closest(target) {
+                let picked = if settings.freeze {
+                    ring.sample_closest(target)
+                } else {
+                    ring.sample_hold(target)
+                };
+                if let Some((at, value)) = picked {
                     match capture_freeze(value) {
                         Some(copied) => self.frozen = Some((at, copied)),
                         None => self.freeze_failed = true,
@@ -444,16 +524,38 @@ pub(crate) struct GpuRingFrame {
     pub frame: GpuFrame,
     pub group: wgpu::BindGroup,
     pub byte_size: usize,
+    lease: BudgetLease,
 }
 
 impl GpuRingFrame {
-    fn new(gpu: &Gpu, renderer: &Renderer, size: (u32, u32)) -> Result<Self, String> {
+    fn new(
+        gpu: &Gpu,
+        renderer: &Renderer,
+        size: (u32, u32),
+        budget: &Arc<TemporalByteBudget>,
+    ) -> Result<Self, String> {
         let Some(byte_size) = bytes_per_slot(size.0, size.1) else {
             return Err(format!(
                 "invalid temporal ring texture dimensions {}x{}",
                 size.0, size.1
             ));
         };
+        let Some(lease) = budget.try_reserve(byte_size) else {
+            return Err(format!(
+                "temporal byte budget exhausted ({byte_size} bytes requested, limit {} bytes)",
+                budget.limit
+            ));
+        };
+        Self::new_with_lease(gpu, renderer, size, lease)
+    }
+
+    fn new_with_lease(
+        gpu: &Gpu,
+        renderer: &Renderer,
+        size: (u32, u32),
+        lease: BudgetLease,
+    ) -> Result<Self, String> {
+        let byte_size = lease.bytes;
         let texture = canvas_texture(gpu, renderer.format(), size)
             .map_err(|err| format!("temporal ring texture {}x{}: {err:#}", size.0, size.1))?;
         let frame = GpuFrame {
@@ -467,14 +569,16 @@ impl GpuRingFrame {
             frame,
             group,
             byte_size,
+            lease,
         })
     }
 
-    /// Deep-copy this GPU slot into an independent texture so a frozen item is
-    /// never overwritten when the source's ring buffer later recycles this slot.
+    /// Deep-copy this GPU slot into an independent texture charged to the same
+    /// shared [`TemporalByteBudget`], so a frozen item is never overwritten when
+    /// the source's ring buffer later recycles this slot.
     pub(crate) fn deep_copy(&self, gpu: &Gpu, renderer: &Renderer) -> Result<Self, String> {
         let size = (self.frame.width, self.frame.height);
-        let copy = Self::new(gpu, renderer, size)?;
+        let copy = Self::new(gpu, renderer, size, &self.lease.budget)?;
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_texture(
             self.texture.as_image_copy(),
@@ -484,6 +588,35 @@ impl GpuRingFrame {
         gpu.queue.submit([encoder.finish()]);
         Ok(copy)
     }
+}
+
+fn encode_into_slot(
+    gpu: &Gpu,
+    renderer: &Renderer,
+    picture: &GpuFrame,
+    target: &wgpu::Texture,
+    size: (u32, u32),
+) {
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    if let GpuPixels::Premultiplied(src) = &picture.pixels
+        && src != target
+        && src.format() == target.format()
+        && src.size() == target.size()
+        && src.usage().contains(wgpu::TextureUsages::COPY_SRC)
+    {
+        encoder.copy_texture_to_texture(src.as_image_copy(), target.as_image_copy(), target.size());
+    } else {
+        let layer = Layer::full(picture, size.0, size.1);
+        renderer.encode(
+            gpu,
+            &mut encoder,
+            target,
+            &[layer],
+            size,
+            wgpu::Color::TRANSPARENT,
+        );
+    }
+    gpu.queue.submit([encoder.finish()]);
 }
 
 /// Compositor-owned GPU frame ring for one opted-in video source.
@@ -546,11 +679,27 @@ impl GpuTemporalRing {
     fn resize_and_recount(&mut self, new_capacity: usize) {
         self.ring.resize(new_capacity);
         self.recompute_allocated_bytes();
+        if self.ring.is_empty() {
+            self.last_at = None;
+        }
     }
 
     fn pop_oldest_slot(&mut self) -> bool {
         if let Some(dropped) = self.ring.pop_oldest() {
             self.allocated_bytes = self.allocated_bytes.saturating_sub(dropped.byte_size);
+            if self.ring.is_empty() {
+                self.last_at = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pop_latest_slot(&mut self) -> bool {
+        if let Some(dropped) = self.ring.pop_latest() {
+            self.allocated_bytes = self.allocated_bytes.saturating_sub(dropped.byte_size);
+            self.last_at = self.ring.latest().map(|(at, _)| at);
             true
         } else {
             false
@@ -572,8 +721,8 @@ impl GpuTemporalRing {
     }
 
     /// Record `picture` (at `at`) into the ring, recycling the oldest texture
-    /// slot in place once full. Dormant when `capacity == 0` or `oom_disabled`.
-    /// Returns `Err` if GPU allocation failed (after disabling this ring).
+    /// slot in place when `lease` is `None` (same-size reuse) or allocating a
+    /// new slot backed by `lease`. Rejects non-monotonic timestamps.
     fn write_frame(
         &mut self,
         id: &str,
@@ -581,33 +730,31 @@ impl GpuTemporalRing {
         renderer: &Renderer,
         picture: &GpuFrame,
         at: Time,
-    ) -> Result<(), ()> {
-        if self.oom_disabled || self.ring.capacity() == 0 || self.last_at == Some(at) {
-            return Ok(());
+        lease: Option<BudgetLease>,
+    ) {
+        if self.oom_disabled
+            || self.ring.capacity() == 0
+            || self.last_at.is_some_and(|last| at <= last)
+        {
+            return;
         }
         let size = (picture.width, picture.height);
         let mut reused_same_size = false;
         let result = self
             .ring
             .write_slot(at, |recycled| -> Result<GpuRingFrame, String> {
-                let slot = match recycled {
-                    Some(slot) if (slot.frame.width, slot.frame.height) == size => {
+                let slot = match (recycled, lease) {
+                    (Some(slot), None) if (slot.frame.width, slot.frame.height) == size => {
                         reused_same_size = true;
                         slot
                     }
-                    _ => GpuRingFrame::new(gpu, renderer, size)?,
+                    (old, Some(lease)) => {
+                        drop(old);
+                        GpuRingFrame::new_with_lease(gpu, renderer, size, lease)?
+                    }
+                    (_, None) => return Err("missing temporal budget lease".into()),
                 };
-                let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                let layer = Layer::full(picture, size.0, size.1);
-                renderer.encode(
-                    gpu,
-                    &mut encoder,
-                    &slot.texture,
-                    &[layer],
-                    size,
-                    wgpu::Color::TRANSPARENT,
-                );
-                gpu.queue.submit([encoder.finish()]);
+                encode_into_slot(gpu, renderer, picture, &slot.texture, size);
                 Ok(slot)
             });
         match result {
@@ -616,13 +763,9 @@ impl GpuTemporalRing {
                     self.recompute_allocated_bytes();
                 }
                 self.last_at = Some(at);
-                Ok(())
             }
-            Ok(false) => Ok(()),
-            Err(err) => {
-                self.disable_on_oom(id, &err);
-                Err(())
-            }
+            Ok(false) => {}
+            Err(err) => self.disable_on_oom(id, &err),
         }
     }
 }
@@ -634,18 +777,37 @@ pub(crate) struct TemporalRings {
     rings: HashMap<Arc<str>, GpuTemporalRing>,
     max_bytes_per_source: usize,
     max_total_bytes: usize,
+    budget: Arc<TemporalByteBudget>,
 }
 
 impl TemporalRings {
     pub(crate) fn new() -> Self {
-        Self::with_byte_limits(MAX_RING_BYTES_PER_SOURCE, MAX_TOTAL_RING_BYTES)
+        Self::with_shared_budget(
+            MAX_RING_BYTES_PER_SOURCE,
+            MAX_TOTAL_RING_BYTES,
+            TemporalByteBudget::global(),
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_byte_limits(max_bytes_per_source: usize, max_total_bytes: usize) -> Self {
+        Self::with_shared_budget(
+            max_bytes_per_source,
+            max_total_bytes,
+            TemporalByteBudget::new(max_total_bytes),
+        )
+    }
+
+    fn with_shared_budget(
+        max_bytes_per_source: usize,
+        max_total_bytes: usize,
+        budget: Arc<TemporalByteBudget>,
+    ) -> Self {
         Self {
             rings: HashMap::new(),
             max_bytes_per_source,
             max_total_bytes,
+            budget,
         }
     }
 
@@ -686,31 +848,41 @@ impl TemporalRings {
         slot_unchanged: &HashMap<Arc<str>, bool>,
     ) {
         let active_rings = clamp_ring_budgets(requested, TOTAL_RING_BUDGET);
-        self.rings.retain(|id, ring| {
-            slot_unchanged.get(id).copied().unwrap_or(false)
-                && active_rings
-                    .get(id)
-                    .is_some_and(|&depth| ring.requested_capacity() == depth as usize)
+        self.rings.retain(|id, _| {
+            slot_unchanged.get(id).copied().unwrap_or(false) && active_rings.contains_key(id)
         });
         for (id, depth) in active_rings {
-            self.rings
-                .entry(id)
-                .or_insert_with(|| GpuTemporalRing::new(depth));
+            let new_req = (depth as usize).min(MAX_HISTORY_FRAMES as usize);
+            match self.rings.get_mut(&id) {
+                Some(ring) => {
+                    let changed = ring.requested_capacity() != new_req || ring.oom_disabled;
+                    ring.requested_capacity = new_req;
+                    ring.oom_disabled = false;
+                    if changed {
+                        ring.byte_clamp_warned = None;
+                        if ring.frame_size.is_none() {
+                            ring.resize_and_recount(new_req);
+                        }
+                    }
+                }
+                None => {
+                    self.rings.insert(id, GpuTemporalRing::new(depth));
+                }
+            }
         }
         self.rebalance_byte_budgets();
     }
 
     /// Recompute byte-bounded capacities for all active rings with known frame
     /// dimensions, shrinking rings (dropping oldest slots immediately) when
-    /// needed and emitting a one-time warning per clamp level.
+    /// needed and emitting a one-time warning per clamp level. OOM-disabled
+    /// rings stay counted in demand so siblings do not expand into exhausted
+    /// GPU memory.
     pub(crate) fn rebalance_byte_budgets(&mut self) {
         let mut sized: Vec<(Arc<str>, u32, (u32, u32))> = self
             .rings
             .iter()
             .filter_map(|(id, ring)| {
-                if ring.oom_disabled {
-                    return None;
-                }
                 let size = ring.frame_size?;
                 Some((id.clone(), ring.requested_capacity as u32, size))
             })
@@ -724,6 +896,9 @@ impl TemporalRings {
             let Some(ring) = self.rings.get_mut(&id) else {
                 continue;
             };
+            if ring.oom_disabled {
+                continue;
+            }
             let new_cap = budgets.get(&id).copied().unwrap_or(0);
             let slot_bytes = bytes_per_slot(size.0, size.1).unwrap_or(0);
             ring.byte_budget = new_cap
@@ -743,12 +918,28 @@ impl TemporalRings {
                 );
             }
             ring.resize_and_recount(new_cap);
+            while ring.allocated_bytes > ring.byte_budget && ring.pop_oldest_slot() {}
         }
     }
 
+    fn evict_victim(&self) -> Option<Arc<str>> {
+        self.rings
+            .iter()
+            .filter(|(_, r)| !r.ring.is_empty())
+            .max_by(|(a_id, a), (b_id, b)| {
+                let a_over = a.allocated_bytes().saturating_sub(a.byte_budget);
+                let b_over = b.allocated_bytes().saturating_sub(b.byte_budget);
+                a_over
+                    .cmp(&b_over)
+                    .then_with(|| a.allocated_bytes().cmp(&b.allocated_bytes()))
+                    .then_with(|| a_id.cmp(b_id))
+            })
+            .map(|(k, _)| k.clone())
+    }
+
     /// Push `picture` (at `at`) into source `id`'s ring while strictly
-    /// enforcing both per-source and global VRAM byte budgets and catching
-    /// `wgpu` `OutOfMemory` errors cleanly.
+    /// enforcing per-source, per-compositor, and shared process-wide VRAM byte
+    /// budgets and catching `wgpu` `OutOfMemory` errors cleanly.
     pub(crate) fn push_frame(
         &mut self,
         id: &Arc<str>,
@@ -757,14 +948,38 @@ impl TemporalRings {
         picture: &GpuFrame,
         at: Time,
     ) {
+        self.push_frame_inner(id, gpu, renderer, picture, at, false);
+    }
+
+    /// Like [`Self::push_frame`], overwriting the latest slot when `at` matches
+    /// the last pushed timestamp (e.g. a static source whose filters changed).
+    pub(crate) fn push_remade_frame(
+        &mut self,
+        id: &Arc<str>,
+        gpu: &Gpu,
+        renderer: &Renderer,
+        picture: &GpuFrame,
+        at: Time,
+    ) {
+        self.push_frame_inner(id, gpu, renderer, picture, at, true);
+    }
+
+    fn push_frame_inner(
+        &mut self,
+        id: &Arc<str>,
+        gpu: &Gpu,
+        renderer: &Renderer,
+        picture: &GpuFrame,
+        at: Time,
+        remade: bool,
+    ) {
         let size = (picture.width, picture.height);
+        if self
+            .rings
+            .get(id)
+            .is_none_or(|ring| ring.requested_capacity == 0)
         {
-            let Some(ring) = self.rings.get(id) else {
-                return;
-            };
-            if ring.oom_disabled || ring.requested_capacity == 0 || ring.last_at == Some(at) {
-                return;
-            }
+            return;
         }
 
         let Some(slot_bytes) = bytes_per_slot(size.0, size.1) else {
@@ -786,25 +1001,54 @@ impl TemporalRings {
             return;
         };
 
-        let size_changed = self
-            .rings
-            .get(id)
-            .is_some_and(|ring| ring.frame_size != Some(size));
-        if size_changed {
-            if let Some(ring) = self.rings.get_mut(id) {
-                ring.frame_size = Some(size);
+        let size_changed = {
+            let Some(ring) = self.rings.get_mut(id) else {
+                return;
+            };
+            if ring.oom_disabled {
+                let smaller = ring
+                    .frame_size
+                    .and_then(|(w, h)| bytes_per_slot(w, h))
+                    .is_some_and(|old| slot_bytes < old);
+                if !smaller {
+                    return;
+                }
+                ring.oom_disabled = false;
+                ring.byte_clamp_warned = None;
             }
+            if let Some(last) = ring.last_at
+                && (at < last || (at == last && !remade))
+            {
+                return;
+            }
+            if ring.frame_size != Some(size) {
+                ring.frame_size = Some(size);
+                true
+            } else {
+                false
+            }
+        };
+        if size_changed {
             self.rebalance_byte_budgets();
         }
 
-        // Check whether this push will reuse an existing identical-size texture
-        // in place (0 net VRAM delta), or needs a new texture allocation.
-        let (cap, will_reuse_same_size, mut evicted_bytes, source_budget) = {
-            let Some(ring) = self.rings.get(id) else {
+        // Check whether this push overwrites a remade latest slot, reuses an
+        // existing identical-size oldest slot in place, or allocates a new one.
+        let (will_reuse_same_size, mut evicted_bytes, source_budget) = {
+            let Some(ring) = self.rings.get_mut(id) else {
                 return;
             };
             if ring.oom_disabled || ring.ring.capacity() == 0 {
                 return;
+            }
+            if remade && ring.last_at == Some(at) {
+                if let Some((_, latest)) = ring.ring.latest()
+                    && (latest.frame.width, latest.frame.height) == size
+                {
+                    encode_into_slot(gpu, renderer, picture, &latest.texture, size);
+                    return;
+                }
+                ring.pop_latest_slot();
             }
             let full = ring.ring.len() == ring.ring.capacity();
             let oldest = if full {
@@ -816,21 +1060,15 @@ impl TemporalRings {
             };
             let same = oldest.is_some_and(|(old_sz, _)| old_sz == size);
             let evict = oldest.map_or(0, |(_, b)| b);
-            (
-                ring.ring.capacity(),
-                same,
-                evict,
-                ring.byte_budget.min(self.max_bytes_per_source),
-            )
+            (same, evict, ring.byte_budget.min(self.max_bytes_per_source))
         };
-        if cap == 0 {
-            return;
-        }
 
-        // If a resolution change left oversized older slots in this ring (e.g.
-        // 4K -> 1080p), drop oldest slots until the new texture fits strictly
-        // inside both the per-source and total byte budgets.
-        if !will_reuse_same_size {
+        let lease = if will_reuse_same_size {
+            None
+        } else {
+            if slot_bytes > source_budget || slot_bytes > self.max_total_bytes {
+                return;
+            }
             if let Some(ring) = self.rings.get_mut(id) {
                 while ring
                     .allocated_bytes()
@@ -850,17 +1088,7 @@ impl TemporalRings {
                 .saturating_add(slot_bytes)
                 > self.max_total_bytes
             {
-                let victim = self
-                    .rings
-                    .iter()
-                    .filter(|(_, r)| !r.ring.is_empty())
-                    .max_by(|(a_id, a), (b_id, b)| {
-                        a.allocated_bytes()
-                            .cmp(&b.allocated_bytes())
-                            .then_with(|| a_id.cmp(b_id))
-                    })
-                    .map(|(k, _)| k.clone());
-                let Some(victim) = victim else {
+                let Some(victim) = self.evict_victim() else {
                     break;
                 };
                 if victim == *id {
@@ -870,14 +1098,30 @@ impl TemporalRings {
                     r.pop_oldest_slot();
                 }
             }
-        }
+            let mut reserved = self.budget.try_reserve(slot_bytes);
+            if reserved.is_none() && evicted_bytes > 0 {
+                if let Some(ring) = self.rings.get_mut(id) {
+                    ring.pop_oldest_slot();
+                }
+                reserved = self.budget.try_reserve(slot_bytes);
+            }
+            while reserved.is_none() {
+                let Some(victim) = self.evict_victim() else {
+                    break;
+                };
+                if let Some(r) = self.rings.get_mut(&victim) {
+                    r.pop_oldest_slot();
+                }
+                reserved = self.budget.try_reserve(slot_bytes);
+            }
+            let Some(reserved) = reserved else {
+                return;
+            };
+            Some(reserved)
+        };
 
-        let oom = self
-            .rings
-            .get_mut(id)
-            .is_some_and(|ring| ring.write_frame(id, gpu, renderer, picture, at).is_err());
-        if oom {
-            self.rebalance_byte_budgets();
+        if let Some(ring) = self.rings.get_mut(id) {
+            ring.write_frame(id, gpu, renderer, picture, at, lease);
         }
     }
 }
@@ -1272,8 +1516,10 @@ program = { encoder = { codec = "hevc", quality = 70 } }
         let renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
 
         // Guarded allocation rejects invalid / over-limit dimensions cleanly.
-        assert!(GpuRingFrame::new(&gpu, &renderer, (u32::MAX, u32::MAX)).is_err());
-        assert!(GpuRingFrame::new(&gpu, &renderer, (0, 64)).is_err());
+        let test_budget = TemporalByteBudget::new(64 * 1024);
+        assert!(GpuRingFrame::new(&gpu, &renderer, (u32::MAX, u32::MAX), &test_budget).is_err());
+        assert!(GpuRingFrame::new(&gpu, &renderer, (0, 64), &test_budget).is_err());
+        assert_eq!(test_budget.used(), 0);
 
         // Use a small test byte budget (16 KiB/source = 16 slots of 16x16 or
         // 4 slots of 32x32) to verify upward resolution jump shrinks GPU slots
@@ -1314,5 +1560,105 @@ program = { encoder = { codec = "hevc", quality = 70 } }
         assert_eq!(rings.get(&src).unwrap().ring().capacity(), 4);
         assert_eq!(rings.get(&src).unwrap().ring().len(), 4);
         assert_eq!(rings.total_allocated_bytes(), 4 * 32 * 32 * 4);
+
+        // Backward PTS is rejected; depth resize in place keeps newest frames;
+        // stepping back down to 16x16 evicts oversized 32x32 slots over byte_budget.
+        rings.push_frame(&src, &gpu, &renderer, &big_frame, tick_60fps(10));
+        assert_eq!(
+            rings.get(&src).unwrap().ring().latest().unwrap().0,
+            tick_60fps(25)
+        );
+        let keep: HashMap<Arc<str>, bool> = [(src.clone(), true)].into();
+        rings.sync_sources(&[(src.clone(), 6)], &keep);
+        assert_eq!(rings.get(&src).unwrap().ring().len(), 4);
+        rings.push_remade_frame(&src, &gpu, &renderer, &small_frame, tick_60fps(25));
+        assert!(rings.total_allocated_bytes() <= 6 * 16 * 16 * 4);
+        assert_eq!(
+            rings
+                .get(&src)
+                .unwrap()
+                .ring()
+                .latest()
+                .unwrap()
+                .1
+                .byte_size,
+            16 * 16 * 4
+        );
+
+        // Shared budget caps two TemporalRings instances plus deep_copy.
+        let shared = TemporalByteBudget::new(3 * 1024);
+        let mut a = TemporalRings::with_shared_budget(4 * 1024, 4 * 1024, shared.clone());
+        let mut b = TemporalRings::with_shared_budget(4 * 1024, 4 * 1024, shared.clone());
+        a.sync_sources(&[(src.clone(), 4)], &unchanged);
+        b.sync_sources(&[(src.clone(), 4)], &unchanged);
+        a.push_frame(&src, &gpu, &renderer, &small_frame, tick_60fps(1));
+        a.push_frame(&src, &gpu, &renderer, &small_frame, tick_60fps(2));
+        let frozen = a
+            .get(&src)
+            .unwrap()
+            .ring()
+            .latest()
+            .unwrap()
+            .1
+            .deep_copy(&gpu, &renderer)
+            .expect("fits 3rd KiB");
+        assert_eq!(shared.used(), 3 * 1024);
+        assert!(frozen.deep_copy(&gpu, &renderer).is_err());
+        b.push_frame(&src, &gpu, &renderer, &small_frame, tick_60fps(1));
+        assert!(b.get(&src).unwrap().ring().is_empty());
+        assert!(!b.get(&src).unwrap().oom_disabled);
+        drop(frozen);
+        assert_eq!(shared.used(), 2 * 1024);
+        b.push_frame(&src, &gpu, &renderer, &small_frame, tick_60fps(1));
+        assert_eq!(b.get(&src).unwrap().ring().len(), 1);
+    }
+
+    #[test]
+    fn speed_zero_holds_past_wrap_and_budget_and_oom_stay_bounded() {
+        let mut ring: TemporalRing<u32> = TemporalRing::new(4);
+        for i in 0..4u32 {
+            ring.push(tick_60fps(i64::from(i)), i);
+        }
+        assert_eq!(ring.pop_latest(), Some(3));
+        assert_eq!(ring.latest().map(|(_, &v)| v), Some(2));
+        ring.push(tick_60fps(3), 3);
+
+        let cfg = ItemTemporal {
+            delay_ms: 0,
+            freeze: false,
+            speed: 0.0,
+        };
+        let mut item = TemporalItemState::new(tick_60fps(3), cfg);
+        assert_eq!(
+            item.sample(&ring, cfg, tick_60fps(3), |v| *v).unwrap().1,
+            &3
+        );
+        for i in 4..20u32 {
+            ring.push(tick_60fps(i64::from(i)), i);
+        }
+        assert_eq!(
+            item.sample(&ring, cfg, tick_60fps(19), |v| *v).unwrap().1,
+            &3
+        );
+
+        let budget = TemporalByteBudget::new(100);
+        let l1 = budget.try_reserve(60).expect("60 fits");
+        assert!(budget.try_reserve(50).is_none());
+        assert!(budget.try_reserve(usize::MAX).is_none());
+        drop(l1);
+        assert_eq!(budget.used(), 0);
+
+        // OOM on one ring must not let its sibling expand into its share.
+        let mut rings = TemporalRings::with_byte_limits(1024, 1024);
+        let a: Arc<str> = Arc::from("a");
+        let b: Arc<str> = Arc::from("b");
+        rings.sync_sources(&[(a.clone(), 4), (b.clone(), 4)], &HashMap::new());
+        rings.rings.get_mut(&a).unwrap().frame_size = Some((8, 8)); // 256 B
+        rings.rings.get_mut(&b).unwrap().frame_size = Some((8, 8)); // 256 B
+        rings.rebalance_byte_budgets();
+        assert_eq!(rings.get(&b).unwrap().ring().capacity(), 2);
+        rings.rings.get_mut(&a).unwrap().disable_on_oom("a", "oom");
+        rings.rebalance_byte_budgets();
+        assert_eq!(rings.get(&b).unwrap().ring().capacity(), 2);
     }
 }

@@ -1,10 +1,10 @@
 //! Text drawn into pictures, for text sources: shaped and rasterised with
 //! cosmic-text, with an optional background, shadow and outline under it.
 
-use parking_lot::Mutex;
 use std::f32::consts::TAU;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Mutex;
 
 use cosmic_text::{
     Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
@@ -52,7 +52,26 @@ pub(crate) fn truncate_text(text: &str) -> (&str, Option<usize>) {
 /// Read at most [`MAX_TEXT_FILE_BYTES`] from a text file so a giant file cannot
 /// exhaust memory. Returns the text and whether bytes past the cap were ignored.
 pub(crate) fn read_file_bounded(path: &Path) -> std::io::Result<(String, bool)> {
-    let file = std::fs::File::open(path)?;
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "text path is not a regular file",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "text path is not a regular file",
+        ));
+    }
     let mut buf = Vec::new();
     file.take((MAX_TEXT_FILE_BYTES + 1) as u64)
         .read_to_end(&mut buf)?;
@@ -80,7 +99,13 @@ pub(crate) fn read_file_bounded(path: &Path) -> std::io::Result<(String, bool)> 
 /// size, or the text's own (wrapped at `wrap_width` if they give one),
 /// capped at [`MAX_PICTURE_DIMENSION`] pixels a side.
 pub(crate) fn size(settings: &TextSource, text: &str) -> (u32, u32) {
-    let mut fonts = FONTS.lock();
+    if let Some((fw, fh)) = settings.width.zip(settings.height) {
+        return (
+            fw.clamp(1, MAX_PICTURE_DIMENSION),
+            fh.clamp(1, MAX_PICTURE_DIMENSION),
+        );
+    }
+    let mut fonts = FONTS.lock().unwrap_or_else(|err| err.into_inner());
     let (font_system, _) = fonts.get_or_insert_with(fonts_found);
     let shaped = shape(font_system, settings, text);
     (shaped.width, shaped.height)
@@ -91,7 +116,7 @@ pub(crate) fn size(settings: &TextSource, text: &str) -> (u32, u32) {
 /// [`MAX_PICTURE_DIMENSION`].
 pub(crate) fn least_width(settings: &TextSource, text: &str) -> u32 {
     let (text, _) = truncate_text(text);
-    let mut fonts = FONTS.lock();
+    let mut fonts = FONTS.lock().unwrap_or_else(|err| err.into_inner());
     let (font_system, _) = fonts.get_or_insert_with(fonts_found);
     let mut buffer = buffer(font_system, settings, text, Some((1.0, Wrap::Word)));
     buffer.shape_until_scroll(font_system, false);
@@ -132,7 +157,10 @@ fn sanitized_bounds(settings: &TextSource) -> (f32, f32, f32, f32, f32) {
 /// and outline on every side, and the shadow's offset on one.
 pub(crate) fn surround(settings: &TextSource) -> (f32, f32) {
     let (_, shadow_x, shadow_y, _, margin) = sanitized_bounds(settings);
-    (2.0 * margin + shadow_x.abs(), 2.0 * margin + shadow_y.abs())
+    (
+        2.0 * margin + shadow_x.abs().ceil(),
+        2.0 * margin + shadow_y.abs().ceil(),
+    )
 }
 
 fn fonts_found() -> (FontSystem, SwashCache) {
@@ -237,7 +265,7 @@ pub(crate) fn render(settings: &TextSource, text: &str) -> Picture {
 /// Like [`render`], also returning any warning when the text had to be
 /// truncated, wrapped or clipped to fit within the limits.
 pub(crate) fn render_checked(settings: &TextSource, text: &str) -> Rendered {
-    let mut fonts = FONTS.lock();
+    let mut fonts = FONTS.lock().unwrap_or_else(|err| err.into_inner());
     let (font_system, cache) = fonts.get_or_insert_with(fonts_found);
     let Shaped {
         mut buffer,
@@ -254,11 +282,12 @@ pub(crate) fn render_checked(settings: &TextSource, text: &str) -> Rendered {
     // Align lines against the widest one, or across a fixed size's width
     // inside its padding (text wider than that keeps overflowing right).
     if settings.wrap_width.is_none() && !wrapped_to_cap && settings.align != TextAlign::Left {
-        let inner = fixed.map_or(0.0, |_| width as f32 - 2.0 * margin - shadow_x.abs());
+        let surround_x = 2.0 * margin + shadow_x.abs().ceil();
+        let inner = fixed.map_or(0.0, |_| width as f32 - surround_x);
         let align_width = text_width
             .ceil()
             .max(inner)
-            .min((MAX_PICTURE_DIMENSION as f32 - 2.0 * margin - shadow_x.abs()).max(1.0));
+            .min((MAX_PICTURE_DIMENSION as f32 - surround_x).max(1.0));
         buffer.set_size(Some(align_width), None);
         buffer.shape_until_scroll(font_system, false);
     }
@@ -270,20 +299,20 @@ pub(crate) fn render_checked(settings: &TextSource, text: &str) -> Rendered {
             canvas.fill(color);
         }
         draw_text(&mut canvas, &buffer, font_system, cache, settings, origin);
+        drop(fonts);
         canvas.into_picture()
     } else {
         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        let mut canvas = Canvas::new(width, STRIP_HEIGHT.min(height), 0);
         let mut strip_y = 0u32;
         while strip_y < height {
             let strip_h = STRIP_HEIGHT.min(height - strip_y);
-            let mut canvas = Canvas::new(width, strip_h, strip_y as i32);
-            if let Some(color) = bg {
-                canvas.fill(color);
-            }
+            canvas.reset(strip_h, strip_y as i32, bg);
             draw_text(&mut canvas, &buffer, font_system, cache, settings, origin);
             canvas.append_rgba(&mut rgba);
             strip_y += strip_h;
         }
+        drop(fonts);
         Picture {
             width,
             height,
@@ -329,7 +358,7 @@ fn buffer(
         TextAlign::Right => Align::Right,
     };
     let (_, shadow_x, _, _, margin) = sanitized_bounds(settings);
-    let max_inner_w = (MAX_PICTURE_DIMENSION as f32 - 2.0 * margin - shadow_x.abs())
+    let max_inner_w = (MAX_PICTURE_DIMENSION as f32 - 2.0 * margin - shadow_x.abs().ceil())
         .floor()
         .max(1.0);
     let wrap = wrap.or(settings
@@ -363,8 +392,8 @@ fn shape(font_system: &mut FontSystem, settings: &TextSource, text: &str) -> Sha
         )
     });
     let (_, shadow_x, shadow_y, _, margin) = sanitized_bounds(settings);
-    let surround_x = 2.0 * margin + shadow_x.abs();
-    let surround_y = 2.0 * margin + shadow_y.abs();
+    let surround_x = 2.0 * margin + shadow_x.abs().ceil();
+    let surround_y = 2.0 * margin + shadow_y.abs().ceil();
     let max_inner_w = (MAX_PICTURE_DIMENSION as f32 - surround_x).floor().max(1.0);
 
     let mut buffer = buffer(font_system, settings, text, None);
@@ -411,7 +440,12 @@ fn shape(font_system: &mut FontSystem, settings: &TextSource, text: &str) -> Sha
             let (wrapped_w, wrapped_h) = measure(&buffer);
             text_width = wrapped_w;
             wrapped_to_cap = true;
-            let w = (wrapped_w.ceil() + surround_x).max(1.0).min(max_f) as u32;
+            let inner_w = if settings.align == TextAlign::Left {
+                wrapped_w.ceil()
+            } else {
+                max_inner_w
+            };
+            let w = (inner_w + surround_x).clamp(1.0, max_f) as u32;
             let new_h = (wrapped_h.ceil() + surround_y).max(1.0);
             let clipped_h = new_h > max_f;
             let h = new_h.min(max_f) as u32;
@@ -473,10 +507,15 @@ fn draw_text(
     settings: &TextSource,
     origin: (f32, f32),
 ) {
-    let font_pad = settings.size.clamp(1.0, 1000.0) * 2.0;
+    let font_size = if settings.size.is_finite() {
+        settings.size.clamp(1.0, 1000.0)
+    } else {
+        72.0
+    };
+    let font_pad = font_size * 2.0;
     let strip_top = canvas.y_offset as f32;
     let strip_bottom = (canvas.y_offset + canvas.height as i32) as f32;
-    let mut draw = |canvas: &mut Canvas, offset: (f32, f32), color: [f32; 4]| {
+    let mut draw = |canvas: &mut Canvas, offset: (f32, f32), color: [f32; 4], silhouette: bool| {
         for run in buffer.layout_runs() {
             let top = offset.1 + run.line_top;
             if top > strip_bottom + font_pad {
@@ -490,7 +529,7 @@ fn draw_text(
                 if let Some(image) = cache.get_image(font_system, physical.cache_key) {
                     let x = physical.x + image.placement.left;
                     let y = physical.y - image.placement.top;
-                    canvas.glyph(image, x, y, color);
+                    canvas.glyph(image, x, y, color, silhouette);
                 }
             }
         }
@@ -498,7 +537,12 @@ fn draw_text(
     let (outline_width, shadow_x, shadow_y, _, _) = sanitized_bounds(settings);
     if let Some(shadow) = &settings.shadow {
         let color = shadow.color.rgba().unwrap_or_default();
-        draw(canvas, (origin.0 + shadow_x, origin.1 + shadow_y), color);
+        draw(
+            canvas,
+            (origin.0 + shadow_x, origin.1 + shadow_y),
+            color,
+            true,
+        );
     }
     if let Some(stroke) = settings.outline.as_ref().filter(|_| outline_width > 0.0) {
         // The text drawn around a circle (two rings for thick outlines).
@@ -511,12 +555,12 @@ fn draw_text(
                     origin.0 + radius * angle.cos(),
                     origin.1 + radius * angle.sin(),
                 );
-                draw(canvas, offset, color);
+                draw(canvas, offset, color, true);
             }
         }
     }
     let color = settings.color.rgba().unwrap_or([1.0; 4]);
-    draw(canvas, origin, color);
+    draw(canvas, origin, color, false);
 }
 
 /// Premultiplied RGBA pixels being drawn on (full image or one horizontal strip).
@@ -541,9 +585,28 @@ impl Canvas {
         self.pixels.fill([r * a, g * a, b * a, a]);
     }
 
+    fn reset(&mut self, height: u32, y_offset: i32, bg: Option<[f32; 4]>) {
+        self.height = height;
+        self.y_offset = y_offset;
+        let fill = bg.map_or([0.0; 4], |[r, g, b, a]| [r * a, g * a, b * a, a]);
+        self.pixels.clear();
+        self.pixels.resize((self.width * height) as usize, fill);
+    }
+
     /// Draw a glyph image with its top left at (`x`, `y`), in `color`
-    /// (straight alpha) for masks or its own colours for colour glyphs.
-    fn glyph(&mut self, image: &cosmic_text::SwashImage, x: i32, y: i32, color: [f32; 4]) {
+    /// (straight alpha) for masks (and colour-glyph silhouettes such as
+    /// shadows/outlines) or its own colours for colour glyphs.
+    fn glyph(
+        &mut self,
+        image: &cosmic_text::SwashImage,
+        x: i32,
+        y: i32,
+        color: [f32; 4],
+        silhouette: bool,
+    ) {
+        if color[3] <= 0.0 {
+            return;
+        }
         let (w, h) = (image.placement.width as i32, image.placement.height as i32);
         let local_y = y - self.y_offset;
         if local_y + h <= 0 || local_y >= self.height as i32 || x + w <= 0 || x >= self.width as i32
@@ -573,10 +636,17 @@ impl Canvas {
                     SwashContent::Color => {
                         let p = &image.data[i * 4..i * 4 + 4];
                         let a = f32::from(p[3]) / 255.0 * color[3];
-                        let c = |v: u8| f32::from(v) / 255.0 * a;
-                        [c(p[0]), c(p[1]), c(p[2]), a]
+                        if silhouette {
+                            [color[0] * a, color[1] * a, color[2] * a, a]
+                        } else {
+                            let c = |v: u8| f32::from(v) / 255.0 * a;
+                            [c(p[0]), c(p[1]), c(p[2]), a]
+                        }
                     }
                 };
+                if source[3] == 0.0 {
+                    continue;
+                }
                 let pixel = &mut self.pixels[(ty as u32 * self.width + tx as u32) as usize];
                 for (d, s) in pixel.iter_mut().zip(source) {
                     *d = s + *d * (1.0 - source[3]);
@@ -585,8 +655,8 @@ impl Canvas {
         }
     }
 
-    fn append_rgba(self, rgba: &mut Vec<u8>) {
-        for [r, g, b, a] in self.pixels {
+    fn append_rgba(&self, rgba: &mut Vec<u8>) {
+        for &[r, g, b, a] in &self.pixels {
             let straight = |v: f32| {
                 if a > 0.0 {
                     ((v / a).clamp(0.0, 1.0) * 255.0).round() as u8
@@ -699,6 +769,34 @@ mod tests {
             size(&s, "Hello world")
         );
         assert!(rendered.picture.width < 1000 && rendered.picture.height < 200);
+    }
+
+    #[test]
+    fn fixed_size_clamps_and_read_file_bounded_rejects_non_regular_files() {
+        let mut s = settings(48.0);
+        s.width = Some(0);
+        s.height = Some(MAX_PICTURE_DIMENSION + 500);
+        assert_eq!(size(&s, "ignored"), (1, MAX_PICTURE_DIMENSION));
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_file_bounded(dir.path()).is_err());
+        #[cfg(unix)]
+        assert!(read_file_bounded(Path::new("/dev/null")).is_err());
+
+        let file = dir.path().join("ok.txt");
+        std::fs::write(&file, "hello").unwrap();
+        assert_eq!(
+            read_file_bounded(&file).unwrap(),
+            ("hello".to_string(), false)
+        );
+
+        // Right-aligned text wrapped to the 8,192 px cap keeps the full
+        // alignment width instead of clipping glyphs off the right edge.
+        let mut right = settings(40.0);
+        right.align = TextAlign::Right;
+        let wide = "word ".repeat(600);
+        let (w, _) = size(&right, &wide);
+        assert_eq!(w, MAX_PICTURE_DIMENSION);
     }
 }
 

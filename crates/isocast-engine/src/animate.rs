@@ -743,8 +743,13 @@ impl CompiledAnim {
     /// Infinite animations (if an unvalidated setup bypassed protocol checks)
     /// are also capped at [`MAX_TRANSITION_NS`].
     pub(crate) fn is_finished(&self, elapsed_ns: i64) -> bool {
-        let total = self.total_duration_ns().unwrap_or(MAX_TRANSITION_NS);
-        elapsed_ns >= total
+        elapsed_ns >= self.capped_duration_ns()
+    }
+
+    /// Total duration capped at [`MAX_TRANSITION_NS`] (including infinite
+    /// animations on unvalidated setups).
+    pub(crate) fn capped_duration_ns(&self) -> i64 {
+        self.total_duration_ns().unwrap_or(MAX_TRANSITION_NS)
     }
 
     pub(crate) fn props(&self) -> u16 {
@@ -1527,6 +1532,10 @@ impl ExitingItem {
 /// textures, or retained source frames.
 pub(crate) const MAX_EXIT_GHOSTS: usize = 64;
 
+/// Hard cap on total [`ExitingDraw`] records across all active exit ghosts,
+/// so a handful of large exiting groups cannot exceed the ghost budget.
+pub(crate) const MAX_EXIT_DRAWS: usize = 512;
+
 /// Pure-CPU temporal state across scene adoptions: `animate_changes`, `enter`
 /// animations, and `exit` ghosts (for hidden or removed items). Owned by
 /// `DrawList` and testable directly without a GPU.
@@ -1620,11 +1629,10 @@ impl MotionState {
             }
 
             // Prune finished/reappeared/gone-scene exits from earlier adoptions.
+            self.prune_expired_exits(at);
             let before_exits = self.exits.len();
             self.exits.retain(|exit| {
-                let elapsed = at.as_nanos().saturating_sub(exit.began.as_nanos()).max(0);
-                !exit.anim.is_finished(elapsed)
-                    && new_shown_by_id.get(&exit.id) != Some(&true)
+                new_shown_by_id.get(&exit.id) != Some(&true)
                     && new.list.iter().any(|s| s.id == exit.scene_id)
             });
             if self.exits.len() != before_exits {
@@ -1746,6 +1754,7 @@ impl MotionState {
                         }
                     }
                     if !draws.is_empty() {
+                        draws.truncate(MAX_EXIT_DRAWS);
                         self.exits.push(ExitingItem {
                             id: old_node.id,
                             scene_id: scene.id.clone(),
@@ -1956,15 +1965,33 @@ impl MotionState {
         out
     }
 
-    /// Cap `self.exits` at [`MAX_EXIT_GHOSTS`], evicting the oldest entries
-    /// first (earliest `began`, breaking ties by insertion order) and bumping
-    /// `exit_generation` so records, content textures, and ghost frames drop
-    /// evicted entries cleanly.
+    /// Remove every exit ghost across all scenes whose animation has finished
+    /// at `at`, leaving `scene_dirty`, `enters`, and `changes` intact so
+    /// off-air scenes still write their resting records when next drawn.
+    pub(crate) fn prune_expired_exits(&mut self, at: crate::Time) -> bool {
+        let before = self.exits.len();
+        self.exits.retain(|exit| {
+            let elapsed = at.as_nanos().saturating_sub(exit.began.as_nanos()).max(0);
+            !exit.anim.is_finished(elapsed)
+        });
+        if self.exits.len() != before {
+            self.exit_generation += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cap `self.exits` at [`MAX_EXIT_GHOSTS`] and [`MAX_EXIT_DRAWS`],
+    /// evicting the oldest entries first (earliest `began`, breaking ties by
+    /// insertion order) and bumping `exit_generation` so records, content
+    /// textures, and ghost frames drop evicted entries cleanly.
     fn enforce_exit_cap(&mut self) {
-        if self.exits.len() <= MAX_EXIT_GHOSTS {
+        let mut total_draws: usize = self.exits.iter().map(|e| e.draws.len()).sum();
+        if self.exits.len() <= MAX_EXIT_GHOSTS && total_draws <= MAX_EXIT_DRAWS {
             return;
         }
-        while self.exits.len() > MAX_EXIT_GHOSTS {
+        while self.exits.len() > MAX_EXIT_GHOSTS || total_draws > MAX_EXIT_DRAWS {
             let oldest = self
                 .exits
                 .iter()
@@ -1972,7 +1999,8 @@ impl MotionState {
                 .min_by_key(|(_, exit)| exit.began.as_nanos())
                 .map(|(idx, _)| idx)
                 .unwrap_or(0);
-            self.exits.remove(oldest);
+            let removed = self.exits.remove(oldest);
+            total_draws = total_draws.saturating_sub(removed.draws.len());
         }
         self.exit_generation += 1;
     }
@@ -2539,5 +2567,15 @@ encoder = { codec = "hevc", quality = 70 }
         let mut expected = initial_ids[oldest_dropped + 10..].to_vec();
         expected.extend_from_slice(&wave2_ids);
         assert_eq!(kept_after_wave2, expected);
+
+        // Global exit pruning drops finished exits across all scenes without
+        // clearing `scene_dirty`.
+        motion.scene_dirty = vec![true];
+        assert!(!motion.prune_expired_exits(t3));
+        let gen_before_prune = motion.exit_generation;
+        assert!(motion.prune_expired_exits(t3 + std::time::Duration::from_secs(6)));
+        assert!(motion.exits.is_empty());
+        assert!(motion.exit_generation > gen_before_prune);
+        assert_eq!(motion.scene_dirty, vec![true]);
     }
 }

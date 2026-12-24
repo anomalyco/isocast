@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use isocast_protocol::{Filter, Scene, Setup, SourceKind};
+use isocast_protocol::{Filter, FilterKind, Scene, Setup, SourceKind};
 
 use crate::Platform;
 use crate::compiled::{NodeIds, compile};
@@ -81,8 +81,13 @@ impl<P: Platform> Graphics<P> {
         );
         let (width, height) = fit(frame.width, frame.height, max_width);
         let layer = Layer::full(&frame, width, height);
-        let png = self.renderer.png(&self.gpu, &[layer], width, height)?;
-        Ok((png, width, height))
+        let result = self.renderer.png(&self.gpu, &[layer], width, height);
+        drop(frame);
+        self.filters.reset_snapshot_state();
+        self.filters.retain_assets(filters.iter());
+        self.filters
+            .retain_shader_state(|_| false, |file| has_enabled_shader(filters.iter(), file));
+        Ok((result?, width, height))
     }
 
     /// Draw `setup`'s `scene` on a canvas-sized picture from its sources'
@@ -100,10 +105,17 @@ impl<P: Platform> Graphics<P> {
         data: &DataStore,
     ) -> Result<(Vec<u8>, u32, u32)> {
         let imported = self.import(frames)?;
-        let mut drawing = self.drawing();
-        let (encoder, target) = drawing.scene(setup, scene, &imported, max_width, data)?;
-        let png = read_png(drawing.gpu, encoder, &target)?;
-        Ok((png, target.width(), target.height()))
+        let result = {
+            let mut drawing = self.drawing();
+            drawing
+                .scene(setup, scene, &imported, max_width, data)
+                .and_then(|(encoder, target)| {
+                    let png = read_png(drawing.gpu, encoder, &target)?;
+                    Ok((png, target.width(), target.height()))
+                })
+        };
+        self.prune_filters_for_setup(setup);
+        result
     }
 
     /// What a viewer would trip over in `setup`'s `scene`, drawn from
@@ -118,7 +130,23 @@ impl<P: Platform> Graphics<P> {
         draw: bool,
     ) -> Result<Vec<look::Finding>> {
         let imported = self.import(frames)?;
-        look::look(&mut self.drawing(), setup, scene, &imported, data, draw)
+        let result = look::look(&mut self.drawing(), setup, scene, &imported, data, draw);
+        self.prune_filters_for_setup(setup);
+        result
+    }
+
+    fn prune_filters_for_setup(&mut self, setup: &Setup) {
+        self.filters.reset_snapshot_state();
+        let all = || {
+            setup
+                .sources
+                .iter()
+                .flat_map(|source| source.filters.iter())
+                .chain(setup.scenes.iter().flat_map(|scene| scene.filters.iter()))
+        };
+        self.filters.retain_assets(all());
+        self.filters
+            .retain_shader_state(|_| false, |file| has_enabled_shader(all(), file));
     }
 
     fn import(&mut self, frames: &[(String, P::Frame)]) -> Result<Vec<(String, GpuFrame)>> {
@@ -194,9 +222,9 @@ impl Drawing<'_> {
         // start of its clock).
         let start = crate::Time::from_nanos(0);
         let mut list = DrawList::new(self.gpu, self.renderer, compiled.clone(), start);
-        list.animate(index, start, start, start);
         // Through their filters, what masks others (#115) before what it
         // masks; scenes that mask are drawn from the pictures before them.
+        self.filters.reset_shader_frames();
         self.filters.use_masks(false);
         self.filters.use_masks(true);
         self.filters.adopt_scenes(&compiled.scenes, None);
@@ -210,6 +238,7 @@ impl Drawing<'_> {
             })
             .collect();
         let now = self.now;
+        let mut drawn_mask_scenes: Vec<usize> = Vec::new();
         for id in mask_order(setup, &ids) {
             let Some((_, frame)) = imported.iter().find(|(source, _)| *source == id) else {
                 continue;
@@ -221,6 +250,10 @@ impl Drawing<'_> {
                 let Some(at) = compiled.scene_index(Some(scene)) else {
                     continue;
                 };
+                if drawn_mask_scenes.contains(&at) {
+                    continue;
+                }
+                drawn_mask_scenes.push(at);
                 list.animate(at, start, start, start);
                 let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
                 list.upload(&mut encoder);
@@ -277,8 +310,14 @@ impl Drawing<'_> {
             self.filters,
             now,
         );
+        self.filters.use_masks(false);
+        self.filters.reset_shader_frames();
         Ok((encoder, target))
     }
+}
+
+fn has_enabled_shader<'a>(mut filters: impl Iterator<Item = &'a Filter>, file: &str) -> bool {
+    filters.any(|f| f.enabled && matches!(&f.kind, FilterKind::Shader(s) if s.file == file))
 }
 
 /// The size of source `id`'s picture after its filters: its frame's, or what
@@ -609,6 +648,7 @@ pub fn compose_contact_sheet(tiles: &[(String, bool, Vec<u8>)]) -> Result<(Vec<u
         let mut encoder = png::Encoder::new(&mut out, sheet_w, sheet_h);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder.write_header().context("contact sheet PNG header")?;
         writer
             .write_image_data(sheet.as_raw())
