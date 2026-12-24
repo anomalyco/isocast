@@ -6,11 +6,12 @@
 //! On by default: `ISOCAST_CRASH_SAFE=0` temporarily selects the legacy
 //! writer for every file of a recording. `ISOCAST_CRASH_SAFE_INTERVAL_MS` (default 500) is
 //! the fragment length in media time, the crash-loss bound while recording;
-//! `ISOCAST_CRASH_SAFE_FSYNC_SECONDS` (default 0: only on commit and Stop)
-//! also flushes the file through to the drive at that cadence, checked
-//! whenever a fragment is written (so it is a cadence between fragments,
-//! not a wall-clock heartbeat). Every flush is `F_FULLFSYNC` (Rust's
-//! `sync_data` on Apple platforms).
+//! `ISOCAST_CRASH_SAFE_FSYNC_SECONDS` (default 0: full flush only on commit
+//! and Stop) also runs `F_FULLFSYNC` (`sync_data`) at that cadence, checked
+//! whenever a fragment is written. Between full flushes, a periodic
+//! `F_BARRIERFSYNC` ordering barrier (every 3 s, falling back to `sync_data`
+//! only when unsupported) orders fragments without flushing the whole drive
+//! cache.
 //!
 //! Timing: a picture lasts until the next one. The newest encoded picture
 //! is held back until its successor arrives (or a commit/finish releases it
@@ -43,6 +44,7 @@ use crate::stream::AacEncoder;
 use crate::writer::{
     EncoderPressure, PENDING_ISO, PENDING_VIDEO, PRIORITY_OUTPUTS, PRIORITY_PRESSURE,
     cancel_encoder_start, claim_encoder_start, encoder_start_rank, request_encoder_start,
+    update_encoder_pressure,
 };
 
 /// Frames submitted to the encoder at once.
@@ -54,9 +56,19 @@ const FINISH_WAIT: Duration = Duration::from_secs(10);
 const FRAGMENT_BYTES: usize = 24 << 20;
 /// Samples in one AAC packet.
 const AAC_FRAME: u64 = 1024;
+/// Keep the reusable fragment buffer up to this capacity across flushes so
+/// steady 24 MiB ProRes fragments do not reallocate, while shrinking spikes.
+const FRAGMENT_RETAIN_BYTES: usize = FRAGMENT_BYTES + (8 << 20);
+/// Keep each audio track's reusable pending byte buffer up to this capacity.
+const AUDIO_RETAIN_BYTES: usize = 256 << 10;
 /// How long a commit waits for the encoder to take the pictures still
 /// queued for it before it gives up on them (they stay queued).
 const COMMIT_DRAIN: Duration = Duration::from_secs(2);
+/// Bound `complete_frames` during a commit (pause/split): generous enough for
+/// a busy software/VM encoder, bounded against a hung `VTEncoderXPCService`.
+const COMMIT_COMPLETE_WAIT: Duration = Duration::from_secs(5);
+/// Cadence for periodic `F_BARRIERFSYNC` ordering barriers between fragments.
+const BARRIER_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Whether recordings use this writer (`ISOCAST_CRASH_SAFE`).
 pub fn enabled() -> bool {
@@ -99,23 +111,65 @@ struct AudioTrack {
     fed: u64,
     /// Packets written to the file so far.
     written_packets: u64,
-    /// Packets encoded but not yet in a fragment.
-    pending: Vec<Vec<u8>>,
+    /// Encoded packet descriptions `(size, time, duration, sync)` waiting for
+    /// the next fragment, reused across flushes.
+    pending_samples: Vec<(u32, u64, u32, bool)>,
+    /// Encoded packet bytes matching `pending_samples`, reused across flushes.
+    pending_data: Vec<u8>,
 }
 
-/// Samples waiting for the next fragment.
+impl AudioTrack {
+    fn push_packet(&mut self, packet: &[u8]) {
+        let index = self.written_packets + self.pending_samples.len() as u64;
+        self.pending_samples.push((
+            packet.len() as u32,
+            index * AAC_FRAME,
+            AAC_FRAME as u32,
+            true,
+        ));
+        self.pending_data.extend_from_slice(packet);
+    }
+
+    fn clear_pending(&mut self) {
+        self.written_packets += self.pending_samples.len() as u64;
+        self.pending_samples.clear();
+        self.pending_data.clear();
+        if self.pending_data.capacity() > AUDIO_RETAIN_BYTES {
+            self.pending_data.shrink_to(AUDIO_RETAIN_BYTES);
+        }
+    }
+}
+
+/// Samples waiting for the next fragment. `video_data[..video_len]` holds the
+/// bytes for `video`; any trailing bytes `video_data[video_len..]` belong to
+/// `CrashSafeWriter::held` so each `CMBlockBuffer` is copied once and
+/// released immediately.
 #[derive(Default)]
 struct Fragment {
-    /// (size, time, duration, sync) and the bytes, in order.
+    /// (size, time, duration, sync), in order.
     video: Vec<(u32, u64, u32, bool)>,
     video_data: Vec<u8>,
+    video_len: usize,
     bytes: usize,
 }
 
+impl Fragment {
+    fn clear_written(&mut self) {
+        self.video.clear();
+        self.video_data.drain(..self.video_len);
+        self.video_len = 0;
+        if self.video_data.capacity() > FRAGMENT_RETAIN_BYTES {
+            self.video_data
+                .shrink_to(FRAGMENT_BYTES.max(self.video_data.len()));
+        }
+        self.bytes = 0;
+    }
+}
+
 /// The newest encoded picture, whose duration is known only once the next
-/// one arrives.
+/// one arrives. Its bytes sit at `fragment.video_data[fragment.video_len..]`.
 struct Held {
-    data: Vec<u8>,
+    size: u32,
     time: u64,
     sync: bool,
 }
@@ -148,8 +202,11 @@ pub struct CrashSafeWriter {
     /// Decode time of the newest encoded video sample.
     newest_video: Option<u64>,
     last_sync: Instant,
+    last_barrier: Instant,
     fragments: u64,
     failed: Option<String>,
+    /// Set when an orphan header-only file was already unlinked on finish.
+    removed_empty: bool,
     /// Encoder-side drops (null or FrameDropped callbacks) already reported
     /// through `lost_frames`.
     reported_drops: u64,
@@ -210,7 +267,8 @@ impl CrashSafeWriter {
                 channels: channels as usize,
                 fed: 0,
                 written_packets: 0,
-                pending: Vec::new(),
+                pending_samples: Vec::new(),
+                pending_data: Vec::new(),
             });
         }
         let file = mp4::Writer::create(&spec.path, spec.container, spec.created)?;
@@ -235,8 +293,10 @@ impl CrashSafeWriter {
             committed_video: None,
             newest_video: None,
             last_sync: Instant::now(),
+            last_barrier: Instant::now(),
             fragments: 0,
             failed: None,
+            removed_empty: false,
             reported_drops: 0,
             encoding: false,
             start_ticket: None,
@@ -250,20 +310,37 @@ impl CrashSafeWriter {
         at.ticks_since(start, timescale)
     }
 
+    fn is_h26x(&self) -> bool {
+        matches!(self.spec.video.encoder.codec, Codec::H264 | Codec::Hevc)
+    }
+
+    /// Hardware ProRes runs on its own dedicated media engine and must not
+    /// publish or yield to H.264/HEVC `EncoderPressure`. Software ProRes (and
+    /// a session whose backend is not yet known) stays protected.
+    fn shares_pressure(&self) -> bool {
+        self.is_h26x() || self.video.hardware_accelerated() != Some(true)
+    }
+
     fn append_frame(&mut self, frame: &PixelBuffer, pts: Time) -> Result<bool> {
+        let h26x = self.is_h26x();
         if self.last_video.is_some()
             && self.priority.as_mut().is_some_and(|p| {
-                if matches!(self.spec.video.encoder.codec, Codec::H264 | Codec::Hevc) {
+                if h26x {
                     !p.admit()
                 } else {
                     !p.admit_governor()
                 }
             })
         {
-            self.drain_ready(false)?;
+            self.drain_ready(false, false)?;
+            if self.pending_video.len() <= 2 && self.video.in_flight() <= 2 {
+                self.clear_pressure();
+            }
             return Ok(false);
         }
-        let limit = if self.encoding
+        let shares = self.shares_pressure();
+        let limit = if shares
+            && self.encoding
             && !self.backlog
             && self.priority.is_none()
             && PRIORITY_OUTPUTS.load(Ordering::Relaxed) > 0
@@ -274,27 +351,28 @@ impl CrashSafeWriter {
         };
         // The engine admits ISO frames by the ISO share before drawing
         // them (#29). Pressure that rose since then still pauses them.
-        if self.priority.is_none()
+        if shares
+            && self.priority.is_none()
             && self.last_video.is_some()
             && PRIORITY_PRESSURE.load(Ordering::Relaxed) > 0
         {
-            self.drain_ready(false)?;
+            self.drain_ready(false, false)?;
             return Ok(false);
         }
         if self.pending_video.len() >= limit {
-            self.drain_ready(false)?;
+            self.drain_ready(false, false)?;
             if self.pending_video.len() >= limit {
                 return Ok(false);
             }
         }
         let time = self.ticks(pts, self.timescale as u32);
         let Some(frame) = frame.retain(isocast_engine::FrameUse::Recording) else {
-            self.drain_ready(false)?;
+            self.drain_ready(false, false)?;
             return Ok(false);
         };
         self.pending_video.push_back((frame.clone(), time));
         self.last_video = Some((frame, time));
-        self.drain_ready(false)?;
+        self.drain_ready(false, true)?;
         Ok(true)
     }
 
@@ -304,14 +382,14 @@ impl CrashSafeWriter {
         audio.fed += (samples.len() / audio.channels) as u64;
         for packet in packets {
             self.fragment.bytes += packet.len();
-            audio.pending.push(packet);
+            audio.push_packet(&packet);
         }
-        self.drain_ready(false)?;
+        self.drain_ready(false, false)?;
         Ok(true)
     }
 
     fn may_start(&mut self) -> bool {
-        if !matches!(self.spec.video.encoder.codec, Codec::H264 | Codec::Hevc) {
+        if !self.is_h26x() {
             return true;
         }
         let ticket = *self.start_ticket.get_or_insert_with(|| {
@@ -327,10 +405,14 @@ impl CrashSafeWriter {
     /// Feed the encoder what it can take, collect what it has produced, and
     /// write a fragment when one is due. A commit/finalization must drain
     /// accepted pictures even while another protected output is stalled.
-    fn drain_ready(&mut self, force_video: bool) -> Result<()> {
+    /// `video_fed` is true only when `append_frame` just accepted a picture.
+    fn drain_ready(&mut self, force_video: bool, video_fed: bool) -> Result<()> {
         if let Some(failed) = &self.failed {
             bail!("the file writer failed: {failed}");
         }
+        let h26x = self.is_h26x();
+        let shares = self.shares_pressure();
+        let mut submitted_any = false;
         while !self.pending_video.is_empty()
             && self.video.in_flight() < MAX_IN_FLIGHT
             // Admission also applies to pictures queued for startup. Feeding
@@ -338,14 +420,14 @@ impl CrashSafeWriter {
             // Keep the accepted pictures; audio and encoded output still drain.
             && (force_video
                 || self.priority.as_ref().map_or_else(
-                    || PRIORITY_PRESSURE.load(Ordering::Relaxed) == 0,
-                    |p| !matches!(self.spec.video.encoder.codec, Codec::H264 | Codec::Hevc) || !p.held(),
+                    || !shares || PRIORITY_PRESSURE.load(Ordering::Relaxed) == 0,
+                    |p| !h26x || !p.held(),
                 ))
             && (self.encoding || self.may_start())
         {
             // The first picture initializes the native session even with
             // spare capacity; as with the stream encoder, don't time it.
-            let submitted = (self.encoding && self.priority.is_some()).then(Instant::now);
+            let submitted = (shares && self.encoding && self.priority.is_some()).then(Instant::now);
             if !self.encoding {
                 self.encoding = true;
                 self.backlog = true;
@@ -354,7 +436,12 @@ impl CrashSafeWriter {
             if self.priority.is_none() && self.encoded_frames >= 2 {
                 crate::frames::stall_consumer("iso");
             }
-            self.video.encode(&frame, time)?;
+            if let Err(err) = self.video.encode(&frame, time) {
+                let (encoded, _) = self.video.drain();
+                let _ = self.collect(encoded);
+                return Err(err);
+            }
+            submitted_any = true;
             if let Some(submitted) = submitted {
                 // VideoToolbox can block before MAX_IN_FLIGHT is reached.
                 // Our pending queue stays empty while the upstream mixed A/V
@@ -363,14 +450,30 @@ impl CrashSafeWriter {
                     submitted.elapsed() >= Duration::from_secs(1) / self.spec.video.fps;
             }
         }
-        // Waiting for placement is not encoder pressure (#41).
-        if let Some(priority) = &mut self.priority
+        // Waiting for placement is not encoder pressure (#41). Only refresh
+        // `last_feed` on an actual submission or an accepted non-held frame;
+        // do not clear `submission_stalled` on audio drains (poll_device
+        // clears it once stale and drained).
+        if shares
             && self.encoding
+            && let Some(priority) = &mut self.priority
         {
-            priority.set(self.submission_stalled || self.pending_video.len() > 2);
+            let fed_video = submitted_any || (video_fed && (!h26x || !priority.held()));
+            let stalled = self.submission_stalled || self.pending_video.len() > 2;
+            update_encoder_pressure(priority, fed_video, stalled);
         }
-        let encoded = self.video.drain()?;
-        self.collect(encoded)?;
+        let (encoded, encode_err) = self.video.drain();
+        // If re-probing after frame 1 just revealed hardware ProRes, release
+        // any H.26x pressure published while its backend was still unknown.
+        if shares && !self.shares_pressure() {
+            self.clear_pressure();
+        }
+        let collect_res = self.collect(encoded);
+        if let Some(err) = encode_err {
+            let _ = self.flush(false);
+            return Err(err);
+        }
+        collect_res?;
         // The first keyframe alone does not mean startup has drained: on
         // M4 a session can hold eight following pictures for ~200 ms. Do
         // not turn that startup latency into ISO refusals at the four-frame
@@ -379,19 +482,22 @@ impl CrashSafeWriter {
             self.backlog = false;
         }
         if self.fragment_due() {
-            self.flush()?;
+            self.flush(!force_video)?;
         }
         Ok(())
     }
 
     /// Take the encoder's output: each picture goes into the fragment once
-    /// the next one says how long it lasted; the newest waits in `held`.
+    /// the next one says how long it lasted; the newest waits in `held` with
+    /// its bytes already copied into `fragment.video_data` so the
+    /// `CMBlockBuffer` is released at once.
     fn collect(&mut self, encoded: Vec<encoder::Encoded>) -> Result<()> {
         for sample in encoded {
-            self.encoded_frames += 1;
             if self.format.is_none() {
                 self.format = Some(encoder::sample_format(&sample.format)?);
             }
+            let size = u32::try_from(sample.data.byte_len())
+                .context("encoded video frame exceeds 4 GiB")?;
             let time = sample.time.max(0) as u64;
             if let Some(held) = self.held.take() {
                 let duration = if time > held.time {
@@ -401,8 +507,10 @@ impl CrashSafeWriter {
                 };
                 self.push_video(held, duration);
             }
+            sample.data.append_to(&mut self.fragment.video_data)?;
+            self.encoded_frames += 1;
             self.held = Some(Held {
-                data: sample.data,
+                size,
                 time,
                 sync: sample.sync,
             });
@@ -412,11 +520,12 @@ impl CrashSafeWriter {
     }
 
     fn push_video(&mut self, held: Held, duration: u32) {
-        self.fragment.bytes += held.data.len();
+        let len = held.size as usize;
+        self.fragment.video_len += len;
+        self.fragment.bytes += len;
         self.fragment
             .video
-            .push((held.data.len() as u32, held.time, duration, held.sync));
-        self.fragment.video_data.extend_from_slice(&held.data);
+            .push((held.size, held.time, duration, held.sync));
     }
 
     /// Put the held picture into the fragment with its nominal duration:
@@ -444,20 +553,28 @@ impl CrashSafeWriter {
         let interval = self.config.interval.as_secs_f64();
         if let (Some((_, first, ..)), Some(newest)) =
             (self.fragment.video.first(), self.newest_video)
-            && (newest - first) as f64 / f64::from(self.timescale) >= interval
+            && newest.saturating_sub(*first) as f64 / f64::from(self.timescale) >= interval
         {
             return true;
         }
-        self.audio
-            .iter()
-            .any(|a| a.pending.len() as f64 * AAC_FRAME as f64 / f64::from(SAMPLE_RATE) >= interval)
+        self.audio.iter().any(|a| {
+            a.pending_samples.len() as f64 * AAC_FRAME as f64 / f64::from(SAMPLE_RATE) >= interval
+        })
     }
 
     /// Write the samples held so far as one fragment.
-    fn flush(&mut self) -> Result<()> {
+    fn flush(&mut self, periodic_sync: bool) -> Result<()> {
         let Some(format) = &self.format else {
             return Ok(());
         };
+        if self.fragment.video.is_empty() && self.audio.iter().all(|a| a.pending_samples.is_empty())
+        {
+            return Ok(());
+        }
+        debug_assert_eq!(
+            self.fragment.video_data.len(),
+            self.fragment.video_len + self.held.as_ref().map_or(0, |h| h.size as usize)
+        );
         let file = self.file.as_mut().context("the file is finished")?;
         if !file.has_tracks() {
             let name = match self.spec.video.encoder.codec {
@@ -507,29 +624,16 @@ impl CrashSafeWriter {
         } else {
             mp4::video_shift(self.timescale as u32)
         };
-        let mut audio_samples: Vec<Vec<(u32, u64, u32, bool)>> = Vec::new();
-        let mut audio_data: Vec<Vec<u8>> = Vec::new();
-        for audio in &self.audio {
-            let mut samples = Vec::with_capacity(audio.pending.len());
-            let mut data = Vec::new();
-            for (i, packet) in audio.pending.iter().enumerate() {
-                samples.push((
-                    packet.len() as u32,
-                    (audio.written_packets + i as u64) * AAC_FRAME,
-                    AAC_FRAME as u32,
-                    true,
-                ));
-                data.extend_from_slice(packet);
-            }
-            audio_samples.push(samples);
-            audio_data.push(data);
-        }
-        let mut tracks = vec![FragmentTrack {
+        let mut tracks = Vec::with_capacity(1 + self.audio.len());
+        tracks.push(FragmentTrack {
             samples: &self.fragment.video,
-            data: &self.fragment.video_data,
-        }];
-        for (samples, data) in audio_samples.iter().zip(&audio_data) {
-            tracks.push(FragmentTrack { samples, data });
+            data: &self.fragment.video_data[..self.fragment.video_len],
+        });
+        for audio in &self.audio {
+            tracks.push(FragmentTrack {
+                samples: &audio.pending_samples,
+                data: &audio.pending_data,
+            });
         }
         let written = file.write_fragment(&tracks, shift);
         if let Err(err) = written {
@@ -538,19 +642,31 @@ impl CrashSafeWriter {
                 .with_context(|| format!("could not write a fragment of {}", self.path.display()));
         }
         if let Some((_, time, duration, _)) = self.fragment.video.last() {
-            self.committed_video = Some(time + u64::from(*duration));
+            self.committed_video = Some(time.saturating_add(u64::from(*duration)));
         }
         for audio in &mut self.audio {
-            audio.written_packets += audio.pending.len() as u64;
-            audio.pending.clear();
+            audio.clear_pending();
         }
-        self.fragment = Fragment::default();
+        self.fragment.clear_written();
         self.fragments += 1;
-        if let Some(every) = self.config.fsync_every
-            && self.last_sync.elapsed() >= every
-        {
-            file.sync()?;
-            self.last_sync = Instant::now();
+        if periodic_sync {
+            if let Some(every) = self.config.fsync_every
+                && self.last_sync.elapsed() >= every
+            {
+                if let Err(err) = file.sync() {
+                    self.failed = Some(format!("{err:#}"));
+                    return Err(err);
+                }
+                let now = Instant::now();
+                self.last_sync = now;
+                self.last_barrier = now;
+            } else if self.last_barrier.elapsed() >= BARRIER_INTERVAL {
+                if let Err(err) = file.barrier_sync() {
+                    self.failed = Some(format!("{err:#}"));
+                    return Err(err);
+                }
+                self.last_barrier = Instant::now();
+            }
         }
         Ok(())
     }
@@ -574,8 +690,20 @@ impl CrashSafeWriter {
 
     fn clear_pressure(&mut self) {
         self.submission_stalled = false;
-        if let Some(priority) = &mut self.priority {
+        let shares = self.shares_pressure();
+        if let Some(priority) = &mut self.priority
+            && (shares || priority.is_stalled())
+        {
             priority.clear();
+        }
+    }
+
+    fn wait_for_encoder(&self, remaining: Duration) {
+        if self.encoding {
+            self.video.wait_for_slot(MAX_IN_FLIGHT, remaining);
+        } else {
+            // Waiting for the process-wide encoder start gate, not a VT callback.
+            thread::sleep(remaining.min(Duration::from_millis(2)));
         }
     }
 
@@ -587,37 +715,72 @@ impl CrashSafeWriter {
     fn commit_now(&mut self) -> Result<Option<Duration>> {
         let deadline = Instant::now() + COMMIT_DRAIN;
         while !self.pending_video.is_empty() {
-            self.drain_ready(true)?;
-            if self.pending_video.is_empty() || Instant::now() >= deadline {
+            self.drain_ready(true, false)?;
+            if self.pending_video.is_empty() {
                 break;
             }
-            thread::sleep(Duration::from_millis(1));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            self.wait_for_encoder(remaining);
         }
-        let encoded = self.video.complete()?;
-        // Every submitted picture has drained out of VideoToolbox; clear
-        // submission_stalled so a pause or split handoff does not pin pressure.
+        let (encoded, complete_err) = self.video.complete(COMMIT_COMPLETE_WAIT);
+        // Every submitted picture has drained out of VideoToolbox (or the
+        // session was invalidated on failure); clear submission_stalled so a
+        // pause or split handoff does not pin pressure.
         self.clear_pressure();
-        self.collect(encoded)?;
+        let collect_res = self.collect(encoded);
+        if let Some(err) = complete_err {
+            if self.failed.is_none() {
+                self.release_held();
+                let _ = self.flush(false);
+            }
+            return Err(err);
+        }
+        collect_res?;
         self.release_held();
-        self.flush()?;
+        self.flush(false)?;
         if let Some(file) = &self.file {
-            file.sync()?;
-            self.last_sync = Instant::now();
+            if let Err(err) = file.sync() {
+                self.failed = Some(format!("{err:#}"));
+                return Err(err);
+            }
+            let now = Instant::now();
+            self.last_sync = now;
+            self.last_barrier = now;
         }
         Ok(self.committed_duration())
     }
 
-    /// Give the file up after a write error, finishing it from its
-    /// fragments if the disk still allows that (the next launch retries
-    /// otherwise).
+    /// Give the file up after an error, flushing any already-encoded media
+    /// when the disk has not failed and finishing it from its fragments on
+    /// the open descriptor (so a moved file is still repaired; the next
+    /// launch retries if the disk refuses).
     fn fail(mut self, error: anyhow::Error) -> anyhow::Error {
-        if let Some(file) = self.file.take() {
-            file.abandon();
-        }
-        let (Some(folder), Some(name)) = (self.path.parent(), self.path.file_name()) else {
+        self.clear_pressure();
+        if self.removed_empty {
             return error;
+        }
+        if self.failed.is_none() && self.file.is_some() {
+            let (encoded, _) = self.video.drain();
+            let _ = self.collect(encoded);
+            self.release_held();
+            let _ = self.flush(false);
+        }
+        let repaired = if let Some(mut file) = self.file.take() {
+            if !file.has_tracks() {
+                file.remove_if_same(&self.path);
+                return error;
+            }
+            file.recover_in_place().map(|opt| opt.map(into_recovered))
+        } else {
+            let (Some(folder), Some(name)) = (self.path.parent(), self.path.file_name()) else {
+                return error;
+            };
+            recover_file(folder, name)
         };
-        match recover_file(folder, name) {
+        match repaired {
             Ok(Some(recovered)) => error.context(RepairedFile {
                 fragments: recovered.fragments,
                 frames: recovered.frames,
@@ -657,20 +820,30 @@ impl CrashSafeWriter {
         }
         let deadline = Instant::now() + FINISH_WAIT;
         while !self.pending_video.is_empty() {
-            self.drain_ready(true)?;
+            self.drain_ready(true, false)?;
             if self.pending_video.is_empty() {
                 break;
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.video.abort();
                 bail!(
                     "the file encoder did not drain within 10 seconds: {}",
                     self.path.display()
                 );
             }
-            thread::sleep(Duration::from_millis(1));
+            self.wait_for_encoder(remaining);
         }
-        let encoded = self.video.complete()?;
-        self.collect(encoded)?;
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_secs(1));
+        let (encoded, complete_err) = self.video.complete(remaining);
+        self.clear_pressure();
+        let collect_res = self.collect(encoded);
+        if let Some(err) = complete_err {
+            return Err(err);
+        }
+        collect_res?;
         self.release_held();
         // Pictures the encoder dropped while completing count too.
         let lost_frames = self.lost_frames();
@@ -688,23 +861,37 @@ impl CrashSafeWriter {
             audio.fed += (zeros / audio.channels) as u64;
             for packet in encoded {
                 self.fragment.bytes += packet.len();
-                audio.pending.push(packet);
+                audio.push_packet(&packet);
             }
-            if audio.written_packets + (audio.pending.len() as u64) < packets {
+            if audio.written_packets + (audio.pending_samples.len() as u64) < packets {
                 lost_audio_tracks += 1;
             }
         }
-        self.flush()?;
-        let file = self.file.take().context("the file is finished")?;
-        if !file.has_tracks() {
+        self.flush(false)?;
+        let has_tracks = self
+            .file
+            .as_ref()
+            .context("the file is finished")?
+            .has_tracks();
+        if !has_tracks {
+            if let Some(file) = self.file.take() {
+                file.remove_if_same(&self.path);
+                self.removed_empty = true;
+            }
             bail!(
                 "{}: the encoder produced no picture, so nothing was written",
                 self.path.display()
             );
         }
-        let duration = end_ticks * u64::from(MOVIE_TIMESCALE) / self.timescale as u64;
-        file.finish(duration)
-            .with_context(|| format!("could not finish {}", self.path.display()))?;
+        let duration = (u128::from(end_ticks) * u128::from(MOVIE_TIMESCALE)
+            / u128::from(self.timescale as u32))
+        .min(u128::from(u64::MAX)) as u64;
+        let file = self.file.as_mut().context("the file is finished")?;
+        if let Err(err) = file.finish(duration) {
+            self.failed = Some(format!("{err:#}"));
+            return Err(err).with_context(|| format!("could not finish {}", self.path.display()));
+        }
+        self.file.take();
         Ok(Finished {
             repeated,
             lost_frames,
@@ -733,29 +920,52 @@ impl FileWriter for CrashSafeWriter {
     }
 
     fn start(&mut self, at: Time) -> Result<()> {
+        let now = Instant::now();
         self.start = Some(at);
-        self.last_sync = Instant::now();
+        self.last_sync = now;
+        self.last_barrier = now;
         Ok(())
     }
 
     fn poll_device(&mut self) -> Result<()> {
+        if !self.shares_pressure() {
+            if self
+                .priority
+                .as_ref()
+                .is_some_and(EncoderPressure::is_stalled)
+            {
+                self.clear_pressure();
+            }
+            return Ok(());
+        }
         let fps = self.spec.video.fps;
-        if !self.priority.as_ref().is_some_and(|p| p.stale(fps)) {
+        let h26x = self.is_h26x();
+        let Some((stale, held)) = self
+            .priority
+            .as_ref()
+            .map(|p| (p.stale(fps), h26x && p.held()))
+        else {
+            return Ok(());
+        };
+        if !stale {
             return Ok(());
         }
         if self.failed.is_none()
             && self.start.is_some()
             && !self.pending_video.is_empty()
-            && let Err(err) = autoreleasepool(|_| self.drain_ready(false))
+            && !held
+            && let Err(err) = autoreleasepool(|_| self.drain_ready(false, false))
         {
             self.clear_pressure();
             return Err(err);
         }
-        if self.pending_video.len() <= 2 && self.video.in_flight() <= 2 {
+        if self.pending_video.len() <= 2
+            && self.video.in_flight() <= 2
+            && let Some(priority) = &mut self.priority
+            && priority.stale(fps)
+        {
             self.submission_stalled = false;
-            if let Some(priority) = &mut self.priority {
-                priority.release_if_stale(fps, true);
-            }
+            priority.release_if_stale(fps, true);
         }
         Ok(())
     }
@@ -765,7 +975,7 @@ impl FileWriter for CrashSafeWriter {
     }
 
     fn skip_video(&mut self, _pts: Time) -> Result<()> {
-        autoreleasepool(|_| self.drain_ready(false)).inspect_err(|_| self.clear_pressure())
+        autoreleasepool(|_| self.drain_ready(false, false)).inspect_err(|_| self.clear_pressure())
     }
 
     fn queue_depth(&self) -> usize {
@@ -801,8 +1011,10 @@ impl FileWriter for CrashSafeWriter {
 
     fn cancel(mut self) {
         self.clear_pressure();
-        self.file.take();
-        let _ = std::fs::remove_file(&self.path);
+        self.video.abort();
+        if let Some(file) = self.file.take() {
+            file.remove_if_same(&self.path);
+        }
     }
 
     fn crash_safe(&self) -> bool {
@@ -833,13 +1045,19 @@ pub fn recover_file(
     folder: &std::path::Path,
     name: &std::ffi::OsStr,
 ) -> Result<Option<isocast_engine::RecoveredFile>> {
-    let mut file = mp4::open_for_repair(folder, name)?;
-    Ok(
-        mp4::recover(&mut file)?.map(|r| isocast_engine::RecoveredFile {
-            fragments: r.fragments,
-            frames: r.pictures(),
-            seconds: r.shortest(),
-            summary: r.summary(),
-        }),
-    )
+    isocast_diagnostics::contain("crash-safe file recovery", || {
+        let mut file = mp4::open_for_repair(folder, name)?;
+        Ok(mp4::recover(&mut file)?.map(into_recovered))
+    })
+    .map_err(anyhow::Error::msg)
+    .and_then(|result| result)
+}
+
+fn into_recovered(r: mp4::Recovered) -> isocast_engine::RecoveredFile {
+    isocast_engine::RecoveredFile {
+        fragments: r.fragments,
+        frames: r.pictures(),
+        seconds: r.shortest(),
+        summary: r.summary(),
+    }
 }
