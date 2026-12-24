@@ -1,0 +1,257 @@
+/// FCPXML 1.x bounded structural validator (resources, spine, connected lanes,
+/// overlaps, duplicate audio refs, and markers).
+namespace isocast_take_qa
+
+priv struct FcpAsset {
+    pub id: str
+    pub path: str
+    pub duration: Option<f64>
+    pub has_audio: bool
+    pub fps: f64
+}
+
+priv fn push_bucket(
+    mut idx: std.SecureMap<str, u64>, mut buckets: Vec<Vec<NleSpan>>,
+    key: str, move sp: NleSpan,
+) {
+    if idx.get_cloned_str(key) is .Some(k) {
+        buckets[k].push(move sp)
+    } else {
+        let k = buckets.len()
+        idx.insert(key.clone(), k)
+        let v: Vec<NleSpan> = [move sp]
+        buckets.push(move v)
+    }
+}
+
+priv fn check_fcpxml(
+    doc: XmlDoc, sip: std.crypto.SipKey,
+    mut rep: NleReport, mut clips: Vec<NleClipRef>, mut log: IssueLog,
+) {
+    let root = doc.root
+    if doc.elems[root].name != "fcpxml" {
+        push_err(mut log, "bad_root", "fcpxml", "expected <fcpxml> root, got <${doc.elems[root].name}>")
+        return
+    }
+    if xml_attr(doc, root, "version").is_none() {
+        push_warn(mut log, "missing_version", "fcpxml", "missing version attribute")
+    }
+    let fmt_fps = std.SecureMap.with_key<str, f64>(sip)
+    let asset_idx = std.SecureMap.with_key<str, u64>(sip)
+    let assets: Vec<FcpAsset> = []
+    if xml_child(doc, root, "resources") is .Some(ri) {
+        let c = doc.elems[ri].first_child
+        while c != XML_NONE {
+            let nm = doc.elems[c].name
+            if nm == "format" {
+                let id = xml_attr(doc, c, "id") ?? ""
+                if id.is_empty() {
+                    push_err(mut log, "missing_id", "resources.format", "format missing id")
+                } else if fmt_fps.contains_str(id) {
+                    push_err(mut log, "duplicate_id", "resources.format", "duplicate format id '$id'")
+                } else {
+                    let fps = 0.0
+                    if xml_attr(doc, c, "frameDuration") is .Some(fd) {
+                        if parse_fcp_time(fd, false) is .Some(s) {
+                            if s > 0.0 { fps = 1.0 / s }
+                            else { push_err(mut log, "bad_duration", "resources.format[$id]", "frameDuration must be > 0") }
+                        } else { push_err(mut log, "bad_duration", "resources.format[$id]", "invalid frameDuration '$fd'") }
+                    }
+                    fmt_fps.insert(move id, fps)
+                }
+            } else if nm == "asset" {
+                let id = xml_attr(doc, c, "id") ?? ""
+                if id.is_empty() {
+                    push_err(mut log, "missing_id", "resources.asset", "asset missing id")
+                } else if asset_idx.contains_str(id) {
+                    push_err(mut log, "duplicate_id", "resources.asset", "duplicate asset id '$id'")
+                } else {
+                    let dur: Option<f64> = .None
+                    if xml_attr(doc, c, "duration") is .Some(ds) {
+                        dur = parse_fcp_time(ds, false)
+                        if dur.is_none() { push_err(mut log, "bad_duration", "resources.asset[$id]", "invalid duration '$ds'") }
+                    }
+                    if xml_attr(doc, c, "start") is .Some(ss) {
+                        if parse_fcp_time(ss, false).is_none() {
+                            push_err(mut log, "bad_offset", "resources.asset[$id]", "invalid start '$ss'")
+                        }
+                    }
+                    let fps = 0.0
+                    if xml_attr(doc, c, "format") is .Some(fid) {
+                        if fmt_fps.get_cloned_str(fid) is .Some(fv) { fps = fv }
+                        else { push_err(mut log, "unknown_ref", "resources.asset[$id]", "unknown format '$fid'") }
+                    }
+                    let has_aud = (xml_attr(doc, c, "hasAudio") ?? "0") == "1"
+                    let mpath = ""
+                    if xml_child(doc, c, "media-rep") is .Some(mr) {
+                        if xml_attr(doc, mr, "src") is .Some(src) {
+                            match decode_media_url(src, false) {
+                                .Ok(p) => { mpath = p; rep.media_refs += 1u64 },
+                                .Err(e) => push_err(mut log, "bad_media_url", "resources.asset[$id]", e),
+                            }
+                        }
+                    }
+                    let k = assets.len()
+                    asset_idx.insert(id.clone(), k)
+                    assets.push(FcpAsset { id: move id, path: move mpath, duration: dur, has_audio: has_aud, fps })
+                }
+            }
+            c = doc.elems[c].next_sib
+        }
+    } else {
+        push_err(mut log, "missing_resources", "fcpxml", "missing <resources>")
+    }
+    // Locate <sequence> (library/event/project/sequence or project/sequence).
+    let seq_opt = find_descendant(doc, root, "sequence")
+    let .Some(seq) = seq_opt else {
+        push_err(mut log, "missing_sequence", "fcpxml", "missing <sequence>"); return
+    }
+    let seq_fps = 0.0
+    if xml_attr(doc, seq, "format") is .Some(fid) {
+        if fmt_fps.get_cloned_str(fid) is .Some(fv) { seq_fps = fv }
+        else { push_err(mut log, "unknown_ref", "sequence.format", "unknown format '$fid'") }
+    }
+    if xml_attr(doc, seq, "duration") is .Some(ds) {
+        let d = parse_fcp_time(ds, false)
+        if d.is_none() { push_err(mut log, "bad_duration", "sequence.duration", "invalid duration '$ds'") }
+        rep.duration_seconds = d
+    }
+    if xml_attr(doc, seq, "tcStart") is .Some(ts) {
+        if parse_fcp_time(ts, false).is_none() {
+            push_err(mut log, "bad_offset", "sequence.tcStart", "invalid tcStart '$ts'")
+        }
+    }
+    let .Some(spine) = xml_child(doc, seq, "spine") else {
+        push_err(mut log, "missing_spine", "sequence", "missing <spine>"); return
+    }
+    let spine_spans: Vec<NleSpan> = []
+    let lane_idx = std.SecureMap.with_key<str, u64>(sip)
+    let lane_spans: Vec<Vec<NleSpan>> = []
+    let aud_idx = std.SecureMap.with_key<str, u64>(sip)
+    let aud_spans: Vec<Vec<NleSpan>> = []
+    let vid_lanes = std.SecureMap.with_key<str, u8>(sip)
+    let aud_lanes = std.SecureMap.with_key<str, u8>(sip)
+    let cur = doc.elems[spine].first_child; let si = 0u64
+    while cur != XML_NONE {
+        let nm = doc.elems[cur].name
+        let f = "spine[$si].$nm"
+        let off = parse_fcp_time(xml_attr(doc, cur, "offset") ?? "0s", false)
+        let st = parse_fcp_time(xml_attr(doc, cur, "start") ?? "0s", false)
+        let dur = parse_fcp_time(xml_attr(doc, cur, "duration") ?? "", false)
+        if off.is_none() { push_err(mut log, "bad_offset", "$f.offset", "invalid/negative offset") }
+        if st.is_none() { push_err(mut log, "bad_offset", "$f.start", "invalid/negative start") }
+        if dur.is_none() { push_err(mut log, "bad_duration", "$f.duration", "invalid/negative duration") }
+        let po = off ?? 0.0; let ps = st ?? 0.0; let pd = dur ?? 0.0
+        spine_spans.push(NleSpan { start: po, end: po + pd, label: xml_attr(doc, cur, "name") ?? nm.clone() })
+        if nm == "asset-clip" || nm == "video" || nm == "audio" {
+            fcp_record_clip(doc, cur, nm, f, po, ps, pd, seq_fps, asset_idx, assets.view_of(),
+                mut aud_idx, mut aud_spans, mut vid_lanes, mut aud_lanes, "0", mut rep, mut clips, mut log)
+        }
+        let ch = doc.elems[cur].first_child; let ci = 0u64
+        while ch != XML_NONE {
+            let cn = doc.elems[ch].name
+            let cf = "$f.$cn[$ci]"
+            if cn == "marker" || cn == "chapter-marker" {
+                rep.marker_count += 1u64
+                if parse_fcp_time(xml_attr(doc, ch, "start") ?? "", false).is_none() {
+                    push_err(mut log, "bad_offset", "$cf.start", "invalid marker start")
+                }
+                if xml_attr(doc, ch, "duration") is .Some(md) {
+                    if parse_fcp_time(md, false).is_none() {
+                        push_err(mut log, "bad_duration", "$cf.duration", "invalid marker duration")
+                    }
+                }
+            } else if cn == "asset-clip" || cn == "video" || cn == "audio" || cn == "clip" || cn == "gap" {
+                let lane = xml_attr(doc, ch, "lane") ?? "0"
+                let co = parse_fcp_time(xml_attr(doc, ch, "offset") ?? "0s", false)
+                let cs = parse_fcp_time(xml_attr(doc, ch, "start") ?? "0s", false)
+                let cd = parse_fcp_time(xml_attr(doc, ch, "duration") ?? "", false)
+                if co.is_none() { push_err(mut log, "bad_offset", "$cf.offset", "invalid/negative offset") }
+                if cs.is_none() { push_err(mut log, "bad_offset", "$cf.start", "invalid/negative start") }
+                if cd.is_none() { push_err(mut log, "bad_duration", "$cf.duration", "invalid/negative duration") }
+                let t0 = po + ((co ?? 0.0) - ps)
+                let d0 = cd ?? 0.0
+                if t0 < -1.0e-6 { push_err(mut log, "bad_offset", "$cf.offset", "clip resolves before 0s") }
+                let lbl = xml_attr(doc, ch, "name") ?? cn.clone()
+                push_bucket(mut lane_idx, mut lane_spans, lane, NleSpan { start: t0, end: t0 + d0, label: lbl })
+                if cn != "gap" && cn != "clip" {
+                    fcp_record_clip(doc, ch, cn, cf, t0, cs ?? 0.0, d0, seq_fps, asset_idx, assets.view_of(),
+                        mut aud_idx, mut aud_spans, mut vid_lanes, mut aud_lanes, lane, mut rep, mut clips, mut log)
+                }
+            }
+            ch = doc.elems[ch].next_sib; ci += 1u64
+        }
+        cur = doc.elems[cur].next_sib; si += 1u64
+    }
+    rep.video_tracks = vid_lanes.len()
+    rep.audio_tracks = aud_lanes.len()
+    rep.overlap_count += check_spans_no_overlap(mut spine_spans, "clip_overlap", "spine", "overlapping spine items", mut log)
+    let lkeys = lane_idx.keys()
+    for lk in lkeys {
+        if lane_idx.get_cloned_str(lk) is .Some(k) {
+            let v = std.mem.replace(mut lane_spans[k], [])
+            rep.overlap_count += check_spans_no_overlap(mut v, "clip_overlap", "lane[$lk]", "overlapping clips on lane $lk", mut log)
+        }
+    }
+    let akeys = aud_idx.keys()
+    for ak in akeys {
+        if aud_idx.get_cloned_str(ak) is .Some(k) {
+            let v = std.mem.replace(mut aud_spans[k], [])
+            rep.duplicate_audio_refs += check_spans_no_overlap(mut v, "duplicate_audio_ref", "audio[$ak]", "duplicate audio ref '$ak'", mut log)
+        }
+    }
+}
+
+priv fn find_descendant(doc: XmlDoc, start: u64, want: str) -> Option<u64> {
+    let stack: Vec<u64> = [start]
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? XML_NONE
+        if cur != start && doc.elems[cur].name == want { return .Some(cur) }
+        let ch = doc.elems[cur].first_child
+        while ch != XML_NONE { stack.push(ch); ch = doc.elems[ch].next_sib }
+    }
+    .None
+}
+
+priv fn fcp_record_clip(
+    doc: XmlDoc, ei: u64, tag: str, f: str, t0: f64, src_in: f64, dur: f64,
+    seq_fps: f64, asset_idx: std.SecureMap<str, u64>, assets: [FcpAsset],
+    mut aud_idx: std.SecureMap<str, u64>, mut aud_spans: Vec<Vec<NleSpan>>,
+    mut vid_lanes: std.SecureMap<str, u8>, mut aud_lanes: std.SecureMap<str, u8>,
+    lane: str, mut rep: NleReport, mut clips: Vec<NleClipRef>, mut log: IssueLog,
+) {
+    rep.clip_count += 1u64
+    let se = xml_attr(doc, ei, "srcEnable") ?? (if tag == "audio" { "audio" } else if tag == "video" { "video" } else { "all" })
+    let explicit_aud = se == "audio" || tag == "audio"
+    let uses_vid = se == "video" || se == "all"
+    if uses_vid { vid_lanes.insert(lane.clone(), 1u8) }
+    let r = xml_attr(doc, ei, "ref") ?? ""
+    let .Some(ai) = asset_idx.get_cloned_str(r) else {
+        if explicit_aud { aud_lanes.insert(lane.clone(), 1u8) }
+        push_err(mut log, "unknown_ref", "$f.ref", "unknown asset ref '$r'"); return
+    }
+    let a = assets[ai]
+    if explicit_aud && !a.has_audio {
+        push_err(mut log, "audio_ref_no_audio", "$f.ref", "audio clip references asset '$r' without hasAudio=1")
+    }
+    let uses_aud = explicit_aud || (se == "all" && a.has_audio)
+    if uses_aud { aud_lanes.insert(lane.clone(), 1u8) }
+    if uses_aud {
+        push_bucket(mut aud_idx, mut aud_spans, r,
+            NleSpan { start: t0, end: t0 + dur, label: xml_attr(doc, ei, "name") ?? r.clone() })
+    }
+    let fps = if a.fps > 0.0 { a.fps } else { seq_fps }
+    if a.duration is .Some(ad) {
+        let tol = if fps > 0.0 { 0.5 / fps + 1.0e-4 } else { 1.0e-4 }
+        if src_in + dur > ad + tol {
+            push_err(mut log, "clip_exceeds_asset", f,
+                "start+duration (${fmt_sec(src_in + dur)}s) > asset '${a.id}' duration (${fmt_sec(ad)}s)")
+        }
+    }
+    if clips.len() < MAX_NLE_CLIPS {
+        clips.push(NleClipRef {
+            media_path: a.path.clone(), source_in: src_in, duration: dur,
+            fps_hint: fps, is_audio: uses_aud && !uses_vid, field: f.clone(),
+        })
+    }
+}

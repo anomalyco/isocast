@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use isocast_protocol::{CameraSource, MicrophoneSource, Setup, SourceKind};
-use parking_lot::Mutex;
+
+use crate::record::Lock;
 
 /// Minimal identity of a connected camera or microphone, enough to match by
 /// id, name, or remembered name/model without querying formats or ScreenCaptureKit.
@@ -82,7 +83,7 @@ impl DeviceClaims {
 /// RAII lease releasing a source's claimed physical device id when its capture
 /// stops or fails to open.
 pub(crate) struct DeviceClaim {
-    claims: Arc<Mutex<DeviceClaims>>,
+    claims: Arc<Lock<DeviceClaims>>,
     kind: DeviceKind,
     source_id: String,
     device_id: String,
@@ -306,7 +307,7 @@ pub(crate) fn resolve_camera_and_claim(
     camera: &CameraSource,
     candidates: &[DeviceIdentity],
     setup: &Setup,
-    claims: Option<&Arc<Mutex<DeviceClaims>>>,
+    claims: Option<&Arc<Lock<DeviceClaims>>>,
 ) -> Result<(String, Option<String>, Option<DeviceClaim>)> {
     resolve_and_claim(
         DeviceKind::Camera,
@@ -325,7 +326,7 @@ pub(crate) fn resolve_microphone_and_claim(
     mic: &MicrophoneSource,
     candidates: &[DeviceIdentity],
     setup: &Setup,
-    claims: Option<&Arc<Mutex<DeviceClaims>>>,
+    claims: Option<&Arc<Lock<DeviceClaims>>>,
 ) -> Result<(String, Option<String>, Option<DeviceClaim>)> {
     resolve_and_claim(
         DeviceKind::Microphone,
@@ -348,7 +349,7 @@ fn resolve_and_claim(
     saved_model: Option<&str>,
     candidates: &[DeviceIdentity],
     setup: &Setup,
-    claims: Option<&Arc<Mutex<DeviceClaims>>>,
+    claims: Option<&Arc<Lock<DeviceClaims>>>,
 ) -> Result<(String, Option<String>, Option<DeviceClaim>)> {
     if let Some(claims_arc) = claims {
         let mut guard = claims_arc.lock();
@@ -587,7 +588,7 @@ device_name = "Webcam"
             name: "Webcam".into(),
             model: String::new(),
         }];
-        let claims = Arc::new(Mutex::new(DeviceClaims::default()));
+        let claims = Arc::new(Lock::new(DeviceClaims::default()));
         let mut held = Vec::new();
         for id in ["whole", "cropped"] {
             let SourceKind::Camera(camera) = &setup.source(id).unwrap().kind else {

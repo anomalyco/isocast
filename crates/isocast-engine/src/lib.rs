@@ -105,6 +105,9 @@ pub enum FrameUse {
     /// Protected compositors must keep reading even when an ISO's file queue
     /// has filled its separate recording reserve on the same source pool.
     Composition = 3,
+    /// Live stream and replay taps keep a bounded reserve separate from
+    /// disposable auxiliary monitors and from file recording.
+    Streaming = 4,
 }
 
 /// One deadline for this open. A cold renderer isn't ready until a picture
@@ -1365,6 +1368,12 @@ pub trait FileWriter: Send {
     /// callback), so the file's frame count stays what is in the file.
     fn lost_frames(&mut self) -> u64 {
         0
+    }
+
+    /// Whether this file is approaching its container sample or index budget
+    /// and should be split into a new take soon.
+    fn needs_split(&self) -> bool {
+        false
     }
 }
 

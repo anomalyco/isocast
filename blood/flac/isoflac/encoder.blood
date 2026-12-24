@@ -1,0 +1,153 @@
+/// Core streaming state and ISOBMFF `fLaC`/`dfLa` box formatting for `isoflac`.
+/// All scratch and staging buffers are allocated once in `EncState.open`, so
+/// per-frame encoding, chunked `.flac` streaming, and header reads perform zero
+/// heap allocations after initialization.
+namespace isoflac
+
+pub const ABI_VERSION: u32 = 1u32
+pub const BLOCK_SAMPLES: u64 = 4096u64
+pub const MAX_SAMPLE_RATE: u32 = 1_048_575u32
+pub const MAX_TOTAL_SAMPLES: u64 = (1u64 << 36) - 1u64
+pub const STREAMINFO_BYTES: u64 = 34u64
+pub const STREAM_HEADER_BYTES: u64 = 42u64
+pub const DFLA_PAYLOAD_BYTES: u64 = 42u64
+pub const DFLA_BOX_BYTES: u64 = 50u64
+pub const MP4_SAMPLE_ENTRY_BYTES: u64 = 86u64
+
+pub const OK: i32 = 0i32
+pub const ERR_HANDLE: i64 = -1
+pub const ERR_BUFFER: i64 = -2
+pub const ERR_INPUT: i64 = -3
+pub const ERR_STATE: i64 = -4
+pub const ERR_BUSY: i64 = -5
+pub const ERR_UNSUPPORTED: i64 = -6
+
+/// Single-owner streaming encoder handle payload stored in `std.hot`.
+priv struct EncState {
+    enc: flac.Encoder
+    pkt: Vec<u8>
+    pending: Vec<u8>
+    sample_rate: u32
+    channels: u8
+    bits_per_sample: u8
+    stride: u64
+    block_bytes: u64
+    max_pkt: u64
+    frames_encoded: u64
+    bytes_encoded: u64
+    header_emitted: bool
+    finished: bool
+}
+
+priv fn validate_params(sample_rate: u32, channels: u32, bits_per_sample: u32) -> Option<flac.Format> {
+    if sample_rate == 0u32 || sample_rate > MAX_SAMPLE_RATE { return .None }
+    if channels == 0u32 || channels > 8u32 { return .None }
+    if bits_per_sample != 16u32 && bits_per_sample != 24u32 { return .None }
+    .Some(flac.Format {
+        sample_rate,
+        channels: channels.to_u8(),
+        bits_per_sample: bits_per_sample.to_u8(),
+    })
+}
+
+priv fn max_frame_bound(channels: u32, bits_per_sample: u32) -> i64 {
+    if channels == 0u32 || channels > 8u32 { return ERR_INPUT }
+    if bits_per_sample != 16u32 && bits_per_sample != 24u32 { return ERR_INPUT }
+    let stride = channels.to_u64() * (bits_per_sample.to_u64() / 8u64)
+    let side = if channels == 2u32 { BLOCK_SAMPLES / 8u64 } else { 0u64 }
+    (BLOCK_SAMPLES * stride + side + 32u64).to_i64()
+}
+
+priv fn open_state(sample_rate: u32, channels: u32, bits_per_sample: u32) -> Option<EncState> {
+    let .Some(fmt) = validate_params(sample_rate, channels, bits_per_sample) else {
+        return .None
+    }
+    let res: Result<flac.Encoder, flac.Error> = try flac.Encoder.new(fmt)
+    let .Ok(enc) = move res else { return .None }
+    let stride = fmt.channels.to_u64() * (fmt.bits_per_sample.to_u64() / 8u64)
+    let block_bytes = BLOCK_SAMPLES * stride
+    let max_pkt = enc.max_encoded_frame_bytes()
+    .Some(EncState {
+        enc: move enc,
+        pkt: Vec.with_capacity_u8(max_pkt),
+        pending: Vec.with_capacity_u8(block_bytes),
+        sample_rate,
+        channels: fmt.channels,
+        bits_per_sample: fmt.bits_per_sample,
+        stride,
+        block_bytes,
+        max_pkt,
+        frames_encoded: 0u64,
+        bytes_encoded: 0u64,
+        header_emitted: false,
+        finished: false,
+    })
+}
+
+/// Encode one standalone frame (`1..=4096` samples/ch) into `out`.
+/// Validates buffer capacity and state upfront so failures never mutate `st`.
+priv fn encode_one_frame(mut st: EncState, pcm_le: [u8], mut out: [u8]) -> i64 {
+    if st.finished || !st.pending.is_empty() { return ERR_STATE }
+    let nbytes = pcm_le.len()
+    if nbytes == 0u64 || nbytes % st.stride != 0u64 { return ERR_INPUT }
+    let samples = nbytes / st.stride
+    let total = st.enc.info().samples_per_channel
+    if samples > BLOCK_SAMPLES || samples > MAX_TOTAL_SAMPLES - total { return ERR_INPUT }
+    if out.len() < st.max_pkt { return ERR_BUFFER }
+    let res: Result<flac.FrameInfo, flac.Error> = try st.enc.encode_frame_into(pcm_le, mut st.pkt)
+    if res.is_err() { return ERR_INPUT }
+    let written = st.pkt.len()
+    if written > out.len() { return ERR_BUFFER }
+    let _ = std.slice.copy_bytes(mut out, st.pkt.view_of())
+    st.frames_encoded += 1u64
+    st.bytes_encoded += written
+    if samples < BLOCK_SAMPLES { st.finished = true }
+    written.to_i64()
+}
+
+/// Write the 42-byte `dfLa` payload (RFC 9639 §10.3) wrapped in its 8-byte
+/// ISOBMFF box header (`[50 BE]["dfLa"]`), 50 bytes total.
+priv fn write_dfla_box(st: EncState, mut out: [u8]) -> i32 {
+    if out.len() < DFLA_BOX_BYTES { return ERR_BUFFER.to_i32() }
+    std.bytes.store_u32_be_slice(mut out, 0u64, DFLA_BOX_BYTES.to_u32())
+    let _ = std.slice.copy_bytes(mut out[4..8], b"dfLa")
+    let payload = st.enc.dfla()
+    let _ = std.slice.copy_bytes(mut out[8..50], payload)
+    DFLA_BOX_BYTES.to_i32()
+}
+
+/// Write the complete 86-byte ISOBMFF `fLaC` `AudioSampleEntry` v0 box
+/// containing the 50-byte `dfLa` full box (RFC 9639 §10.3).
+/// Sample rates above 65,535 Hz do not fit v0's 16.16 `samplerate` field.
+priv fn write_mp4_sample_entry(st: EncState, mut out: [u8]) -> i32 {
+    if st.sample_rate > 65_535u32 { return ERR_UNSUPPORTED.to_i32() }
+    if out.len() < MP4_SAMPLE_ENTRY_BYTES { return ERR_BUFFER.to_i32() }
+    for i in 0..36u64 { out[i] = 0u8 }
+    std.bytes.store_u32_be_slice(mut out, 0u64, MP4_SAMPLE_ENTRY_BYTES.to_u32())
+    let _ = std.slice.copy_bytes(mut out[4..8], b"fLaC")
+    std.bytes.store_u16_be_slice(mut out, 14u64, 1u16)
+    std.bytes.store_u16_be_slice(mut out, 24u64, st.channels.to_u16())
+    std.bytes.store_u16_be_slice(mut out, 26u64, st.bits_per_sample.to_u16())
+    std.bytes.store_u32_be_slice(mut out, 32u64, st.sample_rate << 16)
+    let rc = write_dfla_box(st, mut out[36..86])
+    if rc < 0i32 { return rc }
+    MP4_SAMPLE_ENTRY_BYTES.to_i32()
+}
+
+/// Overflow-checked upper bound on bytes `stream_push` can emit for `pcm_bytes`.
+priv fn push_bound(st: EncState, pcm_bytes: u64) -> i64 {
+    if st.finished { return ERR_STATE }
+    if pcm_bytes % st.stride != 0u64 { return ERR_INPUT }
+    if pcm_bytes == 0u64 { return 0 }
+    let pend = st.pending.len()
+    if pcm_bytes > std.u64.MAX - pend { return ERR_INPUT }
+    let combined = pend + pcm_bytes
+    let add_samples = combined / st.stride
+    let total = st.enc.info().samples_per_channel
+    if add_samples > MAX_TOTAL_SAMPLES - total { return ERR_INPUT }
+    let blocks = combined / st.block_bytes
+    let hdr = if st.header_emitted { 0u64 } else { STREAM_HEADER_BYTES }
+    let max_i64 = std.i64.MAX.to_u64()
+    if blocks > (max_i64 - hdr) / st.max_pkt { return ERR_INPUT }
+    (hdr + blocks * st.max_pkt).to_i64()
+}

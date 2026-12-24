@@ -5,12 +5,14 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 root="$PWD"
-app_target="${ISOCAST_APP_TARGET:-isocast-rune}" # Native default; one-line UI switch.
+app_target="${ISOCAST_APP_TARGET:-isocast-rune}"
 identity="${ISOCAST_SIGN_IDENTITY:-Developer ID Application: Ryan Vogel (9G68SMNHEU)}"
 keychain="${ISOCAST_SIGN_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
 target="${CARGO_TARGET_DIR:-$root/target}"
 dry_run=0
 ad_hoc=0
+build_only=0
+sign_only=0
 draft=0
 notarize=0
 output=
@@ -27,7 +29,7 @@ camera_profile="${ISOCAST_CAMERA_PROFILE:-$HOME/.config/isocast-release-secrets/
 
 usage() {
     cat <<'EOF'
-Usage: scripts/release.sh [--dry-run] [--ad-hoc] [--output DIRECTORY]
+Usage: scripts/release.sh [--dry-run] [--ad-hoc] [--build-only|--sign-only] [--output DIRECTORY]
        scripts/release.sh --notarize [--draft-release] [--dry-run] --output DIRECTORY
        scripts/release.sh --draft-release [--dry-run] --output DIRECTORY
 
@@ -38,6 +40,10 @@ $CARGO_TARGET_DIR/dist/VERSION.
 
 --dry-run        Print every step without building, signing, writing or uploading.
 --ad-hoc         Local testing only; no Developer ID, notarization or Gatekeeper claim.
+--build-only     Build, archive .dSYMs, strip and assemble unsigned Isocast.app
+                 without signing keys or provisioning profiles (CI build job).
+--sign-only      Sign an existing --build-only --output directory and create its
+                 signed DMG, SHA-256 and release.json without running Cargo.
 --notarize       Resume prepared Developer ID output: notarize/staple app, repack
                  its DMG, sign/notarize/staple/re-verify. No Cargo build or binary
                  re-signing. Final artifacts go into OUTPUT/notarized/.
@@ -66,7 +72,7 @@ Developer ID builds embed the virtual camera extension and need its two Develope
 provisioning profiles: ISOCAST_ENGINE_PROFILE (dev.isocast.isocastd, System Extension
 capability) and ISOCAST_CAMERA_PROFILE (dev.isocast.isocastd.camera); defaults
 ~/.config/isocast-release-secrets/isocast-{engine,camera}.provisionprofile.
-ISOCAST_APP_TARGET selects isocast-rune (default) or isocast-app (retired web app).
+ISOCAST_APP_TARGET selects the desktop app target (only isocast-rune).
 Notarization uses the login keychain profile isocast-notary. Waits report progress
 every 20s; submission ids are saved for safe resume. Never publishes or pushes git.
 CI: ISOCAST_SIGN_KEYCHAIN/ISOCAST_SIGN_IDENTITY select the temporary signing key;
@@ -81,10 +87,38 @@ run() {
     printf '\n'
     if [ "$dry_run" = 0 ]; then "$@"; fi
 }
+# Strip cloud, signing, notarization and CI-token variables before running
+# builds, downloads or packaging helpers that never need them.
+run_clean() {
+    local unsets=() name
+    while IFS= read -r name; do
+        case "$name" in
+            AWS_*|APPLE_*|SPARKLE_*|DEVELOPER_ID_*|ENGINE_PROVISIONING_PROFILE_B64|CAMERA_PROVISIONING_PROFILE_B64|ISOCAST_SIGN_*|ISOCAST_ENGINE_PROFILE|ISOCAST_CAMERA_PROFILE|GH_TOKEN|GITHUB_TOKEN|ACTIONS_ID_TOKEN_REQUEST_*)
+                unsets+=(-u "$name")
+                ;;
+        esac
+    done < <(compgen -e)
+    run env ${unsets[@]+"${unsets[@]}"} "$@"
+}
+# release-finalize.py needs Python 3.11+ (hashlib.file_digest); macOS's
+# /usr/bin/python3 is 3.9, so fall back to Homebrew when PATH's is older.
+pick_python() {
+    local candidate
+    for candidate in python3 /opt/homebrew/bin/python3 /opt/homebrew/bin/python3.14 /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11; do
+        if command -v "$candidate" >/dev/null 2>&1 &&
+            "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    die 'Python 3.11+ is required (install via Homebrew or put python3 >= 3.11 on PATH)'
+}
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) dry_run=1; shift ;;
         --ad-hoc) ad_hoc=1; shift ;;
+        --build-only) build_only=1; shift ;;
+        --sign-only) sign_only=1; shift ;;
         --draft-release) draft=1; shift ;;
         --notarize) notarize=1; shift ;;
         --verify-runtime) runtime=1; extra+=(--verify-runtime); shift ;;
@@ -97,15 +131,23 @@ while [ $# -gt 0 ]; do
 done
 case "$app_target" in
     isocast-rune) app_executable=isocast-ui ;;
-    isocast-app) app_executable=isocast-app ;;
-    *) die 'ISOCAST_APP_TARGET: choose isocast-rune or isocast-app' ;;
+    *) die "ISOCAST_APP_TARGET: only isocast-rune is supported, not $app_target" ;;
 esac
+[ "$build_only:$sign_only" != 1:1 ] || die 'choose --build-only or --sign-only, not both'
+if [ "$build_only:$sign_only" != 0:0 ]; then
+    [ "$draft:$notarize:$runtime" = 0:0:0 ] || die '--build-only/--sign-only cannot be combined with finalization options'
+fi
+do_build=1
+do_sign=1
+if [ "$build_only" = 1 ]; then do_sign=0; fi
+if [ "$sign_only" = 1 ]; then do_build=0; fi
 [ "$ad_hoc" = 0 ] || { [ "$draft:$notarize:$runtime" = 0:0:0 ] || die 'finalization refuses ad-hoc artifacts'; }
 [ "$(uname -s)/$(uname -m)" = Darwin/arm64 ] || die 'build on an Apple-silicon Mac'
 if [ -n "$update_test" ]; then
     [ "$ad_hoc:$draft:$notarize:$runtime" = 0:0:0:0 ] || die '--update-test builds are Developer ID signed and never finalized'
     [[ "$update_test" =~ ^https?://[^[:space:]]+$ ]] || die '--update-test needs an http(s) feed URL'
 fi
+py="$(pick_python)"
 
 # Resume from the saved version/target, even if this checkout changes overnight.
 if [ "$notarize:$draft:$runtime" != 0:0:0 ]; then
@@ -115,7 +157,7 @@ if [ "$notarize:$draft:$runtime" != 0:0:0 ]; then
     if [ "$draft" = 1 ]; then args+=(--draft-release); fi
     if [ "$dry_run" = 1 ]; then args+=(--dry-run); fi
     if [ "${#extra[@]}" -gt 0 ]; then args+=("${extra[@]}"); fi
-    exec python3 scripts/release-finalize.py "${args[@]}"
+    exec "$py" scripts/release-finalize.py "${args[@]}"
 fi
 [ "${#extra[@]}" = 0 ] || die 'finalization options need --notarize, --draft-release or --verify-runtime'
 
@@ -123,6 +165,7 @@ fi
 version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'workspace.package.version must be X.Y.Z'
 case "$target" in /*) ;; *) target="$root/$target" ;; esac
+if [ "$sign_only" = 1 ] && [ -z "$output" ]; then die '--sign-only needs --output with a --build-only directory'; fi
 output="${output:-$target/dist/$version}"
 case "$output" in /*) ;; *) output="$root/$output" ;; esac
 app="$output/Isocast.app"
@@ -184,7 +227,7 @@ verify_app() {
     # The virtual camera (#67): extension present, signed, and (Developer ID)
     # each bundle's profile matching its team, app id, expiry, certificate
     # and signed entitlements. Ad-hoc builds carry it without profiles.
-    python3 scripts/vcam-package.py verify-release "$engine" ${ad_hoc_flag:+"$ad_hoc_flag"} ||
+    "$py" scripts/vcam-package.py verify-release "$engine" ${ad_hoc_flag:+"$ad_hoc_flag"} ||
         die 'the virtual camera extension or its provisioning profiles are missing or wrong (see above)'
 }
 verify_dmg() {
@@ -193,29 +236,45 @@ verify_dmg() {
 }
 
 if [ "$dry_run" = 0 ]; then
-    [ ! -e "$output" ] || die "output exists: $output; choose a new --output (existing artifacts are never overwritten)"
-    for tool in cargo python3 codesign security xcrun hdiutil ditto shasum dsymutil; do
-        command -v "$tool" >/dev/null || die "missing tool: $tool"
-    done
-    xcrun --find actool >/dev/null || die 'Xcode actool is required (no app is launched to render an icon)'
-    for xtool in dsymutil strip dwarfdump otool; do
-        xcrun --find "$xtool" >/dev/null || die "Xcode $xtool is required to archive .dSYM bundles and strip binaries"
-    done
-    scripts/dmg/make-dmg.sh --check >/dev/null || die 'pinned dmgbuild is required for the installer DMG (see scripts/dmg/requirements.txt)'
-    if [ "$ad_hoc" = 0 ]; then
-        security find-identity -v -p codesigning "$keychain" | grep -Fq "$identity" || die "missing signing identity: $identity"
+    if [ "$do_build" = 1 ]; then
+        [ ! -e "$output" ] || die "output exists: $output; choose a new --output (existing artifacts are never overwritten)"
+        for tool in cargo xcrun ditto dsymutil; do
+            command -v "$tool" >/dev/null || die "missing tool: $tool"
+        done
+        xcrun --find actool >/dev/null || die 'Xcode actool is required (no app is launched to render an icon)'
+        for xtool in dsymutil strip dwarfdump otool; do
+            xcrun --find "$xtool" >/dev/null || die "Xcode $xtool is required to archive .dSYM bundles and strip binaries"
+        done
+    else
+        [ -d "$app" ] && [ -f "$app/Contents/Info.plist" ] && [ -f "$camera_work/Camera.entitlements" ] && [ -d "$dsym_dir" ] ||
+            die "--sign-only needs an unsigned --build-only output at $output (Isocast.app, dSYMs, work/camera/Camera.entitlements)"
+        [ ! -e "$output/release.json" ] && [ ! -e "$dmg" ] ||
+            die "output is already signed: $output (existing artifacts are never overwritten)"
+    fi
+    if [ "$do_sign" = 1 ]; then
+        for tool in codesign security xcrun hdiutil shasum; do
+            command -v "$tool" >/dev/null || die "missing tool: $tool"
+        done
+        for xtool in dwarfdump otool; do
+            xcrun --find "$xtool" >/dev/null || die "Xcode $xtool is required to verify signed binaries"
+        done
+        run_clean scripts/dmg/make-dmg.sh --check >/dev/null || die 'pinned dmgbuild is required for the installer DMG (see scripts/dmg/requirements.txt)'
+        if [ "$ad_hoc" = 0 ]; then
+            security find-identity -v -p codesigning "$keychain" | grep -Fq "$identity" || die "missing signing identity: $identity"
+        fi
     fi
 fi
 ad_hoc_flag=
 if [ "$ad_hoc" = 1 ]; then ad_hoc_flag=--ad-hoc; fi
-# The camera extension's profiles before anything is built (#67).
-if [ "$ad_hoc" = 0 ]; then
+# The camera extension's profiles before signing (and before building in the
+# combined local mode; --build-only runs without signing secrets) (#67).
+if [ "$ad_hoc" = 0 ] && [ "$do_sign" = 1 ]; then
     if [ -f "$engine_profile" ] && [ -f "$camera_profile" ]; then
         if [ "$dry_run" = 1 ]; then
-            python3 scripts/vcam-package.py release-profiles "$engine_profile" "$camera_profile" ||
+            "$py" scripts/vcam-package.py release-profiles "$engine_profile" "$camera_profile" ||
                 die 'the virtual camera provisioning profiles are wrong (see above; docs/releasing.md)'
         else
-            python3 scripts/vcam-package.py release-profiles "$engine_profile" "$camera_profile" \
+            "$py" scripts/vcam-package.py release-profiles "$engine_profile" "$camera_profile" \
                 --identity "$identity" --keychain "$keychain" ||
                 die 'the virtual camera provisioning profiles are wrong (see above; docs/releasing.md)'
         fi
@@ -242,30 +301,40 @@ fi
 # The release notes (#106) before anything is built: docs/releases/VERSION.md,
 # committed before tagging, is what the update window and GitHub show.
 if [ "$ad_hoc" = 0 ] && [ -z "$update_test" ]; then
-    if ! python3 scripts/release-finalize.py --check-notes "$version"; then
+    if ! "$py" scripts/release-finalize.py --check-notes "$version"; then
         [ "$dry_run" = 1 ] || die "write docs/releases/$version.md first (docs/releasing.md, 'Cut a release')"
         echo "release: dry run: no release notes for $version yet (a real build stops here)"
     fi
 fi
 if [ -n "$sparkle_key" ]; then
     echo "release: Sparkle feed $feed_url"
-    if [ "$dry_run" = 0 ]; then scripts/sparkle/sparkle.sh path >/dev/null; fi
+    if [ "$dry_run" = 0 ] && [ "$do_build" = 1 ]; then run_clean scripts/sparkle/sparkle.sh path >/dev/null; fi
 else
     echo "release: ad-hoc build without an updater (Sparkle needs Developer ID signing)"
 fi
+if [ "$do_build" = 1 ]; then
 build_version="${ISOCAST_BUILD_VERSION:-$(date +%s)}"
 [[ "$build_version" =~ ^[0-9]+$ ]] || die 'ISOCAST_BUILD_VERSION must be numeric'
 run mkdir -p "$output/work" "$dsym_dir" "$app/Contents/MacOS" "$app/Contents/Resources" \
     "$engine/Contents/MacOS" "$engine/Contents/Resources" "$engine/Contents/Library/SystemExtensions"
-# Pin the Apple-silicon baseline (M1: NEON, LSE atomics, FP16, dotprod) for the
-# target crates only, leaving host build scripts/proc-macros untouched. Build
-# only the three shipped bins (skip the Linux-only isocast-vst2 stub).
-target_rustflags="-C target-cpu=apple-m1${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+ $CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS}"
-run env CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
+# Pin the Apple-silicon baseline (M1: NEON, LSE atomics, FP16, dotprod) and
+# export only _main from the shipped executables so ld omits unexported Rust/C
+# globals from LC_DYLD_EXPORTS_TRIE (strip -u -r does not shrink that trie).
+# With --target set, Cargo keeps these flags off host build scripts and
+# proc-macros, and the macOS build has no cdylib targets. Build only the three
+# shipped bins (skip the Linux-only isocast-vst2 stub), with isocast-rune in a
+# separate --no-default-features call to drop rune/tooling (headless dev flags
+# and loopback OTLP auto-enable) while keeping the daemon's and CLI's defaults.
+target_rustflags="-C target-cpu=apple-m1 -C link-arg=-Wl,-exported_symbol,_main${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+ $CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS}"
+run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
     CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
     nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
-    -p "$app_target" -p isocast-daemon -p isocast-cli \
-    --bin "$app_target" --bin isocastd --bin isocast
+    -p "$app_target" --bin "$app_target" --no-default-features
+run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
+    nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
+    -p isocast-daemon -p isocast-cli \
+    --bin isocastd --bin isocast
 binary_dir="$target/aarch64-apple-darwin/dist"
 # Archive each .dSYM that rustc's dsymutil produced (split-debuginfo = "packed"
 # deletes .rcgu.o files afterwards, so re-running dsymutil would drop line
@@ -279,7 +348,7 @@ stage_binary() {
     name="$(basename "$dest")"
     dsym="$dsym_dir/$name.dSYM"
     run cp "$src" "$dest"
-    run python3 -c 'import plistlib,re,shutil,subprocess,sys
+    run "$py" -c 'import plistlib,re,shutil,subprocess,sys
 from pathlib import Path
 src,dest,dsym,name=Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4]
 src_dsym=Path(f"{src}.dSYM")
@@ -326,9 +395,9 @@ stage_binary "$binary_dir/isocast" "$app/Contents/MacOS/isocast"
 stage_binary "$binary_dir/isocastd" "$engine/Contents/MacOS/$engine_executable"
 # The CMIO camera extension (camera-extension/), embedded in the engine helper
 # that activates it (OSSystemExtensionRequest on the first Start).
-run env MACOSX_DEPLOYMENT_TARGET=14.0 sh scripts/build-camera-extension.sh "$camera_work"
+run_clean MACOSX_DEPLOYMENT_TARGET=14.0 sh scripts/build-camera-extension.sh "$camera_work"
 run ditto "$camera_work/$camera_id.systemextension" "$extension"
-run python3 -c 'import plistlib,sys
+run "$py" -c 'import plistlib,sys
 from pathlib import Path
 app,engine,version,executable,build_version,bundle_id,feed,key,engine_executable,lsenv=sys.argv[1:]
 usage={"NSCameraUsageDescription":"Isocast records cameras and capture cards into your scenes and recordings.",
@@ -344,7 +413,7 @@ usage={"NSCameraUsageDescription":"Isocast records cameras and capture cards int
        # of docs/remote-engines.md), declared as Local Network privacy asks.
        "NSBonjourServices":["_isocast._tcp"]}
 for source,dest,identifier,name,binary in [
-    ("crates/isocast-rune/Info.plist" if executable=="isocast-ui" else "crates/isocast-app/bundle/Info.plist",app,bundle_id,"Isocast",executable),
+    ("crates/isocast-rune/Info.plist",app,bundle_id,"Isocast",executable),
     ("crates/isocast-daemon/Info.plist",engine,"dev.isocast.isocastd","Isocast Engine",engine_executable)]:
     p=plistlib.loads(Path(source).read_bytes())
     p.update(usage)
@@ -368,18 +437,41 @@ p=plistlib.loads(ext.read_bytes())
 p.update(CFBundleShortVersionString=version,CFBundleVersion=build_version)
 ext.write_bytes(plistlib.dumps(p))' "$app" "$engine" "$version" "$app_executable" "$build_version" "$bundle_id" "$feed_url" "$sparkle_key" \
     "$engine_executable" "${update_test:+${ISOCAST_UPDATE_TEST_ENV:-}}"
-run xcrun actool "$root/crates/isocast-app/bundle/Isocast.icon" --compile "$app/Contents/Resources" \
+run xcrun actool "$root/assets/Isocast.icon" --compile "$app/Contents/Resources" \
     --platform macosx --minimum-deployment-target 14.0 --app-icon Isocast \
     --output-partial-info-plist "$output/work/icon.plist"
 run ditto "$app/Contents/Resources" "$engine/Contents/Resources"
 run cp docs/install.md "$app/Contents/Resources/INSTALL.md"
 run cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES "$app/Contents/Resources/"
 if [ -n "$sparkle_key" ]; then
-    run scripts/sparkle/sparkle.sh embed "$app"
+    run_clean scripts/sparkle/sparkle.sh embed "$app"
+fi
+else
+    # --sign-only: reuse the exact build_version baked into the unsigned app
+    # and verify its plist matches this checkout's version, target and bundle id.
+    if [ "$dry_run" = 1 ] && [ ! -f "$app/Contents/Info.plist" ]; then
+        build_version="${ISOCAST_BUILD_VERSION:-$(date +%s)}"
+    else
+        build_version="$("$py" -c 'import plistlib,re,sys
+from pathlib import Path
+p=plistlib.loads(Path(sys.argv[1]).read_bytes())
+version,exe,bid=sys.argv[2],sys.argv[3],sys.argv[4]
+got_v,got_e,got_b=p.get("CFBundleShortVersionString"),p.get("CFBundleExecutable"),p.get("CFBundleIdentifier")
+if got_v!=version:
+    sys.exit(f"unsigned app version {got_v!r} != {version!r}")
+if got_e!=exe:
+    sys.exit(f"unsigned app executable {got_e!r} != {exe!r}")
+if got_b!=bid:
+    sys.exit(f"unsigned app bundle id {got_b!r} != {bid!r}")
+bv=str(p.get("CFBundleVersion",""))
+if not re.fullmatch(r"[0-9]+",bv):
+    sys.exit(f"unsigned app CFBundleVersion is not numeric: {bv!r}")
+print(bv)' "$app/Contents/Info.plist" "$version" "$app_executable" "$bundle_id")"
+    fi
 fi
 
 # Check every shipped Mach-O: arm64 only, and no Homebrew/build-machine dylibs.
-run python3 -c 'import subprocess,sys
+run "$py" -c 'import subprocess,sys
 from pathlib import Path
 for p in Path(sys.argv[1]).rglob("*"):
     if not p.is_file() or p.read_bytes()[:4] != b"\xcf\xfa\xed\xfe": continue
@@ -391,10 +483,16 @@ for p in Path(sys.argv[1]).rglob("*"):
         assert dep in own or dep.startswith(("/System/Library/", "/usr/lib/")), (p,dep)
     print("verified arm64 and system-only dependencies:",p)' "$app"
 
+if [ "$do_sign" = 0 ]; then
+    echo "release: prepared unsigned artifacts: $output"
+    echo "Next: scripts/release.sh --sign-only --output '$output'"
+    exit 0
+fi
+
 sign() {
     # A first Developer ID use can ask Ryan to unlock/allow the key. Do not
     # hang a build indefinitely or attempt to answer that security prompt.
-    run python3 -c 'import subprocess,sys
+    run "$py" -c 'import subprocess,sys
 try: subprocess.run(sys.argv[1:],check=True,timeout=90)
 except subprocess.TimeoutExpired:
     sys.exit("codesign waited 90s: approve the login-keychain prompt, then retry the printed signing command. No password was read or stored.")' codesign "$@"
@@ -422,9 +520,9 @@ fi
 # The camera extension, then the engine that contains it. Developer ID: each
 # gets its Developer ID profile and the id/team entitlements it grants;
 # ad-hoc: no profiles and no restricted entitlements (never activatable).
-run python3 scripts/vcam-package.py release-entitlements "$camera_work/Camera.entitlements" \
+run "$py" scripts/vcam-package.py release-entitlements "$camera_work/Camera.entitlements" \
     "$output/work/camera.entitlements" "$camera_id" ${ad_hoc_flag:+"$ad_hoc_flag"}
-run python3 scripts/vcam-package.py release-entitlements "$entitlements" \
+run "$py" scripts/vcam-package.py release-entitlements "$entitlements" \
     "$output/work/engine.entitlements" dev.isocast.isocastd ${ad_hoc_flag:+"$ad_hoc_flag"}
 if [ "$ad_hoc" = 0 ]; then
     run cp "$camera_profile" "$extension/Contents/embedded.provisionprofile"
@@ -438,7 +536,7 @@ run codesign --verify --deep --strict --verbose=2 "$app"
 
 verify_app
 # Designed window (scripts/dmg/settings.py): the app beside an Applications link.
-run scripts/dmg/make-dmg.sh "$app" "Isocast $version" "$dmg"
+run_clean scripts/dmg/make-dmg.sh "$app" "Isocast $version" "$dmg"
 if [ "$ad_hoc" = 1 ]; then
     sign --force --sign - --timestamp=none "$dmg"
 else
@@ -451,7 +549,7 @@ run bash -c 'cd "$1" && shasum -a 256 "$2" > "$2.sha256" && shasum -a 256 -c "$2
 mode=developer-id
 if [ "$ad_hoc" = 1 ]; then mode=ad-hoc; fi
 if [ -n "$update_test" ]; then mode=update-test; fi
-run python3 -c 'import hashlib,json,plistlib,subprocess,sys
+run "$py" -c 'import hashlib,json,plistlib,subprocess,sys
 from pathlib import Path
 w=Path(sys.argv[1]); app=w/"Isocast.app"; target=sys.argv[4]
 executable=plistlib.loads((app/"Contents/Info.plist").read_bytes())["CFBundleExecutable"]
@@ -470,7 +568,7 @@ if sys.argv[7]: r["sparkle"]=dict(feed=sys.argv[7],public_key=sys.argv[8])
     "$output" "$version" "$mode" "$app_target" "$build_version" "$dmg" "${sparkle_key:+$feed_url}" "$sparkle_key" \
     "$engine_executable"
 if [ "$ad_hoc" = 0 ]; then
-    run python3 -c 'import subprocess,sys
+    run "$py" -c 'import subprocess,sys
 for args in [["--type","execute",sys.argv[1]],["--type","open","--context","context:primary-signature",sys.argv[2]]]:
     p=subprocess.run(["spctl","--assess","--verbose=2",*args],capture_output=True,text=True,timeout=60)
     print(p.stdout+p.stderr,end="")

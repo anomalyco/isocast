@@ -1,0 +1,234 @@
+/// Behavioral unit and loopback Unix-socket tests for `isocast_sdk`.
+namespace isocast_sdk
+
+priv fn test_sip() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+}
+
+test "LineBuf frames partial, CRLF, multi-line, and rejects oversized lines" {
+    let lb = LineBuf.new(64, true)
+    let out = std.bytes.Bytes.new()
+    lb.buf.push_str("{\"a\":")
+    assert lb.pop_line(mut out) == 0
+    lb.buf.push_str("1}\r\n{\"b\":2}\npart")
+    assert lb.pop_line(mut out) == 1
+    assert out.to_str()? == "{\"a\":1}"
+    assert lb.pop_line(mut out) == 1
+    assert out.to_str()? == "{\"b\":2}"
+    assert lb.pop_line(mut out) == 0
+    for _ in 0..60 { lb.buf.push_byte('x') }
+    assert lb.pop_line(mut out) == -1
+    lb.clear()
+    assert lb.buf.is_empty()
+}
+
+test "encode_request, parse_response, redaction, and duplicate-key check" {
+    let tx = std.bytes.Bytes.new()
+    encode_request(mut tx, 7, "switch_scene", "{\"scene\":\"main\"}", "deck")
+    let s = tx.to_str()?
+    assert s == "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"switch_scene\",\"by\":\"deck\",\"params\":{\"scene\":\"main\"}}\n"
+
+    let ok = parse_response("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"scene\":\"main\"}}", 7, false)
+    assert ok.ok && ok.result_json.to_str()? == "{\"scene\":\"main\"}"
+
+    let bad_id = parse_response("{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":null}", 7, false)
+    assert !bad_id.ok && bad_id.code == RPC_INVALID_REQUEST
+
+    let no_id = parse_response("{\"jsonrpc\":\"2.0\",\"result\":null}", 7, false)
+    assert !no_id.ok && no_id.code == RPC_INVALID_REQUEST
+
+    let red = parse_response("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32001,\"message\":\"secret-viewer\"}}", 7, true)
+    assert !red.ok && red.code == -32001 && !red.message.contains("secret-viewer")
+
+    let sur = parse_response("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\"\\uD800\"}", 7, false)
+    assert !sur.ok && sur.code == RPC_PARSE_ERROR
+
+    let sip = test_sip()
+    let d1 = std.json.Doc.parse_with("{\"a\":1,\"a\":2}", strict_json_options())?
+    assert has_duplicate_keys(d1.root(), sip)
+    let d2 = std.json.Doc.parse_with("{\"a\":[{\"x\":1,\"x\":2}]}", strict_json_options())?
+    assert has_duplicate_keys(d2.root(), sip)
+    let d3 = std.json.Doc.parse_with("{\"a\":1,\"b\":{\"a\":2}}", strict_json_options())?
+    assert !has_duplicate_keys(d3.root(), sip)
+}
+
+test "Backoff doubles up to cap and resets" {
+    let b = Backoff.new(500, 5000)
+    assert b.next_ms() == 500
+    assert b.next_ms() == 1000
+    assert b.next_ms() == 2000
+    assert b.next_ms() == 4000
+    assert b.next_ms() == 5000
+    assert b.next_ms() == 5000
+    b.reset()
+    assert b.next_ms() == 500
+}
+
+test "sanitize_text strips controls, bidi, Zalgo, and keeps plain HTML and valid flags" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("hi\r\nthere\u{0000}\u{001B}[31m")
+    let _ = raw.push_scalar(0x202E) // RLO
+    let _ = raw.push_scalar(0x2066) // LRI
+    let _ = raw.push_scalar(0x061C) // ALM
+    let _ = raw.push_scalar(0x200B) // ZWSP
+    let _ = raw.push_scalar(0xFEFF) // BOM
+    let _ = raw.push_scalar(0x007F) // DEL
+    let _ = raw.push_scalar(0x009B) // CSI
+    raw.push_str("<b>ok</b>")
+    let cleaned = sanitize_text(raw.to_str()?, 100)
+    assert cleaned == "hi there[31m<b>ok</b>"
+
+    // Zalgo: 8 combining acute accents capped to 4.
+    let z = std.bytes.Bytes.new()
+    z.push_byte('e')
+    for _ in 0..8 { let _ = z.push_scalar(0x0301) }
+    let zc = sanitize_text(z.to_str()?, 100)
+    assert std.text.char_count(zc) == 5
+
+    // Valid England flag kept; bogus tag sequence stripped.
+    let fl = std.bytes.Bytes.new()
+    let _ = fl.push_scalar(0x1F3F4)
+    for b in [0x67u32, 0x62, 0x65, 0x6E, 0x67, 0x7F] { let _ = fl.push_scalar(0xE0000 + b) }
+    assert std.text.char_count(sanitize_text(fl.to_str()?, 20)) == 7
+
+    let bad = std.bytes.Bytes.new()
+    let _ = bad.push_scalar(0x1F3F4)
+    let _ = bad.push_scalar(0xE0061)
+    let _ = bad.push_scalar(0xE007F)
+    assert std.text.char_count(sanitize_text(bad.to_str()?, 20)) == 1
+
+    assert sanitize_text("abcdef", 4) == "abcd"
+    assert parse_hex_color("#3dCB63") == .Some(0x3DCB63)
+    assert parse_hex_color("3dcb63") is .None
+    assert parse_hex_color("#12345g") is .None
+}
+
+test "ChatFeed honors cursor, more, removed (ids/author/all/seq/room), missed wipe, and eviction" {
+    let f = ChatFeed.new(test_sip(), 4, 65536)
+    let p0 = f.next_params(100, 30, [])
+    assert p0.after is .None && p0.wait_seconds == 0
+
+    // Initial read with more:true means older omitted, so next wait_seconds stays 30.
+    let r1 = "{\"next\":100,\"more\":true,\"missed\":false,\"sites\":[{\"site\":\"twitch\",\"channel\":\"room\",\"state\":\"reading\",\"messages_per_second\":2}],\"entries\":["
+    let b1 = std.bytes.Bytes.new()
+    b1.push_str(r1)
+    b1.push_str("{\"seq\":10,\"type\":\"message\",\"site\":\"twitch\",\"channel\":\"room\",\"id\":\"m1\",\"at\":\"2026-12-22T18:04:05Z\",\"author\":{\"id\":\"u1\",\"name\":\"Alice\",\"color\":\"#ff4d43\",\"badges\":[],\"roles\":[\"moderator\"]},\"text\":\"one\"},")
+    b1.push_str("{\"seq\":20,\"type\":\"message\",\"site\":\"twitch\",\"channel\":\"room\",\"id\":\"m2\",\"at\":\"2026-12-22T18:04:06Z\",\"author\":{\"id\":\"u2\",\"name\":\"Bob\",\"badges\":[],\"roles\":[]},\"text\":\"two\"},")
+    b1.push_str("{\"seq\":30,\"type\":\"message\",\"site\":\"twitch\",\"channel\":\"other\",\"id\":\"m1\",\"at\":\"2026-12-22T18:04:07Z\",\"author\":{\"id\":\"u1\",\"name\":\"Alice\",\"badges\":[],\"roles\":[]},\"text\":\"other-room\"},")
+    b1.push_str("{\"seq\":40,\"type\":\"message\",\"site\":\"twitch\",\"channel\":\"room\",\"id\":\"m3\",\"at\":\"2026-12-22T18:04:08Z\",\"author\":{\"id\":\"u2\",\"name\":\"Bob\",\"badges\":[],\"roles\":[]},\"text\":\"three\"}")
+    b1.push_str("]}")
+    let d1 = f.apply_reply(b1.view_of(), false)
+    let .Ok(dt1) = d1 else { assert false; return }
+    assert dt1.added == 4 && !dt1.drain_newer && dt1.sites_changed
+    assert f.messages.len() == 4
+    assert f.messages[0].roles == ROLE_MOD && f.messages[0].color_rgb == 0xFF4D43
+
+    let p1 = f.next_params(100, 30, [])
+    assert p1.after == .Some(100) && p1.wait_seconds == 30
+
+    // Remove m1 in room (seq 50 > 10), and author u2 with seq 40 (drops seq 20, keeps seq 40!).
+    let r2 = "{\"next\":110,\"more\":true,\"missed\":false,\"sites\":[],\"entries\":[{\"seq\":50,\"type\":\"removed\",\"site\":\"twitch\",\"channel\":\"room\",\"ids\":[\"m1\"],\"why\":\"deleted\"},{\"seq\":40,\"type\":\"removed\",\"site\":\"twitch\",\"channel\":\"room\",\"author\":\"u2\",\"why\":\"user\"}]}"
+    let .Ok(dt2) = f.apply_reply(r2, true) else { assert false; return }
+    assert dt2.removed == 2 && dt2.drain_newer
+    assert f.messages.len() == 2
+    assert f.messages[0].channel == "other" && f.messages[0].id == "m1"
+    assert f.messages[1].id == "m3" && f.messages[1].seq == 40
+    assert f.next_params(100, 30, []).wait_seconds == 0
+
+    // Remove all in room only.
+    let r3 = "{\"next\":120,\"more\":false,\"missed\":false,\"entries\":[{\"seq\":120,\"type\":\"removed\",\"site\":\"twitch\",\"channel\":\"room\",\"all\":true,\"why\":\"cleared\"}]}"
+    let .Ok(dt3) = f.apply_reply(r3, true) else { assert false; return }
+    assert dt3.removed == 1 && f.messages.len() == 1 && f.messages[0].channel == "other"
+
+    // missed:true wipes everything BEFORE inserting new entry in the same reply.
+    let r4 = "{\"next\":5,\"more\":false,\"missed\":true,\"entries\":[{\"seq\":5,\"type\":\"message\",\"site\":\"twitch\",\"channel\":\"room\",\"id\":\"fresh\",\"at\":\"2026-12-22T18:05:00Z\",\"author\":{\"id\":\"u9\",\"name\":\"Zoe\",\"badges\":[],\"roles\":[\"vip\"]},\"text\":\"after restart\"}]}"
+    let .Ok(dt4) = f.apply_reply(r4, true) else { assert false; return }
+    assert dt4.wiped && dt4.added == 1 && f.messages.len() == 1 && f.messages[0].id == "fresh"
+    assert f.total_wipes == 1 && f.cursor == .Some(5)
+
+    // Duplicate id ignored; malformed JSON yields fixed payload-free error.
+    let .Ok(dt5) = f.apply_reply("{\"next\":6,\"missed\":false,\"entries\":[{\"seq\":6,\"type\":\"message\",\"site\":\"twitch\",\"channel\":\"room\",\"id\":\"fresh\",\"at\":\"\",\"author\":{\"id\":\"u9\",\"name\":\"Zoe\"},\"text\":\"dup\"}]}", true) else { assert false; return }
+    assert dt5.added == 0 && f.messages.len() == 1
+    let .Err(ce) = f.apply_reply("{not json SECRET_CHAT", true) else { assert false; return }
+    assert ce.label() == "invalid_json"
+
+    // Count eviction drops oldest entries and removes them from by_id.
+    let ev = std.bytes.Bytes.new()
+    ev.push_str("{\"next\":20,\"missed\":false,\"entries\":[")
+    for i in 1..=5 {
+        if i > 1 { ev.push_byte(',') }
+        ev.push_str("{\"seq\":")
+        ev.push_u64(10 + i)
+        ev.push_str(",\"type\":\"message\",\"site\":\"twitch\",\"channel\":\"room\",\"id\":\"e")
+        ev.push_u64(i)
+        ev.push_str("\",\"at\":\"\",\"author\":{\"id\":\"u\",\"name\":\"N\"},\"text\":\"x\"}")
+    }
+    ev.push_str("]}")
+    let .Ok(dt6) = f.apply_reply(ev.view_of(), true) else { assert false; return }
+    assert dt6.added == 5 && dt6.evicted == 2 && f.messages.len() == 4
+    assert f.messages[0].id == "e2" && f.messages[3].id == "e5"
+}
+
+test "TallyState enforces monotonic cover.revision and tracks multi-destination streams" {
+    let t = TallyState.new(test_sip())
+    assert t.apply_status("{\"state\":\"recording\",\"scene\":\"cam\",\"live\":{\"paused\":true},\"streams\":[{\"id\":\"a\",\"state\":\"live\"},{\"id\":\"b\",\"state\":\"offline\"}],\"cover\":{\"revision\":5,\"on\":true}}")
+    assert t.connected && t.recording && t.paused && t.cover_on && t.stream is .Live && t.scene == "cam"
+
+    // Stale lower cover revision is ignored.
+    assert t.apply_event("cover_changed", "{\"type\":\"cover_changed\",\"cover\":{\"revision\":4,\"on\":false}}")
+    assert t.cover_on && t.cover_revision == 5
+
+    // Newer revision applies.
+    assert t.apply_event("cover_changed", "{\"type\":\"cover_changed\",\"cover\":{\"revision\":6,\"on\":false}}")
+    assert !t.cover_on && t.cover_revision == 6
+
+    // Stream destination 'a' goes offline -> overall offline.
+    assert t.apply_event("stream", "{\"type\":\"stream\",\"stream\":{\"id\":\"a\",\"state\":\"offline\"}}")
+    assert t.stream is .Offline
+
+    // Disconnect resets cover revision for a restarted daemon.
+    t.on_disconnect()
+    assert !t.connected
+    assert t.apply_status("{\"state\":\"idle\",\"cover\":{\"revision\":1,\"on\":true}}")
+    assert t.cover_on && t.cover_revision == 1 && !t.recording
+}
+
+test "WatchStream and AsyncRpc work over a non-blocking Unix socket pair" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        let w = WatchStream.new("", 4096)
+        w.raw_fd = std.os.into_raw(move a)
+        assert w.poll_frame() is .NeedMore
+        let s1 = try std.sys.Net.send(b, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"watching\":true}}\n{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"started\"}}\n")
+        assert s1 is .Ok(_)
+        assert w.poll_frame() is .Subscribed
+        let f2 = w.poll_frame()
+        if f2 is .Event(ev) {
+            assert ev.kind == "started"
+        } else {
+            assert false
+        }
+        assert w.poll_frame() is .NeedMore
+        std.sys.Net.close_quiet(move b)
+        assert w.poll_frame() is .Closed(_)
+        w.close()
+
+        let (c, d) = std.sys.Unix.pair_nonblocking()?
+        let ar = AsyncRpc.new("", 4096, true)
+        ar.raw_fd = std.os.into_raw(move c)
+        let .Ok(id) = ar.start("chat_read", "{\"limit\":10}") else { assert false; std.sys.Net.close_quiet(move d); return }
+        assert id == 1 && ar.in_flight()
+        let req = std.bytes.Bytes.new()
+        let rr = try std.sys.Net.recv_upto(d, mut req, 1024)
+        assert rr is .Ok(_)
+        let s2 = try std.sys.Net.send(d, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"next\":42,\"entries\":[]}}\n")
+        assert s2 is .Ok(_)
+        std.sys.Net.close_quiet(move d)
+        assert req.to_str()?.contains("\"method\":\"chat_read\"")
+        match ar.on_readable() {
+            .Reply(rep) => assert rep.ok && rep.result_json.to_str()?.contains("42"),
+            _ => assert false,
+        }
+        ar.close()
+    }
+}

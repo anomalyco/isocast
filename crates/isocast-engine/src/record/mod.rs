@@ -1,7 +1,6 @@
 //! Recording sessions: start the sources a setup needs, write one file per
 //! ISO source on the shared clock, and stop cleanly.
 
-use parking_lot::Mutex;
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -175,7 +174,7 @@ pub struct RecordOptions<'a> {
 pub(crate) struct Lock<T>(std::sync::Mutex<T>);
 
 impl<T> Lock<T> {
-    pub(crate) fn new(value: T) -> Self {
+    pub(crate) const fn new(value: T) -> Self {
         Self(std::sync::Mutex::new(value))
     }
 
@@ -203,6 +202,8 @@ pub struct SessionControl {
     /// While a recording stops or pauses, complete mix blocks through its
     /// boundary may bypass the live jitter delay. Zero keeps normal pacing.
     mix_drain_until: AtomicI64,
+    /// Program mixers to wake on `mix_drain_until` or stinger audio cues.
+    mix_wakers: mix::MixWakers,
     frames: Lock<Frames>,
     /// Each audio source's mix settings, which can change while recording,
     /// and whether it is a microphone.
@@ -220,7 +221,7 @@ pub struct SessionControl {
     audio_filters: Arc<LiveAudioFilters>,
     /// How long each loaded stinger plays and whether it has sound, by file.
     stingers: Lock<HashMap<String, (Duration, bool)>>,
-    stinger_audio: Arc<Mutex<mix::StingerAudio>>,
+    stinger_audio: Arc<Lock<mix::StingerAudio>>,
     /// Stinger videos the setup gained that are still being loaded, by
     /// file: a switch to one waits a moment for it.
     loading_stingers: Lock<Vec<String>>,
@@ -741,12 +742,24 @@ impl SessionControl {
         } else {
             None
         };
+        let has_sound = sound.is_some();
         self.stinger_audio.lock().switch(at, sound);
         drop(stingers);
         state.scenes.push((at, scene.into(), transition));
         state.changed = true;
+        if has_sound {
+            self.wake_mixers();
+        }
         state.check_end(at)?;
         Ok(state.place(at))
+    }
+
+    fn watch_mix(&self, wake: &Arc<mix::MixWake>) {
+        self.mix_wakers.watch(wake);
+    }
+
+    fn wake_mixers(&self) {
+        self.mix_wakers.notify();
     }
 
     /// The recording ends at `at`, or sooner if it was already going to.
@@ -1217,7 +1230,7 @@ pub type OnSplit<'a> = &'a (dyn Fn(u32, Time, &Path) + Sync);
 pub type OnTake<'a> = &'a (dyn Fn(u32, &Path, &SessionManifest) + Sync);
 
 struct FilePlan {
-    parts: Mutex<Vec<recovery::PhysicalPart>>,
+    parts: Lock<Vec<recovery::PhysicalPart>>,
     /// The recording this file belongs to (see `next_recording`).
     recording: u64,
     /// The take this file belongs to, from 1.
@@ -1260,12 +1273,12 @@ struct FilePlan {
     stalled: AtomicBool,
     /// A finalized movie can be playable even when its source failed. Keep
     /// its actual duration and tail repeats instead of inferring them later.
-    failed_report: Mutex<Option<FileReport>>,
+    failed_report: Lock<Option<FileReport>>,
     /// How the platform admitted its encoder, once it has been created.
-    encoder: Mutex<Option<ManifestEncoder>>,
+    encoder: Lock<Option<ManifestEncoder>>,
     /// How often the file was put back after someone deleted it, and where
     /// it is since (see `FileWriter::keep`).
-    back: Mutex<(u32, Option<PathBuf>)>,
+    back: Lock<(u32, Option<PathBuf>)>,
 }
 
 impl FilePlan {
@@ -1356,15 +1369,38 @@ struct Shared {
     epoch: Time,
     /// When the session ends; `Time::MAX` until known.
     end: AtomicI64,
+    mix_wakers: mix::MixWakers,
 }
 
 impl Shared {
+    fn new(epoch: Time) -> Self {
+        Self {
+            epoch,
+            end: AtomicI64::new(Time::MAX.as_nanos()),
+            mix_wakers: mix::MixWakers::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_end(epoch: Time, end: Time) -> Self {
+        Self {
+            epoch,
+            end: AtomicI64::new(end.as_nanos()),
+            mix_wakers: mix::MixWakers::default(),
+        }
+    }
+
+    fn watch_mix(&self, wake: &Arc<mix::MixWake>) {
+        self.mix_wakers.watch(wake);
+    }
+
     fn end(&self) -> Time {
         Time::from_nanos(self.end.load(Ordering::SeqCst))
     }
 
     fn stop_at(&self, at: Time) {
         self.end.fetch_min(at.as_nanos(), Ordering::SeqCst);
+        self.mix_wakers.notify();
     }
 }
 
@@ -1635,8 +1671,8 @@ fn plan_take(setup: &Setup, formats: &Formats, folder: &Path, number: u32) -> Re
                     commit_done: AtomicU64::new(0),
                     stopped: Default::default(),
                     stalled: AtomicBool::new(false),
-                    failed_report: Mutex::new(None),
-                    encoder: Mutex::new(None),
+                    failed_report: Lock::new(None),
+                    encoder: Lock::new(None),
                     back: Default::default(),
                     audio: audio.clone(),
                     audio_timing: audio

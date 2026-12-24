@@ -1,0 +1,182 @@
+/// Unit and zero-allocation tests for the `isoflac` C-ABI layer.
+namespace isoflac
+
+@overflow(wrap)
+priv fn make_pcm(samples: u64, channels: u32, bps: u32, seed: u64) -> Vec<u8> {
+    let width = bps.to_u64() / 8u64
+    let out = Vec.with_capacity_u8(samples * channels.to_u64() * width)
+    let s = seed ^ 0x9e37_79b9_7f4a_7c15u64
+    for i in 0..samples {
+        for ch in 0..channels.to_u64() {
+            s = s * 6364136223846793005u64 + 1442695040888963407u64
+            let phase = (i.to_f64() * (0.04 + 0.013 * ch.to_f64()))
+            let tone = std.f64.sin(phase) * 0.45 + std.f64.sin(phase * 2.7) * 0.2
+            let noise = ((s >> 40).to_i64() - 8388608).to_f64() / 8388608.0 * 0.02
+            let v = std.f64.clamp(tone + noise, -0.999, 0.999)
+            if bps == 16u32 {
+                let q = (v * 32767.0).to_i32()
+                out.push_u16_le((q & 0xffffi32).to_u16())
+            } else {
+                let q = (v * 8388607.0).to_i32()
+                out.push_u24_le((q & 0xff_ffffi32).to_u32())
+            }
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_frame_noalloc(h: u64, pcm: [u8], mut out: [u8]) -> i64 {
+    impl_encode_frame(h, pcm, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_push_noalloc(h: u64, pcm: [u8], mut out: [u8]) -> i64 {
+    impl_stream_push(h, pcm, mut out)
+}
+
+test "frame encoder is bit-exact, zero-alloc, and matches flac.encode across 16/24-bit 1/2/4/8 ch" {
+    assert c_abi_version() == 1u32
+    assert c_block_samples() == 4096u32
+    let cases: [(u32, u32); 6] = [
+        (1u32, 16u32), (2u32, 16u32), (1u32, 24u32),
+        (2u32, 24u32), (4u32, 24u32), (8u32, 24u32),
+    ]
+    let total_samples = 4096u64 * 2u64 + 333u64
+    for (ch, bps) in cases {
+        let pcm = make_pcm(total_samples, ch, bps, (ch * 100u32 + bps).to_u64())
+        let stride = ch.to_u64() * (bps.to_u64() / 8u64)
+        let h = c_encoder_open(48_000u32, ch, bps)
+        assert h != 0u64
+        let max_b = c_encoder_max_frame_bytes(h)
+        assert max_b > 0 && max_b == c_max_frame_bytes_for(ch, bps)
+        let pkt = Vec.filled(max_b.to_u64(), 0u8)
+        let stream = Vec.with_capacity_u8(42u64 + pcm.len() + 2048u64)
+        let hdr0 = Vec.filled(42u64, 0u8)
+        assert c_encoder_stream_header(h, mut hdr0.slice_mut(0, 42)) == 42i32
+        stream.push_bytes(hdr0.view_of())
+
+        // Upfront dfLa has zero total samples and validates with flac.Decoder.from_dfla.
+        let dfla0 = Vec.filled(42u64, 0u8)
+        assert c_encoder_dfla(h, mut dfla0.slice_mut(0, 42)) == 42i32
+        let dec0 = flac.Decoder.from_dfla(dfla0.view_of())?
+        assert dec0.info().samples_per_channel == 0u64
+
+        let b0 = 4096u64 * stride
+        let a0 = c_heap_allocs()
+        let n0 = encode_frame_noalloc(h, pcm.view_of()[0..b0], mut pkt.slice_mut(0, pkt.len()))
+        let a1 = c_heap_allocs()
+        assert n0 > 0 && a1 == a0
+        stream.push_bytes(pkt.view_of()[0..n0.to_u64()])
+
+        let n1 = encode_frame_noalloc(h, pcm.view_of()[b0..2u64 * b0], mut pkt.slice_mut(0, pkt.len()))
+        let a2 = c_heap_allocs()
+        assert n1 > 0 && a2 == a1
+        stream.push_bytes(pkt.view_of()[0..n1.to_u64()])
+        assert c_encoder_is_finished(h) == 0i32
+
+        let n2 = encode_frame_noalloc(h, pcm.view_of()[2u64 * b0..pcm.len()], mut pkt.slice_mut(0, pkt.len()))
+        let a3 = c_heap_allocs()
+        assert n2 > 0 && a3 == a2
+        stream.push_bytes(pkt.view_of()[0..n2.to_u64()])
+        assert c_encoder_is_finished(h) == 1i32
+        assert c_encoder_total_samples(h) == total_samples.to_i64()
+        assert c_encoder_frames_encoded(h) == 3
+
+        // Finalized header, dfLa box (50 B), and fLaC MP4 sample entry (86 B).
+        let hdr = Vec.filled(42u64, 0u8)
+        let dbox = Vec.filled(50u64, 0u8)
+        let entry = Vec.filled(86u64, 0u8)
+        let ah0 = c_heap_allocs()
+        assert c_encoder_stream_header(h, mut hdr.slice_mut(0, 42)) == 42i32
+        assert c_encoder_dfla_box(h, mut dbox.slice_mut(0, 50)) == 50i32
+        assert c_encoder_mp4_sample_entry(h, mut entry.slice_mut(0, 86)) == 86i32
+        assert c_heap_allocs() == ah0
+        assert std.bytes.load_u32_be(entry.view_of(), 0) == 86u32
+        assert std.bytes.eq(entry.view_of()[4..8], b"fLaC")
+        assert std.bytes.load_u16_be(entry.view_of(), 24) == ch.to_u16()
+        assert std.bytes.load_u16_be(entry.view_of(), 26) == bps.to_u16()
+        assert std.bytes.load_u32_be(entry.view_of(), 32) == (48_000u32 << 16)
+        assert std.bytes.eq(entry.view_of()[36..86], dbox.view_of())
+        let dec_f = flac.Decoder.from_dfla(dbox.view_of()[8..50])?
+        assert dec_f.info().samples_per_channel == total_samples
+
+        stream.copy_from_slice(0, hdr.view_of(), 0, 42)
+        let fmt = flac.Format { sample_rate: 48_000u32, channels: ch.to_u8(), bits_per_sample: bps.to_u8() }
+        let expected = flac.encode(fmt, pcm.view_of())?
+        assert std.bytes.eq(stream.view_of(), expected.view_of())
+        let decoded = flac.decode(stream.view_of(), pcm.len())?
+        assert std.bytes.eq(decoded.pcm_le.view_of(), pcm.view_of())
+
+        assert c_encoder_close(h) == 0i32
+        assert c_encoder_close(h) == ERR_HANDLE.to_i32()
+    }
+}
+
+test "chunked stream writer handles unaligned 480-sample callbacks with zero allocs" {
+    let total = 480u64 * 20u64 + 17u64 // 9,617 samples = 2 full + 1,425 tail
+    let pcm = make_pcm(total, 2u32, 24u32, 42u64)
+    let stride = 6u64
+    let h = c_encoder_open(48_000u32, 2u32, 24u32)
+    assert h != 0u64
+    let max_b = c_encoder_max_frame_bytes(h).to_u64()
+    let scratch = Vec.filled(max_b + 64u64, 0u8)
+    let out = Vec.with_capacity_u8(pcm.len() + 2048u64)
+    let hdr = Vec.filled(42u64, 0u8)
+
+    assert c_stream_begin(h, mut hdr.slice_mut(0, 42)) == 42i32
+    assert c_stream_begin(h, mut hdr.slice_mut(0, 42)) == ERR_STATE.to_i32()
+    out.push_bytes(hdr.view_of())
+
+    let pos = 0u64
+    let step = 480u64 * stride
+    let allocs_before = c_heap_allocs()
+    while pos < pcm.len() {
+        let end = std.num.min<u64>(pos + step, pcm.len())
+        let bound = c_stream_push_bound(h, end - pos)
+        assert bound >= 0 && bound.to_u64() <= scratch.len()
+        let n = stream_push_noalloc(h, pcm.view_of()[pos..end], mut scratch.slice_mut(0, scratch.len()))
+        assert n >= 0
+        out.push_bytes(scratch.view_of()[0..n.to_u64()])
+        pos = end
+    }
+    assert c_encoder_pending_samples(h) == 1425
+    let tail = c_stream_finish(h, mut scratch.slice_mut(0, scratch.len()), mut hdr.slice_mut(0, 42))
+    assert tail > 0
+    assert c_heap_allocs() == allocs_before
+    out.push_bytes(scratch.view_of()[0..tail.to_u64()])
+    out.copy_from_slice(0, hdr.view_of(), 0, 42)
+
+    let fmt = flac.Format { sample_rate: 48_000u32, channels: 2u8, bits_per_sample: 24u8 }
+    let expected = flac.encode(fmt, pcm.view_of())?
+    assert std.bytes.eq(out.view_of(), expected.view_of())
+    assert c_stream_finish(h, mut scratch.slice_mut(0, scratch.len()), mut hdr.slice_mut(0, 42)) == ERR_STATE
+    assert c_encoder_close(h) == 0i32
+}
+
+test "rejects invalid params, stale handles, undersized buffers, and >65535 Hz v0 MP4 entry" {
+    assert c_encoder_open(0u32, 2u32, 16u32) == 0u64
+    assert c_encoder_open(1_048_576u32, 2u32, 16u32) == 0u64
+    assert c_encoder_open(48_000u32, 0u32, 16u32) == 0u64
+    assert c_encoder_open(48_000u32, 9u32, 16u32) == 0u64
+    assert c_encoder_open(48_000u32, 2u32, 8u32) == 0u64
+    assert c_encoder_open(48_000u32, 2u32, 32u32) == 0u64
+    assert c_encoder_close(0u64) == 0i32
+    assert c_encoder_total_samples(0u64) == ERR_HANDLE
+    assert c_encoder_total_samples(0xdead_beefu64) == ERR_HANDLE
+
+    let h = c_encoder_open(96_000u32, 2u32, 16u32)
+    assert h != 0u64
+    let entry = Vec.filled(86u64, 0u8)
+    assert c_encoder_mp4_sample_entry(h, mut entry.slice_mut(0, 86)) == ERR_UNSUPPORTED.to_i32()
+    let tiny = Vec.filled(16u64, 0u8)
+    let pcm = make_pcm(64u64, 2u32, 16u32, 7u64)
+    assert c_encoder_encode_frame(h, pcm.view_of(), mut tiny.slice_mut(0, 16)) == ERR_BUFFER
+    assert c_encoder_encode_frame(h, pcm.view_of()[0..3], mut entry.slice_mut(0, 86)) == ERR_INPUT
+    assert c_encoder_encode_frame(h, [], mut entry.slice_mut(0, 86)) == ERR_INPUT
+    assert c_encoder_total_samples(h) == 0
+    assert c_encoder_dfla(h, mut tiny.slice_mut(0, 16)) == ERR_BUFFER.to_i32()
+    let hdr = Vec.filled(42u64, 0u8)
+    assert c_stream_finish(h, mut tiny.slice_mut(0, 16), mut hdr.slice_mut(0, 42)) == ERR_INPUT
+    assert c_encoder_close(h) == 0i32
+}

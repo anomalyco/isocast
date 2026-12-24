@@ -1,0 +1,344 @@
+/// Streaming encode, decode, verify, `dfLa`, and MP4 mux operations for `isocast-flac`.
+namespace isocast_flac
+
+priv const IO_BUF_BYTES: u64 = 256u64 * 1024u64
+pub const DEFAULT_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+@derive(Eq, Show, std.Json)
+pub struct EncodeReport {
+    pub ok: bool
+    pub input: str
+    pub output: str
+    pub container: str
+    pub sample_rate: u32
+    pub channels: u8
+    pub bits_per_sample: u8
+    pub samples_per_channel: u64
+    pub frames: u64
+    pub pcm_bytes: u64
+    pub output_bytes: u64
+    @std.Json(raw: true) pub ratio: str
+    @std.Json(raw: true) pub compression_x: str
+    pub md5: str
+    pub encode_heap_allocs: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyReport {
+    pub ok: bool
+    pub path: str
+    pub sample_rate: u32
+    pub channels: u8
+    pub bits_per_sample: u8
+    pub samples_per_channel: u64
+    pub flac_bytes: u64
+    pub pcm_bytes: u64
+    pub md5: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DflaReport {
+    pub ok: bool
+    pub path: str
+    pub kind: str
+    pub bytes: u64
+    pub sample_rate: u32
+    pub channels: u8
+    pub bits_per_sample: u8
+    pub samples_per_channel: u64
+    pub md5: str
+    pub hex: str
+}
+
+priv fn open_pcm_source(
+    fd: std.os.Fd,
+    fmt_name: str,
+    rate: u32,
+    channels: u32,
+) -> (flac.Format, u64, u64) needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let file_len = std.sys.Fs.size(fd)?
+    if fmt_name == "wav" {
+        let wh = read_wav_header(fd, file_len)?
+        let f = flac.Format {
+            sample_rate: wh.sample_rate,
+            channels: wh.channels.to_u8(),
+            bits_per_sample: wh.bits_per_sample.to_u8(),
+        }
+        return (f, wh.data_off, wh.data_len)
+    }
+    let bps: u8 = if fmt_name == "s16le" {
+        16u8
+    } else if fmt_name == "s24le" {
+        24u8
+    } else {
+        fail err("--format", "invalid input format '$fmt_name' (valid: wav, s16le, s24le)")
+    }
+    if rate == 0u32 || rate > 1_048_575u32 {
+        fail err("--rate", "invalid sample rate $rate (valid: 1..=1048575)")
+    }
+    if channels == 0u32 || channels > 8u32 {
+        fail err("--channels", "invalid channel count $channels (valid: 1..=8)")
+    }
+    let stride = channels.to_u64() * (bps.to_u64() / 8u64)
+    if file_len == 0u64 || file_len % stride != 0u64 {
+        fail err("input", "raw PCM length $file_len is empty or not a multiple of frame stride $stride")
+    }
+    (flac.Format { sample_rate: rate, channels: channels.to_u8(), bits_per_sample: bps }, 0u64, file_len)
+}
+
+priv fn read_chunk_exact(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    buf.clear()
+    let got = 0u64
+    while got < len {
+        let n = std.sys.Fs.read_at(fd, at + got, len - got, mut buf)?
+        if n == 0u64 { fail err("input", "unexpected EOF at offset ${at + got}") }
+        got += n
+    }
+}
+
+/// Stream-encode WAV or raw PCM into either a standalone `.flac` or an ISOBMFF `.mp4`.
+pub fn run_encode(
+    input: str,
+    output: str,
+    fmt_name: str,
+    rate: u32,
+    channels: u32,
+    as_mp4: bool,
+    dfla_out: Option<str>,
+) -> EncodeReport needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let in_fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move in_fd)
+    let (fmt, data_off, data_len) = open_pcm_source(in_fd, fmt_name, rate, channels)?
+    if as_mp4 && fmt.sample_rate > 65_535u32 {
+        fail err("sample_rate", "mux-mp4 AudioSampleEntry v0 requires sample_rate <= 65535 (got ${fmt.sample_rate})")
+    }
+    let enc = try {
+        flac.Encoder.new(fmt)?
+    } catch {
+        e => fail err("input", "failed to create FLAC encoder: $e"),
+    }
+    let stride = fmt.channels.to_u64() * (fmt.bits_per_sample.to_u64() / 8u64)
+    let block_bytes = enc.block_size() * stride
+    let max_pkt = enc.max_encoded_frame_bytes()
+    let pkt = Vec.with_capacity_u8(max_pkt)
+    let total_samples = data_len / stride
+    let est_frames = (total_samples + 4095u64) / 4096u64
+    let sizes: Vec<u32> = if as_mp4 { Vec.with_capacity(est_frames) } else { [] }
+
+    // Read a whole multiple of `block_bytes` (~256 KiB..1 MiB) per pread.
+    let blocks_per_read = std.num.max<u64>(1u64, (512u64 * 1024u64) / block_bytes)
+    let read_cap = blocks_per_read * block_bytes
+    let in_buf = std.bytes.Bytes.with_capacity(read_cap)
+    let out_cap = std.num.max<u64>(IO_BUF_BYTES, max_pkt * 2u64)
+    let out_buf = Vec.with_capacity_u8(out_cap)
+
+    let out_fd = std.sys.Fs.open(output, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move out_fd)
+
+    let mdat_hdr_off = 0u64
+    let mdat_data_off = 0u64
+    let out_bytes = 0u64
+    if as_mp4 {
+        let ftyp = build_ftyp()
+        mdat_hdr_off = ftyp.len()
+        mdat_data_off = mdat_hdr_off + 16u64
+        out_buf.push_bytes(ftyp.view_of())
+        out_buf.push_u32_be(1u32)
+        out_buf.push_bytes(b"mdat")
+        out_buf.push_u64_be(16u64) // patched once all frames are written
+        out_bytes = mdat_data_off
+    } else {
+        out_buf.push_bytes(enc.stream_header())
+        out_bytes = 42u64
+    }
+
+    let rem = data_len
+    let cur = data_off
+    let frames = 0u64
+    let full_blocks = 0u64
+    let tail_samples = 0u64
+    let mdat_payload = 0u64
+    let enc_allocs = 0u64
+
+    while rem > 0u64 {
+        let chunk = if rem < read_cap { rem } else { read_cap }
+        read_chunk_exact(in_fd, cur, chunk, mut in_buf)?
+        let pos = 0u64
+        while pos < chunk {
+            let take = std.num.min<u64>(block_bytes, chunk - pos)
+            let a0 = std.perf.heap_allocs()
+            let fi = try {
+                enc.encode_frame_into(in_buf.view_range(pos, pos + take), mut pkt)?
+            } catch {
+                e => fail err("encode", "FLAC frame encode failed: $e"),
+            }
+            enc_allocs += std.perf.heap_allocs() - a0
+            let plen = pkt.len()
+            if out_buf.len() + plen > out_cap {
+                std.sys.Fs.write_all(out_fd, out_buf.view_of())?
+                out_buf.clear()
+            }
+            out_buf.push_bytes(pkt.view_of())
+            out_bytes += plen
+            mdat_payload += plen
+            if as_mp4 { sizes.push(plen.to_u32()) }
+            if fi.samples_per_channel == 4096u64 {
+                full_blocks += 1u64
+            } else {
+                tail_samples = fi.samples_per_channel
+            }
+            frames += 1u64
+            pos += take
+        }
+        cur += chunk
+        rem -= chunk
+    }
+    if !out_buf.is_empty() {
+        std.sys.Fs.write_all(out_fd, out_buf.view_of())?
+        out_buf.clear()
+    }
+
+    let si = enc.streaminfo()
+    let md5_hex = hex_lower(si[18..34])
+    if as_mp4 {
+        let mdat_sz = Vec.with_capacity_u8(8u64)
+        mdat_sz.push_u64_be(16u64 + mdat_payload)
+        let _ = std.sys.Fs.write_at(out_fd, mdat_hdr_off + 8u64, mdat_sz.view_of())?
+        let moov = build_flac_moov(fmt, enc.dfla(), sizes.view_of(), full_blocks, tail_samples, total_samples, mdat_data_off)?
+        std.sys.Fs.write_all(out_fd, moov.view_of())?
+        out_bytes += moov.len()
+    } else {
+        let _ = std.sys.Fs.write_at(out_fd, 0u64, enc.stream_header())?
+    }
+
+    if dfla_out is .Some(dp) {
+        let dv = Vec.with_capacity_u8(42u64)
+        dv.push_bytes(enc.dfla())
+        std.sys.Fs.write(dp, dv)?
+    }
+
+    EncodeReport {
+        ok: true,
+        input: input.clone(),
+        output: output.clone(),
+        container: if as_mp4 { "mp4" } else { "flac" },
+        sample_rate: fmt.sample_rate,
+        channels: fmt.channels,
+        bits_per_sample: fmt.bits_per_sample,
+        samples_per_channel: total_samples,
+        frames,
+        pcm_bytes: data_len,
+        output_bytes: out_bytes,
+        ratio: fmt_ratio(out_bytes, data_len, 4u32),
+        compression_x: fmt_ratio(data_len, out_bytes, 2u32),
+        md5: md5_hex,
+        encode_heap_allocs: enc_allocs,
+    }
+}
+
+/// Decode (and verify CRCs + STREAMINFO MD5) a native `.flac` file, optionally
+/// writing WAV or raw interleaved LE PCM to `output`.
+pub fn run_decode_or_verify(
+    input: str,
+    output: Option<str>,
+    out_fmt: str,
+    max_bytes: u64,
+) -> VerifyReport needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    if output.is_some() && out_fmt != "wav" && out_fmt != "raw" {
+        fail err("--format", "invalid output format '$out_fmt' (valid: wav, raw)")
+    }
+    let data = std.sys.Fs.read(input)?
+    let flac_bytes = data.len()
+    let pcm: Vec<u8> = []
+    let fmt = try {
+        flac.decode_into(data.view_of(), max_bytes, mut pcm)?
+    } catch {
+        e => fail err("input", "FLAC decode/verify failed: $e"),
+    }
+    let stride = fmt.channels.to_u64() * ((fmt.bits_per_sample.to_u64() + 7u64) / 8u64)
+    let samples = pcm.len() / stride
+    let md5_hex = hex_lower(std.crypto.md5(pcm.view_of()))
+    if output is .Some(op) {
+        let fd = std.sys.Fs.open(op, .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if out_fmt == "wav" {
+            let wh = build_wav_header(fmt, pcm.len())?
+            std.sys.Fs.write_all(fd, wh.view_of())?
+        }
+        std.sys.Fs.write_all(fd, pcm.view_of())?
+    }
+    VerifyReport {
+        ok: true,
+        path: input.clone(),
+        sample_rate: fmt.sample_rate,
+        channels: fmt.channels,
+        bits_per_sample: fmt.bits_per_sample,
+        samples_per_channel: samples,
+        flac_bytes,
+        pcm_bytes: pcm.len(),
+        md5: md5_hex,
+    }
+}
+
+/// Extract and validate the 42-byte `dfLa` payload (or 50-byte `dfLa` box /
+/// 86-byte `fLaC` `AudioSampleEntry`) from a native `.flac` file's STREAMINFO.
+@derive(Copy, Eq, Show)
+pub enum DflaKind {
+    Payload,
+    Box,
+    SampleEntry,
+}
+
+pub fn run_dfla(
+    input: str,
+    mode: DflaKind,
+    output: Option<str>,
+) -> DflaReport needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let flen = std.sys.Fs.size(fd)?
+    if flen < 42u64 { fail err("input", "FLAC file is shorter than 42 bytes") }
+    let hdr = std.sys.Fs.read_exact_at(fd, 0u64, 42u64)?
+    let hv = hdr.view_of()
+    if !std.bytes.eq(hv[0..4], b"fLaC") || (hv[4] & 127u8) != 0u8 || std.bytes.load_u24_be(hv, 5) != 34u32 {
+        fail err("input", "expected native fLaC marker followed by 34-byte STREAMINFO")
+    }
+    let payload = Vec.with_capacity_u8(42u64)
+    payload.push_u32_be(0u32) // version=0, flags=0
+    payload.push_u32_be(0x8000_0022u32) // last-metadata-block, STREAMINFO, len 34
+    payload.push_bytes(hv[8..42])
+    let dec = try {
+        flac.Decoder.from_dfla(payload.view_of())?
+    } catch {
+        e => fail err("input.streaminfo", "invalid STREAMINFO/dfLa: $e"),
+    }
+    let info = dec.info()
+    let (kind, raw) = match mode {
+        .SampleEntry => ("sample_entry", build_flac_sample_entry(info.format, payload.view_of())?),
+        .Box => {
+            let b = Vec.with_capacity_u8(50u64)
+            b.push_u32_be(50u32)
+            b.push_bytes(b"dfLa")
+            b.push_bytes(payload.view_of())
+            ("dfla_box", b)
+        },
+        .Payload => ("dfla_payload", payload),
+    }
+    let hex = hex_lower(raw.view_of())
+    let nbytes = raw.len()
+    if output is .Some(op) {
+        std.sys.Fs.write(op, raw)?
+    }
+    DflaReport {
+        ok: true,
+        path: input.clone(),
+        kind,
+        bytes: nbytes,
+        sample_rate: info.format.sample_rate,
+        channels: info.format.channels,
+        bits_per_sample: info.format.bits_per_sample,
+        samples_per_channel: info.samples_per_channel,
+        md5: hex_lower(hv[26..42]),
+        hex,
+    }
+}

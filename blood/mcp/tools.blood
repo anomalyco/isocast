@@ -1,0 +1,633 @@
+/// MCP tool handlers for compact mode (7 tools) and chat-only mode (`read_chat`).
+namespace isocast_mcp
+
+@derive(Copy, Eq)
+priv enum ToolMode {
+    Compact
+    Chat
+}
+
+priv struct Server {
+    pub mode: ToolMode,
+    pub sip: std.crypto.SipKey,
+    pub client_name: str,
+    pub caller_by: str,
+    pub conn: DaemonConn,
+    pub scrub: Scrubber,
+}
+
+priv fn server_new(mode: ToolMode, sip: std.crypto.SipKey) -> Server {
+    Server {
+        mode,
+        sip,
+        client_name: "",
+        caller_by: "mcp",
+        conn: daemon_new(),
+        scrub: scrubber_new(sip),
+    }
+}
+
+priv fn server_set_client(mut srv: Server, name: str) {
+    let t = name.trim()
+    if !t.is_empty() {
+        srv.client_name = t.clone()
+        srv.caller_by = format_caller_by(t)
+    }
+}
+
+priv fn server_err_result(srv: Server, msg: str, mut out: std.bytes.Bytes) {
+    let clean = scrubber_text(srv.scrub, msg)
+    write_tool_text_str(mut out, clean, true)
+}
+
+priv fn handle_overview(mut srv: Server, args: std.json.DocNode, mut out: std.bytes.Bytes)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+{
+    if reject_unknown_keys(args, []) is .Some(e) {
+        server_err_result(srv, e, mut out)
+        return
+    }
+    let rep = daemon_call(mut srv.conn, "overview", "", srv.caller_by, false)
+    if !rep.ok {
+        server_err_result(srv, rep.error_msg, mut out)
+        return
+    }
+    write_tool_text(mut out, rep.result_json.view_of(), false)
+}
+
+priv fn handle_apply(mut srv: Server, args: std.json.DocNode, sens: bool, mut out: std.bytes.Bytes)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+{
+    let allowed = ["patch", "setup", "revision", "message", "wait_seconds", "pictures", "dry_run"]
+    if reject_unknown_keys(args, allowed) is .Some(e) {
+        server_err_result(srv, e, mut out)
+        return
+    }
+    let has_patch = args.get("patch") is .Some(pv) && !pv.is_null()
+    let has_setup = args.get("setup") is .Some(sv) && !sv.is_null()
+    if has_patch == has_setup {
+        write_tool_text_str(mut out, "give either `patch` (a JSON merge patch) or `setup` (a whole setup), not both or neither", true)
+        return
+    }
+    if has_patch && args.get("patch") is .Some(pv) && !pv.is_object() {
+        write_tool_text_str(mut out, "patch: expected object", true)
+        return
+    }
+    if has_setup && args.get("setup") is .Some(sv) && !sv.is_object() {
+        write_tool_text_str(mut out, "setup: expected object", true)
+        return
+    }
+    if args.get("revision") is .Some(rv) && !rv.is_null() && rv.as_u64().is_none() {
+        write_tool_text_str(mut out, "revision: expected non-negative integer", true)
+        return
+    }
+    if args.get("message") is .Some(mv) && !mv.is_null() && !mv.is_str() {
+        write_tool_text_str(mut out, "message: expected string", true)
+        return
+    }
+    if args.get("wait_seconds") is .Some(wv) && !wv.is_null() && wv.as_f64().is_none() {
+        write_tool_text_str(mut out, "wait_seconds: expected number", true)
+        return
+    }
+    let pictures = true
+    if args.get("pictures") is .Some(pic) && !pic.is_null() {
+        let .Some(b) = pic.as_bool() else {
+            write_tool_text_str(mut out, "pictures: expected boolean", true)
+            return
+        }
+        pictures = b
+    }
+    let dry_run = false
+    if args.get("dry_run") is .Some(dv) && !dv.is_null() {
+        let .Some(b) = dv.as_bool() else {
+            write_tool_text_str(mut out, "dry_run: expected boolean", true)
+            return
+        }
+        dry_run = b
+    }
+    let req = std.bytes.Bytes.with_capacity(256)
+    req.push_byte('{')
+    let first = true
+    for k in ["revision", "setup", "patch", "message", "wait_seconds"] {
+        copy_if_present(mut req, mut first, args, k, true)
+    }
+    push_comma(mut req, mut first)
+    req.push_str("\"by\":")
+    std.json.push_str(mut req, srv.caller_by)
+    req.push_str(if pictures { ",\"pictures\":true" } else { ",\"pictures\":false" })
+    req.push_str(if dry_run { ",\"dry_run\":true}" } else { ",\"dry_run\":false}" })
+
+    let rep = daemon_call(mut srv.conn, "apply_checked", req.view_of(), srv.caller_by, sens)
+    if sens { req.zeroize() }
+    if !rep.ok {
+        server_err_result(srv, rep.error_msg, mut out)
+        return
+    }
+    write_tool_value_with_images(mut out, rep.result_json.view_of(), true)
+}
+
+priv fn handle_snapshot(mut srv: Server, args: std.json.DocNode, mut out: std.bytes.Bytes)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+{
+    if reject_unknown_keys(args, ["source", "scene", "canvas", "preview", "width"]) is .Some(e) {
+        server_err_result(srv, e, mut out)
+        return
+    }
+    let source = ""
+    let has_source = false
+    if args.get("source") is .Some(v) && !v.is_null() {
+        let .Some(s) = v.as_str() else { write_tool_text_str(mut out, "source: expected string", true); return }
+        source = s.clone()
+        has_source = true
+    }
+    let scene = ""
+    let has_scene = false
+    if args.get("scene") is .Some(v) && !v.is_null() {
+        let .Some(s) = v.as_str() else { write_tool_text_str(mut out, "scene: expected string", true); return }
+        scene = s.clone()
+        has_scene = true
+    }
+    let canvas = "main"
+    if args.get("canvas") is .Some(v) && !v.is_null() {
+        let .Some(s) = v.as_str() else { write_tool_text_str(mut out, "canvas: expected string", true); return }
+        let ct = s.trim()
+        if !is_valid_canvas_id(ct) {
+            server_err_result(srv, "canvas ${std.json.encode(ct)}: a canvas id uses lowercase letters, digits and dashes, at most 32", mut out)
+            return
+        }
+        canvas = ct
+    }
+    if canvas != "main" {
+        if !has_scene {
+            write_tool_text_str(mut out, "canvas: give the `scene` to show as well", true)
+            return
+        }
+        // C02-23: avoid double-prefixing `<canvas>-scene:`.
+        let pref = "$canvas-scene:"
+        if !scene.starts_with(pref) {
+            scene = "$pref$scene"
+        }
+    }
+    let preview = false
+    if args.get("preview") is .Some(v) && !v.is_null() {
+        let .Some(b) = v.as_bool() else { write_tool_text_str(mut out, "preview: expected boolean", true); return }
+        preview = b
+    }
+    let width: u64 = 1280
+    if args.get("width") is .Some(v) && !v.is_null() {
+        let .Some(w) = v.as_u64() else { write_tool_text_str(mut out, "width: expected integer", true); return }
+        if w > 4294967295 { write_tool_text_str(mut out, "width: out of range", true); return }
+        width = w
+    }
+    let req = std.bytes.Bytes.with_capacity(128)
+    req.push_byte('{')
+    let first = true
+    if has_source {
+        push_comma(mut req, mut first)
+        req.push_str("\"source\":")
+        std.json.push_str(mut req, source)
+    }
+    if has_scene {
+        push_comma(mut req, mut first)
+        req.push_str("\"scene\":")
+        std.json.push_str(mut req, scene)
+    }
+    push_comma(mut req, mut first)
+    req.push_str(if preview { "\"preview\":true,\"width\":" } else { "\"preview\":false,\"width\":" })
+    req.push_u64(width)
+    req.push_byte('}')
+
+    let rep = daemon_call(mut srv.conn, "snapshot", req.view_of(), srv.caller_by, false)
+    if !rep.ok {
+        server_err_result(srv, rep.error_msg, mut out)
+        return
+    }
+    format_snapshot_result(rep.result_json.view_of(), mut out)
+}
+
+priv fn format_snapshot_result(raw: [u8], mut out: std.bytes.Bytes) {
+    let opts = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(raw, opts) catch {
+        std.json.Bad { .. } => {
+            write_tool_text_str(mut out, "isocastd sent an unreadable snapshot", true)
+            return
+        },
+    }
+    let root = doc.root()
+    let of = if root.get("source") is .Some(sv) && sv.as_str() is .Some(s) {
+        "source $s"
+    } else if root.get("scene") is .Some(cv) && cv.as_str() is .Some(c) {
+        "scene $c"
+    } else {
+        "program"
+    }
+    let w = if root.get("width") is .Some(wv) { wv.as_u64() ?? 0 } else { 0 }
+    let h = if root.get("height") is .Some(hv) { hv.as_u64() ?? 0 } else { 0 }
+    let cap = "$of at ${w}×${h}"
+    if root.get("notes") is .Some(nv) && nv.is_array() && nv.len() > 0 {
+        cap.push("\nNotes:")
+        let it = nv.elems()
+        while it.next(nv) is .Some(el) {
+            if el.as_str() is .Some(ns) {
+                cap.push("\n- ")
+                cap.push(ns)
+            }
+        }
+    }
+    let .Some(pv) = root.get("png_base64") else {
+        write_tool_text_str(mut out, "snapshot response missing png_base64", true)
+        return
+    }
+    let .Some(b64) = pv.as_str_bytes() else {
+        write_tool_text_str(mut out, "snapshot response png_base64 is not a string", true)
+        return
+    }
+    if !is_valid_png_b64(b64) {
+        write_tool_text_str(mut out, "snapshot response contained invalid PNG data", true)
+        return
+    }
+    out.reserve(cap.len() + b64.len() + 128)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, cap)
+    out.push_str("},{\"type\":\"image\",\"data\":")
+    std.json.push_str_bytes(mut out, b64)
+    out.push_str(",\"mimeType\":\"image/png\"}],\"isError\":false}")
+}
+
+priv fn handle_search(srv: Server, args: std.json.DocNode, mut out: std.bytes.Bytes) {
+    if reject_unknown_keys(args, ["query", "limit", "offset"]) is .Some(e) {
+        server_err_result(srv, e, mut out)
+        return
+    }
+    let query = ""
+    if args.get("query") is .Some(qv) && !qv.is_null() {
+        let .Some(s) = qv.as_str() else { write_tool_text_str(mut out, "query: expected string", true); return }
+        query = s.clone()
+    }
+    let limit: u64 = 15
+    if args.get("limit") is .Some(lv) && !lv.is_null() {
+        let .Some(n) = lv.as_u64() else { write_tool_text_str(mut out, "limit: expected non-negative integer", true); return }
+        limit = n
+    }
+    let offset: u64 = 0
+    if args.get("offset") is .Some(ov) && !ov.is_null() {
+        let .Some(n) = ov.as_u64() else { write_tool_text_str(mut out, "offset: expected non-negative integer", true); return }
+        offset = n
+    }
+    if guide_answers(query) {
+        write_tool_text_str(mut out, SCENE_DESIGN_GUIDE, false)
+        return
+    }
+    let body = std.bytes.Bytes.with_capacity(4096)
+    search_into(query, limit, offset, srv.sip, mut body)
+    if guide_concerns(query) {
+        // C02-20: keep block 0 valid JSON and put the guide hint in block 1.
+        write_tool_two_texts(mut out, body.view_of(), "How scenes should look: `$SEE_GUIDE`")
+    } else {
+        write_tool_text(mut out, body.view_of(), false)
+    }
+}
+
+/// Run `history_undo` with C02-07 ownership verification when `expected` is omitted.
+priv fn run_guarded_undo(mut srv: Server, params_raw: [u8]) -> Result<std.bytes.Bytes, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+{
+    let has_expected = false
+    let steps: u64 = 1
+    let has_steps = false
+    let steps_raw = std.bytes.Bytes.new()
+    if params_raw.len() > 0 {
+        let opts = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+        if (try std.json.Doc.parse_bytes_with(params_raw, opts)) is .Ok(pd) {
+            let pr = pd.root()
+            if pr.get("expected") is .Some(ev) && ev.as_str() is .Some(es) && !es.is_empty() {
+                has_expected = true
+            }
+            if pr.get("steps") is .Some(sv) && !sv.is_null() {
+                has_steps = true
+                steps_raw.push_bytes(sv.raw_bytes())
+                if sv.as_u64() is .Some(sn) && sn > 0 { steps = sn }
+            }
+        }
+    }
+    let final_params = std.bytes.Bytes.new()
+    final_params.push_bytes(params_raw)
+    if !has_expected {
+        // Query active collection so a collection switch cannot mask another
+        // caller's head version (C02-07).
+        let collection = ""
+        let st_rep = daemon_call(mut srv.conn, "status", "", srv.caller_by, false)
+        if st_rep.ok {
+            let opts = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+            if (try std.json.Doc.parse_bytes_with(st_rep.result_json.view_of(), opts)) is .Ok(sd) {
+                if sd.root().get("collection") is .Some(cv) && cv.as_str() is .Some(cs) {
+                    collection = cs.clone()
+                }
+            }
+        }
+        let lim = std.num.clamp(if steps > 180 { 200 } else { steps + 20 }, 20, 200)
+        let lp = std.bytes.Bytes.with_capacity(96)
+        lp.push_str("{\"limit\":")
+        lp.push_u64(lim)
+        if !collection.is_empty() {
+            lp.push_str(",\"collection\":")
+            std.json.push_str(mut lp, collection)
+        }
+        lp.push_byte('}')
+        let list_rep = daemon_call(mut srv.conn, "history_list", lp.view_of(), srv.caller_by, false)
+        if !list_rep.ok {
+            return .Err(format_history_error("history_list", list_rep))
+        }
+        let latest = match check_undo_ownership(list_rep.result_json.view_of(), srv.caller_by, steps) {
+            .Ok(id) => id.clone(),
+            .Err(em) => return .Err(em.clone()),
+        }
+        if !latest.is_empty() {
+            final_params.clear()
+            final_params.push_byte('{')
+            if has_steps {
+                final_params.push_str("\"steps\":")
+                final_params.push_bytes(steps_raw.view_of())
+                final_params.push_byte(',')
+            }
+            final_params.push_str("\"expected\":")
+            std.json.push_str(mut final_params, latest)
+            final_params.push_byte('}')
+        }
+    }
+    let rep = daemon_call(mut srv.conn, "history_undo", final_params.view_of(), srv.caller_by, false)
+    if !rep.ok {
+        return .Err(format_history_error("history_undo", rep))
+    }
+    let r = rep.result_json
+    .Ok(move r)
+}
+
+priv fn handle_history(mut srv: Server, args: std.json.DocNode, mut out: std.bytes.Bytes)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+{
+    let params = std.bytes.Bytes.with_capacity(128)
+    let method = match build_history_rpc(args, mut params) {
+        .Ok(m) => m.clone(),
+        .Err(e) => { server_err_result(srv, e, mut out); return },
+    }
+    if method == "history_undo" {
+        match run_guarded_undo(mut srv, params.view_of()) {
+            .Ok(res) => write_tool_text(mut out, res.view_of(), false),
+            .Err(e) => server_err_result(srv, e, mut out),
+        }
+        return
+    }
+    let rep = daemon_call(mut srv.conn, method, params.view_of(), srv.caller_by, false)
+    if !rep.ok {
+        server_err_result(srv, format_history_error(method, rep), mut out)
+        return
+    }
+    if method == "history_list" {
+        let marked = std.bytes.Bytes.with_capacity(rep.result_json.len() + 128)
+        mark_mine_into(rep.result_json.view_of(), srv.caller_by, mut marked)
+        write_tool_text(mut out, marked.view_of(), false)
+        return
+    }
+    write_tool_text(mut out, rep.result_json.view_of(), false)
+}
+
+/// Matches `compact.rs::for_apply_tool`: routes plain `call("apply", {revision, ...})`
+/// through `handle_apply` so the caller gets contact sheets and `look`.
+priv fn is_for_apply_tool(method: str, params: Option<std.json.DocNode>) -> bool {
+    if method != "apply" { return false }
+    let .Some(p) = params else { return false }
+    if !p.is_object() { return false }
+    let plain = match p.get("live") {
+        .None => true,
+        .Some(lv) => lv.as_bool() == .Some(false),
+    }
+    if !plain { return false }
+    if p.get("revision") is .Some(rv) { rv.as_u64().is_some() } else { false }
+}
+
+priv fn handle_call(mut srv: Server, args: std.json.DocNode, sens: bool, mut out: std.bytes.Bytes)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+{
+    if reject_unknown_keys(args, ["method", "params"]) is .Some(e) {
+        server_err_result(srv, e, mut out)
+        return
+    }
+    let .Some(mv) = args.get("method") else {
+        write_tool_text_str(mut out, "method: give an engine method name (use `search` to find one)", true)
+        return
+    }
+    let .Some(mraw) = mv.as_str() else {
+        write_tool_text_str(mut out, "method: expected string", true)
+        return
+    }
+    let method = mraw.trim()
+    if method.is_empty() {
+        write_tool_text_str(mut out, "method: give an engine method name (use `search` to find one)", true)
+        return
+    }
+    if is_streaming_method(method) {
+        server_err_result(srv, "`$method` opens a streaming connection and cannot be invoked through `call`; use `run` with `isocast.wait(...)` for events or `snapshot`/`frame` for pictures", mut out)
+        return
+    }
+    let params_opt = args.get("params")
+    let has_params = params_opt is .Some(pv) && !pv.is_null()
+    let eff_params: Option<std.json.DocNode> = if has_params { params_opt } else { Option.None }
+    if eff_params is .Some(pv) && !pv.is_object() {
+        write_tool_text_str(mut out, "params: expected object", true)
+        return
+    }
+    // C02-11: enforce policy BEFORE connecting to isocastd.
+    if check_agent_may_call(method, eff_params) is .Some(denied) {
+        server_err_result(srv, denied, mut out)
+        return
+    }
+    if is_for_apply_tool(method, eff_params) {
+        if eff_params is .Some(pv) {
+            let stripped = std.bytes.Bytes.with_capacity(pv.raw_bytes().len())
+            write_obj_without(mut stripped, pv, "by", "live")
+            let opts = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+            if (try std.json.Doc.parse_bytes_with(stripped.view_of(), opts)) is .Ok(ad) {
+                handle_apply(mut srv, ad.root(), sens, mut out)
+                if sens { stripped.zeroize() }
+                return
+            }
+        }
+    }
+    if method == "status" {
+        let detail = false
+        if eff_params is .Some(pv) {
+            if reject_unknown_keys(pv, ["detail"]) is .Some(e) {
+                server_err_result(srv, e, mut out)
+                return
+            }
+            if pv.get("detail") is .Some(dv) {
+                let .Some(b) = dv.as_bool() else {
+                    write_tool_text_str(mut out, "detail: expected boolean", true)
+                    return
+                }
+                detail = b
+            }
+        }
+        let rep = daemon_call(mut srv.conn, "status", "", srv.caller_by, false)
+        if !rep.ok {
+            server_err_result(srv, rep.error_msg, mut out)
+            return
+        }
+        if detail {
+            write_tool_text(mut out, rep.result_json.view_of(), false)
+        } else {
+            let compact = std.bytes.Bytes.with_capacity(1024)
+            compact_status_into(rep.result_json.view_of(), mut compact)
+            write_tool_text(mut out, compact.view_of(), false)
+        }
+        return
+    }
+    // C02-07: guard `call("history_undo")` identically to `history(undo)`.
+    if method == "history_undo" {
+        let praw = std.bytes.Bytes.new()
+        if eff_params is .Some(pv) { praw.push_bytes(pv.raw_bytes()) }
+        match run_guarded_undo(mut srv, praw.view_of()) {
+            .Ok(res) => write_tool_text(mut out, res.view_of(), false),
+            .Err(e) => server_err_result(srv, e, mut out),
+        }
+        return
+    }
+    // C02-11: never launch a stopped daemon for `shutdown_if_idle`.
+    if method == "shutdown_if_idle" {
+        if eff_params is .Some(pv) {
+            if reject_unknown_keys(pv, []) is .Some(e) {
+                server_err_result(srv, e, mut out)
+                return
+            }
+        }
+        let rep = daemon_call(mut srv.conn, "shutdown_if_idle", "", srv.caller_by, false)
+        if rep.not_running {
+            write_tool_text_str(mut out, "{\"stopped\":true}", false)
+            return
+        }
+        if !rep.ok {
+            server_err_result(srv, rep.error_msg, mut out)
+            return
+        }
+        daemon_disconnect(mut srv.conn)
+        write_tool_text(mut out, rep.result_json.view_of(), false)
+        return
+    }
+    // C02-18: strip spoofable `params.by` on apply/apply_checked/cue_*.
+    let pbuf = std.bytes.Bytes.new()
+    if eff_params is .Some(pv) {
+        if should_strip_by(method) {
+            write_obj_without(mut pbuf, pv, "by", "")
+        } else {
+            pbuf.push_bytes(pv.raw_bytes())
+        }
+    }
+    let rep = daemon_call(mut srv.conn, method, pbuf.view_of(), srv.caller_by, sens)
+    if sens { pbuf.zeroize() }
+    if !rep.ok {
+        server_err_result(srv, rep.error_msg, mut out)
+        return
+    }
+    let is_apply = method == "apply" || method == "apply_checked"
+    write_tool_value_with_images(mut out, rep.result_json.view_of(), is_apply)
+}
+
+priv fn handle_run(mut srv: Server, args: std.json.DocNode, mut out: std.bytes.Bytes)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    if reject_unknown_keys(args, ["code", "timeout_seconds"]) is .Some(e) {
+        server_err_result(srv, e, mut out)
+        return
+    }
+    let .Some(cv) = args.get("code") else {
+        write_tool_text_str(mut out, "code: required string", true)
+        return
+    }
+    let .Some(code) = cv.as_str() else {
+        write_tool_text_str(mut out, "code: expected string", true)
+        return
+    }
+    let timeout_secs = 60.0
+    let timeout_raw = std.bytes.Bytes.new()
+    if args.get("timeout_seconds") is .Some(tv) && !tv.is_null() {
+        let .Some(t) = tv.as_f64() else {
+            write_tool_text_str(mut out, "timeout_seconds: expected number", true)
+            return
+        }
+        // C02-23: strictly enforce [0.1, 300.0] (also rejects NaN/Inf).
+        if !(t >= 0.1 && t <= 300.0) {
+            write_tool_text_str(mut out, "timeout_seconds: must be between 0.1 and 300", true)
+            return
+        }
+        timeout_secs = t
+        timeout_raw.push_bytes(tv.raw_bytes())
+    }
+    let res = std.bytes.Bytes.new()
+    if run_js_subprocess(srv.client_name, code, timeout_secs, timeout_raw.view_of(), mut res) is .Some(e) {
+        server_err_result(srv, e, mut out)
+        return
+    }
+    if res.len() > SHRINK_THRESHOLD { srv.conn.had_large = true }
+    out.push_bytes(res.view_of())
+}
+
+priv fn handle_read_chat(mut srv: Server, engine_method: str, args: std.json.DocNode, mut out: std.bytes.Bytes)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+{
+    if reject_unknown_keys(args, ["after", "limit", "wait_seconds", "sites", "parts"]) is .Some(e) {
+        server_err_result(srv, e, mut out)
+        return
+    }
+    if args.get("after") is .Some(v) && !v.is_null() && v.as_u64().is_none() {
+        write_tool_text_str(mut out, "after: expected non-negative integer", true); return
+    }
+    if args.get("limit") is .Some(v) && !v.is_null() && v.as_u64().is_none() {
+        write_tool_text_str(mut out, "limit: expected integer (1 to 1000)", true); return
+    }
+    if args.get("wait_seconds") is .Some(v) && !v.is_null() && v.as_f64().is_none() {
+        write_tool_text_str(mut out, "wait_seconds: expected number (0 to 30)", true); return
+    }
+    if args.get("parts") is .Some(v) && !v.is_null() && v.as_bool().is_none() {
+        write_tool_text_str(mut out, "parts: expected boolean", true); return
+    }
+    if args.get("sites") is .Some(v) && !v.is_null() && !v.is_array() {
+        write_tool_text_str(mut out, "sites: expected array of strings", true); return
+    }
+    let rep = daemon_call(mut srv.conn, engine_method, args.raw_bytes(), srv.caller_by, false)
+    if !rep.ok {
+        server_err_result(srv, rep.error_msg, mut out)
+        return
+    }
+    // Never log chat text; emit structuredContent matching ChatOnly's outputSchema.
+    write_tool_structured(mut out, rep.result_json.view_of())
+}
+
+/// Dispatch `tools/call`. Returns `Some(rpc_error_message)` only for unknown
+/// tool names (JSON-RPC `-32602`); tool execution errors set `isError: true`.
+priv fn dispatch_tool(
+    mut srv: Server,
+    name: str,
+    args: std.json.DocNode,
+    sens: bool,
+    mut out: std.bytes.Bytes,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if srv.mode is .Chat {
+        if chat_only_engine_method(name) is .Some(eng) {
+            handle_read_chat(mut srv, eng, args, mut out)
+            return .None
+        }
+        return .Some("unknown tool `$name`; available tools: read_chat")
+    }
+    match name {
+        "overview" => handle_overview(mut srv, args, mut out),
+        "apply" => handle_apply(mut srv, args, sens, mut out),
+        "snapshot" => handle_snapshot(mut srv, args, mut out),
+        "history" => handle_history(mut srv, args, mut out),
+        "search" => handle_search(srv, args, mut out),
+        "call" => handle_call(mut srv, args, sens, mut out),
+        "run" => handle_run(mut srv, args, mut out),
+        _ => return .Some("unknown tool `$name`; available tools: overview, apply, snapshot, history, search, call, run"),
+    }
+    .None
+}

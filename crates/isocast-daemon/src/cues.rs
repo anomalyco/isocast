@@ -619,7 +619,7 @@ impl State {
     /// show; overlapping outputs belong to it. Otherwise the first recording
     /// of show B could match a stop planned during a stream-only show A.
     pub(super) fn cue_show(&self) -> u64 {
-        self.output_run + u64::from(self.session.is_none() && !self.streaming())
+        self.output_run + u64::from(!self.recording_started() && !self.streaming_started())
     }
 }
 
@@ -642,7 +642,7 @@ impl Target {
                     .copied()
                     .unwrap_or_default();
                 Some(Self::Streams(
-                    generation + u64::from(!state.streaming_on(args.canvas)),
+                    generation + u64::from(!state.streaming_started_on(args.canvas)),
                 ))
             }
             ("replay.stop" | "replay.save", Arguments::Replay(args)) => {
@@ -650,10 +650,7 @@ impl Target {
             }
             ("recording.stop" | "recording.split" | "recording.pause" | "recording.resume", _) => {
                 Some(Self::Recording(
-                    state
-                        .session
-                        .as_ref()
-                        .map_or(state.next_session + 1, |s| s.id),
+                    state.recording_starts + u64::from(!state.recording_started()),
                 ))
             }
             _ => None,
@@ -694,6 +691,13 @@ fn plugin_refusal(scope: &crate::plugins::Scope, cue: &Cue) -> Option<String> {
     scope
         .method_refusal("cue_set")
         .or_else(|| scope.method_refusal(method))
+        .or_else(|| {
+            if cue.action.action == "program.screenshot" {
+                crate::hotkeys::plugin_screenshot_write_refusal(scope)
+            } else {
+                None
+            }
+        })
 }
 
 /// A setter needs field paths and valid ids. Once accepted, explain a
@@ -1758,7 +1762,7 @@ impl Daemon {
                 );
             }
             let folder = path.parent().unwrap_or(path);
-            let root = crate::projects::root_of(folder);
+            let root = crate::plugin_root_of(field, folder)?;
             crate::plugin_folder_refusal(field, &root, &roots)?;
             if folder != root {
                 let real_dir = folder.symlink_metadata().is_ok_and(|m| m.is_dir());
@@ -1894,7 +1898,7 @@ impl Daemon {
         self.check_cue(state, true)
     }
 
-    fn check_cue(&self, state: &State, claim: bool) -> Result<(), RpcError> {
+    pub(super) fn check_cue(&self, state: &State, claim: bool) -> Result<(), RpcError> {
         DISPATCH.with_borrow_mut(|current| {
             let Some(dispatch) = current else {
                 return Ok(());
@@ -3029,7 +3033,7 @@ mod tests {
             state
                 .file
                 .set_current(("one", "default"), ("One", "Default"));
-            state.next_session = 1;
+            state.recording_starts = 1;
             state.stream_starts.insert(CanvasId::Main, 1);
         }
         let due = {
@@ -3640,5 +3644,185 @@ mod tests {
         assert!(fresh.cues.shared.book.lock().saved_gen < target_gen);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_or_starting_outputs_do_not_orphan_waiting_cues() {
+        let daemon = daemon();
+        daemon.cues.worker.set(()).unwrap();
+        let mut rp_start = cue(
+            "rp-start",
+            CueWhen::AfterSeconds(10),
+            "replay.start",
+            json!({}),
+        );
+        rp_start.only_if_scene = Some("starting".into());
+        daemon
+            .cue_set(set(vec![
+                cue(
+                    "rec-stop",
+                    CueWhen::AfterSeconds(10),
+                    "recording.stop",
+                    json!({}),
+                ),
+                cue(
+                    "str-stop",
+                    CueWhen::AfterSeconds(10),
+                    "streaming.stop",
+                    json!({}),
+                ),
+                cue(
+                    "rp-stop",
+                    CueWhen::AfterSeconds(10),
+                    "replay.stop",
+                    json!({}),
+                ),
+                cue(
+                    "rp-save",
+                    CueWhen::AfterSeconds(10),
+                    "replay.save",
+                    json!({}),
+                ),
+                rp_start,
+            ]))
+            .unwrap();
+        let make_session = |id: u64| crate::Session {
+            id,
+            token: callers::session_token(id),
+            asked: crate::StartParams::default(),
+            stopped_by: Arc::new(crate::Mutex::new(None)),
+            done: Arc::default(),
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            files: Arc::new(crate::Mutex::new(None)),
+            live: Arc::new(crate::Mutex::new(None)),
+            take: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            project: None,
+            started: false,
+        };
+
+        // A starting recording keeps waiting cues matched; failing before
+        // `on_start` leaves `recording_starts` and `output_run` unchanged.
+        {
+            let mut state = daemon.state.lock();
+            state.next_session += 1;
+            let id = state.next_session;
+            state.session = Some(make_session(id));
+        }
+        assert!(daemon.cue_list().cues.iter().all(|c| c.problem.is_none()));
+        daemon.ended(
+            1,
+            Err("failed to start".into()),
+            Event::Stopped {
+                report: None,
+                error: Some("failed to start".into()),
+                project: None,
+                folder: None,
+                session: Some(callers::session_token(1)),
+                by: None,
+                by_itself: false,
+            },
+        );
+        {
+            let state = daemon.state.read();
+            assert_eq!(state.next_session, 1);
+            assert_eq!(state.recording_starts, 0);
+            assert_eq!(state.output_run, 0);
+        }
+        assert!(daemon.cue_list().cues.iter().all(|c| c.problem.is_none()));
+
+        // A stale `replay.start` cue is rejected before `slot.starting` or
+        // `ensure_engine`, without bumping the replay cue generation.
+        let due = {
+            let state = daemon.state.read();
+            let mut book = daemon.cues.shared.book.lock();
+            let entry = book
+                .waiting
+                .iter_mut()
+                .find(|w| w.cue.id == "rp-start")
+                .unwrap();
+            entry.moment = Moment::Wall(Utc::now());
+            book.look(&state).due.pop().unwrap()
+        };
+        daemon.state.lock().scene = Some("live".into());
+        {
+            let _entered = Entered;
+            DISPATCH.set(Some(Dispatch {
+                attempt: Arc::downgrade(&due.attempt),
+                decision: None,
+            }));
+            let err = daemon.replay_start(CanvasId::Main).unwrap_err();
+            assert_eq!(err.code, RpcError::WRONG_STATE, "{err:?}");
+        }
+        assert!(!daemon.state.read().replay.active_on(CanvasId::Main));
+        assert_eq!(daemon.state.read().replay.cue_generation(CanvasId::Main), 1);
+
+        // Cancelled and failed in-flight `replay_start` calls also preserve
+        // waiting replay cues.
+        for cancel in [true, false] {
+            let saved_setup = {
+                let mut state = daemon.state.lock();
+                state.starting = true;
+                state.engine_start_gen += 1;
+                state.engine_start_error = None;
+                state.setup.clone()
+            };
+            let worker = {
+                let daemon = daemon.clone();
+                std::thread::spawn(move || daemon.replay_start(CanvasId::Main))
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !daemon.state.read().replay.active_on(CanvasId::Main) && !worker.is_finished() {
+                assert!(Instant::now() < deadline, "replay_start did not begin");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(daemon.state.read().replay.cue_generation(CanvasId::Main), 1);
+            if cancel {
+                daemon.replay_stop(CanvasId::Main).unwrap();
+            }
+            {
+                let mut state = daemon.state.lock();
+                let start_gen = state.engine_start_gen;
+                state.starting = false;
+                state.setup = None;
+                state.engine_start_error = Some((start_gen, RpcError::FAILED, "no engine".into()));
+            }
+            daemon.engine_ready.notify_all();
+            assert!(worker.join().unwrap().is_err());
+            {
+                let mut state = daemon.state.lock();
+                state.setup = saved_setup;
+                state.engine_start_error = None;
+            }
+            assert!(!daemon.state.read().replay.active_on(CanvasId::Main));
+            assert_eq!(daemon.state.read().replay.cue_generation(CanvasId::Main), 1);
+        }
+        assert!(daemon.cue_list().cues.iter().all(|c| c.problem.is_none()));
+
+        // Once a recording actually reaches `on_start`, cues stay matched while
+        // it runs, and show-bound cues expire only after it ends.
+        {
+            let mut state = daemon.state.lock();
+            state.next_session += 1;
+            let id = state.next_session;
+            state.session = Some(make_session(id));
+            state.note_recording_started(id);
+            state.note_recording_started(id);
+            assert_eq!(state.recording_starts, 1);
+            assert_eq!(state.output_run, 1);
+        }
+        assert!(daemon.cue_list().cues.iter().all(|c| c.problem.is_none()));
+        daemon.state.lock().session = None;
+        for item in daemon.cue_list().cues {
+            match item.id.as_str() {
+                "rec-stop" | "str-stop" => {
+                    assert_eq!(
+                        item.problem.as_deref(),
+                        Some("the show it was set for has ended")
+                    );
+                }
+                "rp-stop" | "rp-save" => assert!(item.problem.is_none(), "{item:?}"),
+                other => panic!("unexpected waiting cue {other}"),
+            }
+        }
     }
 }

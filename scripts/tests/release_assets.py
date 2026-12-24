@@ -87,12 +87,18 @@ with tempfile.TemporaryDirectory() as tmp:
             draft_state["assets"] = [a for a in draft_state["assets"] if a["name"] != p.name] + [entry]
             return ""
         if args[:5] == ("gh", "api", "--method", "PATCH", "repos/anomalyco/isocast/releases/42"):
+            if args[5:] == ("-f", "tag_name=v1.2.3", "-F", "draft=true", "-F", "prerelease=true",
+                            "-f", "name=NOT READY: Isocast 1.2.3 Alpha"):
+                draft_state.update(draft=True, prerelease=True, name="NOT READY: Isocast 1.2.3 Alpha")
+                return json.dumps(draft_state)
             assert args[5:8] == ("-f", "tag_name=v1.2.3", "-f") and args[8].startswith("body=")
             draft_state["body"] = args[8].removeprefix("body=")
             return json.dumps(draft_state)
         raise AssertionError(f"unexpected gh call: {args}")
     release.command = fake_gh
+    draft_state.update(prerelease=False, name="Isocast 1.2.3 Alpha")
     release.attach_windows(out, "1.2.3", dry_run=False)
+    assert draft_state["prerelease"] is True and draft_state["name"].startswith(release.HOLD)
     assert win_unsigned <= {a["name"] for a in draft_state["assets"]}
     assert "**Windows install (unsigned)**" in draft_state["body"]
     assert "More info -> Run anyway" in draft_state["body"]
@@ -121,7 +127,9 @@ with tempfile.TemporaryDirectory() as tmp:
         for i, n in enumerate(sorted(mac | win_unsigned), start=1)
     ]
     draft_state["body"] = "Release notes\n\n**Windows install (unsigned)**\n\nWin note\n\n**Full Changelog**: https://example.test"
+    draft_state.update(prerelease=False, name="Isocast 1.2.3 Alpha")
     release.attach_linux(out, "1.2.3", dry_run=False)
+    assert draft_state["prerelease"] is True and draft_state["name"].startswith(release.HOLD)
     assert linux <= {a["name"] for a in draft_state["assets"]}
     assert win_unsigned <= {a["name"] for a in draft_state["assets"]}
     assert "**Linux install and update**" in draft_state["body"]
@@ -162,4 +170,11 @@ assert not patched and held["prerelease"]
 held.update(draft=True, assets=[{"name": name} for name in mac | linux | win_unsigned])
 release.mark_ready("1.2.3", commit)
 assert len(patched) == 1 and "prerelease=false" in patched[0] and "draft=true" in patched[0]
+# --verify-tag rejects a tag that moved away from metadata["source_commit"].
+try:
+    release.draft_release(Path("unused"), {"version": "1.2.3", "source_commit": "b" * 40}, [], verify_tag=True)
+except ValueError as error:
+    assert "not the built commit" in str(error), error
+else:
+    raise AssertionError("draft_release --verify-tag accepted a mismatched tag commit")
 print("A held draft is marked ready only complete and for the tag's own commit")

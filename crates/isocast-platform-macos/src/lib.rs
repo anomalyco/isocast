@@ -867,9 +867,8 @@ fn raise_qos_scoped() -> Option<Box<dyn std::any::Any>> {
 }
 
 /// A serial dispatch queue at `QOS_CLASS_USER_INTERACTIVE` so live capture
-/// callbacks match [`MacPlatform::real_time_thread`] instead of acquiring
-/// `FrameSlot`'s `parking_lot` mutex (which has no priority inheritance on
-/// macOS) at default QoS.
+/// callbacks match [`MacPlatform::real_time_thread`] instead of running and
+/// acquiring `FrameSlot`'s mutex at default QoS.
 pub(crate) fn interactive_queue(
     label: &str,
 ) -> dispatch2::DispatchRetained<dispatch2::DispatchQueue> {

@@ -39,8 +39,8 @@ class PrChecks(unittest.TestCase):
         self.assertIn("screenshot", found[0])
 
     def test_ui_paths(self):
-        self.assertTrue(pr_checks.touches_ui(["crates/isocast-app/ui/app.js"]))
-        self.assertFalse(pr_checks.touches_ui(["crates/isocast-app/src/main.rs"]))
+        self.assertTrue(pr_checks.touches_ui(["crates/isocast-rune/src/app.rs"]))
+        self.assertFalse(pr_checks.touches_ui(["crates/isocast-engine/src/lib.rs"]))
         self.assertFalse(pr_checks.touches_ui(["docs/crates/isocast-rune/x.md"]))
 
     def test_markdown_image_counts(self):

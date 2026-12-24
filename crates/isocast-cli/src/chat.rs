@@ -103,7 +103,6 @@ enum Edit {
 }
 
 pub fn run(args: Chat) -> Result<ExitCode> {
-    let mut client = Client::connect_or_launch()?;
     if let Some(command) = args.command {
         let (site, name, add) = match command {
             Edit::Add { site, channel } => (site, channel, true),
@@ -115,6 +114,7 @@ pub fn run(args: Chat) -> Result<ExitCode> {
         let channel = isocast_protocol::ChatSource::new(name)
             .login()
             .map_err(|e| anyhow!("channel: {e}"))?;
+        let mut client = Client::connect_or_launch()?;
         let live: Live = client.call(Method::Get(None))?;
         let Some(setup) = live.setup else {
             bail!("there is no live setup; apply one first")
@@ -152,8 +152,8 @@ pub fn run(args: Chat) -> Result<ExitCode> {
         after: args.after,
         ..Default::default()
     };
+    let mut client = Some(Client::connect_or_launch()?);
     let mut output = io::stdout().lock();
-    let mut client = Some(client);
     let mut backoff = MIN_BACKOFF;
     loop {
         let Some(conn) = client.as_mut() else {

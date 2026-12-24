@@ -24,17 +24,31 @@ pub(super) fn identify(symbol: usize) -> Option<(PathBuf, Option<String>)> {
     lookup.result
 }
 
-unsafe extern "C" fn visit(info: *mut dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
-    // SAFETY: the loader supplies live native program headers for this callback;
-    // data is identify's exclusive borrow. All address reads below are confined
-    // to the object owning the symbol, held loaded by its OpenH264API.
-    let (info, lookup) = unsafe { (&*info, &mut *data.cast::<Lookup>()) };
-    if info.dlpi_phnum == 0 || info.dlpi_phdr.is_null() {
+const MIN_PHDR_INFO_SIZE: usize = std::mem::offset_of!(dl_phdr_info, dlpi_phnum) + size_of::<u16>();
+
+unsafe extern "C" fn visit(info: *mut dl_phdr_info, size: usize, data: *mut c_void) -> c_int {
+    if info.is_null() || data.is_null() || size < MIN_PHDR_INFO_SIZE {
+        return 0;
+    }
+    // SAFETY: `size >= MIN_PHDR_INFO_SIZE` covers `dlpi_addr`, `dlpi_name`,
+    // `dlpi_phdr` and `dlpi_phnum`; read them via raw pointers rather than
+    // forming `&dl_phdr_info`, which would require trailing optional fields.
+    // `data` is `identify`'s exclusive borrow.
+    let (dlpi_addr, dlpi_name, dlpi_phdr, dlpi_phnum, lookup) = unsafe {
+        (
+            (&raw const (*info).dlpi_addr).read(),
+            (&raw const (*info).dlpi_name).read(),
+            (&raw const (*info).dlpi_phdr).read(),
+            (&raw const (*info).dlpi_phnum).read(),
+            &mut *data.cast::<Lookup>(),
+        )
+    };
+    if dlpi_phnum == 0 || dlpi_phdr.is_null() {
         return 0;
     }
     // SAFETY: the loader's non-null phdr array spans phnum initialized native headers for this visit.
-    let headers = unsafe { slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum.into()) };
-    let base = info.dlpi_addr as usize;
+    let headers = unsafe { slice::from_raw_parts(dlpi_phdr, dlpi_phnum.into()) };
+    let base = dlpi_addr as usize;
     let mapped = |addr: usize, size: usize, required_flags: u32| {
         headers
             .iter()
@@ -49,15 +63,15 @@ unsafe extern "C" fn visit(info: *mut dl_phdr_info, _: usize, data: *mut c_void)
             })
     };
     // Only compare the symbol's address: its code may be execute-only.
-    if !mapped(lookup.symbol, 1, 0) || info.dlpi_name.is_null() {
+    if !mapped(lookup.symbol, 1, 0) || dlpi_name.is_null() {
         return 0;
     }
     // SAFETY: dlpi_name is the loader's NUL-terminated path.
-    let path = unsafe { CStr::from_ptr(info.dlpi_name) };
+    let path = unsafe { CStr::from_ptr(dlpi_name) };
     let readable = |addr, size| mapped(addr, size, libc::PF_R);
     let soname = (|| {
         let dynamic = headers.iter().find(|h| h.p_type == PT_DYNAMIC)?;
-        let addr = base.checked_add(dynamic.p_vaddr as usize)?;
+        let addr = base.wrapping_add(dynamic.p_vaddr as usize);
         let size = dynamic.p_memsz as usize;
         // ElfW(Dyn): one native tag followed by one native word. Never walk
         // beyond the segment even if a library has no DT_NULL terminator.
@@ -82,7 +96,7 @@ unsafe extern "C" fn visit(info: *mut dl_phdr_info, _: usize, data: *mut c_void)
         let strings = if readable(strings, size) {
             strings
         } else {
-            base.checked_add(strings)?
+            base.wrapping_add(strings)
         };
         if !readable(strings, size) || offset >= size {
             return None;
@@ -148,10 +162,57 @@ mod tests {
                 symbol,
                 result: None,
             };
+            // Short `size` is rejected before reading fields.
+            // SAFETY: info and lookup are valid; visit must not read past `size`.
+            assert_eq!(
+                unsafe {
+                    visit(
+                        &raw mut info,
+                        MIN_PHDR_INFO_SIZE - 1,
+                        (&raw mut lookup).cast(),
+                    )
+                },
+                0
+            );
+            assert!(lookup.result.is_none());
             // SAFETY: headers, path, entries, string table and lookup live through the call.
-            let matched = unsafe { visit(&raw mut info, 0, (&raw mut lookup).cast()) };
+            let matched =
+                unsafe { visit(&raw mut info, MIN_PHDR_INFO_SIZE, (&raw mut lookup).cast()) };
             assert_eq!(matched, 1);
             assert_eq!(lookup.result.unwrap().1.as_deref(), expected);
         }
+
+        // Negative load bias (wrapped `dlpi_addr`) matches PT_DYNAMIC and base-relative DT_STRTAB.
+        let bias = 0usize.wrapping_sub(0x10_000);
+        let rel_strings = strings.wrapping_sub(bias);
+        let rel_entries = [[5, rel_strings], [10, len], [14, 0], [0, 0]];
+        let rel_dynamic = (rel_entries.as_ptr() as usize).wrapping_sub(bias);
+        let rel_size = size_of_val(&rel_entries);
+        let headers = [
+            header(PT_LOAD, libc::PF_X, symbol.wrapping_sub(bias), 1),
+            header(PT_DYNAMIC, libc::PF_R, rel_dynamic, rel_size),
+            header(PT_LOAD, libc::PF_R, rel_dynamic, rel_size),
+            header(PT_LOAD, libc::PF_R, rel_strings, len),
+        ];
+        // SAFETY: dl_phdr_info consists of integers and nullable raw pointers.
+        let mut info: dl_phdr_info = unsafe { std::mem::zeroed() };
+        info.dlpi_addr = bias as _;
+        info.dlpi_name = name.as_ptr();
+        info.dlpi_phdr = headers.as_ptr();
+        info.dlpi_phnum = headers.len() as _;
+        let mut lookup = Lookup {
+            symbol,
+            result: None,
+        };
+        // SAFETY: headers, path, rel_entries, string table and lookup live through the call.
+        let matched = unsafe {
+            visit(
+                &raw mut info,
+                size_of::<dl_phdr_info>(),
+                (&raw mut lookup).cast(),
+            )
+        };
+        assert_eq!(matched, 1);
+        assert_eq!(lookup.result.unwrap().1.as_deref(), Some("libtest.so"));
     }
 }

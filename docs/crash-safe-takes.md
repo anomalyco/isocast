@@ -15,13 +15,22 @@ keeps every complete sample it finds, even when audio and video end at
 different times. The common recoverable duration is a conservative watermark,
 not an instruction to trim the longer tracks.
 
-For this release only, launch the engine with `ISOCAST_CRASH_SAFE=0` to use
-the legacy AVAssetWriter path. `false`, `no` and `off` also disable it. Restart
+On macOS, launching the engine with `ISOCAST_CRASH_SAFE=0` still selects the
+legacy AVAssetWriter path (added as a temporary fallback in 0.0.5 and kept for
+fallback and comparison runs). `false`, `no` and `off` also disable it. Restart
 the engine after changing its environment; setting a variable on a CLI that
 connects to an already-running engine does not change its writer. This fallback
 restores the old ~2 s crash-loss window and unknown pause recovery length.
 It does not disable repair of crash-safe files recorded earlier. There is no
 new setup field or UI-only setting.
+
+Windows and Linux write crash-safe fragmented MOV/MP4 files through the
+portable `isocast-mux` crate (500 ms default fragment interval, `sync_data` on
+commit/pause and finish; Linux also sets `sync_every` to 1 s, while Windows
+uses the default `None`). On macOS (`CrashSafeWriter`) and Linux,
+`FileWriter::keep` also checks roughly once a second whether an open recording
+file was deleted or moved and restores a deleted file from the open handle via
+`isocast-mux`'s `Keeper` (the legacy `AVAssetWriter` path does not).
 
 Recording encoders use the same process-wide first-picture gate as the legacy
 writer and streaming: protected program first, then largest ISO first, at
@@ -291,7 +300,8 @@ launch finishes the job) keep every file.
 
 ## Remaining qualification and future work
 
-- Remove the temporary legacy-writer environment fallback after one release;
+- Remove the legacy macOS `AVAssetWriter` fallback (`ISOCAST_CRASH_SAFE=0`,
+  still present past 0.0.5);
   `committed_seconds` in the app's REC details is a separate UI follow-up.
 - QuickTime Player / Final Cut / Premiere import checks of both the finished
   files and an unfinished (fragmented) file on a Mac with a desktop; so far

@@ -375,8 +375,16 @@ pub(super) fn write_files<W: FileWriter>(
                 let wall = now();
                 if looked.elapsed() >= super::SPACE_CHECK_INTERVAL {
                     looked = std::time::Instant::now();
-                    if let Some(message) = active.as_mut().and_then(OpenFile::look) {
-                        tell(message);
+                    if let Some(file) = active.as_mut() {
+                        if let Some(message) = file.look() {
+                            tell(message);
+                        }
+                        if next.is_none()
+                            && failure.is_ok()
+                            && let Some(message) = file.check_split()
+                        {
+                            tell(message);
+                        }
                     }
                 }
                 if iso {
@@ -1374,6 +1382,8 @@ struct OpenFile<W: FileWriter> {
     lost_packets: u64,
     /// The writer commits on demand (see `FileWriter::crash_safe`).
     crash_safe: bool,
+    /// Whether a `FileWriter::needs_split` warning was already emitted.
+    split_warned: bool,
     /// Latest video delivery on the uncut clock, paused or not.
     newest_input: Option<Time>,
     refusals: IsoStallTimer,
@@ -1429,6 +1439,7 @@ impl<W: FileWriter> OpenFile<W> {
             clock,
             lost_packets: 0,
             crash_safe,
+            split_warned: false,
             newest_input: None,
             refusals: IsoStallTimer::default(),
         }
@@ -1490,6 +1501,17 @@ impl<W: FileWriter> OpenFile<W> {
         };
         self.kept(kept.back);
         Some(kept.message)
+    }
+
+    fn check_split(&mut self) -> Option<String> {
+        if self.split_warned || !self.writer.needs_split() {
+            return None;
+        }
+        self.split_warned = true;
+        Some(format!(
+            "{}: approaching the file's sample index limit; split the recording soon to avoid stopping this output",
+            self.plan.source
+        ))
     }
 
     fn kept(&self, back: Option<std::path::PathBuf>) {
@@ -2129,8 +2151,8 @@ mod tests {
             commit_done: AtomicU64::new(0),
             stopped: Default::default(),
             stalled: AtomicBool::new(false),
-            failed_report: parking_lot::Mutex::new(None),
-            encoder: parking_lot::Mutex::new(None),
+            failed_report: crate::record::Lock::new(None),
+            encoder: crate::record::Lock::new(None),
             back: Default::default(),
             audio: Vec::new(),
             audio_timing: Vec::new(),
@@ -2774,10 +2796,7 @@ mod tests {
         use super::super::{STALL_AFTER, live_status};
         use std::time::Duration;
 
-        let shared = Shared {
-            epoch: Time::from_nanos(1_271_969_827_375),
-            end: AtomicI64::new(i64::MAX),
-        };
+        let shared = Shared::new(Time::from_nanos(1_271_969_827_375));
         let at = |seconds| shared.epoch.add_ticks(seconds, 1);
         // Split after a two-second pause. The first picture is 4½ slots
         // into this take, as on a 30 fps canvas with a 60 fps main grid.
@@ -2963,6 +2982,41 @@ mod tests {
     }
 
     #[test]
+    fn needs_split_warns_once_per_open_file() {
+        struct NearLimit(bool);
+        impl FileWriter for NearLimit {
+            type Frame = ();
+            fn start(&mut self, _: Time) -> Result<()> {
+                Ok(())
+            }
+            fn append_video(&mut self, _: &(), _: Time) -> Result<bool> {
+                Ok(true)
+            }
+            fn append_audio(&mut self, _: usize, _: &[f32], _: Time) -> Result<bool> {
+                Ok(true)
+            }
+            fn needs_split(&self) -> bool {
+                self.0
+            }
+            fn finish(self, _: Time) -> Result<crate::Finished> {
+                Ok(crate::Finished::default())
+            }
+            fn cancel(self) {}
+        }
+
+        let epoch = Time::from_nanos(0);
+        let clock = Arc::new(RecordingClock::new(epoch, [30].into_iter()));
+        let mut file = OpenFile::new(NearLimit(false), plan("program", epoch), clock.clone());
+        assert!(file.check_split().is_none());
+        file.writer.0 = true;
+        let msg = file.check_split().expect("warns once near sample limit");
+        assert!(msg.contains("program") && msg.contains("split"), "{msg}");
+        assert!(file.check_split().is_none());
+        let mut next = OpenFile::new(NearLimit(true), plan("program", epoch), clock);
+        assert!(next.check_split().is_some());
+    }
+
+    #[test]
     fn idle_program_writer_polls_device_and_tap_guards_retain() {
         use std::sync::mpsc::TrySendError;
 
@@ -2994,10 +3048,7 @@ mod tests {
         let (_split_tx, split_rx) = split_channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (_fault_tx, fault_rx) = std::sync::mpsc::channel();
-        let shared = Shared {
-            epoch,
-            end: AtomicI64::new(Time::MAX.as_nanos()),
-        };
+        let shared = Shared::new(epoch);
         let clock = Arc::new(RecordingClock::new(epoch, [30].into_iter()));
         let handle = {
             let polls = polls.clone();
@@ -3050,6 +3101,23 @@ mod tests {
             out.video(&(), epoch, 0, never_retain),
             Err(TrySendError::Disconnected(_))
         ));
+
+        fn only_streaming(_: &(), usage: crate::FrameUse) -> Option<()> {
+            (usage == crate::FrameUse::Streaming).then_some(())
+        }
+        fn only_recording(_: &(), usage: crate::FrameUse) -> Option<()> {
+            (usage == crate::FrameUse::Recording).then_some(())
+        }
+        let (live_tx, _live_rx) = super::super::tap::channel::<()>(1, Arc::new(AtomicU64::new(0)));
+        let live_out = super::super::tap::Output::from(live_tx);
+        assert!(live_out.video(&(), epoch, 0, only_streaming).is_ok());
+        assert!(matches!(
+            live_out.video(&(), epoch, 0, only_recording),
+            Err(TrySendError::Full(_))
+        ));
+        let (rec_tx, _rec_rx) = super::super::tap::recording::<()>(0);
+        let rec_out = super::super::tap::Output::from(rec_tx);
+        assert!(rec_out.video(&(), epoch, 0, only_recording).is_ok());
     }
 
     #[test]
@@ -3141,10 +3209,7 @@ mod tests {
         let (split_tx, split_rx) = split_channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (_fault_tx, fault_rx) = std::sync::mpsc::channel();
-        let shared = Arc::new(Shared {
-            epoch: sec(0),
-            end: AtomicI64::new(Time::MAX.as_nanos()),
-        });
+        let shared = Arc::new(Shared::new(sec(0)));
         let clock = Arc::new(RecordingClock::new(sec(0), [30].into_iter()));
         let handle = {
             let (shared, wall, warnings) = (shared.clone(), wall.clone(), warnings.clone());
@@ -3373,10 +3438,7 @@ mod tests {
         let (split_tx, split_rx) = split_channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (_fault_tx, fault_rx) = std::sync::mpsc::channel();
-        let shared = Arc::new(Shared {
-            epoch: ms(0),
-            end: AtomicI64::new(Time::MAX.as_nanos()),
-        });
+        let shared = Arc::new(Shared::new(ms(0)));
         let clock = Arc::new(RecordingClock::new(ms(0), [30].into_iter()));
         let handle = {
             let (shared, wall, v0, s0) = (shared.clone(), wall.clone(), v0.clone(), s0.clone());

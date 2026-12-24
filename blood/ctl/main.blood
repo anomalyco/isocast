@@ -1,0 +1,205 @@
+/// Standalone libSystem-only thin local CLI for Isocast (Blood v0.0.21).
+///
+/// Fast-paths `--version` and `--help` before reading env vars, opening files,
+/// seeding randomness, or touching sockets. Creates zero log files, never
+/// starts a recording/stream unless asked, and never prints stream keys.
+namespace isocast_ctl
+
+priv const HELP_TEXT: str = "Usage: isocast-ctl [OPTIONS] <COMMAND> [ARGS...]\n\nFast, libSystem-only local CLI for isocastd. Unknown, remote (--engine),\nand heavy commands (mcp, setup schema, record --isolated, apply --checked,\n.toml files, stream key/destination/speed-test, chat add/remove) delegate\nto sibling `isocast` (or $$ISOCAST_CLI).\n\nCommands:\n  status                         Engine, scene, cover, stream, replay status\n  overview                       Compact summary of setup, scenes, sources\n  get [--resolved] [--canvas ID] Live setup and revision\n  apply [FILE|-] [--patch JSON] --revision N [--live] [-m MSG]\n  scene [list|switch|preview|take]  Scene control (`scene <ID>` switches)\n  source [list|mute|unmute|toggle-mute|show|hide]  Source audio/visibility\n  cover [on|off|toggle|status]   Hide/restore all outputs and mute mics\n  record [start|stop|pause|resume|split|marker]    Recording control\n  stream [start|stop|status]     Stream control (--canvas, --only)\n  replay [start|stop|save|status] Replay buffer control (--canvas)\n  chat [read] [--follow]         Read chat (--site, --after, --limit, --parts)\n  watch [--levels] [--kinds A,B] [--except A,B]    Stream live events\n  call <method> [json|-]         Call any non-streaming JSON-RPC method\n\nGlobal options:\n  --json           Print compact JSON (NDJSON for watch / chat --follow)\n  --pretty         Print indented JSON (implies --json)\n  --socket PATH    Override ISOCAST_SOCKET / default daemon socket\n  --by LABEL       Author label recorded in history (default: ctl, max 80 B)\n  --engine NAME    `local` (default); any other delegates to `isocast`\n  -h, --help       Print help\n  -V, --version    Print version\n\nExit codes: 0 ok, 1 engine/I/O error, 2 usage, 3 daemon unreachable, 127 no isocast\n"
+
+priv fn is_native_cmd(cmd: str) -> bool {
+    match cmd {
+        "status" | "overview" | "get" | "apply" | "scene" | "source"
+        | "cover" | "record" | "stream" | "replay" | "chat" | "watch"
+        | "call" => true,
+        _ => false,
+    }
+}
+
+priv fn sub_help(cmd: str) -> str {
+    match cmd {
+        "status" => "Usage: isocast-ctl status [--json]\n",
+        "overview" => "Usage: isocast-ctl overview [--json]\n",
+        "get" => "Usage: isocast-ctl get [--resolved [--canvas ID]] [--json]\n",
+        "apply" => "Usage: isocast-ctl apply (FILE.json | - | --patch JSON|-) --revision N [--live] [-m MSG] [--json]\n       (--checked and .toml files delegate to `isocast`)\n",
+        "scene" => "Usage: isocast-ctl scene [list [--canvas ID] | switch ID [TR] | preview (ID|--clear) | take [TR]] [--canvas ID] [--json]\n       TR: --cut | --fade MS | --transition KIND|JSON [--duration MS]\n",
+        "source" => "Usage: isocast-ctl source [list | mute ID | unmute ID | toggle-mute ID | (show|hide) ID [--scene S|--all-scenes]] [--json]\n",
+        "cover" => "Usage: isocast-ctl cover [on [--reason TEXT] | off | toggle [--reason TEXT] | status] [--json]\n",
+        "record" => "Usage: isocast-ctl record (start [SETUP.json] [--folder DIR] [--seconds N] | stop [--wait] [--session ID] | pause | resume | split | marker [LABEL] [--back SEC]) [--json]\n       (`record --isolated ...` or `record FILE` delegates to `isocast`)\n",
+        "stream" => "Usage: isocast-ctl stream [start|stop|status] [--canvas ID] [--only ID]... [--json]\n       (other subcommands delegate to `isocast`)\n",
+        "replay" => "Usage: isocast-ctl replay [start|stop|save|status] [--canvas ID] [--json]\n",
+        "chat" => "Usage: isocast-ctl chat [read] [--follow] [--site SITE] [--after SEQ] [--limit 1..1000] [--parts] [--json]\n",
+        "watch" => "Usage: isocast-ctl watch [--levels] [--kinds A,B] [--except A,B] [--json]\n",
+        "call" => "Usage: isocast-ctl call <method> [json|-] [--json|--pretty]\n",
+        _ => HELP_TEXT,
+    }
+}
+
+priv fn dispatch(mut ctx: Ctx, cmd: str, tail: [str]) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    match cmd {
+        "status" => cmd_status(mut ctx, tail),
+        "overview" => cmd_overview(mut ctx, tail),
+        "get" => cmd_get(mut ctx, tail),
+        "apply" => cmd_apply(mut ctx, tail),
+        "scene" => cmd_scene(mut ctx, tail),
+        "source" => cmd_source(mut ctx, tail),
+        "cover" => cmd_cover(mut ctx, tail),
+        "record" => cmd_record(mut ctx, tail),
+        "stream" => cmd_stream(mut ctx, tail),
+        "replay" => cmd_replay(mut ctx, tail),
+        "chat" => cmd_chat(mut ctx, tail),
+        "watch" => cmd_watch(mut ctx, tail),
+        "call" => cmd_call(mut ctx, tail),
+        _ => delegate_exec(ctx.g, false, false),
+    }
+}
+
+/// Program entry point.
+pub fn main() -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    // Zero-overhead fast path for `--version` / `--help` / no args.
+    let a0 = std.sys.Env.arg(0)
+    match a0 {
+        .None => return stdout_str(HELP_TEXT),
+        .Some(first) => {
+            if std.sys.Env.arg(1).is_none() {
+                if first == "-V" || first == "--version" {
+                    return stdout_str("isocast-ctl $CTL_VERSION\n")
+                }
+                if first == "-h" || first == "--help" {
+                    return stdout_str(HELP_TEXT)
+                }
+            }
+        },
+    }
+    let raw = std.os.args()
+    let g = match parse_globals(raw) {
+        .Ok(opts) => opts,
+        .Err(e) => return usage_err(e),
+    }
+    if g.version { return stdout_str("isocast-ctl $CTL_VERSION\n") }
+    if g.rest.is_empty() {
+        return stdout_str(HELP_TEXT)
+    }
+    let cmd = g.rest[0].clone()
+    if cmd.starts_with("-") {
+        return usage_err("unknown option \"$cmd\" (run `isocast-ctl --help`)")
+    }
+    if g.help {
+        if is_native_cmd(cmd) { return stdout_str(sub_help(cmd)) }
+        return delegate_exec(g, false, false)
+    }
+    let eff_engine = if !g.engine.is_empty() {
+        g.engine.clone()
+    } else {
+        std.sys.Env.var_non_empty("ISOCAST_ENGINE") ?? "local"
+    }
+    if eff_engine != "local" || !is_native_cmd(cmd) {
+        return delegate_exec(g, cmd == "record", false)
+    }
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+    let tail_vec: Vec<str> = []
+    for i in 1..g.rest.len() { tail_vec.push(g.rest[i].clone()) }
+    let sock = g.socket.clone()
+    let ctx = Ctx {
+        g: move g,
+        conn: conn_new(sock),
+        scrub: scrubber_new(),
+    }
+    let rc = dispatch(mut ctx, cmd, tail_vec.view_of())
+    conn_close(mut ctx.conn)
+    scrubber_clear(mut ctx.scrub)
+    rc
+}
+
+test "global parsing and delegation argv stripping" {
+    let raw: Vec<str> = ["--socket", "/tmp/x.sock", "--by=deck", "record", "--isolated", "--seconds", "2", "--pretty", "--json"]
+    let g = match parse_globals(raw) {
+        .Ok(x) => x,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert g.socket == "/tmp/x.sock"
+    assert g.by == "deck"
+    assert g.json && g.pretty
+    assert g.rest.len() == 4 && g.rest[0] == "record" && g.rest[1] == "--isolated"
+    let argv = build_delegate_argv("/bin/isocast", g.raw, true, false)
+    assert std.text.join(argv, "|") == "/bin/isocast|record|--seconds|2|--json"
+    let rs: Vec<str> = ["--socket=/tmp/s", "record", "start", "--source", "screen"]
+    let argv2 = build_delegate_argv("/bin/isocast", rs, false, true)
+    assert std.text.join(argv2, "|") == "/bin/isocast|start|--source|screen"
+    assert valid_canvas("main") && valid_canvas("cam-2") && !valid_canvas("Main") && !valid_canvas("")
+}
+
+test "scrubber hides stream keys and rejects duplicate JSON keys" {
+    provide { std.sys.Random.Live } {
+        let sc = scrubber_new()
+        let dup = std.json.Doc.parse("{\"a\":1,\"a\":2}")?
+        assert check_and_learn_json(mut sc, dup.root(), false, 0).is_err()
+        let req = std.json.Doc.parse("{\"key\":\"my_top_secret_key\",\"service\":\"twitch\"}")?
+        assert check_and_learn_json(mut sc, req.root(), true, 0) is .Ok(true)
+        scrubber_learn(mut sc, "my_top")
+        let u = "rtmps://u:p@ingest.example/app/"
+        u.push("secretkey1234567890?tok=1")
+        let resp_s = "{\"stream\":{\"server\":\"$u\",\"key\":\"k99\",\"key_set\":true},\"hotkey\":{\"key\":\"cmd+k\"},\"stream_key\":\"sk9\",\"note\":\"saw my_top_secret_key and live_12345678_abcdefABCDEF\"}"
+        let rb = std.bytes.Bytes.new()
+        rb.push_str(resp_s)
+        let out = std.bytes.Bytes.new()
+        assert scrub_json_into(sc, rb.view_of(), false, mut out)
+        let got = out.to_str()?
+        assert !got.contains("my_top_secret_key") && !got.contains("secret_key")
+        assert !got.contains("secretkey1234567890") && !got.contains("u:p") && !got.contains("tok=1")
+        assert !got.contains("k99") && !got.contains("sk9") && !got.contains("live_12345678")
+        assert got.contains("rtmps://ingest.example/app/[redacted]")
+        assert got.contains("\"cmd+k\"") && got.contains("\"key_set\":true")
+        // Clean server URL without key stays intact.
+        assert scrub_text(sc, "rtmps://ingest.example/app") == "rtmps://ingest.example/app"
+        scrubber_clear(mut sc)
+    }
+}
+
+test "source visibility patch handles keyed, nested, and unkeyed siblings" {
+    let keyed = std.json.Doc.parse("[{\"source\":\"bg\"},{\"id\":\"grp\",\"children\":[{\"source\":\"cam\",\"visible\":true},{\"source\":\"mic\"}]}]")?
+    let out = std.bytes.Bytes.new()
+    assert build_items_vis_patch(keyed.root(), "cam", false, false, 0, mut out) == 1
+    assert out.to_str()? == "[{\"id\":\"grp\",\"children\":[{\"source\":\"cam\",\"visible\":false}]}]"
+
+    // Unkeyed sibling forces full array (and full nested children) so nothing is dropped.
+    let unkeyed = std.json.Doc.parse("[{\"text\":\"hi\"},{\"id\":\"grp\",\"children\":[{\"source\":\"cam\"},{\"source\":\"keep\"}]}]")?
+    assert build_items_vis_patch(unkeyed.root(), "cam", false, false, 0, mut out) == 1
+    let us = out.to_str()?
+    assert us.contains("\"text\":\"hi\"") && us.contains("\"keep\"") && us.contains("\"visible\":false")
+
+    let br_off = std.json.Doc.parse("{\"id\":\"b\",\"kind\":\"browser\"}")?
+    let br_on = std.json.Doc.parse("{\"id\":\"b\",\"kind\":\"browser\",\"control_audio\":true}")?
+    let tone = std.json.Doc.parse("{\"id\":\"t\",\"kind\":\"tone\"}")?
+    assert !source_has_audio(br_off.root()) && source_has_audio(br_on.root()) && source_has_audio(tone.root())
+}
+
+test "compact JSON, transition builder, and watch params" {
+    let ml = std.bytes.Bytes.new()
+    ml.push_str("{\n  \"a\": \"x y\\nz\",\n  \"b\": 1\n}")
+    let cp = std.bytes.Bytes.new()
+    push_compact_json(ml.view_of(), mut cp)
+    assert cp.to_str()? == "{\"a\":\"x y\\nz\",\"b\":1}"
+
+    assert build_transition_json(true, false, 0, "", false, 0) is .Ok("{\"kind\":\"cut\"}")
+    assert build_transition_json(false, true, 250, "", false, 0) is .Ok("{\"kind\":\"fade\",\"duration_ms\":250}")
+    assert build_transition_json(false, false, 0, "{\"kind\":\"swipe\",\"duration_ms\":100}", true, 500)
+        is .Ok("{\"kind\":\"swipe\",\"duration_ms\":500}")
+
+    let kinds: Vec<str> = []
+    let except: Vec<str> = []
+    let wp = std.bytes.Bytes.new()
+    assert !build_watch_params(false, mut kinds, mut except, mut wp)
+    assert wp.to_str()? == "{\"except\":[\"levels\"]}"
+    let k2: Vec<str> = ["scene_changed"]
+    let e2: Vec<str> = []
+    assert build_watch_params(true, mut k2, mut e2, mut wp)
+    assert wp.to_str()? == "{\"kinds\":[\"scene_changed\",\"levels\"]}"
+}

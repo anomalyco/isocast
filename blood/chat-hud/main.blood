@@ -1,0 +1,506 @@
+/// `isocast-chat-hud`: single-threaded, zero-Metal, zero-idle-wakeup floating
+/// `chat_read` + REC/LIVE/COVER tally window for Isocast.
+///
+/// Privacy invariant (`docs/chat.md`):
+/// - Zero chat bytes (messages, viewer names, ids, notices, or `chat_read` RPC
+///   error strings) are ever written to stdout, stderr, logs, or disk.
+/// - Raw `chat_read` buffers are zeroized immediately after parsing.
+/// - `--stats` / `SIGUSR1` prints strictly numeric counters.
+/// - `--demo` is strictly offline and never activates the `LIVE` tally.
+namespace chat_hud
+
+priv const NS_PER_MS: u64 = 1_000_000
+priv const CHAT_LIMIT: u64 = 200
+priv const CHAT_WAIT_S: u32 = 30
+priv const FAST_EMPTY_NS: u64 = 100_000_000
+priv const FAST_EMPTY_PAUSE_MS: u64 = 500
+
+priv fn tally_watch_kinds() -> [str; 6] {
+    ["started", "stopped", "recording_paused", "stream", "cover_changed", "scene_changed"]
+}
+
+priv fn rec_code(t: isocast_sdk.TallyState) -> u32 {
+    if !t.connected { return REC_OFF }
+    if t.paused && t.recording { return REC_PAUSED }
+    if t.starting { return REC_STARTING }
+    if t.recording { return REC_ON }
+    REC_OFF
+}
+
+priv fn live_code(t: isocast_sdk.TallyState) -> u32 {
+    if !t.connected { return LIVE_OFF }
+    match t.stream {
+        .Live => LIVE_ON,
+        .Connecting => LIVE_CONNECTING,
+        .Reconnecting => LIVE_RECONNECTING,
+        .Failed => LIVE_FAILED,
+        .Offline => LIVE_OFF,
+    }
+}
+
+priv fn push_tally_ui(t: isocast_sdk.TallyState, f: isocast_sdk.ChatFeed, demo: bool, chat_ok: bool)
+    needs { HudHost }
+{
+    if demo {
+        let count = f.messages.len()
+        HudHost.set_tally(
+            REC_OFF,
+            LIVE_OFF,
+            0,
+            DOT_WARN,
+            "Demo · synthetic sample chat · offline",
+            "$count sample",
+            "Demo mode",
+            "No sample messages",
+        )
+        return
+    }
+    let rec = rec_code(t)
+    let live = live_code(t)
+    let cov: u32 = if t.connected && t.cover_on { 1 } else { 0 }
+    let dot = DOT_DIM
+    let fl = "Waiting for isocastd…"
+    let et = "No messages yet"
+    let es = "Waiting for isocastd…"
+    if t.connected {
+        let ns = f.sites.len()
+        if !chat_ok {
+            dot = DOT_WARN
+            fl = "Connected · chat reconnecting…"
+            es = "Reconnecting to chat_read…"
+        } else if ns == 0 {
+            dot = DOT_DIM
+            fl = "Connected · no chat channels"
+            et = "No chat channels"
+            es = "Run: isocast chat add twitch CHANNEL"
+        } else if ns == 1 {
+            let s0 = f.sites[0]
+            let st_txt = match s0.state {
+                .Reading => { dot = DOT_OK; "reading" },
+                .Connecting => { dot = DOT_WARN; "connecting" },
+                .Retrying => { dot = DOT_WARN; "retrying" },
+                .Idle => { dot = DOT_DIM; "idle" },
+            }
+            fl = "${s0.site} · #${s0.channel} · $st_txt"
+            es = "Listening on #${s0.channel}"
+        } else {
+            let reading: u64 = 0
+            let retrying: u64 = 0
+            for i in 0..ns {
+                if f.sites[i].state is .Reading { reading += 1 }
+                if f.sites[i].state is .Retrying { retrying += 1 }
+            }
+            dot = if reading == ns { DOT_OK } else if reading > 0 || retrying > 0 { DOT_WARN } else { DOT_DIM }
+            fl = "$reading/$ns channels reading"
+            es = "Listening on $ns channels"
+        }
+    } else {
+        dot = DOT_BAD
+    }
+    let mc = f.messages.len()
+    let fr = if t.connected && !t.scene.is_empty() {
+        "${t.scene} · $mc"
+    } else {
+        "$mc"
+    }
+    HudHost.set_tally(rec, live, cov, dot, fl, fr, et, es)
+}
+
+priv fn push_rows_ui(f: isocast_sdk.ChatFeed, sip: std.crypto.SipKey, demo: bool)
+    needs { HudHost, std.sys.Clock }
+{
+    let n = f.messages.len()
+    let show_ch: u32 = if f.sites.len() > 1 { 1 } else { 0 }
+    HudHost.begin_rows(n.to_u32(), show_ch)
+    for i in 0..n {
+        let m = f.messages[i]
+        let ts = format_hhmm(m.at, demo)
+        let ch = if show_ch != 0 { isocast_sdk.sanitize_text(m.channel, 32) } else { "" }
+        let color = if m.has_color {
+            m.color_rgb
+        } else {
+            (sip.hash13(m.author_id) & 0xffff_ffff).to_u32()
+        }
+        let hc: u32 = if m.has_color { 1 } else { 0 }
+        HudHost.push_row(ts, ch, m.author_name, color, hc, m.roles, m.text, m.reply_to_name, m.paid, m.notice)
+    }
+    HudHost.end_rows()
+}
+
+/// Emit strictly numeric diagnostics (zero chat bytes, zero channel/scene text).
+priv fn emit_stats(t: isocast_sdk.TallyState, f: isocast_sdk.ChatFeed, reads: u64, errors: u64, reason: str)
+    needs { std.sys.Stdio }
+{
+    let b = std.bytes.Bytes.with_capacity(192)
+    b.push_str("{\"event\":")
+    std.json.push_str(mut b, reason)
+    b.push_str(",\"connected\":")
+    b.push_u64(if t.connected { 1 } else { 0 })
+    b.push_str(",\"rec\":")
+    b.push_u64(rec_code(t).to_u64())
+    b.push_str(",\"live\":")
+    b.push_u64(live_code(t).to_u64())
+    b.push_str(",\"cover\":")
+    b.push_u64(if t.connected && t.cover_on { 1 } else { 0 })
+    b.push_str(",\"cover_rev\":")
+    b.push_u64(t.cover_revision)
+    b.push_str(",\"messages\":")
+    b.push_u64(f.messages.len())
+    b.push_str(",\"removed\":")
+    b.push_u64(f.total_removed)
+    b.push_str(",\"wipes\":")
+    b.push_u64(f.total_wipes)
+    b.push_str(",\"reads\":")
+    b.push_u64(reads)
+    b.push_str(",\"errors\":")
+    b.push_u64(errors)
+    b.push_str("}\n")
+    std.sys.Stdio.write_err_bytes_no_sigpipe(b.view_of()) ?? ()
+}
+
+priv fn sync_watch_fd(tag: u32, fd: i32, want_write: bool) -> bool needs { HudHost } {
+    if fd < 0 {
+        HudHost.unwatch_fd(tag)
+        return false
+    }
+    HudHost.watch_fd(tag, fd, 1, if want_write { 1 } else { 0 }) != 0
+}
+
+priv fn print_usage() -> u8 needs { std.sys.Stdio } {
+    let u = "usage: isocast-chat-hud [OPTIONS]\n  --socket PATH       isocastd Unix socket (default: ISOCAST_SOCKET or standard path)\n  --size WxH          window size in points (default: 380x540, 260..1600 x 180..1600)\n  --always-on-top     float above other windows across spaces\n  --site NAME         filter chat_read to a site (repeatable)\n  --max-messages N    retained in-memory messages (default: 300, 10..2000)\n  --demo              offline preview with synthetic sample messages (never labelled live)\n  --print-window-id   print window_id=<id> once to stdout\n  --stats             emit numeric-only JSONL counters on SIGUSR1 and exit\n  -h, --help          show this help\n  -V, --version       show version\n"
+    if (try std.sys.Stdio.write_out_or_broken_pipe(u)) is .Ok(_) { 0 } else { 1 }
+}
+
+priv fn run_hud(cfg: Config, socket_path: str) -> u8
+    needs { HudHost, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let sip = match isocast_sdk.random_sip_key() {
+        .Ok(k) => k,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("isocast-chat-hud: failed to initialize entropy")
+            return 1
+        },
+    }
+    let aot: u32 = if cfg.always_on_top { 1 } else { 0 }
+    let dm: u32 = if cfg.demo { 1 } else { 0 }
+    if HudHost.init(cfg.width, cfg.height, aot, dm) == 0 {
+        std.sys.Stdio.eprintln("isocast-chat-hud: failed to initialize AppKit panel")
+        return 1
+    }
+
+    let tally = isocast_sdk.TallyState.new(sip)
+    let feed = isocast_sdk.ChatFeed.new(sip, cfg.max_messages, isocast_sdk.DEFAULT_CHAT_MAX_BYTES)
+    let ws = isocast_sdk.WatchStream.new(socket_path, isocast_sdk.DEFAULT_MAX_LINE)
+    let chat_rpc = isocast_sdk.AsyncRpc.new(socket_path, isocast_sdk.MAX_CHAT_LINE, true)
+    let status_rpc = isocast_sdk.AsyncRpc.new(socket_path, isocast_sdk.DEFAULT_MAX_LINE, false)
+
+    let watch_bo = isocast_sdk.Backoff.new(500, 5000)
+    let chat_bo = isocast_sdk.Backoff.new(500, 5000)
+    let watch_next_ns: u64 = 0
+    let chat_next_ns: u64 = 0
+    let chat_sent_ns: u64 = 0
+    let chat_had_after = false
+    let chat_last_wait: u32 = 0
+    let chat_ok = false
+    let chat_reads: u64 = 0
+    let chat_errors: u64 = 0
+    let params_buf = std.bytes.Bytes.new()
+
+    if cfg.demo {
+        let sample = demo_payload()
+        let _ = feed.apply_reply(sample, false)
+        push_rows_ui(feed, sip, true)
+        push_tally_ui(tally, feed, true, false)
+    } else {
+        push_tally_ui(tally, feed, false, false)
+    }
+
+    if cfg.print_wid {
+        let wid = HudHost.window_id()
+        let line = "window_id=$wid\n"
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line) ?? false
+    }
+
+    let masks: [u32; 2] = [0, 0]
+    let evs: [u32; 16] = [0; 16]
+    let quit = false
+
+    while !quit {
+        let now = HudHost.now_ns()
+        let timeout_ms: i32 = -1
+
+        if !cfg.demo {
+            // 1. Ensure `watch` stream is open or awaiting backoff.
+            if !ws.is_open() && now >= watch_next_ns {
+                let kinds = tally_watch_kinds()
+                match ws.open_nonblocking(kinds) {
+                    .Ok(fd) => {
+                        if !sync_watch_fd(TAG_WATCH, fd, ws.wants_write()) {
+                            ws.close()
+                            watch_next_ns = now + watch_bo.next_ms() * NS_PER_MS
+                        }
+                    },
+                    .Err(_) => {
+                        watch_next_ns = now + watch_bo.next_ms() * NS_PER_MS
+                    },
+                }
+            }
+
+            // 2. Ensure `chat_read` long-poll is in flight (or awaiting backoff).
+            if !chat_rpc.in_flight() && now >= chat_next_ns {
+                let p = feed.next_params(CHAT_LIMIT, CHAT_WAIT_S, cfg.sites.view_of())
+                chat_had_after = p.after is .Some(_)
+                chat_last_wait = p.wait_seconds
+                isocast_sdk.encode_chat_read_params(mut params_buf, p)
+                match chat_rpc.start("chat_read", params_buf.view_of()) {
+                    .Ok(_) => {
+                        chat_sent_ns = now
+                        if !sync_watch_fd(TAG_CHAT, chat_rpc.raw_fd, chat_rpc.wants_write()) {
+                            chat_rpc.close()
+                            chat_ok = false
+                            chat_next_ns = now + chat_bo.next_ms() * NS_PER_MS
+                        }
+                    },
+                    .Err(_) => {
+                        HudHost.unwatch_fd(TAG_CHAT)
+                        chat_ok = false
+                        chat_next_ns = now + chat_bo.next_ms() * NS_PER_MS
+                    },
+                }
+            }
+
+            // 3. Sleep forever (-1) unless a reconnect/backoff deadline is pending.
+            let has_dl = false
+            let dl_ns: u64 = 0
+            if !ws.is_open() {
+                has_dl = true
+                dl_ns = watch_next_ns
+            }
+            if !chat_rpc.in_flight() && (!has_dl || chat_next_ns < dl_ns) {
+                has_dl = true
+                dl_ns = chat_next_ns
+            }
+            if has_dl {
+                let rem_ns = if dl_ns > now { dl_ns - now } else { 0 }
+                let ms = (rem_ns + NS_PER_MS - 1) / NS_PER_MS
+                timeout_ms = std.num.min(ms, 60_000).to_i32()
+            }
+        }
+
+        masks[0] = 0
+        masks[1] = 0
+        let nev = HudHost.wait(timeout_ms, mut masks, mut evs)
+        let rmask = masks[0]
+        let wmask = masks[1]
+        let ev_now = HudHost.now_ns()
+        let dirty_tally = false
+        let dirty_rows = false
+
+        for i in 0..nev.to_u64() {
+            if evs[i] == EV_QUIT {
+                quit = true
+            } else if evs[i] == EV_STATS {
+                emit_stats(tally, feed, chat_reads, chat_errors, "signal")
+            }
+        }
+        if quit { break }
+        if cfg.demo { continue }
+
+        // Handle TAG_WATCH.
+        let wb: u32 = 1u32 << TAG_WATCH
+        if (wmask & wb) != 0 && ws.is_open() && ws.wants_write() {
+            if !ws.on_writable() {
+                HudHost.unwatch_fd(TAG_WATCH)
+                tally.on_disconnect()
+                dirty_tally = true
+                watch_next_ns = ev_now + watch_bo.next_ms() * NS_PER_MS
+            } else {
+                let _ = sync_watch_fd(TAG_WATCH, ws.raw_fd, ws.wants_write())
+            }
+        }
+        if (rmask & wb) != 0 && ws.is_open() {
+            loop {
+                match ws.poll_frame() {
+                    .NeedMore => break,
+                    .Subscribed => {
+                        watch_bo.reset()
+                        tally.connected = true
+                        dirty_tally = true
+                        // Fetch fresh `status` after subscribing so no event is missed.
+                        HudHost.unwatch_fd(TAG_RPC)
+                        status_rpc.close()
+                        if status_rpc.start("status", "") is .Ok(_) {
+                            let _ = sync_watch_fd(TAG_RPC, status_rpc.raw_fd, status_rpc.wants_write())
+                        }
+                    },
+                    .Event(ev) => {
+                        if tally.apply_event(ev.kind, ev.params_json.view_of()) {
+                            dirty_tally = true
+                        }
+                    },
+                    .Closed(_) => {
+                        HudHost.unwatch_fd(TAG_WATCH)
+                        HudHost.unwatch_fd(TAG_RPC)
+                        status_rpc.close()
+                        tally.on_disconnect()
+                        dirty_tally = true
+                        watch_next_ns = ev_now + watch_bo.next_ms() * NS_PER_MS
+                        break
+                    },
+                }
+            }
+        }
+
+        // Handle TAG_RPC (one-shot `status` snapshot; closed once answered).
+        let rb: u32 = 1u32 << TAG_RPC
+        if (wmask & rb) != 0 && status_rpc.is_open() && status_rpc.wants_write() {
+            if !status_rpc.on_writable() {
+                HudHost.unwatch_fd(TAG_RPC)
+            } else {
+                let _ = sync_watch_fd(TAG_RPC, status_rpc.raw_fd, status_rpc.wants_write())
+            }
+        }
+        if (rmask & rb) != 0 && status_rpc.is_open() {
+            match status_rpc.on_readable() {
+                .Pending => (),
+                .Reply(rep) => {
+                    if rep.ok && tally.apply_status(rep.result_json.view_of()) {
+                        dirty_tally = true
+                    }
+                    HudHost.unwatch_fd(TAG_RPC)
+                    status_rpc.close()
+                },
+                .Closed(_) => {
+                    HudHost.unwatch_fd(TAG_RPC)
+                },
+            }
+        }
+
+        // Handle TAG_CHAT (`chat_read` long-poll).
+        let cb: u32 = 1u32 << TAG_CHAT
+        if (wmask & cb) != 0 && chat_rpc.is_open() && chat_rpc.wants_write() {
+            if !chat_rpc.on_writable() {
+                HudHost.unwatch_fd(TAG_CHAT)
+                if chat_ok { chat_ok = false; dirty_tally = true }
+                chat_next_ns = ev_now + chat_bo.next_ms() * NS_PER_MS
+            } else {
+                let _ = sync_watch_fd(TAG_CHAT, chat_rpc.raw_fd, chat_rpc.wants_write())
+            }
+        }
+        if (rmask & cb) != 0 && chat_rpc.is_open() {
+            match chat_rpc.on_readable() {
+                .Pending => (),
+                .Reply(rep) => {
+                    if rep.ok {
+                        let res = feed.apply_reply(rep.result_json.view_of(), chat_had_after)
+                        rep.zeroize()
+                        match res {
+                            .Ok(delta) => {
+                                chat_reads += 1
+                                chat_bo.reset()
+                                if !chat_ok { chat_ok = true; dirty_tally = true }
+                                if delta.messages_changed() {
+                                    dirty_rows = true
+                                    dirty_tally = true
+                                } else if delta.sites_changed {
+                                    dirty_tally = true
+                                }
+                                let elapsed = if ev_now >= chat_sent_ns { ev_now - chat_sent_ns } else { 0 }
+                                let empty = !delta.messages_changed() && !delta.drain_newer
+                                if chat_last_wait > 0 && empty && elapsed < FAST_EMPTY_NS {
+                                    chat_next_ns = ev_now + FAST_EMPTY_PAUSE_MS * NS_PER_MS
+                                } else {
+                                    chat_next_ns = ev_now
+                                }
+                            },
+                            .Err(_) => {
+                                chat_errors += 1
+                                HudHost.unwatch_fd(TAG_CHAT)
+                                chat_rpc.close()
+                                if chat_ok { chat_ok = false; dirty_tally = true }
+                                chat_next_ns = ev_now + chat_bo.next_ms() * NS_PER_MS
+                            },
+                        }
+                    } else {
+                        rep.zeroize()
+                        chat_errors += 1
+                        if chat_ok { chat_ok = false; dirty_tally = true }
+                        chat_next_ns = ev_now + chat_bo.next_ms() * NS_PER_MS
+                    }
+                },
+                .Closed(_) => {
+                    HudHost.unwatch_fd(TAG_CHAT)
+                    if chat_ok { chat_ok = false; dirty_tally = true }
+                    chat_next_ns = ev_now + chat_bo.next_ms() * NS_PER_MS
+                },
+            }
+        }
+
+        if dirty_rows { push_rows_ui(feed, sip, false) }
+        if dirty_tally { push_tally_ui(tally, feed, false, chat_ok) }
+    }
+
+    if cfg.stats {
+        emit_stats(tally, feed, chat_reads, chat_errors, "exit")
+    }
+    HudHost.unwatch_fd(TAG_WATCH)
+    HudHost.unwatch_fd(TAG_CHAT)
+    HudHost.unwatch_fd(TAG_RPC)
+    ws.close()
+    chat_rpc.close()
+    status_rpc.close()
+    feed.clear_messages()
+    HudHost.shutdown()
+    0
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        HudHost,
+    } {
+        let args = std.os.args()
+        let cfg = match parse_args(args.view_of()) {
+            .Ok(c) => c,
+            .Err(em) => {
+                std.sys.Stdio.eprintln("isocast-chat-hud: $em")
+                return 2
+            },
+        }
+        if cfg.help {
+            return print_usage()
+        }
+        if cfg.version {
+            return if (try std.sys.Stdio.write_out_or_broken_pipe("isocast-chat-hud $VERSION\n")) is .Ok(_) { 0 } else { 1 }
+        }
+        let sock = if cfg.demo {
+            ""
+        } else if !cfg.socket.is_empty() {
+            cfg.socket.clone()
+        } else {
+            isocast_sdk.resolve_socket_path()
+        }
+        run_hud(cfg, sock)
+    }
+}
+
+test "parse_args and demo_payload parse cleanly without setting live" {
+    let args: [str; 6] = ["--always-on-top", "--size", "420x600", "--socket", "/tmp/x", "--demo"]
+    let .Ok(c) = parse_args(args) else { assert false; return }
+    assert c.always_on_top && c.width == 420 && c.height == 600 && c.socket == "/tmp/x" && c.demo
+    assert parse_args(["--size", "100x100"]) is .Err(_)
+    assert parse_args(["--size", "bad"]) is .Err(_)
+
+    let sip = std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    let f = isocast_sdk.ChatFeed.new(sip, 100, 65536)
+    let .Ok(d) = f.apply_reply(demo_payload(), false) else { assert false; return }
+    assert d.added == 10 && f.messages.len() == 10
+    let t = isocast_sdk.TallyState.new(sip)
+    assert live_code(t) == LIVE_OFF && rec_code(t) == REC_OFF
+}

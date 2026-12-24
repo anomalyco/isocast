@@ -7,7 +7,6 @@
 //! ([`drain`]) into one JSONL record per output, so the trace's volume is
 //! per output per second, not per frame.
 
-use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
@@ -15,6 +14,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 
 use crate::Time;
+use crate::record::Lock;
 
 /// Developer mode is on: trace. One relaxed atomic load.
 #[inline]
@@ -34,10 +34,10 @@ fn now() -> Option<Time> {
     CLOCK.get().map(|now| now())
 }
 
-static OUTPUTS: Mutex<Vec<Weak<OutputTrace>>> = Mutex::new(Vec::new());
+static OUTPUTS: Lock<Vec<Weak<OutputTrace>>> = Lock::new(Vec::new());
 /// First frames of outputs that ended before a drain listed them (their
 /// trace's drop moves them here), until the next drain.
-static STARTS: Mutex<Vec<(u64, Value)>> = Mutex::new(Vec::new());
+static STARTS: Lock<Vec<(u64, Value)>> = Lock::new(Vec::new());
 /// The order writers started their files in (the encoder start order).
 static NEXT_START: AtomicU64 = AtomicU64::new(0);
 /// The most first frames one drain lists.

@@ -1,0 +1,223 @@
+/// Inline tests: `isoc`/`isw2` fragmented, `icmt` SHA-256, `free`->`moof`,
+/// `!` tail seal, torn `mdat`, `fLaC`+`dfLa`, hostile MP4s, and `boxes`.
+namespace isocast_take_qa
+
+priv fn tb_init_moov(is_isw2: bool, ts: u32, skip: u64, shift: u64) -> Vec<u8> {
+    let entry = tb_vid_entry(b"hvc1", 320u16, 180u16, b"hvcC")
+    let stsd_b = Vec.new<u8>(); stsd_b.push_u32_be(1u32); stsd_b.push_bytes(entry.view_of())
+    let z4 = [0u8, 0u8, 0u8, 0u8]
+    let z8 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let stbl_b = Vec.new<u8>()
+    stbl_b.push_bytes(tb_full(b"stsd", 0u8, 0u32, stsd_b.view_of()).view_of())
+    stbl_b.push_bytes(tb_full(b"stts", 0u8, 0u32, z4).view_of())
+    stbl_b.push_bytes(tb_full(b"stsc", 0u8, 0u32, z4).view_of())
+    stbl_b.push_bytes(tb_full(b"stsz", 0u8, 0u32, z8).view_of())
+    stbl_b.push_bytes(tb_full(b"stco", 0u8, 0u32, z4).view_of())
+    let mdia_b = Vec.new<u8>()
+    mdia_b.push_bytes(tb_mdhd(ts, 0u32).view_of())
+    mdia_b.push_bytes(tb_hdlr(b"vide").view_of())
+    mdia_b.push_bytes(tb_box(b"minf", tb_box(b"stbl", stbl_b.view_of()).view_of()).view_of())
+    let trak_b = Vec.new<u8>()
+    trak_b.push_bytes(tb_tkhd(1u32, 0u32, 320u16, 180u16).view_of())
+    if is_isw2 {
+        let ic = Vec.new<u8>(); ic.push_u64_be(skip); ic.push_u64_be(shift)
+        trak_b.push_bytes(tb_full(b"isct", 1u8, 0u32, ic.view_of()).view_of())
+    }
+    trak_b.push_bytes(tb_box(b"mdia", mdia_b.view_of()).view_of())
+    let trex_b = Vec.new<u8>()
+    trex_b.push_u32_be(1u32); trex_b.push_u32_be(1u32); tb_zeros(mut trex_b, 12u64)
+    let mvex = tb_box(b"mvex", tb_full(b"trex", 0u8, 0u32, trex_b.view_of()).view_of())
+    let mb = Vec.new<u8>()
+    mb.push_bytes(tb_mvhd(48_000u32, 0u32).view_of())
+    mb.push_bytes(tb_box(b"trak", trak_b.view_of()).view_of())
+    mb.push_bytes(mvex.view_of())
+    tb_box(b"moov", mb.view_of())
+}
+
+priv fn tb_moof_one(seq: u32, dts: u64, dur: u32, sz: u32, data_off: u32) -> Vec<u8> {
+    let mf = Vec.new<u8>(); mf.push_u32_be(seq)
+    let tfhd = Vec.new<u8>(); tfhd.push_u32_be(1u32); tfhd.push_u32_be(1u32)
+    let tfdt = Vec.new<u8>(); tfdt.push_u64_be(dts)
+    let trun = Vec.new<u8>()
+    trun.push_u32_be(2u32); trun.push_u32_be(data_off)
+    trun.push_u32_be(dur); trun.push_u32_be(sz); trun.push_u32_be(0x0200_0000u32)
+    trun.push_u32_be(dur); trun.push_u32_be(sz); trun.push_u32_be(0x0101_0000u32)
+    let traf_b = Vec.new<u8>()
+    traf_b.push_bytes(tb_full(b"tfhd", 0u8, 0x0002_0002u32, tfhd.view_of()).view_of())
+    traf_b.push_bytes(tb_full(b"tfdt", 1u8, 0u32, tfdt.view_of()).view_of())
+    traf_b.push_bytes(tb_full(b"trun", 0u8, 0x701u32, trun.view_of()).view_of())
+    let mb = Vec.new<u8>()
+    mb.push_bytes(tb_full(b"mfhd", 0u8, 0u32, mf.view_of()).view_of())
+    mb.push_bytes(tb_box(b"traf", traf_b.view_of()).view_of())
+    tb_box(b"moof", mb.view_of())
+}
+
+priv fn tb_append_frag(mut f: Vec<u8>, seq: u32, dts: u64, dur: u32, sz: u32, with_icmt: bool, kind: [u8]) {
+    let off = f.len()
+    let draft = tb_moof_one(seq, dts, dur, sz, 0u32)
+    let moof = tb_moof_one(seq, dts, dur, sz, (draft.len() + 8u64).to_u32())
+    let digest = std.crypto.sha256(moof.view_of())
+    for i in 0u64..4u64 { moof[4u64 + i] = kind[i] }
+    let data = Vec.new<u8>(); tb_zeros(mut data, sz.to_u64() * 2u64)
+    let mdat = tb_box(b"mdat", data.view_of())
+    let data_end = off + moof.len() + mdat.len()
+    f.push_bytes(moof.view_of()); f.push_bytes(mdat.view_of())
+    if with_icmt {
+        f.push_u32_be(64u32); f.push_bytes(b"icmt"); f.push_u32_be(0x0100_0000u32)
+        f.push_u32_be(seq); f.push_u64_be(off); f.push_u64_be(data_end)
+        f.push_bytes(digest)
+    }
+}
+
+priv fn tb_flac_mp4(entry_ch: u16, si_ch: u8, si_total: u64, stts_dur: u32, include_dfla: bool) -> Vec<u8> {
+    let ftyp = tb_ftyp(b"mp42", b"mp42isom")
+    let mdat = tb_box(b"mdat", [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8])
+    let eb = Vec.new<u8>()
+    tb_zeros(mut eb, 6u64); eb.push_u16_be(1u16); tb_zeros(mut eb, 8u64)
+    eb.push_u16_be(entry_ch); eb.push_u16_be(24u16); tb_zeros(mut eb, 4u64)
+    eb.push_u32_be(48_000u32 << 16)
+    if include_dfla {
+        let dp = tb_dfla_payload(48_000u32, si_ch, 24u8, si_total, false)
+        eb.push_bytes(tb_box(b"dfLa", dp.view_of()).view_of())
+    }
+    let entry = tb_box(b"fLaC", eb.view_of())
+    let stsd = Vec.new<u8>(); stsd.push_u32_be(1u32); stsd.push_bytes(entry.view_of())
+    let stts = Vec.new<u8>(); stts.push_u32_be(1u32); stts.push_u32_be(1u32); stts.push_u32_be(stts_dur)
+    let stsc = Vec.new<u8>(); stsc.push_u32_be(1u32); stsc.push_u32_be(1u32); stsc.push_u32_be(1u32); stsc.push_u32_be(1u32)
+    let stsz = Vec.new<u8>(); stsz.push_u32_be(8u32); stsz.push_u32_be(1u32)
+    let stco = Vec.new<u8>(); stco.push_u32_be(1u32); stco.push_u32_be((ftyp.len() + 8u64).to_u32())
+    let sb = Vec.new<u8>()
+    sb.push_bytes(tb_full(b"stsd", 0u8, 0u32, stsd.view_of()).view_of())
+    sb.push_bytes(tb_full(b"stts", 0u8, 0u32, stts.view_of()).view_of())
+    sb.push_bytes(tb_full(b"stsc", 0u8, 0u32, stsc.view_of()).view_of())
+    sb.push_bytes(tb_full(b"stsz", 0u8, 0u32, stsz.view_of()).view_of())
+    sb.push_bytes(tb_full(b"stco", 0u8, 0u32, stco.view_of()).view_of())
+    let md = Vec.new<u8>()
+    md.push_bytes(tb_mdhd(48_000u32, stts_dur).view_of())
+    md.push_bytes(tb_hdlr(b"soun").view_of())
+    md.push_bytes(tb_box(b"minf", tb_box(b"stbl", sb.view_of()).view_of()).view_of())
+    let tk = Vec.new<u8>()
+    tk.push_bytes(tb_tkhd(1u32, stts_dur, 0u16, 0u16).view_of())
+    tk.push_bytes(tb_box(b"mdia", md.view_of()).view_of())
+    let mv = Vec.new<u8>()
+    mv.push_bytes(tb_mvhd(48_000u32, stts_dur).view_of())
+    mv.push_bytes(tb_box(b"trak", tk.view_of()).view_of())
+    let out = Vec.new<u8>()
+    out.push_bytes(ftyp.view_of()); out.push_bytes(mdat.view_of())
+    out.push_bytes(tb_box(b"moov", mv.view_of()).view_of())
+    out
+}
+
+test "isw2 icmt, free->moof, torn kind, tampered icmt, and '!' tail seal" {
+    provide { std.sys.MemFs } {
+        let base = tb_ftyp(b"mp42", b"mp42mp41isomiso6isw2")
+        base.push_bytes(tb_placeholder().view_of())
+        std.sys.Fs.write("/ph.mp4", base)?
+        let r_ph = inspect_path("/ph.mp4", false)?
+        assert r_ph.state == "placeholder" && r_ph.brand == "isw2" && r_ph.ok
+        assert !inspect_path("/ph.mp4", true)?.ok
+
+        base.push_bytes(tb_init_moov(true, 30u32, 0u64, 5u64).view_of())
+        // Frag 1: published moof (dts 5 -> unshifted 0, 2 frames of 15 = 1.0s).
+        tb_append_frag(mut base, 1u32, 5u64, 15u32, 16u32, true, b"moof")
+        let after_f1 = base.len()
+        // Frag 2: unpublished `free` (valid icmt -> accepted!).
+        tb_append_frag(mut base, 2u32, 35u64, 15u32, 16u32, true, b"free")
+        // Frag 3: torn `frof` publication kind (valid icmt -> accepted!).
+        tb_append_frag(mut base, 3u32, 65u64, 15u32, 16u32, true, b"frof")
+        std.sys.Fs.write("/ok.mp4", base)?
+        let r = inspect_path("/ok.mp4", false)?
+        assert r.state == "fragmented_recoverable" && r.recoverable && r.ok
+        assert r.fragments.committed_fragments == 3u64 && r.fragments.icmt_verified == 3u64
+        assert r.fragments.unpublished_fragments == 2u64 && r.tracks[0u64].sample_count == 6u64
+        assert std.f64.abs(r.committed_seconds - 3.0) < 1.0e-6
+        assert !inspect_path("/ok.mp4", true)?.ok
+
+        // Tamper final byte of frag 3's icmt SHA-256 -> torn_tail with 2 committed.
+        let bad = base.clone()
+        bad[bad.len() - 1u64] = bad[bad.len() - 1u64] ^ 1u8
+        std.sys.Fs.write("/bad_icmt.mp4", bad)?
+        let rb = inspect_path("/bad_icmt.mp4", false)?
+        assert rb.state == "torn_tail" && !rb.ok && rb.recoverable
+        assert rb.fragments.committed_fragments == 2u64 && rb.fragments.icmt_invalid == 1u64
+
+        // '!' seal at frag 2's kind byte overrides an otherwise-valid icmt!
+        let sealed = base.clone()
+        sealed[after_f1 + 4u64] = ABANDONED_BYTE
+        std.sys.Fs.write("/sealed.mp4", sealed)?
+        let rs = inspect_path("/sealed.mp4", false)?
+        assert rs.state == "sealed_tail" && !rs.ok && rs.recoverable
+        assert rs.fragments.committed_fragments == 1u64 && rs.fragments.tail_sealed
+
+        // 5-byte sealed tail (extended from a <5B torn tail by recovery).
+        let s5 = base.slice(0u64, after_f1)
+        s5.push_bytes([0u8, 0u8, 0u8, 0u8, ABANDONED_BYTE])
+        std.sys.Fs.write("/sealed5.mp4", s5)?
+        let rs5 = inspect_path("/sealed5.mp4", false)?
+        assert rs5.state == "sealed_tail" && rs5.fragments.committed_fragments == 1u64
+    }
+}
+
+test "isoc torn mdat, torn placeholder, complete co64/ProRes, fLaC+dfLa, and hostile inputs" {
+    provide { std.sys.MemFs } {
+        let f = tb_ftyp(b"qt  ", b"qt  isoc")
+        let ph_off = f.len()
+        f.push_bytes(tb_placeholder().view_of())
+        f.push_bytes(tb_init_moov(false, 30u32, 0u64, 0u64).view_of())
+        tb_append_frag(mut f, 1u32, 0u64, 15u32, 12u32, false, b"moof")
+        let f_torn_ph = f.clone()
+        f_torn_ph[ph_off + 4u64] = 'm'; f_torn_ph[ph_off + 5u64] = 'd' // torn free->mdat
+        std.sys.Fs.write("/tph.mov", f_torn_ph)?
+        let rt = inspect_path("/tph.mov", false)?
+        assert rt.state == "fragmented_recoverable" && rt.fragments.torn_placeholder && rt.brand == "isoc"
+
+        // Append frag 2 and chop 4 bytes off its mdat -> torn_tail, only frag 1 counted.
+        tb_append_frag(mut f, 2u32, 30u64, 15u32, 12u32, false, b"moof")
+        let chopped = f.slice(0u64, f.len() - 4u64)
+        std.sys.Fs.write("/torn.mov", chopped)?
+        let rc = inspect_path("/torn.mov", false)?
+        assert rc.state == "torn_tail" && rc.fragments.committed_fragments == 1u64
+        assert rc.tracks[0u64].sample_count == 2u64 && !rc.ok
+
+        // Complete ProRes `apcn` with `co64` (no stss -> all_sync).
+        let pr = tb_simple_mp4(b"mp42isom", b"apcn", [], 640u16, 360u16, 30u32, 30u32, 1u32, true)
+        std.sys.Fs.write("/pr.mp4", pr)?
+        let rp = inspect_path("/pr.mp4", true)?
+        assert rp.ok && rp.state == "complete" && rp.tracks[0u64].uses_co64
+        assert rp.tracks[0u64].all_sync && rp.tracks[0u64].keyframe_count == 30u64 && rp.tracks[0u64].max_gop == 1u64
+
+        // Hostile: empty, missing ftyp, zero-size trailing box, chunk OOB.
+        std.sys.Fs.write("/empty.mp4", [])?
+        assert inspect_path("/empty.mp4", false)?.state == "corrupt"
+        std.sys.Fs.write("/noftyp.mp4", tb_box(b"free", [0u8, 0u8]))?
+        assert inspect_path("/noftyp.mp4", false)?.state == "corrupt"
+        let zt = pr.clone()
+        zt.push_bytes([0u8, 0u8, 0u8, 0u8, 0x66u8, 0x72u8, 0x65u8, 0x65u8])
+        std.sys.Fs.write("/z.mp4", zt)?
+        let rz = inspect_path("/z.mp4", false)?
+        assert rz.state == "corrupt" && !rz.ok
+        // Corrupt co64 offset (last 8 bytes of pr) to point past mdat.
+        let oob = pr.clone()
+        oob[oob.len() - 1u64] = 0xffu8; oob[oob.len() - 2u64] = 0xffu8
+        std.sys.Fs.write("/oob.mp4", oob)?
+        let ro = inspect_path("/oob.mp4", false)?
+        assert ro.state == "corrupt" && !ro.tracks[0u64].bounds_ok && ro.tracks[0u64].out_of_bounds_chunks == 1u64
+
+        // fLaC + dfLa valid and invalid.
+        std.sys.Fs.write("/fl_ok.mp4", tb_flac_mp4(2u16, 2u8, 4096u64, 4096u32, true))?
+        let rf = inspect_path("/fl_ok.mp4", true)?
+        assert rf.ok && rf.tracks[0u64].codec == "fLaC" && rf.tracks[0u64].dfla.is_some()
+        std.sys.Fs.write("/fl_no.mp4", tb_flac_mp4(2u16, 2u8, 4096u64, 4096u32, false))?
+        assert !inspect_path("/fl_no.mp4", false)?.ok
+        std.sys.Fs.write("/fl_ch.mp4", tb_flac_mp4(2u16, 4u8, 4096u64, 4096u32, true))?
+        assert !inspect_path("/fl_ch.mp4", false)?.ok
+        std.sys.Fs.write("/fl_tot.mp4", tb_flac_mp4(2u16, 2u8, 9999u64, 4096u32, true))?
+        assert !inspect_path("/fl_tot.mp4", false)?.ok
+
+        // boxes depth limiting.
+        let b0 = boxes_path("/pr.mp4", 0u64, true)?
+        assert b0.ok && b0.boxes.len() == 3u64 && b0.boxes[2u64].children.is_empty()
+        let b2 = boxes_path("/pr.mp4", 2u64, true)?
+        assert b2.ok && !b2.boxes[2u64].children.is_empty()
+    }
+}

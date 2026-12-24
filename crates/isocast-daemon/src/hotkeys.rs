@@ -786,6 +786,12 @@ impl Daemon {
     }
 
     pub(crate) fn hotkeys_input(&self, params: InputParams, owner: u64) -> Result<Value, RpcError> {
+        if crate::callers::is_mcp()
+            && let Some(error) =
+                crate::callers::person_only_refusal(&Method::HotkeysInput(params.clone()))
+        {
+            return Err(error);
+        }
         let chord = Chord::parse(&params.keys).map_err(|e| invalid(format!("keys: {e}")))?;
         let registered = self.hotkeys.registered.lock();
         let binding = registered
@@ -1034,6 +1040,18 @@ impl Daemon {
                     ) {
                         return Err(error);
                     }
+                    if let Some(error) =
+                        crate::callers::person_only_refusal(&Method::Cover(CoverParams {
+                            on: false,
+                            reason: None,
+                        }))
+                    {
+                        if self.cover.on() || self.cover.status().on {
+                            return Err(error);
+                        }
+                        self.set_cover(crate::cover::Ask::On, None);
+                        return Ok(());
+                    }
                     if self.emergency.load(Ordering::SeqCst)
                         || self.shutting_down.load(Ordering::SeqCst)
                     {
@@ -1252,7 +1270,14 @@ impl Daemon {
             }),
             Arguments::Screenshot(args) => {
                 self.refuse_hotkey_if_stopping()?;
-                plugin_method_check("snapshot")?;
+                if let Some(scope) = crate::PluginCaller::scope()
+                    && let Some(message) = plugin_action_refusal(&scope, "program.screenshot")
+                {
+                    return Err(RpcError {
+                        code: RpcError::NOT_PERMITTED,
+                        message,
+                    });
+                }
                 let snap_params = SnapshotParams {
                     source: None,
                     scene: None,
@@ -1279,14 +1304,28 @@ impl Daemon {
                 )?;
                 let cover_before = (self.cover.gate.times(), self.cover.on());
                 let shot = self.snapshot(snap_params)?;
-                if (self.cover.gate.times(), self.cover.on()) != cover_before {
-                    return Err(failed(anyhow::anyhow!(
+                let cover_changed = || {
+                    failed(anyhow::anyhow!(
                         "Cover changed during capture; try the screenshot again"
-                    )));
+                    ))
+                };
+                if (self.cover.gate.times(), self.cover.on()) != cover_before {
+                    return Err(cover_changed());
                 }
                 let png = base64::engine::general_purpose::STANDARD
                     .decode(shot.png_base64)
                     .map_err(|e| failed(e.into()))?;
+                // Gate file creation with CoverOutput (like RPC Snapshot's wire
+                // gate) so a Cover toggle during decode or write discards the
+                // stale frame; when Cover stays on throughout, `snapshot` draws
+                // the cover scene.
+                let output = self.cover.gate.output("a program screenshot", None);
+                let Some(_write) = output
+                    .begin(cover_before.0)
+                    .filter(|_| self.cover.on() == cover_before.1)
+                else {
+                    return Err(cover_changed());
+                };
                 // Never replace an existing screenshot or recording.
                 use std::io::Write;
                 let mut file = std::fs::OpenOptions::new()
@@ -1294,9 +1333,13 @@ impl Daemon {
                     .create_new(true)
                     .open(&path)
                     .map_err(|e| invalid(format!("args.path: {}: {e}", args.path.display())))?;
-                file.write_all(&png)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|e| failed(e.into()))?;
+                let written = file.write_all(&png).and_then(|()| file.sync_all());
+                if (self.cover.gate.times(), self.cover.on()) != cover_before {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(cover_changed());
+                }
+                written.map_err(|e| failed(e.into()))?;
                 return Ok(());
             }
         };
@@ -1403,6 +1446,18 @@ pub(crate) fn action_methods(action: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// Why `scope` may not write a `program.screenshot` file, if it lacks
+/// `permissions.recordings = "write"`.
+pub(crate) fn plugin_screenshot_write_refusal(scope: &crate::plugins::Scope) -> Option<String> {
+    if scope.recordings() == Some(isocast_protocol::plugin::RecordingsAccess::Write) {
+        return None;
+    }
+    Some(format!(
+        "permissions.recordings: plugin {} needs `recordings = \"write\"` for program.screenshot",
+        scope.id
+    ))
+}
+
 /// Why `scope` may not bind or fire hotkey `action`, if it may not.
 pub(crate) fn plugin_action_refusal(scope: &crate::plugins::Scope, action: &str) -> Option<String> {
     let Some(methods) = action_methods(action) else {
@@ -1411,6 +1466,13 @@ pub(crate) fn plugin_action_refusal(scope: &crate::plugins::Scope, action: &str)
     methods
         .iter()
         .find_map(|method| scope.method_refusal(method))
+        .or_else(|| {
+            if action == "program.screenshot" {
+                plugin_screenshot_write_refusal(scope)
+            } else {
+                None
+            }
+        })
 }
 
 fn plugin_method_check(name: &str) -> Result<(), RpcError> {
@@ -1751,6 +1813,43 @@ mod tests {
                     .unwrap_err();
                 assert_eq!(err.code, RpcError::NOT_PERMITTED, "{action}: {err:?}");
             }
+        }
+        // D05-03: program.screenshot also requires permissions.recordings = "write".
+        {
+            use isocast_protocol::plugin::RecordingsAccess;
+            let shot =
+                std::env::temp_dir().join(format!("isocast-hk-shot-{}.png", std::process::id()));
+            for access in [None, Some(RecordingsAccess::Read)] {
+                let scope = Arc::new(crate::plugins::Scope::new(
+                    "deck",
+                    &Permissions {
+                        methods: vec!["snapshot".into()],
+                        recordings: access,
+                        ..Default::default()
+                    },
+                ));
+                let _p = crate::PluginCaller::set(&scope);
+                let err = daemon
+                    .fire_hotkey(
+                        "press:shot",
+                        &bind("program.screenshot", json!({"path": &shot})),
+                        Phase::Press,
+                        None,
+                    )
+                    .unwrap_err();
+                assert_eq!(err.code, RpcError::NOT_PERMITTED, "{err:?}");
+                assert!(err.message.contains("permissions.recordings"), "{err:?}");
+            }
+            let write_scope = crate::plugins::Scope::new(
+                "deck",
+                &Permissions {
+                    methods: vec!["snapshot".into()],
+                    recordings: Some(RecordingsAccess::Write),
+                    ..Default::default()
+                },
+            );
+            assert!(plugin_action_refusal(&write_scope, "program.screenshot").is_none());
+            assert!(!shot.exists());
         }
         // Cues invoke fire_hotkey with only the target grant (no hotkeys_input).
         {

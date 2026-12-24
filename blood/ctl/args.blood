@@ -1,0 +1,234 @@
+/// Global flag parsing, validation helpers, and sibling `isocast` delegation.
+namespace isocast_ctl
+
+priv const CTL_VERSION: str = "0.0.16"
+priv const DEFAULT_BY: str = "ctl"
+
+priv struct GlobalOpts {
+    pub json: bool,
+    pub pretty: bool,
+    pub help: bool,
+    pub version: bool,
+    pub socket: str,
+    pub by: str,
+    pub engine: str,
+    pub rest: Vec<str>,
+    pub raw: Vec<str>,
+}
+
+priv fn parse_globals(raw: Vec<str>) -> Result<GlobalOpts, str> {
+    let g = GlobalOpts {
+        json: false,
+        pretty: false,
+        help: false,
+        version: false,
+        socket: "",
+        by: DEFAULT_BY.clone(),
+        engine: "",
+        rest: [],
+        raw: [],
+    }
+    let after_dd = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let a = raw[i]
+        g.raw.push(a.clone())
+        if after_dd {
+            g.rest.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" {
+            after_dd = true
+            g.rest.push(a.clone())
+            i += 1
+        } else if a == "--json" {
+            g.json = true
+            i += 1
+        } else if a == "--pretty" {
+            g.pretty = true
+            g.json = true
+            i += 1
+        } else if a == "-h" || a == "--help" {
+            g.help = true
+            i += 1
+        } else if (a == "-V" || a == "--version") && g.rest.is_empty() {
+            g.version = true
+            i += 1
+        } else if a == "--socket" {
+            if i + 1 >= raw.len() { return .Err("--socket requires a path") }
+            g.raw.push(raw[i + 1].clone())
+            g.socket = raw[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--socket=") {
+            g.socket = a[9..a.len()].clone()
+            i += 1
+        } else if a == "--by" {
+            if i + 1 >= raw.len() { return .Err("--by requires a label (at most 80 bytes)") }
+            g.raw.push(raw[i + 1].clone())
+            g.by = raw[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--by=") {
+            g.by = a[5..a.len()].clone()
+            i += 1
+        } else if a == "--engine" {
+            if i + 1 >= raw.len() { return .Err("--engine requires a name (local, paired name, or host[:port])") }
+            g.raw.push(raw[i + 1].clone())
+            g.engine = raw[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--engine=") {
+            g.engine = a[9..a.len()].clone()
+            i += 1
+        } else {
+            g.rest.push(a.clone())
+            i += 1
+        }
+    }
+    if g.by.len() > 80 {
+        return .Err("--by: label must be at most 80 bytes")
+    }
+    .Ok(move g)
+}
+
+/// Validate `CanvasId` (`^[a-z0-9-]{1,32}$`).
+priv fn valid_canvas(id: str) -> bool {
+    if id.is_empty() || id.len() > 32 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+priv fn is_valid_event_kind(k: str) -> bool {
+    match k {
+        "setup_changed" | "started" | "status" | "warning" | "scene_changed"
+        | "preview_changed" | "marker" | "stream" | "stopped" | "levels"
+        | "source_changed" | "engine_changed" | "library_changed" | "plugin_changed"
+        | "data_changed" | "recording_paused" | "hotkey_fired" | "preview_cleared"
+        | "virtual_camera" | "take_finished" | "project_created" | "project_renamed"
+        | "device_changed" | "replay" | "replay_saved" | "encoder_overload"
+        | "projectors" | "canvas_scene_changed" | "canvas_preview_changed"
+        | "governor_changed" | "refused" | "remote_client_connected"
+        | "remote_client_disconnected" | "remote_paired" | "remote_revoked"
+        | "remote_disabled" | "remote_heartbeat" | "audio_alert" | "cue_fired"
+        | "cue_skipped" | "cues_changed" | "cover_changed" | "mouse_zoom_changed"
+        | "chat_changed" => true,
+        _ => false,
+    }
+}
+
+priv fn is_exec_not_self(path: str, has_self: bool, sdev: u64, sino: u64) -> bool
+    needs { std.sys.Fs }
+{
+    if path.is_empty() { return false }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if st.kind is .Dir { return false }
+    if (st.mode & 73) == 0 { return false }
+    if has_self && st.dev == sdev && st.inode == sino { return false }
+    true
+}
+
+priv fn find_isocast_cli() -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let has_self = false
+    let sdev: u64 = 0
+    let sino: u64 = 0
+    let self_dir = ""
+    if (try std.sys.Process.self_path()) is .Ok(sp) {
+        if (try std.sys.Fs.stat(sp)) is .Ok(sst) {
+            has_self = true
+            sdev = sst.dev
+            sino = sst.inode
+        }
+        if (try std.path.parent(sp)) is .Ok(d) {
+            self_dir = d.clone()
+        }
+    }
+    if std.sys.Env.var_non_empty("ISOCAST_CLI") is .Some(p) {
+        if is_exec_not_self(p, has_self, sdev, sino) { return .Some(p.clone()) }
+        return .None
+    }
+    if !self_dir.is_empty() {
+        let sib = std.path.join(self_dir, "isocast")
+        if is_exec_not_self(sib, has_self, sdev, sino) { return .Some(move sib) }
+    }
+    if std.sys.Env.var_non_empty("PATH") is .Some(pe) {
+        for entry in pe.split(":") {
+            if entry.is_empty() { continue }
+            let cand = std.path.join(entry, "isocast")
+            if is_exec_not_self(cand, has_self, sdev, sino) { return .Some(move cand) }
+        }
+    }
+    .None
+}
+
+/// Build argv for sibling `isocast`, stripping `isocast-ctl`-only flags
+/// (`--socket`, `--by`, `--pretty`, and `--isolated` when requested).
+priv fn build_delegate_argv(cli: str, raw: Vec<str>, strip_isolated: bool, rewrite_rec_start: bool) -> Vec<str> {
+    let argv: Vec<str> = [cli.clone()]
+    let after_dd = false
+    let i: u64 = 0
+    let rewrote = false
+    while i < raw.len() {
+        let a = raw[i]
+        if after_dd {
+            argv.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" {
+            after_dd = true
+            argv.push(a.clone())
+            i += 1
+        } else if a == "--socket" || a == "--by" {
+            i += 2
+        } else if a.starts_with("--socket=") || a.starts_with("--by=") {
+            i += 1
+        } else if a == "--pretty" {
+            if !raw.contains("--json") { argv.push("--json") }
+            i += 1
+        } else if strip_isolated && a == "--isolated" {
+            i += 1
+        } else if rewrite_rec_start && !rewrote && a == "record" && i + 1 < raw.len() && raw[i + 1] == "start" {
+            argv.push("start")
+            rewrote = true
+            i += 2
+        } else {
+            argv.push(a.clone())
+            i += 1
+        }
+    }
+    argv
+}
+
+/// Replace this process with sibling `isocast` via `execve`.
+priv fn delegate_exec(g: GlobalOpts, strip_isolated: bool, rewrite_rec_start: bool) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let .Some(cli) = find_isocast_cli() else {
+        stderr_line("error: cannot find `isocast` CLI to delegate to (set ISOCAST_CLI or place `isocast` beside isocast-ctl)")
+        return EXIT_NO_CLI
+    }
+    let argv = build_delegate_argv(cli, g.raw, strip_isolated, rewrite_rec_start)
+    let env = std.sys.Env.snapshot()
+    if !g.socket.is_empty() {
+        env = env.set("ISOCAST_SOCKET", g.socket) catch {
+            std.Malformed { .. } => {
+                stderr_line("error: --socket contains invalid characters")
+                return EXIT_USAGE
+            },
+        }
+    }
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_DFL)
+    std.sys.exec_replace(cli, argv, env) catch {
+        e => {
+            stderr_line("error: failed to exec `isocast` at $cli: ${e.message()}")
+            return EXIT_NO_CLI
+        },
+    }
+    EXIT_NO_CLI
+}

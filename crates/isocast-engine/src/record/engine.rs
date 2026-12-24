@@ -7,12 +7,11 @@
 //! sources it records (and the canvas) as they were when it started, and
 //! changes to them apply once it ends.
 
-use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -34,7 +33,9 @@ use super::file::{
 };
 use super::frame_stream::{self, FrameFeed};
 use super::iso_frames::IsoFrames;
-use super::mix::{MIX_DELAY, MicFrame, MixEdit, Mixer, ProgramAudio, SourceMeter, StereoMeter};
+use super::mix::{
+    MIX_DELAY, MicFrame, MixEdit, MixWake, MixWakers, Mixer, ProgramAudio, SourceMeter, StereoMeter,
+};
 use super::monitor::{Closing, Monitor, MonitorSlot, Tap};
 use super::pointer_log::PointerLog;
 use super::program::{self, Compositor, DrawOutputs, Feed};
@@ -122,7 +123,7 @@ pub type OnEngineEvent = Arc<dyn Fn(EngineEvent) + Send + Sync>;
 /// Where packets from one producer (a source's audio, the program's frames,
 /// the mix) go: outputs that come and go while it runs.
 /// Like [`Critical`], backed by `std::sync::Mutex` for hot packet-routing
-/// lists that do not wait on a `parking_lot::Condvar`.
+/// lists that do not wait on a condvar.
 struct RouteLock<T> {
     broken: AtomicBool,
     lock: std::sync::Mutex<T>,
@@ -188,6 +189,7 @@ impl<T> RouteLock<T> {
 pub(crate) struct Routes<F> {
     list: RouteLock<Vec<Route<F>>>,
     next: AtomicU64,
+    mix_wakers: MixWakers,
 }
 
 struct Route<F> {
@@ -213,7 +215,18 @@ impl<F> Default for Routes<F> {
         Self {
             list: RouteLock::new(Vec::new()),
             next: AtomicU64::new(0),
+            mix_wakers: MixWakers::default(),
         }
+    }
+}
+
+impl<F> Routes<F> {
+    pub(super) fn watch_add(&self, wake: &Arc<MixWake>) {
+        self.mix_wakers.watch(wake);
+    }
+
+    pub(super) fn earliest_from(&self) -> Option<Time> {
+        self.list.read().iter().map(|route| route.from).min()
     }
 }
 
@@ -264,6 +277,7 @@ impl<F: Clone> Routes<F> {
             gap,
             recording_audio,
         });
+        self.mix_wakers.notify();
         key
     }
 
@@ -502,7 +516,7 @@ impl<F: Clone> Drop for ProgramTap<F> {
 pub(crate) struct MonitorAudio<F: Clone> {
     pub packets: mpsc::Receiver<Packet<F>>,
     stop: Arc<AtomicBool>,
-    routes: Arc<Mutex<Vec<MonitorRoute<F>>>>,
+    routes: Arc<Lock<Vec<MonitorRoute<F>>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -750,12 +764,12 @@ impl<P: Platform> ProgramTapSource<P> {
 /// A running engine. Dropping it stops everything.
 pub struct Engine<P: Platform> {
     inner: Arc<Inner<P>>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+    threads: Lock<Vec<JoinHandle<()>>>,
 }
 
 struct Inner<P: Platform> {
     emergency: AtomicBool,
-    worker_errors: Mutex<Vec<String>>,
+    worker_errors: Lock<Vec<String>>,
     platform: P,
     control: Arc<SessionControl>,
     timeline: Arc<Timeline>,
@@ -769,14 +783,14 @@ struct Inner<P: Platform> {
     wanted: Critical<bool>,
     /// Native opens cannot be cancelled while macOS presents a prompt.
     /// Keep one in flight per source (including removed/changed sources).
-    opening: Mutex<HashSet<String>>,
+    opening: Lock<HashSet<String>>,
     /// Physical camera and microphone ids claimed by running/opening sources,
     /// so USB port-change fallback never steals a device another source uses.
-    device_claims: Arc<Mutex<crate::device_match::DeviceClaims>>,
-    wake: Condvar,
+    device_claims: Arc<Lock<crate::device_match::DeviceClaims>>,
+    wake: std::sync::Condvar,
     /// Event-driven wait counters (leaf lock: never hold while locking another mutex).
-    wait_state: Mutex<WaitState>,
-    wait_cv: Condvar,
+    wait_state: std::sync::Mutex<WaitState>,
+    wait_cv: std::sync::Condvar,
     main: CanvasOutput<P>,
     /// The extra canvases' outputs (`[vertical]`, `[[canvases]]`, #84),
     /// each created when a setup first enables it. They share captured
@@ -786,25 +800,25 @@ struct Inner<P: Platform> {
     /// projectors and the multiview), off the program's thread.
     scene_feeds: Arc<SceneFeeds<P::Frame>>,
     /// A camera-only source is needed only while that output is running.
-    camera_source: Mutex<Option<String>>,
+    camera_source: Lock<Option<String>>,
     camera_cover: Arc<CameraCover>,
     program_meter: Arc<StereoMeter>,
     /// Monitors' H.264 streams, by what they show.
     frame_streams: Arc<frame_stream::Streams>,
-    opus_stream: Mutex<Option<std::sync::Weak<super::opus_stream::Shared>>>,
+    opus_stream: Lock<Option<std::sync::Weak<super::opus_stream::Shared>>>,
     monitor: Arc<MonitorSlot>,
     /// The loudest levels since a recording's status last read them.
     loudest: Critical<BTreeMap<String, (f64, f64)>>,
     recording: AtomicBool,
     /// Audio sources that stopped (and came back) while a recording runs,
     /// for its manifests and report; `None` while none runs.
-    audio_stops: Mutex<Option<Vec<AudioStopped>>>,
+    audio_stops: Lock<Option<Vec<AudioStopped>>>,
     /// Counts changes to `audio_stops`, so the recording rewrites its
     /// manifest when one comes.
     audio_stop_changes: AtomicU64,
     /// Measured write speeds by filesystem device (or folder path when the
     /// device cannot be identified), and when.
-    speeds: Mutex<HashMap<SpeedKey, (Time, f64)>>,
+    speeds: Lock<HashMap<SpeedKey, (Time, f64)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1437,7 +1451,7 @@ impl<P: Platform> Engine<P> {
         ));
         let inner = Arc::new(Inner {
             emergency: AtomicBool::new(false),
-            worker_errors: Mutex::new(Vec::new()),
+            worker_errors: Lock::new(Vec::new()),
             platform: platform.clone(),
             main: CanvasOutput::new(
                 CanvasId::Main,
@@ -1468,22 +1482,22 @@ impl<P: Platform> Engine<P> {
                 revision: 0,
             }),
             wanted: Critical::new(false),
-            opening: Mutex::new(HashSet::new()),
+            opening: Lock::new(HashSet::new()),
             device_claims: Arc::default(),
-            wake: Condvar::new(),
-            wait_state: Mutex::new(WaitState::default()),
-            wait_cv: Condvar::new(),
-            camera_source: Mutex::new(None),
+            wake: std::sync::Condvar::new(),
+            wait_state: std::sync::Mutex::new(WaitState::default()),
+            wait_cv: std::sync::Condvar::new(),
+            camera_source: Lock::new(None),
             camera_cover: Arc::default(),
             program_meter: Arc::default(),
             frame_streams: Arc::default(),
-            opus_stream: Mutex::default(),
-            monitor: Arc::new(Mutex::new(monitor)),
+            opus_stream: Lock::default(),
+            monitor: Arc::new(Lock::new(monitor)),
             loudest: Critical::new(BTreeMap::new()),
             recording: AtomicBool::new(false),
-            audio_stops: Mutex::new(None),
+            audio_stops: Lock::new(None),
             audio_stop_changes: AtomicU64::new(0),
-            speeds: Mutex::new(HashMap::new()),
+            speeds: Lock::new(HashMap::new()),
         });
         reconcile(&inner);
 
@@ -1558,7 +1572,7 @@ impl<P: Platform> Engine<P> {
         ];
         Ok(Self {
             inner,
-            threads: Mutex::new(threads),
+            threads: Lock::new(threads),
         })
     }
 
@@ -1600,7 +1614,11 @@ impl<P: Platform> Engine<P> {
             {
                 let mut wanted = inner.wanted.lock();
                 *wanted = true;
-                inner.wait_state.lock().wanted_gen += 1;
+                inner
+                    .wait_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .wanted_gen += 1;
             }
             closing
         };
@@ -1634,7 +1652,10 @@ impl<P: Platform> Engine<P> {
             inner.wake.notify_all();
         }
         {
-            let mut wait = inner.wait_state.lock();
+            let mut wait = inner
+                .wait_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             wait.source_events += 1;
             wait.levels_gen += 1;
         }
@@ -1670,7 +1691,8 @@ impl<P: Platform> Engine<P> {
         }
         drop(sources);
         drop(stingers);
-        drop(Closing(inner.monitor.lock().clone()));
+        let monitor = inner.monitor.lock().clone();
+        drop(Closing(monitor));
         // A tap holds these routes itself, so they outlive the engine:
         // dropping the outputs is what tells a stream the program ended.
         inner.main.program_video.clear();
@@ -1907,7 +1929,11 @@ impl<P: Platform> Engine<P> {
     /// [`Self::update`] so [`Self::wait_sources`] never observes stale source
     /// states from before the reconciler processed that update.
     pub fn reconcile_gen(&self) -> u64 {
-        self.inner.wait_state.lock().wanted_gen
+        self.inner
+            .wait_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wanted_gen
     }
 
     /// Wait event-driven (without polling) until the reconciler has processed
@@ -1921,11 +1947,21 @@ impl<P: Platform> Engine<P> {
             if self.inner.stopping.load(Ordering::SeqCst) {
                 return false;
             }
-            let seq = self.inner.wait_state.lock().source_events;
+            let seq = self
+                .inner
+                .wait_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .source_events;
             let settled = {
                 let state = self.inner.state.read();
                 let opening = self.inner.opening.lock();
-                let reconciled = self.inner.wait_state.lock().reconciled_gen;
+                let reconciled = self
+                    .inner
+                    .wait_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reconciled_gen;
                 if reconciled < min_gen {
                     false
                 } else {
@@ -1954,9 +1990,21 @@ impl<P: Platform> Engine<P> {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
-            let mut wait = self.inner.wait_state.lock();
+            let wait = self
+                .inner
+                .wait_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if wait.source_events == seq && !self.inner.stopping.load(Ordering::SeqCst) {
-                let _ = self.inner.wait_cv.wait_until(&mut wait, deadline);
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    let (wait, _) = self
+                        .inner
+                        .wait_cv
+                        .wait_timeout(wait, remaining)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    drop(wait);
+                }
             }
         }
     }
@@ -1965,15 +2013,24 @@ impl<P: Platform> Engine<P> {
     /// (so newly running audio sources report real peak/RMS readings).
     pub fn wait_levels(&self, timeout: Duration) {
         let deadline = std::time::Instant::now() + timeout;
-        let mut wait = self.inner.wait_state.lock();
+        let mut wait = self
+            .inner
+            .wait_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let start = wait.levels_gen;
         while wait.levels_gen == start && !self.inner.stopping.load(Ordering::SeqCst) {
-            if self
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, result) = self
                 .inner
                 .wait_cv
-                .wait_until(&mut wait, deadline)
-                .timed_out()
-            {
+                .wait_timeout(wait, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            wait = next;
+            if result.timed_out() {
                 break;
             }
         }
@@ -2241,7 +2298,11 @@ impl<P: Platform> Engine<P> {
                     from = Time::from_nanos(at.as_nanos().saturating_add(1));
                     continue;
                 }
-                let Some(frame) = P::retain_frame(&frame, crate::FrameUse::Auxiliary) else {
+                // Drop the outer Production lease before JPEG encoding;
+                // shadowing alone keeps it alive until the block ends.
+                let retained = P::retain_frame(&frame, crate::FrameUse::Auxiliary);
+                drop(frame);
+                let Some(frame) = retained else {
                     return Ok(None);
                 };
                 let (jpeg, width, height) = platform
@@ -3124,14 +3185,21 @@ fn reconciler<P: Platform>(inner: &Arc<Inner<P>>) {
                     return;
                 }
                 if std::mem::take(&mut *wanted) {
-                    break inner.wait_state.lock().wanted_gen;
+                    break inner
+                        .wait_state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .wanted_gen;
                 }
                 wanted.wait(&inner.wake);
             }
         };
         reconcile(inner);
         {
-            let mut wait = inner.wait_state.lock();
+            let mut wait = inner
+                .wait_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             wait.reconciled_gen = wait.reconciled_gen.max(target_gen);
             wait.source_events += 1;
         }
@@ -3398,11 +3466,19 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>) {
             if !wanted && !inner.stopping.load(Ordering::SeqCst) {
                 let mut w = inner.wanted.lock();
                 *w = true;
-                inner.wait_state.lock().wanted_gen += 1;
+                inner
+                    .wait_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .wanted_gen += 1;
                 inner.wake.notify_all();
             }
             {
-                inner.wait_state.lock().source_events += 1;
+                inner
+                    .wait_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .source_events += 1;
             }
             inner.wait_cv.notify_all();
             if let Some(event) = event {
@@ -4131,11 +4207,9 @@ fn ensure_mixer<P: Platform>(
             program.clone(),
         );
         mixer.set_filters(inner.control.audio_filters.clone());
+        mixer.set_nudge(tx.clone());
         let (edit, edits) = mpsc::channel();
-        let shared = Arc::new(Shared {
-            epoch,
-            end: AtomicI64::new(i64::MAX),
-        });
+        let shared = Arc::new(Shared::new(epoch));
         let thread = thread::spawn({
             let fault_inner = inner.clone();
             let platform = inner.platform.clone();
@@ -4223,6 +4297,7 @@ fn ensure_mixer<P: Platform>(
         inner.wake.notify_all();
         return;
     }
+    program.wake();
     mixer.inputs = wanted;
     for (track, id, mixed) in connect {
         let source = reader(&id).clone();
@@ -4252,6 +4327,7 @@ fn stop_mixer<P: Platform>(inner: &Inner<P>, mut mixer: MixerRun<P::Frame>) {
         route.source.remove(route.key);
     }
     mixer.shared.stop_at(inner.platform.now());
+    let _ = mixer.tx.try_send(Packet::Skipped { pts: Time::MAX });
     if let Some(thread) = mixer.thread.take() {
         let _ = thread.join();
     }
@@ -5733,7 +5809,10 @@ fn housekeeping<P: Platform>(inner: &Arc<Inner<P>>) {
             }
         }
         {
-            let mut wait = inner.wait_state.lock();
+            let mut wait = inner
+                .wait_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             wait.levels_gen += 1;
             if !events.is_empty() {
                 wait.source_events += 1;
@@ -5793,7 +5872,7 @@ struct IsoOutput<F> {
 
 /// The GPU the recording's ISO files filter and convert frames with, one
 /// for all of them, opened when the first one needs it.
-type IsoGpu = Mutex<Option<Gpu>>;
+type IsoGpu = Lock<Option<Gpu>>;
 
 impl<P: Platform> IsoRunner<P> {
     /// Whether `image` must go through the stage before the files take it.
@@ -6040,7 +6119,11 @@ fn run_iso<P: Platform>(
             }
             continue;
         }
-        let Some(image) = P::retain_frame(&image, crate::FrameUse::Recording) else {
+        // Drop the outer Production lease right after retaining for recording
+        // so it is not held across `prepare` or `Packet::Skipped` delivery.
+        let retained = P::retain_frame(&image, crate::FrameUse::Recording);
+        drop(image);
+        let Some(image) = retained else {
             // Keep the writer's queue and pending-video drain moving when the
             // recording frame budget is temporarily full, ordered after any
             // earlier GPU conversion on this ISO clock.
@@ -7015,10 +7098,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
         (after.ticks_since(engine_epoch, fps).max(0) + 1) as u64,
         fps,
     );
-    let shared = Arc::new(Shared {
-        epoch,
-        end: AtomicI64::new(i64::MAX),
-    });
+    let shared = Arc::new(Shared::new(epoch));
     let mut clock =
         super::pause::RecordingClock::new(epoch, plans.iter().map(|plan| plan.spec.video.fps));
     clock.iso_sources.extend(
@@ -7495,7 +7575,8 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                         })
                         .collect();
                     let mut status = live_status(&current.plans, levels, shared, now, &clock);
-                    status.monitor = inner.monitor.lock().status();
+                    let monitor = inner.monitor.lock().clone();
+                    status.monitor = monitor.status();
                     status.handover = control.handover(now);
                     // While frames or audio are being lost, see whether the
                     // disk is why.
@@ -7572,6 +7653,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
                             let drain = at.as_nanos();
                             if drain > 0 {
                                 control.mix_drain_until.fetch_max(drain, Ordering::Release);
+                                control.wake_mixers();
                                 pause_drain_until = drain;
                             }
                             last_committed_pause = Some(at);
@@ -8083,6 +8165,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
             control
                 .mix_drain_until
                 .store(until.as_nanos(), Ordering::Release);
+            control.wake_mixers();
         }
         // Files finish themselves once their last frame and audio arrive.
         // Keep the full capture/mixer allowance for missing or late inputs,
@@ -8518,7 +8601,7 @@ mod tests {
         let monitor = MonitorAudio {
             packets,
             stop: Arc::new(AtomicBool::new(false)),
-            routes: Arc::new(Mutex::new(vec![MonitorRoute {
+            routes: Arc::new(Lock::new(vec![MonitorRoute {
                 id: "tone".into(),
                 source: source.clone(),
                 key,
@@ -8628,13 +8711,82 @@ mod tests {
     }
 
     #[test]
+    fn idle_mixer_parks_without_polling_and_wakes_on_output_and_stop() {
+        let platform = inert::Inert::default();
+        let epoch = platform.now();
+        let shared = Arc::new(Shared::new(epoch));
+        let program = Arc::<ProgramAudio<()>>::default();
+        let (tx, input) = sync_channel(MIX_QUEUE_DEPTH);
+        let mut mixer = Mixer::new(
+            Vec::new(),
+            Default::default(),
+            input,
+            Arc::default(),
+            program.clone(),
+        );
+        mixer.set_nudge(tx.clone());
+        let (_edit_tx, edits) = mpsc::channel();
+        let start_calls = platform.now_calls.load(Ordering::Relaxed);
+        let worker = {
+            let platform = platform.clone();
+            let shared = shared.clone();
+            thread::spawn(move || mixer.run(&platform, &shared, 0, None, edits))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while platform.now_calls.load(Ordering::Relaxed) == start_calls {
+            assert!(std::time::Instant::now() < deadline, "mixer never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(20));
+        let parked = platform.now_calls.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            platform.now_calls.load(Ordering::Relaxed),
+            parked,
+            "idle mixer must not poll while parked"
+        );
+        // Jump 1 hour while parked, then attach a route from `epoch`: the mixer
+        // must wake and skip the idle hour (clamped to the 4 s slack floor).
+        platform
+            .clock_offset_ns
+            .store(3_600_000_000_000, Ordering::Relaxed);
+        let attach_at = platform.now();
+        let (out_tx, out_rx) = sync_channel(64);
+        let key = program
+            .routes
+            .add_counted(out_tx.into(), 0, epoch, None, None, false);
+        let first = out_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("attaching an output wakes the idle mixer");
+        let Packet::Audio { pts, .. } = first else {
+            panic!("expected mixed audio block");
+        };
+        assert!(
+            pts >= attach_at - Duration::from_secs(5),
+            "expected idle skip near {}, got {}",
+            attach_at.as_nanos(),
+            pts.as_nanos()
+        );
+        program.routes.remove(key);
+        thread::sleep(Duration::from_millis(30));
+        shared.stop_at(platform.now());
+        let stop_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() {
+            assert!(
+                std::time::Instant::now() < stop_deadline,
+                "idle mixer did not stop"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        worker.join().unwrap();
+        drop(tx);
+    }
+
+    #[test]
     fn a_late_mixer_uses_all_the_audio_that_already_arrived() {
         let platform = inert::Inert::default();
         let epoch = Time::from_nanos(0);
-        let shared = Shared {
-            epoch,
-            end: AtomicI64::new(epoch.add_ticks(5, 100).as_nanos()),
-        };
+        let shared = Shared::with_end(epoch, epoch.add_ticks(5, 100));
         let program = Arc::<ProgramAudio<()>>::default();
         let (tx, output) = sync_channel(5);
         program
@@ -8901,7 +9053,7 @@ iso = {iso}
         type CameraHook = Arc<dyn Fn(&str, VideoSink<()>) -> Result<CaptureFormat> + Send + Sync>;
         type MicHook = Arc<dyn Fn(&str, AudioSink) -> Result<u32> + Send + Sync>;
         type AwakeHook = Arc<dyn Fn(&str) -> Option<Box<dyn crate::AwakeGuard>> + Send + Sync>;
-        type DefaultMicSlot = Arc<parking_lot::Mutex<Option<(String, String)>>>;
+        type DefaultMicSlot = Arc<crate::record::Lock<Option<(String, String)>>>;
         type PermHook = Arc<dyn Fn() -> PermissionsReport + Send + Sync>;
         /// Told what a display capture leaves out: as it opens (true) and
         /// while it runs.
@@ -8925,6 +9077,7 @@ iso = {iso}
             pub screen: Option<HideHook>,
             pub hides: bool,
             pub clock_offset_ns: Arc<std::sync::atomic::AtomicI64>,
+            pub now_calls: Arc<std::sync::atomic::AtomicU64>,
         }
 
         impl Inert {
@@ -9050,6 +9203,8 @@ iso = {iso}
 
             fn now(&self) -> Time {
                 static ORIGIN: OnceLock<Instant> = OnceLock::new();
+                self.now_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let nanos = ORIGIN.get_or_init(Instant::now).elapsed().as_nanos();
                 let base = i64::try_from(nanos).unwrap_or(i64::MAX);
                 let extra = self
@@ -9490,10 +9645,7 @@ encoder = { codec = "hevc", quality = 70 }
             epoch,
             Local::now(),
         );
-        let shared = Shared {
-            epoch,
-            end: AtomicI64::new(i64::MAX),
-        };
+        let shared = Shared::new(epoch);
         let s = clock
             .recovery
             .interrupted(
@@ -9985,9 +10137,21 @@ encoder = { codec = "hevc", quality = 70 }
         renamed.sources[0].name = Some("Desk".into());
         engine.update(&renamed, 3).unwrap();
         engine.release_pins();
-        let settled = engine.inner.wait_state.lock().wanted_gen;
+        let settled = engine
+            .inner
+            .wait_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wanted_gen;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while engine.inner.wait_state.lock().reconciled_gen < settled {
+        while engine
+            .inner
+            .wait_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reconciled_gen
+            < settled
+        {
             assert!(std::time::Instant::now() < deadline, "never settled");
             thread::sleep(Duration::from_millis(10));
         }
@@ -10000,7 +10164,7 @@ encoder = { codec = "hevc", quality = 70 }
     fn a_screen_that_opened_with_an_older_list_opens_again() {
         let (tx, rx) = std::sync::mpsc::channel();
         let (release, held) = std::sync::mpsc::channel::<()>();
-        let held = Mutex::new(held);
+        let held = Lock::new(held);
         let platform = inert::Inert {
             screen: Some(Arc::new(move |_, apps| {
                 tx.send(apps.len()).unwrap();
@@ -10170,7 +10334,7 @@ encoder = { codec = "hevc", quality = 70 }
         let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (retry_entered_tx, retry_entered_rx) = mpsc::channel();
         let (retry_release_tx, retry_release_rx) = mpsc::channel();
-        let retry_release_rx = Arc::new(Mutex::new(retry_release_rx));
+        let retry_release_rx = Arc::new(Lock::new(retry_release_rx));
 
         let attempt_hook = attempt.clone();
         let platform = inert::Inert::with_camera(move |_device, _sink| {
@@ -10193,7 +10357,7 @@ encoder = { codec = "hevc", quality = 70 }
             }
         });
 
-        let events = Arc::new(Mutex::new(Vec::<SourceStatus>::new()));
+        let events = Arc::new(Lock::new(Vec::<SourceStatus>::new()));
         let on_event: OnEngineEvent = {
             let events = events.clone();
             Arc::new(move |event| {
@@ -10360,8 +10524,8 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let opened_cameras = Arc::new(Mutex::new(Vec::<String>::new()));
-        let opened_mics = Arc::new(Mutex::new(Vec::<String>::new()));
+        let opened_cameras = Arc::new(Lock::new(Vec::<String>::new()));
+        let opened_mics = Arc::new(Lock::new(Vec::<String>::new()));
         let cam_log = opened_cameras.clone();
         let mic_log = opened_mics.clone();
         let platform = inert::Inert {
@@ -10389,7 +10553,7 @@ encoder = { codec = "hevc", quality = 70 }
                 }
             })),
             microphone: Some(Arc::new({
-                let sinks: Mutex<Vec<crate::AudioSink>> = Mutex::default();
+                let sinks: Lock<Vec<crate::AudioSink>> = Lock::default();
                 move |device, sink| {
                     mic_log.lock().push(device.to_string());
                     if device
@@ -10522,10 +10686,10 @@ encoder = { codec = "hevc", quality = 70 }
         .unwrap();
 
         type StopFn = Box<dyn Fn(String) + Send + Sync>;
-        let stops: Arc<Mutex<HashMap<String, StopFn>>> = Arc::default();
-        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let stops: Arc<Lock<HashMap<String, StopFn>>> = Arc::default();
+        let opened: Arc<Lock<Vec<String>>> = Arc::default();
         let cam_a_ready = Arc::new(AtomicBool::new(true));
-        let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
+        let warnings: Arc<Lock<Vec<String>>> = Arc::default();
 
         let platform = inert::Inert::with_camera({
             let stops = stops.clone();
@@ -10752,7 +10916,7 @@ encoder = { codec = "hevc", quality = 70 }
 
         struct TrackedGuard {
             reason: String,
-            log: Arc<Mutex<Vec<(String, String)>>>,
+            log: Arc<Lock<Vec<(String, String)>>>,
         }
         impl Drop for TrackedGuard {
             fn drop(&mut self) {
@@ -10762,7 +10926,7 @@ encoder = { codec = "hevc", quality = 70 }
             }
         }
 
-        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let log: Arc<Lock<Vec<(String, String)>>> = Arc::default();
         let platform = inert::Inert {
             awake: Some(Arc::new({
                 let log = log.clone();
@@ -10855,12 +11019,12 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let default_mic = Arc::new(Mutex::new(Some((
+        let default_mic = Arc::new(Lock::new(Some((
             "mic-x".to_string(),
             "Built-in Mic".to_string(),
         ))));
-        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
-        let events: Arc<Mutex<Vec<SourceStatus>>> = Arc::default();
+        let opened: Arc<Lock<Vec<String>>> = Arc::default();
+        let events: Arc<Lock<Vec<SourceStatus>>> = Arc::default();
 
         let platform = inert::Inert {
             microphones: Some(vec![
@@ -10883,7 +11047,7 @@ encoder = { codec = "hevc", quality = 70 }
             default_mic: Some(default_mic.clone()),
             microphone: Some(Arc::new({
                 let opened = opened.clone();
-                let sinks: Mutex<Vec<crate::AudioSink>> = Mutex::default();
+                let sinks: Lock<Vec<crate::AudioSink>> = Lock::default();
                 move |device, sink| {
                     opened.lock().push(device.to_string());
                     sinks.lock().push(sink);
@@ -11053,7 +11217,7 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let sink_slot: Arc<Mutex<Option<crate::AudioSink>>> = Arc::default();
+        let sink_slot: Arc<Lock<Option<crate::AudioSink>>> = Arc::default();
         let captured = sink_slot.clone();
         let platform = inert::Inert {
             microphone: Some(Arc::new(move |_device, sink| {
@@ -11253,7 +11417,7 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let perm_state = Arc::new(Mutex::new(Permission::NotDetermined));
+        let perm_state = Arc::new(Lock::new(Permission::NotDetermined));
         let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let platform = inert::Inert {
             permissions: Some(Arc::new({
@@ -11453,7 +11617,7 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let sink_slot: Arc<Mutex<Option<crate::VideoSink<()>>>> = Arc::default();
+        let sink_slot: Arc<Lock<Option<crate::VideoSink<()>>>> = Arc::default();
         let offset = Arc::new(AtomicI64::new(0));
         let platform = inert::Inert {
             permissions: Some(Arc::new(|| camera_permissions_report(Permission::Granted))),
@@ -11597,8 +11761,8 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let seen_cam: Arc<Mutex<Vec<String>>> = Arc::default();
-        let seen_mic: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen_cam: Arc<Lock<Vec<String>>> = Arc::default();
+        let seen_mic: Arc<Lock<Vec<String>>> = Arc::default();
         let platform = inert::Inert {
             cameras: Some(vec![
                 crate::DeviceIdentity {
@@ -11752,7 +11916,7 @@ encoder = { codec = "hevc", quality = 70 }
             })),
             microphone: Some(Arc::new({
                 let mic_opens = mic_opens.clone();
-                let sinks: Mutex<Vec<crate::AudioSink>> = Mutex::default();
+                let sinks: Lock<Vec<crate::AudioSink>> = Lock::default();
                 move |_device, sink| {
                     mic_opens.fetch_add(1, Ordering::SeqCst);
                     sinks.lock().push(sink);
@@ -11891,8 +12055,8 @@ encoder = { codec = "hevc", quality = 70 }
         .unwrap();
 
         let offset = Arc::new(AtomicI64::new(0));
-        let sink_slot: Arc<Mutex<Option<crate::AudioSink>>> = Arc::default();
-        let events: Arc<Mutex<Vec<SourceStatus>>> = Arc::default();
+        let sink_slot: Arc<Lock<Option<crate::AudioSink>>> = Arc::default();
+        let events: Arc<Lock<Vec<SourceStatus>>> = Arc::default();
 
         let platform = inert::Inert {
             microphones: Some(vec![crate::DeviceIdentity {

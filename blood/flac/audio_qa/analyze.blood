@@ -1,0 +1,243 @@
+/// Objective post-take audio QA wrapping `pkg/audio/verify` (`audio.analyze_qa_loop`,
+/// `audio.Buffer.stitched_wrap_clicks`, `audio.measure_lufs`, `audio.KWeightHopMeter`)
+/// and adding BS.1770-4 short-term (3 s) LUFS, exact mono/3–8 ch loudness,
+/// silence/dropout gap spans, click event timestamps, and exact PCM clipping.
+namespace isocast_audio_qa
+
+priv const INITIAL_SLOPE_SQ: f64 = 0.0025
+priv const MONO_BAND_OFFSET_DB: f64 = 3.010299956639812
+priv const SURROUND_WEIGHT: f64 = 1.4125375446227544 // 10^(1.5 / 10), BS.1770-4 Table 3
+
+@derive(Show)
+pub struct QaOptions {
+    pub target_lufs: Option<f64>
+    pub lufs_tol: f64
+    pub max_dbtp: f64
+    pub max_dc: f64
+    pub silence_db: f64
+    pub min_silence_ms: f64
+    pub click_threshold: f64
+    pub click_ratio: f64
+    pub max_seam_delta: Option<f64>
+    pub max_events: u64
+    pub fail_on_dropout: bool
+}
+
+pub fn default_options() -> QaOptions {
+    QaOptions {
+        target_lufs: .None,
+        lufs_tol: 2.0,
+        max_dbtp: -1.0,
+        max_dc: 0.005,
+        silence_db: -60.0,
+        min_silence_ms: 20.0,
+        click_threshold: 0.42,
+        click_ratio: 14.0,
+        max_seam_delta: .None,
+        max_events: 64u64,
+        fail_on_dropout: true,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SilenceGapJson {
+    pub kind: str
+    pub start_frame: u64
+    pub end_frame: u64
+    @std.Json(raw: true) pub start_ms: str
+    @std.Json(raw: true) pub duration_ms: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickEventJson {
+    pub frame: u64
+    @std.Json(raw: true) pub time_ms: str
+    pub channel: u16
+    @std.Json(raw: true) pub step: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SpectralJson {
+    @std.Json(raw: true) pub sub_20_80hz: str
+    @std.Json(raw: true) pub low_80_250hz: str
+    @std.Json(raw: true) pub mid_250_4000hz: str
+    @std.Json(raw: true) pub high_4000_20000hz: str
+    @std.Json(raw: true) pub sub_side_below_120hz: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioQaReport {
+    pub passed: bool
+    pub failures: Vec<str>
+    pub path: str
+    pub format: str
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub frames: u64
+    @std.Json(raw: true) pub duration_ms: str
+    @std.Json(raw: true) pub integrated_lufs: str
+    @std.Json(raw: true) pub max_short_term_lufs: str
+    @std.Json(raw: true) pub max_momentary_lufs: str
+    @std.Json(raw: true) pub lra_lu: str
+    @std.Json(raw: true) pub true_peak_dbtp: str
+    @std.Json(raw: true) pub peak_dbfs: str
+    @std.Json(raw: true) pub rms_dbfs: str
+    @std.Json(raw: true) pub crest_factor_db: str
+    @std.Json(raw: true) pub stereo_correlation: str
+    @std.Json(raw: true) pub dc_offset: str
+    @std.Json(raw: true) pub dc_offset_per_channel: str
+    pub clipped_samples: u64
+    pub clipped_runs: u64
+    pub non_finite_samples: u64
+    pub click_count: u64
+    pub verify_click_count: Option<u64>
+    @std.Json(raw: true) pub max_step: str
+    pub max_step_frame: u64
+    @std.Json(raw: true) pub seam_delta: str
+    pub seam_ok: bool
+    pub wrap_clicks: Option<u64>
+    pub clicks: Vec<ClickEventJson>
+    pub silence_gap_count: u64
+    pub dropout_count: u64
+    @std.Json(raw: true) pub total_silence_ms: str
+    @std.Json(raw: true) pub silent_fraction: str
+    pub silence_gaps: Vec<SilenceGapJson>
+    pub spectral_bands_db: Option<SpectralJson>
+}
+
+/// Fixed-decimal JSON-safe formatter (returns `"null"` for NaN/Inf, avoids `-0.00`).
+pub fn fmt_f64(x: f64, decimals: u32) -> str {
+    if !std.f64.is_finite(x) { return "null" }
+    let scale = 1u64
+    for _ in 0..decimals { scale *= 10u64 }
+    let ax = std.f64.abs(x)
+    let scaled_f = ax * scale.to_f64() + 0.5
+    if scaled_f >= 9.0e18 { return "null" }
+    let scaled = scaled_f.to_u64()
+    let neg = x < 0.0 && scaled > 0u64
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let s = if neg { "-$whole" } else { "$whole" }
+    if decimals == 0u32 { return s }
+    s.push(".")
+    let pad = scale / 10u64
+    while pad > 1u64 && frac < pad {
+        s.push("0")
+        pad /= 10u64
+    }
+    s.push("$frac")
+    s
+}
+
+priv fn fmt_opt_f64(x: Option<f64>, decimals: u32) -> str {
+    match x {
+        .Some(v) => fmt_f64(v, decimals),
+        .None => "null",
+    }
+}
+
+priv fn lin_db(amp: f64) -> f64 {
+    if !(amp > 1.0e-6) { -120.0 } else { 20.0 * std.f64.log10(amp) }
+}
+
+priv fn energy_lufs(z: f64) -> f64 {
+    if !(z > 1.0e-12) { -120.0 } else { -0.691 + 10.0 * std.f64.log10(z) }
+}
+
+/// Max 3.0 s (30 x 100 ms hop) short-term LUFS without sliding-subtraction drift.
+priv fn max_short_term_from_hops(hops: [f64]) -> Option<f64> {
+    if hops.len() < 30u64 { return .None }
+    let max_z = 0.0
+    for i in 0..=(hops.len() - 30u64) {
+        let s = 0.0
+        for k in 0..30u64 { s += hops[i + k] }
+        let z = s / 30.0
+        if z > max_z { max_z = z }
+    }
+    .Some(energy_lufs(max_z))
+}
+
+priv fn channel_weight(channels: u16, ch: u64) -> f64 {
+    if channels <= 3u16 { return 1.0 }
+    if channels == 4u16 { return if ch < 2u64 { 1.0 } else { SURROUND_WEIGHT } }
+    if channels == 5u16 { return if ch < 3u64 { 1.0 } else { SURROUND_WEIGHT } }
+    // 6, 7, 8 ch (FL, FR, FC, LFE, surrounds...)
+    if ch < 3u64 { 1.0 } else if ch == 3u64 { 0.0 } else { SURROUND_WEIGHT }
+}
+
+priv fn record_gap(
+    start: u64,
+    end: u64,
+    total_frames: u64,
+    min_frames: u64,
+    sr_f: f64,
+    max_events: u64,
+    mut gap_count: u64,
+    mut dropout_count: u64,
+    mut gap_frames_sum: u64,
+    mut gaps: Vec<SilenceGapJson>,
+) {
+    let len = end - start
+    if len < min_frames { return }
+    let kind = if start == 0u64 && end == total_frames {
+        "full"
+    } else if start == 0u64 {
+        "leading"
+    } else if end == total_frames {
+        "trailing"
+    } else {
+        "dropout"
+    }
+    gap_count += 1u64
+    if kind == "dropout" { dropout_count += 1u64 }
+    gap_frames_sum += len
+    if gaps.len() < max_events {
+        gaps.push(SilenceGapJson {
+            kind,
+            start_frame: start,
+            end_frame: end,
+            start_ms: fmt_f64(start.to_f64() * 1000.0 / sr_f, 3u32),
+            duration_ms: fmt_f64(len.to_f64() * 1000.0 / sr_f, 3u32),
+        })
+    }
+}
+
+priv fn fmt_dc_array(means: [f64; 8], ch: u64, valid: bool) -> str {
+    let s = "["
+    for c in 0..ch {
+        if c > 0u64 { s.push(", ") }
+        s.push(if valid { fmt_f64(means[c], 6u32) } else { "null" })
+    }
+    s.push("]")
+    s
+}
+
+priv fn eval_failures(
+    frames: u64,
+    non_finite: u64,
+    int_lufs: f64,
+    tp_dbtp: f64,
+    dc_off: f64,
+    clipped: u64,
+    clicks: u64,
+    dropouts: u64,
+    seam_ok: bool,
+    opts: QaOptions,
+) -> Vec<str> {
+    let f: Vec<str> = []
+    if frames == 0u64 { f.push("empty"); return f }
+    if non_finite > 0u64 { f.push("non_finite"); return f }
+    if opts.target_lufs is .Some(tgt) {
+        if !std.f64.is_finite(int_lufs) || std.f64.abs(int_lufs - tgt) > opts.lufs_tol {
+            f.push("integrated_lufs")
+        }
+    }
+    if !std.f64.is_finite(tp_dbtp) || tp_dbtp > opts.max_dbtp { f.push("true_peak_dbtp") }
+    if !std.f64.is_finite(dc_off) || dc_off > opts.max_dc { f.push("dc_offset") }
+    if clipped > 0u64 { f.push("clipping") }
+    if clicks > 0u64 { f.push("clicks") }
+    if opts.fail_on_dropout && dropouts > 0u64 { f.push("dropouts") }
+    if !seam_ok { f.push("seam") }
+    f
+}

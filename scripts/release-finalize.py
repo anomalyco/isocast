@@ -25,6 +25,9 @@ import sys
 import tempfile
 import time
 
+if sys.version_info < (3, 11):
+    sys.exit(f"release: Python 3.11+ is required (found {sys.version.split()[0]})")
+
 IDENTITY = os.environ.get("ISOCAST_SIGN_IDENTITY", "Developer ID Application: Ryan Vogel (9G68SMNHEU)")
 TEAM = os.environ.get("APPLE_TEAM_ID", "9G68SMNHEU")
 REQUIREMENT = f'=anchor apple generic and certificate leaf[subject.OU] = "{TEAM}"'
@@ -53,11 +56,45 @@ def save(path, data):
     temporary.replace(path)
 
 
+SECRET_ENV_PREFIXES = (
+    "AWS_", "APPLE_", "SPARKLE_", "DEVELOPER_ID_", "ISOCAST_SIGN_", "ACTIONS_ID_TOKEN_REQUEST_",
+)
+SECRET_ENV_NAMES = frozenset((
+    "ENGINE_PROVISIONING_PROFILE_B64", "CAMERA_PROVISIONING_PROFILE_B64",
+    "ISOCAST_ENGINE_PROFILE", "ISOCAST_CAMERA_PROFILE", "GH_TOKEN", "GITHUB_TOKEN",
+))
+REDACT_ENV_NAMES = frozenset((
+    "APPLE_API_KEY_PATH", "APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID", "APPLE_API_KEY_P8_BASE64",
+    "APPLE_TEAM_ID", "SPARKLE_ED_PRIVATE_KEY", "DEVELOPER_ID_P12_BASE64", "DEVELOPER_ID_P12_PASSWORD",
+    "ENGINE_PROVISIONING_PROFILE_B64", "CAMERA_PROVISIONING_PROFILE_B64", "ISOCAST_SIGN_IDENTITY",
+    "GH_TOKEN", "GITHUB_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL",
+))
+RUNTIME_ENV_ALLOW = frozenset((
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "TERM", "TZ", "SHELL",
+    "__CF_USER_TEXT_ENCODING", "RUST_BACKTRACE",
+))
+
+
+def clean_tool_env():
+    """Environment for packaging helpers (dmgbuild, Sparkle) with no credentials."""
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(SECRET_ENV_PREFIXES) and k not in SECRET_ENV_NAMES}
+
+
 def redact(text):
-    for name in ("APPLE_API_KEY_PATH", "APPLE_API_KEY_ID", "APPLE_API_ISSUER_ID", "APPLE_TEAM_ID"):
-        value = os.environ.get(name)
-        if value:
-            text = text.replace(value, "<redacted>")
+    values = set()
+    for name, value in os.environ.items():
+        if not value:
+            continue
+        is_aws_secret = name.startswith("AWS_") and any(w in name for w in ("KEY", "SECRET", "TOKEN"))
+        if name in REDACT_ENV_NAMES or is_aws_secret:
+            values.add(value)
+            stripped = value.strip()
+            if stripped:
+                values.add(stripped)
+    for value in sorted(values, key=len, reverse=True):
+        text = text.replace(value, "<redacted>")
     return text
 
 
@@ -70,11 +107,11 @@ def notary_auth():
     return ["--keychain-profile", PROFILE, "--keychain", KEYCHAIN]
 
 
-def command(*args, capture=False, check=True, timeout=180):
+def command(*args, capture=False, check=True, timeout=180, env=None):
     args = [str(a) for a in args]
     print("+", redact(shlex.join(args)), flush=True)
     process = subprocess.Popen(args, stdout=subprocess.PIPE if capture else None,
-                               stderr=subprocess.PIPE, text=True)
+                               stderr=subprocess.PIPE, text=True, env=env)
     start = time.monotonic()
     while True:
         try:
@@ -134,6 +171,7 @@ def notarize(archive, receipt):
         result.update(sha256=digest)
         save(receipt, result)
         submitting.unlink()
+    bad_responses = 0
     for _ in range(30):
         status = result.get("status", "In Progress")
         print(f"Notarization {result['id']}: {status}", flush=True)
@@ -143,8 +181,17 @@ def notarize(archive, receipt):
         raw = command("xcrun", "notarytool", "wait", result["id"], *auth,
                       "--timeout", "60s", "--output-format", "json",
                       capture=True, check=False, timeout=90)
-        update = json.loads(raw)
-        require(update.get("id") == result["id"] and "status" in update,
+        try:
+            update = json.loads(raw)
+        except json.JSONDecodeError:
+            bad_responses += 1
+            require(bad_responses < 5,
+                    f"notarytool wait returned non-JSON {bad_responses} times in a row; saved id remains in {receipt}")
+            print(f"  notarytool wait returned non-JSON (attempt {bad_responses}/5); retrying in 10s", flush=True)
+            time.sleep(10)
+            continue
+        bad_responses = 0
+        require(isinstance(update, dict) and update.get("id") == result["id"] and "status" in update,
                 f"unexpected notary response; saved id remains in {receipt}")
         result["status"] = update["status"]
         save(receipt, result)
@@ -165,7 +212,7 @@ def finalize(output, metadata):
         return
     make_dmg = Path(__file__).with_name("dmg") / "make-dmg.sh"
     if not (final / dmg_name).exists():
-        command(make_dmg, "--check")  # Fail before any notary submission.
+        command(make_dmg, "--check", env=clean_tool_env())  # Fail before any notary submission.
     final_app = final / "Isocast.app"
     if not final_app.exists():
         command("ditto", app, final_app)
@@ -181,7 +228,7 @@ def finalize(output, metadata):
     if not dmg.exists():
         # Same designed layout as release.sh (scripts/dmg/settings.py).
         command(make_dmg, final_app,
-                f"Isocast {metadata['version']}", dmg, timeout=600)
+                f"Isocast {metadata['version']}", dmg, timeout=600, env=clean_tool_env())
     signed = final / "dmg-signed.json"
     if not signed.exists():
         command("codesign", "--force", "--sign", IDENTITY, "--keychain", KEYCHAIN,
@@ -221,10 +268,10 @@ def runtime_check(app, output, hosted):
     engine = app / "Contents/Helpers/Isocast Engine.app/Contents"
     name = plistlib.loads((engine / "Info.plist").read_bytes())["CFBundleExecutable"]
     daemon = engine / "MacOS" / name
-    # Signing/notary/GitHub credentials never enter the recorded application.
+    # Allowlist only basic runtime variables so signing, notary, AWS, GitHub
+    # and OIDC credentials never enter the recorded application.
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("ISOCAST_", "APPLE_", "DEVELOPER_", "SPARKLE_"))
-           and k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+           if k in RUNTIME_ENV_ALLOW or k.startswith("LC_")}
     env.update(ISOCAST_SOCKET=str(sock), ISOCAST_SETUP=str(root / "setup.toml"),
                ISOCAST_PLUGINS=str(root / "plugins"),
                ISOCAST_LOG_DIR=str(root / "logs"), ISOCAST_DEV_APP=str(root / "absent.app"))
@@ -421,7 +468,8 @@ def ed25519_verify(public, path, signature):
 
 
 def sparkle_tool(name):
-    dist = command(Path(__file__).with_name("sparkle") / "sparkle.sh", "path", capture=True).strip()
+    dist = command(Path(__file__).with_name("sparkle") / "sparkle.sh", "path",
+                   capture=True, env=clean_tool_env()).strip()
     return Path(dist) / "bin" / name
 
 
@@ -434,8 +482,8 @@ def sparkle_run(*args):
         args[1:1] = ["--ed-key-file", "-"]
     print("+", shlex.join(args), "(EdDSA key from", "SPARKLE_ED_PRIVATE_KEY)" if key else "login keychain)", flush=True)
     process = subprocess.run(args, input=(key.strip() + "\n") if key else None,
-                             capture_output=True, text=True, timeout=600)
-    output = (process.stdout + process.stderr).replace(key.strip(), "<redacted>") if key else process.stdout + process.stderr
+                             capture_output=True, text=True, timeout=600, env=clean_tool_env())
+    output = redact(process.stdout + process.stderr)
     if process.returncode:
         print(output, end="", file=sys.stderr)  # Redacted above.
         raise subprocess.CalledProcessError(process.returncode, args, output)
@@ -656,6 +704,9 @@ def attach_windows(output, version, dry_run=False):
 
     # Only missing/changed Windows files; publish the checksum last. An
     # interrupted upload is resumable without replacing matching assets.
+    # Re-apply the hold before replacing or adding any asset on a draft.
+    if any(not matches(p.name, assets) for p in files):
+        ensure_held(release, tag, version)
     for p in files:
         if not matches(p.name, assets):
             check_draft()
@@ -705,6 +756,9 @@ def attach_linux(output, version, dry_run=False):
 
     # Only missing/changed Linux files; publish their checksum last. An
     # interrupted upload is resumable without replacing matching assets.
+    # Re-apply the hold before replacing or adding any asset on a draft.
+    if any(not matches(p.name, assets) for p in files):
+        ensure_held(release, tag, version)
     for p in files:
         if not matches(p.name, assets):
             check_draft()
@@ -725,6 +779,15 @@ HOLD = "NOT READY: "
 
 def release_title(version):
     return f"Isocast {version} Alpha"
+
+
+def ensure_held(release, tag, version):
+    """Hold a draft as a NOT READY prerelease before uploading new or changed assets."""
+    if release.get("prerelease") and (release.get("name") or "").startswith(HOLD):
+        return
+    command("gh", "api", "--method", "PATCH", f"repos/{REPO}/releases/{release['id']}",
+            "-f", "tag_name=" + tag, "-F", "draft=true", "-F", "prerelease=true",
+            "-f", "name=" + HOLD + release_title(version), capture=True)
 
 
 def mark_ready(version, commit, dry_run=False):
@@ -756,8 +819,13 @@ def mark_ready(version, commit, dry_run=False):
 def draft_release(output, metadata, files, replace=False, verify_tag=False):
     tag = "v" + metadata["version"]
     notes = release_notes(metadata["version"])
+    source_commit = metadata.get("source_commit")
     if verify_tag:
-        command("gh", "api", f"repos/{REPO}/git/ref/tags/{tag}", capture=True)
+        require(isinstance(source_commit, str) and re.fullmatch(r"[0-9a-f]{40}", source_commit),
+                "prepared release metadata lacks a full 40-character source_commit")
+        tagged = json.loads(command("gh", "api", f"repos/{REPO}/commits/refs/tags/{tag}", capture=True))["sha"]
+        require(tagged == source_commit,
+                f"{tag} points to {tagged[:12]}, not the built commit {source_commit[:12]}")
 
     release = find_release(tag)  # A failed read aborts; never assume absence.
     existed = release is not None
@@ -780,8 +848,9 @@ def draft_release(output, metadata, files, replace=False, verify_tag=False):
                              f"https://github.com/{REPO}/releases/download/{tag}/")]
     if release is None:
         flags = ["--verify-tag"] if verify_tag else []
+        target = source_commit if isinstance(source_commit, str) and re.fullmatch(r"[0-9a-f]{40}", source_commit) else "main"
         command("gh", "release", "create", tag, *files, "--draft", "--repo", REPO,
-                "--target", "main", "--prerelease", "--title", HOLD + release_title(metadata["version"]), *flags,
+                "--target", target, "--prerelease", "--title", HOLD + release_title(metadata["version"]), *flags,
                 "--notes", body)
         release = find_release(tag)
     require(release is not None and release["draft"], f"{tag} is absent or published; refusing to change it")
@@ -1019,7 +1088,7 @@ def main():
     require(metadata.get("schema") == 1 and metadata.get("signing") == "developer-id",
             "requires a prepared Developer ID release, not an old/ad-hoc artifact")
     require(re.fullmatch(r"\d+\.\d+\.\d+", metadata["version"]), "invalid saved version")
-    require(metadata["app_target"] in ("isocast-rune", "isocast-app"), "invalid saved UI target")
+    require(metadata["app_target"] == "isocast-rune", "invalid saved UI target")
     require(args.notarize or args.draft_release or args.verify_runtime, "choose a finalization operation")
     if args.draft_release:
         notes = release_notes(metadata["version"])  # Before notarizing: a draft needs them.
@@ -1067,4 +1136,4 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, OSError, KeyError, subprocess.SubprocessError, TimeoutError) as error:
-        sys.exit(f"release: {error}")
+        sys.exit(f"release: {redact(str(error))}")

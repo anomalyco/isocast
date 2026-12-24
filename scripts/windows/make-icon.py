@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Draws crates/isocast-rune/windows/isocast.ico, the Windows app icon, from the
-macOS icon's own design (crates/isocast-app/bundle/Isocast.icon): its
+macOS icon's own design (assets/Isocast.icon): its
 gradient fill, and the copper dot with the bone and verdigris bars over it,
 scaled 1.25 as icon.json places them. Windows has no Liquid Glass, so the
 layers are flat on a rounded square.

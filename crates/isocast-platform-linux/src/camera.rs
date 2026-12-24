@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -53,7 +53,7 @@ const MAX_BUFFERS: u32 = 16;
 const MAX_ENUM: u32 = 1024;
 const MAX_NODES: usize = 256;
 const MAX_SIZES: usize = 512;
-const POLL_MS: i32 = 100;
+const EAGAIN_BACKOFF: Duration = Duration::from_millis(2);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BAD_FRAMES: u32 = 60;
@@ -964,8 +964,8 @@ pub fn probe_capture(
     request: CameraRequest,
     canvas: &Canvas,
 ) -> Result<isocast_engine::Probe> {
-    let (identity, file) = resolve(device)?;
-    let mode = select(&modes(&sizes(file.as_raw_fd())?), request, canvas)?;
+    let (identity, _file, offered) = resolve(device)?;
+    let mode = select(&modes(&offered), request, canvas)?;
     Ok(isocast_engine::Probe {
         device: identity.camera.id,
         video: mode.fps.map(|fps| CaptureFormat {
@@ -977,15 +977,54 @@ pub fn probe_capture(
     })
 }
 
-fn resolve(query: &str) -> Result<(Identity, File)> {
+/// Match an exact stable id or `/dev/videoN` path without opening any other
+/// camera node.
+fn direct_node(
+    query: &str,
+    ids: &HashMap<PathBuf, String>,
+    all_nodes: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some((node, _)) = ids.iter().find(|(_, id)| id.as_str() == query)
+        && all_nodes.contains(node)
+    {
+        return Some(node.clone());
+    }
+    if !query.starts_with('/') {
+        return None;
+    }
+    if let Some(node) = all_nodes.iter().find(|node| node.as_os_str() == query) {
+        return Some(node.clone());
+    }
+    let canonical = std::fs::canonicalize(query).ok()?;
+    all_nodes.iter().find(|node| **node == canonical).cloned()
+}
+
+fn resolve(query: &str) -> Result<(Identity, File, Vec<Size>)> {
     let ids = stable_ids();
+    let all_nodes = nodes();
+    let direct = direct_node(query, &ids, &all_nodes);
+    if let Some(node) = &direct
+        && let Ok(Some((identity, file))) = probe(node, &ids)
+    {
+        let offered = sizes(file.as_raw_fd());
+        if is_camera(&offered) {
+            return Ok((identity, file, offered?));
+        }
+    }
     let mut found = Vec::new();
-    for node in nodes() {
-        // Only what `devices` lists.
-        if let Ok(Some((identity, file))) = probe(&node, &ids)
-            && is_camera(&sizes(file.as_raw_fd()))
-        {
-            found.push(identity);
+    let mut opened = Vec::new();
+    for node in all_nodes {
+        if direct.as_ref() == Some(&node) {
+            continue;
+        }
+        // Only what `devices` lists; keep the opened fd and enumerated sizes
+        // so the chosen camera is neither reopened nor probed twice.
+        if let Ok(Some((identity, file))) = probe(&node, &ids) {
+            let offered = sizes(file.as_raw_fd());
+            if is_camera(&offered) {
+                found.push(identity);
+                opened.push((file, offered));
+            }
         }
     }
     let Some(index) = pick(&found, query) else {
@@ -1004,8 +1043,9 @@ fn resolve(query: &str) -> Result<(Identity, File)> {
         );
     };
     let identity = found.swap_remove(index);
-    let file = open(&identity.node)?;
-    Ok((identity, file))
+    let (file, offered) = opened.swap_remove(index);
+    drop(opened);
+    Ok((identity, file, offered?))
 }
 
 /// The one camera in `found` that `query` names: its id, its node, its
@@ -1112,18 +1152,30 @@ impl Yuv {
         Self::new(matrix, full)
     }
 
+    /// Shared chroma + rounding + luma-offset terms for a 2x1 or 2x2 block.
     #[inline]
-    fn bgra(&self, y: u8, u: u8, v: u8) -> [u8; 4] {
-        let y = (i32::from(y) - self.y_offset) * self.y_scale + 32768;
+    fn chroma(&self, u: u8, v: u8) -> (i32, i32, i32) {
+        let bias = 32768 - self.y_offset * self.y_scale;
         let u = i32::from(u) - 128;
         let v = i32::from(v) - 128;
+        (
+            bias + self.bu * u,
+            bias - self.gu * u - self.gv * v,
+            bias + self.rv * v,
+        )
+    }
+
+    #[inline]
+    fn luma_bgra(&self, y: u8, (cb, cg, cr): (i32, i32, i32)) -> [u8; 4] {
+        let y = i32::from(y) * self.y_scale;
         let clamp = |value: i32| (value >> 16).clamp(0, 255) as u8;
-        [
-            clamp(y + self.bu * u),
-            clamp(y - self.gu * u - self.gv * v),
-            clamp(y + self.rv * v),
-            255,
-        ]
+        [clamp(y + cb), clamp(y + cg), clamp(y + cr), 255]
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn bgra(&self, y: u8, u: u8, v: u8) -> [u8; 4] {
+        self.luma_bgra(y, self.chroma(u, v))
     }
 }
 
@@ -1170,8 +1222,9 @@ fn yuyv_to_bgra(
             .iter()
             .zip(target[..out].as_chunks_mut::<8>().0)
         {
-            pixels[..4].copy_from_slice(&yuv.bgra(pair[0], pair[1], pair[3]));
-            pixels[4..].copy_from_slice(&yuv.bgra(pair[2], pair[1], pair[3]));
+            let c = yuv.chroma(pair[1], pair[3]);
+            pixels[..4].copy_from_slice(&yuv.luma_bgra(pair[0], c));
+            pixels[4..].copy_from_slice(&yuv.luma_bgra(pair[2], c));
         }
     }
     Ok(())
@@ -1213,18 +1266,31 @@ fn nv12_to_bgra(
     let need = extent(target_stride, out, height).context("camera.nv12: frame size overflow")?;
     ensure!(target.len() >= need, "camera.nv12: target frame too small");
     let (luma, chroma) = source.split_at(source_stride * height);
-    for (row, target) in target.chunks_mut(target_stride).take(height).enumerate() {
-        let y = &luma[row * source_stride..][..width];
-        let uv = &chroma[row / 2 * source_stride..][..width];
-        for ((y, uv), pixels) in y
+    let mut out_rows = target.chunks_mut(target_stride);
+    for pair_row in 0..height / 2 {
+        let y0 = &luma[pair_row * 2 * source_stride..][..width];
+        let y1 = &luma[(pair_row * 2 + 1) * source_stride..][..width];
+        let uv = &chroma[pair_row * source_stride..][..width];
+        let dst0 = &mut out_rows.next().expect("checked target height")[..out];
+        let dst1 = &mut out_rows.next().expect("checked target height")[..out];
+        for (((y0, y1), uv), (p0, p1)) in y0
             .as_chunks::<2>()
             .0
             .iter()
+            .zip(y1.as_chunks::<2>().0)
             .zip(uv.as_chunks::<2>().0)
-            .zip(target[..out].as_chunks_mut::<8>().0)
+            .zip(
+                dst0.as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(dst1.as_chunks_mut::<8>().0),
+            )
         {
-            pixels[..4].copy_from_slice(&yuv.bgra(y[0], uv[0], uv[1]));
-            pixels[4..].copy_from_slice(&yuv.bgra(y[1], uv[0], uv[1]));
+            let c = yuv.chroma(uv[0], uv[1]);
+            p0[..4].copy_from_slice(&yuv.luma_bgra(y0[0], c));
+            p0[4..].copy_from_slice(&yuv.luma_bgra(y0[1], c));
+            p1[..4].copy_from_slice(&yuv.luma_bgra(y1[0], c));
+            p1[4..].copy_from_slice(&yuv.luma_bgra(y1[1], c));
         }
     }
     Ok(())
@@ -1250,25 +1316,31 @@ fn rgb_to_bgra(
     );
     let need = extent(target_stride, out, height).context("camera.mjpeg: frame size overflow")?;
     ensure!(target.len() >= need, "camera.mjpeg: target frame too small");
-    for (line, target) in source
-        .chunks_exact(row)
-        .zip(target.chunks_mut(target_stride))
-        .take(height)
-    {
-        let target = &mut target[..out];
+    let convert_line = |line: &[u8], dst: &mut [u8]| {
         if channels == 3 {
             for (rgb, bgra) in line
                 .as_chunks::<3>()
                 .0
                 .iter()
-                .zip(target.as_chunks_mut::<4>().0)
+                .zip(dst.as_chunks_mut::<4>().0)
             {
-                bgra.copy_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+                *bgra = [rgb[2], rgb[1], rgb[0], 255];
             }
         } else {
-            for (luma, bgra) in line.iter().zip(target.as_chunks_mut::<4>().0) {
-                bgra.copy_from_slice(&[*luma, *luma, *luma, 255]);
+            for (luma, bgra) in line.iter().zip(dst.as_chunks_mut::<4>().0) {
+                *bgra = [*luma, *luma, *luma, 255];
             }
+        }
+    };
+    if target_stride == out {
+        convert_line(&source[..row * height], &mut target[..out * height]);
+    } else {
+        for (line, target) in source
+            .chunks_exact(row)
+            .zip(target.chunks_mut(target_stride))
+            .take(height)
+        {
+            convert_line(line, &mut target[..out]);
         }
     }
     Ok(())
@@ -1307,25 +1379,54 @@ const AC_CHROMA_VALUES: [u8; 162] = [
     0xf9, 0xfa,
 ];
 
-fn default_huffman_segment() -> Vec<u8> {
+const DEFAULT_HUFFMAN_LEN: usize = 2
+    + 2
+    + (1 + DC_LUMA_BITS.len() + DC_VALUES.len())
+    + (1 + AC_LUMA_BITS.len() + AC_LUMA_VALUES.len())
+    + (1 + DC_CHROMA_BITS.len() + DC_VALUES.len())
+    + (1 + AC_CHROMA_BITS.len() + AC_CHROMA_VALUES.len());
+
+const fn build_default_huffman_segment() -> [u8; DEFAULT_HUFFMAN_LEN] {
     let tables: [(u8, &[u8; 16], &[u8]); 4] = [
         (0x00, &DC_LUMA_BITS, &DC_VALUES),
         (0x10, &AC_LUMA_BITS, &AC_LUMA_VALUES),
         (0x01, &DC_CHROMA_BITS, &DC_VALUES),
         (0x11, &AC_CHROMA_BITS, &AC_CHROMA_VALUES),
     ];
-    let length = 2 + tables
-        .iter()
-        .map(|(_, bits, values)| 1 + bits.len() + values.len())
-        .sum::<usize>();
-    let mut segment = vec![0xff, 0xc4];
-    segment.extend_from_slice(&(length as u16).to_be_bytes());
-    for (class, bits, values) in tables {
-        segment.push(class);
-        segment.extend_from_slice(bits);
-        segment.extend_from_slice(values);
+    let mut segment = [0u8; DEFAULT_HUFFMAN_LEN];
+    let length = ((DEFAULT_HUFFMAN_LEN - 2) as u16).to_be_bytes();
+    segment[0] = 0xff;
+    segment[1] = 0xc4;
+    segment[2] = length[0];
+    segment[3] = length[1];
+    let mut at = 4;
+    let mut t = 0;
+    while t < tables.len() {
+        let (class, bits, values) = tables[t];
+        segment[at] = class;
+        at += 1;
+        let mut i = 0;
+        while i < bits.len() {
+            segment[at] = bits[i];
+            at += 1;
+            i += 1;
+        }
+        let mut j = 0;
+        while j < values.len() {
+            segment[at] = values[j];
+            at += 1;
+            j += 1;
+        }
+        t += 1;
     }
+    assert!(at == DEFAULT_HUFFMAN_LEN);
     segment
+}
+
+static DEFAULT_HUFFMAN_SEGMENT: [u8; DEFAULT_HUFFMAN_LEN] = build_default_huffman_segment();
+
+fn default_huffman_segment() -> &'static [u8; DEFAULT_HUFFMAN_LEN] {
+    &DEFAULT_HUFFMAN_SEGMENT
 }
 
 /// Where the start of scan is, when no DHT segment comes before it.
@@ -1381,9 +1482,15 @@ fn decode_mjpeg(data: &[u8], width: u32, height: u32, jpeg: &mut Jpeg) -> Result
 
     let input: &[u8] = match missing_huffman(data)? {
         Some(scan) => {
+            let dht = default_huffman_segment();
+            let need = data
+                .len()
+                .checked_add(dht.len())
+                .context("camera.mjpeg: frame size overflow")?;
             jpeg.patched.clear();
+            jpeg.patched.try_reserve(need)?;
             jpeg.patched.extend_from_slice(&data[..scan]);
-            jpeg.patched.extend_from_slice(&default_huffman_segment());
+            jpeg.patched.extend_from_slice(dht);
             jpeg.patched.extend_from_slice(&data[scan..]);
             &jpeg.patched
         }
@@ -1394,9 +1501,14 @@ fn decode_mjpeg(data: &[u8], width: u32, height: u32, jpeg: &mut Jpeg) -> Result
         let mut decoder = image::codecs::jpeg::JpegDecoder::new(io::Cursor::new(input))
             .context("camera.mjpeg: reading header")?;
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_DIMENSION);
-        limits.max_image_height = Some(MAX_DIMENSION);
-        limits.max_alloc = Some(MAX_BUFFER_BYTES as u64 * 2);
+        limits.max_image_width = Some(width.min(MAX_DIMENSION));
+        limits.max_image_height = Some(height.min(MAX_DIMENSION));
+        limits.max_alloc = Some(
+            u64::from(width)
+                .saturating_mul(u64::from(height))
+                .saturating_mul(8)
+                .max(1024 * 1024),
+        );
         decoder.set_limits(limits).context("camera.mjpeg: limits")?;
         let size = decoder.dimensions();
         ensure!(
@@ -1415,9 +1527,14 @@ fn decode_mjpeg(data: &[u8], width: u32, height: u32, jpeg: &mut Jpeg) -> Result
             len == width as usize * height as usize * channels,
             "camera.mjpeg: decoder size mismatch"
         );
-        pixels.clear();
-        pixels.try_reserve_exact(len)?;
-        pixels.resize(len, 0);
+        // Keep the existing length across same-size frames so `read_image`
+        // overwrites it without zero-filling megabytes on every frame.
+        if pixels.len() < len {
+            pixels.try_reserve_exact(len - pixels.len())?;
+            pixels.resize(len, 0);
+        } else if pixels.len() > len {
+            pixels.truncate(len);
+        }
         decoder
             .read_image(pixels)
             .context("camera.mjpeg: decoding")?;
@@ -1467,15 +1584,15 @@ fn draw_frame(
                 }
             })?
         }
-        Pixel::Mjpeg => {
-            let channels = decode_mjpeg(data, layout.width, layout.height, jpeg)?;
-            let decoded = &jpeg.pixels;
-            pool.draw(&mut |pixels, stride| {
-                if let Err(error) = rgb_to_bgra(decoded, channels, width, height, pixels, stride) {
-                    failure = Some(error);
-                }
-            })?
-        }
+        Pixel::Mjpeg => pool.draw(&mut |pixels, stride| {
+            if let Err(error) =
+                decode_mjpeg(data, layout.width, layout.height, jpeg).and_then(|channels| {
+                    rgb_to_bgra(&jpeg.pixels, channels, width, height, pixels, stride)
+                })
+            {
+                failure = Some(error);
+            }
+        })?,
     };
     match failure {
         Some(error) => Err(error),
@@ -1671,6 +1788,63 @@ impl Drop for Stream {
     }
 }
 
+fn new_wake_fd() -> Result<OwnedFd> {
+    // SAFETY: creates a close-on-exec, non-blocking eventfd with no pointers.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error()).context("camera.stream: creating wakeup eventfd");
+    }
+    // SAFETY: eventfd succeeded and returned a fresh owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn frame_remaining(elapsed: Duration, started: bool) -> Result<Duration> {
+    let limit = if started {
+        FRAME_TIMEOUT
+    } else {
+        FIRST_FRAME_TIMEOUT
+    };
+    let remaining = limit.saturating_sub(elapsed);
+    ensure!(
+        !remaining.is_zero(),
+        "camera.stream: no picture for {} s",
+        limit.as_secs()
+    );
+    Ok(remaining)
+}
+
+fn poll_ms(wait: Duration) -> i32 {
+    wait.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+}
+
+/// Kernel-side dropped frames between consecutive dequeued buffers. Ignores
+/// constant-0/duplicate counters (some v4l2loopback versions) and resets.
+fn sequence_gap(previous: &mut Option<u32>, current: u32) -> u64 {
+    let gap = match *previous {
+        Some(prev) => {
+            let delta = current.wrapping_sub(prev);
+            if (2..(1 << 20)).contains(&delta) {
+                u64::from(delta - 1)
+            } else {
+                0
+            }
+        }
+        None => 0,
+    };
+    *previous = Some(current);
+    gap
+}
+
+fn log_drops((pool, invalid, skipped, driver): (u64, u64, u64, u64)) {
+    isocast_diagnostics::output::deferred(
+        "warn",
+        module_path!(),
+        format!(
+            "Linux camera discarded frames: pool={pool}, invalid={invalid}, skipped={skipped}, driver={driver}"
+        ),
+    );
+}
+
 struct Worker {
     stream: Stream,
     layout: Layout,
@@ -1678,38 +1852,50 @@ struct Worker {
     jpeg: Jpeg,
     sink: VideoSink<Frame>,
     stop: Arc<AtomicBool>,
+    wake: Arc<OwnedFd>,
     previous: Option<Time>,
 }
 
 impl Worker {
     fn run(&mut self) -> Result<()> {
         let fd = self.stream.file.as_raw_fd();
+        let wake_fd = self.wake.as_raw_fd();
         let mut last = Instant::now();
         let mut started = false;
         let mut bad = 0u32;
-        let (mut pool_drops, mut bad_frames) = (0u64, 0u64);
-        let mut reported = (0, 0);
+        let mut last_sequence = None;
+        let (mut pool_drops, mut bad_frames, mut skipped_frames, mut driver_drops) =
+            (0u64, 0u64, 0u64, 0u64);
+        let mut reported = (0, 0, 0, 0);
         let mut report_at = Instant::now();
         while !self.stop.load(Ordering::Acquire) {
-            if report_at.elapsed() >= Duration::from_secs(5) && reported != (pool_drops, bad_frames)
-            {
-                isocast_diagnostics::output::deferred(
-                    "warn",
-                    module_path!(),
-                    format!(
-                        "Linux camera discarded frames: pool={pool_drops}, invalid={bad_frames}"
-                    ),
-                );
-                reported = (pool_drops, bad_frames);
+            let counts = (pool_drops, bad_frames, skipped_frames, driver_drops);
+            if report_at.elapsed() >= Duration::from_secs(5) && reported != counts {
+                log_drops(counts);
+                reported = counts;
                 report_at = Instant::now();
             }
-            let mut poll = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
+            let remaining = frame_remaining(last.elapsed(), started)?;
+            let mut polls = [
+                libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: two valid pollfds; `wake_fd` wakes immediately on stop.
+            let ready = unsafe {
+                libc::poll(
+                    polls.as_mut_ptr(),
+                    polls.len() as libc::nfds_t,
+                    poll_ms(remaining),
+                )
             };
-            // SAFETY: one valid pollfd; bounded timeout so `stop` is seen.
-            let ready = unsafe { libc::poll(&mut poll, 1, POLL_MS) };
             if ready < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
@@ -1717,26 +1903,33 @@ impl Worker {
                 }
                 return Err(error).context("camera.stream: poll");
             }
+            if polls[1].revents != 0 || self.stop.load(Ordering::Acquire) {
+                break;
+            }
             if ready == 0 {
-                let limit = if started {
-                    FRAME_TIMEOUT
-                } else {
-                    FIRST_FRAME_TIMEOUT
-                };
-                ensure!(
-                    last.elapsed() < limit,
-                    "camera.stream: no picture for {} s",
-                    limit.as_secs()
-                );
+                frame_remaining(last.elapsed(), started)?;
                 continue;
             }
-            let buffer = match self.stream.dequeue() {
+            let mut buffer = match self.stream.dequeue() {
                 Ok(Some(buffer)) => buffer,
                 Ok(None) => {
                     ensure!(
-                        poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0,
+                        polls[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0,
                         "camera.stream: the device reported an error or was disconnected"
                     );
+                    let remaining = frame_remaining(last.elapsed(), started)?;
+                    // Some drivers/loopbacks raise POLLIN while DQBUF still
+                    // returns EAGAIN; wait briefly on the wakeup fd so we
+                    // neither spin nor delay stop.
+                    let mut wake_poll = libc::pollfd {
+                        fd: wake_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one valid pollfd for the live wakeup eventfd.
+                    unsafe {
+                        libc::poll(&mut wake_poll, 1, poll_ms(remaining.min(EAGAIN_BACKOFF)))
+                    };
                     continue;
                 }
                 Err(error) if error.raw_os_error() == Some(libc::ENODEV) => {
@@ -1758,6 +1951,46 @@ impl Worker {
                 }
                 Err(error) => return Err(error).context("camera.stream: VIDIOC_DQBUF"),
             };
+            driver_drops += sequence_gap(&mut last_sequence, buffer.sequence);
+            // Drain any backlog (bounded by the ring size) to keep the newest
+            // non-error picture and requeue older slots immediately.
+            for _ in 0..self.stream.mappings.len() {
+                match self.stream.dequeue() {
+                    Ok(Some(newer)) => {
+                        driver_drops += sequence_gap(&mut last_sequence, newer.sequence);
+                        let (discard, keep) = if newer.flags & BUF_FLAG_ERROR != 0
+                            && buffer.flags & BUF_FLAG_ERROR == 0
+                        {
+                            bad_frames += 1;
+                            (newer, buffer)
+                        } else {
+                            if buffer.flags & BUF_FLAG_ERROR != 0 {
+                                bad_frames += 1;
+                            } else {
+                                skipped_frames += 1;
+                            }
+                            (buffer, newer)
+                        };
+                        buffer = keep;
+                        self.stream
+                            .queue(discard.index)
+                            .context("camera.stream: VIDIOC_QBUF")?;
+                    }
+                    Ok(None) => break,
+                    Err(error) if error.raw_os_error() == Some(libc::ENODEV) => {
+                        let _ = self.stream.queue(buffer.index);
+                        bail!("camera.stream: the camera was disconnected");
+                    }
+                    Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                        bad_frames += 1;
+                        break;
+                    }
+                    Err(error) => {
+                        let _ = self.stream.queue(buffer.index);
+                        return Err(error).context("camera.stream: VIDIOC_DQBUF");
+                    }
+                }
+            }
             let arrived = system::now();
             let arrived_monotonic = monotonic_nanos();
             last = Instant::now();
@@ -1785,6 +2018,9 @@ impl Worker {
                         self.previous,
                     );
                     self.previous = Some(at);
+                    if self.stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     (self.sink.frame)(frame, at);
                 }
                 // Every pooled frame is still downstream: drop this one.
@@ -1800,21 +2036,19 @@ impl Worker {
                 }
             }
         }
-        if reported != (pool_drops, bad_frames) {
-            isocast_diagnostics::output::deferred(
-                "warn",
-                module_path!(),
-                format!("Linux camera discarded frames: pool={pool_drops}, invalid={bad_frames}"),
-            );
+        let counts = (pool_drops, bad_frames, skipped_frames, driver_drops);
+        if reported != counts {
+            log_drops(counts);
         }
         Ok(())
     }
 }
 
-/// A running camera capture. Dropping it stops the stream within about
-/// [`POLL_MS`], waiting at most [`STOP_TIMEOUT`] for the thread.
+/// A running camera capture. Dropping it wakes the worker immediately via an
+/// eventfd, waiting at most [`STOP_TIMEOUT`] for the thread.
 pub struct Capture {
     stop: Arc<AtomicBool>,
+    wake: Arc<OwnedFd>,
     exited: mpsc::Receiver<()>,
     thread: Option<JoinHandle<()>>,
     name: String,
@@ -1823,6 +2057,9 @@ pub struct Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: wake is a live non-blocking eventfd; 8 bytes is its exact write size.
+        unsafe { libc::write(self.wake.as_raw_fd(), one.as_ptr().cast(), one.len()) };
         // The thread holds the sender; it disconnects when the thread ends.
         match self.exited.recv_timeout(STOP_TIMEOUT) {
             Err(mpsc::RecvTimeoutError::Timeout) => isocast_diagnostics::output::deferred(
@@ -1967,15 +2204,14 @@ pub fn capture(
             "camera.size: {width}x{height}; valid sizes are 1..=8192 each way"
         );
     }
-    let (identity, file) = resolve(device)?;
+    let (identity, file, offered) = resolve(device)?;
     ensure!(
         identity.caps & CAP_STREAMING != 0,
         "camera.device: {} does not support streaming",
         identity.camera.name
     );
     let fd = file.as_raw_fd();
-    let sizes = sizes(fd)?;
-    let mode = select(&modes(&sizes), request, canvas)
+    let mode = select(&modes(&offered), request, canvas)
         .with_context(|| format!("camera {:?} ({})", identity.camera.name, identity.camera.id))?;
     // Not while the webcam's own microphone sets up (usb_setup).
     let setup = usb_setup::begin(usb_setup::video_node_device(&identity.node));
@@ -1992,6 +2228,7 @@ pub fn capture(
     let stream = Stream::start(file, minimum)?;
     drop(setup);
     let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(new_wake_fd()?);
     let (exited, receiver) = mpsc::channel::<()>();
     let mut worker = Worker {
         stream,
@@ -2000,6 +2237,7 @@ pub fn capture(
         jpeg: Jpeg::default(),
         sink,
         stop: stop.clone(),
+        wake: wake.clone(),
         previous: None,
     };
     let name = identity.camera.name.clone();
@@ -2021,6 +2259,7 @@ pub fn capture(
     Ok((
         Capture {
             stop,
+            wake,
             exited: receiver,
             thread: Some(thread),
             name,
@@ -2592,5 +2831,80 @@ mod tests {
             frame_time(Some(mono - 20_000_000), arrived, mono, Some(arrived)),
             Time::from_nanos(5_000_000_001)
         );
+    }
+
+    #[test]
+    fn mjpeg_skips_decode_when_pool_is_full_and_reuses_buffer() {
+        let (bytes, _) = encode(16, 16);
+        let mut jpeg = Jpeg::default();
+        assert_eq!(decode_mjpeg(&bytes, 16, 16, &mut jpeg).unwrap(), 3);
+        let ptr = jpeg.pixels.as_ptr();
+        assert_eq!(decode_mjpeg(&bytes, 16, 16, &mut jpeg).unwrap(), 3);
+        assert_eq!(jpeg.pixels.as_ptr(), ptr);
+
+        let mut pool = FramePool::new(16, 16).unwrap();
+        let held: Vec<_> = std::iter::from_fn(|| pool.draw(&mut |_, _| {}).unwrap())
+            .take(64)
+            .collect();
+        assert!(held.len() < 64);
+        let layout = Layout {
+            pixel: Pixel::Mjpeg,
+            width: 16,
+            height: 16,
+            stride: 0,
+            yuv: Yuv::new(Yuv::BT601, true),
+        };
+        // Corrupt bytes would error if decode ran before acquiring a slot.
+        assert!(
+            draw_frame(&mut pool, &layout, &[], &mut jpeg)
+                .unwrap()
+                .is_none()
+        );
+        drop(held);
+        assert!(draw_frame(&mut pool, &layout, &[], &mut jpeg).is_err());
+    }
+
+    #[test]
+    fn direct_node_matches_exact_id_and_path_only() {
+        let all = vec![PathBuf::from("/dev/video0"), PathBuf::from("/dev/video2")];
+        let mut ids = HashMap::new();
+        ids.insert(
+            PathBuf::from("/dev/video2"),
+            "/dev/v4l/by-id/usb-cam".to_string(),
+        );
+        ids.insert(
+            PathBuf::from("/dev/video9"),
+            "/dev/v4l/by-id/usb-gone".to_string(),
+        );
+        assert_eq!(
+            direct_node("/dev/v4l/by-id/usb-cam", &ids, &all),
+            Some(PathBuf::from("/dev/video2"))
+        );
+        assert_eq!(direct_node("/dev/v4l/by-id/usb-gone", &ids, &all), None);
+        assert_eq!(
+            direct_node("/dev/video0", &ids, &all),
+            Some(PathBuf::from("/dev/video0"))
+        );
+        assert_eq!(direct_node("Logitech BRIO", &ids, &all), None);
+    }
+
+    #[test]
+    fn sequence_gap_and_frame_timeout_helpers() {
+        let mut prev = None;
+        assert_eq!(sequence_gap(&mut prev, 0), 0);
+        assert_eq!(sequence_gap(&mut prev, 0), 0); // constant-0 loopback
+        assert_eq!(sequence_gap(&mut prev, 1), 0);
+        assert_eq!(sequence_gap(&mut prev, 4), 2);
+        assert_eq!(sequence_gap(&mut prev, 0), 0); // reset
+        prev = Some(u32::MAX);
+        assert_eq!(sequence_gap(&mut prev, 0), 0); // clean wrap
+        prev = Some(u32::MAX);
+        assert_eq!(sequence_gap(&mut prev, 1), 1); // wrap with 1 drop
+
+        assert!(frame_remaining(FRAME_TIMEOUT - Duration::from_millis(1), true).is_ok());
+        assert!(frame_remaining(FRAME_TIMEOUT, true).is_err());
+        assert!(frame_remaining(FRAME_TIMEOUT, false).is_ok());
+        assert!(frame_remaining(FIRST_FRAME_TIMEOUT, false).is_err());
+        assert_eq!(poll_ms(Duration::from_micros(1)), 1);
     }
 }

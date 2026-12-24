@@ -1,5 +1,5 @@
 //! Console's SVG paths (Lucide, ISC;
-//! see crates/isocast-app/ui/vendor/LICENSE-lucide). Keep the original
+//! see assets/LICENSE-lucide). Keep the original
 //! view boxes and strokes. Static icons share Rune's raster cache.
 
 use rune::Icon;

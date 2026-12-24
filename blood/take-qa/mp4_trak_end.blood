@@ -1,0 +1,133 @@
+/// Assemble a `TrackReport` from parsed `trak` table locations and `elst`.
+namespace isocast_take_qa
+
+priv fn finish_trak(
+    mut w: FileWin, fd: std.os.Fd, file_len: u64, moov_end: u64, movie_ts: u32,
+    mdats: [MdatSpan], check_bounds: bool, field: str, id: u32, ts: u32,
+    handler: u32, elst_sp: Option<Span>, isct_skip: Option<u64>,
+    isct_shift: Option<u64>, stbl_opt: Option<StblLocs>,
+    mut box_count: u64, mut log: IssueLog,
+) -> (TrackReport, u32, u64, u64, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_vid = handler == FCC_VIDE
+    let is_aud = handler == FCC_SOUN
+    let kind_str = if is_vid { "video" } else if is_aud { "audio" } else { "other" }
+    let locs = if stbl_opt is .Some(s) { s.clone() } else { stbl_locs_empty() }
+    let sd = if locs.stsd is .Some(sp) {
+        parse_stsd(fd, sp, handler, "$field.stsd", mut box_count, mut log)?
+    } else {
+        if stbl_opt.is_some() { push_err(mut log, "missing_stsd", field, "stbl missing stsd") }
+        stsd_empty()
+    }
+    let sr = if is_aud && sd.sample_rate == 0u32 { ts } else { sd.sample_rate }
+    let (stts, gaps, nom) = if locs.stts is .Some(sp) {
+        stream_stts(mut w, fd, sp, moov_end, "$field.stts", mut log)?
+    } else {
+        if stbl_opt.is_some() { push_err(mut log, "missing_stts", field, "stbl missing stts") }
+        (stts_acc_new(), GapAcc { gap_events: 0u64, dropped_slots: 0u64 }, 0u32)
+    }
+    let cc = if check_bounds && stbl_opt.is_some() {
+        verify_chunks(fd, file_len, locs, sd.entry_count, mdats, "$field.stbl", mut log)?
+    } else {
+        ChunkCheck {
+            sample_count: stts.samples, chunk_count: 0u64,
+            uses_co64: locs.co64.is_some(), total_bytes: 0u64,
+            zero_size_samples: 0u64, oob_chunks: 0u64, overlap_chunks: 0u64,
+            ok: stbl_opt.is_some(),
+        }
+    }
+    if check_bounds && stbl_opt.is_some() && stts.samples != cc.sample_count {
+        push_err(mut log, "stts_stsz_mismatch", "$field.stts",
+            "stts has ${stts.samples} samples != stsz ${cc.sample_count}")
+    }
+    let sc = if check_bounds { cc.sample_count } else { stts.samples }
+    let has_stss = locs.stss.is_some()
+    let all_sync = !has_stss
+    let kf_count = sc
+    let first_kf = sc > 0u64
+    let max_gop = if sc > 0u64 { 1u64 } else { 0u64 }
+    if locs.stss is .Some(sp) {
+        let sa = stream_stss(mut w, fd, sp, moov_end, sc, "$field.stss", mut log)?
+        kf_count = sa.count
+        first_kf = sa.count > 0u64 && sa.first == 1u64
+        max_gop = sa.max_gop
+        if is_vid && sc > 0u64 {
+            if sa.count == 0u64 {
+                push_err(mut log, "no_keyframes", "$field.stss", "video track has 0 keyframes")
+            } else if !first_kf {
+                push_warn(mut log, "leading_non_keyframe", "$field.stss",
+                    "first video keyframe is sample ${sa.first}, not 1")
+            }
+        }
+    }
+    let dur_ticks = if stts.dur_hi == 0u64 { stts.dur_lo } else { std.u64.MAX }
+    let min_d = if stts.samples > 0u64 { stts.min_delta } else { 0u32 }
+    let max_d = if stts.samples > 0u64 { stts.max_delta } else { 0u32 }
+    let vfr = stts.samples > 1u64 && min_d != max_d
+    if is_vid && gaps.dropped_slots > 0u64 {
+        push_warn(mut log, "dropped_slot_gaps", "$field.stts",
+            "${gaps.dropped_slots} dropped-slot gap(s) across ${gaps.gap_events} stretched frame(s)")
+    }
+    if sd.dfla_total_samples > 0u64 && check_bounds && dur_ticks > 0u64
+        && ts == sd.dfla_sample_rate && dur_ticks != sd.dfla_total_samples
+    {
+        push_err(mut log, "dfla_samples_mismatch", "$field.stsd.dfLa",
+            "STREAMINFO total_samples=${sd.dfla_total_samples} != stts duration=$dur_ticks")
+    }
+    let has_elst = elst_sp.is_some()
+    let (el, el_ver) = if elst_sp is .Some(sp) {
+        stream_elst(mut w, fd, sp, moov_end, "$field.edts.elst", mut log)?
+    } else {
+        (elst_acc_new(), 0u8)
+    }
+    let media_sec = ticks_to_sec(dur_ticks, ts)
+    let lead_sec = ticks_to_sec(el.leading_empty_ticks, movie_ts)
+    let prime_sec = ticks_to_sec(el.priming_ticks, ts)
+    let avail_ticks = std.u64.saturating_sub(dur_ticks, el.priming_ticks)
+    let avail_sec = ticks_to_sec(avail_ticks, ts)
+    let start_sec = 0.0
+    let end_sec = media_sec
+    if has_elst && movie_ts > 0u32 && el.entries > 0u64 {
+        start_sec = lead_sec
+        if el.priming_ticks > dur_ticks && dur_ticks > 0u64 {
+            push_err(mut log, "elst_priming_exceeds_media", "$field.edts.elst",
+                "priming ${el.priming_ticks} exceeds media duration $dur_ticks")
+        }
+        if el.implicit_end {
+            end_sec = finite_or_zero(lead_sec + avail_sec)
+        } else {
+            end_sec = ticks_to_sec(el.total_ticks, movie_ts)
+            let active_sec = ticks_to_sec(el.active_ticks, movie_ts)
+            let tol = if ts > 0u32 { 1.0 / ts.to_f64() + 0.002 } else { 0.002 }
+            if dur_ticks > 0u64 && active_sec > avail_sec + tol {
+                push_warn(mut log, "elst_exceeds_media", "$field.edts.elst",
+                    "edit presents ${fmt_sec(active_sec)}s beyond available ${fmt_sec(avail_sec)}s")
+            }
+        }
+    }
+    let pres_sec = if end_sec >= start_sec { finite_or_zero(end_sec - start_sec) } else { 0.0 }
+    let nom_fps: Option<f64> = if is_vid && ts > 0u32 && nom > 0u32 {
+        finite_opt(ts.to_f64() / nom.to_f64())
+    } else { .None }
+    let skip = isct_skip ?? 0u64
+    let shift = isct_shift ?? 0u64
+    let tr = TrackReport {
+        id, kind: kind_str, codec: if sd.codec_fcc != 0u32 { fourcc_str(sd.codec_fcc) } else { "" },
+        width: sd.width, height: sd.height, channels: sd.channels,
+        sample_rate: sr, bits_per_sample: sd.bits_per_sample, timescale: ts,
+        sample_count: sc, chunk_count: cc.chunk_count, uses_co64: cc.uses_co64,
+        total_sample_bytes: cc.total_bytes, zero_size_samples: cc.zero_size_samples,
+        bounds_ok: cc.ok, out_of_bounds_chunks: cc.oob_chunks,
+        overlapping_chunks: cc.overlap_chunks, stts_runs: stts.runs,
+        stts_duration_ticks: dur_ticks, stts_min_delta: min_d, stts_max_delta: max_d,
+        stts_nominal_delta: nom, nominal_fps: nom_fps, vfr,
+        gap_events: gaps.gap_events, dropped_slots: gaps.dropped_slots,
+        has_stss, all_sync, keyframe_count: kf_count, first_is_keyframe: first_kf,
+        max_gop, has_elst, elst_version: el_ver, elst_entries: el.entries,
+        leading_empty_ticks: el.leading_empty_ticks, leading_empty_seconds: lead_sec,
+        priming_ticks: el.priming_ticks, priming_seconds: prime_sec,
+        isct_skip, isct_fragment_shift: isct_shift,
+        media_duration_seconds: media_sec, start_seconds: start_sec,
+        end_seconds: end_sec, duration_seconds: pres_sec, dfla: sd.dfla,
+    }
+    (move tr, sd.codec_fcc, skip, shift, is_vid)
+}

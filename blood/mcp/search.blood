@@ -1,0 +1,863 @@
+/// Zero-startup-allocation search over the packed OpenRPC index in gen_index.blood.
+///
+/// Scans read-only tab/newline-separated blobs directly and writes the MCP
+/// `SearchResult` JSON into a caller-supplied `Bytes` buffer.
+namespace isocast_mcp
+
+priv const MAX_QUERY_TOKENS: u64 = 32
+priv const MAX_QUERY_BYTES: u64 = 4096
+
+@derive(Copy)
+priv struct RowHit {
+    pub score: u32,
+    pub terms: u32,
+    pub flag: u8,
+    pub chunk: u8,
+    pub key_len: u32,
+    pub ord: u32,
+    pub off: u32,
+    pub len: u32,
+}
+
+priv fn is_stopword(w: str) -> bool {
+    match w {
+        "of" | "the" | "a" | "an" | "to" | "for" | "in" | "on" | "at" | "my"
+        | "is" | "are" | "do" | "does" | "how" | "i" | "can" | "me" | "it"
+        | "this" | "that" | "from" | "with" | "into" | "as" => true,
+        _ => false,
+    }
+}
+
+priv fn is_guide_trigger(w: str) -> bool {
+    w == "design" || w == "guide" || w == "guidelines" || w == "taste"
+}
+
+priv fn is_guide_context(w: str) -> bool {
+    is_guide_trigger(w) || w == "scene" || w == "scenes" || w == "style"
+        || w == "look" || w == "looks" || w == "good" || w == "visual"
+        || is_stopword(w)
+}
+
+/// True when `query` specifically asks for the scene design guide (e.g.
+/// `scene design`, `design guide`, `guidelines`, `taste`). Unlike the old
+/// single-word check, `stream setup guide` still searches methods (C02-20).
+priv fn guide_answers(query: str) -> bool {
+    let toks = tokenize_query_raw(query)
+    if toks.is_empty() { return false }
+    let has_trigger = false
+    for t in toks {
+        if is_guide_trigger(t) { has_trigger = true }
+        if !is_guide_context(t) { return false }
+    }
+    has_trigger
+}
+
+/// True when `query` touches visual scene styling (or mentions `guide`/`design`).
+priv fn guide_concerns(query: str) -> bool {
+    let toks = tokenize_query_raw(query)
+    for t in toks {
+        match t {
+            "background" | "badge" | "banner" | "border" | "color" | "colour"
+            | "font" | "glow" | "gradient" | "layout" | "lower" | "overlay"
+            | "radius" | "shadow" | "starting" | "style" | "text" | "vertical"
+            | "design" | "guide" | "guidelines" | "taste" => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn tokenize_query_raw(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let limit = std.num.min(text.len(), MAX_QUERY_BYTES)
+    let i: u64 = 0
+    while i < limit && out.len() < MAX_QUERY_TOKENS {
+        while i < limit && !is_alnum_byte(text.byte(i)) { i += 1 }
+        if i >= limit { break }
+        let start = i
+        while i < limit && is_alnum_byte(text.byte(i)) { i += 1 }
+        let wlen = std.num.min(i - start, 64)
+        let w = std.text.with_capacity(wlen)
+        for k in start..(start + wlen) {
+            let lb = ascii_lower_byte(text.byte(k)) & 127
+            std.text.push_byte(mut w, lb)
+        }
+        out.push(move w)
+    }
+    out
+}
+
+priv fn stem_word(w: str) -> str {
+    let n = w.len()
+    if n <= 3 { return w.clone() }
+    let base = if n > 4 && w.ends_with("ies") {
+        let s = w[0..(n - 3)].clone()
+        s.push("y")
+        s
+    } else if n > 4 && (w.ends_with("ches") || w.ends_with("shes")
+        || w.ends_with("xes") || w.ends_with("zes") || w.ends_with("sses"))
+    {
+        w[0..(n - 2)].clone()
+    } else if w.ends_with("s") && !w.ends_with("ss") && !w.ends_with("us") && !w.ends_with("is") {
+        w[0..(n - 1)].clone()
+    } else {
+        w.clone()
+    }
+    let bn = base.len()
+    if bn > 5 && base.ends_with("ing") {
+        return base[0..(bn - 3)].clone()
+    }
+    if bn > 4 && base.ends_with("ed") {
+        return base[0..(bn - 2)].clone()
+    }
+    base
+}
+
+priv fn token_variants(tok: str) -> Vec<str> {
+    let out: Vec<str> = [tok.clone()]
+    let st = stem_word(tok)
+    if st != tok {
+        out.push(st.clone())
+    }
+    if st.len() >= 4 && st.ends_with("e") {
+        let no_e = st[0..(st.len() - 1)].clone()
+        if !out.contains(no_e) {
+            out.push(move no_e)
+        }
+    }
+    out
+}
+
+/// Find the `[start, end)` byte span of tab-separated column `col` inside `row`.
+priv fn col_span(blob: str, rstart: u64, rend: u64, col: u64) -> (u64, u64) {
+    let cur = rstart
+    let c: u64 = 0
+    while c < col {
+        while cur < rend && blob.byte(cur) != '\t' { cur += 1 }
+        if cur >= rend { return (rend, rend) }
+        cur += 1
+        c += 1
+    }
+    let end = cur
+    while end < rend && blob.byte(end) != '\t' { end += 1 }
+    (cur, end)
+}
+
+/// Compare ASCII-lowercased `blob[a..b]` with lowercase `needle`.
+priv fn span_eq_lower(blob: str, a: u64, b: u64, needle: str) -> bool {
+    if b - a != needle.len() { return false }
+    for i in 0..needle.len() {
+        if ascii_lower_byte(blob.byte(a + i)) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn span_starts_lower(blob: str, a: u64, b: u64, needle: str) -> bool {
+    if b - a < needle.len() { return false }
+    for i in 0..needle.len() {
+        if ascii_lower_byte(blob.byte(a + i)) != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn span_contains_lower(blob: str, a: u64, b: u64, needle: str) -> bool {
+    let nl = needle.len()
+    if nl == 0 { return true }
+    if b - a < nl { return false }
+    let last = b - nl
+    let i = a
+    while i <= last {
+        if span_starts_lower(blob, i, b, needle) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Check a space-separated lowercase token bag in `blob[a..b]`.
+priv fn bag_has(blob: str, a: u64, b: u64, variant: str, allow_prefix: bool) -> bool {
+    let vl = variant.len()
+    if vl == 0 || a >= b { return false }
+    let pref = allow_prefix && vl >= 4
+    let i = a
+    while i < b {
+        while i < b && blob.byte(i) == ' ' { i += 1 }
+        let ws = i
+        while i < b && blob.byte(i) != ' ' { i += 1 }
+        let wl = i - ws
+        if wl == vl && span_eq_lower(blob, ws, i, variant) { return true }
+        if pref && wl > vl && span_starts_lower(blob, ws, i, variant) { return true }
+    }
+    false
+}
+
+/// Check whether any ASCII-alphanumeric word (or its stem) in `blob[a..b]`
+/// matches lowercase `variant`.
+priv fn text_has_word(blob: str, a: u64, b: u64, variant: str, allow_prefix: bool) -> bool {
+    let vl = variant.len()
+    if vl == 0 || a >= b { return false }
+    let pref = allow_prefix && vl >= 4
+    let i = a
+    while i < b {
+        while i < b && !is_alnum_byte(blob.byte(i)) { i += 1 }
+        let ws = i
+        while i < b && is_alnum_byte(blob.byte(i)) { i += 1 }
+        let wl = i - ws
+        if wl == 0 { break }
+        if wl == vl && span_eq_lower(blob, ws, i, variant) { return true }
+        if pref && wl > vl && span_starts_lower(blob, ws, i, variant) { return true }
+        // Fast inline inflection check for short stems (e.g. `mute` -> `mut`, `scenes` -> `scene`).
+        if wl > vl && wl <= vl + 3 && span_starts_lower(blob, ws, i, variant) {
+            let rem = wl - vl
+            let c0 = ascii_lower_byte(blob.byte(ws + vl))
+            if rem == 1 && (c0 == 's' || (c0 == 'e' && vl >= 3)) { return true }
+            if rem == 2 {
+                let c1 = ascii_lower_byte(blob.byte(ws + vl + 1))
+                if c0 == 'e' && (c1 == 's' || c1 == 'd') { return true }
+            }
+            if rem == 3 {
+                let c1 = ascii_lower_byte(blob.byte(ws + vl + 1))
+                let c2 = ascii_lower_byte(blob.byte(ws + vl + 2))
+                if c0 == 'i' && c1 == 'n' && c2 == 'g' { return true }
+            }
+        }
+    }
+    false
+}
+
+priv struct MethodSpans {
+    pub na: u64, pub nb: u64,
+    pub flags: u8,
+    pub sa: u64, pub sb: u64,
+    pub pa: u64, pub pb: u64,
+    pub ea: u64, pub eb: u64,
+    pub ra: u64, pub rb: u64,
+    pub da: u64, pub db: u64,
+}
+
+priv fn parse_method_spans(blob: str, rs: u64, re: u64) -> MethodSpans {
+    let (na, nb) = col_span(blob, rs, re, 0)
+    let (fa, fb) = col_span(blob, rs, re, 1)
+    let flags: u8 = if fb > fa { blob.byte(fa) - '0' } else { 0 }
+    let (sa, sb) = col_span(blob, rs, re, 2)
+    let (pa, pb) = col_span(blob, rs, re, 5)
+    let (ea, eb) = col_span(blob, rs, re, 6)
+    let (ra, rb) = col_span(blob, rs, re, 7)
+    let (da, db) = col_span(blob, rs, re, 8)
+    MethodSpans { na, nb, flags, sa, sb, pa, pb, ea, eb, ra, rb, da, db }
+}
+
+priv fn count_name_tokens(blob: str, a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    let i = a
+    while i < b {
+        while i < b && !is_alnum_byte(blob.byte(i)) { i += 1 }
+        if i >= b { break }
+        n += 1
+        while i < b && is_alnum_byte(blob.byte(i)) { i += 1 }
+    }
+    n
+}
+
+priv fn method_variant_score(blob: str, m: MethodSpans, v: str) -> u32 {
+    let best: u32 = 0
+    let hits: u32 = 0
+    if text_has_word(blob, m.na, m.nb, v, false) {
+        best = 130
+        hits += 1
+    } else if v.len() >= 3 && span_contains_lower(blob, m.na, m.nb, v) {
+        best = 100
+        hits += 1
+    }
+    if bag_has(blob, m.pa, m.pb, v, true) {
+        if 60 > best { best = 60 }
+        hits += 1
+    }
+    if bag_has(blob, m.ea, m.eb, v, true) {
+        if 55 > best { best = 55 }
+        hits += 1
+    }
+    if (m.flags & 4) != 0 && bag_has(SETUP_DOMAIN_BAG, 0, SETUP_DOMAIN_BAG.len(), v, true) {
+        let w: u32 = if span_eq_lower(blob, m.na, m.nb, "apply_checked") { 52 } else { 48 }
+        if w > best { best = w }
+        hits += 1
+    }
+    if text_has_word(blob, m.sa, m.sb, v, true) {
+        if 45 > best { best = 45 }
+        hits += 1
+    }
+    if bag_has(blob, m.ra, m.rb, v, true) {
+        if 42 > best { best = 42 }
+        hits += 1
+    }
+    if bag_has(blob, m.da, m.db, v, true) {
+        if 15 > best { best = 15 }
+        hits += 1
+    }
+    if hits > 1 {
+        let extra = if hits - 1 > 2 { 2u32 } else { hits - 1 }
+        best + extra * 8
+    } else {
+        best
+    }
+}
+
+priv fn domain_syns(tok: str) -> Vec<(str, u32)> {
+    match tok {
+        "screenshot" | "screenshots" => [("snapshot", 100), ("png", 80)],
+        "picture" | "pictures" | "photo" | "photos" => [("snapshot", 90), ("png", 70)],
+        "mic" | "mics" => [("microphone", 100), ("audio", 75)],
+        "microphone" | "microphones" => [("audio", 70)],
+        "volume" | "volumes" | "loudness" | "db" => [("gain", 100), ("level", 85), ("muted", 70)],
+        "mute" | "unmute" | "muted" => [("muted", 100), ("gain", 70)],
+        "cam" | "cams" | "webcam" | "webcams" => [("camera", 100)],
+        "who" | "author" | "authors" => [("origin", 100), ("history", 30)],
+        "what" => [("summary", 85), ("changes", 90), ("diff", 85)],
+        "changed" | "change" | "changes" => [("history", 75), ("diff", 80), ("version", 75), ("patch", 75)],
+        "add" | "create" | "new" => [("patch", 85), ("setup", 75), ("add", 100), ("create", 90)],
+        "delete" | "remove" | "unset" => [("clear", 90), ("remove", 100), ("delete", 100), ("patch", 70)],
+        "revert" | "rollback" => [("undo", 100), ("restore", 95), ("history", 85)],
+        "undo" => [("history", 80), ("restore", 75)],
+        "live" | "broadcast" | "rtmp" | "rtmps" => [("stream", 90)],
+        "screen" | "monitor" => [("display", 90)],
+        "sound" => [("audio", 95)],
+        _ => [],
+    }
+}
+
+priv fn field_syns(tok: str) -> Vec<(str, u32)> {
+    match tok {
+        "vod" | "vods" | "dmca" | "archive" => [("vod", 100)],
+        "rounded" | "round" | "corner" | "corners" | "pill" => [("radius", 100), ("corner", 95)],
+        "transparent" | "transparency" | "alpha" | "fade" => [("opacity", 100)],
+        "trim" | "cut" | "edges" => [("crop", 100)],
+        "timer" | "clock" => [("countdown", 100)],
+        "blur" | "blurry" | "bokeh" | "backdrop" => [("blur", 100), ("shader", 85), ("filters", 80)],
+        "portrait" | "shorts" | "tiktok" | "reels" => [("vertical", 100), ("canvases", 80)],
+        "shortcut" | "shortcuts" | "keybind" | "keybinds" | "hotkey" | "hotkeys" => [("hotkeys", 100)],
+        "mic" | "mics" => [("microphone", 90), ("audio", 75)],
+        "volume" | "loudness" | "db" => [("gain", 100), ("audio", 70)],
+        "music" | "track" => [("audio", 75), ("vod", 85)],
+        "twitch" => [("vod", 85), ("stream", 90)],
+        _ => [],
+    }
+}
+
+priv struct QueryTerm {
+    pub raw: str,
+    pub stem: str,
+    pub vars: Vec<str>,
+    pub m_syns: Vec<(str, u32)>,
+    pub f_syns: Vec<(str, u32)>,
+}
+
+priv fn expand_syns(pairs: Vec<(str, u32)>) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    for p in pairs {
+        let (syn, pct) = p
+        for v in token_variants(syn) {
+            out.push((v.clone(), pct))
+        }
+    }
+    out
+}
+
+priv fn build_query_terms(toks: Vec<str>) -> Vec<QueryTerm> {
+    let out: Vec<QueryTerm> = []
+    for t in toks {
+        out.push(QueryTerm {
+            raw: t.clone(),
+            stem: stem_word(t),
+            vars: token_variants(t),
+            m_syns: expand_syns(domain_syns(t)),
+            f_syns: expand_syns(field_syns(t)),
+        })
+    }
+    out
+}
+
+priv fn score_method_row(blob: str, m: MethodSpans, terms: Vec<QueryTerm>, joined: str) -> (u32, u32) {
+    let matched: u32 = 0
+    let score: u32 = if span_eq_lower(blob, m.na, m.nb, joined) { 1000 } else { 0 }
+    let name_hits: u64 = 0
+    for qt in terms {
+        let best: u32 = 0
+        for v in qt.vars {
+            let s = method_variant_score(blob, m, v)
+            if s > best { best = s }
+        }
+        for sp in qt.m_syns {
+            let (sv, pct) = sp
+            let s = method_variant_score(blob, m, sv) * pct / 100
+            if s > best { best = s }
+        }
+        if best > 0 {
+            matched += 1
+            score += best
+            if text_has_word(blob, m.na, m.nb, qt.raw, false)
+                || text_has_word(blob, m.na, m.nb, qt.stem, false)
+            {
+                name_hits += 1
+            }
+        }
+    }
+    if matched == 0 { return (0, 0) }
+    score += matched * 120
+    if matched.to_u64() == terms.len() { score += 80 }
+    let ntoks = count_name_tokens(blob, m.na, m.nb)
+    if ntoks > 0 && name_hits >= ntoks && ntoks * 2 >= terms.len() {
+        score += 70
+    }
+    (matched, score)
+}
+
+priv fn score_field_row(blob: str, rs: u64, re: u64, terms: Vec<QueryTerm>) -> (u32, u32, u32) {
+    let (pa, pb) = col_span(blob, rs, re, 0)
+    let (da, db) = col_span(blob, rs, re, 2)
+    let (aa, ab) = col_span(blob, rs, re, 4)
+    let matched: u32 = 0
+    let score: u32 = 0
+    for qt in terms {
+        let best: u32 = 0
+        for v in qt.vars {
+            if text_has_word(blob, pa, pb, v, false) {
+                if 140 > best { best = 140 }
+            } else if text_has_word(blob, pa, pb, v, true) {
+                if 110 > best { best = 110 }
+            }
+            if bag_has(blob, aa, ab, v, false) && 125 > best { best = 125 }
+            if text_has_word(blob, da, db, v, true) && 55 > best { best = 55 }
+        }
+        for sp in qt.f_syns {
+            let (sv, pct) = sp
+            let s: u32 = if text_has_word(blob, pa, pb, sv, false) {
+                140
+            } else if bag_has(blob, aa, ab, sv, false) {
+                120
+            } else if text_has_word(blob, da, db, sv, true) {
+                55
+            } else {
+                0
+            }
+            let sc = s * pct / 100
+            if sc > best { best = sc }
+        }
+        if best > 0 {
+            matched += 1
+            score += best
+        }
+    }
+    if matched == 0 { return (0, 0, 0) }
+    score += matched * 120
+    if matched.to_u64() == terms.len() { score += 80 }
+    (matched, score, (pb - pa).to_u32())
+}
+
+priv fn score_type_row(blob: str, rs: u64, re: u64, toks: Vec<str>, compact: str) -> (u32, u32) {
+    let (na, nb) = col_span(blob, rs, re, 0)
+    let (ca, cb) = col_span(blob, rs, re, 1)
+    let nlen = (nb - na).to_u32()
+    if span_eq_lower(blob, na, nb, compact) { return (1000, nlen) }
+    let first_end = ca
+    while first_end < cb && blob.byte(first_end) != ' ' { first_end += 1 }
+    let score: u32 = 0
+    for idx in 0..toks.len() {
+        let tok = toks[idx]
+        if span_eq_lower(blob, na, nb, tok) {
+            score += 900
+        } else if span_eq_lower(blob, ca, first_end, tok) {
+            score += if idx == 0 { 520 } else { 320 }
+        } else if span_starts_lower(blob, na, nb, tok) {
+            score += if idx == 0 { 420 } else { 260 }
+        } else if bag_has(blob, ca, cb, tok, false) {
+            score += 220
+        } else if span_contains_lower(blob, na, nb, tok) {
+            score += 80
+        } else {
+            return (0, nlen)
+        }
+    }
+    (score, nlen)
+}
+
+priv fn cmp_u32_desc(a: u32, b: u32) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u32_asc(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_method_hit(a: RowHit, b: RowHit) -> Ordering {
+    let c = cmp_u32_desc(a.score, b.score)
+    if !(c is .Equal) { return c }
+    let c2 = cmp_u32_desc(a.terms, b.terms)
+    if !(c2 is .Equal) { return c2 }
+    if a.flag != b.flag { return if a.flag > b.flag { .Less } else { .Greater } }
+    cmp_u32_asc(a.ord, b.ord)
+}
+
+priv fn cmp_field_hit(a: RowHit, b: RowHit) -> Ordering {
+    let c = cmp_u32_desc(a.score, b.score)
+    if !(c is .Equal) { return c }
+    let c2 = cmp_u32_desc(a.terms, b.terms)
+    if !(c2 is .Equal) { return c2 }
+    let c3 = cmp_u32_asc(a.key_len, b.key_len)
+    if !(c3 is .Equal) { return c3 }
+    cmp_u32_asc(a.ord, b.ord)
+}
+
+priv fn cmp_type_hit(a: RowHit, b: RowHit) -> Ordering {
+    let c = cmp_u32_desc(a.score, b.score)
+    if !(c is .Equal) { return c }
+    let c2 = cmp_u32_asc(a.key_len, b.key_len)
+    if !(c2 is .Equal) { return c2 }
+    // TYPES rows are emitted sorted by name in gen_openrpc.py.
+    cmp_u32_asc(a.ord, b.ord)
+}
+
+priv fn push_json_span(mut out: std.bytes.Bytes, blob: str, a: u64, b: u64) {
+    let s: view str = blob[a..b]
+    std.json.push_str(mut out, s)
+}
+
+priv fn emit_method_hit(mut out: std.bytes.Bytes, blob: str, rs: u64, re: u64) {
+    let (na, nb) = col_span(blob, rs, re, 0)
+    let (fa, fb) = col_span(blob, rs, re, 1)
+    let flags: u8 = if fb > fa { blob.byte(fa) - '0' } else { 0 }
+    let (sa, sb) = col_span(blob, rs, re, 2)
+    let (ga, gb) = col_span(blob, rs, re, 3)
+    out.push_str("{\"name\":")
+    push_json_span(mut out, blob, na, nb)
+    out.push_str(",\"summary\":")
+    push_json_span(mut out, blob, sa, sb)
+    out.push_str(",\"signature\":")
+    push_json_span(mut out, blob, ga, gb)
+    if (flags & 1) != 0 { out.push_str(",\"streaming\":true") }
+    if (flags & 2) != 0 { out.push_str(",\"person_only\":true") }
+    out.push_byte('}')
+}
+
+priv fn emit_field_hit(mut out: std.bytes.Bytes, blob: str, rs: u64, re: u64) {
+    let (pa, pb) = col_span(blob, rs, re, 0)
+    let (ta, tb) = col_span(blob, rs, re, 1)
+    let (da, db) = col_span(blob, rs, re, 2)
+    let (xa, xb) = col_span(blob, rs, re, 3)
+    out.push_str("{\"path\":")
+    push_json_span(mut out, blob, pa, pb)
+    out.push_str(",\"type\":")
+    push_json_span(mut out, blob, ta, tb)
+    out.push_str(",\"description\":")
+    push_json_span(mut out, blob, da, db)
+    out.push_str(",\"example\":")
+    out.push_str_range(blob, xa, xb - xa)
+    out.push_byte('}')
+}
+
+priv fn emit_type_hit(mut out: std.bytes.Bytes, blob: str, rs: u64, re: u64) {
+    let (na, nb) = col_span(blob, rs, re, 0)
+    let (da, db) = col_span(blob, rs, re, 2)
+    out.push_str("{\"name\":")
+    push_json_span(mut out, blob, na, nb)
+    out.push_str(",\"definition\":")
+    push_json_span(mut out, blob, da, db)
+    out.push_byte('}')
+}
+
+priv fn next_line_end(blob: str, from: u64) -> u64 {
+    let n = blob.len()
+    let i = from
+    while i < n && blob.byte(i) != '\n' { i += 1 }
+    i
+}
+
+priv fn find_type_row(want: str) -> Option<RowHit> {
+    for ci in 0..TYPES_CHUNKS {
+        let blob = types_chunk(ci)
+        let pos: u64 = 0
+        while pos < blob.len() {
+            let re = next_line_end(blob, pos)
+            if re > pos {
+                let (na, nb) = col_span(blob, pos, re, 0)
+                let name: view str = blob[na..nb]
+                if name == want {
+                    return .Some(RowHit {
+                        score: 0, terms: 0, flag: 0, chunk: ci.to_u8(),
+                        key_len: (nb - na).to_u32(), ord: 0,
+                        off: pos.to_u32(), len: (re - pos).to_u32(),
+                    })
+                }
+            }
+            pos = re + 1
+        }
+    }
+    .None
+}
+
+priv fn search_all_methods_into(limit: u64, offset: u64, mut out: std.bytes.Bytes) {
+    out.push_str("{\"total_methods\":")
+    out.push_u64(TOTAL_METHODS)
+    out.push_str(",\"matched\":")
+    out.push_u64(TOTAL_METHODS)
+    if offset > 0 {
+        out.push_str(",\"offset\":")
+        out.push_u64(offset)
+    }
+    out.push_str(",\"methods\":[")
+    let idx: u64 = 0
+    let emitted: u64 = 0
+    for ci in 0..METHODS_CHUNKS {
+        if emitted >= limit { break }
+        let blob = methods_chunk(ci)
+        let pos: u64 = 0
+        while pos < blob.len() && emitted < limit {
+            let re = next_line_end(blob, pos)
+            if re > pos {
+                if idx >= offset {
+                    if emitted > 0 { out.push_byte(',') }
+                    emit_method_hit(mut out, blob, pos, re)
+                    emitted += 1
+                }
+                idx += 1
+            }
+            pos = re + 1
+        }
+    }
+    out.push_str("]}")
+}
+
+priv fn search_into(query: str, raw_limit: u64, offset: u64, sip: std.crypto.SipKey, mut out: std.bytes.Bytes) {
+    let limit = std.num.clamp(raw_limit, 1, 100)
+    let raw_toks = tokenize_query_raw(query)
+    if raw_toks.is_empty() {
+        search_all_methods_into(limit, offset, mut out)
+        return
+    }
+    let content: Vec<str> = []
+    for t in raw_toks {
+        if !is_stopword(t) { content.push(t.clone()) }
+    }
+    let toks = if content.is_empty() { move raw_toks } else { move content }
+    let joined = std.text.join(toks, "_")
+    let compact = std.text.join(toks, "")
+    let wants_stream = false
+    for t in toks {
+        if t == "watch" || t == "whep" || t == "webrtc" || t == "h264" || t == "shared" {
+            wants_stream = true
+        }
+    }
+    let terms = build_query_terms(toks)
+
+    let mhits: Vec<RowHit> = []
+    let ord: u32 = 0
+    for ci in 0..METHODS_CHUNKS {
+        let blob = methods_chunk(ci)
+        let pos: u64 = 0
+        while pos < blob.len() {
+            let re = next_line_end(blob, pos)
+            if re > pos {
+                let ms = parse_method_spans(blob, pos, re)
+                let (mt, sc0) = score_method_row(blob, ms, terms, joined)
+                if mt > 0 {
+                    let demote = (ms.flags & 1) != 0 && !wants_stream
+                    let sc = if demote { if sc0 > 60 { sc0 - 60 } else { 0 } } else { sc0 }
+                    mhits.push(RowHit {
+                        score: sc, terms: mt, flag: if demote { 0 } else { 1 },
+                        chunk: ci.to_u8(), key_len: 0, ord,
+                        off: pos.to_u32(), len: (re - pos).to_u32(),
+                    })
+                }
+                ord += 1
+            }
+            pos = re + 1
+        }
+    }
+    mhits.sort_by { a, b => cmp_method_hit(a, b) }
+
+    let fhits: Vec<RowHit> = []
+    ord = 0
+    for ci in 0..FIELDS_CHUNKS {
+        let blob = fields_chunk(ci)
+        let pos: u64 = 0
+        while pos < blob.len() {
+            let re = next_line_end(blob, pos)
+            if re > pos {
+                let (ft, fsc, plen) = score_field_row(blob, pos, re, terms)
+                if ft > 0 {
+                    fhits.push(RowHit {
+                        score: fsc, terms: ft, flag: 0, chunk: ci.to_u8(),
+                        key_len: plen, ord, off: pos.to_u32(), len: (re - pos).to_u32(),
+                    })
+                }
+                ord += 1
+            }
+            pos = re + 1
+        }
+    }
+    fhits.sort_by { a, b => cmp_field_hit(a, b) }
+
+    let thits: Vec<RowHit> = []
+    ord = 0
+    for ci in 0..TYPES_CHUNKS {
+        let blob = types_chunk(ci)
+        let pos: u64 = 0
+        while pos < blob.len() {
+            let re = next_line_end(blob, pos)
+            if re > pos {
+                let (tsc, nlen) = score_type_row(blob, pos, re, toks, compact)
+                if tsc > 0 {
+                    thits.push(RowHit {
+                        score: tsc, terms: 0, flag: 0, chunk: ci.to_u8(),
+                        key_len: nlen, ord, off: pos.to_u32(), len: (re - pos).to_u32(),
+                    })
+                }
+                ord += 1
+            }
+            pos = re + 1
+        }
+    }
+    thits.sort_by { a, b => cmp_type_hit(a, b) }
+
+    emit_search_result(mhits, fhits, thits, limit, offset, sip, mut out)
+}
+
+priv fn emit_search_result(
+    mhits: Vec<RowHit>,
+    fhits: Vec<RowHit>,
+    thits: Vec<RowHit>,
+    limit: u64,
+    offset: u64,
+    sip: std.crypto.SipKey,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("{\"total_methods\":")
+    out.push_u64(TOTAL_METHODS)
+    out.push_str(",\"matched\":")
+    out.push_u64(mhits.len())
+    if offset > 0 {
+        out.push_str(",\"offset\":")
+        out.push_u64(offset)
+    }
+    out.push_str(",\"methods\":[")
+    let m_end = std.num.min(mhits.len(), if offset > mhits.len() { mhits.len() } else { offset + std.num.min(limit, mhits.len() - offset) })
+    let ref_names: Vec<str> = []
+    if offset < m_end {
+        for i in offset..m_end {
+            if i > offset { out.push_byte(',') }
+            let h = mhits[i]
+            let blob = methods_chunk(h.chunk.to_u64())
+            let rs = h.off.to_u64()
+            let re = rs + h.len.to_u64()
+            emit_method_hit(mut out, blob, rs, re)
+            if offset == 0 && ref_names.len() < 24 {
+                let (ra, rb) = col_span(blob, rs, re, 4)
+                if rb > ra {
+                    let rc = ra
+                    while rc < rb && ref_names.len() < 24 {
+                        let rce = rc
+                        while rce < rb && blob.byte(rce) != ',' { rce += 1 }
+                        if rce > rc {
+                            ref_names.push(blob[rc..rce].clone())
+                        }
+                        rc = rce + 1
+                    }
+                }
+            }
+        }
+    }
+    out.push_byte(']')
+
+    if !fhits.is_empty() {
+        out.push_str(",\"matched_fields\":")
+        out.push_u64(fhits.len())
+        let flim = std.num.min(limit, 8)
+        if offset < fhits.len() {
+            let f_end = offset + std.num.min(flim, fhits.len() - offset)
+            out.push_str(",\"fields\":[")
+            for i in offset..f_end {
+                if i > offset { out.push_byte(',') }
+                let h = fhits[i]
+                let blob = fields_chunk(h.chunk.to_u64())
+                let rs = h.off.to_u64()
+                emit_field_hit(mut out, blob, rs, rs + h.len.to_u64())
+            }
+            out.push_byte(']')
+        }
+    }
+
+    let chosen_types: Vec<RowHit> = []
+    let seen = std.SecureMap.with_key<str, u8>(sip)
+    let tlim = std.num.min(limit, 10)
+    if offset < thits.len() {
+        let t_end = offset + std.num.min(tlim, thits.len() - offset)
+        for i in offset..t_end {
+            let h = thits[i]
+            let blob = types_chunk(h.chunk.to_u64())
+            let rs = h.off.to_u64()
+            let (na, nb) = col_span(blob, rs, rs + h.len.to_u64(), 0)
+            seen.insert(blob[na..nb].clone(), 1)
+            chosen_types.push(h)
+        }
+    }
+    if offset == 0 {
+        let added: u64 = 0
+        for rn in ref_names {
+            if added >= 6 { break }
+            if seen.contains_str(rn) { continue }
+            if find_type_row(rn) is .Some(h) {
+                seen.insert(rn.clone(), 1)
+                chosen_types.push(h)
+                added += 1
+            }
+        }
+    }
+    if !thits.is_empty() {
+        out.push_str(",\"matched_types\":")
+        out.push_u64(thits.len())
+    }
+    if !chosen_types.is_empty() {
+        out.push_str(",\"types\":[")
+        for i in 0..chosen_types.len() {
+            if i > 0 { out.push_byte(',') }
+            let h = chosen_types[i]
+            let blob = types_chunk(h.chunk.to_u64())
+            let rs = h.off.to_u64()
+            emit_type_hit(mut out, blob, rs, rs + h.len.to_u64())
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+test "search index, guide narrowing, and chunk heap allocs" {
+    provide { std.sys.Random.Live, std.sys.SystemStdio } {
+        let a0 = std.perf.heap_allocs()
+        let b0 = std.perf.heap_bytes()
+        let c0 = methods_chunk(0)
+        let c1 = types_chunk(0)
+        let a1 = std.perf.heap_allocs()
+        let b1 = std.perf.heap_bytes()
+        assert c0.len() > 1000 && c1.len() > 1000
+        std.sys.Stdio.eprintln("chunk_allocs=${a1 - a0} chunk_bytes=${b1 - b0}")
+
+        assert guide_answers("scene design")
+        assert !guide_answers("stream setup guide")
+        assert guide_concerns("font")
+        assert !guide_concerns("stream key")
+
+        let sip = std.crypto.SipKey.random()?
+        let out = std.bytes.Bytes.with_capacity(4096)
+        let sa0 = std.perf.heap_allocs()
+        search_into("shader blur", 5, 0, sip, mut out)
+        let sa1 = std.perf.heap_allocs()
+        std.sys.Stdio.eprintln("search_allocs=${sa1 - sa0}")
+        let s = out.to_str()?
+        let _parsed = std.json.Doc.parse(s)?
+        assert s.contains("\\\"file\\\":\\\"/path/to/blur.wgsl\\\"") || s.contains("\"file\":\"/path/to/blur.wgsl\"")
+
+        out.clear()
+        search_into("hotkey", 5, 0, sip, mut out)
+        let hs = out.to_str()?
+        assert hs.contains("audio.toggle")
+        assert hs.contains("ctrl+alt+cmd+m")
+    }
+}

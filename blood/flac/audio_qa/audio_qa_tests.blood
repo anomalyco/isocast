@@ -1,0 +1,109 @@
+/// Unit tests for `isocast-audio-qa` (loudness, mono, clicks, dropouts, clipping, seam, NaN).
+namespace isocast_audio_qa
+
+priv fn make_f32_sine(frames: u64, ch: u64, amp: f64, hz: f64, dc: f64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(frames * ch * 4u64)
+    let tau = 2.0 * std.f64.PI
+    for i in 0..frames {
+        let v = (dc + amp * std.f64.sin(tau * hz * i.to_f64() / 48_000.0)).to_f32()
+        let bits = std.f32.to_bits(v)
+        for _ in 0..ch { out.push_u32_le(bits) }
+    }
+    out
+}
+
+test "1 kHz stereo vs mono BS.1770-4 differs by 3.01 LU and reports short-term LUFS" {
+    let frames = 48_000u64 * 4u64 // 4 s >= 3 s short-term window
+    // 1 kHz stereo sine at amp ~0.1995 gives ~ -14 LUFS (2 * 0.5 * amp^2 = amp^2).
+    let raw2 = make_f32_sine(frames, 2u64, 0.1995, 1000.0, 0.0)
+    let d2 = decode_bytes(raw2.view_of(), "f32le", 48_000u32, 2u32, 10_000_000u64)?
+    let opts = default_options()
+    opts.target_lufs = .Some(-14.0)
+    let r2 = analyze_audio("s2", move d2, opts)
+    assert r2.passed
+    assert r2.max_short_term_lufs != "null"
+    let i2 = std.num.parse_f64(r2.integrated_lufs)?
+    assert std.f64.abs(i2 - (-14.0)) < 0.25
+
+    let raw1 = make_f32_sine(frames, 1u64, 0.1995, 1000.0, 0.0)
+    let d1 = decode_bytes(raw1.view_of(), "f32le", 48_000u32, 1u32, 10_000_000u64)?
+    let r1 = analyze_audio("s1", move d1, default_options())
+    let i1 = std.num.parse_f64(r1.integrated_lufs)?
+    assert std.f64.abs((i2 - i1) - 3.01) < 0.05
+    assert r1.stereo_correlation == "null"
+    assert r1.rms_dbfs == r2.rms_dbfs
+}
+
+test "detects 1-sample click, 50 ms interior dropout, DC offset, and wrap seam" {
+    let frames = 48_000u64 * 2u64
+    let raw = make_f32_sine(frames, 2u64, 0.2, 440.0, 0.0)
+    // Inject 1-sample click on left channel at frame 24,000 (500 ms).
+    raw.put_u32_le(24_000u64 * 8u64, std.f32.to_bits(0.95f32))
+    // Inject 50 ms (2,400 frames) silence dropout at frame 48,027 (away from 440 Hz zero-crossing).
+    for fi in 48_027u64..50_427u64 {
+        raw.put_u32_le(fi * 8u64, 0u32)
+        raw.put_u32_le(fi * 8u64 + 4u64, 0u32)
+    }
+    let d = decode_bytes(raw.view_of(), "f32le", 48_000u32, 2u32, 10_000_000u64)?
+    let r = analyze_audio("bad", move d, default_options())
+    assert !r.passed
+    assert r.click_count == 1u64 && r.verify_click_count == .Some(1u64)
+    assert r.clicks.len() == 1u64 && r.clicks[0].frame == 24_000u64
+    assert r.dropout_count == 1u64 && r.silence_gap_count == 1u64
+    assert r.silence_gaps[0].kind == "dropout"
+    assert r.silence_gaps[0].start_frame == 48_027u64 && r.silence_gaps[0].end_frame == 50_427u64
+    assert r.max_short_term_lufs == "null" // 2 s < 3 s window
+
+    // DC offset + seam wrap failure.
+    let dc_raw = make_f32_sine(4800u64, 2u64, 0.1, 440.0, 0.02)
+    dc_raw.put_u32_le(4799u64 * 8u64, std.f32.to_bits(0.5f32))
+    let dd = decode_bytes(dc_raw.view_of(), "f32le", 48_000u32, 2u32, 1_000_000u64)?
+    let opts = default_options()
+    opts.max_seam_delta = .Some(0.05)
+    let rd = analyze_audio("dc", move dd, opts)
+    assert !rd.passed && !rd.seam_ok
+    assert rd.failures.contains("dc_offset") && rd.failures.contains("seam")
+}
+
+test "counts both positive and negative full-scale S16/S24 clipping and rejects NaN cleanly" {
+    let s16 = Vec.with_capacity_u8(16u64)
+    s16.push_u16_le(0x7fffu16) // +32767
+    s16.push_u16_le(0x0000u16)
+    s16.push_u16_le(0x8000u16) // -32768
+    s16.push_u16_le(0x0000u16)
+    s16.push_u16_le(0x0100u16)
+    s16.push_u16_le(0x0100u16)
+    s16.push_u16_le(0x7fffu16)
+    s16.push_u16_le(0x7fffu16)
+    let d16 = decode_bytes(s16.view_of(), "s16le", 48_000u32, 2u32, 1000u64)?
+    assert d16.clipped_samples == 4u64 && d16.clipped_runs == 2u64
+
+    let s24 = Vec.with_capacity_u8(6u64)
+    s24.push_u24_le(0x7f_ffffu32) // +8388607
+    s24.push_u24_le(0x80_0000u32) // -8388608
+    let d24 = decode_bytes(s24.view_of(), "s24le", 48_000u32, 1u32, 1000u64)?
+    assert d24.clipped_samples == 2u64 && d24.clipped_runs == 1u64
+
+    let nan_b = Vec.with_capacity_u8(8u64)
+    nan_b.push_u32_le(0x7fc0_0000u32)
+    nan_b.push_u32_le(0u32)
+    let dn = decode_bytes(nan_b.view_of(), "f32le", 48_000u32, 2u32, 1000u64)?
+    let rn = analyze_audio("nan", move dn, default_options())
+    assert !rn.passed && rn.non_finite_samples == 1u64
+    let j = std.json.encode_pretty(rn)
+    assert j.contains("\"integrated_lufs\": null") && !j.contains("NaN")
+}
+
+test "4-channel BS.1770-4 applies surround +1.5 dB weighting and detects true peak" {
+    let frames = 48_000u64 * 4u64
+    let raw2 = make_f32_sine(frames, 2u64, 0.15, 1000.0, 0.0)
+    let r2 = analyze_audio("s2", move decode_bytes(raw2.view_of(), "f32le", 48_000u32, 2u32, 10_000_000u64)?, default_options())
+    let raw4 = make_f32_sine(frames, 4u64, 0.15, 1000.0, 0.0)
+    let r4 = analyze_audio("s4", move decode_bytes(raw4.view_of(), "f32le", 48_000u32, 4u32, 10_000_000u64)?, default_options())
+    let i2 = std.num.parse_f64(r2.integrated_lufs)?
+    let i4 = std.num.parse_f64(r4.integrated_lufs)?
+    // 10 * log10((1 + 1 + 1.4125 + 1.4125) / 2) = 10 * log10(2.4125) = +3.825 LU
+    assert std.f64.abs((i4 - i2) - 3.825) < 0.05
+    assert r4.true_peak_dbtp == r2.true_peak_dbtp
+    assert r4.max_short_term_lufs != "null"
+}

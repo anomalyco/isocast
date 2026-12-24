@@ -5,18 +5,58 @@ const RAW_WASM = { webgpu: 14667409, webgl: 16416265 };
 const WIRE_LABEL = { webgpu: '4.2 MB', webgl: '4.8 MB' };
 const LATEST_PAGE = 'https://github.com/anomalyco/isocast/releases/latest';
 const LATEST_API = 'https://api.github.com/repos/anomalyco/isocast/releases/latest';
+const DOWNLOAD_ORIGIN = 'https://github.com';
+const DOWNLOAD_PREFIX = '/anomalyco/isocast/releases/download/';
 
 // ── OS-aware download ────────────────────────────────────────────────────────
 const download = document.querySelector('#download');
 const systems = document.querySelector('select');
 const platformEl = document.querySelector('#platform');
 const rawPlatform = navigator.userAgentData?.platform || navigator.platform || '';
-const linuxArch = /aarch64|arm64/i.test(`${rawPlatform} ${navigator.userAgent}`) ? 'arm64' : 'amd64';
 
 function matchAsset(os, name) {
   if (os === 'Mac') return /-arm64\.dmg$/i.test(name);
   if (os === 'Windows') return /-windows-x64-setup\.exe$/i.test(name);
-  return new RegExp(`ubuntu24\\.04-${linuxArch}\\.deb$`, 'i').test(name);
+  return false;
+}
+
+function safeDownloadUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  try {
+    const url = new URL(raw);
+    return url.origin === DOWNLOAD_ORIGIN
+      && !url.username
+      && !url.password
+      && url.pathname.startsWith(DOWNLOAD_PREFIX)
+      && url.pathname.length > DOWNLOAD_PREFIX.length
+      ? url.href
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+let latestReleasePromise = null;
+let downloadPending = false;
+
+function fetchLatestRelease() {
+  if (!latestReleasePromise) {
+    latestReleasePromise = Promise.resolve()
+      .then(() => fetch(LATEST_API, {
+        headers: { Accept: 'application/vnd.github+json' },
+        signal: AbortSignal.timeout(1800),
+      }))
+      .then((res) => (res.ok ? res.json() : null))
+      .catch(() => null)
+      .then((rel) => {
+        if (!Array.isArray(rel?.assets)) {
+          latestReleasePromise = null;
+          return null;
+        }
+        return rel;
+      });
+  }
+  return latestReleasePromise;
 }
 
 function selectPlatform() {
@@ -32,16 +72,25 @@ selectPlatform();
 
 download.addEventListener('click', async (event) => {
   if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  if (downloadPending) {
+    event.preventDefault();
+    return;
+  }
+  const os = systems.value;
+  // Linux ships Ubuntu 24.04/Debian 12 .debs, tarballs, and SHA256SUMS on the release page.
+  if (os === 'Linux') return;
   event.preventDefault();
+  downloadPending = true;
+  download.setAttribute('aria-busy', 'true');
   let dest = LATEST_PAGE;
   try {
-    const res = await fetch(LATEST_API, { signal: AbortSignal.timeout(1800) });
-    if (res.ok) {
-      const rel = await res.json();
-      const hit = Array.isArray(rel.assets) && rel.assets.find((a) => matchAsset(systems.value, a.name));
-      if (hit?.browser_download_url) dest = hit.browser_download_url;
-    }
-  } catch { /* fall back to the release page */ }
+    const rel = await fetchLatestRelease();
+    const hit = rel?.assets.find((a) => typeof a?.name === 'string' && matchAsset(os, a.name));
+    dest = safeDownloadUrl(hit?.browser_download_url) || LATEST_PAGE;
+  } finally {
+    downloadPending = false;
+    download.removeAttribute('aria-busy');
+  }
   location.assign(dest);
 });
 
@@ -134,9 +183,11 @@ globalThis.fetch = async (input, init) => {
 };
 
 let booted = false;
+let gpuSelection = null;
 async function startApp() {
   if (booted || done) return;
   booted = true;
+  if (gpuSelection) activeVariant = gpuSelection.variant;
   setProgress(0.05, `Loading ${WIRE_LABEL[activeVariant]}`);
   clearTimeout(stallTimer);
   stallTimer = setTimeout(() => {
@@ -146,6 +197,7 @@ async function startApp() {
     await bootRune({
       baseUrl: '',
       cacheBust: BUILD,
+      selection: gpuSelection,
       onFallback: () => {
         activeVariant = 'webgl';
         setProgress(0.1, 'Switching to WebGL');
@@ -174,8 +226,8 @@ window.addEventListener('runegpufallback', (e) => {
 
 // Check GPU variant first (zero bytes fetched), then respect Data Saver / 2G.
 try {
-  const sel = await selectGpuVariant();
-  activeVariant = sel.variant;
+  gpuSelection = await selectGpuVariant();
+  activeVariant = gpuSelection.variant;
 } catch { /* default webgpu */ }
 
 const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;

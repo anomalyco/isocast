@@ -319,7 +319,13 @@ fn local_only_address(ip: IpAddr) -> bool {
 /// network caller's URL was checked in (decision 26): the page loaded is
 /// the host checked.
 pub(crate) fn normalize_browser_urls(setup: &mut Setup) {
-    for source in &mut setup.sources {
+    normalize_source_browser_urls(&mut setup.sources);
+}
+
+/// Like [`normalize_browser_urls`], for a slice of sources (such as an
+/// imported library `Collection` before it is saved).
+pub(crate) fn normalize_source_browser_urls(sources: &mut [isocast_protocol::Source]) {
+    for source in sources {
         if let isocast_protocol::SourceKind::Browser(browser) = &mut source.kind
             && let Some(url) = &mut browser.url
             && let Ok(parsed) = url::Url::parse(url)
@@ -474,7 +480,7 @@ impl Daemon {
     /// A local caller's live setup records into `folder`: it is a
     /// recordings folder set on this machine, a root from now on.
     pub(crate) fn note_local_recording_folder(&self, folder: &str) {
-        if !callers::is_local_owner() {
+        if !callers::is_local_unrestricted() {
             return;
         }
         let mut saved = self.roots.saved();
@@ -513,6 +519,13 @@ impl Daemon {
         &self,
         params: FolderRootsSetParams,
     ) -> Result<FolderRoots, RpcError> {
+        if !callers::is_local_unrestricted() {
+            return Err(refused(format!(
+                "folder_roots_set: MCP clients, plugins and other computers can't change allowed \
+                 folders; run `isocast roots set` on {}",
+                callers::machine_name()
+            )));
+        }
         if let Some(folders) = &params.folders {
             for (i, folder) in folders.iter().enumerate() {
                 let path = expand_home(folder);
@@ -555,7 +568,7 @@ impl Daemon {
     /// inside one too (a link out of the roots is left out). Listing only:
     /// nothing is opened but the folder.
     pub(crate) fn files_list(&self, params: FilesListParams) -> Result<FilesList, RpcError> {
-        let local = callers::is_local_owner();
+        let local = callers::is_local_unrestricted();
         let shown = params.path.display().to_string();
         let invalid = |problem: String| RpcError {
             code: RpcError::INVALID_PARAMS,
@@ -693,6 +706,13 @@ impl Daemon {
                 list.join(", ")
             )));
         }
+        if callers::is_mcp() && callers::current().is_local() {
+            return Err(refused(format!(
+                "{field}: {shown:?} isn't in a folder MCP clients can use ({}); choose those on \
+                 {machine} with `isocast roots set` (method `folder_roots_set`)",
+                list.join(", ")
+            )));
+        }
         Err(refused(format!(
             "{field}: {shown:?} isn't in a folder other computers can use ({}); choose those \
              on {machine} (`isocast roots set`)",
@@ -732,7 +752,7 @@ impl Daemon {
         path: &str,
         access: Access,
     ) -> Result<PathBuf, RpcError> {
-        if callers::is_local_owner() {
+        if callers::is_local_unrestricted() {
             return Ok(PathBuf::from(path));
         }
         self.resolve_in(&self.caller_roots(), field, &expand_home(path), access)
@@ -747,7 +767,7 @@ impl Daemon {
         field: &str,
         path: &str,
     ) -> Result<PathBuf, RpcError> {
-        if callers::is_local_owner() {
+        if callers::is_local_unrestricted() {
             return Ok(PathBuf::from(path));
         }
         let roots = if crate::PluginCaller::current().is_some() {
@@ -833,7 +853,7 @@ impl Daemon {
     /// Paths `old` already has pass (the user put them there). Local
     /// callers pass.
     pub(crate) fn check_setup(&self, new: &Setup, old: Option<&Setup>) -> Result<(), RpcError> {
-        if callers::is_local_owner() {
+        if callers::is_local_unrestricted() {
             return Ok(());
         }
         let default_developer = isocast_protocol::developer::DeveloperSettings::default();
@@ -888,7 +908,7 @@ impl Daemon {
         path: &str,
         old: Option<&Setup>,
     ) -> Result<(), String> {
-        if callers::is_local_owner() {
+        if callers::is_local_unrestricted() {
             return Ok(());
         }
         if old.is_some_and(|old| {
@@ -907,7 +927,7 @@ impl Daemon {
     /// too. Setups given with a request are checked like a change of the
     /// live setup. Local callers pass, untouched.
     pub(crate) fn check_params(&self, method: &mut Method) -> Result<(), RpcError> {
-        if callers::is_local_owner() {
+        if callers::is_local_unrestricted() {
             return Ok(());
         }
         let roots = self.caller_roots();
@@ -932,8 +952,8 @@ impl Daemon {
         let path_like = |name: &str, ext: &str| {
             name.contains('/')
                 || name.contains('\\')
+                || name.contains(':')
                 || name.starts_with('~')
-                || (cfg!(windows) && name.contains(':'))
                 || name.to_ascii_lowercase().ends_with(ext)
         };
         let transition_file =
@@ -957,8 +977,8 @@ impl Daemon {
                 if params.app.contains(['/', '\\']) || params.app.starts_with('~') =>
             {
                 Err(refused(
-                    "params.app: give an app name or bundle id, not a file path, from a plugin or \
-                     another computer"
+                    "params.app: give an app name or bundle id, not a file path, from a plugin, \
+                     MCP client or another computer"
                         .into(),
                 ))
             }
@@ -1331,6 +1351,156 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
                 "{app}"
             );
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_callers_follow_folder_roots_and_colon_is_path_like() {
+        use isocast_protocol::api::ImportObsParams;
+        use isocast_protocol::library::LibraryImportObsParams;
+        let tmp = std::env::temp_dir().join(format!("isocast-mcp-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let allowed = tmp.join("allowed");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(allowed.join("ok.txt"), "ok").unwrap();
+        std::fs::write(outside.join("secret.txt"), "no").unwrap();
+
+        let daemon = Arc::new(Daemon::default());
+        *daemon.roots.saved.lock() = Some(Saved {
+            folders: Some(vec![allowed.to_string_lossy().into_owned()]),
+            recording_folders: Vec::new(),
+        });
+        let _mcp = callers::enter_request_by(Some("mcp:test".into()));
+
+        // MCP cannot promote a recording folder or change folder_roots_set.
+        daemon.note_local_recording_folder(&outside.to_string_lossy());
+        assert!(daemon.roots.saved().recording_folders.is_empty());
+        let set_err = daemon
+            .folder_roots_set(FolderRootsSetParams {
+                folders: Some(vec![outside.to_string_lossy().into_owned()]),
+            })
+            .unwrap_err();
+        assert_eq!(set_err.code, RpcError::NOT_PERMITTED, "{set_err:?}");
+        assert_eq!(
+            daemon.roots.saved().folders,
+            Some(vec![allowed.to_string_lossy().into_owned()])
+        );
+
+        // apply_checked dry_run enforces folder roots for MCP callers too.
+        let dry_err = daemon
+            .apply_checked(isocast_protocol::api::ApplyCheckedParams {
+                revision: None,
+                setup: Some(serde_json::json!({
+                    "version": 1,
+                    "name": "Dry Run",
+                    "canvas": { "width": 640, "height": 360, "fps": 30 },
+                    "sources": [{ "id": "bg", "kind": "color", "color": "#1a2b3c" }],
+                    "scenes": [{
+                        "id": "s1",
+                        "name": "One",
+                        "items": [{
+                            "source": "bg",
+                            "rect": { "x": 0, "y": 0, "width": 640, "height": 360 }
+                        }]
+                    }],
+                    "recording": {
+                        "folder": outside.to_string_lossy(),
+                        "program": { "enabled": true, "encoder": { "codec": "hevc" }, "audio": [] }
+                    }
+                })),
+                patch: None,
+                message: None,
+                by: None,
+                wait_seconds: None,
+                pictures: false,
+                dry_run: true,
+            })
+            .unwrap_err();
+        assert_eq!(dry_err.code, RpcError::NOT_PERMITTED, "{dry_err:?}");
+
+        // Setup changes: inside allowed root passes; outside and developer fail.
+        let mut old = Setup::quick(&["test-pattern".into()]).unwrap();
+        old.recording.folder = allowed.to_string_lossy().into_owned();
+        let mut inside = old.clone();
+        inside.recording.folder = allowed.join("sub").to_string_lossy().into_owned();
+        assert!(daemon.check_setup(&inside, Some(&old)).is_ok());
+
+        let mut moved_out = old.clone();
+        moved_out.recording.folder = outside.to_string_lossy().into_owned();
+        let err = daemon.check_setup(&moved_out, Some(&old)).unwrap_err();
+        assert_eq!(err.code, RpcError::NOT_PERMITTED);
+        assert!(err.message.contains("folder_roots_set"), "{err:?}");
+
+        let mut dev = old.clone();
+        dev.developer.enabled = true;
+        assert_eq!(
+            daemon.check_setup(&dev, Some(&old)).unwrap_err().code,
+            RpcError::NOT_PERMITTED
+        );
+
+        // files_list enforces roots via check_params and hides parent outside roots.
+        let denied = daemon.call(
+            Request::new(
+                1,
+                Method::FilesList(FilesListParams {
+                    path: outside.clone(),
+                    extensions: None,
+                    folders_only: false,
+                }),
+            )
+            .with_by(Some("mcp:test".into())),
+        );
+        assert_eq!(denied.error.unwrap().code, RpcError::NOT_PERMITTED);
+        let listed = daemon.call(
+            Request::new(
+                2,
+                Method::FilesList(FilesListParams {
+                    path: allowed.clone(),
+                    extensions: None,
+                    folders_only: false,
+                }),
+            )
+            .with_by(Some("mcp:test".into())),
+        );
+        let list: FilesList = serde_json::from_value(listed.result.unwrap()).unwrap();
+        assert!(list.parent.is_none());
+        assert_eq!(list.entries.len(), 1);
+
+        // D03-06: `:` (Windows drive / ADS) is treated as path-like on every OS.
+        for name in ["D:foo", "scene:ads"] {
+            let mut imp = Method::ImportObs(Box::new(ImportObsParams {
+                collection: name.into(),
+                profile: None,
+                width: None,
+                height: None,
+                fps: None,
+            }));
+            assert_eq!(
+                daemon.check_params(&mut imp).unwrap_err().code,
+                RpcError::NOT_PERMITTED,
+                "{name}"
+            );
+            let mut lib_imp = Method::LibraryImportObs(Box::new(LibraryImportObsParams {
+                profile: Some(name.into()),
+                ..Default::default()
+            }));
+            assert_eq!(
+                daemon.check_params(&mut lib_imp).unwrap_err().code,
+                RpcError::NOT_PERMITTED,
+                "{name}"
+            );
+        }
+        let mut bare = Method::ImportObs(Box::new(ImportObsParams {
+            collection: "Recording".into(),
+            profile: Some("Default".into()),
+            width: None,
+            height: None,
+            fps: None,
+        }));
+        assert!(daemon.check_params(&mut bare).is_ok());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1371,6 +1371,10 @@ impl Platform for WindowsPlatform {
         enumerate_camera_identities()
     }
 
+    fn default_microphone(&self) -> Option<(String, String)> {
+        crate::audio::default_microphone()
+    }
+
     fn microphone_identities(&self) -> Result<Vec<DeviceIdentity>> {
         enumerate_microphone_identities()
     }
@@ -2078,6 +2082,16 @@ impl Platform for WindowsPlatform {
             .map(|(capture, channels)| (Capture::Audio(capture), channels))
     }
 
+    fn microphone_device(&self, capture: &Capture) -> Option<(String, String)> {
+        match capture {
+            Capture::Audio(capture) if capture.device().input => {
+                let device = capture.device();
+                Some((device.id.clone(), device.name.clone()))
+            }
+            _ => None,
+        }
+    }
+
     fn capture_system_audio(
         &self,
         exclude: &[String],
@@ -2449,5 +2463,16 @@ mod tests {
         assert!(verify_planned_preset(None, Some(3)).is_ok());
         let err = verify_planned_preset(Some(1), Some(3)).unwrap_err();
         assert!(err.to_string().contains("planned P1"), "{err}");
+    }
+
+    #[test]
+    fn writer_split_headroom_covers_video_and_all_audio_tracks() {
+        use crate::writer::below_split_headroom;
+        // 70 s at 60 fps (+1 tail repeat) = 4201; 70 s of 48 kHz AAC = 3282/track.
+        assert!(!below_split_headroom(7_483, 60, 1));
+        assert!(below_split_headroom(7_482, 60, 1));
+        assert!(!below_split_headroom(56_713, 60, 16));
+        assert!(below_split_headroom(56_712, 60, 16));
+        assert!(below_split_headroom(0, 30, 0));
     }
 }

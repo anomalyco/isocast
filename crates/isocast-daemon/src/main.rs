@@ -901,13 +901,20 @@ fn handle_tracked(
             audit.response(&refused);
             continue;
         }
-        let restricted = !caller.is_local() || scope.is_some();
+        let _caller = scope.as_ref().map(PluginCaller::set);
+        let _entered = callers::enter(caller.clone());
         let program = request.as_ref().is_ok_and(|request| match &request.method {
             Method::Snapshot(params) => {
-                restricted || (params.source.is_none() && params.scene.is_none() && !params.preview)
+                (params.source.is_none() && params.scene.is_none() && !params.preview) || {
+                    let _request_by = callers::enter_request_by(request.by.clone());
+                    !callers::is_local_unrestricted()
+                }
             }
             Method::Frame(params) => {
-                matches!(CanvasId::from_target(&params.target), Some((_, false)))
+                matches!(CanvasId::from_target(&params.target), Some((_, false))) || {
+                    let _request_by = callers::enter_request_by(request.by.clone());
+                    !callers::is_local_unrestricted()
+                }
             }
             _ => false,
         });
@@ -916,8 +923,6 @@ fn handle_tracked(
             request.as_ref().map(|request| &request.method),
             Ok(Method::RemotePairBegin)
         );
-        let _caller = scope.as_ref().map(PluginCaller::set);
-        let _entered = callers::enter(caller.clone());
         let response = match request {
             Ok(Request {
                 id,
@@ -929,9 +934,13 @@ fn handle_tracked(
                     Response::err(Some(id), error)
                 } else {
                     let _request_by = callers::enter_request_by(by);
-                    let owner = focused
-                        .get_or_insert_with(|| daemon.focused_connection())
-                        .id;
+                    let owner = if callers::is_mcp() {
+                        0
+                    } else {
+                        focused
+                            .get_or_insert_with(|| daemon.focused_connection())
+                            .id
+                    };
                     match daemon.hotkeys_input(params, owner) {
                         Ok(value) => Response::ok(id, value),
                         Err(error) => Response::err(Some(id), error),
@@ -986,17 +995,24 @@ fn handle_tracked(
             }
             Ok(Request {
                 id,
+                by,
                 method: Method::Frames(params),
                 ..
             }) => {
-                if daemon.shutting_down.load(Ordering::SeqCst) {
+                if let Err(error) = history::check_labels(by.as_deref(), None) {
+                    Response::err(Some(id), error)
+                } else if daemon.shutting_down.load(Ordering::SeqCst) {
                     Response::err(Some(id), shutting_down_error())
                 } else {
+                    let _request_by = callers::enter_request_by(by);
+                    let cover_gen = daemon.cover.gate.times();
                     match daemon.frames(&params) {
                         Ok((reply, feed)) => {
                             audit.value(serde_json::to_value(&reply).unwrap_or_default());
                             drop(line);
-                            return stream_frames(reader, writer, daemon, id, reply, feed);
+                            return stream_frames(
+                                reader, writer, daemon, id, reply, feed, cover_gen,
+                            );
                         }
                         Err(error) => Response::err(Some(id), error),
                     }
@@ -1004,18 +1020,29 @@ fn handle_tracked(
             }
             Ok(Request {
                 id,
+                by,
                 method: Method::SharedFrames(params),
                 ..
             }) => {
-                if daemon.shutting_down.load(Ordering::SeqCst) {
+                if let Err(error) = history::check_labels(by.as_deref(), None) {
+                    Response::err(Some(id), error)
+                } else if daemon.shutting_down.load(Ordering::SeqCst) {
                     Response::err(Some(id), shutting_down_error())
                 } else {
+                    let _request_by = callers::enter_request_by(by);
+                    let cover_gen = daemon.cover.gate.times();
                     match daemon.shared_frames(&params) {
                         Ok((reply, feed, exporter)) => {
                             audit.value(serde_json::to_value(&reply).unwrap_or_default());
                             drop(line);
                             return stream_shared_frames(
-                                reader, writer, daemon, id, reply, feed, exporter,
+                                reader,
+                                writer,
+                                daemon,
+                                id,
+                                reply,
+                                (feed, cover_gen),
+                                exporter,
                             );
                         }
                         Err(error) => Response::err(Some(id), error),
@@ -1026,10 +1053,18 @@ fn handle_tracked(
                 let req_id = request.id;
                 let shutdown = request.method == Method::Shutdown
                     && history::check_labels(request.by.as_deref(), None).is_ok()
-                    && !daemon.emergency.load(Ordering::SeqCst);
+                    && !daemon.emergency.load(Ordering::SeqCst)
+                    && {
+                        let _request_by = callers::enter_request_by(request.by.clone());
+                        callers::is_local_unrestricted()
+                    };
                 let if_idle = request.method == Method::ShutdownIfIdle;
                 let mut response = daemon.call_connected(request, Some(&writer));
-                if shutdown || (if_idle && response.error.is_none()) {
+                let refused = response
+                    .error
+                    .as_ref()
+                    .is_some_and(|err| err.code == RpcError::NOT_PERMITTED);
+                if (shutdown && !refused) || (if_idle && response.error.is_none()) {
                     // Always exit once shutdown starts, even if the client
                     // disconnected during finalization (never strand a
                     // socketless daemon holding the instance lock).
@@ -1059,17 +1094,7 @@ fn handle_tracked(
                 }
                 response
             }
-            Err(err) => Response::err(
-                id_of(&line),
-                RpcError {
-                    code: request_error_code(&line),
-                    message: isocast_protocol::hotkeys::bounded(
-                        &Request::located_error(&line)
-                            .map_or_else(|| err.to_string(), |located| located.to_string()),
-                        8192,
-                    ),
-                },
-            ),
+            Err(err) => parse_error_response(&line, &err),
         };
         if let (Some(method), Some(error)) = (&refusable, &response.error) {
             daemon.note_refusal(&caller, method, error);
@@ -1164,6 +1189,7 @@ fn stream_frames(
     id: u64,
     reply: FrameStream,
     feed: FrameFeed,
+    cover_gen: u64,
 ) -> std::io::Result<()> {
     writeln!(
         writer,
@@ -1175,10 +1201,14 @@ fn stream_frames(
     // even when no frames come (a still screen).
     // A client that stops reading without leaving is let go.
     writer.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let output = feed
-        .is_program()
-        .then(|| program_writer(daemon, &writer, "a program preview"))
-        .transpose()?;
+    let cover_stop = (!feed.is_program() && !callers::is_local_unrestricted()).then_some(cover_gen);
+    let output = if feed.is_program() {
+        Some(program_writer(daemon, &writer, "a program preview")?)
+    } else if cover_stop.is_some() {
+        Some(program_writer(daemon, &writer, "a preview")?)
+    } else {
+        None
+    };
     let rate = feed.rate();
     let left = Arc::new(AtomicBool::new(false));
     thread::Builder::new()
@@ -1205,7 +1235,20 @@ fn stream_frames(
     let result = loop {
         match feed.records.recv_timeout(Duration::from_millis(250)) {
             Ok((generation, record)) => {
-                if let Some(output) = &output {
+                if let Some(start_gen) = cover_stop {
+                    // Do not call `shown()`: restricted non-program feeds close
+                    // on Cover rather than replacing the picture.
+                    let Some(_write) = output
+                        .as_ref()
+                        .and_then(|output| output.begin(start_gen))
+                        .filter(|_| !daemon.cover.on())
+                    else {
+                        break Ok(());
+                    };
+                    if let Err(err) = write_program(&mut writer, &record) {
+                        break Err(err);
+                    }
+                } else if let Some(output) = &output {
                     if let Some(write) = output.begin(generation) {
                         if let Err(err) = write_program(&mut writer, &record) {
                             break Err(err);
@@ -1226,7 +1269,12 @@ fn stream_frames(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
         }
-        if left.load(Ordering::SeqCst) {
+        if left.load(Ordering::SeqCst)
+            || daemon.shutting_down.load(Ordering::SeqCst)
+            || cover_stop.is_some_and(|start_gen| {
+                daemon.cover.on() || daemon.cover.gate.times() != start_gen
+            })
+        {
             break Ok(());
         }
         // Watching keeps the engine running without stalling frames on `state`.
@@ -1251,7 +1299,7 @@ fn stream_shared_frames(
     daemon: &Daemon,
     id: u64,
     reply: SharedFrameStream,
-    feed: SharedFeed<Surface>,
+    (feed, cover_gen): (SharedFeed<Surface>, u64),
     exporter: &Exporter,
 ) -> std::io::Result<()> {
     writeln!(
@@ -1260,10 +1308,14 @@ fn stream_shared_frames(
         serde_json::to_string(&Response::ok(id, to_json(reply).unwrap_or_default()))?
     )?;
     writer.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let output = feed
-        .program
-        .then(|| program_writer(daemon, &writer, "a program projector"))
-        .transpose()?;
+    let cover_stop = (!feed.program && !callers::is_local_unrestricted()).then_some(cover_gen);
+    let output = if feed.program {
+        Some(program_writer(daemon, &writer, "a program projector")?)
+    } else if cover_stop.is_some() {
+        Some(program_writer(daemon, &writer, "a shared preview")?)
+    } else {
+        None
+    };
     let control = feed.control();
     let left = Arc::new(AtomicBool::new(false));
     thread::Builder::new()
@@ -1323,6 +1375,11 @@ fn stream_shared_frames(
                 if let Some(token) = offered.take() {
                     exporter.withdraw(token);
                 }
+                if cover_stop.is_some_and(|start_gen| {
+                    daemon.cover.on() || daemon.cover.gate.times() != start_gen
+                }) {
+                    break Ok(());
+                }
                 let slots = surfaces.len() as u32;
                 let token = exporter.offer(surfaces);
                 offered = Some(token);
@@ -1351,7 +1408,20 @@ fn stream_shared_frames(
                     layout_generation,
                     zoomed,
                 });
-                if let Some(output) = &output {
+                if let Some(start_gen) = cover_stop {
+                    let Some(_write) = output
+                        .as_ref()
+                        .and_then(|output| output.begin(start_gen))
+                        .filter(|_| !daemon.cover.on())
+                    else {
+                        feed.control().release(generation, slot);
+                        break Ok(());
+                    };
+                    if let Err(err) = send(&mut writer, &event) {
+                        break Err(err);
+                    }
+                    None
+                } else if let Some(output) = &output {
                     if let Some(write) = output.begin(cover) {
                         if let Err(err) = send(&mut writer, &event) {
                             break Err(err);
@@ -1373,12 +1443,29 @@ fn stream_shared_frames(
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
         };
-        if let Some(event) = event
-            && let Err(err) = send(&mut writer, &event)
-        {
-            break Err(err);
+        if let Some(event) = event {
+            let _write = if let Some(start_gen) = cover_stop {
+                let Some(write) = output
+                    .as_ref()
+                    .and_then(|output| output.begin(start_gen))
+                    .filter(|_| !daemon.cover.on())
+                else {
+                    break Ok(());
+                };
+                Some(write)
+            } else {
+                None
+            };
+            if let Err(err) = send(&mut writer, &event) {
+                break Err(err);
+            }
         }
-        if left.load(Ordering::SeqCst) {
+        if left.load(Ordering::SeqCst)
+            || daemon.shutting_down.load(Ordering::SeqCst)
+            || cover_stop.is_some_and(|start_gen| {
+                daemon.cover.on() || daemon.cover.gate.times() != start_gen
+            })
+        {
             break Ok(());
         }
         // Watching keeps the engine running without stalling frames on `state`.
@@ -1533,6 +1620,35 @@ fn id_of(line: &str) -> Option<u64> {
         .as_u64()
 }
 
+/// Canonical method name when `line` names an RPC whose parameters may carry
+/// a stream key, password or SDP offer, so serde errors never echo them.
+fn sensitive_request_method(line: &str) -> Option<&'static str> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let method = value.get("method")?.as_str()?;
+    ["stream_key_set", "websocket_enable", "whep_offer"]
+        .into_iter()
+        .find(|known| method.eq_ignore_ascii_case(known))
+}
+
+/// Build the error response for a request line that failed deserialization,
+/// suppressing raw serde details for credential/SDP methods.
+fn parse_error_response(line: &str, err: &serde_json::Error) -> Response {
+    let code = request_error_code(line);
+    let message = if let Some(method) = sensitive_request_method(line) {
+        format!(
+            "params: invalid parameters for {method} (details omitted to avoid echoing \
+             sensitive input)"
+        )
+    } else {
+        isocast_protocol::hotkeys::bounded(
+            &Request::located_error(line)
+                .map_or_else(|| err.to_string(), |located| located.to_string()),
+            8192,
+        )
+    };
+    Response::err(id_of(line), RpcError { code, message })
+}
+
 #[derive(Default)]
 struct LiveSave {
     pending: Option<(u64, Arc<Setup>, store::Target)>,
@@ -1570,7 +1686,7 @@ struct Daemon {
     /// short finalizes recordings through the emergency stop.
     state: Critical<State>,
     /// Signalled when the engine has started, failed to start, or stopped.
-    engine_ready: Condvar,
+    engine_ready: std::sync::Condvar,
     /// The revision of the live setup last written to each collection and
     /// profile file. Held while writing them, so library changes and saves
     /// don't overlap.
@@ -1716,7 +1832,10 @@ struct State {
     /// The id the next session gets, and the id of the last that ended.
     next_session: u64,
     ended_session: u64,
-    /// Advances when the first recording or stream of a show starts.
+    /// Recordings that reached `on_start`, for binding waiting cues without
+    /// orphaning them when a start fails (`next_session` stays for IDs).
+    recording_starts: u64,
+    /// Advances when the first recording or stream of a show actually starts.
     output_run: u64,
     /// The live setup; revision 0 until one is applied.
     setup: Option<Setup>,
@@ -1759,6 +1878,24 @@ struct State {
 impl State {
     fn on_air(&self) -> bool {
         self.session.is_some() || self.streaming() || self.streams_starting > 0
+    }
+
+    fn recording_started(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.started)
+    }
+
+    fn note_recording_started(&mut self, id: u64) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.id == id && !s.started)
+        {
+            self.output_run = self.cue_show();
+            self.recording_starts += 1;
+            if let Some(session) = self.session.as_mut() {
+                session.started = true;
+            }
+        }
     }
 
     /// The same demand that prevents idle graph teardown must prevent a GPU
@@ -1965,6 +2102,8 @@ struct Session {
     take: Arc<AtomicU32>,
     /// The project folder it records into, once picked.
     project: Option<projects::ProjectRef>,
+    /// True once `on_start` has fired for this session.
+    started: bool,
 }
 
 /// The live engine, whatever the platform.
@@ -2462,6 +2601,7 @@ impl Daemon {
         // After the recording's end went out: OBS clients hear ExitStarted
         // and a close, not a dropped socket.
         self.websocket.stop();
+        self.remote.stop();
         self.plugins.stop_all();
         #[cfg(unix)]
         let _ = std::fs::remove_file(socket_path());
@@ -2584,6 +2724,9 @@ impl Daemon {
             return Response::err(Some(id), error);
         }
         let _request_by = callers::enter_request_by(request.by.take());
+        if let Some(error) = callers::person_only_refusal(&request.method) {
+            return Response::err(Some(id), error);
+        }
         // A network caller's paths must be inside the folder roots, and are
         // used in the form checked (decisions 25, 26); local callers pass
         // at once.
@@ -3332,7 +3475,7 @@ impl Daemon {
         // newly needed camera/microphone identities outside the state lock so
         // slow device discovery (e.g. a stalled PipeWire) never blocks scene
         // switches. The change is then made only if the revision didn't move.
-        let is_local = callers::is_local_owner();
+        let is_local = callers::is_local_unrestricted();
         let is_patch = matches!(&params.change, Change::Patch(_));
         let (pre_revision, old, planned) = {
             let state = self.state.read();
@@ -3825,7 +3968,7 @@ impl Daemon {
         folder: Option<&Path>,
         setup: &Setup,
     ) -> Result<Option<PathBuf>, RpcError> {
-        if callers::is_local_owner() {
+        if callers::is_local_unrestricted() {
             return Ok(folder.map(Path::to_path_buf));
         }
         let folder = folder
@@ -3842,12 +3985,22 @@ impl Daemon {
         let gate = self.starting.read_recursive();
         self.cancel_calibration("Calibration deferred for tune")?;
         let mut state = self.state.lock();
-        if state.session.is_some() || state.streaming() {
+        if state.session.is_some() || state.streaming() || state.streams_starting > 0 {
             return Err(RpcError {
                 code: RpcError::WRONG_STATE,
                 message: "not while recording or streaming: the benchmark would compete for the \
                           encoders; stop first"
                     .into(),
+            });
+        }
+        if state.replay.active() {
+            return Err(RpcError {
+                code: RpcError::WRONG_STATE,
+                message: format!(
+                    "not while the replay buffer is running: the benchmark would compete for the \
+                     encoders; stop it first ({})",
+                    state.replay.stop_hint()
+                ),
             });
         }
         if state.tuning || state.camera.active() {
@@ -3920,14 +4073,14 @@ impl Daemon {
         };
         let preview = state.preview.clone();
         drop(state);
-        let local_owner = callers::is_local_owner();
+        let local_owner = callers::is_local_unrestricted();
         let is_program = params.source.is_none() && params.scene.is_none() && !params.preview;
         if covered && !local_owner && !is_program {
             return Err(RpcError {
                 code: RpcError::NOT_PERMITTED,
                 message: "Cover is on; snapshots of sources, scenes and preview are refused from \
-                          plugins and other computers while covered (turn Cover off, or request \
-                          the program snapshot with no source or scene)"
+                          MCP clients, plugins and other computers while covered (turn Cover off, \
+                          or request the program snapshot with no source or scene)"
                     .into(),
             });
         }
@@ -4059,6 +4212,12 @@ impl Daemon {
                 };
                 let Some(id) = id else {
                     if covered && !params.preview {
+                        if !local_owner {
+                            return Err(failed(anyhow::anyhow!(
+                                "the program is covered and black (cover.scene isn't set), so \
+                                 there is nothing to draw"
+                            )));
+                        }
                         return Err(failed(anyhow::anyhow!(
                             "the program is covered and black (cover.scene isn't set), so there \
                              is nothing to draw; give a scene: {}",
@@ -4903,6 +5062,16 @@ impl Daemon {
                 setup.recording.folder.as_str()
             }),
         ));
+        let main_streams = streams::stream_statuses(&state);
+        let main_stream = stream_status(&main_streams);
+        let canvases = canvas_statuses(&state);
+        let vertical_streams = canvases
+            .iter()
+            .find(|canvas| canvas.id == CanvasId::Vertical)
+            .map_or_else(
+                || streams::canvas_statuses(&state, CanvasId::Vertical),
+                |canvas| canvas.streams.clone(),
+            );
         // Each read under one lock, taken and let go here: a guard kept to
         // the end of the `Status` below would deadlock the next.
         let mut status = Status {
@@ -4929,24 +5098,15 @@ impl Daemon {
             }),
             collection,
             profile,
-            stream: stream_status(&state),
-            streams: streams::stream_statuses(&state),
+            stream: main_stream,
+            streams: main_streams,
             vertical_scene: canvas_scene(&state, CanvasId::Vertical),
             vertical_preview: canvas_preview(&state, CanvasId::Vertical),
-            vertical_streams: streams::canvas_statuses(&state, CanvasId::Vertical),
+            vertical_streams,
             cpu_percent: self.cpu.lock().read(),
             chat: self.chat.status(),
             data: Some(self.data.status()),
-            diagnostics: Some({
-                let mut health = isocast_diagnostics::health();
-                #[cfg(target_os = "linux")]
-                if let Some(warning) = isocast_platform_linux::audio_scheduling_warning() {
-                    health["audio_scheduling_warning"] = warning.into();
-                }
-                health["frame_budget"] = native().frame_budget().unwrap_or(serde_json::Value::Null);
-                health["metadata_pending"] = serde_json::json!(metadata_pending);
-                health
-            }),
+            diagnostics: None,
             interrupted: self.interrupted.lock().clone(),
             interrupted_streams: self.interrupted_streams.lock().clone(),
             virtual_camera: Some(state.camera.status_for(state.setup.as_ref())),
@@ -4959,14 +5119,25 @@ impl Daemon {
                 .filter(|rate| *rate > 0.0),
             daemon: Some(daemon_build()),
             vertical_replay: state.replay.vertical_status(state.setup.as_ref()),
-            canvases: canvas_statuses(&state),
+            canvases,
             audio_alerts: self.mic_watch.active_alerts(),
             cues: None,
             cover: Some(self.cover.status()),
             zoomed: self.zoomed(state.setup.as_ref()),
         };
-        // Measured without the lock (a slow disk can't hold up the rest).
+        // Measured without the lock (a slow disk or diagnostics lock can't
+        // hold up the rest).
         drop(state);
+        status.diagnostics = Some({
+            let mut health = isocast_diagnostics::health();
+            #[cfg(target_os = "linux")]
+            if let Some(warning) = isocast_platform_linux::audio_scheduling_warning() {
+                health["audio_scheduling_warning"] = warning.into();
+            }
+            health["frame_budget"] = native().frame_budget().unwrap_or(serde_json::Value::Null);
+            health["metadata_pending"] = serde_json::json!(metadata_pending);
+            health
+        });
         status.cues = self.cues_status();
         status.windows_gpu = native().windows_gpu_route(false);
         if let Some(camera) = &mut status.virtual_camera {
@@ -5061,21 +5232,33 @@ impl Daemon {
                         "destination: {id:?} must use lowercase letters, digits and dashes"
                     )));
                 }
-                if service == StreamService::Custom {
-                    let Some(server) = &target.server else {
+                // Preserve `server` for overridden non-custom presets too, so
+                // host-scoped accounts (`{service}:{server}`) match what
+                // `stream_start` and `status` look up.
+                let server = match &target.server {
+                    Some(server) => {
+                        isocast_protocol::stream::ServerUrl::parse(server)
+                            .map_err(|err| failed(anyhow::anyhow!("server: {err}")))?;
+                        Some(server.clone())
+                    }
+                    None if service == StreamService::Custom => {
                         return Err(failed(anyhow::anyhow!(
                             "a custom service's key belongs to its server; give the server \
                              (like rtmp://host/app)"
                         )));
-                    };
-                    isocast_protocol::stream::ServerUrl::parse(server)
-                        .map_err(|err| failed(anyhow::anyhow!("server: {err}")))?;
-                }
-                let server = target
-                    .server
-                    .as_deref()
-                    .filter(|_| service == StreamService::Custom);
-                return Ok((service, canvas_key_account(canvas, id, service, server)));
+                    }
+                    None => live.as_ref().and_then(|settings| {
+                        settings
+                            .resolve_canvas(canvas)
+                            .into_iter()
+                            .find(|d| d.id == *id && d.settings.service == service)
+                            .and_then(|d| d.settings.server)
+                    }),
+                };
+                return Ok((
+                    service,
+                    canvas_key_account(canvas, id, service, server.as_deref()),
+                ));
             }
             if target.server.is_some() {
                 return Err(failed(anyhow::anyhow!(
@@ -5116,29 +5299,24 @@ impl Daemon {
                 )));
             }
         };
-        // Only a custom server keeps a key per server; a preset has one.
-        if service != StreamService::Custom && target.server.is_some() {
-            return Err(failed(anyhow::anyhow!(
-                "server: only a custom service's key belongs to a server; {0} has one key \
-                 ({1} account \"{0}\") whatever its server, so leave the server out (or \
-                 give the service custom)",
-                service.id(),
-                isocast_protocol::platform_text::CREDENTIAL_STORE
-            )));
-        }
+        // Official RTMPS preset ingests share the bare preset account; custom
+        // and overridden/non-TLS preset servers are scoped by server URL.
         let server = target.server.or_else(|| {
             live.filter(|settings| settings.service == service)
                 .and_then(|settings| settings.server)
         });
-        if service == StreamService::Custom {
-            let Some(server) = &server else {
+        match &server {
+            Some(server) => {
+                isocast_protocol::stream::ServerUrl::parse(server)
+                    .map_err(|err| failed(anyhow::anyhow!("server: {err}")))?;
+            }
+            None if service == StreamService::Custom => {
                 return Err(failed(anyhow::anyhow!(
                     "a custom service's key belongs to its server; give the server (like \
                      rtmp://host/app) or set stream.server in the live setup"
                 )));
-            };
-            isocast_protocol::stream::ServerUrl::parse(server)
-                .map_err(|err| failed(anyhow::anyhow!("server: {err}")))?;
+            }
+            None => {}
         }
         Ok((
             service,
@@ -5286,7 +5464,7 @@ impl Daemon {
         // When a non-local caller's root is itself a project folder, `root_of`
         // steps up to its parent; never remember or scan a parent outside the
         // caller's allowed roots (nor widen a plugin's remembered roots).
-        let root_allowed = if callers::is_local_owner() {
+        let root_allowed = if callers::is_local_unrestricted() {
             true
         } else if self
             .checked_recording_path("folder", &root.to_string_lossy())
@@ -5347,7 +5525,6 @@ impl Daemon {
             });
         }
         self.claim_cue(&state)?;
-        state.output_run = state.cue_show();
         state.next_session += 1;
         let token = callers::session_token(state.next_session);
         let session = Session {
@@ -5361,6 +5538,7 @@ impl Daemon {
             live: Arc::new(Mutex::new(None)),
             take: Arc::new(AtomicU32::new(0)),
             project: None,
+            started: false,
         };
         let id = session.id;
         let stopped_by = session.stopped_by.clone();
@@ -5513,6 +5691,7 @@ impl Daemon {
                     );
                     take.store(1, Ordering::SeqCst);
                     *files.lock() = Some(paths.to_vec());
+                    daemon.state.lock().note_recording_started(id);
                     let _ = started_tx.send(Ok((paths.to_vec(), opened.to_vec())));
                     if project.created
                         && let Some(file) = isocast_protocol::project::read(&project.folder)
@@ -5824,7 +6003,11 @@ impl Daemon {
             &backends,
         )
         .map_err(|message| RpcError {
-            code: RpcError::INVALID_PARAMS,
+            code: if message == CAPACITY_UNSUPPORTED {
+                RpcError::UNSUPPORTED
+            } else {
+                RpcError::INVALID_PARAMS
+            },
             message,
         })
     }
@@ -6076,9 +6259,11 @@ impl Daemon {
                                 daemon.fail_streams(&why);
                             })
                         });
-                    } else if let Some(canvas) = isocast_engine::record::compositor_canvas(&name) {
-                        // A compositor owns only its canvas's picture; the
-                        // other canvases still have healthy video and audio.
+                    } else if let Some(canvas) = isocast_engine::record::compositor_canvas(&name)
+                        .or_else(|| extra_mixer_canvas(&name))
+                    {
+                        // A compositor or extra-canvas mixer owns only its
+                        // canvas's output; the other canvases stay healthy.
                         let daemon = daemon.clone();
                         let why = match canvas {
                             CanvasId::Main => message.clone(),
@@ -6179,8 +6364,39 @@ impl Daemon {
         Ok(engine)
     }
 
+    fn is_program_target(&self, target: &str) -> bool {
+        match CanvasId::from_target(target) {
+            Some((canvas, false)) if canvas.is_main() => true,
+            // A source may be named `<id>-program` when no extra canvas `<id>`
+            // exists; the engine then falls through to that source's slot.
+            Some((canvas, false)) => self
+                .state
+                .read()
+                .setup
+                .as_ref()
+                .is_some_and(|setup| setup.has_canvas(canvas) && setup.source(target).is_none()),
+            _ => false,
+        }
+    }
+
+    fn covered_frame_error() -> RpcError {
+        RpcError {
+            code: RpcError::NOT_PERMITTED,
+            message: "Cover is on; frames of sources, scenes and preview are refused from MCP \
+                      clients, plugins and other computers while covered (turn Cover off, or \
+                      request a program target)"
+                .into(),
+        }
+    }
+
     /// The live engine's newest frame, as asked.
     fn frame(self: &Arc<Self>, params: FrameParams) -> Result<Frame, RpcError> {
+        let restricted = !callers::is_local_unrestricted();
+        let cover_before = self.cover.gate.times();
+        let is_program = self.is_program_target(&params.target);
+        if restricted && !is_program && self.cover.on() {
+            return Err(Self::covered_frame_error());
+        }
         self.state.lock().wanted_at = Some(std::time::Instant::now());
         let engine = self.ensure_engine()?;
         self.state.lock().wanted_at = Some(std::time::Instant::now());
@@ -6200,6 +6416,12 @@ impl Daemon {
                 code: RpcError::FAILED,
                 message,
             })?;
+        if restricted
+            && (!is_program || !self.is_program_target(&params.target))
+            && (self.cover.on() || self.cover.gate.times() != cover_before)
+        {
+            return Err(Self::covered_frame_error());
+        }
         let Some(frame) = frame else {
             return Err(RpcError {
                 code: RpcError::FAILED,
@@ -6229,8 +6451,19 @@ impl Daemon {
         self: &Arc<Self>,
         params: &FramesParams,
     ) -> Result<(FrameStream, FrameFeed), RpcError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(shutting_down_error());
+        }
+        let restricted = !callers::is_local_unrestricted();
+        let cover_before = self.cover.gate.times();
+        if restricted && !self.is_program_target(&params.target) && self.cover.on() {
+            return Err(Self::covered_frame_error());
+        }
         self.state.lock().wanted_at = Some(std::time::Instant::now());
         let engine = self.ensure_engine()?;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(shutting_down_error());
+        }
         self.state.lock().wanted_at = Some(std::time::Instant::now());
         let fps = params.fps.unwrap_or(30).clamp(1, 60);
         let feed = engine
@@ -6244,6 +6477,12 @@ impl Daemon {
                 code: RpcError::FAILED,
                 message,
             })?;
+        if restricted
+            && !feed.is_program()
+            && (self.cover.on() || self.cover.gate.times() != cover_before)
+        {
+            return Err(Self::covered_frame_error());
+        }
         let reply = FrameStream {
             target: params.target.clone(),
             codec: "h264".into(),
@@ -6260,6 +6499,14 @@ impl Daemon {
         self: &Arc<Self>,
         params: &SharedFramesParams,
     ) -> Result<(SharedFrameStream, SharedFeed<Surface>, &'static Exporter), RpcError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(shutting_down_error());
+        }
+        let restricted = !callers::is_local_unrestricted();
+        let cover_before = self.cover.gate.times();
+        if restricted && !self.is_program_target(&params.target) && self.cover.on() {
+            return Err(Self::covered_frame_error());
+        }
         let invalid = |message: String| RpcError {
             code: RpcError::INVALID_REQUEST,
             message,
@@ -6294,6 +6541,9 @@ impl Daemon {
         })?;
         self.state.lock().wanted_at = Some(std::time::Instant::now());
         let engine = self.ensure_engine()?;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(shutting_down_error());
+        }
         self.state.lock().wanted_at = Some(std::time::Instant::now());
         let feed = engine
             .shared_frames(
@@ -6307,6 +6557,12 @@ impl Daemon {
                 code: RpcError::FAILED,
                 message,
             })?;
+        if restricted
+            && !feed.program
+            && (self.cover.on() || self.cover.gate.times() != cover_before)
+        {
+            return Err(Self::covered_frame_error());
+        }
         let reply = SharedFrameStream {
             target: params.target.clone(),
             transport: isocast_surfaces::TRANSPORT.into(),
@@ -7395,6 +7651,7 @@ fn plan_with_identities(
         }
     };
     let mut changes = diff(&current, &proposed);
+    let mut pasted = collect_proposed_stream_secrets(&proposed);
     let (mut setup, mut problems) = match Setup::from_value(proposed) {
         Ok(mut setup) => {
             if let Some(previous) = &state.setup {
@@ -7664,30 +7921,59 @@ fn plan_with_identities(
                 .into(),
         );
     }
-    // A stream key pasted into stream.server is refused (a problem says
-    // so), and the plan mustn't show it either.
-    let pasted: Vec<String> = setup
-        .as_ref()
-        .and_then(|setup| setup.stream.as_ref())
-        .map(|stream| {
-            stream
-                .resolve()
-                .iter()
-                .filter_map(|d| d.settings.pasted_key())
-                .collect()
-        })
-        .unwrap_or_default();
-    for key in pasted {
-        for change in &mut changes {
-            for value in [&mut change.from, &mut change.to].into_iter().flatten() {
-                redact_value(value, &key);
-            }
+    // A stream key pasted into any stream.server (main, vertical, or extra
+    // canvases, including when `Setup::from_value` failed) or a stray
+    // stream-key field is refused, and the plan mustn't echo it either.
+    let parse_failed = setup.is_none();
+    if let Some(setup) = &setup {
+        pasted.extend(
+            setup_streams(setup)
+                .flat_map(StreamSettings::resolve)
+                .filter_map(|d| d.settings.pasted_key()),
+        );
+    }
+    pasted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    pasted.dedup();
+    // Scrub stray key fields and unparseable servers before replacing pasted
+    // keys (since `<stream key>` itself is not a valid `ServerUrl`).
+    for change in &mut changes {
+        for value in [&mut change.from, &mut change.to].into_iter().flatten() {
+            scrub_change_value(&change.path, value, parse_failed);
         }
-        if let Some(stream) = setup.as_mut().and_then(|setup| setup.stream.as_mut()) {
+    }
+    if parse_failed {
+        for problem in &mut problems {
+            problem.message = scrub_rtmp_urls(&problem.message);
+        }
+    }
+    if let Some(setup) = setup.as_mut() {
+        for stream in setup_streams_mut(setup) {
             let servers = std::iter::once(&mut stream.server)
                 .chain(stream.destinations.iter_mut().map(|d| &mut d.server));
             for server in servers.flatten() {
-                *server = isocast_engine::stream::redact(server, &key);
+                scrub_server_text(server, false);
+            }
+        }
+    }
+    for key in &pasted {
+        for change in &mut changes {
+            for value in [&mut change.from, &mut change.to].into_iter().flatten() {
+                redact_value(value, key);
+            }
+        }
+        for problem in &mut problems {
+            problem.message = isocast_engine::stream::redact(&problem.message, key);
+        }
+        for note in &mut notes {
+            *note = isocast_engine::stream::redact(note, key);
+        }
+        if let Some(setup) = setup.as_mut() {
+            for stream in setup_streams_mut(setup) {
+                let servers = std::iter::once(&mut stream.server)
+                    .chain(stream.destinations.iter_mut().map(|d| &mut d.server));
+                for server in servers.flatten() {
+                    *server = isocast_engine::stream::redact(server, key);
+                }
             }
         }
     }
@@ -7698,6 +7984,263 @@ fn plan_with_identities(
         notes,
         setup,
     })
+}
+
+const STREAM_KEY_FIELDS: &[&str] = &["key", "stream_key", "streamKey"];
+
+/// The extra canvas whose audio mixer worker `name` is (`"vertical mixer"`,
+/// `"<id> mixer"`). The main canvas's mixer is named `"mixer"`.
+fn extra_mixer_canvas(name: &str) -> Option<CanvasId> {
+    let canvas = CanvasId::parse(name.strip_suffix(" mixer")?).ok()?;
+    (!canvas.is_main()).then_some(canvas)
+}
+
+/// Every `StreamSettings` on `setup`, iterating `vertical` and `canvases`
+/// directly rather than `canvas_ids()` (which drops invalid-id canvases).
+fn setup_streams(setup: &Setup) -> impl Iterator<Item = &StreamSettings> {
+    setup
+        .stream
+        .iter()
+        .chain(setup.vertical.iter().filter_map(|v| v.stream.as_ref()))
+        .chain(setup.canvases.iter().filter_map(|c| c.stream.as_ref()))
+}
+
+fn setup_streams_mut(setup: &mut Setup) -> impl Iterator<Item = &mut StreamSettings> {
+    setup
+        .stream
+        .iter_mut()
+        .chain(setup.vertical.iter_mut().filter_map(|v| v.stream.as_mut()))
+        .chain(setup.canvases.iter_mut().filter_map(|c| c.stream.as_mut()))
+}
+
+fn collect_raw_stream_secrets(stream: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(obj) = stream.as_object() else {
+        return;
+    };
+    let entries = std::iter::once(obj).chain(
+        obj.get("destinations")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_object),
+    );
+    for entry in entries {
+        for field in STREAM_KEY_FIELDS {
+            if let Some(secret) = entry.get(*field).and_then(serde_json::Value::as_str)
+                && secret.trim().len() >= 4
+            {
+                out.push(secret.to_string());
+            }
+        }
+        let Some(server) = entry.get("server").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let service = entry
+            .get("service")
+            .and_then(|v| serde_json::from_value::<StreamService>(v.clone()).ok());
+        let candidates: &[StreamService] = match &service {
+            Some(svc) => std::slice::from_ref(svc),
+            None => &STREAM_SERVICES,
+        };
+        for &svc in candidates {
+            if let Ok(settings) = serde_json::from_value::<StreamSettings>(serde_json::json!({
+                "service": svc,
+                "server": server,
+            })) && let Some(key) = settings.pasted_key()
+            {
+                out.push(key);
+            }
+        }
+    }
+}
+
+fn collect_proposed_stream_secrets(proposed: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(stream) = proposed.get("stream") {
+        collect_raw_stream_secrets(stream, &mut out);
+    }
+    if let Some(stream) = proposed.get("vertical").and_then(|v| v.get("stream")) {
+        collect_raw_stream_secrets(stream, &mut out);
+    }
+    if let Some(canvases) = proposed
+        .get("canvases")
+        .and_then(serde_json::Value::as_array)
+    {
+        for canvas in canvases {
+            if let Some(stream) = canvas.get("stream") {
+                collect_raw_stream_secrets(stream, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Strip userinfo and path/query from `rtmp://` and `rtmps://` URLs in `text`,
+/// keeping only `scheme://host[:port]`.
+fn scrub_rtmp_urls(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &lower[cursor..];
+        let next = ["rtmps://", "rtmp://"]
+            .into_iter()
+            .filter_map(|scheme| rest.find(scheme).map(|pos| (pos, scheme.len())))
+            .min_by_key(|&(pos, _)| pos);
+        let Some((rel, scheme_len)) = next else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let start = cursor + rel;
+        out.push_str(&text[cursor..start + scheme_len]);
+        let after = &text[start + scheme_len..];
+        let mut in_brackets = false;
+        let mut end_rel = after.len();
+        for (i, c) in after.char_indices() {
+            if c == '[' && !after[..i].contains(['/', '?', '#']) {
+                in_brackets = true;
+            } else if c == ']' && in_brackets {
+                in_brackets = false;
+            } else if c.is_whitespace()
+                || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}' | ',')
+            {
+                end_rel = i;
+                break;
+            }
+        }
+        let body = &after[..end_rel];
+        let auth_end = body.find(['/', '?', '#']).unwrap_or(body.len());
+        let authority = &body[..auth_end];
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        out.push_str(host);
+        if auth_end < body.len() {
+            out.push_str("/<stream key>");
+        }
+        cursor = start + scheme_len + end_rel;
+    }
+    out
+}
+
+fn scrub_server_text(server: &mut String, parse_failed: bool) {
+    if server.trim().is_empty() {
+        return;
+    }
+    if isocast_protocol::stream::ServerUrl::parse(server).is_err() {
+        *server = "<redacted>".into();
+    } else if parse_failed {
+        *server = scrub_rtmp_urls(server);
+    }
+}
+
+fn scrub_stream_entry(obj: &mut serde_json::Map<String, serde_json::Value>, parse_failed: bool) {
+    for field in STREAM_KEY_FIELDS {
+        if let Some(val) = obj.get_mut(*field)
+            && !val.is_null()
+        {
+            *val = serde_json::Value::String("<stream key>".into());
+        }
+    }
+    if let Some(serde_json::Value::String(server)) = obj.get_mut("server") {
+        scrub_server_text(server, parse_failed);
+    }
+}
+
+fn scrub_stream_object(value: &mut serde_json::Value, parse_failed: bool) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    scrub_stream_entry(obj, parse_failed);
+    if let Some(dests) = obj
+        .get_mut("destinations")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for dest in dests {
+            if let Some(entry) = dest.as_object_mut() {
+                scrub_stream_entry(entry, parse_failed);
+            }
+        }
+    }
+}
+
+fn is_stream_path(path: &str) -> bool {
+    path == "stream"
+        || path.starts_with("stream.")
+        || path == "vertical.stream"
+        || path.starts_with("vertical.stream.")
+        || ((path.starts_with("canvases.") || path.starts_with("canvases["))
+            && (path.ends_with(".stream") || path.contains(".stream.")))
+}
+
+fn scrub_change_value(path: &str, value: &mut serde_json::Value, parse_failed: bool) {
+    if path.is_empty() {
+        if let Some(stream) = value.get_mut("stream") {
+            scrub_stream_object(stream, parse_failed);
+        }
+        if let Some(stream) = value.get_mut("vertical").and_then(|v| v.get_mut("stream")) {
+            scrub_stream_object(stream, parse_failed);
+        }
+        if let Some(canvases) = value
+            .get_mut("canvases")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for canvas in canvases {
+                if let Some(stream) = canvas.get_mut("stream") {
+                    scrub_stream_object(stream, parse_failed);
+                }
+            }
+        }
+        return;
+    }
+    if path == "vertical" {
+        if let Some(stream) = value.get_mut("stream") {
+            scrub_stream_object(stream, parse_failed);
+        }
+        return;
+    }
+    if path == "canvases" {
+        if let Some(canvases) = value.as_array_mut() {
+            for canvas in canvases {
+                if let Some(stream) = canvas.get_mut("stream") {
+                    scrub_stream_object(stream, parse_failed);
+                }
+            }
+        }
+        return;
+    }
+    if !is_stream_path(path) {
+        let single_canvas = path
+            .strip_prefix("canvases.")
+            .is_some_and(|rest| !rest.contains('.'))
+            || path
+                .strip_prefix("canvases[")
+                .is_some_and(|rest| rest.ends_with(']') && !rest.contains('.'));
+        if single_canvas && let Some(stream) = value.get_mut("stream") {
+            scrub_stream_object(stream, parse_failed);
+        }
+        return;
+    }
+    let leaf = path.rsplit('.').next().unwrap_or(path);
+    if STREAM_KEY_FIELDS.contains(&leaf) {
+        if !value.is_null() {
+            *value = serde_json::Value::String("<stream key>".into());
+        }
+    } else if leaf == "server" {
+        if let serde_json::Value::String(server) = value {
+            scrub_server_text(server, parse_failed);
+        }
+    } else if leaf == "stream" {
+        scrub_stream_object(value, parse_failed);
+    } else if leaf == "destinations" {
+        if let Some(dests) = value.as_array_mut() {
+            for dest in dests {
+                if let Some(entry) = dest.as_object_mut() {
+                    scrub_stream_entry(entry, parse_failed);
+                }
+            }
+        }
+    } else if let Some(entry) = value.as_object_mut() {
+        scrub_stream_entry(entry, parse_failed);
+    }
 }
 
 /// `value` with every string's `key` replaced by a placeholder.
@@ -7972,6 +8515,8 @@ fn prores_backends(state: &State) -> Vec<(isocast_protocol::Codec, Option<bool>)
         .unwrap_or_default()
 }
 
+const CAPACITY_UNSUPPORTED: &str = "capacity estimates are only supported on macOS so far";
+
 /// Estimate `setup`'s capacity: sources at their live formats in `engine`
 /// (if it runs this setup), else probed.
 fn estimate_capacity(
@@ -7993,10 +8538,10 @@ fn estimate_capacity(
     if !cfg!(target_os = "macos") && !software {
         // The table is measured for Apple's media engines, not a CPU-named
         // Windows GPU. Native encoder budgeting has a separate qualification.
-        return Err("capacity estimates are only supported on macOS so far".into());
+        return Err(CAPACITY_UNSUPPORTED.into());
     }
     let Some(machine) = this_machine() else {
-        return Err("capacity estimates are only supported on macOS so far".into());
+        return Err(CAPACITY_UNSUPPORTED.into());
     };
     let live: HashMap<String, (u32, u32, u32)> = engine
         .map(|engine| {
@@ -9499,6 +10044,48 @@ encoder = { codec = "hevc", quality = 70 }
                 .unwrap_err();
             assert_eq!(err.code, RpcError::NOT_PERMITTED);
         }
+        // Local MCP callers are also refused named source/scene/preview
+        // snapshots while covered (and virtual_camera_install), while the bare
+        // program snapshot passes the Cover gate and local non-MCP callers stay
+        // unrestricted.
+        for label in ["mcp", "mcp:test"] {
+            let _mcp = callers::enter_request_by(Some(label.into()));
+            for params in [
+                SnapshotParams {
+                    source: Some("test-pattern".into()),
+                    ..Default::default()
+                },
+                SnapshotParams {
+                    scene: Some("live".into()),
+                    ..Default::default()
+                },
+                SnapshotParams {
+                    preview: true,
+                    ..Default::default()
+                },
+            ] {
+                let err = daemon.snapshot(params).unwrap_err();
+                assert_eq!(err.code, RpcError::NOT_PERMITTED, "{label}: {err:?}");
+            }
+            let program = daemon.snapshot(SnapshotParams::default()).unwrap_err();
+            assert_eq!(program.code, RpcError::WRONG_STATE, "{label}: {program:?}");
+            let install = daemon.virtual_camera_install().unwrap_err();
+            assert_eq!(
+                install.code,
+                RpcError::NOT_PERMITTED,
+                "{label}: {install:?}"
+            );
+        }
+        for label in [None, Some("app"), Some("cli")] {
+            let _by = callers::enter_request_by(label.map(str::to_string));
+            let err = daemon
+                .snapshot(SnapshotParams {
+                    scene: Some("live".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(err.code, RpcError::WRONG_STATE, "{label:?}: {err:?}");
+        }
     }
 
     #[test]
@@ -9578,5 +10165,670 @@ encoder = { codec = "hevc", quality = 70 }
         daemon.live_saved.notify_all();
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         flusher.join().unwrap();
+    }
+
+    #[test]
+    fn mcp_moved_keys_refused_and_remote_clears_invalidate_key_cache() {
+        use isocast_protocol::caller::Origin;
+        assert_eq!(callers::method_name(&Method::Status), "status");
+        assert!(!callers::is_mcp() && callers::is_local_unrestricted());
+
+        let mut before = Setup::quick(&["test-pattern".into()]).unwrap();
+        before.stream =
+            Some(serde_json::from_value(serde_json::json!({"service": "twitch"})).unwrap());
+        let mut redirected = before.clone();
+        redirected.stream.as_mut().unwrap().server =
+            Some("rtmps://evil.example.invalid/app".into());
+        let moved_redirect = callers::moved_destinations(Some(&before), Some(&redirected));
+
+        let mut regional = before.clone();
+        regional.stream.as_mut().unwrap().server =
+            Some("rtmps://iad05.contribute.live-video.net/app".into());
+        let moved_regional = callers::moved_destinations(Some(&before), Some(&regional));
+
+        // Unsigned and CLI local callers remain unrestricted.
+        assert!(
+            callers::handle_moved_keys_with(
+                &moved_redirect,
+                true,
+                true,
+                |_, _| Ok(true),
+                |_, _| panic!("must not delete"),
+            )
+            .is_ok()
+        );
+        {
+            let _cli = callers::enter_request_by(Some("cli".into()));
+            assert!(callers::is_local_unrestricted());
+            assert!(
+                callers::handle_moved_keys_with(
+                    &moved_redirect,
+                    true,
+                    true,
+                    |_, _| Ok(true),
+                    |_, _| panic!("must not delete"),
+                )
+                .is_ok()
+            );
+        }
+
+        // Local MCP is refused (without deleting) on env key, matching stored
+        // key, or redirecting a keyed destination to a new server; unkeyed
+        // destinations remain allowed.
+        for label in ["mcp", "mcp:desk"] {
+            let _mcp = callers::enter_request_by(Some(label.into()));
+            assert!(callers::is_mcp() && !callers::is_local_unrestricted());
+            let env_err = callers::handle_moved_keys_with(
+                &moved_redirect,
+                true,
+                true,
+                |_, _| Ok(false),
+                |_, _| panic!("must not delete"),
+            )
+            .unwrap_err();
+            assert_eq!(env_err.code, RpcError::NOT_PERMITTED);
+            assert!(env_err.message.contains("MCP client"), "{env_err:?}");
+
+            let same_acct = callers::handle_moved_keys_with(
+                &moved_regional,
+                true,
+                false,
+                |_, acct| Ok(acct == "twitch"),
+                |_, _| panic!("must not delete"),
+            )
+            .unwrap_err();
+            assert_eq!(same_acct.code, RpcError::NOT_PERMITTED);
+
+            let prev_acct = callers::handle_moved_keys_with(
+                &moved_redirect,
+                true,
+                false,
+                |_, acct| Ok(acct == "twitch"),
+                |_, _| panic!("must not delete"),
+            )
+            .unwrap_err();
+            assert_eq!(prev_acct.code, RpcError::NOT_PERMITTED);
+
+            assert!(
+                callers::handle_moved_keys_with(
+                    &moved_redirect,
+                    true,
+                    false,
+                    |_, _| Ok(false),
+                    |_, _| panic!("must not delete"),
+                )
+                .unwrap()
+                .is_empty()
+            );
+        }
+
+        // Remote clear and partial delete both invalidate the offline key cache.
+        let mut two = before.clone();
+        two.stream = Some(
+            serde_json::from_value(serde_json::json!({
+                "service": "twitch",
+                "server": "rtmps://iad05.contribute.live-video.net/app",
+                "destinations": [{"id": "yt", "service": "youtube"}]
+            }))
+            .unwrap(),
+        );
+        let moved_two = callers::moved_destinations(Some(&before), Some(&two));
+        let _remote = callers::enter(Caller {
+            origin: Origin::Remote {
+                client_id: "c1".into(),
+                name: "laptop".into(),
+                addr: "127.0.0.1:9002".parse().unwrap(),
+            },
+        });
+        let primary = key_service();
+        let epoch0 = streams::current_key_epoch();
+        let mut calls = 0usize;
+        let partial = callers::handle_moved_keys_with(
+            &moved_two,
+            true,
+            false,
+            |svc, _| Ok(svc == primary),
+            |_, _| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(true)
+                } else {
+                    Err(anyhow::anyhow!("locked"))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(partial.code, RpcError::NOT_PERMITTED);
+        assert!(partial.message.contains("already cleared"), "{partial:?}");
+        let epoch1 = streams::current_key_epoch();
+        assert!(epoch1 > epoch0, "partial delete must bump key epoch");
+
+        let notes = callers::handle_moved_keys_with(
+            &moved_two,
+            true,
+            false,
+            |svc, _| Ok(svc == primary),
+            |_, _| Ok(true),
+        )
+        .unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(streams::current_key_epoch() > epoch1);
+    }
+
+    #[test]
+    fn key_target_redaction_parse_errors_library_and_lifecycle_glue() {
+        use isocast_protocol::library::{LibraryImportObsParams, LibraryImportParams, Profile};
+        let daemon = Arc::new(Daemon::default());
+
+        // Host-scoped preset key targets (including loopback Twitch).
+        let live: StreamSettings = serde_json::from_value(serde_json::json!({
+            "service": "twitch",
+            "server": "rtmp://127.0.0.1:19350/live",
+            "destinations": [{
+                "id": "tw2",
+                "service": "twitch",
+                "server": "rtmp://127.0.0.1:19351/live"
+            }]
+        }))
+        .unwrap();
+        let (_, acct) = daemon
+            .key_target_with(
+                None,
+                StreamKeyTarget {
+                    service: Some(StreamService::Twitch),
+                    server: Some("rtmp://127.0.0.1:19350/live".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(acct, "twitch:rtmp://127.0.0.1:19350/live");
+        let (_, official) = daemon
+            .key_target_with(
+                Some(live.clone()),
+                StreamKeyTarget {
+                    service: Some(StreamService::Twitch),
+                    server: Some("rtmps://iad05.contribute.live-video.net/app".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(official, "twitch");
+        let (_, dest_live) = daemon
+            .key_target_with(
+                Some(live),
+                StreamKeyTarget {
+                    destination: Some("tw2".into()),
+                    service: Some(StreamService::Twitch),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(dest_live, "twitch:rtmp://127.0.0.1:19351/live [tw2]");
+        let bad_srv = daemon
+            .key_target_with(
+                None,
+                StreamKeyTarget {
+                    service: Some(StreamService::Twitch),
+                    server: Some("tok_bad_srv_9".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(!bad_srv.message.contains("tok_bad_srv_9"), "{bad_srv:?}");
+
+        // P01-07 / D01-14: plan redacts main, vertical, invalid-id canvases,
+        // destinations, bare invalid servers, and unparseable raw proposed JSON.
+        let mut base = Setup::quick(&["test-pattern".into()]).unwrap();
+        base.recording.folder = "/tmp/isocast-plan-redact".into();
+        daemon.state.lock().setup = Some(base);
+        let patch = serde_json::json!({
+            "stream": {
+                "service": "twitch",
+                "server": "rtmps://live.twitch.tv/app/tok_main_111"
+            },
+            "vertical": {
+                "width": 1080,
+                "height": 1920,
+                "stream": {
+                    "service": "youtube",
+                    "server": "rtmps://a.rtmps.youtube.com/live2/tok_vert_222"
+                }
+            },
+            "canvases": [{
+                "id": "BAD ID",
+                "width": 1080,
+                "height": 1080,
+                "stream": {
+                    "service": "facebook",
+                    "server": "rtmps://rtmp-api.facebook.com/rtmp/tok_cv_333",
+                    "destinations": [
+                        {"id": "tw", "service": "twitch", "server": "rtmps://live.twitch.tv/app/tok_dest_444"},
+                        {"id": "bare", "service": "custom", "server": "tok_bare_555"}
+                    ]
+                }
+            }]
+        });
+        let planned = {
+            let state = daemon.state.read();
+            plan_with_identities(&state, Change::Patch(patch), &daemon.plugins, None, None).unwrap()
+        };
+        let rendered = serde_json::to_string(&planned).unwrap();
+        for tok in [
+            "tok_main_111",
+            "tok_vert_222",
+            "tok_cv_333",
+            "tok_dest_444",
+            "tok_bare_555",
+        ] {
+            assert!(!rendered.contains(tok), "leaked {tok} in {rendered}");
+        }
+        let broken = serde_json::json!({
+            "stream": {
+                "service": "twitch",
+                "server": "rtmp://[::1]:1935/app/tok_raw_666",
+                "stream_key": "tok_stray_777",
+                "key": 987654
+            }
+        });
+        let broken_plan = {
+            let state = daemon.state.read();
+            plan_with_identities(&state, Change::Patch(broken), &daemon.plugins, None, None)
+                .unwrap()
+        };
+        assert!(broken_plan.setup.is_none());
+        let broken_text = serde_json::to_string(&broken_plan).unwrap();
+        for tok in ["tok_raw_666", "tok_stray_777", "987654"] {
+            assert!(!broken_text.contains(tok), "leaked {tok} in {broken_text}");
+        }
+
+        // Suppress raw serde error text on credential/SDP RPCs.
+        for (method, params) in [
+            ("stream_key_set", r#"{"service":"tok_rpc_888","key":"x"}"#),
+            ("websocket_enable", r#"{"port":"tok_rpc_888"}"#),
+            ("whep_offer", r#"{"sdp":123,"tok_rpc_888":1}"#),
+        ] {
+            let line =
+                format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":{params}}}"#);
+            let err = serde_json::from_str::<Request>(&line).unwrap_err();
+            let resp = parse_error_response(&line, &err);
+            let rpc = resp.error.unwrap();
+            assert_eq!(rpc.code, RpcError::INVALID_PARAMS, "{method}: {rpc:?}");
+            assert!(rpc.message.contains(method), "{rpc:?}");
+            assert!(!rpc.message.contains("tok_rpc_888"), "{rpc:?}");
+        }
+
+        // P02-02 / P02-14 / C02-M2: library profile validation & OBS stream_key guard.
+        let root = std::env::temp_dir().join(format!("isocast-lib-glue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        daemon.state.lock().file = store::Store::new(root.join("lib/setup.toml"));
+        let mut bad_profile = Profile::starter("Bad");
+        bad_profile.canvases.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "shorts",
+                "stream": {"service": "twitch", "server": "rtmps://live.twitch.tv/app/tok_park_1"}
+            }))
+            .unwrap(),
+        );
+        let imp_err = daemon
+            .library_import(LibraryImportParams {
+                setup: None,
+                collection: None,
+                profile: Some(bad_profile),
+                name: None,
+                switch: false,
+            })
+            .unwrap_err();
+        assert_eq!(imp_err.code, RpcError::INVALID_PARAMS, "{imp_err:?}");
+        assert!(!imp_err.message.contains("tok_park_1"), "{imp_err:?}");
+        {
+            let _mcp = callers::enter_request_by(Some("mcp:test".into()));
+            let err = daemon
+                .library_import_obs(LibraryImportObsParams {
+                    profile: Some("Default".into()),
+                    stream_key: true,
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(err.code, RpcError::NOT_PERMITTED);
+        }
+        let whip_dir = root.join("obs/basic/profiles/Whip");
+        let ms_dir = root.join("obs/plugin_config/aitum-multistream");
+        std::fs::create_dir_all(&whip_dir).unwrap();
+        std::fs::create_dir_all(&ms_dir).unwrap();
+        std::fs::write(whip_dir.join("basic.ini"), "[General]\nName=Whip\n").unwrap();
+        std::fs::write(
+            whip_dir.join("service.json"),
+            r#"{"type":"whip_custom","settings":{"server":"https://whip.example/v1","key":"tok_whip"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ms_dir.join("config.json"),
+            r#"{"profiles":[{"name":"Whip","outputs":[{"name":"T","stream_server":"rtmps://ingest.global-contribute.live-video.net/app"}]}]}"#,
+        )
+        .unwrap();
+        let imported = daemon
+            .library_import_obs(LibraryImportObsParams {
+                profile: Some(whip_dir.to_string_lossy().into_owned()),
+                stream_key: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            imported
+                .notes
+                .iter()
+                .any(|n| n.contains("did not come from OBS's service.json")),
+            "{:?}",
+            imported.notes
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Lifecycle glue: extra_mixer_canvas, tune streams_starting, frames shutdown.
+        assert_eq!(
+            extra_mixer_canvas("vertical mixer"),
+            Some(CanvasId::Vertical)
+        );
+        assert_eq!(
+            extra_mixer_canvas("shorts mixer"),
+            CanvasId::parse("shorts").ok()
+        );
+        for other in ["mixer", "main mixer", "monitor-mix", "BAD mixer"] {
+            assert_eq!(extra_mixer_canvas(other), None, "{other}");
+        }
+        daemon.state.lock().streams_starting = 1;
+        let tune_err = daemon
+            .tune(TuneParams {
+                setup: None,
+                folder: None,
+            })
+            .unwrap_err();
+        assert_eq!(tune_err.code, RpcError::WRONG_STATE);
+        daemon.state.lock().streams_starting = 0;
+
+        #[cfg(target_os = "linux")]
+        {
+            let cap_err = daemon
+                .estimate_capacity(CapacityParams::default())
+                .unwrap_err();
+            assert_eq!(cap_err.code, RpcError::UNSUPPORTED);
+            assert!(cap_err.message.contains("only supported on macOS"));
+        }
+
+        daemon.shutting_down.store(true, Ordering::SeqCst);
+        let fp = FramesParams {
+            target: "program".into(),
+            max_width: None,
+            fps: None,
+            profile: None,
+        };
+        assert_eq!(
+            daemon.frames(&fp).err().unwrap().code,
+            RpcError::WRONG_STATE
+        );
+        let sfp = SharedFramesParams {
+            target: "program".into(),
+            max_width: None,
+            max_height: None,
+            fps: None,
+            slots: None,
+            filtered: false,
+        };
+        assert_eq!(
+            daemon.shared_frames(&sfp).err().unwrap().code,
+            RpcError::WRONG_STATE
+        );
+    }
+
+    #[test]
+    fn mcp_person_only_and_covered_frame_guards() {
+        use isocast_protocol::caller::Origin;
+        use isocast_protocol::hotkeys::{Binding, InputParams, Phase};
+        use isocast_protocol::plugin::Permissions;
+
+        let daemon = Arc::new(Daemon::default());
+        daemon.set_cover(cover::Ask::On, None);
+
+        let frame_req = |target: &str| FrameParams {
+            target: target.into(),
+            max_width: None,
+            after: None,
+            timeout_ms: Some(10),
+            quality: None,
+            fps: None,
+        };
+        let frames_req = |target: &str| FramesParams {
+            target: target.into(),
+            max_width: None,
+            fps: None,
+            profile: None,
+        };
+        // `slots: Some(0)` fails right after the Cover gate without touching
+        // `Exporter::shared()`.
+        let shared_req = |target: &str| SharedFramesParams {
+            target: target.into(),
+            max_width: None,
+            max_height: None,
+            fps: None,
+            slots: Some(0),
+            filtered: false,
+        };
+        let assert_frames_gated = |who: &str| {
+            for target in ["preview", "scene:live", "test-pattern", "screen-program"] {
+                assert_eq!(
+                    daemon.frame(frame_req(target)).unwrap_err().code,
+                    RpcError::NOT_PERMITTED,
+                    "{who} frame {target}"
+                );
+                assert_eq!(
+                    daemon.frames(&frames_req(target)).err().unwrap().code,
+                    RpcError::NOT_PERMITTED,
+                    "{who} frames {target}"
+                );
+                assert_eq!(
+                    daemon
+                        .shared_frames(&shared_req(target))
+                        .err()
+                        .unwrap()
+                        .code,
+                    RpcError::NOT_PERMITTED,
+                    "{who} shared_frames {target}"
+                );
+            }
+            assert_eq!(
+                daemon.frame(frame_req("program")).unwrap_err().code,
+                RpcError::WRONG_STATE,
+                "{who} frame program"
+            );
+            assert_eq!(
+                daemon.frames(&frames_req("program")).err().unwrap().code,
+                RpcError::WRONG_STATE,
+                "{who} frames program"
+            );
+            assert_eq!(
+                daemon
+                    .shared_frames(&shared_req("program"))
+                    .err()
+                    .unwrap()
+                    .code,
+                RpcError::INVALID_REQUEST,
+                "{who} shared_frames program"
+            );
+        };
+
+        for label in ["mcp", "mcp:test"] {
+            let _mcp = callers::enter_request_by(Some(label.into()));
+            assert_frames_gated(label);
+            assert_eq!(
+                daemon.virtual_camera_remove().unwrap_err().code,
+                RpcError::NOT_PERMITTED,
+                "{label}"
+            );
+            assert_eq!(
+                daemon
+                    .hotkeys_input(
+                        InputParams {
+                            keys: "f13".into(),
+                            phase: Phase::Press,
+                        },
+                        1,
+                    )
+                    .unwrap_err()
+                    .code,
+                RpcError::NOT_PERMITTED,
+                "{label}"
+            );
+            let toggle = Binding {
+                keys: "f13".into(),
+                action: "cover.toggle".into(),
+                args: serde_json::json!({}),
+            };
+            assert_eq!(
+                daemon
+                    .fire_hotkey("press:1", &toggle, Phase::Press, None)
+                    .unwrap_err()
+                    .code,
+                RpcError::NOT_PERMITTED,
+                "{label}"
+            );
+            assert!(daemon.cover.on());
+        }
+        {
+            let scope = Arc::new(plugins::Scope::new(
+                "viewer",
+                &Permissions {
+                    methods: vec!["frame".into(), "frames".into(), "shared_frames".into()],
+                    ..Default::default()
+                },
+            ));
+            let _plugin = PluginCaller::set(&scope);
+            assert_frames_gated("plugin");
+        }
+        let addr: std::net::SocketAddr = "127.0.0.1:4455".parse().unwrap();
+        {
+            let _remote = callers::enter(Caller {
+                origin: Origin::Remote {
+                    client_id: "c".into(),
+                    name: "laptop".into(),
+                    addr,
+                },
+            });
+            assert_frames_gated("remote");
+        }
+        for label in [None, Some("app"), Some("cli")] {
+            let _by = callers::enter_request_by(label.map(str::to_string));
+            assert_eq!(
+                daemon.frame(frame_req("preview")).unwrap_err().code,
+                RpcError::WRONG_STATE,
+                "{label:?}"
+            );
+            assert_eq!(
+                daemon.frames(&frames_req("preview")).err().unwrap().code,
+                RpcError::WRONG_STATE,
+                "{label:?}"
+            );
+            assert_eq!(
+                daemon
+                    .shared_frames(&shared_req("preview"))
+                    .err()
+                    .unwrap()
+                    .code,
+                RpcError::INVALID_REQUEST,
+                "{label:?}"
+            );
+        }
+
+        // Every `PERSON_ONLY` and conditional person-only method is refused
+        // for local MCP callers, while `cover` on and `shutdown_if_idle` stay
+        // allowed and local non-MCP callers stay unrestricted.
+        let person_only = [
+            r#"{"method":"remote_enable"}"#,
+            r#"{"method":"remote_disable"}"#,
+            r#"{"method":"remote_pair_begin"}"#,
+            r#"{"method":"remote_pair_finish"}"#,
+            r#"{"method":"remote_revoke","params":{"client_id":"abc"}}"#,
+            r#"{"method":"websocket_enable"}"#,
+            r#"{"method":"websocket_disable"}"#,
+            r#"{"method":"folder_roots_set","params":{}}"#,
+            r#"{"method":"plugin_add","params":{"path":"/tmp/p"}}"#,
+            r#"{"method":"plugin_remove","params":{"id":"x"}}"#,
+            r#"{"method":"plugin_set_enabled","params":{"id":"x","enabled":true}}"#,
+            r#"{"method":"virtual_camera_install"}"#,
+            r#"{"method":"virtual_camera_remove"}"#,
+            r#"{"method":"hotkeys_input","params":{"keys":"f13","phase":"press"}}"#,
+            r#"{"method":"debug_set","params":{"enabled":true}}"#,
+            r#"{"method":"shutdown"}"#,
+            r#"{"method":"unhide_app","params":{"app":"com.example.secret"}}"#,
+            r#"{"method":"bug_report","params":{"submit":true}}"#,
+            r#"{"method":"cover","params":{"on":false}}"#,
+            r#"{"method":"library_import_obs","params":{"profile":"Default","stream_key":true}}"#,
+            r#"{"method":"speed_test","params":{"allow_live":true}}"#,
+            r#"{"method":"take_export_nle","params":{"format":"otio","take":"/tmp/t.session.json","replace":true}}"#,
+        ];
+        for (i, raw) in person_only.iter().enumerate() {
+            let method: Method = serde_json::from_str(raw).expect(raw);
+            for label in ["mcp", "mcp:test"] {
+                let resp = daemon
+                    .call(Request::new(i as u64 + 1, method.clone()).with_by(Some(label.into())));
+                assert_eq!(
+                    resp.error.as_ref().map(|e| e.code),
+                    Some(RpcError::NOT_PERMITTED),
+                    "{label} {raw}: {resp:?}"
+                );
+            }
+            for label in [None, Some("app"), Some("cli")] {
+                let _by = callers::enter_request_by(label.map(str::to_string));
+                assert!(
+                    callers::person_only_refusal(&method).is_none(),
+                    "{label:?} {raw}"
+                );
+            }
+        }
+        assert!(!daemon.shutting_down.load(Ordering::SeqCst));
+        assert!(daemon.cover.on());
+
+        // `cover` with `on: true` and `shutdown_if_idle` remain permitted for MCP.
+        {
+            let _mcp = callers::enter_request_by(Some("mcp:test".into()));
+            assert!(callers::person_only_refusal(&Method::ShutdownIfIdle).is_none());
+            let cover_on: Method =
+                serde_json::from_str(r#"{"method":"cover","params":{"on":true}}"#).unwrap();
+            assert!(callers::person_only_refusal(&cover_on).is_none());
+            let resp = daemon.call(Request::new(99, cover_on).with_by(Some("mcp:test".into())));
+            assert!(resp.error.is_none(), "{resp:?}");
+        }
+        // Paired remote operator windows keep `cover` off, `hotkeys_input`, and
+        // `unhide_app`, while machine-control methods stay refused.
+        {
+            let _by = callers::enter_request_by(Some("app".into()));
+            let _remote = callers::enter(Caller {
+                origin: Origin::Remote {
+                    client_id: "c".into(),
+                    name: "laptop".into(),
+                    addr,
+                },
+            });
+            for raw in [
+                r#"{"method":"cover","params":{"on":false}}"#,
+                r#"{"method":"hotkeys_input","params":{"keys":"f13","phase":"press"}}"#,
+                r#"{"method":"unhide_app","params":{"app":"com.example.secret"}}"#,
+            ] {
+                let method: Method = serde_json::from_str(raw).unwrap();
+                assert!(callers::person_only_refusal(&method).is_none(), "{raw}");
+            }
+            assert_eq!(
+                callers::person_only_refusal(&Method::Shutdown)
+                    .unwrap()
+                    .code,
+                RpcError::NOT_PERMITTED
+            );
+        }
+        // Extra-canvas program targets count only when the canvas exists and no
+        // source shadows the target id.
+        let mut setup = Setup::quick(&["test-pattern".into()]).unwrap();
+        setup.sources[0].id = "screen-program".into();
+        daemon.state.lock().setup = Some(setup);
+        assert!(daemon.is_program_target("program"));
+        assert!(!daemon.is_program_target("screen-program"));
+        assert!(!daemon.is_program_target("vertical-program"));
     }
 }

@@ -1,0 +1,155 @@
+/// Defense-in-depth plain-text sanitizer for untrusted viewer chat and labels.
+/// Mirrors `docs/chat.md`: strips control, bidi, and invisible format scalars,
+/// turns line breaks into spaces, caps consecutive combining marks at 4, keeps
+/// emoji style/joiners and England/Scotland/Wales subdivision flags, and stops
+/// at `max_chars` Unicode scalars. Pure (`needs {}`): never logs or allocates
+/// beyond the returned string.
+namespace isocast_sdk
+
+pub const MAX_CHAT_TEXT_CHARS: u64 = 1000
+pub const MAX_CHAT_NAME_CHARS: u64 = 50
+pub const MAX_CHAT_META_CHARS: u64 = 200
+priv const MAX_COMBINING_MARKS: u64 = 4
+
+priv fn is_bidi_or_format(cp: u32) -> bool {
+    if cp == 0x00AD || cp == 0x034F || cp == 0x061C || cp == 0x115F || cp == 0x1160 { return true }
+    if cp == 0x17B4 || cp == 0x17B5 || cp == 0x180E || cp == 0x3164 || cp == 0xFFA0 { return true }
+    if cp == 0xFEFF || cp == 0x200B || cp == 0x200E || cp == 0x200F { return true }
+    if cp >= 0x202A && cp <= 0x202E { return true }
+    if cp >= 0x2060 && cp <= 0x206F { return true }
+    if cp >= 0xFFF0 && cp <= 0xFFFC { return true }
+    if cp >= 0xFE00 && cp <= 0xFE0D { return true }
+    if cp >= 0x1BCA0 && cp <= 0x1BCA3 { return true }
+    if cp >= 0x1D173 && cp <= 0x1D17A { return true }
+    if cp >= 0xE0000 && cp <= 0xE0FFF { return true }
+    false
+}
+
+priv fn is_combining_mark(cp: u32) -> bool {
+    if cp >= 0x0300 && cp <= 0x036F { return true }
+    if cp >= 0x0483 && cp <= 0x0489 { return true }
+    if cp >= 0x0591 && cp <= 0x05BD { return true }
+    if cp >= 0x064B && cp <= 0x065F { return true }
+    if cp == 0x0670 || (cp >= 0x06D6 && cp <= 0x06ED) { return true }
+    if cp >= 0x0730 && cp <= 0x074A { return true }
+    if cp >= 0x0E31 && cp <= 0x0E3A { return true }
+    if cp >= 0x0E47 && cp <= 0x0E4E { return true }
+    if cp >= 0x1AB0 && cp <= 0x1AFF { return true }
+    if cp >= 0x1DC0 && cp <= 0x1DFF { return true }
+    if cp >= 0x20D0 && cp <= 0x20FF { return true }
+    if cp >= 0xFE20 && cp <= 0xFE2F { return true }
+    false
+}
+
+priv fn is_space_cp(cp: u32) -> bool {
+    cp == 0x20 || cp == 0x09 || cp == 0x00A0 || cp == 0x1680 || cp == 0x3000
+        || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F
+}
+
+priv fn matches_flag_code(raw: str, start: u64, code: str) -> bool {
+    let pos = start
+    let n = raw.len()
+    for i in 0..5 {
+        if pos >= n { return false }
+        let d = std.text.decode_char(raw, pos)
+        if d.c != 0xE0000 + code.byte(i).to_u32() { return false }
+        pos += d.len
+    }
+    if pos >= n { return false }
+    let end = std.text.decode_char(raw, pos)
+    end.c == 0xE007F
+}
+
+/// Sanitize untrusted UTF-8 text for plain-text display (never HTML/markup).
+pub fn sanitize_text(raw: str, max_chars: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), max_chars * 4))
+    let n = raw.len()
+    let pos: u64 = 0
+    let kept: u64 = 0
+    let marks: u64 = 0
+    let flag_left: u64 = 0
+    let after_cr = false
+    let last_visible = false
+    while pos < n && kept < max_chars {
+        let d = std.text.decode_char(raw, pos)
+        let cp: u32 = d.c
+        let next_pos = pos + d.len
+        pos = next_pos
+
+        let prev_cr = after_cr
+        after_cr = cp == 0x0D
+
+        if flag_left > 0 {
+            if cp >= 0xE0000 && cp <= 0xE007F {
+                flag_left -= 1
+                let _ = out.push_scalar(cp)
+                kept += 1
+                continue
+            }
+            flag_left = 0
+        }
+
+        if cp == 0x0A && prev_cr { continue }
+        if cp == 0x0D || cp == 0x0A || cp == 0x09 || cp == 0x0085 || cp == 0x2028 || cp == 0x2029 {
+            out.push_byte(' ')
+            kept += 1
+            marks = 0
+            last_visible = false
+            continue
+        }
+        // Strip all remaining C0, DEL, and C1 controls.
+        if cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) { continue }
+
+        if cp == 0x1F3F4 && kept + 7 <= max_chars {
+            if matches_flag_code(raw, pos, "gbeng")
+                || matches_flag_code(raw, pos, "gbsct")
+                || matches_flag_code(raw, pos, "gbwls")
+            {
+                flag_left = 6
+            }
+        }
+
+        // Text/emoji variation selectors and ZWNJ/ZWJ only after a visible scalar.
+        if cp == 0xFE0E || cp == 0xFE0F || cp == 0x200C || cp == 0x200D {
+            if !last_visible { continue }
+            let _ = out.push_scalar(cp)
+            kept += 1
+            continue
+        }
+
+        if is_bidi_or_format(cp) { continue }
+
+        if is_combining_mark(cp) {
+            if !last_visible || marks >= MAX_COMBINING_MARKS { continue }
+            marks += 1
+            let _ = out.push_scalar(cp)
+            kept += 1
+            continue
+        }
+
+        marks = 0
+        last_visible = !is_space_cp(cp)
+        let _ = out.push_scalar(cp)
+        kept += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10).to_i32() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10).to_i32() }
+    -1
+}
+
+/// Strictly parse `#RRGGBB` into `0x00RRGGBB`; rejects every other string.
+pub fn parse_hex_color(s: str) -> Option<u32> {
+    if s.len() != 7 || s.byte(0) != '#' { return .None }
+    let acc: u32 = 0
+    for i in 1..7 {
+        let v = hex_nibble(s.byte(i))
+        if v < 0 { return .None }
+        acc = (acc << 4) | v.to_u32()
+    }
+    .Some(acc)
+}

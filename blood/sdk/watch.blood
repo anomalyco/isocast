@@ -1,0 +1,376 @@
+/// Event-driven `AsyncRpc`, filtered `WatchStream` (both non-blocking for
+/// `std.sys.Poll`/kqueue and blocking), and `TallyState` (recording, streaming,
+/// and revision-monotonic Cover tracking).
+namespace isocast_sdk
+
+/// Flush `tx[off..]` on a non-blocking socket. Updates `off` and clears when done.
+pub fn flush_nonblocking(raw_fd: i32, mut tx: std.bytes.Bytes, mut off: u64, sensitive: bool) -> IoStep
+    needs { std.sys.Net }
+{
+    let total = tx.len()
+    while off < total {
+        let fd = std.os.from_raw(raw_fd)
+        let r = try std.sys.Net.send_from(fd, tx, off)
+        let _ = std.os.into_raw(move fd)
+        match r {
+            .Ok(n) => {
+                if n == 0 { return .Eof }
+                off += n
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.kind.is_interrupted() {
+                    return .Blocked
+                }
+                return .Failed
+            },
+        }
+    }
+    if sensitive { tx.zeroize() }
+    tx.clear()
+    off = 0
+    .Moved(total)
+}
+
+/// Outcome of polling an `AsyncRpc` connection.
+pub enum AsyncStep {
+    Pending,
+    Reply { reply: RpcReply },
+    Closed { reason: str },
+}
+
+/// Non-blocking single-in-flight JSON-RPC 2.0 connection for zero-thread,
+/// zero-wakeup event loops (such as `chat_read` long-polling).
+pub struct AsyncRpc {
+    pub raw_fd: i32,
+    pub socket_path: str,
+    pub next_id: u64,
+    pub pending_id: u64,
+    pub sensitive: bool,
+    priv tx: std.bytes.Bytes,
+    priv tx_off: u64,
+    priv rx: LineBuf,
+    priv line: std.bytes.Bytes,
+}
+
+pub fn AsyncRpc.new(socket_path: str, max_line: u64, sensitive: bool) -> AsyncRpc {
+    AsyncRpc {
+        raw_fd: -1,
+        socket_path: socket_path.clone(),
+        next_id: 1,
+        pending_id: 0,
+        sensitive,
+        tx: std.bytes.Bytes.new(),
+        tx_off: 0,
+        rx: LineBuf.new(max_line, sensitive),
+        line: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn AsyncRpc.is_open(a: AsyncRpc) -> bool { a.raw_fd >= 0 }
+pub fn AsyncRpc.in_flight(a: AsyncRpc) -> bool { a.pending_id != 0 }
+pub fn AsyncRpc.wants_write(a: AsyncRpc) -> bool { a.tx_off < a.tx.len() }
+
+pub fn AsyncRpc.close(mut a: AsyncRpc) needs { std.sys.Net } {
+    if a.raw_fd >= 0 {
+        let raw = a.raw_fd
+        a.raw_fd = -1
+        close_raw_fd(raw)
+    }
+    a.pending_id = 0
+    if a.sensitive {
+        a.tx.zeroize()
+        a.line.zeroize()
+    }
+    a.tx.clear()
+    a.tx_off = 0
+    a.rx.clear()
+    a.line.clear()
+}
+
+pub fn AsyncRpc.connect(mut a: AsyncRpc) -> Result<i32, str> needs { std.sys.Unix, std.sys.Net } {
+    if a.raw_fd >= 0 { return .Ok(a.raw_fd) }
+    if a.socket_path.is_empty() { return .Err("ISOCAST_SOCKET is empty") }
+    let fd = std.sys.Unix.connect(a.socket_path) catch {
+        e => return .Err("connect failed: ${e.kind.message()}"),
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("set_nonblocking failed: ${e.kind.message()}")
+    }
+    a.raw_fd = std.os.into_raw(move fd)
+    .Ok(a.raw_fd)
+}
+
+/// Queue and begin sending one request. Returns `false` if disconnected or busy.
+pub fn AsyncRpc.start(mut a: AsyncRpc, method: str, params_raw: [u8]) -> Result<u64, str>
+    needs { std.sys.Unix, std.sys.Net }
+{
+    if a.pending_id != 0 { return .Err("request already in flight") }
+    if a.raw_fd < 0 {
+        if a.connect() is .Err(em) { return .Err(em) }
+    }
+    let id = a.next_id
+    a.next_id += 1
+    encode_request(mut a.tx, id, method, params_raw, "")
+    a.tx_off = 0
+    a.pending_id = id
+    let st = flush_nonblocking(a.raw_fd, mut a.tx, mut a.tx_off, a.sensitive)
+    if st is .Eof || st is .Failed {
+        a.close()
+        return .Err("send failed")
+    }
+    .Ok(id)
+}
+
+/// Continue flushing a partially written request.
+pub fn AsyncRpc.on_writable(mut a: AsyncRpc) -> bool needs { std.sys.Net } {
+    if a.raw_fd < 0 { return false }
+    let st = flush_nonblocking(a.raw_fd, mut a.tx, mut a.tx_off, a.sensitive)
+    if st is .Eof || st is .Failed {
+        a.close()
+        return false
+    }
+    true
+}
+
+/// Drain readable bytes from `raw_fd` and return a reply once a full line arrives.
+pub fn AsyncRpc.on_readable(mut a: AsyncRpc) -> AsyncStep needs { std.sys.Net } {
+    if a.raw_fd < 0 { return .Closed("not connected") }
+    loop {
+        let popped = a.rx.pop_line(mut a.line)
+        if popped < 0 {
+            a.close()
+            return .Closed("response exceeded line limit")
+        }
+        if popped > 0 {
+            let pid = a.pending_id
+            a.pending_id = 0
+            if pid == 0 {
+                a.close()
+                return .Closed("unexpected unsolicited line")
+            }
+            let reply = parse_response(a.line.view_of(), pid, a.sensitive)
+            if a.sensitive { a.line.zeroize() }
+            a.line.clear()
+            a.rx.shrink()
+            if !reply.ok && (reply.code == RPC_PARSE_ERROR || reply.code == RPC_INVALID_REQUEST) {
+                a.close()
+                return .Closed(reply.message)
+            }
+            return .Reply(move reply)
+        }
+        match a.rx.recv_once(a.raw_fd) {
+            .Moved(_) => continue,
+            .Blocked => return .Pending,
+            .Eof => {
+                a.close()
+                return .Closed("isocastd closed the connection")
+            },
+            .TooLong => {
+                a.close()
+                return .Closed("response exceeded line limit")
+            },
+            .Failed => {
+                a.close()
+                return .Closed("socket read error")
+            },
+        }
+    }
+}
+
+/// One `isocastd` `watch` notification payload.
+pub struct Event {
+    pub kind: str,
+    pub params_json: std.bytes.Bytes,
+}
+
+/// One decoded frame from `WatchStream`.
+pub enum WatchFrame {
+    NeedMore,
+    Subscribed,
+    Event { event: Event },
+    Closed { reason: str },
+}
+
+/// Filtered `watch` subscription over a dedicated Unix socket.
+pub struct WatchStream {
+    pub raw_fd: i32,
+    pub socket_path: str,
+    pub subscribed: bool,
+    priv sub_id: u64,
+    priv tx: std.bytes.Bytes,
+    priv tx_off: u64,
+    priv rx: LineBuf,
+    priv line: std.bytes.Bytes,
+}
+
+pub fn WatchStream.new(socket_path: str, max_line: u64) -> WatchStream {
+    WatchStream {
+        raw_fd: -1,
+        socket_path: socket_path.clone(),
+        subscribed: false,
+        sub_id: 1,
+        tx: std.bytes.Bytes.new(),
+        tx_off: 0,
+        rx: LineBuf.new(max_line, false),
+        line: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn WatchStream.is_open(w: WatchStream) -> bool { w.raw_fd >= 0 }
+pub fn WatchStream.wants_write(w: WatchStream) -> bool { w.tx_off < w.tx.len() }
+
+pub fn WatchStream.close(mut w: WatchStream) needs { std.sys.Net } {
+    if w.raw_fd >= 0 {
+        let raw = w.raw_fd
+        w.raw_fd = -1
+        close_raw_fd(raw)
+    }
+    w.subscribed = false
+    w.tx.clear()
+    w.tx_off = 0
+    w.rx.clear()
+    w.line.clear()
+}
+
+/// Open a non-blocking `watch` stream and immediately send the `watch` request.
+pub fn WatchStream.open_nonblocking(mut w: WatchStream, kinds: [str]) -> Result<i32, str>
+    needs { std.sys.Unix, std.sys.Net }
+{
+    w.close()
+    if w.socket_path.is_empty() { return .Err("ISOCAST_SOCKET is empty") }
+    let fd = std.sys.Unix.connect(w.socket_path) catch {
+        e => return .Err(e.kind.message()),
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(e.kind.message())
+    }
+    w.raw_fd = std.os.into_raw(move fd)
+    w.subscribed = false
+    encode_watch(mut w.tx, w.sub_id, kinds)
+    w.tx_off = 0
+    let st = flush_nonblocking(w.raw_fd, mut w.tx, mut w.tx_off, false)
+    if st is .Eof || st is .Failed {
+        w.close()
+        return .Err("failed to send watch request")
+    }
+    .Ok(w.raw_fd)
+}
+
+/// Open a blocking `watch` stream and wait for the initial subscription ack.
+pub fn WatchStream.open_blocking(mut w: WatchStream, kinds: [str]) -> Result<(), str>
+    needs { std.sys.Unix, std.sys.Net }
+{
+    w.close()
+    if w.socket_path.is_empty() { return .Err("ISOCAST_SOCKET is empty") }
+    let fd = std.sys.Unix.connect(w.socket_path) catch {
+        e => return .Err(e.kind.message()),
+    }
+    encode_watch(mut w.tx, w.sub_id, kinds)
+    let sr = try std.sys.Net.send(fd, w.tx.view_of())
+    w.tx.clear()
+    if sr is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(e.kind.message())
+    }
+    w.raw_fd = std.os.into_raw(move fd)
+    loop {
+        match w.poll_frame() {
+            .Subscribed => return .Ok(()),
+            .NeedMore => continue,
+            .Event(_) => continue,
+            .Closed(reason) => return .Err(reason),
+        }
+    }
+}
+
+pub fn WatchStream.on_writable(mut w: WatchStream) -> bool needs { std.sys.Net } {
+    if w.raw_fd < 0 { return false }
+    let st = flush_nonblocking(w.raw_fd, mut w.tx, mut w.tx_off, false)
+    if st is .Eof || st is .Failed {
+        w.close()
+        return false
+    }
+    true
+}
+
+priv fn decode_watch_line(mut subscribed: bool, sub_id: u64, line: [u8]) -> WatchFrame {
+    let doc = std.json.Doc.parse_bytes_with(line, strict_json_options()) catch {
+        std.json.Bad { .. } => return .Closed("unreadable watch JSON"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Closed("watch frame is not an object")
+    }
+    if !subscribed {
+        if root.get("error") is .Some(ev) && !ev.is_null() {
+            let msg = if ev.get("message") is .Some(mv) { mv.as_str() ?? "watch refused" } else { "watch refused" }
+            return .Closed(msg)
+        }
+        if root.get("id") is .Some(rid) && rid.as_u64() == .Some(sub_id) {
+            subscribed = true
+            return .Subscribed
+        }
+        return .Closed("unexpected first watch frame")
+    }
+    let method = if root.get("method") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+    if method != "event" {
+        return .NeedMore
+    }
+    let .Some(pv) = root.get("params") else { return .NeedMore }
+    if !pv.is_object() { return .NeedMore }
+    let kind = if pv.get("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+    if kind.is_empty() { return .NeedMore }
+    let out = std.bytes.Bytes.new()
+    let rb = pv.raw_bytes()
+    out.reserve(rb.len())
+    out.push_bytes(rb)
+    .Event(Event { kind, params_json: move out })
+}
+
+/// Return the next buffered or newly read `WatchFrame`.
+/// Call in a loop until `.NeedMore` or `.Closed` when the fd becomes readable.
+pub fn WatchStream.poll_frame(mut w: WatchStream) -> WatchFrame needs { std.sys.Net } {
+    if w.raw_fd < 0 { return .Closed("not connected") }
+    loop {
+        let popped = w.rx.pop_line(mut w.line)
+        if popped < 0 {
+            w.close()
+            return .Closed("watch line exceeded limit")
+        }
+        if popped > 0 {
+            let sub = w.subscribed
+            let frame = decode_watch_line(mut sub, w.sub_id, w.line.view_of())
+            w.subscribed = sub
+            w.line.clear()
+            if frame is .Closed(_) {
+                w.close()
+                return frame
+            }
+            if frame is .NeedMore {
+                continue
+            }
+            return frame
+        }
+        w.rx.shrink()
+        match w.rx.recv_once(w.raw_fd) {
+            .Moved(_) => continue,
+            .Blocked => return .NeedMore,
+            .Eof => {
+                w.close()
+                return .Closed("isocastd closed the connection")
+            },
+            .TooLong => {
+                w.close()
+                return .Closed("watch line exceeded limit")
+            },
+            .Failed => {
+                w.close()
+                return .Closed("watch socket read error")
+            },
+        }
+    }
+}

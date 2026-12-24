@@ -8,8 +8,9 @@ recording a frame.
 
 ## Setting it up
 
-Add a `[stream]` section to the setup and keep the stream key in the
-Keychain:
+Add a `[stream]` section to the setup and keep the stream key in your system's
+credential store (macOS Keychain, Windows Credential Manager, or Linux Secret
+Service):
 
 ```toml
 [stream]
@@ -32,8 +33,10 @@ isocast stream stop
 isocast stream key clear
 ```
 
-MCP has the same: `start_stream`, `stop_stream`, `set_stream_key`,
-`clear_stream_key`, and the stream's health in `get_status`. Watchers get
+In MCP, use `call` with `stream_start`, `stream_stop`, `stream_key_set`,
+`stream_key_clear`, and `status` (or `overview`) for stream health; under
+`--tools all`, the tools are `start_stream`, `stop_stream`, `set_stream_key`,
+`clear_stream_key` and `get_status`. Watchers get
 a `stream` event at every state change (connecting, live, reconnecting,
 failed, offline), bitrate-warning changes, and warnings when the stream
 drops frames or audio chunks. `audio_dropouts` counts mix chunks lost at
@@ -43,7 +46,7 @@ target for five seconds; it clears when the rate recovers or the connection
 leaves live. Warnings do not change the configured bitrate or rate control.
 
 The stream key is never part of a setup, `get`, `status`, logs, errors or
-`--json` output (errors have it replaced by `<stream key>`). It is a
+`--json` output (errors have it replaced by `<stream key>`). On macOS, it is a
 generic password in the login Keychain: service `<app bundle id>.stream`
 (`dev.isocast.release.stream` for Isocast.app, `dev.isocast.isocastd.stream`
 for the dev app, `dev.isocast.unbundled.stream` for a bare `isocastd`),
@@ -52,6 +55,22 @@ Each build has its own service because macOS lets only the build that saved
 an item replace it. Up to 0.0.3 every build used `dev.isocast.stream`; a
 build moves a key from there to its own service once, when it may read it
 without a prompt, and ignores one another build saved (#63).
+
+On Windows, keys live in Windows Credential Manager with no plaintext-file
+fallback (see [Windows native path](#windows-native-path-qualification-in-progress)).
+On Linux, keys live in the desktop keyring through the D-Bus **Secret Service**
+(GNOME Keyring, KWallet, KeePassXC) when one answers on the session bus, with
+attributes `application = "isocast"`, `service`
+(`dev.isocast.unbundled.stream` when unbundled) and `account`. Isocast never
+opens unlock or confirmation prompts: a **locked keyring** (or any other
+keyring failure) is an error and never falls back to a file write. When there
+is no session bus or no Secret Service on it (headless hosts, CI, VMs), or when
+`ISOCAST_SECRET_STORE=file` is set, keys fall back to **plaintext `0600`
+files** inside an owner-only (`0700`) directory at
+`$XDG_CONFIG_HOME/isocast/credentials` (default
+`~/.config/isocast/credentials`), readable by any process running as that user;
+once a keyring answers, reading a file moves its value (or pending deletion)
+into the keyring. Any other non-empty `ISOCAST_SECRET_STORE` value is refused.
 For local testing the daemon also takes a key from `ISOCAST_STREAM_KEY`.
 
 A server on the local network (an RTMP relay or another Mac) needs macOS's
@@ -67,7 +86,9 @@ In the app, right-click a source in the Audio Mixer and turn on **Leave
 out of Twitch VOD** (it's there once a Twitch destination is set up). In a
 setup it's `audio.leave_out_of_vod = true` on each audio source to exclude;
 from the CLI, `isocast audio music --leave-out-of-vod` for a source named
-`music` (MCP: `set_audio` with `leave_out_of_vod: true`). The default is
+`music` (MCP: `apply` with a `patch` setting `audio.leave_out_of_vod: true` on
+that source, or `set_audio` with `leave_out_of_vod: true` under `--tools all`).
+The default is
 false.
 Keep music on its own source: any music also captured by a mic or desktop
 source stays in that source's mix.
@@ -122,12 +143,14 @@ height = 720
 ```
 
 A destination sets its service, server, `enabled`, and optionally its own
-`video_bitrate_kbps` and `width`/`height`; everything else (rate control,
-keyframes, audio, reconnecting) is the main destination's, which stays
-the default for the others even while the main one is turned off.
-Destinations that send the same size at the same bitrate share one H.264
-encoder (one hardware session, encoded once and sent to each connection);
-one with its own bitrate or size gets an encoder of its own only if this
+`video_bitrate_kbps`, `width`/`height`, `rate_control`,
+`keyframe_interval_seconds` and `audio_bitrate_kbps`. Any omitted field — and
+always `reconnect` — comes from the main destination, which stays the default
+for the others even while the main one is turned off.
+Destinations with the same encoding settings (size, video bitrate, rate
+control, keyframe interval and audio bitrate) share one H.264 encoder (one
+hardware session, encoded once and sent to each connection); one with different
+encoding settings gets an encoder of its own only if this
 Mac's encoders have room by the capacity estimate (#66, counting the
 recording only while one runs); otherwise `stream start` refuses, naming
 those destinations and how to share an encoder instead.
@@ -145,13 +168,16 @@ isocast stream stop [--only twitch]…             # the others keep going
 isocast stream status [--json]                   # every destination
 ```
 
-Each destination's key is its own Keychain item under the build's service
-(see above): the main one keeps the account it always had (`twitch`, or a
-custom server), an added one's is that account with its id (`twitch
-[alt]`), so two channels on one service keep two keys. MCP has
-`stream_destination_add`, `stream_destination_set`,
-`stream_destination_remove`, `only` on `start_stream` and `stop_stream`,
-and `destination` on the key tools. `stream_start` and `stream_stop`
+Each destination's key is its own credential-store item under the build's
+service (see above): the main one keeps the account it always had (`twitch`, or
+a custom server), an added one's is that account with its id (`twitch [alt]`),
+so two channels on one service keep two keys. In MCP, use `call` with
+`stream_destination_add`, `stream_destination_set` and
+`stream_destination_remove`, `only` on `stream_start` and `stream_stop`, and
+`destination` on `stream_key_set` and `stream_key_clear` (under `--tools all`,
+the three destination names are direct tools, alongside `start_stream`,
+`stop_stream`, `set_stream_key` and `clear_stream_key`). `stream_start` and
+`stream_stop`
 return the first destination's status (the main one's if it took part)
 with every destination's in `destinations`; `status.stream` stays the
 main destination's and `status.streams` lists them all; `stream` events
@@ -208,9 +234,10 @@ A scene is drawn on a canvas by its arrangement for it,
 `[scenes.canvases.shorts]` (`layout`, `items` in that canvas's pixels),
 else the main picture letterboxed. Destinations of one canvas with the
 same format share one encoder. The CLI has `isocast canvas list|add|set|
-remove`, and every stream command takes `--canvas ID`; MCP has
-`canvas_add`, `canvas_set`, `canvas_remove` and `canvas` on the stream
-tools; Settings › Video › Extra Canvases and Stream › Canvas do the same.
+remove`, and every stream command takes `--canvas ID`; in MCP, use `call` with
+`canvas_add`, `canvas_set`, `canvas_remove` and `canvas` on the stream methods
+(direct tools under `--tools all`); Settings › Video › Extra Canvases and
+Stream › Canvas do the same.
 Keys are each canvas's own (`canvas:<id>:<destination>:<account>`).
 obs-websocket's `GetCanvasList` lists every canvas. Aitum Vertical
 Canvas's vendor requests (`aitum-vertical-canvas`) answer in the plugin's
@@ -296,9 +323,9 @@ the virtual camera (even one showing a source or a scene directly). It ends
 any transition and mutes the microphones. Running outputs usually show the
 cover within two or three frames. The reply also tells you if the engine
 could save the change for a restart. `cover off` shows each canvas's scene
-again and lifts the mute; the setup never changes. The method is `cover`,
-the MCP tool `cover`, and the hotkey actions `cover.on`, `cover.off` and
-`cover.toggle`.
+again and lifts the mute; the setup never changes. The method is `cover` (MCP:
+`call` with `method: "cover"`, or the `cover` tool under `--tools all`), and
+the hotkey actions `cover.on`, `cover.off` and `cover.toggle`.
 
 When you uncover a scene with a screen, window or application, viewers keep
 seeing the cover (or black) until each of those sources supplies a picture
@@ -392,9 +419,14 @@ recording. If you hide an app that is on the screen and it can't be left out
 within two seconds, the source goes black instead, until it can.
 
 **While you record, stream or use the virtual camera**, anyone may add an app,
-agents too. Only a person takes one off, in Properties or with `isocast app
-show`: a patch that would is refused, undo and restore keep the app hidden,
-and a screen source added meanwhile starts with it hidden.
+agents too. Taking one off is restricted: a patch that would is refused, undo
+and restore keep the app hidden, a screen source added meanwhile starts with
+it hidden, plugins are refused, and the default compact MCP server blocks
+`unhide_app` in `call` and `run`. Remove a hidden app in Properties or with
+`isocast app show`. Note that `isocast mcp --tools all` exposes `unhide_app`
+as its own tool (marked `destructive_hint = true`, relying on the MCP client's
+approval), agents with shell access can run `isocast app show`, and paired
+remote clients may call `unhide_app`.
 
 What still shows:
 
@@ -446,7 +478,10 @@ are removed, because deletions during it were missed. Nothing is kept on disk.
 A channel that doesn't exist is the source's `error` in `isocast status`; a
 connection that is down is its `warning`. Emotes show as still pictures, so a
 quiet chat costs nothing to draw. How it is drawn is in
-[browser-sources.md](browser-sources.md#isocasts-own-pages-chat).
+[browser-sources.md](browser-sources.md#isocasts-own-pages-chat). To read
+public Twitch chat from the CLI, MCP or scripts (`isocast chat`, `chat_read`,
+or `isocast mcp --tools chat`), see [chat.md](chat.md).
+
 ## Service presets
 
 Each preset fills in the service's documented ingest server, RTMPS where
@@ -487,8 +522,10 @@ Kick and Facebook only take RTMPS; the setup check says so for an
   silence (the default mode sent ~2 kb/s of a 160 target for silence and
   ingests flagged it); frame times are
   moved back by the encoder's priming, so sound and picture line up.
-  Recordings keep the variable mode (it saves space and isn't checked by
-  anyone).
+  On macOS, the default `CrashSafeWriter` uses the same constant-bitrate AAC
+  encoder for recordings (128 kb/s per channel; only the legacy
+  `ISOCAST_CRASH_SAFE=0` `AVAssetWriter` path keeps `AVAssetWriter`'s default
+  bitrate mode).
   When the stream's size isn't the canvas's, the encoder scales.
 - **Protocol.** FLV tag bodies (AVC and AAC sequence headers, `onMetaData`)
   over Isocast's RTMP client, written from Adobe's RTMP specification:
@@ -533,8 +570,9 @@ Windows reuses the RTMP/RTMPS client, destination and canvas routing, shared
 live encoders, send queues and reconnect logic above. The native video path
 uses H.264 NVENC or Media Foundation, and audio uses Microsoft's AAC-LC MFT.
 Matching-size main and portrait streams are exercised by `e2e.py --only
-stream --only vertical` on Windows. Live GPU scaling and the combined
-recording/stream encoder-admission integration are separate qualification
+stream --only vertical` on Windows. Live GPU scaling (`ProgramScaler`) is
+wired in the Windows live encoder, though live scaling and the combined
+recording/stream encoder-admission integration remain separate qualification
 items; these short scenarios do not certify either of them.
 
 The native AAC encoder accepts 96, 128, 160 and 192 kb/s. Its configured
@@ -549,7 +587,8 @@ on this machine for the same user. Target names start with `Isocast/v1/` and
 encode the service/account in hexadecimal: Windows compares target names
 case-insensitively, but stream paths and destination accounts are case-sensitive.
 The current unbundled Windows service is `dev.isocast.unbundled.stream`.
-Keys are not written into setup files, and there is no plaintext-file fallback.
+On Windows, keys are not written into setup files, and there is no
+plaintext-file fallback (unlike headless Linux; see [Setting it up](#setting-it-up)).
 Some network-only SSH or service logons have no credential store (Windows
 error 1312); use the signed-in Windows desktop session for storing keys.
 The CLI disables console echo before displaying its secret prompt and fails

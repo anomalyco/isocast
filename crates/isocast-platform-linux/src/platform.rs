@@ -4,9 +4,9 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use isocast_engine::gpu::Gpu;
 use isocast_engine::{
-    AudioRender, AudioSink, BrowserControl, BrowserPage, CameraRequest, CaptureFormat,
-    EncoderFrameFormat, LiveAudioSpec, LiveVideoSpec, MediaInfo, MediaPart, Platform, Probe,
-    ScreenTarget, Time, VideoSink, Volume, WriterSpec,
+    AudioRender, AudioSink, AwakeGuard, BrowserControl, BrowserPage, CameraRequest, CaptureFormat,
+    DeviceIdentity, EncoderFrameFormat, LiveAudioSpec, LiveVideoSpec, MediaInfo, MediaPart,
+    Platform, Probe, ScreenTarget, Time, VideoSink, Volume, WriterSpec,
 };
 use isocast_protocol::api::Machine;
 use isocast_protocol::devices::{
@@ -77,6 +77,9 @@ impl Platform for LinuxPlatform {
     fn now(&self) -> Time {
         system::now()
     }
+    fn sleep_until(&self, at: Time) {
+        system::sleep_until(at);
+    }
     fn machine(&self) -> Machine {
         system::machine()
     }
@@ -91,7 +94,13 @@ impl Platform for LinuxPlatform {
             } else {
                 Vec::new()
             },
-            software: vec!["OpenH264 (software)".into()],
+            // Report OpenH264 only when usable; doctor_checks() surfaces the
+            // missing/broken codec error separately (unavailable is HW-only).
+            software: if isocast_openh264::check().is_ok() {
+                vec!["OpenH264 (software)".into()]
+            } else {
+                Vec::new()
+            },
             unavailable: availability
                 .as_ref()
                 .err()
@@ -106,14 +115,38 @@ impl Platform for LinuxPlatform {
     fn process_cpu_seconds(&self) -> Option<f64> {
         system::process_cpu_seconds()
     }
+    fn system_cpu_seconds(&self) -> Option<f64> {
+        system::system_cpu_seconds()
+    }
+    fn thread_cpu_time(&self) -> Option<std::time::Duration> {
+        system::thread_cpu_time()
+    }
+    fn governor_headroom(&self) -> Option<isocast_engine::governor::Headroom> {
+        system::governor_headroom()
+    }
+    fn real_time_thread(&self) {
+        system::real_time_thread();
+    }
+    fn audio_thread(&self) {
+        system::audio_thread();
+    }
+    fn keep_awake(&self, reason: &str) -> Option<Box<dyn AwakeGuard>> {
+        system::keep_awake(reason)
+    }
 
     fn devices(&self) -> Result<Devices> {
         let mut devices = Devices {
-            displays: portal::displays()?,
-            cameras: camera::devices()?,
             permissions: self.permissions()?.permissions,
             ..Default::default()
         };
+        match portal::displays() {
+            Ok(displays) => devices.displays = displays,
+            Err(error) => devices.notes.push(format!("Displays: {error:#}")),
+        }
+        match camera::devices() {
+            Ok(cameras) => devices.cameras = cameras,
+            Err(error) => devices.notes.push(format!("Cameras: {error:#}")),
+        }
         match pipewire_audio::devices() {
             Ok((microphones, outputs, apps)) => {
                 devices.microphones = microphones;
@@ -126,6 +159,29 @@ impl Platform for LinuxPlatform {
         }
         devices.notes.push("Screens and windows are chosen in the desktop's sharing dialog: a display or window source with nothing chosen waits until `isocast screen pick SOURCE` (method `screen_pick`) shows the dialog for it, which also chooses again. Sizes are unknown until chosen; saved sizes describe the last choice. Restore tokens avoid repeated prompts only on portals that support persistent grants. Desktop audio uses the default output's monitor through a system_audio source.".into());
         Ok(devices)
+    }
+    fn camera_identities(&self) -> Result<Vec<DeviceIdentity>> {
+        Ok(camera::devices()?
+            .into_iter()
+            .map(|c| DeviceIdentity {
+                id: c.id,
+                name: c.name,
+                model: c.model,
+            })
+            .collect())
+    }
+    fn default_microphone(&self) -> Option<(String, String)> {
+        pipewire_audio::default_microphone()
+    }
+    fn microphone_identities(&self) -> Result<Vec<DeviceIdentity>> {
+        Ok(pipewire_audio::microphones()?
+            .into_iter()
+            .map(|m| DeviceIdentity {
+                id: m.id,
+                name: m.name,
+                model: m.model,
+            })
+            .collect())
     }
     fn permissions(&self) -> Result<PermissionsReport> {
         let camera = match camera::access() {
@@ -170,10 +226,10 @@ impl Platform for LinuxPlatform {
         }
         std::time::Duration::from_secs(match source {
             SourceKind::Display(_) | SourceKind::Window(_) => 120,
-            // PipeWire allows 5s enumeration then 5s for the first samples.
+            // PipeWire allows 5s enumeration, USB/RT setup, then 5s for the first samples.
             SourceKind::Microphone(_)
             | SourceKind::SystemAudio(_)
-            | SourceKind::ApplicationAudio(_) => 12,
+            | SourceKind::ApplicationAudio(_) => 15,
             _ => 8,
         })
     }
@@ -295,11 +351,25 @@ impl Platform for LinuxPlatform {
                 canvas,
             ))),
             SourceKind::Microphone(mic) => {
-                let (devices, _, _) = pipewire_audio::devices()?;
-                let device = devices.iter().find(|d| d.id == mic.device || d.name == mic.device)
-                    .or_else(|| (mic.device == "default" || mic.device == "main")
-                        .then(|| devices.iter().find(|device| device.default).or_else(|| devices.first())).flatten())
-                    .ok_or_else(|| anyhow::anyhow!("microphone.device {:?}: not found; run devices for available PipeWire inputs", mic.device))?;
+                let devices = pipewire_audio::microphones()?;
+                let device = if matches!(mic.device.as_str(), "default" | "main") {
+                    devices
+                        .iter()
+                        .find(|device| device.default)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("microphone.device: no default PipeWire source")
+                        })?
+                } else {
+                    devices
+                        .iter()
+                        .find(|d| d.id == mic.device || d.name == mic.device)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "microphone.device {:?}: not found; run devices for available PipeWire inputs",
+                                mic.device
+                            )
+                        })?
+                };
                 Ok(Some(Probe {
                     device: device.id.clone(),
                     video: None,
@@ -310,11 +380,14 @@ impl Platform for LinuxPlatform {
                     ),
                 }))
             }
-            SourceKind::SystemAudio(_) => Ok(Some(Probe {
-                device: "default output monitor".into(),
-                video: None,
-                channels: Some(2),
-            })),
+            SourceKind::SystemAudio(system) => {
+                pipewire_audio::validate_desktop_exclude(&system.exclude)?;
+                Ok(Some(Probe {
+                    device: "default output monitor".into(),
+                    video: None,
+                    channels: Some(2),
+                }))
+            }
             SourceKind::ApplicationAudio(app) => Ok(Some(Probe {
                 device: pipewire_audio::probe_application(&app.app)?,
                 video: None,
@@ -416,11 +489,12 @@ impl Platform for LinuxPlatform {
         }
         let image = image.to_rgb8();
         let mut bytes = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(
-            &mut bytes,
-            (quality.clamp(0.0, 1.0) * 100.0) as u8,
-        )
-        .encode(
+        let jpeg_quality = if quality.is_finite() {
+            (quality.clamp(0.0, 1.0) * 100.0).round() as u8
+        } else {
+            80
+        };
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, jpeg_quality).encode(
             image.as_raw(),
             image.width(),
             image.height(),
@@ -460,8 +534,16 @@ impl Platform for LinuxPlatform {
         portal::capture(target, fps, ten_bit, cursor, sink)
     }
     fn request_screen_frame(&self, capture: &Capture) {
-        if let Capture::X11(capture) = capture {
-            capture.refresh();
+        match capture {
+            Capture::Screen(capture) => capture.request_frame(),
+            Capture::X11(capture) => capture.refresh(),
+            _ => {}
+        }
+    }
+    fn capture_note(&self, capture: &Capture) -> Option<String> {
+        match capture {
+            Capture::Screen(capture) => capture.note(),
+            _ => None,
         }
     }
     fn screen_time_confirmed(frame: &Frame) -> bool {
@@ -489,9 +571,15 @@ impl Platform for LinuxPlatform {
         let (capture, channels) = pipewire_audio::microphone(device, channels, sink)?;
         Ok((Capture::Audio(capture), channels))
     }
+    fn microphone_device(&self, capture: &Capture) -> Option<(String, String)> {
+        match capture {
+            Capture::Audio(capture) => capture.microphone_device(),
+            _ => None,
+        }
+    }
     fn system_audio_mode(
         &self,
-        _exclude: &[String],
+        exclude: &[String],
         monitoring: bool,
     ) -> Option<isocast_engine::SystemAudioMode> {
         Some(isocast_engine::SystemAudioMode {
@@ -501,7 +589,9 @@ impl Platform for LinuxPlatform {
                 "sink-monitor"
             },
             captures_monitor: !monitoring,
-            warning: None,
+            warning: (!exclude.is_empty()).then(|| {
+                "system_audio.exclude is not supported by Linux desktop audio capture; use an empty list".into()
+            }),
         })
     }
     fn capture_system_audio(

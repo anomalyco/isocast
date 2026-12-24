@@ -109,14 +109,15 @@ fn print_version(v: &HistoryVersion, full: bool) {
 }
 
 pub fn run(args: HistoryArgs) -> Result<ExitCode> {
-    let mut client = Client::connect_or_launch()?;
     match args.command {
         None => {
-            let list: HistoryList = client.call(Method::HistoryList(Some(HistoryListParams {
-                limit: args.limit,
-                before: args.before,
-                collection: args.collection,
-            })))?;
+            let list: HistoryList = Client::connect_or_launch()?.call(Method::HistoryList(
+                Some(HistoryListParams {
+                    limit: args.limit,
+                    before: args.before,
+                    collection: args.collection,
+                }),
+            ))?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else {
@@ -134,6 +135,7 @@ pub fn run(args: HistoryArgs) -> Result<ExitCode> {
             }
         }
         Some(HistoryCommand::Show { id }) => {
+            let mut client = Client::connect_or_launch()?;
             let mut page = HistoryListParams {
                 limit: Some(200),
                 ..Default::default()
@@ -155,8 +157,8 @@ pub fn run(args: HistoryArgs) -> Result<ExitCode> {
             }
         }
         Some(HistoryCommand::Diff { from, to }) => {
-            let diff: HistoryDiff =
-                client.call(Method::HistoryDiff(HistoryDiffParams { from, to }))?;
+            let diff: HistoryDiff = Client::connect_or_launch()?
+                .call(Method::HistoryDiff(HistoryDiffParams { from, to }))?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&diff)?);
             } else {
@@ -164,11 +166,9 @@ pub fn run(args: HistoryArgs) -> Result<ExitCode> {
             }
         }
         Some(HistoryCommand::Checkpoint { name, note }) => {
-            let saved: HistoryCheckpoint =
-                client.call(Method::HistoryCheckpoint(HistoryCheckpointParams {
-                    name,
-                    note,
-                }))?;
+            let saved: HistoryCheckpoint = Client::connect_or_launch()?.call(
+                Method::HistoryCheckpoint(HistoryCheckpointParams { name, note }),
+            )?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&saved)?);
             } else {
@@ -182,13 +182,16 @@ pub fn run(args: HistoryArgs) -> Result<ExitCode> {
             expected,
             revision,
         }) => {
-            let result = client.call(Method::HistoryRestore(HistoryRestoreParams {
-                version: id,
-                only: selection(only)?,
-                dry_run,
-                expected,
-                revision,
-            }))?;
+            let only = selection(only)?;
+            let result = Client::connect_or_launch()?.call(Method::HistoryRestore(
+                HistoryRestoreParams {
+                    version: id,
+                    only,
+                    dry_run,
+                    expected,
+                    revision,
+                },
+            ))?;
             print_restore(result, args.json)?;
         }
     }

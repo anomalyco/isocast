@@ -3,13 +3,17 @@
 //! downstream DXGI lease runs on the program/recording path.
 use std::io::{self, Write};
 use std::net::Shutdown;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use isocast_engine::{Time, record::CameraSink};
+use isocast_engine::{
+    Time,
+    cover::{Cover, CoverOutput},
+    record::CameraSink,
+};
 use isocast_ipc::{LocalListener, Stream};
 use isocast_vcam_wire::{Header, Mode};
 use parking_lot::{Condvar, Mutex};
@@ -98,6 +102,7 @@ struct Picture {
     pts: Time,
     published: Time,
     repeated: bool,
+    cover_gen: u64,
     nv12: Arc<Vec<u8>>,
 }
 
@@ -111,6 +116,7 @@ struct Deferred {
     pts: Time,
     published: Time,
     repeated: bool,
+    cover_gen: u64,
 }
 
 pub(crate) struct FeedState {
@@ -215,10 +221,21 @@ struct Feed {
     latest: Mutex<FeedState>,
     changed: Condvar,
     stopped: AtomicBool,
+    cover: OnceLock<Arc<Cover>>,
     mode: Mode,
 }
 
 impl Feed {
+    fn cover_times(&self) -> u64 {
+        self.cover.get().map_or(0, |cover| cover.times())
+    }
+
+    fn cover_current(&self, generation: u64) -> bool {
+        self.cover
+            .get()
+            .is_none_or(|cover| cover.times() == generation)
+    }
+
     fn stop(&self) {
         let streams: Vec<Stream> = {
             let mut state = self.latest.lock();
@@ -244,6 +261,9 @@ impl Feed {
             let Some(deferred) = state.deferred.clone() else {
                 return true;
             };
+            if !self.cover_current(deferred.cover_gen) {
+                return true;
+            }
             deferred
         };
         let frame_seq = deferred.frame_seq;
@@ -257,10 +277,9 @@ impl Feed {
                     let mut state = self.latest.lock();
                     if !self.stopped.load(Ordering::Acquire)
                         && state.picture.is_none()
-                        && state
-                            .deferred
-                            .as_ref()
-                            .is_some_and(|cur| cur.frame_seq == frame_seq)
+                        && state.deferred.as_ref().is_some_and(|cur| {
+                            cur.frame_seq == frame_seq && self.cover_current(cur.cover_gen)
+                        })
                     {
                         let cur = state.deferred.take().expect("checked above");
                         state.picture = Some(Picture {
@@ -268,6 +287,7 @@ impl Feed {
                             pts: cur.pts,
                             published: cur.published,
                             repeated: cur.repeated,
+                            cover_gen: cur.cover_gen,
                             nv12: Arc::new(nv12),
                         });
                         None
@@ -364,6 +384,7 @@ pub(crate) fn open(
         latest: Mutex::new(FeedState::new()),
         changed: Condvar::new(),
         stopped: AtomicBool::new(false),
+        cover: OnceLock::new(),
         mode,
     });
     let shared = Arc::clone(&feed);
@@ -482,14 +503,14 @@ fn next_picture(pipe: &Stream, feed: &Feed, seen: u64) -> Option<Picture> {
                 }
                 if let Some(picture) = &state.picture
                     && picture.sequence != seen
+                    && feed.cover_current(picture.cover_gen)
                 {
                     return Some(picture.clone());
                 }
                 if state.picture.is_none()
-                    && state
-                        .deferred
-                        .as_ref()
-                        .is_some_and(|deferred| deferred.sequence != seen)
+                    && state.deferred.as_ref().is_some_and(|deferred| {
+                        deferred.sequence != seen && feed.cover_current(deferred.cover_gen)
+                    })
                 {
                     break true;
                 }
@@ -522,7 +543,37 @@ fn next_picture(pipe: &Stream, feed: &Feed, seen: u64) -> Option<Picture> {
 fn deliver(mut pipe: Stream, feed: &Feed) -> io::Result<()> {
     pipe.set_write_timeout(Some(WRITE_LIMIT))?;
     let mut seen = 0;
+    let mut cover_output: Option<CoverOutput> = None;
     while let Some(picture) = next_picture(&pipe, feed, seen) {
+        // Register lazily before the first write so a reader accepted between
+        // `open` and `set_cover` is still gated before seeing any picture.
+        let _write = if let Some(cover) = feed.cover.get() {
+            let gate = cover_output.get_or_insert_with(|| {
+                let cancel = pipe.try_clone().ok().map(|cut| {
+                    Box::new(move || {
+                        // Named-pipe shutdown cancels both directions, then
+                        // joins outstanding OS operations. Never block Cover.
+                        if let Ok(stream) = cut.try_clone() {
+                            let _ = thread::Builder::new()
+                                .name("camera pipe cut".into())
+                                .spawn(move || stream.shutdown(Shutdown::Both));
+                        }
+                    }) as Box<dyn Fn() + Send + Sync>
+                });
+                cover.output("the virtual camera", cancel)
+            });
+            let Some(write) = gate.begin(picture.cover_gen) else {
+                if cover.times() == picture.cover_gen {
+                    // Cancelled at an earlier Cover deadline; let the client reconnect.
+                    return Ok(());
+                }
+                seen = picture.sequence;
+                continue;
+            };
+            Some(write)
+        } else {
+            None
+        };
         // V1: 48 little-endian header bytes, followed by tightly packed
         // Rec.709 limited NV12, Y then interleaved UV. A new pipe = a new
         // sequence space. Even a late join during hold gets a complete picture.
@@ -553,7 +604,23 @@ impl CameraSink<Frame> for Publisher {
         // and fit on this expendable worker. Hardware keeps the GPU fit.
         isocast_engine::governor::is_software_renderer()
     }
+    fn clear_last(&mut self) {
+        let old = self.feed.latest.lock().clear();
+        if let Some(mut buf) = old.and_then(Arc::into_inner) {
+            buf.fill(0);
+            if let Some(mut readback) = self.feed.readback.try_lock() {
+                readback.spare_nv12 = buf;
+            }
+        }
+    }
+    fn set_cover(&mut self, cover: Arc<Cover>) {
+        let _ = self.feed.cover.set(cover);
+    }
     fn send(&mut self, frame: &Frame, pts: Time) -> Result<bool> {
+        let generation = self.feed.cover_times();
+        self.send_with_cover(frame, pts, generation)
+    }
+    fn send_with_cover(&mut self, frame: &Frame, pts: Time, generation: u64) -> Result<bool> {
         frame.generation().check()?;
         ensure!(
             frame.pixel_format() == PixelFormat::Bgra8
@@ -570,7 +637,7 @@ impl CameraSink<Frame> for Publisher {
                 !self.feed.stopped.load(Ordering::Acquire),
                 "virtual_camera: publisher stopped"
             );
-            if state.is_stale(pts) {
+            if state.is_stale(pts) || !self.feed.cover_current(generation) {
                 return Ok(false);
             }
             if state.readers.is_empty() {
@@ -585,6 +652,7 @@ impl CameraSink<Frame> for Publisher {
                     pts,
                     published,
                     repeated: false,
+                    cover_gen: generation,
                 });
                 Some(old)
             } else {
@@ -609,6 +677,10 @@ impl CameraSink<Frame> for Publisher {
                 readback.spare_nv12 = nv12;
                 bail!("virtual_camera: publisher stopped");
             }
+            if !self.feed.cover_current(generation) {
+                readback.spare_nv12 = nv12;
+                return Ok(false);
+            }
             let Some((sequence, published)) = state.advance(pts, crate::now()) else {
                 readback.spare_nv12 = nv12;
                 return Ok(false);
@@ -619,6 +691,7 @@ impl CameraSink<Frame> for Publisher {
                 pts,
                 published,
                 repeated: false,
+                cover_gen: generation,
                 nv12: Arc::new(nv12),
             })
         };
@@ -636,7 +709,14 @@ impl CameraSink<Frame> for Publisher {
                 !self.feed.stopped.load(Ordering::Acquire),
                 "virtual_camera: publisher stopped"
             );
-            if let Some(pts) = state.picture.as_ref().map(|picture| picture.pts) {
+            if let Some((pts, cover_gen)) = state
+                .picture
+                .as_ref()
+                .map(|picture| (picture.pts, picture.cover_gen))
+            {
+                if !self.feed.cover_current(cover_gen) {
+                    return Ok(false);
+                }
                 let Some((sequence, published)) = state.advance(pts, crate::now()) else {
                     return Ok(false);
                 };
@@ -645,7 +725,14 @@ impl CameraSink<Frame> for Publisher {
                 picture.published = published;
                 picture.repeated = true;
                 true
-            } else if let Some(pts) = state.deferred.as_ref().map(|deferred| deferred.pts) {
+            } else if let Some((pts, cover_gen)) = state
+                .deferred
+                .as_ref()
+                .map(|deferred| (deferred.pts, deferred.cover_gen))
+            {
+                if !self.feed.cover_current(cover_gen) {
+                    return Ok(false);
+                }
                 let Some((sequence, published)) = state.advance(pts, crate::now()) else {
                     return Ok(false);
                 };

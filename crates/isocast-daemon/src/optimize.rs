@@ -49,16 +49,19 @@ enum CallerKind {
     Local,
     Remote,
     Plugin,
+    Mcp,
 }
 
 impl CallerKind {
     fn current() -> Self {
         if PluginCaller::current().is_some() {
             Self::Plugin
-        } else if crate::callers::current().is_local() {
-            Self::Local
-        } else {
+        } else if !crate::callers::current().is_local() {
             Self::Remote
+        } else if crate::callers::is_mcp() {
+            Self::Mcp
+        } else {
+            Self::Local
         }
     }
 }
@@ -273,6 +276,13 @@ fn plan_speed_test(
                      has no test mode and may go live)",
                 ));
             }
+            CallerKind::Mcp => {
+                return Err(not_permitted(format!(
+                    "allow_live: an upload test from an MCP client cannot publish to a custom \
+                     server (it has no test mode and may go live); run it in Isocast or with \
+                     `isocast` on {machine}"
+                )));
+            }
         }
     }
     let matching_dest = configured_dest
@@ -297,6 +307,11 @@ fn plan_speed_test(
                      setup's configured stream destination (it publishes with the stored stream \
                      key); leave out service and server"
                     .into(),
+                CallerKind::Mcp => format!(
+                    "an upload test from an MCP client goes only to the live setup's configured \
+                     stream destination (it publishes with the stored stream key); leave out \
+                     service and server, or test another server on {machine}"
+                ),
                 CallerKind::Local => String::new(),
             }));
         }
@@ -423,12 +438,16 @@ fn plan_speed_test(
             )));
         }
     }
-    // For `custom`, each server owns its own key: only reuse the configured
-    // destination's account when testing its own configured server.
+    // Reuse the configured destination's account only when testing its own
+    // configured server; overridden preset servers are host-scoped by
+    // `canvas_key_account` (official RTMPS ingests still map to the bare
+    // preset account).
     let (destination_id, account) = match matching_dest {
-        Some(dest) if service != StreamService::Custom || is_configured_server => {
-            (dest.id.clone(), dest.key_account.clone())
-        }
+        Some(dest) if is_configured_server => (dest.id.clone(), dest.key_account.clone()),
+        Some(dest) if service != StreamService::Custom => (
+            dest.id.clone(),
+            canvas_key_account(canvas, &dest.id, service, settings.server.as_deref()),
+        ),
         _ => (
             MAIN_DESTINATION.to_string(),
             canvas_key_account(
@@ -474,6 +493,10 @@ fn check_optimize_caller(
         CallerKind::Plugin => "server: optimize from a plugin uses the live setup's configured \
              stream destination; leave out service and server"
             .into(),
+        CallerKind::Mcp => format!(
+            "server: optimize from an MCP client uses the live setup's configured stream \
+             destination; leave out service and server, or choose another on {machine}"
+        ),
         CallerKind::Local => String::new(),
     }))
 }
@@ -979,7 +1002,7 @@ mod tests {
             SpeedTestPlan::Fallback(test) => assert!(!test.measured),
             other => panic!("expected Fallback, got {other:?}"),
         }
-        for caller in [CallerKind::Remote, CallerKind::Plugin] {
+        for caller in [CallerKind::Remote, CallerKind::Plugin, CallerKind::Mcp] {
             let err = plan(
                 &setup,
                 SpeedTestParams {
@@ -1045,7 +1068,7 @@ mod tests {
 
         // Restricted callers may test a configured secondary destination, but
         // cannot override its server.
-        for caller in [CallerKind::Remote, CallerKind::Plugin] {
+        for caller in [CallerKind::Remote, CallerKind::Plugin, CallerKind::Mcp] {
             assert!(matches!(
                 plan(
                     &setup,
@@ -1157,21 +1180,49 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.code, RpcError::NOT_PERMITTED, "{bad}");
         }
-        // Loopback Twitch override is allowed only with ISOCAST_STREAM_KEY.
-        assert!(matches!(
-            plan(
-                &setup,
-                SpeedTestParams {
-                    service: Some(StreamService::Twitch),
-                    server: Some("rtmp://127.0.0.1:1935/app".into()),
-                    ..Default::default()
-                },
-                CallerKind::Local,
-                true,
-            )
-            .unwrap(),
-            SpeedTestPlan::Run { .. }
-        ));
+        // Loopback Twitch override is allowed only with ISOCAST_STREAM_KEY,
+        // and uses the host-scoped key account (never the bare preset key).
+        match plan(
+            &setup,
+            SpeedTestParams {
+                destination: Some("twitch".into()),
+                server: Some("rtmp://127.0.0.1:1935/app".into()),
+                ..Default::default()
+            },
+            CallerKind::Local,
+            true,
+        )
+        .unwrap()
+        {
+            SpeedTestPlan::Run { account, .. } => {
+                assert_eq!(account, "twitch:rtmp://127.0.0.1/app [twitch]");
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+        // Overriding a configured loopback Twitch destination to an official
+        // ingest resolves the official bare account rather than the relay's.
+        let mut relay = setup.clone();
+        relay.stream.as_mut().unwrap().destinations[0].server =
+            Some("rtmp://127.0.0.1:19350/live".into());
+        match plan(
+            &relay,
+            SpeedTestParams {
+                destination: Some("twitch".into()),
+                server: Some("rtmps://iad05.contribute.live-video.net/app".into()),
+                ..Default::default()
+            },
+            CallerKind::Local,
+            false,
+        )
+        .unwrap()
+        {
+            SpeedTestPlan::Run { account, .. } => assert_eq!(account, "twitch [twitch]"),
+            other => panic!("expected Run, got {other:?}"),
+        }
+        {
+            let _mcp = crate::callers::enter_request_by(Some("mcp:test".into()));
+            assert_eq!(CallerKind::current(), CallerKind::Mcp);
+        }
 
         // Pasted keys and invalid URLs never echo the secret; Kick requires TLS.
         for pasted in [

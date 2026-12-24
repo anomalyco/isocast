@@ -33,20 +33,25 @@ use objc2_core_video::{
 // Distinct pictures per domain, not delivery counts. An auxiliary consumer
 // cannot spend a recording permit, even when both retain the same picture.
 // Eight producer slots cover history, the last picture and GPU submissions;
-// files keep 32 pictures, auxiliaries share another 16. Protected compositor
-// inputs reserve one cached picture plus their GPU window, for every canvas.
-// Thus a stalled passthrough ISO cannot stop the program reading its source.
+// files keep 32 pictures, auxiliaries share 16, and live stream/replay taps
+// keep a separate 16 so disposable monitors cannot starve a live stream and a
+// stalled stream cannot starve recording files. Protected compositor inputs
+// reserve one cached picture plus their GPU window, for every canvas. Thus a
+// stalled passthrough ISO cannot stop the program reading its source.
 // The physical bound is the SUM (the distinct union is usually much smaller).
-const LIMITS: [usize; 4] = [
+const DOMAINS: usize = 5;
+const LIMITS: [usize; DOMAINS] = [
     8,
     32,
     16,
     (isocast_engine::gpu::MAX_FRAMES_IN_FLIGHT + 1) * (isocast_protocol::MAX_EXTRA_CANVASES + 1),
+    16,
 ];
-const MAX_FRAMES_IN_FLIGHT: i32 = (LIMITS[0] + LIMITS[1] + LIMITS[2] + LIMITS[3]) as i32;
+const MAX_FRAMES_IN_FLIGHT: i32 =
+    (LIMITS[0] + LIMITS[1] + LIMITS[2] + LIMITS[3] + LIMITS[4]) as i32;
 /// `copy_native` pools (legacy AVAssetWriter and the virtual-camera helper)
 /// only ever hold transient production frames plus the recording reserve.
-const NATIVE_LIMITS: [usize; 4] = [LIMITS[0], LIMITS[1], 0, 0];
+const NATIVE_LIMITS: [usize; DOMAINS] = [LIMITS[0], LIMITS[1], 0, 0, 0];
 const NATIVE_MAX_FRAMES: i32 = (NATIVE_LIMITS[0] + NATIVE_LIMITS[1]) as i32;
 /// How long an unused buffer may sit in a `CVPixelBufferPool` before aging out.
 const MAX_BUFFER_AGE_SECS: f64 = 2.0;
@@ -99,8 +104,8 @@ pub(crate) fn stall_consumer(target: &str) {
 #[derive(Default)]
 struct Usage {
     next: u64,
-    frames: HashMap<u64, [usize; 4]>,
-    used: [usize; 4],
+    frames: HashMap<u64, [usize; DOMAINS]>,
+    used: [usize; DOMAINS],
     peak: usize,
     /// Distinct live buffers allocated from the owned `CVPixelBufferPool`
     /// (excludes zero-copy borrowed capture buffers).
@@ -110,9 +115,9 @@ struct Usage {
     last_flush: Option<Instant>,
     /// Threads blocked in `Budget::wrap` waiting for a production slot.
     waiters: usize,
-    refused: [u64; 4],
+    refused: [u64; DOMAINS],
     allocation_refused: u64,
-    notices: [Option<Instant>; 5],
+    notices: [Option<Instant>; DOMAINS + 1],
 }
 
 impl Usage {
@@ -141,7 +146,7 @@ pub(crate) struct Budget {
     size: (u32, u32),
     format: u32,
     owner: String,
-    limits: [usize; 4],
+    limits: [usize; DOMAINS],
     /// Application-owned reorder pictures held inside a decoder, in the
     /// same ledger as its returned pictures (not an unaccounted second pool).
     decoder_reorder: usize,
@@ -169,7 +174,7 @@ impl Budget {
         purpose: &'static str,
         size: (u32, u32),
         format: u32,
-        limits: [usize; 4],
+        limits: [usize; DOMAINS],
         decoder_reorder: usize,
         pool: Option<CFRetained<CVPixelBufferPool>>,
     ) -> Arc<Self> {
@@ -361,7 +366,7 @@ impl Budget {
     }
 }
 
-static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static REFUSED: [AtomicU64; DOMAINS] = [const { AtomicU64::new(0) }; DOMAINS];
 static ALLOCATION_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 // Every reference has a domain. A pool counts a distinct buffer once per
@@ -483,7 +488,7 @@ pub(crate) fn diagnostics() -> serde_json::Value {
             "decoder_reorder": pool.decoder_reorder,
             "production_reserve": pool.limit(0), "physical_limit": pool.physical_limit(),
             "production": used[0], "recording": used[1], "auxiliary": used[2],
-            "composition": used[3],
+            "composition": used[3], "streaming": used[4],
             "refused": refused, "allocation_refused": allocation_refused,
             "invariant": used.iter().enumerate().all(|(domain, used)| *used <= pool.limit(domain))
                 && distinct <= pool.physical_limit(),
@@ -492,9 +497,9 @@ pub(crate) fn diagnostics() -> serde_json::Value {
     serde_json::json!({
         "physical_limit": MAX_FRAMES_IN_FLIGHT, "production_reserve": LIMITS[0],
         "recording_reserve": LIMITS[1], "auxiliary_limit": LIMITS[2],
-        "composition_reserve": LIMITS[3],
+        "composition_reserve": LIMITS[3], "streaming_limit": LIMITS[4],
         "limits": "top-level reserves are defaults; each pool includes its decoder_reorder in production_reserve and physical_limit",
-        "refusal_domains": ["production", "recording", "auxiliary", "composition"],
+        "refusal_domains": ["production", "recording", "auxiliary", "composition", "streaming"],
         "counts": "distinct buffers; a shared picture counts once in each domain, once in the physical union",
         "refused": REFUSED.each_ref().map(|n| n.load(Ordering::Relaxed)),
         "allocation_refused": ALLOCATION_REFUSED.load(Ordering::Relaxed),
@@ -742,7 +747,7 @@ impl FramePool {
     fn ensure<'a>(
         pool: &'a mut Option<Self>,
         source: &CVPixelBuffer,
-        limits: [usize; 4],
+        limits: [usize; DOMAINS],
         purpose: &'static str,
     ) -> Result<&'a mut Self> {
         let size = (
@@ -780,7 +785,7 @@ impl FramePool {
     /// Non-blocking, watermark-gated zero-copy ingress for capture buffers.
     ///
     /// Borrows `source` directly (charging the same [`Budget`] and counting
-    /// `borrowed` across all four [`FrameUse`] domains until the final clone
+    /// `borrowed` across all five [`FrameUse`] domains until the final clone
     /// drops) while fewer than `max_borrowed` buffers are live and `source` is
     /// backed by a matching `IOSurface`. Otherwise reserves a pool buffer so
     /// the caller can copy outside its lock.
@@ -887,7 +892,7 @@ impl FramePool {
             width,
             height,
             kCVPixelFormatType_32BGRA,
-            [capacity.max(1), 0, 0, 0],
+            [capacity.max(1), 0, 0, 0, 0],
             false,
             "scratch",
         )
@@ -922,7 +927,7 @@ impl FramePool {
         width: u32,
         height: u32,
         pixel_format: u32,
-        limits: [usize; 4],
+        limits: [usize; DOMAINS],
         metal_compatible: bool,
         purpose: &'static str,
     ) -> Result<Self> {
@@ -1068,7 +1073,7 @@ impl isocast_engine::FramePool for FramePool {
             let notice = {
                 let mut state = self.budget.usage.lock().unwrap_or_else(|e| e.into_inner());
                 state.allocation_refused += 1;
-                state.notice(4)
+                state.notice(DOMAINS)
             };
             let opaque = self.budget.opaque_native.load(Ordering::Relaxed);
             if !opaque {
@@ -1164,11 +1169,11 @@ mod tests {
         let clone = live.clone();
         {
             let state = pool.budget.usage.lock().unwrap();
-            assert_eq!(state.used, [1, 1, 1, 0]);
+            assert_eq!(state.used, [1, 1, 1, 0, 0]);
             assert_eq!(state.frames.len(), 1);
         }
         drop((frame, recording, live));
-        assert_eq!(pool.budget.usage.lock().unwrap().used, [0, 1, 1, 0]);
+        assert_eq!(pool.budget.usage.lock().unwrap().used, [0, 1, 1, 0, 0]);
         drop((another_file, clone));
         assert!(pool.budget.usage.lock().unwrap().frames.is_empty());
     }
@@ -1183,7 +1188,7 @@ mod tests {
         let first = a.retain(FrameUse::Recording).unwrap();
         let second = b.retain(FrameUse::Recording).unwrap();
         drop((a, b));
-        assert_eq!(decoder.usage.lock().unwrap().used, [0, 1, 0, 0]);
+        assert_eq!(decoder.usage.lock().unwrap().used, [0, 1, 0, 0, 0]);
         assert_eq!(decoder.usage.lock().unwrap().frames.len(), 1);
         drop((first, second));
         assert!(decoder.usage.lock().unwrap().frames.is_empty());
@@ -1197,10 +1202,17 @@ mod tests {
             let frame = pool.take().unwrap().unwrap();
             auxiliary.push(frame.retain(FrameUse::Auxiliary).unwrap());
         }
+        let mut streaming = Vec::new();
+        for _ in 0..LIMITS[4] {
+            let frame = pool.take().unwrap().unwrap();
+            assert!(frame.retain(FrameUse::Auxiliary).is_none());
+            streaming.push(frame.retain(FrameUse::Streaming).unwrap());
+        }
         let mut recording = Vec::new();
         for _ in 0..LIMITS[1] {
             let frame = pool.take().unwrap().unwrap();
             assert!(frame.retain(FrameUse::Auxiliary).is_none());
+            assert!(frame.retain(FrameUse::Streaming).is_none());
             recording.push(frame.retain(FrameUse::Recording).unwrap());
         }
         let production: Vec<_> = (0..LIMITS[0])
@@ -1229,7 +1241,8 @@ mod tests {
         // Repeating an already permitted picture always succeeds, even full.
         assert!(recording[0].retain(FrameUse::Recording).is_some());
         assert!(auxiliary[0].retain(FrameUse::Auxiliary).is_some());
-        drop((production, recording, auxiliary, composition));
+        assert!(streaming[0].retain(FrameUse::Streaming).is_some());
+        drop((production, recording, auxiliary, composition, streaming));
         assert!(pool.budget.usage.lock().unwrap().frames.is_empty());
         assert!(pool.take().unwrap().is_some());
     }
@@ -1263,10 +1276,10 @@ mod tests {
         let a = native.insert(frame.clone(), 1);
         let b = native.insert(frame.clone(), 2);
         drop(frame);
-        assert_eq!(pool.budget.usage.lock().unwrap().used, [0, 1, 0, 0]);
+        assert_eq!(pool.budget.usage.lock().unwrap().used, [0, 1, 0, 0, 0]);
         drop(native.take(a).unwrap());
         assert!(native.take(a).is_none());
-        assert_eq!(pool.budget.usage.lock().unwrap().used, [0, 1, 0, 0]);
+        assert_eq!(pool.budget.usage.lock().unwrap().used, [0, 1, 0, 0, 0]);
         drop(native.drain());
         assert!(native.take(b).is_none());
         assert!(pool.budget.usage.lock().unwrap().frames.is_empty());
@@ -1441,6 +1454,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(sample.retain(FrameUse::Auxiliary).is_none());
+        assert!(sample.retain(FrameUse::Streaming).is_none());
         assert!(pool.take().unwrap().is_none());
         {
             let _ro = Locked::new(&sample.0, CVPixelBufferLockFlags::ReadOnly).unwrap();

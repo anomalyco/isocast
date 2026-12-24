@@ -1,0 +1,319 @@
+/// Lazy, reconnecting JSON-RPC 2.0 client over isocastd's local Unix socket.
+///
+/// Matches `isocast_protocol::api::socket_path()` and `isocast_client::Client`
+/// framing (one JSON-RPC 2.0 object per `\n`-delimited line, optional envelope
+/// `by` label). Opens zero sockets until a tool actually needs the daemon.
+namespace isocast_mcp
+
+priv const MAX_DAEMON_LINE: u64 = 32 * 1024 * 1024
+priv const SHRINK_THRESHOLD: u64 = 256 * 1024
+priv const READ_CHUNK: u64 = 16 * 1024
+
+priv const RPC_INVALID_REQUEST: i64 = -32600
+priv const RPC_METHOD_NOT_FOUND: i64 = -32601
+priv const RPC_INVALID_PARAMS: i64 = -32602
+priv const RPC_PARSE_ERROR: i64 = -32700
+priv const RPC_RESOURCE_NOT_FOUND: i64 = -32002
+
+priv struct RpcReply {
+    pub ok: bool,
+    pub not_running: bool,
+    pub code: i64,
+    pub error_msg: str,
+    pub result_json: std.bytes.Bytes,
+}
+
+priv fn rpc_err(code: i64, msg: str, not_running: bool) -> RpcReply {
+    RpcReply {
+        ok: false,
+        not_running,
+        code,
+        error_msg: msg.clone(),
+        result_json: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind is .Dir
+}
+
+/// Exact match for `isocast_protocol::api::socket_path()`.
+priv fn resolve_socket_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("ISOCAST_SOCKET") is .Some(p) {
+        return p.clone()
+    }
+    let home = std.sys.home_dir() ?? ""
+    if std.os.macos() {
+        return std.path.join(home, "Library/Application Support/Isocast/isocastd.sock")
+    }
+    if std.os.linux() {
+        if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(rt) {
+            if rt.starts_with("/") && is_dir_path(rt) {
+                return std.path.join(std.path.join(rt, "isocast"), "isocastd.sock")
+            }
+        }
+        let legacy = std.path.join(home, ".isocast")
+        if is_dir_path(legacy) {
+            return std.path.join(legacy, "isocastd.sock")
+        }
+        if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(dh) {
+            if dh.starts_with("/") {
+                return std.path.join(std.path.join(dh, "isocast"), "isocastd.sock")
+            }
+        }
+        return std.path.join(home, ".local/share/isocast/isocastd.sock")
+    }
+    std.path.join(home, ".isocast/isocastd.sock")
+}
+
+/// Holds at most one open Unix socket fd (`-1` when disconnected).
+/// Closed explicitly via `daemon_disconnect` on error, restart, and exit.
+priv struct DaemonConn {
+    pub raw_fd: i32,
+    pub next_id: u64,
+    pub socket_path: str,
+    pub tx: std.bytes.Bytes,
+    pub rx: std.bytes.Bytes,
+    pub had_large: bool,
+}
+
+priv fn daemon_new() -> DaemonConn {
+    DaemonConn {
+        raw_fd: -1,
+        next_id: 1,
+        socket_path: "",
+        tx: std.bytes.Bytes.new(),
+        rx: std.bytes.Bytes.new(),
+        had_large: false,
+    }
+}
+
+priv fn daemon_disconnect(mut c: DaemonConn) needs { std.sys.Net } {
+    if c.raw_fd >= 0 {
+        let fd = std.os.from_raw(c.raw_fd)
+        c.raw_fd = -1
+        std.sys.Net.close_quiet(move fd)
+    }
+    c.rx.clear()
+}
+
+priv fn daemon_shrink(mut c: DaemonConn) -> bool {
+    let big = c.had_large || c.tx.cap() > SHRINK_THRESHOLD || c.rx.cap() > SHRINK_THRESHOLD
+    if c.tx.cap() > SHRINK_THRESHOLD {
+        c.tx = std.bytes.Bytes.new()
+    }
+    if c.rx.cap() > SHRINK_THRESHOLD && c.rx.is_empty() {
+        c.rx = std.bytes.Bytes.new()
+    }
+    c.had_large = false
+    big
+}
+
+/// Check whether a reused idle socket was closed (or sent unexpected bytes)
+/// before we write the next request.
+priv fn daemon_socket_alive(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let probe = std.bytes.Bytes.new()
+    let alive = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let got = try std.sys.Net.recv_upto(fd, mut probe, 1)
+        std.sys.Net.set_nonblocking(fd, false)?
+        match got {
+            .Err(e) => e.kind is .WouldBlock || e.kind.is_interrupted(),
+            .Ok(_) => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
+    alive
+}
+
+priv fn daemon_ensure_connected(mut c: DaemonConn) -> Result<bool, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net }
+{
+    if c.raw_fd >= 0 {
+        if c.rx.is_empty() && daemon_socket_alive(c.raw_fd) {
+            return .Ok(true)
+        }
+        daemon_disconnect(mut c)
+    }
+    if c.socket_path.is_empty() {
+        c.socket_path = resolve_socket_path()
+    }
+    let path = c.socket_path.clone()
+    let fd = std.sys.Unix.connect(path) catch {
+        e => {
+            let reason = e.kind.message()
+            return .Err("isocastd is not running or unreachable at $path ($reason); start Isocast or run `isocast status`")
+        },
+    }
+    c.raw_fd = std.os.into_raw(move fd)
+    .Ok(false)
+}
+
+priv fn is_safe_retry_method(method: str) -> bool {
+    match method {
+        "overview" | "status" | "get" | "devices" | "plan" | "hello" | "engine"
+        | "doctor" | "permissions" | "snapshot" | "frame" | "history_list"
+        | "history_diff" | "library" | "library_get" | "plugin_list" | "data_get"
+        | "logs" | "hotkeys_get" | "hotkeys_actions" | "template_list"
+        | "show_list" | "show_get" | "show_chapters" | "cue_list" | "folder_roots"
+        | "files_roots" | "files_list" | "replay_status" | "websocket_status"
+        | "remote_status" | "remote_clients" | "virtual_camera_status"
+        | "debug_status" | "machine_profile" | "encoder_options" | "gpu_adapter"
+        | "list_projects" | "estimate_capacity" | "obs_discover"
+        | "projector_list" | "chat_read" => true,
+        _ => false,
+    }
+}
+
+/// 0 = ok (line in c.rx[0..nl]), 1 = send_failed, 2 = eof_empty, 3 = io_or_too_long
+priv fn daemon_exchange_once(mut c: DaemonConn, mut nl_out: u64, mut err_out: str) -> u8
+    needs { std.sys.Net }
+{
+    let fd = std.os.from_raw(c.raw_fd)
+    let send_res = try std.sys.Net.send(fd, c.tx.view_of())
+    if send_res is .Err(se) {
+        let _ = std.os.into_raw(move fd)
+        err_out = "lost the connection to isocastd: ${se.kind.message()}"
+        return 1
+    }
+    c.rx.clear()
+    let status: u8 = 0
+    loop {
+        let prev = c.rx.len()
+        if prev >= MAX_DAEMON_LINE {
+            err_out = "isocastd response exceeded 32 MiB limit"
+            status = 3
+            break
+        }
+        let want = std.num.min(READ_CHUNK, MAX_DAEMON_LINE - prev)
+        let r = try std.sys.Net.recv_upto(fd, mut c.rx, want)
+        match r {
+            .Err(re) => {
+                if re.kind.is_interrupted() { continue }
+                err_out = "lost the connection to isocastd: ${re.kind.message()}"
+                status = if prev == 0 { 2 } else { 3 }
+                break
+            },
+            .Ok(n) => {
+                if n == 0 {
+                    err_out = "isocastd closed the connection"
+                    status = if prev == 0 { 2 } else { 3 }
+                    break
+                }
+                let view = c.rx.view_of()
+                let pos = std.bytes.find_byte(view, prev, view.len(), '\n')
+                if pos < view.len() {
+                    nl_out = pos
+                    status = 0
+                    break
+                }
+            },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    status
+}
+
+/// Call one engine JSON-RPC 2.0 method. `params_raw` is empty for omitted
+/// `params`, otherwise a single valid JSON value (already policy-checked).
+priv fn daemon_call(
+    mut c: DaemonConn,
+    method: str,
+    params_raw: [u8],
+    caller_by: str,
+    sensitive: bool,
+) -> RpcReply needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let id = c.next_id
+    c.next_id += 1
+    c.tx.clear()
+    c.tx.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    c.tx.push_u64(id)
+    c.tx.push_str(",\"method\":")
+    std.json.push_str(mut c.tx, method)
+    if !caller_by.is_empty() {
+        c.tx.push_str(",\"by\":")
+        std.json.push_str(mut c.tx, caller_by)
+    }
+    if params_raw.len() > 0 {
+        c.tx.push_str(",\"params\":")
+        c.tx.push_bytes(params_raw)
+    }
+    c.tx.push_str("}\n")
+
+    let attempt: u64 = 0
+    let nl: u64 = 0
+    let err_msg = ""
+    let ok_line = false
+    let not_running = false
+    while attempt < 2 {
+        let conn_res = daemon_ensure_connected(mut c)
+        let reused = match conn_res {
+            .Ok(r) => r,
+            .Err(em) => {
+                err_msg = em.clone()
+                not_running = true
+                break
+            },
+        }
+        let st = daemon_exchange_once(mut c, mut nl, mut err_msg)
+        if st == 0 {
+            ok_line = true
+            break
+        }
+        daemon_disconnect(mut c)
+        let can_retry = attempt == 0 && reused && (st == 1 || (st == 2 && is_safe_retry_method(method)))
+        if !can_retry { break }
+        attempt += 1
+    }
+    if sensitive {
+        c.tx.zeroize()
+    }
+    c.tx.clear()
+    if !ok_line {
+        return rpc_err(-32000, err_msg, not_running)
+    }
+    if nl > SHRINK_THRESHOLD {
+        c.had_large = true
+    }
+    let line = c.rx.view_range(0, nl)
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line, opts) catch {
+        std.json.Bad { .. } => {
+            daemon_disconnect(mut c)
+            return rpc_err(-32000, "isocastd sent an unreadable response", false)
+        },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        daemon_disconnect(mut c)
+        return rpc_err(-32000, "isocastd sent an unreadable response", false)
+    }
+    if root.get("id") is .Some(rid) {
+        if rid.as_u64() != .Some(id) {
+            daemon_disconnect(mut c)
+            return rpc_err(-32000, "isocastd returned a mismatched response id", false)
+        }
+    }
+    if root.get("error") is .Some(ev) && !ev.is_null() {
+        let code = if ev.get("code") is .Some(cv) { cv.as_i64() ?? -32000 } else { -32000 }
+        let msg = if ev.get("message") is .Some(mv) { mv.as_str() ?? "engine error" } else { "engine error" }
+        c.rx.clear()
+        return rpc_err(code, msg, false)
+    }
+    let out = std.bytes.Bytes.new()
+    if root.get("result") is .Some(rv) {
+        let rb = rv.raw_bytes()
+        out.reserve(rb.len())
+        out.push_bytes(rb)
+    } else {
+        out.push_str("null")
+    }
+    c.rx.clear()
+    RpcReply { ok: true, not_running: false, code: 0, error_msg: "", result_json: move out }
+}

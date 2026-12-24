@@ -230,7 +230,11 @@ impl Process {
                 .name("browser-helper-log".into())
                 .spawn(move || {
                     for line in BufReader::new(err).lines().map_while(Result::ok) {
-                        isocast_diagnostics::diagnostic!("info"; "isocast-browser: {line}");
+                        if line.starts_with("warning: ") {
+                            isocast_diagnostics::diagnostic!("warn"; "isocast-browser: {line}");
+                        } else {
+                            isocast_diagnostics::diagnostic!("info"; "isocast-browser: {line}");
+                        }
                         let mut kept = keep.lock().unwrap_or_else(|e| e.into_inner());
                         if kept.len() < 8192 {
                             kept.push_str(&line);

@@ -1377,7 +1377,7 @@ pub(crate) fn open_with_claims<P: Platform>(
     timeline: &Arc<Timeline>,
     data: &Arc<DataStore>,
     budget: SourceOpenBudget,
-    claims: Option<Arc<parking_lot::Mutex<DeviceClaims>>>,
+    claims: Option<Arc<crate::record::Lock<DeviceClaims>>>,
 ) -> Result<Opened<P>> {
     let kind = setup.source(id).map(|s| &s.kind);
     let permission = kind.and_then(|kind| platform.source_permission(kind));
@@ -1484,7 +1484,7 @@ fn open_native<P: Platform>(
     id: &str,
     timeline: &Arc<Timeline>,
     data: &Arc<DataStore>,
-    claims: Option<&Arc<parking_lot::Mutex<DeviceClaims>>>,
+    claims: Option<&Arc<crate::record::Lock<DeviceClaims>>>,
 ) -> Result<Opened<P>> {
     let Some(source) = setup.source(id) else {
         let ids: Vec<&str> = setup.sources.iter().map(|s| s.id.as_str()).collect();
@@ -3155,7 +3155,7 @@ fn media<P: Platform>(
     settings: &MediaSource,
     setup: &Setup,
     timeline: &Arc<Timeline>,
-    stinger: Option<(MediaInfo, Arc<parking_lot::Mutex<StingerAudio>>)>,
+    stinger: Option<(MediaInfo, Arc<crate::record::Lock<StingerAudio>>)>,
 ) -> Result<Opened<P>> {
     let files: Vec<std::path::PathBuf> = settings.files.iter().map(|f| expand_home(f)).collect();
     // Every file is checked now, so a missing one fails before recording.
@@ -3465,7 +3465,7 @@ pub(crate) fn stinger<P: Platform>(
     id: &str,
     file: &str,
     timeline: &Arc<Timeline>,
-    sound: &Arc<parking_lot::Mutex<StingerAudio>>,
+    sound: &Arc<crate::record::Lock<StingerAudio>>,
 ) -> Result<Stinger<P>> {
     let kind = SourceKind::Media(MediaSource {
         files: vec![file.to_string()],
@@ -3502,7 +3502,7 @@ fn stinger_native<P: Platform>(
     id: &str,
     file: &str,
     timeline: &Arc<Timeline>,
-    sound: Arc<parking_lot::Mutex<StingerAudio>>,
+    sound: Arc<crate::record::Lock<StingerAudio>>,
 ) -> Result<Stinger<P>> {
     let info = platform.media_info(&expand_home(file))?;
     if info.video.is_none() {
@@ -3539,7 +3539,7 @@ struct Playlist {
     repeat: bool,
     /// Play from the start each time it comes on air, and only then.
     restart: bool,
-    stinger: Option<Arc<parking_lot::Mutex<StingerAudio>>>,
+    stinger: Option<Arc<crate::record::Lock<StingerAudio>>>,
     /// When this source instance opened, so reopening while already on air
     /// starts from now in A/V sync instead of replaying past time.
     opened_at: Time,

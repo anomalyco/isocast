@@ -17,8 +17,10 @@ is enabled, **Publish to Anomaly** separately mirrors the latest stable
 installers after publication. It can be retried from `main`.
 
 No pull requests or self-hosted machines run this job. Actions are pinned
-to commit SHAs. The job has `contents: write`; workflow defaults are read-only.
-It waits at the **release** environment before receiving its secrets. A
+to commit SHAs. The job has `id-token: write` and `contents: write`; workflow
+defaults are read-only. It waits at the **release** environment before assuming
+its AWS role (`isocast-release`) to read secrets from AWS Secrets Manager (the
+GitHub environment itself holds no secrets). A
 workflow-wide concurrency group serializes tag pushes and manual reruns.
 The DMG's app carries the virtual camera's CMIO extension
 (`dev.isocast.isocastd.camera`) inside its engine helper, which activates it
@@ -82,8 +84,10 @@ are bounded. Nothing is force-terminated. A remaining executable/DLL lock
 blocks replacement. Uninstall removes only packaged files and the shortcut;
 it does not remove `%LOCALAPPDATA%\Isocast` (the engine's existing state root),
 recordings, credentials or unknown files inside the installation directory.
-`isocast engine shutdown --json` and MCP's `shutdown_idle_daemon` expose that
-same non-launching idle shutdown for maintenance.
+`isocast engine shutdown --json` and, under `isocast mcp --tools all`,
+`shutdown_idle_daemon` expose that same non-launching idle shutdown for
+maintenance (the default MCP `call` tool accepts `method: "shutdown_if_idle"`,
+though `call` launches the daemon if none is running).
 
 **Windows updates are manual checks for now.** Settings → General → Check
 for Updates uses pinned **WinSparkle 0.9.4**. Its Ed25519 verifier uses the
@@ -244,33 +248,57 @@ top of the page). Use a **team** key: this workflow passes both `--key-id`
 and `--issuer`. It does not need an Apple ID password or local notarytool
 profile. Team ID is **9G68SMNHEU**.
 
-### 4. Add the six environment secrets
+### 4. Store the signing secrets in AWS Secrets Manager and set `APPLE_TEAM_ID`
+
+`.github/workflows/release.yml` reads release credentials
+from **AWS Secrets Manager** in `us-east-1` as plain-string secrets
+(`parse-json-secrets: false`) named `isocast/release/<NAME>`, using the
+`release` environment's OIDC role
+(`arn:aws:iam::604439173067:role/github/isocast-release`). The GitHub `release`
+environment holds **no** secrets: do not run `gh secret set --env release`,
+which leaves the old AWS value active and creates an unused copy in GitHub.
+`APPLE_TEAM_ID` is a GitHub Actions variable (`vars.APPLE_TEAM_ID`), not a
+secret; check `gh variable list --repo anomalyco/isocast` first if it is
+already set at the repository level.
 
 Private folder: `$HOME/.config/isocast-release-secrets` (directory mode
-700, files 600). The two files are encoded inside a subshell (so the
-`umask` does not outlive the block) and read from disk. The three `gh
-secret set` lines without a file show gh's hidden **Paste your secret:**
-prompt; paste, in that order, the `.p12` export password, the Key ID and
-the Issuer ID, so they never exist as files or in shell history. The last
-command must list all six names. Run with shell tracing off; nothing here
-prints a secret (`gh secret set` also trims a trailing newline from piped
-input). The command blocks in this document have no comments and are
-meant to be pasted whole into an interactive zsh with default options.
+700, files 600). Sign in to the AWS CLI with write access to
+`isocast/release/*` in account `604439173067` (`us-east-1`). The two files are
+encoded to single-line base64 with no trailing newline inside a subshell (so
+the `umask` does not outlive the block; `release.yml` decodes them with
+`validate=True`, which rejects newlines) and uploaded via `file://` so values
+stay out of command arguments and shell history. The loop prompts silently for
+the `.p12` export password, the Key ID and the Issuer ID, writes each to a
+temporary mode-600 file with no trailing newline, uploads it and deletes the
+file. `put-secret-value` updates an existing secret (for a brand-new secret,
+use `create-secret --name` instead of `put-secret-value --secret-id`) and
+prints only metadata, never the value. Run with shell tracing off. The command
+blocks in this document have no comments and are meant to be pasted whole into
+an interactive zsh with default options.
 
 ```sh
 secrets="$HOME/.config/isocast-release-secrets"
 ( umask 077 && chmod 700 "$secrets" &&
   chmod 600 "$secrets/developer-id.p12" "$secrets/AuthKey.p8" &&
   base64 < "$secrets/developer-id.p12" | tr -d '\n' > "$secrets/p12.base64" &&
-  base64 < "$secrets/AuthKey.p8" | tr -d '\n' > "$secrets/p8.base64" )
-gh secret set DEVELOPER_ID_P12_BASE64 --repo anomalyco/isocast --env release < "$secrets/p12.base64"
-gh secret set DEVELOPER_ID_P12_PASSWORD --repo anomalyco/isocast --env release
-gh secret set APPLE_API_KEY_P8_BASE64 --repo anomalyco/isocast --env release < "$secrets/p8.base64"
-gh secret set APPLE_API_KEY_ID --repo anomalyco/isocast --env release
-gh secret set APPLE_API_ISSUER_ID --repo anomalyco/isocast --env release
-gh secret set APPLE_TEAM_ID --repo anomalyco/isocast --env release --body 9G68SMNHEU
-gh secret list --repo anomalyco/isocast --env release
-rm "$secrets/p12.base64" "$secrets/p8.base64"
+  base64 < "$secrets/AuthKey.p8" | tr -d '\n' > "$secrets/p8.base64" ) &&
+  aws secretsmanager put-secret-value --region us-east-1 --secret-id isocast/release/DEVELOPER_ID_P12_BASE64 --secret-string "file://$secrets/p12.base64" &&
+  aws secretsmanager put-secret-value --region us-east-1 --secret-id isocast/release/APPLE_API_KEY_P8_BASE64 --secret-string "file://$secrets/p8.base64"
+rm -f "$secrets/p12.base64" "$secrets/p8.base64"
+for name in DEVELOPER_ID_P12_PASSWORD APPLE_API_KEY_ID APPLE_API_ISSUER_ID; do
+  printf 'Paste %s: ' "$name"
+  IFS= read -rs val </dev/tty
+  printf '\n'
+  ( umask 077 && printf '%s' "$val" > "$secrets/value.tmp" )
+  unset val
+  aws secretsmanager put-secret-value --region us-east-1 --secret-id "isocast/release/$name" --secret-string "file://$secrets/value.tmp"
+  rc=$?
+  rm -f "$secrets/value.tmp"
+  [ "$rc" -eq 0 ] || break
+done
+gh variable set APPLE_TEAM_ID --repo anomalyco/isocast --env release --body 9G68SMNHEU
+aws secretsmanager list-secrets --region us-east-1 --filters Key=name,Values=isocast/release/ --query 'SecretList[].Name' --output text
+gh variable list --repo anomalyco/isocast --env release
 ```
 
 Then clean the folder: the two `.base64` files are already gone. Store
@@ -290,7 +318,8 @@ random keychain password/identity, and imports into a temporary keychain.
 removes the certificate/API-key files, including after failures.
 Credentials are not placed in Cargo/Homebrew caches or passed to the
 recording daemon. Rotate/revoke the certificate and API key in Apple's
-portals and replace the environment secrets when necessary.
+portals and replace the `isocast/release/*` secrets in AWS Secrets Manager
+(not GitHub environment secrets) when necessary.
 
 ### 4a. The virtual camera's two provisioning profiles
 
@@ -309,23 +338,30 @@ login keychain's "Developer ID Application: Ryan Vogel (9G68SMNHEU)").
 A profile's own expiry (2044) is not the limit: the portal only lets you
 download it until its certificate expires, so **renewing or replacing the
 signing certificate means regenerating both profiles for the new one and
-replacing both secrets** (`release-profiles --identity` refuses profiles
+replacing both `isocast/release/*` secrets in AWS Secrets Manager**
+(`release-profiles --identity` refuses profiles
 without the signing certificate). The profiles: **Isocast Engine Developer ID** for
 `dev.isocast.isocastd` with the **System Extension** capability, and
 **Isocast Virtual Camera Developer ID** for `dev.isocast.isocastd.camera`
 (no capabilities; the Team-ID-prefixed app group
 `9G68SMNHEU.dev.isocast.isocastd` needs no registration). Then keep them
-where local builds look and add them as two more environment secrets:
+where local builds look and store them as two more `isocast/release/*` secrets
+in AWS Secrets Manager (`us-east-1`; use `create-secret --name` instead of
+`put-secret-value --secret-id` only when creating a secret for the first time):
 
 ```sh
 secrets="$HOME/.config/isocast-release-secrets"
 ( umask 077 &&
   mv "$HOME/Downloads/Isocast_Engine_Developer_ID.provisionprofile" "$secrets/isocast-engine.provisionprofile" &&
   mv "$HOME/Downloads/Isocast_Virtual_Camera_Developer_ID.provisionprofile" "$secrets/isocast-camera.provisionprofile" &&
-  chmod 600 "$secrets"/isocast-*.provisionprofile )
-python3 scripts/vcam-package.py release-profiles "$secrets/isocast-engine.provisionprofile" "$secrets/isocast-camera.provisionprofile" --identity "Developer ID Application: Ryan Vogel (9G68SMNHEU)"
-base64 < "$secrets/isocast-engine.provisionprofile" | tr -d '\n' | gh secret set ENGINE_PROVISIONING_PROFILE_B64 --repo anomalyco/isocast --env release
-base64 < "$secrets/isocast-camera.provisionprofile" | tr -d '\n' | gh secret set CAMERA_PROVISIONING_PROFILE_B64 --repo anomalyco/isocast --env release
+  chmod 600 "$secrets"/isocast-*.provisionprofile ) &&
+  python3 scripts/vcam-package.py release-profiles "$secrets/isocast-engine.provisionprofile" "$secrets/isocast-camera.provisionprofile" --identity "Developer ID Application: Ryan Vogel (9G68SMNHEU)" &&
+  ( umask 077 &&
+    base64 < "$secrets/isocast-engine.provisionprofile" | tr -d '\n' > "$secrets/engine-profile.base64" &&
+    base64 < "$secrets/isocast-camera.provisionprofile" | tr -d '\n' > "$secrets/camera-profile.base64" ) &&
+  aws secretsmanager put-secret-value --region us-east-1 --secret-id isocast/release/ENGINE_PROVISIONING_PROFILE_B64 --secret-string "file://$secrets/engine-profile.base64" &&
+  aws secretsmanager put-secret-value --region us-east-1 --secret-id isocast/release/CAMERA_PROVISIONING_PROFILE_B64 --secret-string "file://$secrets/camera-profile.base64"
+rm -f "$secrets/engine-profile.base64" "$secrets/camera-profile.base64"
 ```
 
 (Use the downloaded files' actual names in the two `mv` lines.) The check
@@ -352,7 +388,9 @@ signed by team 9G68SMNHEU (the team is compared only when the EdDSA check
 fails, Sparkle's key-rotation fallback). Developer ID signing and
 notarization are what this pipeline guarantees for the releases it makes;
 whoever holds the private key can ship anything to every tester. Keep it
-only in the `release` environment (Ryan as required reviewer) and
+only in AWS Secrets Manager as `isocast/release/SPARKLE_ED_PRIVATE_KEY`
+(read by the `release` environment's `isocast-release` role in `release.yml`
+and `refresh-appcast.yml`, with Ryan as required reviewer) and
 1Password. Make it once, on your Mac, then never again (a lost key means
 updates can only change keys through a Developer ID-signed DMG; keep the
 1Password copy). `generate_keys` stores the key in your login keychain
@@ -369,16 +407,21 @@ cd "$HOME/dev/isocast" &&
   scripts/sparkle/sparkle.sh public-key &&
   rm -f "$HOME/.config/isocast-release-secrets/sparkle-ed.key" &&
   ( umask 077 && "$dist/bin/generate_keys" -x "$HOME/.config/isocast-release-secrets/sparkle-ed.key" ) &&
-  gh secret set SPARKLE_ED_PRIVATE_KEY --repo anomalyco/isocast --env release < "$HOME/.config/isocast-release-secrets/sparkle-ed.key" &&
+  aws secretsmanager put-secret-value --region us-east-1 --secret-id isocast/release/SPARKLE_ED_PRIVATE_KEY --secret-string "file://$HOME/.config/isocast-release-secrets/sparkle-ed.key" &&
   rm "$HOME/.config/isocast-release-secrets/sparkle-ed.key" &&
   git commit scripts/sparkle/public-ed-key.txt -m 'Sparkle: the release update key (public half)'
 ```
 
-The printed line is the public key (fine to share). Save the keychain item
-"Private key for signing Sparkle updates" to 1Password. Until the public
-key is committed, Developer ID builds stop at once with "no Sparkle public
-key"; `gh secret list` must now show nine names (step 4's six, 4a's two
-and this one).
+(For a brand-new secret, use `create-secret --name` instead of
+`put-secret-value --secret-id`; if the upload fails, remove
+`sparkle-ed.key` before retrying.) The printed line is the public key (fine to
+share). Save the keychain item "Private key for signing Sparkle updates" to
+1Password. Until the public key is committed, Developer ID builds stop at once
+with "no Sparkle public key". `aws secretsmanager list-secrets` for
+`isocast/release/` must now show eight names (step 4's five, 4a's two and
+`SPARKLE_ED_PRIVATE_KEY`), alongside the `APPLE_TEAM_ID` GitHub variable
+(`vars.APPLE_TEAM_ID`); `gh secret list --repo anomalyco/isocast --env release`
+stays empty.
 
 ### 6. First hosted run
 
@@ -546,27 +589,27 @@ an Apple ID app-specific password. Rotate it once the hosted run works:
      version's new features are added, and anything still unreleased sits
      under "coming";
    - the screenshots show this version's app: retake any that changed (new
-     buttons, dialogs, layout) from the release build with `scripts/snapshot.sh` against an isolated
-     engine;
+     buttons, dialogs, layout) with `scripts/snapshot.sh` against an isolated
+     engine, using a default-features (`tooling`) build of `isocast-rune`
+     (e.g. `cargo build --release`), not `scripts/release.sh`'s
+     `--no-default-features` binary;
    - the Isocast vs OBS table, FAQ, requirements and benchmark numbers are
      still true; every image link resolves and has alt text.
    Commit it as `README: <version>` (or "README checked for <version>, no
    changes"), publish the snapshot, and only then publish the release.
-8. **After publishing, bump the website's version and redeploy.** The site
-   names the version in one place: `data-version` on the meta line in
-   `website/public/index.html`. The Download buttons and the Linux
-   section's links are built from it
-   (`releases/download/vX.Y.Z/Isocast-X.Y.Z-arm64.dmg`, the four
-   `isocast-X.Y.Z-<distro>-<arch>.deb` and `SHA256SUMS`), so check those
-   URLs download and commit `website: X.Y.Z`. Then, on main, deploy from
-   `website/` with the `cf` CLI's `work` profile
-   ([docs/website.md](website.md)):
-   ```sh
-   npm ci && npm run check    # cf deploy --dry-run --profile work: uploads nothing
-   npm run deploy             # cf deploy --profile work
-   ```
-   Also check the page's claims against the release notes, as for the
-   README.
+8. **After publishing, check the website.** `website/public/index.html` no
+   longer carries a `data-version` attribute: `website/public/boot.js`
+   resolves Mac (`-arm64.dmg`) and Windows (`-windows-x64-setup.exe`)
+   downloads from GitHub's `releases/latest` API (falling back to the latest
+   release page) and sends Linux straight to `releases/latest` so visitors can
+   pick the Ubuntu 24.04 or Debian 12 `.deb`, tarball and `SHA256SUMS`. Check
+   that those downloads resolve and check `index.html` and `llms.txt` claims
+   against the release notes, as for the README. (The embedded Rune WASM demo
+   in `website/public/` is a prebuilt `0.0.11` bundle and is not rebuilt
+   automatically by a release.) If you edit `website/`, push to `main`:
+   `.github/workflows/deploy-website.yml` (**Deploy website**) deploys
+   automatically on pushes touching `website/**` (or via `workflow_dispatch`)
+   using a short-lived Cloudflare token ([docs/website.md](website.md)).
 
 Manual retry of an **existing tag** (also requires environment approval):
 

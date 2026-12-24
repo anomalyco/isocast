@@ -170,8 +170,9 @@ Background daemons' native `.ips` reports can land in
 `/Library/Logs/DiagnosticReports`, not the user's `~/Library/Logs/DiagnosticReports`;
 both locations are collected when readable. macOS can write these tens of
 seconds after the crash; generating another report later includes them.
-On Linux, native crashes of `isocastd`, `isocast`, `isocast-app`, `isocast-ui`
-and `isocast-browser` are read with `coredumpctl` (systemd 248 or newer) when it
+On Linux, native crashes of `isocastd`, `isocast`, `isocast-app`, `isocast-ui`,
+`isocast-rune`, `isocast-browser`, `isocast-media` and `isocast-vst2` are read
+with `coredumpctl` (systemd 248 or newer) when it
 is installed; the backtrace needs the binary's symbols. Like macOS reports,
 they are collected only while the engine is reachable.
 

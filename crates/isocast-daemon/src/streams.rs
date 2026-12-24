@@ -193,6 +193,14 @@ impl Output {
             Self::TestJoin { status, .. } => status.is_active(),
         }
     }
+
+    fn has_been_live(&self) -> bool {
+        matches!(
+            self,
+            Self::Running(stream)
+                if stream.has_been_live() || stream.governor_state() == StreamState::Live
+        )
+    }
 }
 
 /// Use the running destination's actual service and connection layout:
@@ -329,7 +337,7 @@ impl KeyStatusCache {
     }
 }
 
-fn current_key_epoch() -> u64 {
+pub(crate) fn current_key_epoch() -> u64 {
     let mut checked = crate::KEY_CHECKED.lock();
     let map = checked.get_or_insert_with(HashMap::new);
     if let Some((_, Some(tag))) = map.get(KEY_EPOCH_SENTINEL)
@@ -471,14 +479,14 @@ pub(crate) fn canvas_statuses(state: &State, canvas: CanvasId) -> Vec<StreamStat
     out
 }
 
-/// What `status.stream` says: the main destination's status (or, with no
-/// `[stream]` left in the setup, the first stream still known).
-pub(crate) fn stream_status(state: &State) -> Option<StreamStatus> {
-    let statuses = stream_statuses(state);
+/// What `status.stream` says, given `stream_statuses(state)`: the main
+/// destination's status (or, with no `[stream]` left in the setup, the first
+/// stream still known).
+pub(crate) fn stream_status(statuses: &[StreamStatus]) -> Option<StreamStatus> {
     statuses
         .iter()
         .find(|status| status.id == MAIN_DESTINATION)
-        .or(statuses.first())
+        .or_else(|| statuses.first())
         .cloned()
 }
 
@@ -507,6 +515,57 @@ impl State {
         self.streams
             .iter()
             .any(|(key, output)| slot_canvas(key).0 == canvas && output.is_active())
+    }
+
+    /// An active stream on any canvas has reached `StreamState::Live` (flipped
+    /// atomically with `output_run` / `stream_starts` under `state`).
+    pub(crate) fn streaming_started(&self) -> bool {
+        self.streams
+            .iter()
+            .any(|(key, output)| output.is_active() && self.stream_reported.is_cue_started(key))
+    }
+
+    /// An active stream on `canvas` has reached `StreamState::Live`.
+    pub(crate) fn streaming_started_on(&self, canvas: CanvasId) -> bool {
+        self.streams.iter().any(|(key, output)| {
+            slot_canvas(key).0 == canvas
+                && output.is_active()
+                && self.stream_reported.is_cue_started(key)
+        })
+    }
+
+    /// Advance cue-binding counters the first time an installed, still-active
+    /// stream generation reaches `StreamState::Live`. Destinations from the
+    /// same `stream_start` batch share one bump while the canvas stays live.
+    fn note_stream_live(&mut self, canvas: CanvasId, slot_id: &str, generation: u64) -> bool {
+        if self.stream_reported.is_cue_started_gen(slot_id, generation) {
+            return true;
+        }
+        if !self
+            .streams
+            .iter()
+            .any(|(key, output)| key == slot_id && output.is_active())
+        {
+            return false;
+        }
+        let Some(batch) = self.stream_reported.pending_cue_batch(slot_id, generation) else {
+            return false;
+        };
+        let show = self.cue_show();
+        let was_started_on_canvas = self.streaming_started_on(canvas);
+        self.stream_reported.mark_cue_started(slot_id, generation);
+        let already_counted = batch.swap(true, Ordering::Relaxed);
+        self.output_run = show;
+        if !already_counted || !was_started_on_canvas {
+            *self.stream_starts.entry(canvas).or_default() += 1;
+        }
+        true
+    }
+
+    fn note_stream_live_current(&mut self, canvas: CanvasId, slot_id: &str) {
+        if let Some(generation) = self.stream_reported.cue_slot_generation(slot_id) {
+            self.note_stream_live(canvas, slot_id, generation);
+        }
     }
 }
 
@@ -585,6 +644,7 @@ impl Daemon {
         let daemon = Arc::downgrade(self);
         let attributed = slot_id.to_string();
         let last_vod = parking_lot::Mutex::new(None);
+        let cue_noted = AtomicBool::new(false);
         let on_change: OnChange = Box::new(move |status| {
             if let Some(daemon) = daemon.upgrade() {
                 let mut stream = status.clone();
@@ -592,6 +652,13 @@ impl Daemon {
                 match stream.state {
                     StreamState::Live => {
                         daemon.record_live_stream(&attributed, generation, &stream);
+                        // Called after `record_live_stream` drops `live_streams`
+                        // to preserve the `state` -> `live_streams` lock order.
+                        if !cue_noted.load(Ordering::Relaxed)
+                            && daemon.note_stream_cue_live(canvas, &attributed, generation)
+                        {
+                            cue_noted.store(true, Ordering::Relaxed);
+                        }
                     }
                     StreamState::Reconnecting => {
                         daemon.mark_reconnecting_live_stream(&attributed, generation);
@@ -756,7 +823,7 @@ impl Daemon {
         }
         let engine = self.ensure_engine()?;
         let mut cancelled_any = false;
-        let (pairs, recheck_capacity) = {
+        let (pairs, recheck_capacity, refreshed_keys) = {
             let mut state = self.state.lock();
             if let Some(err) = self.stream_start_block(&state, canvas, &token, &engine) {
                 guard.finish(&mut state);
@@ -812,13 +879,6 @@ impl Daemon {
                         return Err(err);
                     }
                 };
-                for (destination, key) in fresh.iter().zip(&fresh_keys) {
-                    isocast_diagnostics::redact::remember_secret(
-                        key_service(),
-                        &destination.key_account,
-                        key,
-                    );
-                }
                 fresh.into_iter().zip(fresh_keys).collect()
             } else {
                 let mut kept = Vec::new();
@@ -863,8 +923,17 @@ impl Daemon {
                     prepare_stream_capacity(&state, canvas, &dests).map(|check| (check, dests))
                 })
                 .flatten();
-            (pairs, recheck)
+            (pairs, recheck, changed)
         };
+        if refreshed_keys {
+            for (destination, key) in &pairs {
+                isocast_diagnostics::redact::remember_secret(
+                    key_service(),
+                    &destination.key_account,
+                    key,
+                );
+            }
+        }
         if let Some((check, dests)) = recheck_capacity {
             check.run(canvas, &dests)?;
         }
@@ -922,7 +991,7 @@ impl Daemon {
         let mut replaced: Vec<Output> = Vec::new();
         let mut discarded = Vec::new();
         let mut failed_events = Vec::new();
-        let (started, discard_stop) = {
+        let (started, started_gens, discard_stop) = {
             let mut state = self.state.lock();
             if let Some(err) = self.stream_start_block(&state, canvas, &token, &engine) {
                 drop(state);
@@ -936,8 +1005,9 @@ impl Daemon {
                 drop(guard);
                 return Err(err);
             }
-            let show = state.cue_show();
+            let cue_batch = Arc::new(AtomicBool::new(false));
             let mut started = Vec::new();
+            let mut started_gens = Vec::new();
             for (destination, slot_id, generation, made) in opened {
                 if state.stream_reported.is_slot_cancelled(&slot_id, &token) {
                     cancelled_any = true;
@@ -980,12 +1050,21 @@ impl Daemon {
                         Output::Failed(Box::new(status))
                     }
                 };
+                let running_live =
+                    matches!(output, Output::Running(_)).then(|| output.has_been_live());
                 state.streams.push((slot_id.clone(), output));
+                if let Some(already_live) = running_live {
+                    state.stream_reported.install_cue_slot(
+                        slot_id.clone(),
+                        generation,
+                        cue_batch.clone(),
+                    );
+                    started_gens.push((slot_id.clone(), generation));
+                    if already_live {
+                        state.note_stream_live(canvas, &slot_id, generation);
+                    }
+                }
                 started.push(slot_id);
-            }
-            if !started.is_empty() {
-                state.output_run = show;
-                *state.stream_starts.entry(canvas).or_default() += 1;
             }
             let canvases = state
                 .setup
@@ -1018,7 +1097,7 @@ impl Daemon {
                 let wait = state.stream_reported.begin_stopping(&slots);
                 (slots, wait)
             });
-            (started, discard_stop)
+            (started, started_gens, discard_stop)
         };
         let discard_guard = discard_stop.map(|(slots, wait)| StoppingGuard {
             daemon: self,
@@ -1135,6 +1214,20 @@ impl Daemon {
                         .join("; ")
                 ),
             }));
+        }
+        // Synchronize cue-binding counters before returning in case polling
+        // observed `Live` before the sender's `on_change` acquired `state`.
+        if !started_gens.is_empty() {
+            let mut state = self.state.lock();
+            for (key, generation) in &started_gens {
+                if state
+                    .streams
+                    .iter()
+                    .any(|(other, output)| other == key && output.has_been_live())
+                {
+                    state.note_stream_live(canvas, key, *generation);
+                }
+            }
         }
         // A new stream start clears any prior engine-crash stream notice.
         self.interrupted_streams.lock().clear();
@@ -1346,6 +1439,15 @@ impl Daemon {
             };
             return Err(wrong(message));
         }
+        for id in &active {
+            if state
+                .streams
+                .iter()
+                .any(|(other, output)| other == id && output.has_been_live())
+            {
+                state.note_stream_live_current(canvas, id);
+            }
+        }
         let mut kept = Vec::new();
         for (id, output) in std::mem::take(&mut state.streams) {
             match output {
@@ -1354,6 +1456,9 @@ impl Daemon {
             }
         }
         state.streams = kept;
+        for (id, _) in &stopping {
+            state.stream_reported.remove_cue_slot(id);
+        }
         let stopped_gens: Vec<(String, Option<u64>)> = stopping
             .iter()
             .map(|(slot, stream)| {
@@ -1711,6 +1816,13 @@ impl Daemon {
             let mut state = self.state.lock();
             removed_outputs.extend(take_inactive_slot(&mut state.streams, &key));
             state.stream_reported.remove_destination(&key);
+            if !state
+                .streams
+                .iter()
+                .any(|(other, output)| other == &key && output.is_active())
+            {
+                state.stream_reported.remove_cue_slot(&key);
+            }
             canvas_statuses(&state, canvas)
         };
         drop(removed_outputs);
@@ -2078,6 +2190,12 @@ struct StopToken {
 
 /// Losses warned about per destination plus per-canvas/slot start and stop
 /// lifecycle state, kept in the daemon's `State`.
+struct CueSlot {
+    generation: u64,
+    batch: Arc<AtomicBool>,
+    started: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct ReportedMap {
     losses: HashMap<String, Reported>,
@@ -2085,12 +2203,58 @@ pub(crate) struct ReportedMap {
     slot_stop_gen: HashMap<String, u64>,
     starting: HashMap<String, u64>,
     stopping: HashMap<String, Arc<StopWait>>,
+    cue_slots: HashMap<String, CueSlot>,
     next_start_id: u64,
 }
 
 impl ReportedMap {
     fn remove(&mut self, slot: &str) {
         self.losses.remove(slot);
+        self.cue_slots.remove(slot);
+    }
+
+    fn install_cue_slot(&mut self, slot: String, generation: u64, batch: Arc<AtomicBool>) {
+        self.cue_slots.insert(
+            slot,
+            CueSlot {
+                generation,
+                batch,
+                started: false,
+            },
+        );
+    }
+
+    fn remove_cue_slot(&mut self, slot: &str) {
+        self.cue_slots.remove(slot);
+    }
+
+    fn is_cue_started(&self, slot: &str) -> bool {
+        self.cue_slots.get(slot).is_some_and(|entry| entry.started)
+    }
+
+    fn is_cue_started_gen(&self, slot: &str, generation: u64) -> bool {
+        self.cue_slots
+            .get(slot)
+            .is_some_and(|entry| entry.generation == generation && entry.started)
+    }
+
+    fn cue_slot_generation(&self, slot: &str) -> Option<u64> {
+        self.cue_slots.get(slot).map(|entry| entry.generation)
+    }
+
+    fn pending_cue_batch(&self, slot: &str, generation: u64) -> Option<Arc<AtomicBool>> {
+        self.cue_slots
+            .get(slot)
+            .filter(|entry| entry.generation == generation && !entry.started)
+            .map(|entry| entry.batch.clone())
+    }
+
+    fn mark_cue_started(&mut self, slot: &str, generation: u64) {
+        if let Some(entry) = self.cue_slots.get_mut(slot)
+            && entry.generation == generation
+        {
+            entry.started = true;
+        }
     }
 
     fn remove_destination(&mut self, slot: &str) {
@@ -3072,6 +3236,17 @@ impl Daemon {
         self.live_streams.lock().register_generation(slot)
     }
 
+    /// Must not be called while holding `self.live_streams` (lock order is
+    /// `state` -> `live_streams`).
+    fn note_stream_cue_live(&self, canvas: CanvasId, slot_id: &str, generation: u64) -> bool {
+        if self.emergency.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.state
+            .lock()
+            .note_stream_live(canvas, slot_id, generation)
+    }
+
     pub(crate) fn record_live_stream(&self, slot: &str, generation: u64, status: &StreamStatus) {
         if self.emergency.load(Ordering::SeqCst) {
             return;
@@ -3846,5 +4021,95 @@ mod tests {
                 .stopping_waits(&["main".to_string()])
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn stream_cue_counters_advance_only_on_first_live_per_batch() {
+        let test_output = |id: &str, state: &str| -> Output {
+            let status: StreamStatus = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "state": state,
+                "service": "custom",
+                "server": "rtmp://127.0.0.1:1935/live",
+                "key_set": true
+            }))
+            .unwrap();
+            if state == "failed" {
+                Output::Failed(Box::new(status))
+            } else {
+                Output::TestJoin {
+                    status: Box::new(status),
+                    _join: JoinOnDrop {
+                        on_drop: None,
+                        thread: None,
+                    },
+                }
+            }
+        };
+        let mut state = State::default();
+        let batch1 = Arc::new(AtomicBool::new(false));
+        state
+            .streams
+            .push(("a".into(), test_output("a", "connecting")));
+        state
+            .streams
+            .push(("b".into(), test_output("b", "connecting")));
+        state
+            .streams
+            .push(("bad".into(), test_output("bad", "failed")));
+        state
+            .stream_reported
+            .install_cue_slot("a".into(), 1, batch1.clone());
+        state
+            .stream_reported
+            .install_cue_slot("b".into(), 2, batch1);
+
+        // Connecting and failed outputs keep waiting cues bound to the first run.
+        assert!(!state.streaming_started());
+        assert!(!state.streaming_started_on(CanvasId::Main));
+        assert_eq!(state.output_run, 0);
+        assert_eq!(state.cue_show(), 1);
+        assert!(!state.note_stream_live(CanvasId::Main, "a", 99));
+        assert!(!state.note_stream_live(CanvasId::Main, "bad", 1));
+        assert_eq!(state.stream_starts.get(&CanvasId::Main), None);
+
+        // First Live in batch 1 starts the show and canvas batch once.
+        state.streams[0].1 = test_output("a", "live");
+        assert!(state.note_stream_live(CanvasId::Main, "a", 1));
+        assert!(state.note_stream_live(CanvasId::Main, "a", 1));
+        assert!(state.streaming_started_on(CanvasId::Main));
+        assert_eq!(state.output_run, 1);
+        assert_eq!(state.cue_show(), 1);
+        assert_eq!(state.stream_starts.get(&CanvasId::Main), Some(&1));
+
+        // A sibling in the same batch going Live shares the batch counter.
+        state.streams[1].1 = test_output("b", "live");
+        assert!(state.note_stream_live(CanvasId::Main, "b", 2));
+        assert_eq!(state.stream_starts.get(&CanvasId::Main), Some(&1));
+
+        // A second start's failed/connecting destination does not orphan batch 1;
+        // reaching Live advances stream_starts while keeping the same show.
+        let batch2 = Arc::new(AtomicBool::new(false));
+        state.streams.push(("c".into(), test_output("c", "failed")));
+        state
+            .stream_reported
+            .install_cue_slot("c".into(), 3, batch2);
+        assert!(!state.note_stream_live(CanvasId::Main, "c", 3));
+        assert_eq!(state.stream_starts.get(&CanvasId::Main), Some(&1));
+        state.streams[3].1 = test_output("c", "live");
+        assert!(state.note_stream_live(CanvasId::Main, "c", 3));
+        assert_eq!(state.stream_starts.get(&CanvasId::Main), Some(&2));
+        assert_eq!(state.output_run, 1);
+
+        // Reconnecting after Live remains started; removing all streams ends the show.
+        state.streams[0].1 = test_output("a", "reconnecting");
+        state.streams.truncate(1);
+        assert!(state.streaming_started_on(CanvasId::Main));
+        assert_eq!(state.cue_show(), 1);
+        state.streams.clear();
+        state.stream_reported.remove_cue_slot("a");
+        assert!(!state.streaming_started());
+        assert_eq!(state.cue_show(), 2);
+        assert!(!state.note_stream_live(CanvasId::Main, "a", 1));
     }
 }

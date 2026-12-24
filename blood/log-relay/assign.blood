@@ -1,0 +1,313 @@
+/// Linear-time, zero-alloc passes for window titles, PEM blocks, credential
+/// assignments (including escaped JSON and `is` with any whitespace), fixed
+/// tokens, and inline USB/Bluetooth device identifiers.
+namespace isocast_log_relay
+
+priv fn scrub_windows_into(src: [u8], mut dst: std.bytes.Bytes) -> bool {
+    let n = src.len()
+    let cut = find_lit(src, 0, "; windows: ")
+    let limit = if cut < n { cut } else { n }
+    let changed = cut < n
+    if changed { dst.clear() }
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < limit {
+        let p = find_lit(src[0..limit], i, " titled \"")
+        if p >= limit { break }
+        let q = p + 9
+        let closed = false
+        while q < limit {
+            let b = src[q]
+            if b == '\\' && q + 1 < limit {
+                q += 2
+            } else if b == '"' {
+                q += 1
+                closed = true
+                break
+            } else {
+                q += 1
+            }
+        }
+        if !closed { break }
+        if !changed {
+            dst.clear()
+            changed = true
+        }
+        if p > copied { dst.push_bytes(src[copied..p]) }
+        dst.push_str(" titled [title omitted]")
+        copied = q
+        i = q
+    }
+    if !changed { return false }
+    if copied == 0 { dst.clear() }
+    if copied < limit { dst.push_bytes(src[copied..limit]) }
+    if cut < n { dst.push_str("; windows: [titles omitted]") }
+    true
+}
+
+/// Scrub `BEGIN ... PRIVATE KEY` markers and bounded multi-line PEM bodies.
+priv fn scrub_pem_into(mut in_pem: bool, mut pem_lines: u64, src: [u8], mut dst: std.bytes.Bytes) -> bool {
+    let n = src.len()
+    if in_pem {
+        let p = find_lit(src, 0, "END ")
+        if p < n && match_pem_marker(src, p, true) > 0 {
+            in_pem = false
+            pem_lines = 0
+            dst.clear()
+            dst.push_str(REDACTED)
+            return true
+        }
+        if pem_lines < 256 && is_pem_body_line(src) {
+            pem_lines += 1
+            dst.clear()
+            dst.push_str(REDACTED)
+            return true
+        }
+        in_pem = false
+        pem_lines = 0
+    }
+    if n < 17 { return false }
+    let changed = false
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i + 17 <= n {
+        let p = find_lit(src, i, "BEGIN ")
+        if p >= n { break }
+        let me = match_pem_marker(src, p, false)
+        if me == 0 {
+            i = p + 6
+            continue
+        }
+        let ms = if p >= 5 && eq_lit(src, p - 5, "-----") { p - 5 } else { p }
+        // Look for matching END ... PRIVATE KEY on the same line.
+        let end = n
+        let found_end = false
+        let ep = me
+        while ep + 15 <= n {
+            let e = find_lit(src, ep, "END ")
+            if e >= n { break }
+            let ee = match_pem_marker(src, e, true)
+            if ee > 0 {
+                end = ee
+                found_end = true
+                break
+            }
+            ep = e + 4
+        }
+        if !found_end && ms == 0 && p == 5 && me >= 5 && eq_lit(src, me - 5, "-----") {
+            in_pem = true
+            pem_lines = 0
+        }
+        if !changed {
+            dst.clear()
+            changed = true
+        }
+        if ms > copied { dst.push_bytes(src[copied..ms]) }
+        dst.push_str(REDACTED)
+        copied = end
+        i = end
+    }
+    if changed && copied < n { dst.push_bytes(src[copied..n]) }
+    changed
+}
+
+/// Skip an assignment RHS. Returns `(end, is_escaped_quoted)`.
+/// Never stops at `]` before a non-delimiter so `[redacted]SECRET` is fully
+/// consumed (D07-07 #1), and handles `\"...\"` and escaped quotes (D07-07 #2).
+priv fn skip_rhs(src: [u8], start: u64) -> (u64, bool) {
+    let n = src.len()
+    if start >= n { return (start, false) }
+    let b0 = src[start]
+    if b0 == '\\' && start + 1 < n && (src[start + 1] == '"' || src[start + 1] == '\'') {
+        let q = src[start + 1]
+        let i = start + 2
+        while i < n {
+            if src[i] == '\\' {
+                let bs: u64 = 0
+                while i + bs < n && src[i + bs] == '\\' { bs += 1 }
+                if i + bs < n && src[i + bs] == q && (bs & 3) == 1 {
+                    return (i + bs + 1, true)
+                }
+                i += bs + (if i + bs < n { 1 } else { 0 })
+                continue
+            }
+            i += 1
+        }
+        return (n, false)
+    }
+    if b0 == '"' || b0 == '\'' {
+        let i = start + 1
+        while i < n {
+            if src[i] == '\\' && i + 1 < n {
+                i += 2
+            } else if src[i] == b0 {
+                return (i + 1, false)
+            } else {
+                i += 1
+            }
+        }
+        return (n, false)
+    }
+    let i = start
+    while i < n {
+        let b = src[i]
+        if b <= ' ' || b == ',' || b == ';' || b == '}' { break }
+        if b == ']' && (i + 1 == n || src[i + 1] <= ' ' || src[i + 1] == ','
+            || src[i + 1] == ';' || src[i + 1] == '}' || src[i + 1] == ']' || src[i + 1] == '"')
+        {
+            if i == start + 9 && eq_lit(src, start, REDACTED) {
+                return (i + 1, false)
+            }
+            break
+        }
+        i += 1
+    }
+    (i, false)
+}
+
+priv fn skip_auth_scheme(src: [u8], p: u64) -> u64 {
+    let n = src.len()
+    if eq_lit_ci(src, p, "bearer") && p + 6 < n && is_hws(src[p + 6]) {
+        let q = p + 6
+        while q < n && is_hws(src[q]) { q += 1 }
+        if q < n { return q }
+    }
+    if eq_lit_ci(src, p, "basic") && p + 5 < n && is_hws(src[p + 5]) {
+        let q = p + 5
+        while q < n && is_hws(src[q]) { q += 1 }
+        if q < n { return q }
+    }
+    p
+}
+
+priv fn emit_redacted_rhs(
+    src: [u8],
+    mut dst: std.bytes.Bytes,
+    mut changed: bool,
+    mut copied: u64,
+    keep_to: u64,
+    vs: u64,
+    ve: u64,
+    esc_q: bool,
+) {
+    if !esc_q && ve - vs == 10 && eq_lit(src, vs, REDACTED) && keep_to == vs {
+        return
+    }
+    if esc_q && ve - vs == 14 && eq_lit(src, vs + 2, REDACTED) && keep_to == vs {
+        return
+    }
+    if !changed {
+        dst.clear()
+        changed = true
+    }
+    if keep_to > copied { dst.push_bytes(src[copied..keep_to]) }
+    if esc_q {
+        let q = src[vs + 1]
+        dst.push_byte('\\')
+        dst.push_byte(q)
+        dst.push_str(REDACTED)
+        dst.push_byte('\\')
+        dst.push_byte(q)
+    } else {
+        dst.push_str(REDACTED)
+    }
+    copied = ve
+}
+
+/// Scrub `key[:=| is ]val`, `\"key\": \"val\"`, `Bearer val`, and `a=ice-pwd:`.
+priv fn scrub_assign_into(src: [u8], mut dst: std.bytes.Bytes) -> bool {
+    let n = src.len()
+    let changed = false
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = src[i]
+        if !(is_alnum(b) || b == '_') {
+            i += 1
+            continue
+        }
+        let we = i + 1
+        while we < n && is_key_byte(src[we]) { we += 1 }
+        // Trim trailing `.` or `-` so `key.` doesn't swallow punctuation.
+        let ke = we
+        if ke - i == 6 && std.bytes.eq_ignore_ascii_case(src, i, ke, "bearer")
+            && ke < n && is_hws(src[ke])
+        {
+            let p = ke
+            while p < n && is_hws(src[p]) { p += 1 }
+            let vs = skip_auth_scheme(src, p)
+            let (ve, esc_q) = skip_rhs(src, vs)
+            if ve > vs {
+                emit_redacted_rhs(src, mut dst, mut changed, mut copied, p, vs, ve, esc_q)
+                i = ve
+                continue
+            }
+        }
+        if is_sensitive_span(src, i, ke) {
+            let p = ke
+            if p + 1 < n && src[p] == '\\' && (src[p + 1] == '"' || src[p + 1] == '\'') {
+                p += 2
+            } else if p < n && (src[p] == '"' || src[p] == '\'') {
+                p += 1
+            }
+            let ws_before = p
+            while p < n && is_hws(src[p]) { p += 1 }
+            let has_sep = false
+            if p < n && (src[p] == ':' || src[p] == '=') {
+                p += 1
+                has_sep = true
+            } else if p > ws_before && eq_lit_ci(src, p, "is")
+                && (p + 2 == n || !is_word_id(src[p + 2]))
+            {
+                if p + 2 < n && is_hws(src[p + 2]) {
+                    p += 2
+                    has_sep = true
+                }
+            }
+            if has_sep {
+                while p < n && is_hws(src[p]) { p += 1 }
+                let vs = skip_auth_scheme(src, p)
+                let (ve, esc_q) = skip_rhs(src, vs)
+                if ve > vs {
+                    emit_redacted_rhs(src, mut dst, mut changed, mut copied, p, vs, ve, esc_q)
+                    i = ve
+                    continue
+                }
+            }
+        }
+        i = we
+    }
+    if changed && copied < n { dst.push_bytes(src[copied..n]) }
+    changed
+}
+
+/// Scrub standalone fixed-format tokens (AKIA/ASIA, live_, ghp_, sk-, xox*, JWT).
+priv fn scrub_fixed_into(src: [u8], mut dst: std.bytes.Bytes) -> bool {
+    let n = src.len()
+    if n < 15 { return false }
+    let changed = false
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i + 15 <= n {
+        if i == 0 || !is_alnum(src[i - 1]) {
+            let b = src[i]
+            if b == 'A' || b == 'l' || b == 'g' || b == 's' || b == 'x' || b == 'e' {
+                let end = match_fixed_token(src, i)
+                if end > i {
+                    if !changed {
+                        dst.clear()
+                        changed = true
+                    }
+                    if i > copied { dst.push_bytes(src[copied..i]) }
+                    dst.push_str(REDACTED)
+                    copied = end
+                    i = end
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if changed && copied < n { dst.push_bytes(src[copied..n]) }
+    changed
+}

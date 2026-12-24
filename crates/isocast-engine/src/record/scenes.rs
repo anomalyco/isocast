@@ -12,16 +12,15 @@
 //! a canvas frame however often it changes; text read from a file is
 //! looked at twice a second.
 
-use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use isocast_protocol::{Filter, MaskRef, Setup, TransitionKind};
 
-use super::Slots;
+use super::{Lock, Slots};
 use crate::compiled::{CompiledScenes, LaidOut, NodeId, NodeIds, compile};
 use crate::content::{Contents, Sizer};
 use crate::critical::Critical;
@@ -121,13 +120,13 @@ impl<F> Clone for SceneInput<F> {
 
 pub(super) struct SceneThread<F> {
     shared: Arc<Shared<F>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    thread: Lock<Option<JoinHandle<()>>>,
     /// Hears data keys change while the thread runs.
     _listening: Listening,
 }
 
 struct Shared<F> {
-    failure: Mutex<Option<String>>,
+    failure: Lock<Option<String>>,
     input: Critical<Waiting<F>>,
     wake: Condvar,
     stop: AtomicBool,
@@ -168,7 +167,7 @@ impl<F: Clone + Send + 'static> SceneThread<F> {
         on_failed: Arc<dyn Fn(String, bool) + Send + Sync>,
     ) -> Self {
         let shared = Arc::new(Shared {
-            failure: Mutex::new(None),
+            failure: Lock::new(None),
             input: Critical::new(Waiting {
                 next: None,
                 sizes: Vec::new(),
@@ -223,7 +222,7 @@ impl<F: Clone + Send + 'static> SceneThread<F> {
             .expect("could not start the scene thread");
         Self {
             shared,
-            thread: Mutex::new(Some(thread)),
+            thread: Lock::new(Some(thread)),
             _listening: listening,
         }
     }
@@ -374,13 +373,14 @@ fn run<F: Clone>(
                 match wait {
                     Some(wait) => {
                         let timeout = input.wait_for(&shared.wake, wait);
-                        // A file text content shows changed: resolve.
-                        if timeout.timed_out()
-                            && !input.data
-                            && resolver.contents.reads_files()
-                            && resolver.contents.files_changed()
-                        {
-                            input.data = true;
+                        // A file text content shows changed: stat off the lock.
+                        if timeout.timed_out() && !input.data && resolver.contents.reads_files() {
+                            drop(input);
+                            let changed = resolver.contents.files_changed();
+                            input = shared.input.lock();
+                            if changed {
+                                input.data = true;
+                            }
                         }
                     }
                     None => input.wait(&shared.wake),

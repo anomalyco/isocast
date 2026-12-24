@@ -15,8 +15,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Raw pictures retained by a live tap, independent of its audio capacity.
-/// The platform's auxiliary reserve also covers the dequeued picture and
-/// native submissions, shared with every other auxiliary consumer.
+/// Retained under `FrameUse::Streaming`, separate from recording files and
+/// disposable auxiliary monitors.
 pub(crate) const VIDEO_DEPTH: usize = 8;
 
 pub(super) enum Output<F> {
@@ -60,7 +60,7 @@ impl<F> Output<F> {
         let usage = if self.is_recording() {
             crate::FrameUse::Recording
         } else {
-            crate::FrameUse::Auxiliary
+            crate::FrameUse::Streaming
         };
         let mut kept = retain(frame, usage);
         if kept.is_none()

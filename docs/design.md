@@ -12,9 +12,9 @@
 > clean-room) still hold. PLAN.md N.5.
 
 Status: spec, 2026-10-12. Written from snapshots of every view of the web
-app (`crates/isocast-app/ui`) at commit a24edf5. It describes the target
-look, not the current one. The P1/P2/P3 change list in section 5 is the
-work order.
+app (formerly `crates/isocast-app/ui`, since removed) at commit a24edf5. It
+describes the target look, not the current one. The P1/P2/P3 change list in
+section 5 is the work order.
 
 Ryan's direction: "refine the UI so it looks really clean, (like an adobe
 product type thing)". That means the discipline of a professional creative
@@ -76,9 +76,9 @@ Every value is a plain token (colour, length, weight, duration) with no
 
 ## 2. Tokens
 
-All tokens live in `:root` in `crates/isocast-app/ui/app.css`. Section 4
-maps every current token to its replacement. New names are given first,
-with the old name in brackets.
+All tokens lived in `:root` in the now-removed
+`crates/isocast-app/ui/app.css`. Section 4 maps every current token to its
+replacement. New names are given first, with the old name in brackets.
 
 ### 2.1 Neutral ramp (surfaces and lines)
 
@@ -1229,9 +1229,9 @@ Its scenes are Main, Bars, Clip Only and Empty Scene.
 
 The run uses an isolated engine:
 `ISOCAST_SOCKET=/tmp/isocast-spec.sock ISOCAST_SETUP=… ISOCAST_MONITOR_SILENT=1`.
-The baseline UI is a `git archive` of a24edf5 served with `ISOCAST_UI_DIR`,
-so other agents' edits don't leak into "before". Run one `--eval` file per view
-in the test Mac’s desktop session.
+The baseline UI was a `git archive` of a24edf5 served with the removed web
+app's `ISOCAST_UI_DIR`, so other agents' edits didn't leak into "before".
+Run one `--eval` file per view in the test Mac’s desktop session.
 
 Two caveats:
 
@@ -1272,9 +1272,10 @@ Two caveats:
 | `53-small-window`, `53b-…-default` (1024×700) | smallest common window | `SIZE=1024x700` |
 | `54-hover-row` | a hovered source row (forced) | sets `--bg-hover` on a row |
 
-To take "after" shots, sync a worktree to a test Mac and use the same
-`--eval` strings with `ISOCAST_UI_DIR=crates/isocast-app/ui`. CSS and JS
-changes need no rebuild.
+Historically, "after" shots synced a worktree to a test Mac and used the
+same `--eval` strings with `ISOCAST_UI_DIR=crates/isocast-app/ui` (CSS and
+JS changes needed no rebuild). That crate and `ISOCAST_UI_DIR` have since
+been removed; snapshot the native app with `scripts/snapshot.sh` instead.
 
 ## 7. Revisions after review (2026-10-12)
 
