@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,6 +31,40 @@ const STALL_WAIT: Duration = Duration::from_millis(400);
 const FINISH_WAIT: Duration = Duration::from_secs(5);
 const READY_PACKETS: usize = 2 * IN_FLIGHT;
 const BUSY_RETRY: Duration = Duration::from_millis(2);
+
+// NVENCSTATUS values from native/nvEncodeAPI.h (returned by native/nvenc.cpp).
+const NV_ENC_ERR_DEVICE_NOT_EXIST: i32 = 5;
+const NV_ENC_ERR_INVALID_PARAM: i32 = 8;
+const NV_ENC_ERR_OUT_OF_MEMORY: i32 = 10;
+const NV_ENC_ERR_UNSUPPORTED_PARAM: i32 = 12;
+const NV_ENC_ERR_LOCK_BUSY: i32 = 13;
+const NV_ENC_ERR_ENCODER_BUSY: i32 = 18;
+// GeForce drivers report concurrent session-limit exhaustion with this code.
+const NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY: i32 = 21;
+
+/// Transient admission refusal while an earlier encoder session is still
+/// closing; callers may retry once teardown finishes.
+#[derive(Debug)]
+pub(crate) struct EncoderResourcesClosing(String);
+
+impl std::fmt::Display for EncoderResourcesClosing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EncoderResourcesClosing {}
+
+#[derive(Debug)]
+struct WorkerStopTimeout(String);
+
+impl std::fmt::Display for WorkerStopTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WorkerStopTimeout {}
 
 /// One output that will need its own encoder. Packet-sharing outputs must
 /// already have been coalesced by the caller, before planning or opening any
@@ -249,9 +283,10 @@ impl NvencAdmission {
         };
         let accounted = active.iter().filter(|(_, session)| session.native).count();
         if closing > 0 {
-            bail!(
+            return Err(EncoderResourcesClosing(format!(
                 "encoder.budget: encoder resources closing ({closing} session(s) still finishing); retry shortly"
-            );
+            ))
+            .into());
         }
         if native > accounted {
             bail!(
@@ -259,9 +294,10 @@ impl NvencAdmission {
             );
         }
         if native < accounted {
-            bail!(
+            return Err(EncoderResourcesClosing(format!(
                 "encoder.budget: encoder resources closing ({native} native NVENC sessions, {accounted} accounted); retry shortly"
-            );
+            ))
+            .into());
         }
         Ok(active)
     }
@@ -338,6 +374,17 @@ pub struct NvencReservation {
     key: u64,
 }
 
+impl NvencReservation {
+    /// Current reserved fps ceiling in the ledger; only ever rises.
+    pub(crate) fn reserved_fps(&self) -> Option<u32> {
+        LEDGER
+            .lock()
+            .active
+            .get(&self.key)
+            .map(|entry| entry.accounted.fps)
+    }
+}
+
 impl Drop for NvencReservation {
     fn drop(&mut self) {
         LEDGER.lock().active.remove(&self.key);
@@ -358,6 +405,7 @@ pub struct NvencBudgetProfile {
     key: String,
     h264: [f64; 3],
     hevc: [f64; 3],
+    max_sessions: usize,
     calibrated: bool,
 }
 
@@ -377,6 +425,7 @@ impl NvencBudgetProfile {
             key,
             h264: [977.0, 718.0, 323.0],
             hevc: [1134.0, 529.0, 506.0],
+            max_sessions: 12,
             calibrated: false,
         }
     }
@@ -501,8 +550,17 @@ impl NvencBudgetProfile {
             bail!("encoder.budget: adapter/driver changed since profiling; replan");
         }
         let mut load = self.charge(candidate)?;
-        for session in admission.settled()? {
-            load += self.charge(&session)?;
+        let active = admission.settled()?;
+        for session in &active {
+            load += self.charge(session)?;
+        }
+        if active.len().saturating_add(1) > self.max_sessions {
+            bail!(
+                "encoder.budget: opening {} would exceed this profile's {} concurrent session limit ({} already open); stop another output first",
+                candidate.output,
+                self.max_sessions,
+                active.len()
+            );
         }
         if load > 0.85 {
             bail!(
@@ -551,9 +609,15 @@ impl NvencBudgetProfile {
         // A deliberate bound on this planner, not NVIDIA's licensing limit.
         // In particular, the qualified 5070/617.42 admits 12 sessions, not the
         // older SDK note's eight. Native open still validates driver capacity.
-        if outputs.len() > 12 {
+        let total_sessions = outputs
+            .len()
+            .saturating_add(accounted_sessions)
+            .saturating_add(handed_over_sessions);
+        if !outputs.is_empty() && total_sessions > self.max_sessions {
             bail!(
-                "encoder.budget.outputs: this planner supports at most 12 outputs per batch; the driver may admit fewer, including sessions used by other apps"
+                "encoder.budget.outputs: {} new output(s) plus {accounted_sessions} active and {handed_over_sessions} handed-over session(s) exceed this profile's {} concurrent session limit; the driver may admit fewer, including sessions used by other apps",
+                outputs.len(),
+                self.max_sessions
             );
         }
         let mut ids = std::collections::BTreeSet::new();
@@ -736,6 +800,188 @@ mod budget_tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("8-bit calibration does not cover HEVC Main10"));
     }
+
+    #[test]
+    fn select_counts_active_and_handed_over_sessions_against_limit() {
+        let profile = NvencBudgetProfile::rtx_5070("5070".into());
+        let small: Vec<_> = (0..7)
+            .map(|i| {
+                let mut out = output(i, 8);
+                out.video.width = 640;
+                out.video.height = 360;
+                out
+            })
+            .collect();
+        assert!(profile.select(&small[..6], false, 0.0, 0, 6).is_ok());
+        let split_err = profile.select(&small, false, 0.0, 0, 7).unwrap_err();
+        assert!(split_err.to_string().contains("concurrent session limit"));
+        let active_err = profile.select(&small[..1], false, 0.1, 12, 0).unwrap_err();
+        assert!(active_err.to_string().contains("concurrent session limit"));
+        assert!(profile.select(&[], false, 0.1, 12, 0).is_ok());
+    }
+
+    #[test]
+    fn set_rate_and_open_error_classification() {
+        for code in [
+            NV_ENC_ERR_INVALID_PARAM,
+            NV_ENC_ERR_UNSUPPORTED_PARAM,
+            NV_ENC_ERR_ENCODER_BUSY,
+        ] {
+            assert!(!set_rate_is_fatal(code, false));
+            assert!(set_rate_is_fatal(code, true));
+        }
+        assert!(set_rate_is_fatal(NV_ENC_ERR_DEVICE_NOT_EXIST, false));
+        assert!(set_rate_is_fatal(20, false));
+        assert!(set_rate_is_fatal(-2, false));
+
+        for code in [5, 10, 13, 18, 21] {
+            assert!(is_transient_open_error(&anyhow!(
+                "encoder.nvenc: open: NVENC error {code}: detail"
+            )));
+        }
+        for code in [1, 2, 4, 8, 12, 22, 100] {
+            assert!(!is_transient_open_error(&anyhow!(
+                "encoder.nvenc: open NVIDIA encoder session (check driver session capacity and GPU memory): NVENC error {code}"
+            )));
+        }
+        assert!(is_transient_open_error(&anyhow!(
+            "allocate NVIDIA encoder state: out of memory"
+        )));
+        assert!(is_transient_open_error(&anyhow!(
+            "allocate NVENC GPU input: HRESULT 0x8007000e"
+        )));
+        assert!(is_transient_open_error(&anyhow!(
+            "create NVENC GPU copy query: HRESULT 0x887a0005"
+        )));
+        assert!(is_transient_open_error(&anyhow::Error::from(
+            WorkerStopTimeout("stopping".into())
+        )));
+    }
+
+    #[test]
+    fn post_unlock_decode_error_keeps_valid_prefix_and_drops_tail() {
+        let pkt = |n: u8| EncodedVideo {
+            data: vec![n],
+            pts: Time::from_nanos(i64::from(n)),
+            dts: Time::from_nanos(i64::from(n)),
+            keyframe: n == 0,
+            parameter_sets: None,
+        };
+        let cfg1: Arc<[u8]> = vec![1, 2].into();
+        let cfg2: Arc<[u8]> = vec![3, 4].into();
+        let now = Instant::now();
+        let mut state = State::default();
+        state.record_decoded(Ok(pkt(0)), Some(cfg1.clone()), now, false);
+        state.record_decoded(Err(anyhow!("bad nal")), None, now, false);
+        state.record_decoded(Ok(pkt(2)), Some(cfg2), now, false);
+        assert_eq!((state.stats.completed, state.stats.dropped), (1, 2));
+        assert_eq!(state.decoder_config.as_deref(), Some(&[1u8, 2][..]));
+        assert_eq!(state.take_ready().unwrap().data, [0]);
+        assert!(state.take_ready().is_none());
+        assert!(state.healthy().unwrap_err().to_string().contains("bad nal"));
+
+        // A rejected later submit still lets earlier accepted pictures drain.
+        let mut rejected = State {
+            failed: Some("rejected".into()),
+            ..State::default()
+        };
+        rejected.record_decoded(Ok(pkt(0)), Some(cfg1), now, false);
+        assert_eq!(rejected.stats.completed, 1);
+        assert_eq!(rejected.take_ready().unwrap().data, [0]);
+    }
+
+    #[test]
+    fn closing_ledger_entry_is_typed_retryable_and_exposes_reserved_fps() {
+        let admission = NvencAdmission::begin().unwrap();
+        let (closing, reservation) = admission.reserve(NvencAccounted {
+            recording: 0,
+            take: 0,
+            output: "test-live".into(),
+            codec: Codec::H264,
+            bit_depth: 8,
+            width: 640,
+            height: 360,
+            fps: 30,
+            preset: None,
+            native: false,
+            qp: None,
+            input: PixelFormat::Bgra8,
+            planned: false,
+        });
+        assert_eq!(reservation.reserved_fps(), Some(30));
+        drop(closing);
+        let err = admission.settled().unwrap_err();
+        assert!(err.is::<EncoderResourcesClosing>());
+        drop(reservation);
+    }
+
+    #[test]
+    fn stopping_worker_timeout_wakes_waiter_and_scopes_to_generation() {
+        let reg = Arc::new(Registry::default());
+        let worker = Arc::new(CompletionWorker {
+            luid: (7, 0),
+            generation: 1,
+            sessions: Mutex::new(Vec::new()),
+            wake: Event::new().unwrap(),
+            stopping: AtomicBool::new(true),
+            failed: AtomicBool::new(false),
+            exited: Mutex::new(false),
+            changed: Condvar::new(),
+            thread: Mutex::new(None),
+        });
+        reg.workers.lock().push(worker.clone());
+        let err = match CompletionWorker::wait_existing(&reg, (7, 0), 1, Duration::from_millis(10))
+        {
+            Err(err) => err,
+            Ok(_) => panic!("expected wait_existing timeout"),
+        };
+        assert!(is_transient_open_error(&err));
+
+        worker.stopping.store(false, Ordering::Release);
+        let (r, w) = (reg.clone(), worker.clone());
+        let stopper = std::thread::spawn(move || {
+            w.stop_if_idle_in(&r, Duration::from_millis(30));
+        });
+        while !worker.stopping.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let err = match CompletionWorker::wait_existing(&reg, (7, 0), 1, Duration::from_secs(2)) {
+            Err(err) => err,
+            Ok(_) => panic!("expected quarantined worker"),
+        };
+        assert!(err.to_string().contains("quarantined resources"));
+        stopper.join().unwrap();
+
+        let (_guard, next_gen) =
+            CompletionWorker::wait_existing(&reg, (7, 0), 2, Duration::from_millis(10)).unwrap();
+        assert!(next_gen.is_none());
+    }
+
+    #[test]
+    fn detach_observes_worker_exit_without_lost_wakeup() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let changed = Arc::new(Condvar::new());
+        let exited = Arc::new(Mutex::new(false));
+        assert!(!wait_for_detach(&state, &changed, &exited, Instant::now()));
+        *exited.lock() = true;
+        assert!(wait_for_detach(&state, &changed, &exited, Instant::now()));
+
+        *exited.lock() = false;
+        let (s, c, e) = (state.clone(), changed.clone(), exited.clone());
+        let exiter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            *e.lock() = true;
+            drop(s.lock());
+            c.notify_all();
+        });
+        assert!(wait_for_detach(
+            &state,
+            &changed,
+            &exited,
+            Instant::now() + Duration::from_secs(2)
+        ));
+        exiter.join().unwrap();
+    }
 }
 
 #[repr(C)]
@@ -862,7 +1108,9 @@ struct State {
     output_ready: bool,
     flushed: bool,
     detached: bool,
+    decode_failed: bool,
     failed: Option<String>,
+    decoder_config: Option<Arc<[u8]>>,
     stats: EncodeStats,
     completion_latency: Duration,
 }
@@ -883,6 +1131,41 @@ impl State {
         self.completion_latency = ready.completed;
         Some(ready.packet)
     }
+
+    fn record_decoded(
+        &mut self,
+        decoded: Result<EncodedVideo>,
+        config: Option<Arc<[u8]>>,
+        submitted: Instant,
+        quarantined: bool,
+    ) {
+        match decoded {
+            Ok(packet) if !quarantined && !self.decode_failed => {
+                self.decoder_config = config;
+                self.stats.completed += 1;
+                self.ready.push_back(Ready {
+                    packet,
+                    submitted,
+                    completed: submitted.elapsed(),
+                });
+            }
+            Ok(_) => {
+                // Never append pictures after a failed decode (or quarantine):
+                // callers must observe only the contiguous valid prefix.
+                if self.decode_failed && !quarantined {
+                    self.stats.dropped += 1;
+                }
+            }
+            Err(error) => {
+                // Unlock, unmap and the FIFO pop already succeeded, so GPU
+                // ownership is intact. Record the sticky error without
+                // quarantining so remaining pictures and EOS drain cleanly.
+                self.stats.dropped += 1;
+                self.decode_failed = true;
+                self.failed.get_or_insert_with(|| format!("{error:#}"));
+            }
+        }
+    }
 }
 
 struct Session {
@@ -892,6 +1175,8 @@ struct Session {
     state: Mutex<State>,
     changed: Condvar,
     detach: AtomicBool,
+    finishing: AtomicBool,
+    worker_skipped: AtomicBool,
     quarantined: AtomicBool,
     _device: GraphicsDevice,
     _owner: isocast_surfaces::generation::Owner,
@@ -907,7 +1192,8 @@ impl Session {
 
     fn fail(self: &Arc<Self>, worker: &CompletionWorker, error: String) {
         self.state.lock().failed.get_or_insert(error);
-        worker.failed.store(true, Ordering::Release);
+        // Scope quarantine to this session; worker.failed is reserved for a
+        // worker-wide failure (panic, WAIT_FAILED, or a hung detach/stop).
         // Never free native resources, frame leases or their device after an
         // uncertain failure, including a driver call still running at timeout.
         if !self.quarantined.swap(true, Ordering::AcqRel) {
@@ -930,8 +1216,14 @@ fn registry() -> &'static Registry {
     REGISTRY.get_or_init(Registry::default)
 }
 
+type WorkerLookup<'a> = (
+    parking_lot::MutexGuard<'a, Vec<Arc<CompletionWorker>>>,
+    Option<Arc<CompletionWorker>>,
+);
+
 struct CompletionWorker {
     luid: (u32, i32),
+    generation: u64,
     sessions: Mutex<Vec<Arc<Session>>>,
     wake: Event,
     stopping: AtomicBool,
@@ -942,81 +1234,124 @@ struct CompletionWorker {
 }
 
 impl CompletionWorker {
-    fn register(luid: (u32, i32), session: Arc<Session>) -> Result<Arc<Self>> {
-        let registry = registry();
+    fn wait_existing(
+        registry: &Registry,
+        luid: (u32, i32),
+        generation: u64,
+        timeout: Duration,
+    ) -> Result<WorkerLookup<'_>> {
+        let deadline = Instant::now() + timeout;
+        let mut timed_out = false;
         let mut workers = registry.workers.lock();
         loop {
-            if let Some(worker) = workers.iter().find(|worker| worker.luid == luid) {
-                if worker.failed.load(Ordering::Acquire) {
-                    bail!("NVENC adapter {luid:?} has quarantined resources; restart the process");
-                }
-                if worker.stopping.load(Ordering::Acquire) {
-                    registry.changed.wait(&mut workers);
-                    continue;
-                }
-                let mut sessions = worker.sessions.lock();
-                // A fatal worker can retire its last session and exit while
-                // registration waits for this lock. Never attach to that
-                // exited worker; the first check alone cannot close the race.
-                if worker.failed.load(Ordering::Acquire) {
-                    bail!("NVENC adapter {luid:?} has quarantined resources; restart the process");
-                }
-                // One control handle and one head event/session. This is NOT
-                // a driver licensing limit (5070/617.42 supports 12 sessions).
-                if sessions.len() == 63 {
-                    bail!("NVENC completion wait set supports at most 63 sessions per adapter");
-                }
-                sessions.push(session);
-                worker.wake.signal();
-                return Ok(worker.clone());
+            let Some(worker) = workers
+                .iter()
+                .find(|worker| worker.luid == luid && worker.generation == generation)
+            else {
+                return Ok((workers, None));
+            };
+            if worker.failed.load(Ordering::Acquire) {
+                bail!(
+                    "NVENC adapter {luid:?} (generation {generation}) has quarantined resources; restart the process"
+                );
             }
-            let worker = Arc::new(Self {
-                luid,
-                sessions: Mutex::new(vec![session]),
-                wake: Event::new()?,
-                stopping: AtomicBool::new(false),
-                failed: AtomicBool::new(false),
-                exited: Mutex::new(false),
-                changed: Condvar::new(),
-                thread: Mutex::new(None),
-            });
-            let run = worker.clone();
-            let thread = std::thread::Builder::new()
-                .name("nvenc-completion".into())
-                .spawn(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if let Err(error) = crate::native::video_thread() {
-                            eprintln!("NVENC completion thread priority: {error:#}");
-                        }
-                        run.run()
-                    }));
-                    if !matches!(result, Ok(Ok(()))) {
-                        let error = match result {
-                            Ok(Err(error)) => format!("{error:#}"),
-                            _ => "NVENC completion worker panicked".into(),
-                        };
-                        run.failed.store(true, Ordering::Release);
-                        for session in run.sessions.lock().iter() {
-                            session.fail(&run, error.clone());
-                        }
-                    }
-                    *run.exited.lock() = true;
-                    run.changed.notify_all();
-                    for session in run.sessions.lock().iter() {
-                        session.changed.notify_all();
-                    }
-                })?;
-            *worker.thread.lock() = Some(thread);
-            workers.push(worker.clone());
+            if worker.stopping.load(Ordering::Acquire) {
+                if timed_out || Instant::now() >= deadline {
+                    return Err(WorkerStopTimeout(format!(
+                        "NVENC adapter {luid:?} (generation {generation}) completion worker did not stop within {timeout:?}"
+                    ))
+                    .into());
+                }
+                timed_out = registry
+                    .changed
+                    .wait_until(&mut workers, deadline)
+                    .timed_out();
+                continue;
+            }
+            let worker = worker.clone();
+            return Ok((workers, Some(worker)));
+        }
+    }
+
+    fn register(luid: (u32, i32), generation: u64, session: Arc<Session>) -> Result<Arc<Self>> {
+        let (mut workers, existing) =
+            Self::wait_existing(registry(), luid, generation, FINISH_WAIT)?;
+        if let Some(worker) = existing {
+            let mut sessions = worker.sessions.lock();
+            // A fatal worker can retire its last session and exit while
+            // registration waits for this lock. Never attach to that
+            // exited worker; the first check alone cannot close the race.
+            if worker.failed.load(Ordering::Acquire) {
+                bail!(
+                    "NVENC adapter {luid:?} (generation {generation}) has quarantined resources; restart the process"
+                );
+            }
+            // One control handle and one head event/session. This is NOT
+            // a driver licensing limit (5070/617.42 supports 12 sessions).
+            if sessions.len() == 63 {
+                bail!("NVENC completion wait set supports at most 63 sessions per adapter");
+            }
+            sessions.push(session);
+            worker.wake.signal();
+            drop(sessions);
             return Ok(worker);
         }
+        let worker = Arc::new(Self {
+            luid,
+            generation,
+            sessions: Mutex::new(vec![session]),
+            wake: Event::new()?,
+            stopping: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            exited: Mutex::new(false),
+            changed: Condvar::new(),
+            thread: Mutex::new(None),
+        });
+        let run = worker.clone();
+        let thread = std::thread::Builder::new()
+            .name("nvenc-completion".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Err(error) = crate::native::video_thread() {
+                        eprintln!("NVENC completion thread priority: {error:#}");
+                    }
+                    run.run()
+                }));
+                if !matches!(result, Ok(Ok(()))) {
+                    let error = match result {
+                        Ok(Err(error)) => format!("{error:#}"),
+                        _ => "NVENC completion worker panicked".into(),
+                    };
+                    run.failed.store(true, Ordering::Release);
+                    for session in run.sessions.lock().iter() {
+                        session.fail(&run, error.clone());
+                    }
+                }
+                *run.exited.lock() = true;
+                run.changed.notify_all();
+                for session in run.sessions.lock().iter() {
+                    // Lock session.state (matching sessions -> state order) so
+                    // detach() cannot observe exited == false and miss notify.
+                    drop(session.state.lock());
+                    session.changed.notify_all();
+                }
+            })?;
+        *worker.thread.lock() = Some(thread);
+        workers.push(worker.clone());
+        Ok(worker)
     }
 
     fn run(&self) -> Result<()> {
         let mut rotate = 0;
+        let mut snapshot: Vec<Arc<Session>> = Vec::new();
+        let mut handles: Vec<HANDLE> = Vec::new();
+        let mut owners: Vec<(Arc<Session>, u32)> = Vec::new();
         loop {
             // No prior wait snapshot is alive here. A detach acknowledgement
             // permits the caller, not this shared worker, to destroy resources.
+            snapshot.clear();
+            handles.clear();
+            owners.clear();
             let mut sessions = self.sessions.lock();
             sessions.retain(|session| {
                 if !session.detach.load(Ordering::Acquire) {
@@ -1031,15 +1366,13 @@ impl CompletionWorker {
             {
                 return Ok(());
             }
-            let mut snapshot = sessions.clone();
+            snapshot.extend(sessions.iter().cloned());
             drop(sessions);
             if !snapshot.is_empty() {
                 let len = snapshot.len();
                 snapshot.rotate_left(rotate % len);
                 rotate = (rotate + 1) % len;
             }
-            let mut handles = Vec::new();
-            let mut owners = Vec::new();
             let mut retry: Option<Instant> = None;
             let mut progress = false;
             for session in &snapshot {
@@ -1052,10 +1385,26 @@ impl CompletionWorker {
                     }
                     (state.signal, state.output_ready, state.retry)
                 };
-                // All caller-side native gate releases signal wake. Excluding
-                // a busy session cannot lose its event or require polling.
-                let Some(mut native) = session.native.try_lock() else {
-                    continue;
+                // Pair worker_skipped + SeqCst fence with wake_after_native()
+                // so skipping a busy session cannot lose a wakeup.
+                let mut native = match session.native.try_lock() {
+                    Some(native) => {
+                        if session.worker_skipped.load(Ordering::Relaxed) {
+                            session.worker_skipped.store(false, Ordering::Relaxed);
+                        }
+                        native
+                    }
+                    None => {
+                        session.worker_skipped.store(true, Ordering::Release);
+                        fence(Ordering::SeqCst);
+                        match session.native.try_lock() {
+                            Some(native) => {
+                                session.worker_skipped.store(false, Ordering::Relaxed);
+                                native
+                            }
+                            None => continue,
+                        }
+                    }
                 };
                 let result = (|| -> Result<()> {
                     if let Some(kind) = signal {
@@ -1099,6 +1448,11 @@ impl CompletionWorker {
                         // lease until BOTH unlock and unmap have succeeded.
                         let status = unsafe { isocast_nvenc_unlock(native.raw.as_ptr()) };
                         native.check(status)?;
+                        let config = if decoded.is_ok() {
+                            native.parameters.cached_config().ok()
+                        } else {
+                            None
+                        };
                         let mut state = session.state.lock();
                         let pending = state
                             .pending
@@ -1106,21 +1460,12 @@ impl CompletionWorker {
                             .context("NVENC output has no pending input")?;
                         state.output_ready = false;
                         state.retry = None;
-                        match decoded {
-                            Ok(packet) if !session.quarantined.load(Ordering::Acquire) => {
-                                state.stats.completed += 1;
-                                state.ready.push_back(Ready {
-                                    packet,
-                                    submitted: pending.submitted,
-                                    completed: pending.submitted.elapsed(),
-                                });
-                            }
-                            Ok(_) => {} // A timed-out caller has quarantined this session.
-                            Err(error) => {
-                                state.stats.dropped += 1;
-                                return Err(error);
-                            }
-                        }
+                        state.record_decoded(
+                            decoded,
+                            config,
+                            pending.submitted,
+                            session.quarantined.load(Ordering::Acquire),
+                        );
                         progress = true;
                         session.changed.notify_all();
                     }
@@ -1133,7 +1478,11 @@ impl CompletionWorker {
                     Ok(())
                 })();
                 drop(native);
-                session.changed.notify_all();
+                // Only finish_native waits for the native gate to become free;
+                // packet/EOS/error transitions already notified above.
+                if session.finishing.load(Ordering::Acquire) {
+                    session.changed.notify_all();
+                }
                 if let Err(error) = result {
                     session.fail(self, format!("{error:#}"));
                 }
@@ -1170,22 +1519,22 @@ impl CompletionWorker {
     fn detach(self: &Arc<Self>, session: &Arc<Session>, deadline: Instant) -> bool {
         session.detach.store(true, Ordering::Release);
         self.wake.signal();
-        let mut state = session.state.lock();
-        while !state.detached && !*self.exited.lock() {
-            if session.changed.wait_until(&mut state, deadline).timed_out() && !state.detached {
-                drop(state);
-                session.fail(
-                    self,
-                    "NVENC completion worker did not detach within 5 seconds".into(),
-                );
-                return false;
-            }
+        if !wait_for_detach(&session.state, &session.changed, &self.exited, deadline) {
+            self.failed.store(true, Ordering::Release);
+            session.fail(
+                self,
+                "NVENC completion worker did not detach within 5 seconds".into(),
+            );
+            return false;
         }
         true
     }
 
     fn stop_if_idle(self: &Arc<Self>) {
-        let registry = registry();
+        self.stop_if_idle_in(registry(), FINISH_WAIT);
+    }
+
+    fn stop_if_idle_in(self: &Arc<Self>, registry: &Registry, timeout: Duration) {
         {
             let _workers = registry.workers.lock();
             if !self.sessions.lock().is_empty() || self.stopping.swap(true, Ordering::AcqRel) {
@@ -1193,10 +1542,14 @@ impl CompletionWorker {
             }
         }
         self.wake.signal();
-        let deadline = Instant::now() + FINISH_WAIT;
+        let deadline = Instant::now() + timeout;
         let mut exited = self.exited.lock();
         while !*exited {
             if self.changed.wait_until(&mut exited, deadline).timed_out() && !*exited {
+                // Drop exited before locking registry.workers so register()
+                // cannot observe failed == false and miss this notification.
+                drop(exited);
+                let _workers = registry.workers.lock();
                 self.failed.store(true, Ordering::Release);
                 registry.changed.notify_all();
                 return;
@@ -1394,32 +1747,45 @@ impl NvencEncoder {
         let mut parameters = Parameters::new(encoding, spec.profile);
         let mut size = 0;
         let data = unsafe { isocast_nvenc_headers(native.as_ptr(), &mut size) };
-        let headers = (|| -> Result<()> {
+        let headers = (|| -> Result<Arc<[u8]>> {
             if data.is_null() || size == 0 || size > 4096 {
                 bail!("NVENC returned invalid decoder configuration size");
             }
-            parameters.headers(unsafe { std::slice::from_raw_parts(data, size as usize) })
+            parameters.headers(unsafe { std::slice::from_raw_parts(data, size as usize) })?;
+            parameters.cached_config()
         })();
-        if let Err(error) = headers {
-            if unsafe { isocast_nvenc_close(native.as_ptr()) } != 0 {
-                owner.quarantine();
-                std::mem::forget(device.clone());
+        let initial_config = match headers {
+            Ok(config) => config,
+            Err(error) => {
+                if unsafe { isocast_nvenc_close(native.as_ptr()) } != 0 {
+                    owner.quarantine();
+                    std::mem::forget(device.clone());
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         let session = Arc::new(Session {
             native: Mutex::new(Native {
                 raw: native,
                 parameters,
             }),
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                decoder_config: Some(initial_config),
+                ..State::default()
+            }),
             changed: Condvar::new(),
             detach: AtomicBool::new(false),
+            finishing: AtomicBool::new(false),
+            worker_skipped: AtomicBool::new(false),
             quarantined: AtomicBool::new(false),
             _device: device.clone(),
             _owner: owner,
         });
-        let worker = match CompletionWorker::register(device.adapter_luid(), session.clone()) {
+        let worker = match CompletionWorker::register(
+            device.adapter_luid(),
+            device.generation().number(),
+            session.clone(),
+        ) {
             Ok(worker) => worker,
             Err(error) => {
                 if unsafe { isocast_nvenc_close(native.as_ptr()) } != 0 {
@@ -1536,7 +1902,11 @@ impl NvencEncoder {
                 idr = packet.data;
             }
         }
-        let parameters = self.session.native.lock().parameters.clone();
+        let parameters = {
+            let native = self.session.native.lock();
+            native.parameters.clone()
+        };
+        self.wake_after_native(false);
         picture.check(
             &parameters,
             &idr,
@@ -1548,13 +1918,33 @@ impl NvencEncoder {
         )
     }
 
+    /// Call only after dropping a `session.native` guard. Pairs with the
+    /// worker's `worker_skipped` store + `SeqCst` fence + retry `try_lock`.
+    fn wake_after_native(&self, always: bool) {
+        if always {
+            self.worker.wake.signal();
+            return;
+        }
+        fence(Ordering::SeqCst);
+        if self.session.worker_skipped.swap(false, Ordering::AcqRel) {
+            self.worker.wake.signal();
+        }
+    }
+
     /// avcC or hvcC for the encoded-packet muxer. No B-frame reordering.
     pub fn decoder_config(&self) -> Result<Vec<u8>> {
-        let native = self.session.native.lock();
-        let result = native.parameters.config();
+        let cached = self.session.state.lock().decoder_config.clone();
+        if let Some(config) = cached {
+            return Ok(config.to_vec());
+        }
+        let mut native = self.session.native.lock();
+        let result = native.parameters.cached_config();
+        if let Ok(config) = &result {
+            self.session.state.lock().decoder_config = Some(config.clone());
+        }
         drop(native);
-        self.worker.wake.signal();
-        result
+        self.wake_after_native(false);
+        result.map(|config| config.to_vec())
     }
 
     /// Try admission without waiting for an output slot. Native mapping and
@@ -1591,13 +1981,18 @@ impl NvencEncoder {
         }
         let native = self.session.native.lock();
         let mut state = self.session.state.lock();
-        state.healthy()?;
+        if let Err(error) = state.healthy() {
+            drop(state);
+            drop(native);
+            self.wake_after_native(false);
+            return Err(error);
+        }
         if state.pending.len() == IN_FLIGHT
             || state.pending.len() + state.ready.len() == READY_PACKETS
         {
             drop(state);
             drop(native);
-            self.worker.wake.signal();
+            self.wake_after_native(false);
             return Ok(false);
         }
         let submitted = Instant::now();
@@ -1623,6 +2018,7 @@ impl NvencEncoder {
                 .submitting
                 .take()
                 .expect("reserved before native submission");
+            let was_empty = state.pending.is_empty();
             state.pending.push_back(pending);
             state.stats.accepted += 1;
             state.stats.last_submit_latency = submitted.elapsed();
@@ -1630,7 +2026,7 @@ impl NvencEncoder {
             drop(state);
             drop(native);
             self.session.changed.notify_all();
-            self.worker.wake.signal();
+            self.wake_after_native(was_empty);
             return Ok(true);
         }
         // A rejected attempt has no output-completion event to retire it.
@@ -1703,6 +2099,7 @@ impl NvencEncoder {
             return self.session.state.lock().healthy();
         }
         self.finishing = true;
+        self.session.finishing.store(true, Ordering::Release);
         // Drop retries share this deadline, never adding a second five-second
         // wait after a timed-out finish. Busy flushes are transient, not loss.
         let deadline = *self
@@ -1796,9 +2193,15 @@ impl VideoEncoder for NvencEncoder {
         let status = unsafe { isocast_nvenc_set_rate(native.raw.as_ptr(), fps, bits) };
         let result = native.check(status);
         drop(native);
-        self.worker.wake.signal();
+        self.wake_after_native(false);
         if let Err(error) = &result {
-            self.session.fail(&self.worker, format!("{error:#}"));
+            // native/nvenc.cpp leaves encoder state untouched when
+            // nvEncReconfigureEncoder fails, so clean parameter/busy refusals
+            // must not quarantine the session or adapter unless the device is lost.
+            let device_removed = unsafe { self.device.raw().GetDeviceRemovedReason() }.is_err();
+            if set_rate_is_fatal(status, device_removed) {
+                self.session.fail(&self.worker, format!("{error:#}"));
+            }
         }
         result
     }
@@ -1828,6 +2231,65 @@ impl Drop for NvencEncoder {
         }
         self.worker.stop_if_idle();
     }
+}
+
+fn wait_for_detach(
+    state: &Mutex<State>,
+    changed: &Condvar,
+    exited: &Mutex<bool>,
+    deadline: Instant,
+) -> bool {
+    let mut state = state.lock();
+    while !state.detached && !*exited.lock() {
+        if changed.wait_until(&mut state, deadline).timed_out()
+            && !state.detached
+            && !*exited.lock()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn set_rate_is_fatal(status: i32, device_removed: bool) -> bool {
+    device_removed
+        || !matches!(
+            status,
+            NV_ENC_ERR_INVALID_PARAM | NV_ENC_ERR_UNSUPPORTED_PARAM | NV_ENC_ERR_ENCODER_BUSY
+        )
+}
+
+/// Whether an `NvencEncoder` open failure may clear on a later attempt (OOM,
+/// busy hardware, driver session cap, device loss, or a stopping worker) and
+/// therefore must not be cached as "NVENC unavailable".
+pub(crate) fn is_transient_open_error(error: &anyhow::Error) -> bool {
+    if error.is::<WorkerStopTimeout>() {
+        return true;
+    }
+    let text = format!("{error:#}");
+    if let Some((_, rest)) = text.split_once("NVENC error ") {
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if let Ok(code) = rest[..end].parse::<i32>()
+            && matches!(
+                code,
+                NV_ENC_ERR_DEVICE_NOT_EXIST
+                    | NV_ENC_ERR_OUT_OF_MEMORY
+                    | NV_ENC_ERR_LOCK_BUSY
+                    | NV_ENC_ERR_ENCODER_BUSY
+                    | NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY
+            )
+        {
+            return true;
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("out of memory")
+        || lower.contains("0x8007000e") // E_OUTOFMEMORY
+        || lower.contains("0x887a0005") // DXGI_ERROR_DEVICE_REMOVED
+        || lower.contains("0x887a0006") // DXGI_ERROR_DEVICE_HUNG
+        || lower.contains("0x887a0007") // DXGI_ERROR_DEVICE_RESET
 }
 
 fn validate_fps(fps: u32) -> Result<()> {

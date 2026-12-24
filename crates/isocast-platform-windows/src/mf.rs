@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use isocast_engine::{EncodedVideo, LiveVideoSpec, Time, VideoEncoder};
 use isocast_protocol::api::H264Profile;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use windows::Win32::Foundation::{
     E_INVALIDARG, E_NOTIMPL, E_POINTER, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -21,7 +21,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::System::Variant::{VARIANT, VT_UI4};
-use windows::core::{GUID, Interface, PWSTR, Ref, implement};
+use windows::core::{GUID, HRESULT, Interface, PWSTR, Ref, implement};
 
 use crate::convert::Converter;
 use crate::encoder::Parameters;
@@ -37,6 +37,124 @@ pub(crate) fn in_flight_count(pending: usize, have_output: u32) -> usize {
     pending.saturating_sub(usize::try_from(have_output).unwrap_or(usize::MAX))
 }
 const FINISH_WAIT: Duration = Duration::from_secs(5);
+// Strictly exceeds inner waits: 5 s finish() drain and up to 6 s software
+// convert (2 s) + readback copy (2 s) + staging map (2 s) in convert.rs.
+const CALL_WAIT: Duration = Duration::from_secs(10);
+// Covers multiple candidates' shared 5 s open_one + probe deadlines.
+const OPEN_WAIT: Duration = Duration::from_secs(15);
+// Strictly exceeds Session::drop's 5 s finish() drain on a healthy encoder.
+const JOIN_WAIT: Duration = Duration::from_secs(7);
+// Retired sessions skip finish() and only flush/shut down the transform.
+const RETIRE_JOIN_WAIT: Duration = Duration::from_secs(2);
+const MAX_DETACHED_WORKERS: usize = 8;
+const MAX_OUTPUT_RETRIES: usize = 256;
+
+static DETACHED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Default)]
+struct WorkerState {
+    exited: bool,
+    detached: bool,
+}
+
+#[derive(Default)]
+struct WorkerLifecycle {
+    retired: AtomicBool,
+    state: Mutex<WorkerState>,
+    changed: Condvar,
+}
+
+struct ExitGuard(Arc<WorkerLifecycle>);
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.exited = true;
+        if state.detached {
+            DETACHED_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.0.changed.notify_all();
+    }
+}
+
+fn check_detached_cap(detached: usize) -> Result<()> {
+    if detached >= MAX_DETACHED_WORKERS {
+        bail!(
+            "encoder.mf: {detached} Media Foundation encoder workers are still stuck in teardown (limit {MAX_DETACHED_WORKERS}); restart the engine"
+        );
+    }
+    Ok(())
+}
+
+fn join_or_detach(worker: JoinHandle<()>, lifecycle: &WorkerLifecycle, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut state = lifecycle.state.lock();
+    while !state.exited {
+        if (timeout.is_zero()
+            || lifecycle
+                .changed
+                .wait_until(&mut state, deadline)
+                .timed_out())
+            && !state.exited
+        {
+            lifecycle.retired.store(true, Ordering::Release);
+            state.detached = true;
+            let count = DETACHED_WORKERS.fetch_add(1, Ordering::AcqRel) + 1;
+            drop(state);
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "MF encoder worker did not exit in time; detached ({count}/{MAX_DETACHED_WORKERS})"
+            );
+            drop(worker);
+            return;
+        }
+    }
+    drop(state);
+    let _ = worker.join();
+}
+
+enum Output {
+    Packet(EncodedVideo),
+    /// Non-picture output (stream change, empty sample, or config/SEI).
+    Again,
+    /// No output is currently available.
+    Empty,
+}
+
+#[derive(Clone, Copy)]
+struct ReceiveState {
+    asynchronous: bool,
+    have_output: u32,
+    pending_empty: bool,
+    finishing: bool,
+    drain_complete: bool,
+    stop_for_input: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiveStep {
+    Continue,
+    Wait(Duration),
+    Done,
+}
+
+fn next_receive_step(state: ReceiveState, again: bool, remaining: Duration) -> ReceiveStep {
+    // Drain already-queued async output credits (and retry sync non-picture
+    // outputs such as STREAM_CHANGE or SEI) before checking the timeout or
+    // sleeping for a new event.
+    if (state.asynchronous && state.have_output > 0) || (!state.asynchronous && again) {
+        return ReceiveStep::Continue;
+    }
+    if remaining.is_zero()
+        || !state.asynchronous
+        || state.drain_complete
+        || (state.pending_empty && !state.finishing)
+        || state.stop_for_input
+    {
+        return ReceiveStep::Done;
+    }
+    ReceiveStep::Wait(remaining)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MfMode {
@@ -52,6 +170,9 @@ type Job = Box<dyn FnOnce(&mut Session) + Send>;
 pub struct MfEncoder {
     jobs: Option<mpsc::SyncSender<Job>>,
     worker: Option<JoinHandle<()>>,
+    lifecycle: Arc<WorkerLifecycle>,
+    call_gate: Mutex<()>,
+    timed_out: AtomicBool,
     info: MfEncoderInfo,
     pub(crate) rejected: Vec<String>,
     low_latency: bool,
@@ -60,19 +181,17 @@ pub struct MfEncoder {
     dropped: u64,
     native_dropped: Arc<AtomicU64>,
     in_flight: Arc<AtomicUsize>,
+    rate_uncertain: Arc<AtomicBool>,
+    decoder_config: Arc<Mutex<Option<Arc<[u8]>>>>,
 }
 
 impl MfEncoder {
     /// The file has already sealed the valid prefix and abandoned its input
     /// FIFO. Release the transform via its normal flush/shutdown on its own
-    /// apartment; do not try a second EOS/drain for abandoned samples.
+    /// apartment; do not try a second EOS/drain for abandoned samples or
+    /// queue behind a hung worker call.
     pub(crate) fn retire_failed(&self) {
-        if let Err(error) = self.call(|s| {
-            s.opened = false;
-            Ok(())
-        }) {
-            isocast_diagnostics::diagnostic!("warn"; "MF failed-session retirement: {error:#}");
-        }
+        self.lifecycle.retired.store(true, Ordering::Release);
     }
     #[cfg(debug_assertions)]
     pub(crate) fn inject_failure(&self, output: bool) -> Result<()> {
@@ -154,56 +273,85 @@ impl MfEncoder {
         {
             bail!("video: MF requires positive even dimensions and keyframe_interval >= 1");
         }
+        check_detached_cap(DETACHED_WORKERS.load(Ordering::Acquire))?;
         let (tx, rx) = mpsc::sync_channel::<Job>(1);
         device.generation().check()?;
         let owner = device.generation().child("MF encoder worker");
         let (started, startup) = mpsc::sync_channel(1);
+        let lifecycle = Arc::new(WorkerLifecycle::default());
+        let decoder_config = Arc::new(Mutex::new(None));
+        let worker_lifecycle = lifecycle.clone();
+        let worker_config = decoder_config.clone();
         let device = device.clone();
         let settings = *spec;
         let worker = std::thread::Builder::new()
             .name("Media Foundation encoder".into())
             .spawn(move || {
+                // Declared first so it drops last, after the session, COM
+                // apartment, device and generation owner have been released.
+                let _exit = ExitGuard(worker_lifecycle.clone());
                 let _owner = owner;
                 let run =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                        if let Err(error) = crate::native::video_thread() {
+                            eprintln!("MF encoder thread priority: {error:#}");
+                        }
                         let _apartment = Apartment::new()?;
                         let _runtime = Runtime::new()?;
-                        let (mut session, rejected) = Session::open(
-                            &device,
-                            &settings,
+                        let req = OpenSpec {
+                            device: &device,
+                            spec: &settings,
                             mode,
                             encoding,
                             input,
                             quality,
-                            probe.as_ref(),
-                        )?;
+                            lifecycle: &worker_lifecycle,
+                        };
+                        let (mut session, rejected) = Session::open(&req, probe.as_ref())?;
                         drop(probe);
+                        session.sync_decoder_config(&worker_config);
                         if started.send(Ok((session.info.clone(), rejected))).is_err() {
                             return Ok(());
                         }
                         while let Ok(job) = rx.recv() {
+                            if worker_lifecycle.retired.load(Ordering::Acquire) {
+                                break;
+                            }
                             job(&mut session);
                         }
                         Ok(())
                     }));
-                let error = match run {
-                    Ok(Ok(())) => return,
-                    Ok(Err(error)) => format!("{error:#}"),
-                    Err(_) => "MF encoder worker panicked".into(),
-                };
-                let _ = started.send(Err(error));
+                drop(device);
+                drop(rx);
+                match run {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        let _ = started.try_send(Err(format!("{error:#}")));
+                    }
+                    Err(_) => {
+                        let _ = started.try_send(Err("MF encoder worker panicked".into()));
+                    }
+                }
+                drop(started);
             })?;
-        // The engine's bounded native-open workers own the startup deadline;
-        // do not detach a new stuck COM worker on every retry.
-        let (info, rejected) = match startup.recv() {
+        // Callers such as create_writers and stream/monitor opens run directly
+        // on coordinator threads holding ADMISSION; bound startup and cap any
+        // detached stuck COM worker via DETACHED_WORKERS.
+        let (info, rejected) = match startup.recv_timeout(OPEN_WAIT) {
             Ok(Ok(info)) => info,
             result => {
+                let timed_out = matches!(result, Err(mpsc::RecvTimeoutError::Timeout));
+                lifecycle.retired.store(true, Ordering::Release);
                 drop(tx);
-                let _ = worker.join();
+                let wait = if timed_out { Duration::ZERO } else { JOIN_WAIT };
+                join_or_detach(worker, &lifecycle, wait);
                 bail!(
                     "encoder.mf: {}",
                     match result {
                         Ok(Err(error)) => error,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            format!("worker timed out during startup after {OPEN_WAIT:?}")
+                        }
                         _ => "worker stopped during startup".into(),
                     }
                 );
@@ -212,6 +360,9 @@ impl MfEncoder {
         Ok(Self {
             jobs: Some(tx),
             worker: Some(worker),
+            lifecycle,
+            call_gate: Mutex::new(()),
+            timed_out: AtomicBool::new(false),
             info,
             rejected,
             low_latency: spec.low_latency,
@@ -220,6 +371,8 @@ impl MfEncoder {
             dropped: 0,
             native_dropped: Arc::new(AtomicU64::new(0)),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            rate_uncertain: Arc::new(AtomicBool::new(false)),
+            decoder_config,
         })
     }
 
@@ -227,24 +380,64 @@ impl MfEncoder {
         &self,
         f: impl FnOnce(&mut Session) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.call_timeout(CALL_WAIT, f)
+    }
+
+    fn call_timeout<T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(&mut Session) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let _gate = self.call_gate.lock();
+        if self.timed_out.load(Ordering::Acquire) {
+            bail!("MF encoder worker previously timed out");
+        }
+        if self.lifecycle.retired.load(Ordering::Acquire) {
+            bail!("MF encoder is retired");
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         let losses = self.native_dropped.clone();
         let in_flight = self.in_flight.clone();
-        self.jobs
+        let rate_uncertain = self.rate_uncertain.clone();
+        let config = self.decoder_config.clone();
+        let job: Job = Box::new(move |session| {
+            let result = f(session);
+            losses.store(session.counts.dropped, Ordering::Release);
+            in_flight.store(
+                in_flight_count(session.pending.len(), session.have_output),
+                Ordering::Release,
+            );
+            rate_uncertain.store(session.rate_uncertain, Ordering::Release);
+            session.sync_decoder_config(&config);
+            let _ = tx.send(result);
+        });
+        match self
+            .jobs
             .as_ref()
             .context("MF encoder is closed")?
-            .send(Box::new(move |session| {
-                let result = f(session);
-                losses.store(session.counts.dropped, Ordering::Release);
-                in_flight.store(
-                    in_flight_count(session.pending.len(), session.have_output),
-                    Ordering::Release,
-                );
-                let _ = tx.send(result);
-            }))
-            .map_err(|_| anyhow!("MF encoder worker stopped"))?;
-        rx.recv()
-            .context("MF encoder worker stopped during a request")?
+            .try_send(job)
+        {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.timed_out.store(true, Ordering::Release);
+                self.lifecycle.retired.store(true, Ordering::Release);
+                bail!("MF encoder worker is busy with an unresponsive request");
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                bail!("MF encoder worker stopped");
+            }
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.timed_out.store(true, Ordering::Release);
+                self.lifecycle.retired.store(true, Ordering::Release);
+                bail!("MF encoder worker timed out after {timeout:?}");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("MF encoder worker stopped during a request");
+            }
+        }
     }
 
     pub fn info(&self) -> &MfEncoderInfo {
@@ -263,7 +456,12 @@ impl MfEncoder {
         })
     }
     pub fn decoder_config(&self) -> Result<Vec<u8>> {
-        self.call(|session| session.parameters.config())
+        let cached = self.decoder_config.lock().clone();
+        if let Some(config) = cached {
+            return Ok(config.to_vec());
+        }
+        self.call(|session| session.parameters.cached_config())
+            .map(|config| config.to_vec())
     }
     pub fn stats(&self) -> Result<EncodeStats> {
         let mut stats = self.call(|session| Ok(session.stats()))?;
@@ -294,7 +492,7 @@ impl MfEncoder {
                 Duration::from_millis(400)
             };
             if let Some(packet) = self.media_call(move |session| {
-                let packet = session.receive(timeout)?;
+                let packet = session.receive_until(timeout, true)?;
                 // Consuming output can make the MFT request another input,
                 // but BeginGetEvent delivers that credit on a work-queue hop.
                 // Do not count this brief delivery lag as a dropped frame.
@@ -337,7 +535,15 @@ impl MfEncoder {
         &self,
         f: impl FnOnce(&mut Session) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.call(move |session| {
+        self.media_call_timeout(CALL_WAIT, f)
+    }
+
+    fn media_call_timeout<T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(&mut Session) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.call_timeout(timeout, move |session| {
             session.healthy()?;
             let result = f(session);
             if let Err(error) = &result {
@@ -361,10 +567,17 @@ impl VideoEncoder for MfEncoder {
         if let Some(packet) = self.ready.pop_front() {
             return Ok(Some(packet));
         }
-        self.media_call(move |session| session.receive(timeout))
+        let rpc_timeout = timeout
+            .checked_add(CALL_WAIT)
+            .filter(|wait| Instant::now().checked_add(*wait).is_some())
+            .context("MF receive timeout too large")?;
+        self.media_call_timeout(rpc_timeout, move |session| session.receive(timeout))
     }
     fn dropped(&self) -> u64 {
         self.dropped + self.native_dropped.load(Ordering::Acquire)
+    }
+    fn rate_uncertain(&self) -> bool {
+        self.rate_uncertain.load(Ordering::Acquire)
     }
     fn set_rate(&mut self, fps: u32, bitrate_kbps: u32) -> Result<()> {
         if self.recording {
@@ -379,7 +592,14 @@ impl Drop for MfEncoder {
     fn drop(&mut self) {
         self.jobs.take();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let timeout = if self.timed_out.load(Ordering::Acquire) {
+                Duration::ZERO
+            } else if self.lifecycle.retired.load(Ordering::Acquire) {
+                RETIRE_JOIN_WAIT
+            } else {
+                JOIN_WAIT
+            };
+            join_or_detach(worker, &self.lifecycle, timeout);
         }
     }
 }
@@ -524,11 +744,16 @@ struct Session {
     slots: Vec<Arc<Slot>>,
     info: MfEncoderInfo,
     output_info: MFT_OUTPUT_STREAM_INFO,
+    output_buffer: Option<(u32, u32, IMFMediaBuffer)>,
     parameters: Parameters,
     input: PixelFormat,
     size: (u32, u32),
     fps: u32,
+    bits: u32,
+    constant_bitrate: bool,
+    rate_uncertain: bool,
     recording: bool,
+    lifecycle: Arc<WorkerLifecycle>,
     need_input: u32,
     have_output: u32,
     drain_complete: bool,
@@ -542,16 +767,21 @@ struct Session {
     failed: Option<String>,
 }
 
+struct OpenSpec<'a> {
+    device: &'a GraphicsDevice,
+    spec: &'a LiveVideoSpec,
+    mode: MfMode,
+    encoding: VideoEncoding,
+    input: PixelFormat,
+    quality: Option<u32>,
+    lifecycle: &'a Arc<WorkerLifecycle>,
+}
+
 impl Session {
-    fn open(
-        device: &GraphicsDevice,
-        spec: &LiveVideoSpec,
-        mode: MfMode,
-        encoding: VideoEncoding,
-        input: PixelFormat,
-        quality: Option<u32>,
-        probe: Option<&probe::Picture>,
-    ) -> Result<(Self, Vec<String>)> {
+    fn open(req: &OpenSpec<'_>, probe: Option<&probe::Picture>) -> Result<(Self, Vec<String>)> {
+        let (device, mode, encoding) = (req.device, req.mode, req.encoding);
+        #[cfg(debug_assertions)]
+        let (spec, input) = (req.spec, req.input);
         let mut failures = Vec::new();
         let hardware = mode == MfMode::Hardware;
         let activations = candidates(hardware, hardware.then(|| device.adapter_luid()), encoding)?;
@@ -582,22 +812,25 @@ impl Session {
             .into_iter()
             .chain(choices);
         for (activation, probe) in choices {
+            if req.lifecycle.retired.load(Ordering::Acquire) {
+                bail!("MF encoder startup was cancelled");
+            }
             let label = name(&activation).unwrap_or_else(|_| "unnamed MFT".into());
-            match Self::open_one(
-                device,
-                spec,
-                mode,
-                (Activation(activation, None), label.clone()),
-                encoding,
-                input,
-                quality,
-            )
-            .and_then(|mut session| {
-                if let Some(frame) = probe {
-                    session.info.pixel_check_skipped = session.probe(frame)?;
-                }
-                Ok(session)
-            }) {
+            let deadline = Instant::now() + FINISH_WAIT;
+            match Self::open_one(req, (Activation(activation, None), label.clone()), deadline)
+                .and_then(|mut session| {
+                    if let Some(frame) = probe {
+                        match session.probe(frame, deadline) {
+                            Ok(note) => session.info.pixel_check_skipped = note,
+                            Err(error) => {
+                                // Skip a second drain in Session::drop for a rejected candidate.
+                                session.opened = false;
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Ok(session)
+                }) {
                 Ok(session) => return Ok((session, failures)),
                 Err(error) => failures.push(format!("{label}: {error:#}")),
             }
@@ -613,14 +846,19 @@ impl Session {
     }
 
     fn open_one(
-        device: &GraphicsDevice,
-        spec: &LiveVideoSpec,
-        mode: MfMode,
+        req: &OpenSpec<'_>,
         candidate: (Activation, String),
-        encoding: VideoEncoding,
-        pixel_format: PixelFormat,
-        quality: Option<u32>,
+        deadline: Instant,
     ) -> Result<Self> {
+        let OpenSpec {
+            device,
+            spec,
+            mode,
+            encoding,
+            input: pixel_format,
+            quality,
+            lifecycle,
+        } = *req;
         let (mut activation, label) = candidate;
         unsafe {
             let transform: IMFTransform = activation
@@ -667,9 +905,8 @@ impl Session {
                 None
             };
             let codec: ICodecAPI = transform.cast().context("query video encoder ICodecAPI")?;
-            let b_picture_control = codec
-                .IsSupported(&CODECAPI_AVEncMPVDefaultBPictureCount)
-                .is_ok();
+            let b_picture_control =
+                is_supported(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount) == S_OK;
             if b_picture_control {
                 set(
                     &codec,
@@ -682,7 +919,7 @@ impl Session {
                 .context("enable low-latency encoding")?;
             let baseline = spec.profile == H264Profile::ConstrainedBaseline;
             if encoding == VideoEncoding::H264
-                && codec.IsSupported(&CODECAPI_AVEncH264CABACEnable).is_ok()
+                && is_supported(&codec, &CODECAPI_AVEncH264CABACEnable) == S_OK
             {
                 set(
                     &codec,
@@ -840,11 +1077,16 @@ impl Session {
                     quality: actual_quality,
                 },
                 output_info,
+                output_buffer: None,
                 parameters: Parameters::new(encoding, spec.profile),
                 input: pixel_format,
                 size: (spec.width, spec.height),
                 fps: spec.fps,
+                bits: bits.unwrap_or(0),
+                constant_bitrate: spec.constant_bitrate,
+                rate_uncertain: false,
                 recording: quality.is_some(),
+                lifecycle: lifecycle.clone(),
                 need_input: 0,
                 have_output: 0,
                 drain_complete: false,
@@ -867,7 +1109,6 @@ impl Session {
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             if session.info.asynchronous {
-                let deadline = Instant::now() + FINISH_WAIT;
                 while session.need_input == 0 {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
@@ -916,10 +1157,9 @@ impl Session {
         Ok(())
     }
 
-    fn probe(&mut self, picture: &probe::Picture) -> Result<Option<String>> {
+    fn probe(&mut self, picture: &probe::Picture, deadline: Instant) -> Result<Option<String>> {
         use crate::encoder::{PROBE_FRAMES, check_probe_packet, probe_pts};
         let frame = &picture.frame;
-        let deadline = Instant::now() + FINISH_WAIT;
         let mut received = 0;
         let mut idr = Vec::new();
         for index in 0..PROBE_FRAMES {
@@ -966,10 +1206,13 @@ impl Session {
                 quality: self.info.quality,
             });
         let pixel_note = picture.check(&self.parameters, &idr, self.fps, provider)?;
-        self.deadline = None;
+        // Drain any already-queued pre-drain NeedInput while finishing is still
+        // true, then zero credits before starting the take's stream.
+        self.events(Duration::ZERO)?;
         self.finished = false;
         self.finishing = false;
         self.drain_complete = false;
+        self.need_input = 0;
         self.last_pts = None;
         self.counts = EncodeStats::default();
         unsafe {
@@ -978,11 +1221,12 @@ impl Session {
             self.transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         }
-        self.wait_input_credit(FINISH_WAIT)?;
+        self.wait_input_credit(deadline.saturating_duration_since(Instant::now()))?;
         anyhow::ensure!(
             !self.info.asynchronous || self.need_input > 0,
             "MF preflight: no input credit for take after drain"
         );
+        self.deadline = None;
         Ok(pixel_note)
     }
 
@@ -1001,10 +1245,12 @@ impl Session {
             }
             match unsafe { event.GetType() }? as i32 {
                 n if n == METransformNeedInput.0 => {
-                    self.need_input = self
-                        .need_input
-                        .checked_add(1)
-                        .context("MF input-credit overflow")?
+                    if !self.finishing {
+                        self.need_input = self
+                            .need_input
+                            .checked_add(1)
+                            .context("MF input-credit overflow")?;
+                    }
                 }
                 n if n == METransformHaveOutput.0 => {
                     self.have_output = self
@@ -1076,7 +1322,17 @@ impl Session {
         let submitted = Instant::now();
         self.converter.convert(frame, &slot.texture)?;
         let buffer = if self.info.hardware {
-            unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &slot.texture, 0, false) }?
+            unsafe {
+                let buffer =
+                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &slot.texture, 0, false)?;
+                let surface: IMF2DBuffer =
+                    buffer.cast().context("query MF DXGI surface IMF2DBuffer")?;
+                let length = surface
+                    .GetContiguousLength()
+                    .context("query MF DXGI surface contiguous length")?;
+                buffer.SetCurrentLength(length)?;
+                buffer
+            }
         } else {
             // The sole CPU pixel download path is explicitly labelled software.
             let bytes = self.converter.readback(&slot.texture)?;
@@ -1102,7 +1358,12 @@ impl Session {
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(sample_time)?;
             sample.SetSampleDuration(10_000_000 / i64::from(self.fps))?;
-            if keyframe || self.last_pts.is_none() {
+            // Gate on IsSupported only for implicit frame 0; never silently
+            // drop an explicit keyframe request (Cover/segment boundary).
+            if keyframe
+                || (self.last_pts.is_none()
+                    && is_supported(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame) == S_OK)
+            {
                 set(
                     &self.codec,
                     &CODECAPI_AVEncVideoForceKeyFrame,
@@ -1151,9 +1412,9 @@ impl Session {
         Ok(true)
     }
 
-    fn output(&mut self) -> Result<Option<EncodedVideo>> {
+    fn output(&mut self) -> Result<Output> {
         if self.info.asynchronous && self.have_output == 0 {
-            return Ok(None);
+            return Ok(Output::Empty);
         }
         #[cfg(debug_assertions)]
         if self.inject_output == Some(true) && !self.pending.is_empty() {
@@ -1171,8 +1432,28 @@ impl Session {
             if size == 0 || size as usize > h264::MAX_PACKET {
                 bail!("MF output buffer size {size} is invalid");
             }
+            // Reuse the caller-allocated media buffer across calls (including
+            // NEED_MORE_INPUT), pairing it with a fresh IMFSample so no stale
+            // timestamp or sample extension leaks from an earlier picture.
+            let alignment = self.output_info.cbAlignment;
+            let buffer = match &self.output_buffer {
+                Some((cap, align, buffer)) if *cap == size && *align == alignment => {
+                    unsafe { buffer.SetCurrentLength(0) }?;
+                    buffer.clone()
+                }
+                _ => {
+                    let buffer = unsafe {
+                        if alignment > 1 && alignment.is_power_of_two() {
+                            MFCreateAlignedMemoryBuffer(size, alignment - 1)?
+                        } else {
+                            MFCreateMemoryBuffer(size)?
+                        }
+                    };
+                    self.output_buffer = Some((size, alignment, buffer.clone()));
+                    buffer
+                }
+            };
             let sample = unsafe { MFCreateSample() }?;
-            let buffer = unsafe { MFCreateMemoryBuffer(size) }?;
             unsafe { sample.AddBuffer(&buffer) }?;
             Some(sample)
         };
@@ -1199,20 +1480,21 @@ impl Session {
                 if self.finishing {
                     self.drain_complete = true;
                 }
-                return Ok(None);
+                return Ok(Output::Empty);
             }
             Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                 let ty = unsafe { self.transform.GetOutputAvailableType(0, 0) }?;
                 unsafe { self.transform.SetOutputType(0, &ty, 0) }?;
                 self.output_info = unsafe { self.transform.GetOutputStreamInfo(0) }?;
+                self.output_buffer = None;
                 self.sequence_header()?;
-                return Ok(None);
+                return Ok(Output::Again);
             }
             Err(error) => return Err(error).context("MF ProcessOutput"),
             Ok(()) => {}
         }
         let Some(sample) = sample else {
-            return Ok(None);
+            return Ok(Output::Again);
         };
         let buffer = unsafe { sample.ConvertToContiguousBuffer() }?;
         let mut data = std::ptr::null_mut();
@@ -1232,7 +1514,7 @@ impl Session {
         // Hardware MFTs may emit configuration/SEI separately from a picture.
         // Such a sample need not have a timestamp and consumes no input.
         let Some(packet) = packet? else {
-            return Ok(None);
+            return Ok(Output::Again);
         };
         let at = unsafe { sample.GetSampleTime() }?;
         let pending = self
@@ -1253,25 +1535,94 @@ impl Session {
         let pending = self.pending.pop_front().expect("checked above");
         self.counts.last_receive_latency = pending.submitted.elapsed();
         self.counts.completed += 1;
-        Ok(Some(packet))
+        Ok(Output::Packet(packet))
+    }
+
+    fn can_accept_input(&self) -> bool {
+        self.pending.len() < IN_FLIGHT
+            && (!self.info.asynchronous || self.need_input > 0)
+            && (self.slots.len() < IN_FLIGHT
+                || self
+                    .slots
+                    .iter()
+                    .any(|slot| slot.free.load(Ordering::Acquire)))
+    }
+
+    fn sync_decoder_config(&mut self, shared: &Mutex<Option<Arc<[u8]>>>) {
+        let next = self.parameters.cached_config().ok();
+        let mut slot = shared.lock();
+        let same = match (&*slot, &next) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            *slot = next;
+        }
     }
 
     fn receive(&mut self, timeout: Duration) -> Result<Option<EncodedVideo>> {
+        self.receive_until(timeout, false)
+    }
+
+    fn receive_until(
+        &mut self,
+        timeout: Duration,
+        stop_on_input_ready: bool,
+    ) -> Result<Option<EncodedVideo>> {
         let began = Instant::now();
+        let mut non_picture = 0usize;
         loop {
             self.events(Duration::ZERO)?;
-            if let Some(packet) = self.output()? {
-                return Ok(Some(packet));
+            let again = match self.output()? {
+                Output::Packet(packet) => return Ok(Some(packet)),
+                Output::Again => {
+                    non_picture += 1;
+                    if non_picture >= MAX_OUTPUT_RETRIES {
+                        bail!(
+                            "MF encoder emitted {MAX_OUTPUT_RETRIES} consecutive non-picture outputs"
+                        );
+                    }
+                    true
+                }
+                Output::Empty => false,
+            };
+            let state = ReceiveState {
+                asynchronous: self.info.asynchronous,
+                have_output: self.have_output,
+                pending_empty: self.pending.is_empty(),
+                finishing: self.finishing,
+                drain_complete: self.drain_complete,
+                stop_for_input: stop_on_input_ready && self.can_accept_input(),
+            };
+            match next_receive_step(state, again, timeout.saturating_sub(began.elapsed())) {
+                ReceiveStep::Continue => {}
+                ReceiveStep::Wait(remaining) => self.events(remaining)?,
+                ReceiveStep::Done => return Ok(None),
             }
-            let remaining = timeout.saturating_sub(began.elapsed());
-            if remaining.is_zero()
-                || (!self.info.asynchronous && !self.finishing)
-                || self.drain_complete
-            {
-                return Ok(None);
-            }
-            self.events(remaining)?;
         }
+    }
+
+    fn set_bitrate(&mut self, current: u32, target: u32) -> Result<()> {
+        if self.constant_bitrate {
+            set(
+                &self.codec,
+                &CODECAPI_AVEncCommonMeanBitRate,
+                VARIANT::from(target),
+            )?;
+            self.bits = target;
+            return Ok(());
+        }
+        let (first, second) = vbr_bitrate_order(current, target);
+        set(&self.codec, first, VARIANT::from(target))?;
+        if let Err(error) = set(&self.codec, second, VARIANT::from(target)) {
+            if set(&self.codec, first, VARIANT::from(current)).is_err() {
+                self.rate_uncertain = true;
+            }
+            return Err(error);
+        }
+        self.bits = target;
+        Ok(())
     }
 
     fn set_rate(&mut self, fps: u32, bits: u32) -> Result<()> {
@@ -1282,20 +1633,27 @@ impl Session {
         if self.finishing {
             bail!("MF encoder has begun finishing");
         }
+        let old_bits = self.bits;
+        if bits != old_bits || self.rate_uncertain {
+            self.set_bitrate(old_bits, bits)?;
+            self.rate_uncertain = false;
+        }
         if fps != self.fps {
-            set(
+            if let Err(error) = set(
                 &self.codec,
                 &CODECAPI_AVEncVideoOutputFrameRate,
                 VARIANT::from((u64::from(fps) << 32) | 1),
             )
-            .context("MF encoder does not support a live frame-rate change")?;
+            .context("MF encoder does not support a live frame-rate change")
+            {
+                if bits != old_bits && self.set_bitrate(bits, old_bits).is_err() {
+                    self.rate_uncertain = true;
+                }
+                return Err(error);
+            }
             self.fps = fps;
         }
-        set(
-            &self.codec,
-            &CODECAPI_AVEncCommonMeanBitRate,
-            VARIANT::from(bits),
-        )
+        Ok(())
     }
 
     fn stats(&self) -> EncodeStats {
@@ -1355,9 +1713,11 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // A candidate rejected during startup has never accepted an input.
-        // Shutdown it directly, without another drain deadline per fallback.
+        // Skip draining rejected startup candidates, failed sessions, and
+        // retired or timed-out workers so teardown shuts down directly.
         if self.opened
+            && self.failed.is_none()
+            && !self.lifecycle.retired.load(Ordering::Acquire)
             && let Err(error) = self.finish(&mut Vec::new())
         {
             eprintln!("MF encoder teardown: {error:#}");
@@ -1388,10 +1748,28 @@ fn set(codec: &ICodecAPI, property: &GUID, value: VARIANT) -> Result<()> {
     unsafe { codec.SetValue(property, &value) }
         .with_context(|| format!("MF codec property {property:?}"))
 }
-fn set_required(codec: &ICodecAPI, property: &GUID, value: u32, name: &str) -> Result<()> {
+fn is_supported(codec: &ICodecAPI, property: &GUID) -> HRESULT {
     // The generated IsSupported wrapper folds S_FALSE into Ok(()), but the
     // codec contract requires exactly S_OK to mean the property is supported.
-    let supported = unsafe { (codec.vtable().IsSupported)(codec.as_raw(), property) };
+    unsafe { (codec.vtable().IsSupported)(codec.as_raw(), property) }
+}
+fn vbr_bitrate_order(current: u32, target: u32) -> (&'static GUID, &'static GUID) {
+    // PeakConstrainedVBR requires MeanBitRate <= MaxBitRate at every step:
+    // raise Max before Mean, and lower Mean before Max.
+    if target > current {
+        (
+            &CODECAPI_AVEncCommonMaxBitRate,
+            &CODECAPI_AVEncCommonMeanBitRate,
+        )
+    } else {
+        (
+            &CODECAPI_AVEncCommonMeanBitRate,
+            &CODECAPI_AVEncCommonMaxBitRate,
+        )
+    }
+}
+fn set_required(codec: &ICodecAPI, property: &GUID, value: u32, name: &str) -> Result<()> {
+    let supported = is_supported(codec, property);
     if supported != S_OK {
         bail!("MF recording {name}: property is not supported ({supported:?})");
     }
@@ -1687,8 +2065,7 @@ pub fn mf_encoders_for(encoding: VideoEncoding) -> Result<Vec<MfEncoderInfo>> {
                         d3d11: unsafe { attributes.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0)
                             != 0,
                         b_picture_control: transform.cast::<ICodecAPI>().is_ok_and(|codec| {
-                            unsafe { codec.IsSupported(&CODECAPI_AVEncMPVDefaultBPictureCount) }
-                                .is_ok()
+                            is_supported(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount) == S_OK
                         }),
                         encoding,
                         requested_quality: None,

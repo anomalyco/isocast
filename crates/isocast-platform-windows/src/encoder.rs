@@ -17,7 +17,10 @@ use isocast_engine::{
 use isocast_protocol::api::H264Profile;
 use isocast_protocol::{CanvasId, Codec, EncoderQuality, QualityPreset};
 
-use crate::nvenc::{NvencAccounted, NvencAdmission, NvencClosing, NvencReservation};
+use crate::nvenc::{
+    EncoderResourcesClosing, NvencAccounted, NvencAdmission, NvencClosing, NvencReservation,
+    is_transient_open_error,
+};
 use crate::{EncodeStats, Frame, GraphicsDevice, MfEncoder, MfMode, NvencEncoder, PixelFormat};
 use crate::{h264, hevc};
 
@@ -43,17 +46,28 @@ impl VideoEncoding {
     }
 }
 
+type CachedConfig<T> = Option<(T, Arc<[u8]>)>;
+
 #[derive(Clone)]
 pub(crate) enum Parameters {
     /// Every SPS is checked against the requested profile as it arrives.
     H264 {
         sets: ParameterSets,
         profile: H264Profile,
+        cached: CachedConfig<ParameterSets>,
     },
     Hevc {
         depth: u8,
         sets: hevc::Parameters,
+        cached: CachedConfig<hevc::Parameters>,
     },
+}
+
+fn hevc_config(depth: u8, sets: &hevc::Parameters) -> Result<Vec<u8>> {
+    if sets.bit_depth()? != depth {
+        bail!("encoder returned HEVC with a different bit depth than requested");
+    }
+    hevc::config(sets)
 }
 
 impl Parameters {
@@ -82,10 +96,12 @@ impl Parameters {
             VideoEncoding::H264 => Self::H264 {
                 sets: ParameterSets::default(),
                 profile,
+                cached: None,
             },
             _ => Self::Hevc {
                 depth: encoding.bit_depth(),
                 sets: hevc::Parameters::default(),
+                cached: None,
             },
         }
     }
@@ -93,7 +109,7 @@ impl Parameters {
     pub(crate) fn headers(&mut self, bytes: &[u8]) -> Result<()> {
         let nals = h264::annex_b(bytes)?;
         match self {
-            Self::H264 { sets, profile } => {
+            Self::H264 { sets, profile, .. } => {
                 let next = h264::parameters(&nals);
                 h264::check_profile(&next, *profile)?;
                 *sets = next;
@@ -110,27 +126,81 @@ impl Parameters {
                 *sets = next;
             }
         }
-        self.config()?;
+        self.cached_config()?;
         Ok(())
     }
 
     pub(crate) fn config(&self) -> Result<Vec<u8>> {
         match self {
-            Self::H264 { sets, .. } => h264::config(sets),
-            Self::Hevc { depth, sets } => {
-                if sets.bit_depth()? != *depth {
-                    bail!("encoder returned HEVC with a different bit depth than requested");
+            Self::H264 { sets, cached, .. } => {
+                if let Some((prev, bytes)) = cached
+                    && prev == sets
+                {
+                    return Ok(bytes.to_vec());
                 }
-                hevc::config(sets)
+                h264::config(sets)
+            }
+            Self::Hevc {
+                depth,
+                sets,
+                cached,
+            } => {
+                if let Some((prev, bytes)) = cached
+                    && prev == sets
+                {
+                    return Ok(bytes.to_vec());
+                }
+                hevc_config(*depth, sets)
+            }
+        }
+    }
+
+    /// Serialized avcC/hvcC, reused until the parameter sets actually change.
+    pub(crate) fn cached_config(&mut self) -> Result<Arc<[u8]>> {
+        match self {
+            Self::H264 { sets, cached, .. } => {
+                if let Some((prev, bytes)) = cached
+                    && prev == sets
+                {
+                    return Ok(bytes.clone());
+                }
+                *cached = None;
+                let bytes: Arc<[u8]> = h264::config(sets)?.into();
+                *cached = Some((sets.clone(), bytes.clone()));
+                Ok(bytes)
+            }
+            Self::Hevc {
+                depth,
+                sets,
+                cached,
+            } => {
+                if let Some((prev, bytes)) = cached
+                    && prev == sets
+                {
+                    return Ok(bytes.clone());
+                }
+                *cached = None;
+                let bytes: Arc<[u8]> = hevc_config(*depth, sets)?.into();
+                *cached = Some((sets.clone(), bytes.clone()));
+                Ok(bytes)
             }
         }
     }
 
     pub(crate) fn packet(&mut self, bytes: &[u8], pts: Time) -> Result<Option<EncodedVideo>> {
         match self {
-            Self::H264 { sets, profile } => {
+            Self::H264 {
+                sets,
+                profile,
+                cached,
+            } => {
                 let packet = h264::packet(bytes, pts, sets)?;
-                h264::check_profile(sets, *profile)?;
+                if let Err(error) = h264::check_profile(sets, *profile) {
+                    if let Some((prev, _)) = cached.as_ref() {
+                        *sets = prev.clone();
+                    }
+                    return Err(error);
+                }
                 Ok(packet)
             }
             Self::Hevc { sets, .. } => hevc::packet(bytes, pts, sets),
@@ -138,9 +208,52 @@ impl Parameters {
     }
 }
 
-/// NVENC's codecs as last found (never probed while this process encodes,
-/// so a check can't take a session a recording needs).
-static NVENC_FOUND: parking_lot::Mutex<Option<Vec<String>>> = parking_lot::Mutex::new(None);
+type NvencCacheKey = ((u32, i32), u64);
+type NvencCache = Option<(NvencCacheKey, Vec<String>)>;
+
+/// NVENC's codecs as last found for one `(adapter_luid, generation)` (never
+/// probed while admission is busy or a session is active, so a check can't
+/// take a session outside the ledger).
+static NVENC_FOUND: parking_lot::Mutex<NvencCache> = parking_lot::Mutex::new(None);
+
+fn lookup_nvenc_cache(
+    cache: &parking_lot::Mutex<NvencCache>,
+    key: NvencCacheKey,
+) -> Option<Vec<String>> {
+    cache
+        .lock()
+        .as_ref()
+        .filter(|(cached_key, _)| *cached_key == key)
+        .map(|(_, found)| found.clone())
+}
+
+fn probe_nvenc<A>(
+    cache: &parking_lot::Mutex<NvencCache>,
+    key: NvencCacheKey,
+    try_begin: impl FnOnce() -> Option<A>,
+    is_idle: impl FnOnce(&A) -> bool,
+    probe_all: impl FnOnce() -> (Vec<String>, bool),
+) -> Vec<String> {
+    if let Some(found) = lookup_nvenc_cache(cache, key) {
+        return found;
+    }
+    let in_use = || vec!["NVENC (in use by this engine, not checked again)".into()];
+    let Some(admission) = try_begin() else {
+        return in_use();
+    };
+    if let Some(found) = lookup_nvenc_cache(cache, key) {
+        return found;
+    }
+    if !is_idle(&admission) {
+        return in_use();
+    }
+    let (found, cacheable) = probe_all();
+    if cacheable {
+        *cache.lock() = Some((key, found.clone()));
+    }
+    drop(admission);
+    found
+}
 
 fn codec_label(encoding: VideoEncoding) -> &'static str {
     match encoding {
@@ -162,13 +275,13 @@ pub fn video_encoders(device: Option<&GraphicsDevice>) -> isocast_engine::VideoE
         VideoEncoding::Hevc10,
     ];
     if let Some(device) = device {
-        let cached = NVENC_FOUND.lock().clone();
-        let nvenc = match cached {
-            Some(nvenc) => nvenc,
-            None if NvencEncoder::active_sessions() > 0 => {
-                vec!["NVENC (in use by this engine, not checked again)".into()]
-            }
-            None => {
+        let key = (device.adapter_luid(), device.generation().number());
+        let nvenc = probe_nvenc(
+            &NVENC_FOUND,
+            key,
+            NvencAdmission::try_begin,
+            |admission| matches!(admission.settled(), Ok(active) if active.is_empty()),
+            || {
                 let spec = LiveVideoSpec {
                     profile: H264Profile::High,
                     width: 1280,
@@ -179,18 +292,40 @@ pub fn video_encoders(device: Option<&GraphicsDevice>) -> isocast_engine::VideoE
                     keyframe_interval: 60,
                     low_latency: true,
                 };
-                let nvenc: Vec<String> = all
-                    .into_iter()
-                    .filter(|&encoding| {
-                        NvencEncoder::with_quantizer(device, &spec, encoding, PixelFormat::Nv12, 23)
-                            .is_ok()
-                    })
-                    .map(|encoding| format!("NVENC {} ({})", codec_label(encoding), device.name()))
-                    .collect();
-                *NVENC_FOUND.lock() = Some(nvenc.clone());
-                nvenc
-            }
-        };
+                let mut nvenc = Vec::new();
+                let mut cacheable = true;
+                for encoding in all {
+                    match NvencEncoder::with_quantizer(
+                        device,
+                        &spec,
+                        encoding,
+                        PixelFormat::Nv12,
+                        23,
+                    ) {
+                        Ok(encoder) => {
+                            drop(encoder);
+                            nvenc.push(format!(
+                                "NVENC {} ({})",
+                                codec_label(encoding),
+                                device.name()
+                            ));
+                        }
+                        Err(error) => {
+                            if is_transient_open_error(&error)
+                                || unsafe { device.raw().GetDeviceRemovedReason() }.is_err()
+                            {
+                                cacheable = false;
+                            }
+                        }
+                    }
+                    if NvencEncoder::active_sessions() != 0 {
+                        cacheable = false;
+                        break;
+                    }
+                }
+                (nvenc, cacheable)
+            },
+        );
         found.hardware.extend(nvenc);
         if let Ok(names) = crate::mf::encoder_names(true, Some(device.adapter_luid()), &all[..2]) {
             found
@@ -1154,19 +1289,34 @@ impl VideoEncoder for WindowsVideoEncoder {
                 Encoder::Mf(encoder) => encoder.dropped(),
             }
     }
+    fn rate_uncertain(&self) -> bool {
+        match &self.encoder {
+            Encoder::Nvenc(encoder) => encoder.rate_uncertain(),
+            Encoder::Mf(encoder) => encoder.rate_uncertain(),
+        }
+    }
     fn set_rate(&mut self, fps: u32, bitrate_kbps: u32) -> Result<()> {
         self.input_refused()?;
-        // A live accounted session: reserve the new ceiling before the
-        // native change, holding admission through it. The ceiling is not
-        // rolled back if the setter fails: the caller may still feed `fps`.
+        // A live accounted session: reserve a higher ceiling before the native
+        // change, holding admission through it. Bitrate-only updates and
+        // decreases stay within the monotonic reserved ceiling without taking
+        // ADMISSION. The ceiling is not rolled back if the setter fails.
         // Recording sessions keep the native fixed-rate error unchanged.
         let _admission = match (&self.budget, &self.budget_device, self.quality) {
-            (Some(reservation), Some(device), None) => {
+            (Some(reservation), Some(device), None)
+                if needs_rate_admission(reservation.reserved_fps(), fps) =>
+            {
                 let admission = NvencAdmission::begin()?;
                 if let Err(error) = admission.raise_fps(device, reservation, fps) {
+                    // A session still closing is transient: keep self.fps and
+                    // do not permanently poison this stream.
+                    if error.is::<EncoderResourcesClosing>() {
+                        return Err(error);
+                    }
                     let message = format!(
                         "encoder.budget: admission denied rate increase to {fps} fps; stream must reopen: {error:#}"
                     );
+                    clear_pressure(&mut self.priority);
                     self.rate_refused = Some(message.clone());
                     bail!("{message}");
                 }
@@ -1181,6 +1331,10 @@ impl VideoEncoder for WindowsVideoEncoder {
         self.fps = fps;
         Ok(())
     }
+}
+
+fn needs_rate_admission(reserved_fps: Option<u32>, fps: u32) -> bool {
+    reserved_fps.is_none_or(|reserved| fps > reserved)
 }
 
 #[cfg(test)]
@@ -1224,6 +1378,105 @@ mod preflight_tests {
             [None, Some(MfMode::Hardware), Some(MfMode::Software)]
         );
         assert_eq!(error.to_string().matches("first input rejected").count(), 3);
+    }
+
+    #[test]
+    fn parameters_cache_reuses_arc_and_invalidates_on_change() {
+        let mut params = Parameters::new(VideoEncoding::H264, H264Profile::ConstrainedBaseline);
+        params
+            .headers(&[
+                0, 0, 0, 1, 0x67, 66, 0x40, 0x1f, 0, 0, 0, 1, 0x68, 0xc8, 0x40,
+            ])
+            .unwrap();
+        let first = params.cached_config().unwrap();
+        assert!(Arc::ptr_eq(&first, &params.cached_config().unwrap()));
+        assert!(
+            params
+                .packet(&[0, 0, 0, 1, 0x41, 0x80], Time::from_nanos(1))
+                .unwrap()
+                .is_some()
+        );
+        assert!(Arc::ptr_eq(&first, &params.cached_config().unwrap()));
+        // A rejected CABAC PPS must not poison the cached baseline sets.
+        assert!(
+            params
+                .packet(
+                    &[0, 0, 0, 1, 0x68, 0xe8, 0x40, 0, 0, 0, 1, 0x65, 0x80],
+                    Time::from_nanos(2),
+                )
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&first, &params.cached_config().unwrap()));
+        // A valid SPS change rebuilds the cached avcC.
+        assert!(
+            params
+                .packet(
+                    &[0, 0, 0, 1, 0x67, 66, 0x40, 0x28, 0, 0, 0, 1, 0x65, 0x80],
+                    Time::from_nanos(3),
+                )
+                .unwrap()
+                .is_some()
+        );
+        let updated = params.cached_config().unwrap();
+        assert!(!Arc::ptr_eq(&first, &updated));
+        assert_ne!(first.as_ref(), updated.as_ref());
+        assert_eq!(params.config().unwrap().as_slice(), updated.as_ref());
+    }
+
+    #[test]
+    fn nvenc_doctor_probe_respects_admission_cache_and_transient_errors() {
+        let cache = parking_lot::Mutex::new(None);
+        let k1 = ((1, 0), 1);
+        let k2 = ((1, 0), 2);
+        let busy = probe_nvenc(
+            &cache,
+            k1,
+            || None::<()>,
+            |_| unreachable!(),
+            || unreachable!(),
+        );
+        assert!(busy[0].contains("in use"));
+        assert!(cache.lock().is_none());
+
+        let active = probe_nvenc(&cache, k1, || Some(()), |_| false, || unreachable!());
+        assert!(active[0].contains("in use"));
+        assert!(cache.lock().is_none());
+
+        let transient = probe_nvenc(&cache, k1, || Some(()), |_| true, || (Vec::new(), false));
+        assert!(transient.is_empty());
+        assert!(cache.lock().is_none());
+
+        // Re-check under admission picks up a concurrent caller's result.
+        let raced = probe_nvenc(
+            &cache,
+            k1,
+            || {
+                *cache.lock() = Some((k1, vec!["NVENC H.264 (GPU)".into()]));
+                Some(())
+            },
+            |_| unreachable!(),
+            || unreachable!(),
+        );
+        assert_eq!(raced, ["NVENC H.264 (GPU)"]);
+
+        // A new GPU generation is probed again instead of reusing the old entry.
+        let fresh = probe_nvenc(
+            &cache,
+            k2,
+            || Some(()),
+            |_| true,
+            || (vec!["NVENC HEVC (GPU)".into()], true),
+        );
+        assert_eq!(fresh, ["NVENC HEVC (GPU)"]);
+        assert_eq!(lookup_nvenc_cache(&cache, k2), Some(fresh));
+    }
+
+    #[test]
+    fn rate_admission_only_runs_above_reserved_ceiling() {
+        assert!(!needs_rate_admission(Some(30), 15));
+        assert!(!needs_rate_admission(Some(30), 30));
+        assert!(needs_rate_admission(Some(30), 60));
+        assert!(needs_rate_admission(None, 30));
     }
 }
 
