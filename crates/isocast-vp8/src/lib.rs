@@ -7,8 +7,13 @@
 
 use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
 use std::fmt;
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
-use std::ptr;
+use std::ptr::{self, NonNull};
+
+/// Largest VP8 frame width or height accepted before calling libvpx (whose
+/// own `DECODE_WIDTH_LIMIT` only applies to VP9).
+pub const MAX_DIMENSION: u32 = 8192;
 
 mod ffi {
     use super::*;
@@ -102,20 +107,71 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// One plane of a decoded frame.
+///
+/// Stored as a pointer rather than one slice because libvpx can leave
+/// row-alignment padding between `width` and `stride` uninitialised.
 #[derive(Clone, Copy)]
 pub struct Plane<'a> {
-    /// `stride * (height - 1) + width` bytes from the top-left sample.
-    pub data: &'a [u8],
-    pub stride: usize,
-    pub width: usize,
-    pub height: usize,
+    ptr: NonNull<u8>,
+    stride: usize,
+    width: usize,
+    height: usize,
+    _marker: PhantomData<&'a [u8]>,
 }
 
 impl<'a> Plane<'a> {
+    /// Pointer to the top-left sample; only the first [`Self::width`] bytes
+    /// of each [`Self::stride`]-spaced row are guaranteed initialised.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Bytes between the starts of consecutive rows.
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Initialised samples per row.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Number of rows.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
     /// Row `y`'s samples.
     pub fn row(&self, y: usize) -> &'a [u8] {
-        &self.data[y * self.stride..y * self.stride + self.width]
+        assert!(
+            y < self.height,
+            "row {y} out of bounds for height {}",
+            self.height
+        );
+        // SAFETY: `Decoder::decode` checked `stride >= width`, non-null `ptr`,
+        // and no overflow across `height` rows; libvpx initialises `width`
+        // samples of every row and keeps the buffer valid for `'a`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(y * self.stride), self.width) }
     }
+}
+
+/// Reject malformed or oversized VP8 keyframes before libvpx allocates its
+/// frame buffers (RFC 6386 §9.1; interframes cannot change dimensions).
+fn check_keyframe_size(data: &[u8]) -> Result<(), Error> {
+    if data[0] & 1 != 0 {
+        return Ok(());
+    }
+    if data.len() < 10 || data[3..6] != [0x9d, 0x01, 0x2a] {
+        return Err(Error("malformed VP8 keyframe header".into()));
+    }
+    let width = u32::from(u16::from_le_bytes([data[6], data[7]]) & 0x3fff);
+    let height = u32::from(u16::from_le_bytes([data[8], data[9]]) & 0x3fff);
+    if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
+        return Err(Error(format!(
+            "VP8 frame size {width}×{height} is outside the 1..={MAX_DIMENSION} px limit"
+        )));
+    }
+    Ok(())
 }
 
 /// A decoded frame: 8-bit 4:2:0.
@@ -178,6 +234,7 @@ impl Decoder {
             // An empty frame means "flush" to libvpx; VP8 holds no frames.
             return Ok(None);
         }
+        check_keyframe_size(data)?;
         // SAFETY: the context is initialised; libvpx reads `len` bytes.
         let status = unsafe {
             ffi::vpx_codec_decode(&mut *self.context, data.as_ptr(), len, ptr::null_mut(), 0)
@@ -212,22 +269,35 @@ impl Decoder {
             )));
         }
         let (width, height) = (image.d_w as usize, image.d_h as usize);
+        if !(1..=MAX_DIMENSION as usize).contains(&width)
+            || !(1..=MAX_DIMENSION as usize).contains(&height)
+        {
+            return Err(Error(format!(
+                "VP8 frame size {width}×{height} is outside the 1..={MAX_DIMENSION} px limit"
+            )));
+        }
         let plane = |index: usize, width: usize, height: usize| -> Result<Plane<'_>, Error> {
             let stride = image.stride[index];
-            let base = image.planes[index];
-            if base.is_null() || stride < width as c_int || width == 0 || height == 0 {
+            let Some(ptr) = NonNull::new(image.planes[index]) else {
+                return Err(Error("libvpx gave an empty picture".into()));
+            };
+            if width == 0 || height == 0 || stride <= 0 || (stride as usize) < width {
                 return Err(Error("libvpx gave an empty picture".into()));
             }
             let stride = stride as usize;
-            let len = stride * (height - 1) + width;
-            // SAFETY: libvpx's planes hold `stride` bytes per row for
-            // `height` rows (the last row at least `width`).
-            let data = unsafe { std::slice::from_raw_parts(base, len) };
+            if stride
+                .checked_mul(height - 1)
+                .and_then(|offset| offset.checked_add(width))
+                .is_none()
+            {
+                return Err(Error("libvpx gave an oversized picture".into()));
+            }
             Ok(Plane {
-                data,
+                ptr,
                 stride,
                 width,
                 height,
+                _marker: PhantomData,
             })
         };
         let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));

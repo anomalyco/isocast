@@ -171,8 +171,11 @@ fn write_420v(frame: &isocast_vp8::Frame, target: &CVImageBuffer) -> Result<()> 
         frame.height.min(CVPixelBufferGetHeightOfPlane(target, 0)),
     );
     let (chroma_width, chroma_height) = (
-        frame.u.width.min(CVPixelBufferGetWidthOfPlane(target, 1)),
-        frame.u.height.min(CVPixelBufferGetHeightOfPlane(target, 1)),
+        frame.u.width().min(CVPixelBufferGetWidthOfPlane(target, 1)),
+        frame
+            .u
+            .height()
+            .min(CVPixelBufferGetHeightOfPlane(target, 1)),
     );
     if luma.is_null() || chroma.is_null() || luma_stride < width || chroma_stride < chroma_width * 2
     {
@@ -224,10 +227,10 @@ fn write_bgra(
         row_bytes: stride,
     };
     let plane = |plane: &isocast_vp8::Plane, w: usize, h: usize| VImageBuffer {
-        data: plane.data.as_ptr() as *mut c_void,
+        data: plane.as_ptr() as *mut c_void,
         height: h,
         width: w,
-        row_bytes: plane.stride,
+        row_bytes: plane.stride(),
     };
     if even_width > 0 && even_height > 0 {
         let (y, u, v) = (
@@ -279,6 +282,9 @@ fn write_bgra(
     // The alpha frame's luma, over as much of the picture as it covers
     // (the rest stays opaque).
     let (w, h) = (width.min(alpha.width), height.min(alpha.height));
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
     let source = plane(&alpha.y, w, h);
     let target = dest(w, h);
     // SAFETY: both buffers cover `w`×`h`; 0x1 is the last byte of each

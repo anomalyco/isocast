@@ -6,7 +6,7 @@
 //! but still ships and uses it; if it goes, plugins run unsandboxed and
 //! `doctor` says so.
 
-use std::ffi::{CString, c_char, c_int};
+use std::ffi::{CStr, CString, OsStr, c_char, c_int};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
@@ -18,6 +18,61 @@ const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// Whether plugins can be sandboxed on this Mac.
 pub fn sandbox_available() -> bool {
     Path::new(SANDBOX_EXEC).exists()
+}
+
+/// The current user's home folder from the passwd database (`getpwuid_r`),
+/// canonicalised when possible.
+fn passwd_home() -> Option<PathBuf> {
+    // SAFETY: `geteuid` and `sysconf` have no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let hint = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let mut cap = usize::try_from(hint).unwrap_or(4096).clamp(1024, 65_536);
+    loop {
+        let mut buf = vec![0u8; cap];
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd` and `buf` are valid for the duration of the call and
+        // `result` is only dereferenced when `getpwuid_r` succeeds and sets it.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && cap < 65_536 {
+            cap = (cap * 2).min(65_536);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: `result` points to the initialised `pwd` entry; `pw_dir`
+        // points into `buf`, which is still alive until `bytes` is copied.
+        let dir = unsafe { (*result).pw_dir };
+        if dir.is_null() {
+            return None;
+        }
+        let bytes = unsafe { CStr::from_ptr(dir) }.to_bytes();
+        let path = PathBuf::from(OsStr::from_bytes(bytes));
+        if !path.is_absolute() {
+            return None;
+        }
+        return Some(path.canonicalize().unwrap_or(path));
+    }
+}
+
+/// The current user's home folder: `HOME` when set to an absolute path,
+/// falling back to `getpwuid_r`.
+pub(crate) fn user_home() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && home.is_absolute()
+    {
+        return Some(home.canonicalize().unwrap_or(home));
+    }
+    passwd_home()
 }
 
 /// What a plugin's process may touch. Every path must be canonical
@@ -81,63 +136,136 @@ const DENIED_SERVICES: &[&str] = &[
     "com.apple.coreservices.launchservicesd",
     "com.apple.lsd.mapdb",
     "com.apple.lsd.modifydb",
+    "com.apple.lsd.open",
+    "com.apple.lsd.openurl",
     "com.apple.coreservices.appleevents",
     "com.apple.pasteboard.1",
     "com.apple.SecurityServer",
+    "com.apple.secd",
+    "com.apple.securityd",
+    "com.apple.nsurlsessiond",
+    "com.apple.accountsd.accountmanager",
     "com.apple.audio.audiohald",
     "com.apple.audio.coreaudiod",
     "com.apple.cmio.registerassistantservice",
+    "com.apple.cmio.AppleCameraAssistant",
+    "com.apple.cmio.VDCAssistant",
+    "com.apple.cmio.IIDCVideoAssistant",
+    "com.apple.cmio.AVCAssistant",
+    "com.apple.applecamerad",
     "com.apple.locationd.registration",
     "com.apple.contactsd.persistence",
+];
+
+/// Mach service name prefixes a plugin may not look up (keychain/security,
+/// background URL sessions, camera/CMIO, screen replay, and accounts).
+const DENIED_SERVICE_PREFIXES: &[&str] = &[
+    "com.apple.secd.",
+    "com.apple.securityd.",
+    "com.apple.nsurlsessiond.",
+    "com.apple.cmio.",
+    "com.apple.replayd.",
+    "com.apple.accountsd.",
 ];
 
 impl Sandbox {
     /// The Seatbelt profile.
     pub fn profile(&self) -> String {
         let mut out = String::from("(version 1)\n(allow default)\n");
-        let list = |paths: &[PathBuf], filter: &str| -> String {
+        let list_allow = |paths: &[PathBuf], filter: &str| -> String {
+            paths
+                .iter()
+                .filter(|path| safe_path(path))
+                .map(|path| format!(" ({filter} {})", quote(path)))
+                .collect()
+        };
+        // Deny filters never drop a path containing control characters:
+        // `quote` turns it into `""`, which makes `sandbox-exec` fail closed.
+        let list_deny = |paths: &[PathBuf], filter: &str| -> String {
             paths
                 .iter()
                 .map(|path| format!(" ({filter} {})", quote(path)))
                 .collect()
         };
-        // The home folder: unreadable but for its own folders and granted
-        // files; their parent folders can be looked at (not listed), so
-        // paths to them resolve.
+        let home = if self.home.is_absolute() {
+            self.home.clone()
+        } else {
+            passwd_home().unwrap_or_default()
+        };
+        // The home folder, mounted volumes and shared user folder: unreadable
+        // but for the plugin's own folders, granted files and interpreter;
+        // their parent folders can be looked at (not listed), so paths resolve.
         out.push_str(&format!(
-            ";; The home folder is unreadable but for the plugin's folders.\n\
-             (deny file-read* (subpath {}))\n",
-            quote(&self.home)
+            ";; The home folder and external volumes are unreadable unless granted.\n\
+             (deny file-read* (subpath {}))\n\
+             (deny file-read* (subpath \"/Volumes\") (subpath \"/Users/Shared\"))\n",
+            quote(&home)
         ));
-        let mut readable = self.readable.clone();
-        if self.recordings_access != Recordings::None {
-            readable.extend(self.recordings.iter().cloned());
+        let mut readable = Vec::new();
+        let push_unique = |target: &mut Vec<PathBuf>, path: &Path| {
+            if safe_path(path) && !target.iter().any(|p| p == path) {
+                target.push(path.to_path_buf());
+            }
+        };
+        for path in &self.readable {
+            push_unique(&mut readable, path);
         }
+        if self.recordings_access != Recordings::None {
+            for path in &self.recordings {
+                push_unique(&mut readable, path);
+            }
+        }
+        for path in self.writable.iter().chain(&self.program_folders) {
+            push_unique(&mut readable, path);
+        }
+        let mut read_literals = Vec::new();
+        for path in &self.programs {
+            push_unique(&mut read_literals, path);
+        }
+        let in_denied_root = |path: &Path| {
+            (!home.as_os_str().is_empty() && path.starts_with(&home))
+                || path.starts_with("/Volumes")
+                || path.starts_with("/Users/Shared")
+        };
         let mut parents: Vec<PathBuf> = Vec::new();
-        for path in &readable {
+        for path in readable
+            .iter()
+            .chain(&read_literals)
+            .chain(std::slice::from_ref(&self.socket))
+        {
+            if !safe_path(path) {
+                continue;
+            }
             for parent in path.ancestors().skip(1) {
-                if parent.starts_with(&self.home) && !parents.iter().any(|p| p == parent) {
-                    parents.push(parent.to_path_buf());
+                if in_denied_root(parent) {
+                    push_unique(&mut parents, parent);
                 }
             }
         }
-        if self.recordings_access == Recordings::None && !self.recordings.is_empty() {
-            out.push_str(&format!(
-                ";; Recordings: not granted, so unreadable wherever they are.\n\
-                 (deny file-read*{})\n",
-                list(&self.recordings, "subpath")
-            ));
+        if safe_path(&self.socket) && in_denied_root(&self.socket) {
+            push_unique(&mut parents, &self.socket);
         }
-        if !readable.is_empty() {
-            out.push_str(&format!(
-                "(allow file-read*{})\n",
-                list(&readable, "subpath")
-            ));
+        let read_filters = format!(
+            "{}{}",
+            list_allow(&readable, "subpath"),
+            list_allow(&read_literals, "literal"),
+        );
+        if !read_filters.is_empty() {
+            out.push_str(&format!("(allow file-read*{read_filters})\n"));
         }
         if !parents.is_empty() {
             out.push_str(&format!(
                 "(allow file-read-metadata{})\n",
-                list(&parents, "literal")
+                list_allow(&parents, "literal")
+            ));
+        }
+        if self.recordings_access == Recordings::None && !self.recordings.is_empty() {
+            // Later rules win in Seatbelt: emit after `allow file-read*` so a
+            // broader parent `files` grant cannot expose recordings.
+            out.push_str(&format!(
+                ";; Recordings: not granted, so unreadable wherever they are.\n\
+                 (deny file-read*{})\n",
+                list_deny(&self.recordings, "subpath")
             ));
         }
         out.push_str(&format!(
@@ -145,14 +273,16 @@ impl Sandbox {
              (deny file-write*)\n\
              (allow file-write*{} (literal \"/dev/null\") (literal \"/dev/dtracehelper\") \
              (literal \"/dev/tty\"))\n",
-            list(&self.writable, "subpath")
+            list_allow(&self.writable, "subpath")
         ));
         if !self.recordings.is_empty() {
-            // No hard links in them, ever: a second name for a recording
-            // outlives deleting it and can be reached from outside.
+            // Guard against a broader `writable` ancestor, and never allow
+            // hard links: a second name outlives deleting a recording.
+            let roots = list_deny(&self.recordings, "subpath");
             out.push_str(&format!(
-                ";; Recordings: never a hard link to a file in them.\n(deny file-link{})\n",
-                list(&self.recordings, "subpath")
+                ";; Recordings: never freely writable or hard-linked.\n\
+                 (deny file-write*{roots})\n\
+                 (deny file-link{roots})\n",
             ));
         }
         if self.recordings_access == Recordings::Write {
@@ -178,29 +308,36 @@ impl Sandbox {
                     out.push_str(&format!(
                         " (regex #\"^{root}/.*\\.session\\.json$\") \
                          (regex #\"^{root}/.*\\.partial$\") \
+                         (regex #\"^{root}/.*\\.pointer\\.jsonl$\") \
                          (regex #\"^{root}/(.*/)?\\.isocast[^/]*$\")"
                     ));
                 }
-                out.push_str(&list(&self.not_projects, "subpath"));
+                out.push_str(&list_deny(&self.not_projects, "subpath"));
                 out.push_str(")\n");
             }
         }
-        out.push_str(&format!(
-            ";; Programs: only its own command.\n\
-             (deny process-exec*)\n\
-             (allow process-exec*{}{})\n",
-            list(&self.programs, "literal"),
-            list(&self.program_folders, "subpath")
-        ));
-        out.push_str(&format!(
+        let exec_filters = format!(
+            "{}{}",
+            list_allow(&self.programs, "literal"),
+            list_allow(&self.program_folders, "subpath")
+        );
+        out.push_str(";; Programs: only its own command.\n(deny process-exec*)\n");
+        if !exec_filters.is_empty() {
+            out.push_str(&format!("(allow process-exec*{exec_filters})\n"));
+        }
+        out.push_str(
             ";; Network: serving pages, and its own socket to isocastd; connecting out only if \
              granted. (Seatbelt can't hold serving to loopback: `localhost` here also admits \
              a bind to 0.0.0.0, so a plugin binds 127.0.0.1 itself.)\n\
              (deny network*)\n\
-             (allow network-bind network-inbound (local ip \"localhost:*\"))\n\
-             (allow network-outbound (literal {}))\n",
-            quote(&self.socket)
-        ));
+             (allow network-bind network-inbound (local ip \"localhost:*\"))\n",
+        );
+        if safe_path(&self.socket) {
+            out.push_str(&format!(
+                "(allow network-outbound (literal {}))\n",
+                quote(&self.socket)
+            ));
+        }
         if self.network {
             out.push_str(
                 "(allow network-outbound (remote ip))\n\
@@ -212,20 +349,35 @@ impl Sandbox {
         for service in DENIED_SERVICES {
             out.push_str(&format!(" (global-name \"{service}\")"));
         }
+        for prefix in DENIED_SERVICE_PREFIXES {
+            out.push_str(&format!(" (global-name-prefix \"{prefix}\")"));
+        }
         out.push_str(")\n");
         out.push_str(
-            ";; Signals only to its own processes.\n\
-             (deny signal (target others))\n",
+            ";; No preference writes, launchd jobs, app launches, or inspecting/signalling others.\n\
+             (deny user-preference-write)\n\
+             (deny job-creation lsopen appleevent-send authorization-right-obtain \
+             distributed-notification-post)\n\
+             (deny signal (target others))\n\
+             (deny process-info* (target others))\n",
         );
         out
     }
 }
 
+fn has_control(path: &Path) -> bool {
+    path.as_os_str().as_bytes().iter().any(u8::is_ascii_control)
+}
+
+fn safe_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && !has_control(path)
+}
+
 /// A path as the start of an SBPL regex (`#"..."`, where a quote can't
-/// appear): None for a path with a quote or a non-UTF-8 name.
+/// appear): None for a path with a quote, control char, or non-UTF-8 name.
 fn regex(path: &Path) -> Option<String> {
     let text = path.to_str()?;
-    if text.contains('"') {
+    if text.is_empty() || text.contains('"') || text.chars().any(char::is_control) {
         return None;
     }
     let mut out = String::new();
@@ -238,8 +390,12 @@ fn regex(path: &Path) -> Option<String> {
     Some(out)
 }
 
-/// A path as an SBPL string.
+/// A path as an SBPL string. Paths with ASCII control characters become `""`
+/// so `sandbox-exec` refuses the profile instead of mis-parsing a rule.
 fn quote(path: &Path) -> String {
+    if has_control(path) {
+        return String::from("\"\"");
+    }
     let text = path.to_string_lossy();
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -278,6 +434,7 @@ pub fn spawn(spawn: &Spawn) -> io::Result<u32> {
             argv.push(cstring(SANDBOX_EXEC.as_bytes())?);
             argv.push(cstring(b"-p")?);
             argv.push(cstring(profile.as_bytes())?);
+            argv.push(cstring(b"--")?);
             cstring(SANDBOX_EXEC.as_bytes())?
         }
         None => cstring(spawn.program.as_os_str().as_bytes())?,
@@ -484,5 +641,104 @@ mod tests {
         // SAFETY: getppid has no preconditions.
         assert_eq!(parent, unsafe { libc::getppid() } as u32);
         assert!(started.0 > 0);
+    }
+
+    #[test]
+    fn profile_hardening_rule_order_and_guards() {
+        let sandbox = Sandbox {
+            home: PathBuf::new(),
+            readable: vec!["/Volumes/Media".into(), "/tmp/bad\npath".into()],
+            writable: vec!["/Volumes/Media".into()],
+            programs: Vec::new(),
+            program_folders: Vec::new(),
+            socket: "/private/tmp/isocast.sock".into(),
+            network: false,
+            recordings: vec!["/Volumes/Media/Rec".into()],
+            recordings_access: Recordings::None,
+            not_projects: Vec::new(),
+        };
+        let profile = sandbox.profile();
+        // Empty `home` resolves via `getpwuid_r` instead of emitting `subpath ""`.
+        assert!(!profile.contains("(deny file-read* (subpath \"\"))"));
+        assert!(
+            profile
+                .contains("(deny file-read* (subpath \"/Volumes\") (subpath \"/Users/Shared\"))")
+        );
+        assert!(profile.contains("(allow file-read-metadata (literal \"/Volumes\"))"));
+        // `Recordings::None` deny comes after `allow file-read*` so parent grants cannot override it.
+        let allow_read = profile.find("(allow file-read* ").unwrap();
+        let deny_rec = profile
+            .find("(deny file-read* (subpath \"/Volumes/Media/Rec\"))")
+            .unwrap();
+        assert!(deny_rec > allow_read);
+        // `writable` overlap is blocked by a later `deny file-write*`.
+        let allow_write = profile.find("(allow file-write* ").unwrap();
+        let deny_write = profile
+            .find("(deny file-write* (subpath \"/Volumes/Media/Rec\"))")
+            .unwrap();
+        assert!(deny_write > allow_write);
+        // Empty programs never emit a bare `(allow process-exec*)`.
+        assert!(!profile.contains("(allow process-exec*"));
+        // Control characters are excluded from allow rules.
+        assert!(!profile.contains("bad\npath"));
+        // Stopgap denies are present.
+        assert!(profile.contains("(global-name \"com.apple.secd\")"));
+        assert!(profile.contains("(global-name-prefix \"com.apple.securityd.\")"));
+        assert!(profile.contains("(deny user-preference-write)"));
+        assert!(profile.contains("(deny process-info* (target others))"));
+        // `Recordings::Write` also denies `.pointer.jsonl`.
+        let write = Sandbox {
+            recordings_access: Recordings::Write,
+            ..sandbox.clone()
+        }
+        .profile();
+        assert!(write.contains("\\.pointer\\.jsonl$"));
+        // Control char in a denied recordings path fails closed to `""`.
+        let bad_deny = Sandbox {
+            recordings: vec!["/Volumes/Media/Rec\n".into()],
+            ..sandbox
+        }
+        .profile();
+        assert!(bad_deny.contains("(deny file-read* (subpath \"\"))"));
+
+        if sandbox_available() {
+            let root = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("isocast-sb-{}", std::process::id()));
+            let rec = root.join("recordings");
+            std::fs::create_dir_all(&rec).unwrap();
+            let secret = rec.join("take.mov");
+            std::fs::write(&secret, b"secret").unwrap();
+            let live = Sandbox {
+                home: user_home().unwrap_or_else(|| "/Users/nobody".into()),
+                readable: vec![root.clone()],
+                programs: vec!["/usr/bin/true".into(), "/bin/cat".into()],
+                socket: root.join("sock"),
+                recordings: vec![rec],
+                recordings_access: Recordings::None,
+                ..Sandbox::default()
+            }
+            .profile();
+            let ok = std::process::Command::new(SANDBOX_EXEC)
+                .args(["-p", &live, "--", "/usr/bin/true"])
+                .output()
+                .unwrap();
+            assert!(
+                ok.status.success(),
+                "sandbox-exec rejected profile: {}",
+                String::from_utf8_lossy(&ok.stderr)
+            );
+            let denied = std::process::Command::new(SANDBOX_EXEC)
+                .args(["-p", &live, "--", "/bin/cat"])
+                .arg(&secret)
+                .output()
+                .unwrap();
+            assert!(
+                !denied.status.success(),
+                "parent grant bypassed Recordings::None"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

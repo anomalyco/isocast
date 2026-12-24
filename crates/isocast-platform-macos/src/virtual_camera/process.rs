@@ -8,9 +8,8 @@ use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferCreateWithIOSurface, CVPixelBufferGetIOSurface,
 };
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -22,11 +21,23 @@ const FRAME: Duration = Duration::from_millis(250);
 const CLOSE: Duration = Duration::from_millis(500);
 static UNREAPED: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reply {
+    Accepted,
+    Full,
+    NoViewers,
+}
+
 struct NativeProcess {
     socket: UnixStream,
     child: Option<Child>,
     exporter: &'static Exporter,
-    accepted_at: Instant,
+    /// When the sink queue first reported full; cleared on any accepted or
+    /// zero-viewer frame so a single full tick after idle does not kill it.
+    full_since: Option<Instant>,
+    /// True after the extension reported zero viewers (with an empty sink
+    /// queue): poll readiness before offering an IOSurface or hitting Mach.
+    no_viewers: bool,
 }
 
 fn timeout(socket: &UnixStream, duration: Duration) -> Result<()> {
@@ -35,14 +46,15 @@ fn timeout(socket: &UnixStream, duration: Duration) -> Result<()> {
     Ok(())
 }
 
-fn response(socket: &mut UnixStream, operation: &str) -> Result<bool> {
+fn response(socket: &mut UnixStream, operation: &str) -> Result<Reply> {
     let mut bytes = [0; 8];
     socket.read_exact(&mut bytes).with_context(|| format!("virtual_camera: native {operation} failed or exceeded its deadline; helper is terminated"))?;
     let status = i32::from_le_bytes(bytes[..4].try_into().unwrap());
     let stage = i32::from_le_bytes(bytes[4..].try_into().unwrap());
     match (status, stage) {
-        (0, _) => Ok(true),
-        (1, 7) => Ok(false),
+        (0, _) => Ok(Reply::Accepted),
+        (1, 7) => Ok(Reply::Full),
+        (2, 7) => Ok(Reply::NoViewers),
         (-1, 1) => bail!(
             "virtual_camera: {NOT_INSTALLED}; run scripts/vcam-install.sh (a development engine never installs it)"
         ),
@@ -76,44 +88,37 @@ pub(super) fn open(width: u32, height: u32, fps: u32) -> Result<Box<dyn CameraSi
     let exporter = Exporter::shared()?;
     let (socket, child_socket) = UnixStream::pair()?;
     timeout(&socket, OPEN)?;
-    let fd = child_socket.as_raw_fd();
     let mut command = Command::new(std::env::current_exe()?);
+    // Pass the private socketpair on stdin so `Command::spawn` uses
+    // `posix_spawn` instead of `fork()` (which `pre_exec` would force).
     command.args([
         "--virtual-camera-sink-child",
-        &fd.to_string(),
+        "0",
         &width.to_string(),
         &height.to_string(),
         &fps.to_string(),
     ]);
     command
-        .stdin(Stdio::null())
+        .stdin(Stdio::from(OwnedFd::from(child_socket)))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: only async-signal-safe fcntl in the pre-exec child. A private
-    // socketpair is inherited; nothing is published in the filesystem.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
     let child = command
         .spawn()
         .context("virtual_camera: could not launch native helper")?;
-    drop(child_socket);
+    // Close our copy of `child_socket` now so an early child exit reports EOF.
+    drop(command);
     let mut process = NativeProcess {
         socket,
         child: Some(child),
         exporter,
-        accepted_at: Instant::now(),
+        full_since: None,
+        no_viewers: false,
     };
     let service = exporter.service().as_bytes();
-    process
-        .socket
-        .write_all(&(service.len() as u32).to_le_bytes())?;
-    process.socket.write_all(service)?;
+    let mut hello = Vec::with_capacity(4 + service.len());
+    hello.extend_from_slice(&(service.len() as u32).to_le_bytes());
+    hello.extend_from_slice(service);
+    process.socket.write_all(&hello)?;
     if let Err(error) = response(&mut process.socket, "open (2 s)") {
         process.terminate();
         return Err(error);
@@ -171,20 +176,66 @@ impl CameraSink<PixelBuffer> for NativeProcess {
         result
     }
     fn send(&mut self, frame: &PixelBuffer, pts: Time) -> Result<bool> {
+        let record = |full_since: &mut Option<Instant>,
+                      no_viewers: &mut bool,
+                      got: Reply|
+         -> Result<bool> {
+            match got {
+                Reply::Accepted => {
+                    *full_since = None;
+                    *no_viewers = false;
+                    Ok(true)
+                }
+                Reply::NoViewers => {
+                    // Queue is empty and no viewer is attached: report
+                    // accepted so Cover acknowledgement never stalls and
+                    // `frames_dropped` does not climb while idle.
+                    *full_since = None;
+                    *no_viewers = true;
+                    Ok(true)
+                }
+                Reply::Full => {
+                    let since = *full_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(1) {
+                        bail!(
+                            "virtual_camera: native sink queue was full for 1 second; helper terminated"
+                        );
+                    }
+                    Ok(false)
+                }
+            }
+        };
+        if self.no_viewers {
+            let polled = (|| {
+                self.socket.write_all(&[2])?;
+                response(&mut self.socket, "frame (250 ms)")
+            })();
+            match polled {
+                Ok(Reply::Accepted) => self.no_viewers = false,
+                Ok(other) => {
+                    let result = record(&mut self.full_since, &mut self.no_viewers, other);
+                    if result.is_err() {
+                        self.terminate();
+                    }
+                    return result;
+                }
+                Err(err) => {
+                    self.terminate();
+                    return Err(err);
+                }
+            }
+        }
         let surface = CVPixelBufferGetIOSurface(Some(&frame.0))
             .context("virtual_camera: missing IOSurface")?;
         let token = self.exporter.offer(vec![Surface::from_io_surface(surface)]);
         let result = (|| {
-            self.socket.write_all(&[1])?;
-            self.socket.write_all(&token.0)?;
-            self.socket.write_all(&pts.as_nanos().to_le_bytes())?;
-            let accepted = response(&mut self.socket, "frame (250 ms)")?;
-            if accepted {
-                self.accepted_at = Instant::now();
-            } else if self.accepted_at.elapsed() > Duration::from_secs(1) {
-                bail!("virtual_camera: native sink queue was full for 1 second; helper terminated");
-            }
-            Ok(accepted)
+            let mut msg = [0u8; 25];
+            msg[0] = 1;
+            msg[1..17].copy_from_slice(&token.0);
+            msg[17..25].copy_from_slice(&pts.as_nanos().to_le_bytes());
+            self.socket.write_all(&msg)?;
+            let got = response(&mut self.socket, "frame (250 ms)")?;
+            record(&mut self.full_since, &mut self.no_viewers, got)
         })();
         self.exporter.withdraw(token);
         if result.is_err() {
@@ -204,8 +255,10 @@ impl Drop for NativeProcess {
 }
 
 fn reply(socket: &mut UnixStream, status: i32, stage: i32) -> Result<()> {
-    socket.write_all(&status.to_le_bytes())?;
-    socket.write_all(&stage.to_le_bytes())?;
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&status.to_le_bytes());
+    bytes[4..].copy_from_slice(&stage.to_le_bytes());
+    socket.write_all(&bytes)?;
     Ok(())
 }
 
@@ -221,24 +274,61 @@ pub fn run_child(args: &[String]) -> Result<()> {
     let parent = unsafe { libc::getppid() };
     std::thread::spawn({
         let deadline = deadline.clone();
-        move || loop {
-            if unsafe { libc::getppid() } != parent
-                || epoch.elapsed().as_millis() as u64 > deadline.load(Ordering::Acquire)
-            {
-                // No destructors: those may be inside the stalled native API.
-                unsafe { libc::_exit(124) }
+        move || {
+            // Watch parent exit immediately via kqueue and bound deadline
+            // checks to at most 5 Hz instead of polling at 50 Hz.
+            let kq = unsafe { libc::kqueue() };
+            let mut watching = false;
+            if kq >= 0 {
+                let change = libc::kevent {
+                    ident: parent as usize,
+                    filter: libc::EVFILT_PROC,
+                    flags: libc::EV_ADD | libc::EV_ONESHOT,
+                    fflags: libc::NOTE_EXIT,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                };
+                watching = unsafe {
+                    libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null())
+                } == 0;
+                if !watching {
+                    unsafe { libc::close(kq) };
+                }
             }
-            std::thread::sleep(Duration::from_millis(20));
+            loop {
+                let elapsed = epoch.elapsed().as_millis() as u64;
+                let limit = deadline.load(Ordering::Acquire);
+                if unsafe { libc::getppid() } != parent || elapsed > limit {
+                    // No destructors: those may be inside the stalled native API.
+                    unsafe { libc::_exit(124) }
+                }
+                let wait_ms = limit.saturating_sub(elapsed).clamp(10, 200);
+                if watching {
+                    let mut event = std::mem::MaybeUninit::<libc::kevent>::zeroed();
+                    let ts = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: (wait_ms * 1_000_000) as libc::c_long,
+                    };
+                    let n = unsafe {
+                        libc::kevent(kq, std::ptr::null(), 0, event.as_mut_ptr(), 1, &ts)
+                    };
+                    if n > 0 {
+                        unsafe { libc::_exit(124) }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(wait_ms));
+                }
+            }
         }
     });
-    let fd: i32 = args[0].parse()?;
+    let raw_fd: i32 = args[0].parse()?;
     let mut socket_type: i32 = 0;
     let mut socket_type_size = std::mem::size_of::<i32>() as libc::socklen_t;
     anyhow::ensure!(
-        fd >= 3
+        (raw_fd == 0 || raw_fd >= 3)
             && unsafe {
                 libc::getsockopt(
-                    fd,
+                    raw_fd,
                     libc::SOL_SOCKET,
                     libc::SO_TYPE,
                     (&mut socket_type as *mut i32).cast(),
@@ -248,6 +338,26 @@ pub fn run_child(args: &[String]) -> Result<()> {
             && socket_type == libc::SOCK_STREAM,
         "invalid helper socket"
     );
+    let fd = if raw_fd == 0 {
+        // Move the socket off stdin and restore `/dev/null` on fd 0 so
+        // frameworks never touch the control channel via stdin.
+        let duped = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) };
+        anyhow::ensure!(duped >= 3, "could not move helper socket off stdin");
+        let devnull = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        unsafe {
+            if devnull >= 0 {
+                libc::dup2(devnull, 0);
+                if devnull > 0 {
+                    libc::close(devnull);
+                }
+            } else {
+                libc::close(0);
+            }
+        }
+        duped
+    } else {
+        raw_fd
+    };
     // SAFETY: authenticated connected stream inherited explicitly above.
     let mut socket = unsafe { UnixStream::from_raw_fd(fd) };
     // Only the initial exec may inherit this channel.
@@ -331,13 +441,28 @@ pub fn run_child(args: &[String]) -> Result<()> {
             reply(&mut socket, 0, 8)?;
             return Ok(());
         }
+        if kind == [2] {
+            let ready = camera
+                .as_ref()
+                .map_or(0, |camera| unsafe { isocast_camera_ready(camera.0) });
+            reply(&mut socket, ready, 7)?;
+            continue;
+        }
         anyhow::ensure!(kind == [1], "invalid camera helper operation");
         deadline.store(epoch.elapsed().as_millis() as u64 + 500, Ordering::Release);
-        let mut token = [0; 16];
-        let mut pts = [0; 8];
-        socket.read_exact(&mut token)?;
-        socket.read_exact(&mut pts)?;
-        let surfaces = isocast_surfaces::fetch(service, Token(token), Duration::from_secs(1))?;
+        let mut payload = [0u8; 24];
+        socket.read_exact(&mut payload)?;
+        // Check queue capacity and viewer count before Mach fetch and pixel copy.
+        if let Some(camera) = &camera {
+            let ready = unsafe { isocast_camera_ready(camera.0) };
+            if ready != 0 {
+                reply(&mut socket, ready, 7)?;
+                continue;
+            }
+        }
+        let token: [u8; 16] = payload[..16].try_into().unwrap();
+        let pts = i64::from_le_bytes(payload[16..].try_into().unwrap());
+        let surfaces = isocast_surfaces::fetch(service, Token(token), FRAME)?;
         anyhow::ensure!(
             surfaces.len() == 1 && surfaces[0].width() == width && surfaces[0].height() == height,
             "invalid camera surface"
@@ -356,29 +481,19 @@ pub fn run_child(args: &[String]) -> Result<()> {
             .context("could not wrap camera IOSurface")?;
         let frame = unsafe { CFRetained::<CVPixelBuffer>::from_raw(pixels) };
         stall("send");
-        // CMIO acknowledges enqueue, not release. Its private bounded pool
-        // must own the pixels before the parent is allowed to recycle them.
-        let Some(frame) = crate::FramePool::copy_native(&mut native_pool, &frame)? else {
-            reply(&mut socket, 1, 7)?;
-            continue;
-        };
+        // CMIO acknowledges enqueue, not release. `isocast_camera_send` copies
+        // into its own 8-buffer pool before the parent recycles the surface.
         let code = if let Some(camera) = &camera {
-            unsafe {
-                isocast_camera_send(
-                    camera.0,
-                    (&*frame.0 as *const CVPixelBuffer).cast(),
-                    i64::from_le_bytes(pts),
-                )
-            }
-        } else {
+            unsafe { isocast_camera_send(camera.0, (&*frame as *const CVPixelBuffer).cast(), pts) }
+        } else if crate::FramePool::copy_native(&mut native_pool, &frame)?.is_some() {
             0
+        } else {
+            1
         };
-        // CMIO retains an accepted sample. Mach/CoreVideo use counts protect
-        // its surface after this local wrapper and the parent's offer go away.
         drop(frame);
         drop(surfaces);
         reply(&mut socket, code, 7)?;
-        if code != 0 && code != 1 {
+        if code != 0 && code != 1 && code != 2 {
             break;
         }
     }

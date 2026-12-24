@@ -40,7 +40,7 @@ func producerCodeAllowed(signingID: String?, pid: pid_t) -> Bool {
         return valid == errSecSuccess
     }
     // Fallback (the sandbox allows proc_pidpath): an engine installed at
-    // one of its exact paths, and its signature on disk when that can be read.
+    // one of its exact paths, with its signature on disk strictly verified.
     var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
     guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else {
         log.error("refused producer pid \(pid, privacy: .public): code lookup denied (\(copied, privacy: .public)) and no path")
@@ -52,13 +52,14 @@ func producerCodeAllowed(signingID: String?, pid: pid_t) -> Bool {
         return false
     }
     var file: SecStaticCode?
-    if SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, SecCSFlags(rawValue: 0), &file) == errSecSuccess, let file {
-        let valid = SecStaticCodeCheckValidity(file, SecCSFlags(rawValue: 0), requirement)
-        log.notice("producer pid \(pid, privacy: .public) at \(path, privacy: .public): signature on disk \(valid, privacy: .public)")
-        return valid == errSecSuccess
+    let created = SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, SecCSFlags(rawValue: 0), &file)
+    guard created == errSecSuccess, let file else {
+        log.error("refused producer pid \(pid, privacy: .public) at \(path, privacy: .public): static code lookup failed (\(created, privacy: .public); live: \(copied, privacy: .public))")
+        return false
     }
-    log.notice("producer pid \(pid, privacy: .public) at \(path, privacy: .public): accepted by path (code lookup denied: \(copied, privacy: .public))")
-    return true
+    let valid = SecStaticCodeCheckValidity(file, SecCSFlags(rawValue: kSecCSStrictValidate), requirement)
+    log.notice("producer pid \(pid, privacy: .public) at \(path, privacy: .public): signature on disk \(valid, privacy: .public)")
+    return valid == errSecSuccess
 }
 
 // Where an Isocast engine runs when installed (#69): the release app's
@@ -87,6 +88,16 @@ func producerPathAllowed(_ path: String) -> Bool {
 let cameraQueue = DispatchQueue(label: "dev.isocast.camera", qos: .userInteractive,
                                 autoreleaseFrequency: .workItem)
 let sizes: [(Int, Int)] = [(1920,1080), (1280,720), (2560,1440), (3840,2160), (1080,1920), (720,1280)]
+// Custom read-only CMIO device property ("isvw", global scope, element 0):
+// "1" while at least one output viewer is connected, "0" otherwise.
+let viewersProperty = CMIOExtensionProperty(rawValue: "4cc_isvw_glob_0000")
+let candidateTTL: UInt64 = 5_000_000_000
+
+func hostNanos(_ time: CMTime) -> UInt64? {
+    let scaled = CMTimeConvertScale(time, timescale: 1_000_000_000, method: .roundHalfAwayFromZero)
+    guard scaled.isValid, scaled.seconds.isFinite, scaled.value >= 0 else { return nil }
+    return UInt64(scaled.value)
+}
 
 func problem(_ message: String) -> NSError {
     NSError(domain: "dev.isocast.isocastd.camera", code: 1,
@@ -106,7 +117,9 @@ struct CameraFormatState {
         guard sizes.indices.contains(index) else {
             throw problem("virtual_camera.width/height: choose an advertised format index 0–5")
         }
-        guard duration.isValid, duration.seconds.isFinite, duration.seconds >= 1.0/240.0, duration.seconds <= 1 else {
+        guard duration.isValid, duration.seconds.isFinite,
+              CMTimeCompare(duration, CMTime(value: 1, timescale: 240)) >= 0,
+              CMTimeCompare(duration, CMTime(value: 1, timescale: 1)) <= 0 else {
             throw problem("virtual_camera.fps: choose a frame duration between 1/240 and 1 second")
         }
         if sink {
@@ -125,22 +138,12 @@ struct CameraFormatState {
 
 struct CameraPresentationClock {
     var last = CMTime.invalid
-    private var cardWasSent = false
-    private var liveOffset = CMTime.zero
-    mutating func next(_ pts: CMTime, duration: CMTime, card: Bool) -> CMTime {
-        if card {
-            cardWasSent = true
-            return last.isValid && CMTimeCompare(pts, last) <= 0 ? CMTimeAdd(last, duration) : pts
-        }
-        if cardWasSent || !last.isValid {
-            liveOffset = .zero
-            if last.isValid {
-                let delta = CMTimeSubtract(CMTimeAdd(last, duration), pts)
-                if delta.seconds > 0 { liveOffset = delta }
-            }
-            cardWasSent = false
-        }
-        return CMTimeAdd(pts, liveOffset)
+    // Keep live PTS anchored to the host clock instead of adding a persistent
+    // offset that can pin or ratchet presentation timestamps into the future.
+    func next(_ pts: CMTime) -> CMTime? {
+        guard pts.isValid, pts.seconds.isFinite else { return nil }
+        if last.isValid && CMTimeCompare(pts, last) <= 0 { return nil }
+        return pts
     }
 }
 
@@ -191,11 +194,19 @@ final class CameraDevice: NSObject, CMIOExtensionDeviceSource {
         catch { fatalError("Isocast streams: \(error)") }
     }
 
-    var availableProperties: Set<CMIOExtensionProperty> { [.deviceTransportType, .deviceModel] }
+    private func viewersState() -> CMIOExtensionPropertyState<AnyObject> {
+        let value: NSString = viewers > 0 ? "1" : "0"
+        let attrs = CMIOExtensionPropertyAttributes<AnyObject>(
+            minValue: nil, maxValue: nil, validValues: nil, readOnly: true)
+        return CMIOExtensionPropertyState<AnyObject>(value: value, attributes: attrs)
+    }
+
+    var availableProperties: Set<CMIOExtensionProperty> { [.deviceTransportType, .deviceModel, viewersProperty] }
     func deviceProperties(forProperties properties: Set<CMIOExtensionProperty>) throws -> CMIOExtensionDeviceProperties {
         let result = CMIOExtensionDeviceProperties(dictionary: [:])
         if properties.contains(.deviceTransportType) { result.transportType = kIOAudioDeviceTransportTypeVirtual }
         if properties.contains(.deviceModel) { result.model = "Isocast Virtual Camera" }
+        if properties.contains(viewersProperty) { result.setPropertyState(viewersState(), forProperty: viewersProperty) }
         return result
     }
     func setDeviceProperties(_ properties: CMIOExtensionDeviceProperties) throws {}
@@ -225,7 +236,9 @@ final class CameraDevice: NSObject, CMIOExtensionDeviceSource {
     }
 
     func startOutput() {
+        let wasEmpty = viewers == 0
         viewers += 1
+        if wasEmpty { device.notifyPropertiesChanged([viewersProperty: viewersState()]) }
         guard timer == nil else { return }
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: cameraQueue)
         timer.schedule(deadline: .now(), repeating: duration.seconds, leeway: .milliseconds(1))
@@ -239,8 +252,12 @@ final class CameraDevice: NSObject, CMIOExtensionDeviceSource {
     }
 
     func stopOutput() {
+        let wasActive = viewers > 0
         viewers = max(0, viewers - 1)
-        if viewers == 0 { timer?.cancel(); timer = nil; lastPTS = .invalid }
+        if viewers == 0 {
+            timer?.cancel(); timer = nil; lastPTS = .invalid; lastArrival = 0; card = nil
+            if wasActive { device.notifyPropertiesChanged([viewersProperty: viewersState()]) }
+        }
     }
 
     func startInput(_ client: CMIOExtensionClient) throws {
@@ -250,7 +267,10 @@ final class CameraDevice: NSObject, CMIOExtensionDeviceSource {
         consume(client, generation)
     }
 
-    func stopInput() { producer = nil; generation &+= 1; lastArrival = 0; updateOutput() }
+    func stopInput() {
+        producer = nil; generation &+= 1; lastArrival = 0; updateOutput()
+        if viewers > 0 { sendCard() }
+    }
 
     private func consume(_ client: CMIOExtensionClient, _ epoch: UInt64) {
         guard producer != nil && generation == epoch else { return }
@@ -262,9 +282,16 @@ final class CameraDevice: NSObject, CMIOExtensionDeviceSource {
                     self.input.stream.notifyScheduledOutputChanged(CMIOExtensionScheduledOutput(
                         sequenceNumber: sequence, hostTimeInNanoseconds: DispatchTime.now().uptimeNanoseconds))
                 }
-                // Do not recurse on CMIO's callback stack, and never busy-spin
-                // an empty queue. Late frames are discarded by forward().
-                let delay: DispatchTimeInterval = (more || sample != nil) ? .nanoseconds(0) : .nanoseconds(Int(self.inputDuration.seconds * 1e9))
+                // Already off CMIO's callback stack on cameraQueue: drain
+                // immediately only when CMIO reports more with no error;
+                // otherwise wait a bounded fraction of a frame to cut jitter
+                // without busy-spinning on empty queues or errors.
+                if error == nil && more {
+                    self.consume(client, epoch)
+                    return
+                }
+                let poll = min(0.05, max(0.002, self.inputDuration.seconds / 4.0))
+                let delay = DispatchTimeInterval.nanoseconds(Int(poll * 1e9))
                 cameraQueue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.consume(client, epoch) }
             }
         }
@@ -276,12 +303,12 @@ final class CameraDevice: NSObject, CMIOExtensionDeviceSource {
               CVPixelBufferGetWidth(pixels) == sizes[index].0, CVPixelBufferGetHeight(pixels) == sizes[index].1 else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sample)
         let now = CMClockGetTime(CMClockGetHostTimeClock())
-        guard pts.isValid, CMTimeSubtract(now, pts).seconds < max(0.5, duration.seconds * 3),
+        guard pts.isValid, pts.seconds.isFinite,
+              CMTimeSubtract(now, pts).seconds < max(0.5, duration.seconds * 3),
               CMTimeSubtract(pts, now).seconds < 0.1 else { return }
         lastArrival = DispatchTime.now().uptimeNanoseconds
         guard viewers > 0 else { return }
-        let presented = clock.next(pts, duration: duration, card: false)
-        guard !lastPTS.isValid || CMTimeCompare(presented, lastPTS) > 0 else { return }
+        guard let presented = clock.next(pts), let hostTime = hostNanos(presented) else { return }
         var timing = CMSampleTimingInfo(duration: inputDuration, presentationTimeStamp: presented, decodeTimeStamp: .invalid)
         var timed: CMSampleBuffer?
         guard CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: sample,
@@ -290,25 +317,27 @@ final class CameraDevice: NSObject, CMIOExtensionDeviceSource {
         CMSetAttachment(timed, key: "dev.isocast.program-pts-ns" as CFString,
                         value: NSNumber(value: pts.seconds * 1e9), attachmentMode: kCMAttachmentMode_ShouldPropagate)
         output.stream.send(timed, discontinuity: discontinuity,
-                           hostTimeInNanoseconds: UInt64(presented.seconds * 1e9))
+                           hostTimeInNanoseconds: hostTime)
         lastPTS = presented
     }
 
 
     private func sendCard() {
+        guard let pts = clock.next(CMClockGetTime(CMClockGetHostTimeClock())),
+              let hostTime = hostNanos(pts) else { return }
         if card == nil { card = waitingCard(sizes[index].0, sizes[index].1) }
         guard let card else { return }
         var description: CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: card,
             formatDescriptionOut: &description) == noErr, let description else { return }
         var timing = CMSampleTimingInfo(duration: duration,
-            presentationTimeStamp: clock.next(CMClockGetTime(CMClockGetHostTimeClock()), duration: duration, card: true), decodeTimeStamp: .invalid)
+            presentationTimeStamp: pts, decodeTimeStamp: .invalid)
         var sample: CMSampleBuffer?
         guard CMSampleBufferCreateForImageBuffer(allocator: nil, imageBuffer: card, dataReady: true,
             makeDataReadyCallback: nil, refcon: nil, formatDescription: description,
             sampleTiming: &timing, sampleBufferOut: &sample) == noErr, let sample else { return }
-        lastPTS = timing.presentationTimeStamp
-        output.stream.send(sample, discontinuity: [], hostTimeInNanoseconds: UInt64(lastPTS.seconds * 1e9))
+        lastPTS = pts
+        output.stream.send(sample, discontinuity: [], hostTimeInNanoseconds: hostTime)
     }
 }
 
@@ -345,7 +374,10 @@ final class CameraStream: NSObject, CMIOExtensionStreamSource {
     private(set) var stream: CMIOExtensionStream!
     unowned let owner: CameraDevice
     let direction: CMIOExtensionStream.Direction
-    private var candidates: [UUID: CMIOExtensionClient] = [:]
+    private var candidates: [UUID: (client: CMIOExtensionClient, expires: UInt64)] = [:]
+    private func pruneCandidates(now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        candidates = candidates.filter { $0.value.expires > now }
+    }
     let formats: [CMIOExtensionStreamFormat] = sizes.map { w,h in
         CMIOExtensionStreamFormat(formatDescription: format(w,h), maxFrameDuration: CMTime(value: 1,timescale: 1),
                                   minFrameDuration: CMTime(value: 1,timescale: 240), validFrameDurations: nil)
@@ -372,19 +404,32 @@ final class CameraStream: NSObject, CMIOExtensionStreamSource {
     }
     func authorizedToStartStream(for client: CMIOExtensionClient) -> Bool {
         if direction == .sink {
+            let now = DispatchTime.now().uptimeNanoseconds
+            pruneCandidates(now: now)
             guard producerCodeAllowed(signingID: client.signingID, pid: client.pid) else { return false }
             guard owner.producer == nil, candidates.isEmpty || candidates[client.clientID] != nil else {
                 log.error("refused producer pid \(client.pid, privacy: .public): another producer holds the sink")
                 return false
             }
-            candidates[client.clientID] = client
+            candidates[client.clientID] = (client: client, expires: now &+ candidateTTL)
+            cameraQueue.asyncAfter(deadline: .now() + .seconds(5)) { [weak self] in
+                self?.pruneCandidates()
+            }
         }
         return true
     }
     func startStream() throws {
-        if direction == .source { owner.startOutput() }
-        else if candidates.count == 1, let candidate = candidates.values.first { try owner.startInput(candidate) }
-        else { throw problem("No authorized camera producer") }
+        if direction == .source {
+            owner.startOutput()
+        } else {
+            pruneCandidates()
+            guard candidates.count == 1, let entry = candidates.values.first else {
+                candidates.removeAll()
+                throw problem("No authorized camera producer")
+            }
+            candidates.removeAll()
+            try owner.startInput(entry.client)
+        }
     }
     func stopStream() throws {
         if direction == .source { owner.stopOutput() } else { owner.stopInput(); candidates.removeAll() }

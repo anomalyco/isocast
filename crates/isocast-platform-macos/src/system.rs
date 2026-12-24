@@ -8,7 +8,10 @@ use anyhow::Result;
 use isocast_engine::{CameraRequest, CaptureFormat, Probe};
 use isocast_protocol::api::Machine;
 use isocast_protocol::{Canvas, SourceKind};
+use objc2::AllocAnyThread;
+use objc2::rc::autoreleasepool;
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFRetained, CFString, CFType};
+use objc2_screen_capture_kit::SCContentFilter;
 use objc2_video_toolbox::{
     VTCopyVideoEncoderList, kVTVideoEncoderList_DisplayName, kVTVideoEncoderList_EncoderID,
     kVTVideoEncoderList_IsHardwareAccelerated,
@@ -21,7 +24,7 @@ use crate::devices::{
 };
 
 pub fn machine() -> Machine {
-    Machine {
+    autoreleasepool(|_| Machine {
         chip: sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "unknown".into()),
         memory_gb: sysctl_u64("hw.memsize").unwrap_or(0) as f64 / (1u64 << 30) as f64,
         cores: sysctl_u64("hw.ncpu").unwrap_or(0) as u32,
@@ -30,7 +33,7 @@ pub fn machine() -> Machine {
             sysctl_string("kern.osproductversion").unwrap_or_default()
         ),
         hardware_encoders: hardware_encoders(),
-    }
+    })
 }
 
 /// Resolve an actual running session's EncoderID, not a codec name or an
@@ -42,45 +45,48 @@ pub fn machine() -> Machine {
 pub(crate) fn encoder_hardware(id: &str) -> Option<bool> {
     static TYPES: std::sync::OnceLock<std::collections::HashMap<String, bool>> =
         std::sync::OnceLock::new();
-    TYPES
-        .get_or_init(|| {
-            let mut out = std::collections::HashMap::new();
-            let mut list = ptr::null();
-            let status = unsafe { VTCopyVideoEncoderList(None, ptr::NonNull::from(&mut list)) };
-            let Some(list) = ptr::NonNull::new(list.cast_mut()).filter(|_| status == 0) else {
-                return out;
-            };
-            let list: CFRetained<CFArray> = unsafe { CFRetained::from_raw(list) };
-            let list: &CFArray<CFDictionary<CFString, CFType>> = unsafe { list.cast_unchecked() };
-            for encoder in list.iter() {
-                let id = encoder
-                    .get(unsafe { kVTVideoEncoderList_EncoderID })
-                    .and_then(|v| v.downcast::<CFString>().ok());
-                let hardware = encoder
-                    .get(unsafe { kVTVideoEncoderList_IsHardwareAccelerated })
-                    .and_then(|v| v.downcast::<CFBoolean>().ok());
-                if let Some(id) = id {
-                    let id = id.to_string();
-                    let hardware = hardware.map(|h| h.as_bool()).or_else(|| {
-                        matches!(
-                            id.as_str(),
-                            "com.apple.videotoolbox.videoencoder.prores-422"
-                                | "com.apple.videotoolbox.videoencoder.prores-422hq"
-                                | "com.apple.videotoolbox.videoencoder.prores-422lt"
-                                | "com.apple.videotoolbox.videoencoder.prores-422proxy"
-                                | "com.apple.videotoolbox.videoencoder.prores-4444"
-                        )
-                        .then_some(false)
-                    });
-                    if let Some(hardware) = hardware {
-                        out.insert(id, hardware);
-                    }
+    if let Some(types) = TYPES.get() {
+        return types.get(id).copied();
+    }
+    // Only cache a successful query so a transient VideoToolbox failure does
+    // not permanently pin an empty map.
+    let out = autoreleasepool(|_| {
+        let mut list = ptr::null();
+        let status = unsafe { VTCopyVideoEncoderList(None, ptr::NonNull::from(&mut list)) };
+        let list = ptr::NonNull::new(list.cast_mut()).filter(|_| status == 0)?;
+        let list: CFRetained<CFArray> = unsafe { CFRetained::from_raw(list) };
+        let list: &CFArray<CFDictionary<CFString, CFType>> = unsafe { list.cast_unchecked() };
+        let mut out = std::collections::HashMap::new();
+        for encoder in list.iter() {
+            let id = encoder
+                .get(unsafe { kVTVideoEncoderList_EncoderID })
+                .and_then(|v| v.downcast::<CFString>().ok());
+            let hardware = encoder
+                .get(unsafe { kVTVideoEncoderList_IsHardwareAccelerated })
+                .and_then(|v| v.downcast::<CFBoolean>().ok());
+            if let Some(id) = id {
+                let id = id.to_string();
+                let hardware = hardware.map(|h| h.as_bool()).or_else(|| {
+                    matches!(
+                        id.as_str(),
+                        "com.apple.videotoolbox.videoencoder.prores-422"
+                            | "com.apple.videotoolbox.videoencoder.prores-422hq"
+                            | "com.apple.videotoolbox.videoencoder.prores-422lt"
+                            | "com.apple.videotoolbox.videoencoder.prores-422proxy"
+                            | "com.apple.videotoolbox.videoencoder.prores-4444"
+                    )
+                    .then_some(false)
+                });
+                if let Some(hardware) = hardware {
+                    out.insert(id, hardware);
                 }
             }
-            out
-        })
-        .get(id)
-        .copied()
+        }
+        Some(out)
+    })?;
+    let answer = out.get(id).copied();
+    let _ = TYPES.set(out);
+    answer
 }
 
 /// Names of the video encoders that run on the media engines.
@@ -162,6 +168,10 @@ fn sysctl_u64(name: &str) -> Option<u64> {
 /// The device a source resolves to and what it would deliver, without
 /// opening it.
 pub fn probe(source: &SourceKind, canvas: &Canvas) -> Result<Option<Probe>> {
+    autoreleasepool(|_| probe_inner(source, canvas))
+}
+
+fn probe_inner(source: &SourceKind, canvas: &Canvas) -> Result<Option<Probe>> {
     Ok(match source {
         SourceKind::Display(display) => {
             let (id, info) = find_display(&display.display)?;
@@ -218,15 +228,30 @@ pub fn probe(source: &SourceKind, canvas: &Canvas) -> Result<Option<Probe>> {
             let content = crate::devices::shareable_content()?;
             let found =
                 crate::capture::find_window(&content, &window.app, window.title.as_deref())?;
-            let frame = unsafe { found.frame() };
+            let filter = unsafe {
+                SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &found)
+            };
+            // Match `capture.rs`: scale from points to even-rounded pixels so
+            // Retina windows aren't undercounted 4x during load estimation.
+            let (rect, scale) = unsafe { (filter.contentRect(), filter.pointPixelScale()) };
+            let scale = if scale.is_finite() && scale > 0.0 {
+                f64::from(scale)
+            } else {
+                1.0
+            };
+            let size = if rect.size.width > 0.0 && rect.size.height > 0.0 {
+                rect.size
+            } else {
+                unsafe { found.frame() }.size
+            };
+            let even = |v: f64| ((v * scale).round() as u32).max(2) & !1;
             let name =
                 unsafe { found.title() }.map_or_else(|| window.app.clone(), |t| t.to_string());
             Some(Probe {
                 device: name,
-                // Points; the capture is at the window's pixel size.
                 video: Some(CaptureFormat {
-                    width: frame.size.width as u32,
-                    height: frame.size.height as u32,
+                    width: even(size.width),
+                    height: even(size.height),
                     fps: canvas.fps,
                 }),
                 channels: None,
