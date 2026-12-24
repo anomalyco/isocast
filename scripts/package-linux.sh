@@ -24,6 +24,10 @@ for exe in isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst
   # No OpenH264 compiled in: Cisco's licence covers only its own binary,
   # which install.sh downloads (crates/isocast-openh264 loads it).
   symbols=$(nm "$src")
+  if [ -z "$symbols" ]; then
+    echo "package-linux: $src has no symbols; pass an unstripped build so the OpenH264 check cannot be bypassed" >&2
+    exit 1
+  fi
   if printf '%s\n' "$symbols" | grep -E -q ' [TtWw] _?(WelsCreateSVCEncoder|WelsCreateDecoder)$'; then
     echo "package-linux: $src has OpenH264 compiled in; build without openh264's source feature" >&2
     exit 1

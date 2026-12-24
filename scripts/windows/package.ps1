@@ -11,7 +11,8 @@ param(
     [string]$SignToolPath,
     [string]$TimestampUrl,
     [string]$CameraX64,
-    [string]$CameraX86
+    [string]$CameraX86,
+    [switch]$AllowTestUpdater
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -90,11 +91,21 @@ $infoRun = Start-Process "$payload\isocast-ui.exe" -ArgumentList '--update-info'
 if ($infoRun.ExitCode -ne 0) { throw 'Packaged app cannot report its update identity' }
 $info = Get-Content -Raw -LiteralPath $infoFile | ConvertFrom-Json
 Remove-Item -LiteralPath $infoFile
-if ($Version -and $Version -ne $info.build_version) { throw 'Version must match the build version embedded in the app' }
+if ($Version -and $Version -cne $info.build_version) { throw 'Version must match the build version embedded in the app' }
 $Version = $info.build_version
 if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw 'App build version must be X.Y.Z or X.Y.Z.N' }
-if ($sign -and $info.test_only) { throw 'A test-key/feed build cannot enter the production signing path' }
+if ($info.test_only) {
+    if ($sign) { throw 'A test-key/feed build cannot enter the production signing path' }
+    if (-not $AllowTestUpdater) { throw 'A test-key/feed build requires -AllowTestUpdater (never use for a release)' }
+}
 $signTargets = @($executables.Keys)
+# Source-built WinSparkle binaries carry no upstream Authenticode signature;
+# sign them alongside Isocast's executables before package.json hashes them.
+foreach ($name in @('WinSparkle.dll', 'winsparkle-tool.exe')) {
+    if (Test-Path -LiteralPath "$payload\$name" -PathType Leaf) {
+        $signTargets += $name
+    }
+}
 if ($CameraX64) {
     # Only stage the pair. Registration is an explicit per-user camera
     # action, never part of setup, an update, or starting a recording.

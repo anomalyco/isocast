@@ -43,7 +43,7 @@ import urllib.request
 WORKFLOW_FILES = {"CI": "ci.yml", "Engine E2E": "e2e.yml", "Windows": "windows.yml"}
 
 # Each pattern matches a whole path; the first match wins. Tags: all, docs, tooling, ui, render, shared, mac,
-# windows, linux, e2e, contracts, release_tools.
+# windows, linux, e2e, contracts, release_tools, report_worker.
 ENGINE_NOT_RENDER = (
     "audio_filter|capacity|critical|data|doctor|encoder_calibration|estimate|governor|hotkeys|"
     "machine_profile|project|time|trace|tune|wasm")
@@ -76,7 +76,7 @@ PATH_RULES = [
     (r"crates/isocast-browser/Cargo\.toml", {"linux", "windows"}, "browser helper manifest"),
     (r"crates/isocast-browser/.*", {"linux"}, "Linux browser helper"),
     (r"crates/isocast-browser-(protocol|host)/.*", {"mac", "windows"}, "browser helper protocol and host"),
-    (r"crates/isocast-(protocol|daemon|cli|client|ipc|discovery|diagnostics|mux|obsws|remote|"
+    (r"crates/isocast-(protocol|daemon|cli|client|chat|ipc|discovery|diagnostics|mux|obsws|remote|"
      r"platform-credentials|platform-stub|openh264)/.*", {"shared"}, "shared crates"),
     (r"crates/isocast-platform-contracts/.*", {"shared", "contracts"}, "platform contracts"),
     (r"(examples|wit)/.*", {"shared"}, "plugins"),
@@ -97,6 +97,7 @@ PATH_RULES = [
      r"hw-batch\.py|testmac[^/]*|vm[^/]*\.sh|snapshot\.sh|soak\.py|stress\.py|kill-matrix\.py|bench\.py|"
      r"weak-[^/]*|motion(\.sh|/.*)|obs-bench\.py)", {"tooling"}, "local tools (no CI job runs them)"),
     (r"scripts/(gate\.py|gate\.sh|gate-hosts\.json|tests/(train_sim|gh_sim)\.py)", {"tooling"}, "the gate and the merge train"),
+    (r"services/report-worker/.*", {"report_worker"}, "bug-report worker"),
     (r"fuzz/.*", {"tooling"}, "fuzz workspace (not built by CI)"),
     (r"(docs|website|changelog)/.*", {"docs"}, "docs"),
     (r"[^/]+\.md", {"docs"}, "docs"),
@@ -107,7 +108,8 @@ PATH_RULES = [
 JOB_RULES = {
     "ci": {
         "portable": ({"all", "docs", "tooling", "ui", "render", "shared", "mac", "windows", "linux", "e2e",
-                      "contracts", "release_tools"}, "fmt, scans and the portable crates (ubuntu)"),
+                      "contracts", "release_tools", "report_worker"}, "fmt, scans and the portable crates (ubuntu)"),
+        "report_worker": ({"all", "report_worker"}, "bug-report worker typecheck and tests (ubuntu)"),
         "check": ({"all", "ui", "render", "shared", "mac", "contracts"}, "clippy and tests on macOS"),
     },
     "e2e": {

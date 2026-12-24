@@ -161,24 +161,27 @@ fi
 
 mkdir -p "$scratch"
 scratch="$(cd "$scratch" && pwd)"
-# One publisher per lane: an flock(2) on fd 9, held until this script and
-# every child that inherited fd 9 exit, so a crash never leaves it stale.
+# One publisher per lane: an flock(2) on fd 9, held only while publishing
+# (released before waiting on GitHub, and skipped on --wait), so a crash never
+# leaves it stale and a long wait never blocks a replacement push.
 # (macOS has no flock(1); python3's fcntl takes the lock on the shared open
 # file, which outlives the python process.)
-lock="$scratch/.ci.lock"
-exec 9>>"$lock"
-locked=0
-python3 -c '
+if [ -z "$wait_for" ]; then
+    lock="$scratch/.ci.lock"
+    exec 9>>"$lock"
+    locked=0
+    python3 -c '
 import fcntl, sys
 try:
     fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit(3)' || locked=$?
-case "$locked" in
-    0) ;;
-    3) echo "ci: another ci.sh holds $lock (lane $lane is publishing)" >&2; exit 1 ;;
-    *) echo "ci: couldn't lock $lock with python3 (exit $locked)" >&2; exit 1 ;;
-esac
+    case "$locked" in
+        0) ;;
+        3) echo "ci: another ci.sh holds $lock (lane $lane is publishing)" >&2; exit 1 ;;
+        *) echo "ci: couldn't lock $lock with python3 (exit $locked)" >&2; exit 1 ;;
+    esac
+fi
 staging=
 tmp="$(mktemp -d "$scratch/tmp.XXXXXX")"
 cleanup() {
@@ -235,18 +238,20 @@ if [ -z "$main_ref" ]; then
     echo "ci: no local main to compare .github against" >&2
     exit 1
 fi
-if [ "$(g rev-parse "$export_tree:.github" 2>/dev/null)" != "$(g rev-parse "$main_ref:.github" 2>/dev/null)" ]; then
-    g diff --stat "$main_ref" "$export_tree" -- .github >&2
+guarded_diff="$(g diff --name-only "$main_ref" "$export_tree" -- .github ':(glob)**/.gitattributes' scripts/publish-snapshot.sh)"
+if [ -n "$guarded_diff" ]; then
+    g diff --stat "$main_ref" "$export_tree" -- .github ':(glob)**/.gitattributes' scripts/publish-snapshot.sh >&2
     if [ "$allow_workflows" = 1 ]; then
-        echo "ci: .github/ differs from main (allowed by --allow-workflow-changes)" >&2
+        echo "ci: .github/, .gitattributes or publish-snapshot.sh differs from main (allowed by --allow-workflow-changes)" >&2
     else
-        echo "ci: refused, the candidate's .github/ differs from main ${main_ref:0:12};" \
+        echo "ci: refused, the candidate's .github/, .gitattributes or publish-snapshot.sh differs from main ${main_ref:0:12};" \
              "pass --allow-workflow-changes if that is intended" >&2
         exit 1
     fi
 fi
 
-# 2. Export it: export-ignore applies (attributes come from the tree).
+# 2. Export it: enforce both main's and the candidate's export-ignore rules so
+#    a candidate cannot drop an export-ignore entry to publish private files.
 staging="$tmp/tree"
 mkdir "$staging"
 # Not a pipe: tar can stop reading before git writes the last padding, which kills git (exit 141).
@@ -254,14 +259,16 @@ g archive -o "$tmp/tree.tar" "$export_tree"
 tar -xf "$tmp/tree.tar" -C "$staging"
 rm "$tmp/tree.tar"
 ignored="$tmp/export-ignored"
-g ls-tree -r -z --name-only "$export_tree" |
-    g check-attr --source="$export_tree" --stdin -z export-ignore |
-    python3 -c '
+g ls-tree -r -z --name-only "$export_tree" >"$tmp/tree-paths"
+{
+    g check-attr --source="$main_ref" --stdin -z export-ignore <"$tmp/tree-paths"
+    g check-attr --source="$export_tree" --stdin -z export-ignore <"$tmp/tree-paths"
+} | python3 -c '
 import sys
 f = sys.stdin.buffer.read().split(b"\0")
-for path, _, value in zip(f[0::3], f[1::3], f[2::3]):
-    if value == b"set":
-        sys.stdout.buffer.write(path + b"\n")' >"$ignored"
+seen = sorted({path for path, _, value in zip(f[0::3], f[1::3], f[2::3]) if value == b"set"})
+for path in seen:
+    sys.stdout.buffer.write(path + b"\n")' >"$ignored"
 leaked=0
 while IFS= read -r path; do
     if [ -e "$staging/$path" ] || [ -L "$staging/$path" ]; then
@@ -271,7 +278,17 @@ while IFS= read -r path; do
 done <"$ignored"
 [ "$leaked" = 0 ] || exit 1
 echo "ci: $(wc -l <"$ignored" | tr -d ' ') export-ignored file(s) left out"
-"$here/scripts/publish-snapshot.sh" --scan-only "$staging"
+# Always run main's scanner so a candidate cannot weaken it; also run this
+# checkout's scanner when it differs (so tightened rules are checked too).
+if g cat-file -e "$main_ref:scripts/publish-snapshot.sh" 2>/dev/null; then
+    g show "$main_ref:scripts/publish-snapshot.sh" >"$tmp/main-publish-snapshot.sh"
+    bash "$tmp/main-publish-snapshot.sh" --scan-only "$staging"
+    if ! cmp -s "$tmp/main-publish-snapshot.sh" "$here/scripts/publish-snapshot.sh"; then
+        "$here/scripts/publish-snapshot.sh" --scan-only "$staging"
+    fi
+else
+    "$here/scripts/publish-snapshot.sh" --scan-only "$staging"
+fi
 for w in ${workflows[@]+"${workflows[@]}"}; do
     grep -lqx "name: $w" "$staging"/.github/workflows/*.yml 2>/dev/null || {
         echo "ci: the snapshot has no workflow named '$w'" >&2; exit 1;
@@ -283,7 +300,7 @@ done
 public="$scratch/public.git"
 [ -d "$public" ] || git init --quiet --bare "$public"
 pg() { git --git-dir="$public" "$@"; }
-pg fetch --quiet --no-tags "$remote" "+refs/heads/main:refs/remotes/origin/main"
+pg fetch --quiet --no-tags --depth=1 "$remote" "+refs/heads/main:refs/remotes/origin/main"
 public_main="$(pg rev-parse refs/remotes/origin/main)"
 tree="$(GIT_INDEX_FILE="$tmp/public-index" GIT_WORK_TREE="$staging" pg add -A --force . &&
     GIT_INDEX_FILE="$tmp/public-index" GIT_WORK_TREE="$staging" pg write-tree)"
@@ -314,6 +331,8 @@ snapshot="$(GIT_AUTHOR_NAME="$(g config user.name)" GIT_AUTHOR_EMAIL="$(g config
 pg -c push.followTags=false push --porcelain --no-follow-tags \
     "--force-with-lease=refs/heads/$branch:$expected" "$remote" "$snapshot:refs/heads/$branch"
 printf '%s\n' "$snapshot" >"$scratch/pushed"
+# Release the publish lock before waiting on hosted runs.
+exec 9>&-
 if [ -z "$hosted" ]; then
     echo "ci: pushed $snapshot to $branch; it starts no checks (scripts/gate.sh, --windows or --full do)"
     exit 0
@@ -363,14 +382,14 @@ gh_retry() {  # gh_retry FILE COMMAND…: FILE only ever holds a whole answer
     local file="$1" attempt
     shift
     for attempt in 1 2 3 4 5; do
-        if "$@" >"$file.new"; then
-            mv "$file.new" "$file"
+        if "$@" >"$file.new.$$"; then
+            mv "$file.new.$$" "$file"
             return 0
         fi
         echo "ci: '$*' failed (attempt $attempt of 5); retrying" >&2
         sleep $((attempt * 10))
     done
-    rm -f "$file.new"
+    rm -f "$file.new.$$"
     return 1
 }
 pending=("${runs[@]}")
@@ -383,12 +402,13 @@ while [ ${#pending[@]} -gt 0 ]; do
     for run in "${pending[@]}"; do
         # A network blip (GitHub's API timing out) is retried next round.
         if ! gh run view "$run" --repo "$repo" \
-            --json status,conclusion,url,headSha,headBranch,workflowName,startedAt,jobs >"$result/$run.json.new"; then
+            --json status,conclusion,url,headSha,headBranch,workflowName,startedAt,jobs >"$result/$run.json.new.$$"; then
+            rm -f "$result/$run.json.new.$$"
             echo "ci: couldn't read run $run; retrying" >&2
             still+=("$run")
             continue
         fi
-        mv "$result/$run.json.new" "$result/$run.json"
+        mv "$result/$run.json.new.$$" "$result/$run.json"
         read -r state conclusion running_s < <(python3 -c '
 import datetime, json, sys
 r = json.load(open(sys.argv[1]))

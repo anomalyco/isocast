@@ -58,9 +58,23 @@ TEST_THREADS = "4"
 # encoders under real pressure (hw-batch runs it). Any other skip is a failure.
 MAY_SKIP = re.compile(r"(win|linux)_.*|oracle_governor")
 
-# What tests, merges and publishes: merge-pr.sh wants --allow-workflow-changes for these.
-DEFINITION = (".github", "scripts/gate.py", "scripts/gate.sh", "scripts/gate-hosts.json", "scripts/remote-build.sh",
-              "scripts/merge-pr.sh", "scripts/pr_flow.py", "scripts/publish-snapshot.sh")
+# What tests, merges, signs and publishes: merge-pr.sh wants --allow-workflow-changes
+# for these. scripts/e2e.py is intentionally omitted because routine feature PRs edit it.
+DEFINITION = (
+    ".github", ":(glob)**/.gitattributes",
+    "scripts/gate.py", "scripts/gate.sh", "scripts/gate-hosts.json", "scripts/remote-build.sh",
+    "scripts/merge-pr.sh", "scripts/pr_flow.py", "scripts/publish-snapshot.sh",
+    "scripts/ci.sh", "scripts/pr.sh", "scripts/prs.sh",
+    "scripts/windows/typecheck.sh", "scripts/linux/typecheck.sh", "scripts/stand-in-cc.py",
+    "scripts/third-party-notices.sh", "scripts/reference-docs.py",
+    "scripts/release.sh", "scripts/release-finalize.py",
+    "scripts/release-entitlements.plist", "scripts/release-app-entitlements.plist",
+    "scripts/sign-dev.sh", "scripts/vcam-package.py", "scripts/build-camera-extension.sh",
+    "scripts/sparkle", "scripts/dmg",
+    "scripts/windows/package.ps1", "scripts/windows/installer.iss",
+    "scripts/windows/winsparkle.ps1", "scripts/windows/stage-dxc.ps1",
+    "scripts/package-linux.sh", "scripts/package-deb.sh", "scripts/package-rpm.sh",
+)
 
 
 class Part:
@@ -156,8 +170,16 @@ def describe(evidence):
 
 # ----------------------------------------------------- on the host itself ----
 
+EMIT_LOCK = threading.Lock()
+
+
 def emit(**event):
-    print("GATE " + json.dumps(event), flush=True)
+    # One locked write: print() splits text and newline and can interleave
+    # across the host's concurrent chain threads.
+    line = "GATE " + json.dumps(event) + "\n"
+    with EMIT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 class Files:
@@ -352,6 +374,10 @@ class NoVerdict(Exception):
     pass
 
 
+class MergeConflict(Exception):
+    pass
+
+
 def log(message):
     print(f"gate: {message}", file=sys.stderr, flush=True)
 
@@ -375,14 +401,27 @@ def hosts(role):
 
 
 RUNNING = []
+RUNNING_LOCK = threading.Lock()
+STOPPING = threading.Event()
+
+
+def terminate_running(kill=False):
+    for p in list(RUNNING):
+        if p.poll() is None:
+            try:
+                p.kill() if kill else p.terminate()
+            except OSError:
+                pass
 
 
 def stop(signum, _frame):
-    """Told to stop: so are the hosts (remote-build.sh ends its command there)."""
-    for p in RUNNING:
-        if p.poll() is None:
-            p.terminate()
-    os._exit(128 + signum)
+    """Told to stop: terminate host runs and unwind so temp worktrees are cleaned."""
+    if STOPPING.is_set():
+        terminate_running(kill=True)
+        os._exit(128 + signum)
+    STOPPING.set()
+    terminate_running()
+    raise SystemExit(128 + signum)
 
 
 class Run:
@@ -392,71 +431,120 @@ class Run:
         self.root, self.tree, self.only = root, tree, only
         self.said, self.parts, self.trouble = {}, [], []
         self.logs = os.path.join(CI_DIR, "gate", tree)
+        self.lock = threading.Lock()
+        self.red = False
         self.built = threading.Event()
         self.over = threading.Event()  # the build host is done, or red
-        self.recording = None  # the quiet host's run
+        self.recording = None  # the quiet host's send or run
 
     def remote(self, role, *args, **env):
-        base = dict(os.environ, ISOCAST_LANE=LANE, ISOCAST_BUILD_HOSTS=self.host[role], ISOCAST_BUILD_HOST="auto", **env)
-        p = subprocess.Popen([os.path.join(self.root, "scripts/remote-build.sh"), *args], cwd=self.root, env=base,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                             errors="replace")
-        RUNNING.append(p)
+        base = dict(os.environ, ISOCAST_LANE=LANE, ISOCAST_BUILD_HOSTS=self.host[role], ISOCAST_BUILD_HOST="auto")
+        base.update(env)
+        with RUNNING_LOCK:
+            if STOPPING.is_set():
+                return None
+            p = subprocess.Popen([os.path.join(self.root, "scripts/remote-build.sh"), *args], cwd=self.root, env=base,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 errors="replace")
+            RUNNING.append(p)
+        if STOPPING.is_set() and p.poll() is None:
+            p.terminate()
         return p
 
     def on(self, role, **env):
         """Run ROLE's parts there, following what it says."""
         only = f" --only {','.join(self.only)}" if self.only else ""
-        p = self.remote(role, "run", f"$(ls /opt/homebrew/bin/python3 2>/dev/null || echo python3) -B scripts/gate.py --on-host {role}{only}", **env)
-        if role == "quiet":
-            self.recording = p
-        with open(os.path.join(self.logs, role + ".log"), "w") as full:
-            for line in p.stdout:
-                full.write(line)
-                full.flush()
-                if not line.startswith("GATE "):
-                    if line.startswith("remote-build:"):
-                        log(line.strip())
-                    continue
-                event = json.loads(line[5:])
-                if "part" in event:
-                    event["role"], event["name"] = role, event.pop("part")
-                    tail = event.pop("tail", "")
-                    self.parts.append(event)
-                    log(f"{'ok ' if event['ok'] else 'RED'} {event['name']} ({event['seconds']} s, {self.host[role]})")
-                    if not event["ok"]:
-                        print(tail, file=sys.stderr)
-                        if role == "build":
-                            self.over.set()
-                            if self.recording and self.recording.poll() is None:
+        try:
+            with self.lock:
+                if STOPPING.is_set() or (role == "quiet" and self.red):
+                    return
+                p = self.remote(role, "run", f"$(ls /opt/homebrew/bin/python3 2>/dev/null || echo python3) -B scripts/gate.py --on-host {role}{only}", **env)
+                if p is None:
+                    return
+                if role == "quiet":
+                    self.recording = p
+            with open(os.path.join(self.logs, role + ".log"), "w") as full:
+                for line in p.stdout:
+                    full.write(line)
+                    full.flush()
+                    if not line.startswith("GATE "):
+                        if line.startswith("remote-build:"):
+                            log(line.strip())
+                        continue
+                    try:
+                        event = json.loads(line[5:])
+                    except json.JSONDecodeError as exc:
+                        self.trouble.append(f"{self.host[role]} sent malformed GATE output ({exc}); see {self.logs}/{role}.log")
+                        continue
+                    if not isinstance(event, dict):
+                        self.trouble.append(f"{self.host[role]} sent non-object GATE output; see {self.logs}/{role}.log")
+                        continue
+                    if "part" in event:
+                        event["role"], event["name"] = role, event.pop("part")
+                        tail = event.pop("tail", "")
+                        with self.lock:
+                            self.parts.append(event)
+                            ready = {"build", "references"} <= {q["name"] for q in self.parts if q["ok"]}
+                            to_stop = None
+                            if not event["ok"] and role == "build":
+                                self.red = True
+                                self.over.set()
+                                if self.recording and self.recording.poll() is None:
+                                    to_stop = self.recording
+                        log(f"{'ok ' if event['ok'] else 'RED'} {event['name']} ({event['seconds']} s, {self.host[role]})")
+                        if not event["ok"]:
+                            print(tail, file=sys.stderr)
+                            if to_stop is not None:
                                 log("red already: stopping the quiet host")
-                                self.recording.terminate()
-                    if {"build", "references"} <= {q["name"] for q in self.parts if q["ok"]}:
-                        self.built.set()
-                elif "note" in event:
-                    log(event["note"])
-                else:
-                    self.said.setdefault(role, {}).update(event)
-        code = p.wait()
-        said = self.said.get(role, {})
-        if role == "quiet" and self.over.is_set() and any(not q["ok"] for q in self.parts if q["role"] == "build"):
-            return  # stopped, or not worth hearing: the tree is red
-        if code in HOST_TROUBLE or not said.get("done"):
-            self.trouble.append(f"{self.host[role]} gave no verdict (exit {code}); see {self.logs}/{role}.log")
-        elif said.get("tree") != self.tree:
-            self.trouble.append(f"{self.host[role]} tested tree {str(said.get('tree'))[:12]}, not {self.tree[:12]}")
-        elif said.get("changed"):
-            self.trouble.append(f"files changed while {self.host[role]} tested them: {', '.join(said['changed'])}")
-        if role == "build":
-            self.over.set()
+                                to_stop.terminate()
+                        if ready:
+                            self.built.set()
+                    elif "note" in event:
+                        log(event["note"])
+                    else:
+                        self.said.setdefault(role, {}).update(event)
+            code = p.wait()
+            said = self.said.get(role, {})
+            if STOPPING.is_set() or (role == "quiet" and self.red):
+                return  # stopped, or not worth hearing: the tree is red
+            if code in HOST_TROUBLE or not said.get("done"):
+                self.trouble.append(f"{self.host[role]} gave no verdict (exit {code}); see {self.logs}/{role}.log")
+            elif said.get("tree") != self.tree:
+                self.trouble.append(f"{self.host[role]} tested tree {str(said.get('tree'))[:12]}, not {self.tree[:12]}")
+            elif said.get("changed"):
+                self.trouble.append(f"files changed while {self.host[role]} tested them: {', '.join(said['changed'])}")
+        except Exception as exc:
+            self.trouble.append(f"{self.host[role]} failed in gate runner: {exc}")
+        finally:
+            if role == "quiet":
+                with self.lock:
+                    self.recording = None
+            if role == "build":
+                self.over.set()
 
     def quiet(self):
         while not self.built.wait(1):
-            if self.over.is_set() and not self.built.is_set():
+            if STOPPING.is_set() or (self.over.is_set() and not self.built.is_set()):
                 return  # nothing to test
-        p = self.remote("build", "send", self.host["quiet"], "release/isocast", "release/isocastd",
-                        "release/examples/webrtc-receive", "debug/isocast-platform-contracts")
-        text = p.communicate()[0]
+        with self.lock:
+            if STOPPING.is_set() or self.red:
+                return
+            # Pin the source host only on send (on() keeps auto so pick_host
+            # still checks bench_lock and hw_busy).
+            p = self.remote("build", "send", self.host["quiet"], "release/isocast", "release/isocastd",
+                            "release/examples/webrtc-receive", "debug/isocast-platform-contracts",
+                            ISOCAST_BUILD_HOST=self.host["build"])
+            if p is None:
+                return
+            self.recording = p
+        try:
+            text = p.communicate()[0]
+        finally:
+            with self.lock:
+                if self.recording is p:
+                    self.recording = None
+        if STOPPING.is_set() or self.red:
+            return
         if p.returncode:
             self.trouble.append(f"couldn't copy the binaries to {self.host['quiet']}: {text.strip()[-300:]}")
             return
@@ -473,8 +561,19 @@ class Run:
             threads.append(threading.Thread(target=self.quiet))
         for t in threads:
             t.start()
-        for t in threads:
-            t.join()
+        try:
+            for t in threads:
+                while t.is_alive():
+                    t.join(0.5)
+        finally:
+            if STOPPING.is_set():
+                self.over.set()
+                terminate_running()
+                for t in threads:
+                    t.join(5)
+                terminate_running(kill=True)
+                for t in threads:
+                    t.join(2)
         red = [p for p in self.parts if not p["ok"]]
         for p in red:
             log(f"RED {p['name']}: {p['failure']} (whole output: {self.logs}/{p['role']}.log)")
@@ -510,7 +609,10 @@ def merged_with_main(ref):
     folder = os.path.join(tempfile.mkdtemp(prefix="isocast-gate-"), "wt")
     git("worktree", "add", "--quiet", "--detach", folder, "main")
     try:
-        git("merge", "--quiet", "--no-ff", "-m", f"gate: {ref}", ref, cwd=folder)
+        p = subprocess.run(["git", "merge", "--quiet", "--no-ff", "-m", f"gate: {ref}", ref],
+                           cwd=folder, text=True, capture_output=True)
+        if p.returncode:
+            raise MergeConflict(f"{ref[:12]} conflicts with main: {(p.stderr or p.stdout).strip()[-400:]}")
         yield folder
     finally:
         git("worktree", "remove", "--force", folder, check=False)
@@ -518,18 +620,51 @@ def merged_with_main(ref):
 
 
 def scan(root):
-    """What will be published holds no secret (publish-snapshot.sh's scan)."""
+    """What will be published holds no secret and obeys main's export-ignore."""
     with tempfile.TemporaryDirectory(prefix="isocast-gate-") as d:
         export = os.path.join(d, "tree")
         os.mkdir(export)
         # Not a pipe: tar can stop reading before git writes the last padding, which kills git (exit 141).
         subprocess.run(["git", "archive", "-o", export + ".tar", "HEAD"], cwd=root, check=True)
         subprocess.run(["tar", "-xf", export + ".tar", "-C", export], check=True)
-        p = subprocess.run([os.path.join(root, "scripts/publish-snapshot.sh"), "--scan-only", export],
-                           text=True, capture_output=True)
-        if p.returncode:
-            log("RED scan: " + p.stderr.strip())
-        return p.returncode == 0
+        has_main = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "main^{commit}"],
+                                  cwd=root, capture_output=True).returncode == 0
+        if has_main:
+            # Enforce main's .gitattributes so a candidate cannot drop export-ignore.
+            paths = subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"],
+                                   cwd=root, check=True, capture_output=True).stdout
+            attrs = subprocess.run(["git", "check-attr", "--source=main", "--stdin", "-z", "export-ignore"],
+                                   cwd=root, input=paths, check=True, capture_output=True).stdout.split(b"\0")
+            leaked = []
+            for raw_path, _, value in zip(attrs[0::3], attrs[1::3], attrs[2::3]):
+                if value == b"set":
+                    rel = os.fsdecode(raw_path)
+                    if os.path.lexists(os.path.join(export, rel)):
+                        leaked.append(rel)
+            if leaked:
+                log(f"RED scan: export-ignored by main leaked into snapshot: {', '.join(leaked[:5])}")
+                return False
+        candidate_scanner = os.path.join(root, "scripts/publish-snapshot.sh")
+        scanners = []
+        if has_main:
+            shown = subprocess.run(["git", "show", "main:scripts/publish-snapshot.sh"],
+                                   cwd=root, capture_output=True)
+            if shown.returncode == 0:
+                main_scanner = os.path.join(d, "main-publish-snapshot.sh")
+                with open(main_scanner, "wb") as f:
+                    f.write(shown.stdout)
+                scanners.append(["bash", main_scanner])
+                with open(candidate_scanner, "rb") as f:
+                    if f.read() != shown.stdout:
+                        scanners.append([candidate_scanner])
+        if not scanners:
+            scanners.append([candidate_scanner])
+        for cmd in scanners:
+            p = subprocess.run([*cmd, "--scan-only", export], text=True, capture_output=True)
+            if p.returncode:
+                log("RED scan: " + p.stderr.strip())
+                return False
+        return True
 
 
 def gate(root, only):
@@ -550,15 +685,19 @@ def gate(root, only):
             return GREEN
         log(f"testing tree {tree[:12]}")
         verdict, evidence = Run(root, tree, only).go()
-    if verdict == GREEN and not only:
-        problem = evidence_problem(evidence, tree, wanted)
-        if problem:
-            raise NoVerdict(f"the evidence is no proof: {problem}")
-    if verdict != NO_VERDICT and not only:
-        path = evidence_path(tree)
-        with open(path + ".new", "w") as f:
-            json.dump(evidence, f, indent=2)
-        os.replace(path + ".new", path)
+        if verdict == GREEN and not only:
+            problem = evidence_problem(evidence, tree, wanted)
+            if problem:
+                raise NoVerdict(f"the evidence is no proof: {problem}")
+        if verdict != NO_VERDICT and not only:
+            path = evidence_path(tree)
+            parent = os.path.dirname(path)
+            os.makedirs(parent, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", dir=parent, prefix=os.path.basename(path) + ".",
+                                             suffix=".new", delete=False) as f:
+                tmp_path = f.name
+                json.dump(evidence, f, indent=2)
+            os.replace(tmp_path, path)
     log(f"{ {GREEN: 'GREEN', RED: 'RED', NO_VERDICT: 'no verdict; run it again'}[verdict]}: tree {tree[:12]}, "
         f"{evidence['seconds'] // 60} min {evidence['seconds'] % 60} s")
     return verdict
@@ -592,6 +731,9 @@ def main():
             return gate(REPO, a.only)
         with merged_with_main(git("rev-parse", a.ref)) as root:
             return gate(root, a.only)
+    except MergeConflict as e:
+        log(f"RED: {e}")
+        return RED
     except NoVerdict as e:
         log(str(e))
         return NO_VERDICT
