@@ -426,6 +426,16 @@ impl Daemon {
     /// it, which asks for an administrator password. Blocks until macOS
     /// answers (the app calls it on its own connection).
     pub(super) fn virtual_camera_remove(&self) -> Result<VirtualCameraRemoval, RpcError> {
+        if !crate::callers::is_local_unrestricted() {
+            return Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message: format!(
+                    "virtual_camera_remove: MCP clients, plugins and other computers can't remove \
+                     the virtual camera; run it directly on {}",
+                    crate::callers::machine_name()
+                ),
+            });
+        }
         #[cfg(windows)]
         {
             self.change_windows_camera(ComponentAction::Remove)?;

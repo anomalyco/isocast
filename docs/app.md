@@ -46,16 +46,48 @@ It doesn't open over a sheet, a question or in a projector. In Settings ⌘K
 goes to the search there. What was used lately (8 at most) is
 `recent_actions` in this computer's `isocast-ui.json`, and goes nowhere else.
 
-# The web app (retired)
+## Seeing it
+
+```sh
+scripts/snapshot.sh --snapshot out.png [--size WxH] [--scale N] \
+  [--state PANEL] [--wait-ms MS]
+```
+
+runs `isocast-rune` off screen against a throwaway local engine with
+synthetic sources (`scripts/screenshots/offscreen.toml`), then stops the
+engine and removes the scratch folder. `ISOCAST_BIN` selects the folder
+holding `isocast`, `isocastd` and `isocast-rune` (`target/release` by
+default). `isocast-rune` refuses offscreen runs on the default engine and
+requires an isolated local `ISOCAST_SOCKET`. `--snapshot` requires
+`isocast-rune`'s default `tooling` feature (enabled in dev and
+`cargo build --release` builds; `scripts/release.sh` passes
+`--no-default-features` and omits it).
+
+Don't use `screencapture` to check the real window: it shows a macOS
+privacy prompt on the user's screen.
+
+## Packaging
+
+`scripts/app-dev.sh [--release]` builds `isocast-rune` (the only value
+`ISOCAST_APP_TARGET` accepts) as `Isocast.app` (`dev.isocast.app`,
+executable `isocast-ui`, distinct from the CLI's `isocast` on a
+case-insensitive disk) with `assets/Isocast.icon` compiled by Xcode's
+`actool`, signed with `ISOCAST_SIGN_IDENTITY`, else the first Apple
+Development identity, else ad hoc. `ISOCAST_APP` says where;
+`~/Applications/Isocast.app` by default. The daemon keeps its own signed
+bundle (`scripts/sign-dev.sh`).
+
+# The web app (removed)
 
 Since N.3 (2026-10-13) the app is native: a Slint one first, now
-`crates/isocast-rune`. The rest of this page describes the web app they
-replaced. Its crate stays in the workspace, outside the default build; build it with
-`ISOCAST_APP_TARGET=isocast-app scripts/app-dev.sh`.
+`crates/isocast-rune`. The rest of this page is a historical note on the
+web app they replaced; `crates/isocast-app` has been removed from the
+repository (kept in git history), and its shared `Isocast.icon` and
+`LICENSE-lucide` moved to `assets/`.
 
-`crates/isocast-app` was the desktop app: a native macOS window whose whole
-interface is a web page, a thin client of `isocastd`. It can do nothing
-the CLI and MCP can't: every change goes through the daemon's methods
+The web app was a native macOS window whose whole
+interface was a web page, a thin client of `isocastd`. It could do nothing
+the CLI and MCP couldn't: every change went through the daemon's methods
 (`apply`, `switch_scene`, `preview`, `take`, `start`, `stop`, `frame`…).
 
 ## Shape
@@ -79,10 +111,10 @@ the CLI and MCP can't: every change goes through the daemon's methods
   Collection change with the library, so the interface fills them
   (`ui/ui/library.js`, `menu_items`), and their entries' `menu` events
   carry the entry's `id`.
-- **Files**: `ui/` is built into the binary (`build.rs`) and served at
-  `isocast://app/` by a `WKURLSchemeHandler`, so ES modules load normally.
-  `ISOCAST_UI_DIR=crates/isocast-app/ui` serves it from disk instead:
-  edit, then reload or take a new snapshot, no rebuild.
+- **Files**: `ui/` was built into the binary (`build.rs`) and served at
+  `isocast://app/` by a `WKURLSchemeHandler`, so ES modules loaded normally.
+  Setting `ISOCAST_UI_DIR` to the removed `ui/` directory served it from
+  disk instead, with no rebuild.
 - **Calls**: `window.webkit.messageHandlers.isocast.postMessage(json)`
   with `{"method", "params"}` is relayed to the daemon on a worker thread
   (`isocast-client`, pooled connections) and answered through
@@ -197,32 +229,3 @@ finds everything where they expect it (`ui/ui/app.js`):
   Option-drag to crop (in source pixels, from the engine's source sizes),
   snapping to the canvas and other items (⌘ to place freely; Settings →
   General), arrow keys; Edit → Lock Preview stops moves.
-
-## Seeing it
-
-```sh
-isocast-app --snapshot out.png [--size 1440x900] [--scale 1|2] \
-  [--wait-ms 1500] [--route settings|onboarding|icon] [--eval JS]
-```
-
-renders the interface off screen (a private, throwaway web data store),
-waits for it to say it is ready plus `--wait-ms`, and saves a PNG. `--eval`
-runs a script first; `window.app` has helpers (`app.select(scene, key)`,
-`app.studio()`, `app.scene(id)`, `app.menu(action)` for any menu
-command, `app.dialog(type, props)`, `app.properties(id)`,
-`app.filters(id)`, `app.settings(tab)`, `app.addSource()`,
-`app.edit(patch)`, `app.undo()`, `app.state()`). Synthetic
-`PointerEvent`s drive the canvas and lists. Errors in the page go to the
-app's stderr.
-
-Don't use `screencapture` to check the real window: it shows a macOS
-privacy prompt on the user's screen.
-
-## Packaging
-
-`ISOCAST_APP_TARGET=isocast-app scripts/app-dev.sh` builds the web app as
-`Isocast.app` (`dev.isocast.app`, the binary renamed from `isocast-app`,
-which can't be `Isocast` beside the CLI's `isocast` on a case-insensitive
-disk) with the icon compiled by Xcode's actool, signed with the Apple Development identity (else ad hoc).
-`ISOCAST_APP` says where; `~/Applications/Isocast.app` by default. The
-daemon keeps its own signed bundle (`scripts/sign-dev.sh`).

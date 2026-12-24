@@ -911,7 +911,10 @@ fn handle_tracked(
                 }
             }
             Method::Frame(params) => {
-                matches!(CanvasId::from_target(&params.target), Some((_, false)))
+                matches!(CanvasId::from_target(&params.target), Some((_, false))) || {
+                    let _request_by = callers::enter_request_by(request.by.clone());
+                    !callers::is_local_unrestricted()
+                }
             }
             _ => false,
         });
@@ -931,9 +934,13 @@ fn handle_tracked(
                     Response::err(Some(id), error)
                 } else {
                     let _request_by = callers::enter_request_by(by);
-                    let owner = focused
-                        .get_or_insert_with(|| daemon.focused_connection())
-                        .id;
+                    let owner = if callers::is_mcp() {
+                        0
+                    } else {
+                        focused
+                            .get_or_insert_with(|| daemon.focused_connection())
+                            .id
+                    };
                     match daemon.hotkeys_input(params, owner) {
                         Ok(value) => Response::ok(id, value),
                         Err(error) => Response::err(Some(id), error),
@@ -988,17 +995,24 @@ fn handle_tracked(
             }
             Ok(Request {
                 id,
+                by,
                 method: Method::Frames(params),
                 ..
             }) => {
-                if daemon.shutting_down.load(Ordering::SeqCst) {
+                if let Err(error) = history::check_labels(by.as_deref(), None) {
+                    Response::err(Some(id), error)
+                } else if daemon.shutting_down.load(Ordering::SeqCst) {
                     Response::err(Some(id), shutting_down_error())
                 } else {
+                    let _request_by = callers::enter_request_by(by);
+                    let cover_gen = daemon.cover.gate.times();
                     match daemon.frames(&params) {
                         Ok((reply, feed)) => {
                             audit.value(serde_json::to_value(&reply).unwrap_or_default());
                             drop(line);
-                            return stream_frames(reader, writer, daemon, id, reply, feed);
+                            return stream_frames(
+                                reader, writer, daemon, id, reply, feed, cover_gen,
+                            );
                         }
                         Err(error) => Response::err(Some(id), error),
                     }
@@ -1006,18 +1020,29 @@ fn handle_tracked(
             }
             Ok(Request {
                 id,
+                by,
                 method: Method::SharedFrames(params),
                 ..
             }) => {
-                if daemon.shutting_down.load(Ordering::SeqCst) {
+                if let Err(error) = history::check_labels(by.as_deref(), None) {
+                    Response::err(Some(id), error)
+                } else if daemon.shutting_down.load(Ordering::SeqCst) {
                     Response::err(Some(id), shutting_down_error())
                 } else {
+                    let _request_by = callers::enter_request_by(by);
+                    let cover_gen = daemon.cover.gate.times();
                     match daemon.shared_frames(&params) {
                         Ok((reply, feed, exporter)) => {
                             audit.value(serde_json::to_value(&reply).unwrap_or_default());
                             drop(line);
                             return stream_shared_frames(
-                                reader, writer, daemon, id, reply, feed, exporter,
+                                reader,
+                                writer,
+                                daemon,
+                                id,
+                                reply,
+                                (feed, cover_gen),
+                                exporter,
                             );
                         }
                         Err(error) => Response::err(Some(id), error),
@@ -1028,10 +1053,18 @@ fn handle_tracked(
                 let req_id = request.id;
                 let shutdown = request.method == Method::Shutdown
                     && history::check_labels(request.by.as_deref(), None).is_ok()
-                    && !daemon.emergency.load(Ordering::SeqCst);
+                    && !daemon.emergency.load(Ordering::SeqCst)
+                    && {
+                        let _request_by = callers::enter_request_by(request.by.clone());
+                        callers::is_local_unrestricted()
+                    };
                 let if_idle = request.method == Method::ShutdownIfIdle;
                 let mut response = daemon.call_connected(request, Some(&writer));
-                if shutdown || (if_idle && response.error.is_none()) {
+                let refused = response
+                    .error
+                    .as_ref()
+                    .is_some_and(|err| err.code == RpcError::NOT_PERMITTED);
+                if (shutdown && !refused) || (if_idle && response.error.is_none()) {
                     // Always exit once shutdown starts, even if the client
                     // disconnected during finalization (never strand a
                     // socketless daemon holding the instance lock).
@@ -1156,6 +1189,7 @@ fn stream_frames(
     id: u64,
     reply: FrameStream,
     feed: FrameFeed,
+    cover_gen: u64,
 ) -> std::io::Result<()> {
     writeln!(
         writer,
@@ -1167,10 +1201,14 @@ fn stream_frames(
     // even when no frames come (a still screen).
     // A client that stops reading without leaving is let go.
     writer.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let output = feed
-        .is_program()
-        .then(|| program_writer(daemon, &writer, "a program preview"))
-        .transpose()?;
+    let cover_stop = (!feed.is_program() && !callers::is_local_unrestricted()).then_some(cover_gen);
+    let output = if feed.is_program() {
+        Some(program_writer(daemon, &writer, "a program preview")?)
+    } else if cover_stop.is_some() {
+        Some(program_writer(daemon, &writer, "a preview")?)
+    } else {
+        None
+    };
     let rate = feed.rate();
     let left = Arc::new(AtomicBool::new(false));
     thread::Builder::new()
@@ -1197,7 +1235,20 @@ fn stream_frames(
     let result = loop {
         match feed.records.recv_timeout(Duration::from_millis(250)) {
             Ok((generation, record)) => {
-                if let Some(output) = &output {
+                if let Some(start_gen) = cover_stop {
+                    // Do not call `shown()`: restricted non-program feeds close
+                    // on Cover rather than replacing the picture.
+                    let Some(_write) = output
+                        .as_ref()
+                        .and_then(|output| output.begin(start_gen))
+                        .filter(|_| !daemon.cover.on())
+                    else {
+                        break Ok(());
+                    };
+                    if let Err(err) = write_program(&mut writer, &record) {
+                        break Err(err);
+                    }
+                } else if let Some(output) = &output {
                     if let Some(write) = output.begin(generation) {
                         if let Err(err) = write_program(&mut writer, &record) {
                             break Err(err);
@@ -1218,7 +1269,12 @@ fn stream_frames(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
         }
-        if left.load(Ordering::SeqCst) || daemon.shutting_down.load(Ordering::SeqCst) {
+        if left.load(Ordering::SeqCst)
+            || daemon.shutting_down.load(Ordering::SeqCst)
+            || cover_stop.is_some_and(|start_gen| {
+                daemon.cover.on() || daemon.cover.gate.times() != start_gen
+            })
+        {
             break Ok(());
         }
         // Watching keeps the engine running without stalling frames on `state`.
@@ -1243,7 +1299,7 @@ fn stream_shared_frames(
     daemon: &Daemon,
     id: u64,
     reply: SharedFrameStream,
-    feed: SharedFeed<Surface>,
+    (feed, cover_gen): (SharedFeed<Surface>, u64),
     exporter: &Exporter,
 ) -> std::io::Result<()> {
     writeln!(
@@ -1252,10 +1308,14 @@ fn stream_shared_frames(
         serde_json::to_string(&Response::ok(id, to_json(reply).unwrap_or_default()))?
     )?;
     writer.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let output = feed
-        .program
-        .then(|| program_writer(daemon, &writer, "a program projector"))
-        .transpose()?;
+    let cover_stop = (!feed.program && !callers::is_local_unrestricted()).then_some(cover_gen);
+    let output = if feed.program {
+        Some(program_writer(daemon, &writer, "a program projector")?)
+    } else if cover_stop.is_some() {
+        Some(program_writer(daemon, &writer, "a shared preview")?)
+    } else {
+        None
+    };
     let control = feed.control();
     let left = Arc::new(AtomicBool::new(false));
     thread::Builder::new()
@@ -1315,6 +1375,11 @@ fn stream_shared_frames(
                 if let Some(token) = offered.take() {
                     exporter.withdraw(token);
                 }
+                if cover_stop.is_some_and(|start_gen| {
+                    daemon.cover.on() || daemon.cover.gate.times() != start_gen
+                }) {
+                    break Ok(());
+                }
                 let slots = surfaces.len() as u32;
                 let token = exporter.offer(surfaces);
                 offered = Some(token);
@@ -1343,7 +1408,20 @@ fn stream_shared_frames(
                     layout_generation,
                     zoomed,
                 });
-                if let Some(output) = &output {
+                if let Some(start_gen) = cover_stop {
+                    let Some(_write) = output
+                        .as_ref()
+                        .and_then(|output| output.begin(start_gen))
+                        .filter(|_| !daemon.cover.on())
+                    else {
+                        feed.control().release(generation, slot);
+                        break Ok(());
+                    };
+                    if let Err(err) = send(&mut writer, &event) {
+                        break Err(err);
+                    }
+                    None
+                } else if let Some(output) = &output {
                     if let Some(write) = output.begin(cover) {
                         if let Err(err) = send(&mut writer, &event) {
                             break Err(err);
@@ -1365,12 +1443,29 @@ fn stream_shared_frames(
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
         };
-        if let Some(event) = event
-            && let Err(err) = send(&mut writer, &event)
-        {
-            break Err(err);
+        if let Some(event) = event {
+            let _write = if let Some(start_gen) = cover_stop {
+                let Some(write) = output
+                    .as_ref()
+                    .and_then(|output| output.begin(start_gen))
+                    .filter(|_| !daemon.cover.on())
+                else {
+                    break Ok(());
+                };
+                Some(write)
+            } else {
+                None
+            };
+            if let Err(err) = send(&mut writer, &event) {
+                break Err(err);
+            }
         }
-        if left.load(Ordering::SeqCst) || daemon.shutting_down.load(Ordering::SeqCst) {
+        if left.load(Ordering::SeqCst)
+            || daemon.shutting_down.load(Ordering::SeqCst)
+            || cover_stop.is_some_and(|start_gen| {
+                daemon.cover.on() || daemon.cover.gate.times() != start_gen
+            })
+        {
             break Ok(());
         }
         // Watching keeps the engine running without stalling frames on `state`.
@@ -1629,6 +1724,9 @@ struct Daemon {
     /// Serialize process shutdown with idle engine teardown, including
     /// native workers no longer reachable through `state.engine`.
     shutdown_lock: Mutex<()>,
+    /// Serializes concurrent `shutdown_if_idle` callers so peers do not trip
+    /// each other's `starting.try_write()`. Locked only in `shutdown_if_idle`.
+    idle_shutdown: std::sync::Mutex<()>,
     /// Read-held by every call that starts something (a take, a stream,
     /// the virtual camera); `shutdown_if_idle` write-holds it,
     /// so no start can slip between its idle check and the shutdown.
@@ -1737,7 +1835,10 @@ struct State {
     /// The id the next session gets, and the id of the last that ended.
     next_session: u64,
     ended_session: u64,
-    /// Advances when the first recording or stream of a show starts.
+    /// Recordings that reached `on_start`, for binding waiting cues without
+    /// orphaning them when a start fails (`next_session` stays for IDs).
+    recording_starts: u64,
+    /// Advances when the first recording or stream of a show actually starts.
     output_run: u64,
     /// The live setup; revision 0 until one is applied.
     setup: Option<Setup>,
@@ -1780,6 +1881,24 @@ struct State {
 impl State {
     fn on_air(&self) -> bool {
         self.session.is_some() || self.streaming() || self.streams_starting > 0
+    }
+
+    fn recording_started(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.started)
+    }
+
+    fn note_recording_started(&mut self, id: u64) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.id == id && !s.started)
+        {
+            self.output_run = self.cue_show();
+            self.recording_starts += 1;
+            if let Some(session) = self.session.as_mut() {
+                session.started = true;
+            }
+        }
     }
 
     /// The same demand that prevents idle graph teardown must prevent a GPU
@@ -1986,6 +2105,8 @@ struct Session {
     take: Arc<AtomicU32>,
     /// The project folder it records into, once picked.
     project: Option<projects::ProjectRef>,
+    /// True once `on_start` has fired for this session.
+    started: bool,
 }
 
 /// The live engine, whatever the platform.
@@ -2525,10 +2646,18 @@ impl Daemon {
     /// Agree to shut down only while nothing runs. Leaves `shutting_down`
     /// set on success (the connection then runs `graceful_shutdown`).
     fn shutdown_if_idle(&self) -> Result<(), RpcError> {
+        let _serial = self.idle_shutdown.lock().unwrap_or_else(|e| e.into_inner());
+        let already_shutting_down = || RpcError {
+            code: RpcError::WRONG_STATE,
+            message: "the daemon is already shutting down".into(),
+        };
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(already_shutting_down());
+        }
         let Some(_gate) = self.starting.try_write() else {
             return Err(RpcError {
                 code: RpcError::WRONG_STATE,
-                message: "isocastd keeps running while an output or operation is starting".into(),
+                message: "isocastd keeps running while starting an output or operation".into(),
             });
         };
         if let Some(busy) = self.busy() {
@@ -2540,10 +2669,7 @@ impl Daemon {
         // Still under the output-start write gate. A busy refusal never
         // makes other clients briefly see a shutting-down engine.
         if self.shutting_down.swap(true, Ordering::SeqCst) {
-            return Err(RpcError {
-                code: RpcError::WRONG_STATE,
-                message: "the daemon is already shutting down".into(),
-            });
+            return Err(already_shutting_down());
         }
         Ok(())
     }
@@ -2606,6 +2732,9 @@ impl Daemon {
             return Response::err(Some(id), error);
         }
         let _request_by = callers::enter_request_by(request.by.take());
+        if let Some(error) = callers::person_only_refusal(&request.method) {
+            return Response::err(Some(id), error);
+        }
         // A network caller's paths must be inside the folder roots, and are
         // used in the form checked (decisions 25, 26); local callers pass
         // at once.
@@ -5404,7 +5533,6 @@ impl Daemon {
             });
         }
         self.claim_cue(&state)?;
-        state.output_run = state.cue_show();
         state.next_session += 1;
         let token = callers::session_token(state.next_session);
         let session = Session {
@@ -5418,6 +5546,7 @@ impl Daemon {
             live: Arc::new(Mutex::new(None)),
             take: Arc::new(AtomicU32::new(0)),
             project: None,
+            started: false,
         };
         let id = session.id;
         let stopped_by = session.stopped_by.clone();
@@ -5570,6 +5699,7 @@ impl Daemon {
                     );
                     take.store(1, Ordering::SeqCst);
                     *files.lock() = Some(paths.to_vec());
+                    daemon.state.lock().note_recording_started(id);
                     let _ = started_tx.send(Ok((paths.to_vec(), opened.to_vec())));
                     if project.created
                         && let Some(file) = isocast_protocol::project::read(&project.folder)
@@ -6242,8 +6372,39 @@ impl Daemon {
         Ok(engine)
     }
 
+    fn is_program_target(&self, target: &str) -> bool {
+        match CanvasId::from_target(target) {
+            Some((canvas, false)) if canvas.is_main() => true,
+            // A source may be named `<id>-program` when no extra canvas `<id>`
+            // exists; the engine then falls through to that source's slot.
+            Some((canvas, false)) => self
+                .state
+                .read()
+                .setup
+                .as_ref()
+                .is_some_and(|setup| setup.has_canvas(canvas) && setup.source(target).is_none()),
+            _ => false,
+        }
+    }
+
+    fn covered_frame_error() -> RpcError {
+        RpcError {
+            code: RpcError::NOT_PERMITTED,
+            message: "Cover is on; frames of sources, scenes and preview are refused from MCP \
+                      clients, plugins and other computers while covered (turn Cover off, or \
+                      request a program target)"
+                .into(),
+        }
+    }
+
     /// The live engine's newest frame, as asked.
     fn frame(self: &Arc<Self>, params: FrameParams) -> Result<Frame, RpcError> {
+        let restricted = !callers::is_local_unrestricted();
+        let cover_before = self.cover.gate.times();
+        let is_program = self.is_program_target(&params.target);
+        if restricted && !is_program && self.cover.on() {
+            return Err(Self::covered_frame_error());
+        }
         self.state.lock().wanted_at = Some(std::time::Instant::now());
         let engine = self.ensure_engine()?;
         self.state.lock().wanted_at = Some(std::time::Instant::now());
@@ -6263,6 +6424,12 @@ impl Daemon {
                 code: RpcError::FAILED,
                 message,
             })?;
+        if restricted
+            && (!is_program || !self.is_program_target(&params.target))
+            && (self.cover.on() || self.cover.gate.times() != cover_before)
+        {
+            return Err(Self::covered_frame_error());
+        }
         let Some(frame) = frame else {
             return Err(RpcError {
                 code: RpcError::FAILED,
@@ -6295,6 +6462,11 @@ impl Daemon {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(shutting_down_error());
         }
+        let restricted = !callers::is_local_unrestricted();
+        let cover_before = self.cover.gate.times();
+        if restricted && !self.is_program_target(&params.target) && self.cover.on() {
+            return Err(Self::covered_frame_error());
+        }
         self.state.lock().wanted_at = Some(std::time::Instant::now());
         let engine = self.ensure_engine()?;
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -6313,6 +6485,12 @@ impl Daemon {
                 code: RpcError::FAILED,
                 message,
             })?;
+        if restricted
+            && !feed.is_program()
+            && (self.cover.on() || self.cover.gate.times() != cover_before)
+        {
+            return Err(Self::covered_frame_error());
+        }
         let reply = FrameStream {
             target: params.target.clone(),
             codec: "h264".into(),
@@ -6331,6 +6509,11 @@ impl Daemon {
     ) -> Result<(SharedFrameStream, SharedFeed<Surface>, &'static Exporter), RpcError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(shutting_down_error());
+        }
+        let restricted = !callers::is_local_unrestricted();
+        let cover_before = self.cover.gate.times();
+        if restricted && !self.is_program_target(&params.target) && self.cover.on() {
+            return Err(Self::covered_frame_error());
         }
         let invalid = |message: String| RpcError {
             code: RpcError::INVALID_REQUEST,
@@ -6382,6 +6565,12 @@ impl Daemon {
                 code: RpcError::FAILED,
                 message,
             })?;
+        if restricted
+            && !feed.program
+            && (self.cover.on() || self.cover.gate.times() != cover_before)
+        {
+            return Err(Self::covered_frame_error());
+        }
         let reply = SharedFrameStream {
             target: params.target.clone(),
             transport: isocast_surfaces::TRANSPORT.into(),
@@ -10396,5 +10585,319 @@ encoder = { codec = "hevc", quality = 70 }
             daemon.shared_frames(&sfp).err().unwrap().code,
             RpcError::WRONG_STATE
         );
+    }
+
+    #[test]
+    fn mcp_person_only_and_covered_frame_guards() {
+        use isocast_protocol::caller::Origin;
+        use isocast_protocol::hotkeys::{Binding, InputParams, Phase};
+        use isocast_protocol::plugin::Permissions;
+
+        let daemon = Arc::new(Daemon::default());
+        daemon.set_cover(cover::Ask::On, None);
+
+        let frame_req = |target: &str| FrameParams {
+            target: target.into(),
+            max_width: None,
+            after: None,
+            timeout_ms: Some(10),
+            quality: None,
+            fps: None,
+        };
+        let frames_req = |target: &str| FramesParams {
+            target: target.into(),
+            max_width: None,
+            fps: None,
+            profile: None,
+        };
+        // `slots: Some(0)` fails right after the Cover gate without touching
+        // `Exporter::shared()`.
+        let shared_req = |target: &str| SharedFramesParams {
+            target: target.into(),
+            max_width: None,
+            max_height: None,
+            fps: None,
+            slots: Some(0),
+            filtered: false,
+        };
+        let assert_frames_gated = |who: &str| {
+            for target in ["preview", "scene:live", "test-pattern", "screen-program"] {
+                assert_eq!(
+                    daemon.frame(frame_req(target)).unwrap_err().code,
+                    RpcError::NOT_PERMITTED,
+                    "{who} frame {target}"
+                );
+                assert_eq!(
+                    daemon.frames(&frames_req(target)).err().unwrap().code,
+                    RpcError::NOT_PERMITTED,
+                    "{who} frames {target}"
+                );
+                assert_eq!(
+                    daemon
+                        .shared_frames(&shared_req(target))
+                        .err()
+                        .unwrap()
+                        .code,
+                    RpcError::NOT_PERMITTED,
+                    "{who} shared_frames {target}"
+                );
+            }
+            assert_eq!(
+                daemon.frame(frame_req("program")).unwrap_err().code,
+                RpcError::WRONG_STATE,
+                "{who} frame program"
+            );
+            assert_eq!(
+                daemon.frames(&frames_req("program")).err().unwrap().code,
+                RpcError::WRONG_STATE,
+                "{who} frames program"
+            );
+            assert_eq!(
+                daemon
+                    .shared_frames(&shared_req("program"))
+                    .err()
+                    .unwrap()
+                    .code,
+                RpcError::INVALID_REQUEST,
+                "{who} shared_frames program"
+            );
+        };
+
+        for label in ["mcp", "mcp:test"] {
+            let _mcp = callers::enter_request_by(Some(label.into()));
+            assert_frames_gated(label);
+            assert_eq!(
+                daemon.virtual_camera_remove().unwrap_err().code,
+                RpcError::NOT_PERMITTED,
+                "{label}"
+            );
+            assert_eq!(
+                daemon
+                    .hotkeys_input(
+                        InputParams {
+                            keys: "f13".into(),
+                            phase: Phase::Press,
+                        },
+                        1,
+                    )
+                    .unwrap_err()
+                    .code,
+                RpcError::NOT_PERMITTED,
+                "{label}"
+            );
+            let toggle = Binding {
+                keys: "f13".into(),
+                action: "cover.toggle".into(),
+                args: serde_json::json!({}),
+            };
+            assert_eq!(
+                daemon
+                    .fire_hotkey("press:1", &toggle, Phase::Press, None)
+                    .unwrap_err()
+                    .code,
+                RpcError::NOT_PERMITTED,
+                "{label}"
+            );
+            assert!(daemon.cover.on());
+        }
+        {
+            let scope = Arc::new(plugins::Scope::new(
+                "viewer",
+                &Permissions {
+                    methods: vec!["frame".into(), "frames".into(), "shared_frames".into()],
+                    ..Default::default()
+                },
+            ));
+            let _plugin = PluginCaller::set(&scope);
+            assert_frames_gated("plugin");
+        }
+        let addr: std::net::SocketAddr = "127.0.0.1:4455".parse().unwrap();
+        {
+            let _remote = callers::enter(Caller {
+                origin: Origin::Remote {
+                    client_id: "c".into(),
+                    name: "laptop".into(),
+                    addr,
+                },
+            });
+            assert_frames_gated("remote");
+        }
+        for label in [None, Some("app"), Some("cli")] {
+            let _by = callers::enter_request_by(label.map(str::to_string));
+            assert_eq!(
+                daemon.frame(frame_req("preview")).unwrap_err().code,
+                RpcError::WRONG_STATE,
+                "{label:?}"
+            );
+            assert_eq!(
+                daemon.frames(&frames_req("preview")).err().unwrap().code,
+                RpcError::WRONG_STATE,
+                "{label:?}"
+            );
+            assert_eq!(
+                daemon
+                    .shared_frames(&shared_req("preview"))
+                    .err()
+                    .unwrap()
+                    .code,
+                RpcError::INVALID_REQUEST,
+                "{label:?}"
+            );
+        }
+
+        // Every `PERSON_ONLY` and conditional person-only method is refused
+        // for local MCP callers, while `cover` on and `shutdown_if_idle` stay
+        // allowed and local non-MCP callers stay unrestricted.
+        let person_only = [
+            r#"{"method":"remote_enable"}"#,
+            r#"{"method":"remote_disable"}"#,
+            r#"{"method":"remote_pair_begin"}"#,
+            r#"{"method":"remote_pair_finish"}"#,
+            r#"{"method":"remote_revoke","params":{"client_id":"abc"}}"#,
+            r#"{"method":"websocket_enable"}"#,
+            r#"{"method":"websocket_disable"}"#,
+            r#"{"method":"folder_roots_set","params":{}}"#,
+            r#"{"method":"plugin_add","params":{"path":"/tmp/p"}}"#,
+            r#"{"method":"plugin_remove","params":{"id":"x"}}"#,
+            r#"{"method":"plugin_set_enabled","params":{"id":"x","enabled":true}}"#,
+            r#"{"method":"virtual_camera_install"}"#,
+            r#"{"method":"virtual_camera_remove"}"#,
+            r#"{"method":"hotkeys_input","params":{"keys":"f13","phase":"press"}}"#,
+            r#"{"method":"debug_set","params":{"enabled":true}}"#,
+            r#"{"method":"shutdown"}"#,
+            r#"{"method":"unhide_app","params":{"app":"com.example.secret"}}"#,
+            r#"{"method":"bug_report","params":{"submit":true}}"#,
+            r#"{"method":"cover","params":{"on":false}}"#,
+            r#"{"method":"library_import_obs","params":{"profile":"Default","stream_key":true}}"#,
+            r#"{"method":"speed_test","params":{"allow_live":true}}"#,
+            r#"{"method":"take_export_nle","params":{"format":"otio","take":"/tmp/t.session.json","replace":true}}"#,
+        ];
+        for (i, raw) in person_only.iter().enumerate() {
+            let method: Method = serde_json::from_str(raw).expect(raw);
+            for label in ["mcp", "mcp:test"] {
+                let resp = daemon
+                    .call(Request::new(i as u64 + 1, method.clone()).with_by(Some(label.into())));
+                assert_eq!(
+                    resp.error.as_ref().map(|e| e.code),
+                    Some(RpcError::NOT_PERMITTED),
+                    "{label} {raw}: {resp:?}"
+                );
+            }
+            for label in [None, Some("app"), Some("cli")] {
+                let _by = callers::enter_request_by(label.map(str::to_string));
+                assert!(
+                    callers::person_only_refusal(&method).is_none(),
+                    "{label:?} {raw}"
+                );
+            }
+        }
+        assert!(!daemon.shutting_down.load(Ordering::SeqCst));
+        assert!(daemon.cover.on());
+
+        // `cover` with `on: true` and `shutdown_if_idle` remain permitted for MCP.
+        {
+            let _mcp = callers::enter_request_by(Some("mcp:test".into()));
+            assert!(callers::person_only_refusal(&Method::ShutdownIfIdle).is_none());
+            let cover_on: Method =
+                serde_json::from_str(r#"{"method":"cover","params":{"on":true}}"#).unwrap();
+            assert!(callers::person_only_refusal(&cover_on).is_none());
+            let resp = daemon.call(Request::new(99, cover_on).with_by(Some("mcp:test".into())));
+            assert!(resp.error.is_none(), "{resp:?}");
+        }
+        // Paired remote operator windows keep `cover` off, `hotkeys_input`, and
+        // `unhide_app`, while machine-control methods stay refused.
+        {
+            let _by = callers::enter_request_by(Some("app".into()));
+            let _remote = callers::enter(Caller {
+                origin: Origin::Remote {
+                    client_id: "c".into(),
+                    name: "laptop".into(),
+                    addr,
+                },
+            });
+            for raw in [
+                r#"{"method":"cover","params":{"on":false}}"#,
+                r#"{"method":"hotkeys_input","params":{"keys":"f13","phase":"press"}}"#,
+                r#"{"method":"unhide_app","params":{"app":"com.example.secret"}}"#,
+            ] {
+                let method: Method = serde_json::from_str(raw).unwrap();
+                assert!(callers::person_only_refusal(&method).is_none(), "{raw}");
+            }
+            assert_eq!(
+                callers::person_only_refusal(&Method::Shutdown)
+                    .unwrap()
+                    .code,
+                RpcError::NOT_PERMITTED
+            );
+        }
+        // Extra-canvas program targets count only when the canvas exists and no
+        // source shadows the target id.
+        let mut setup = Setup::quick(&["test-pattern".into()]).unwrap();
+        setup.sources[0].id = "screen-program".into();
+        daemon.state.lock().setup = Some(setup);
+        assert!(daemon.is_program_target("program"));
+        assert!(!daemon.is_program_target("screen-program"));
+        assert!(!daemon.is_program_target("vertical-program"));
+    }
+
+    #[test]
+    fn shutdown_if_idle_serializes_concurrent_callers_without_blocking_starts() {
+        let daemon = Daemon::default();
+        {
+            let _start = daemon.starting.read();
+            let err = daemon.shutdown_if_idle().unwrap_err();
+            assert_eq!(err.code, RpcError::WRONG_STATE);
+            assert_eq!(
+                err.message,
+                "isocastd keeps running while starting an output or operation"
+            );
+        }
+        assert!(!daemon.shutting_down.load(Ordering::SeqCst));
+
+        // Hold `state` inside the scope so the first caller parks in `busy()`
+        // while holding `starting` exclusively, and the other three queue on
+        // `idle_shutdown` instead of tripping `starting.try_write()`.
+        let barrier = std::sync::Barrier::new(5);
+        let (entered_gate, results) = thread::scope(|scope| {
+            let held = daemon.state.lock();
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        daemon.shutdown_if_idle()
+                    })
+                })
+                .collect();
+            barrier.wait();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !daemon.starting.is_locked_exclusive() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let entered = daemon.starting.is_locked_exclusive();
+            thread::sleep(Duration::from_millis(10));
+            drop(held);
+            let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            (entered, results)
+        });
+        assert!(entered_gate, "no caller acquired the starting write gate");
+        let mut ok = 0;
+        let mut already = 0;
+        for result in results {
+            match result {
+                Ok(()) => ok += 1,
+                Err(err) => {
+                    assert_eq!(err.code, RpcError::WRONG_STATE, "{err:?}");
+                    assert_eq!(err.message, "the daemon is already shutting down");
+                    already += 1;
+                }
+            }
+        }
+        assert_eq!((ok, already), (1, 3));
+
+        // Once shutting down, report that even while a start read guard is held.
+        let _start = daemon.starting.read();
+        let err = daemon.shutdown_if_idle().unwrap_err();
+        assert_eq!(err.code, RpcError::WRONG_STATE);
+        assert_eq!(err.message, "the daemon is already shutting down");
     }
 }

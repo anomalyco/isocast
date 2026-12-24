@@ -2257,7 +2257,11 @@ impl<P: Platform> Engine<P> {
                     from = Time::from_nanos(at.as_nanos().saturating_add(1));
                     continue;
                 }
-                let Some(frame) = P::retain_frame(&frame, crate::FrameUse::Auxiliary) else {
+                // Drop the outer Production lease before JPEG encoding;
+                // shadowing alone keeps it alive until the block ends.
+                let retained = P::retain_frame(&frame, crate::FrameUse::Auxiliary);
+                drop(frame);
+                let Some(frame) = retained else {
                     return Ok(None);
                 };
                 let (jpeg, width, height) = platform
@@ -6056,7 +6060,11 @@ fn run_iso<P: Platform>(
             }
             continue;
         }
-        let Some(image) = P::retain_frame(&image, crate::FrameUse::Recording) else {
+        // Drop the outer Production lease right after retaining for recording
+        // so it is not held across `prepare` or `Packet::Skipped` delivery.
+        let retained = P::retain_frame(&image, crate::FrameUse::Recording);
+        drop(image);
+        let Some(image) = retained else {
             // Keep the writer's queue and pending-video drain moving when the
             // recording frame budget is temporarily full, ordered after any
             // earlier GPU conversion on this ISO clock.

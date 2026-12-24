@@ -104,6 +104,62 @@ pub(crate) fn refusal(caller: &Caller, method: &Method) -> Option<RpcError> {
     })
 }
 
+/// Why the current caller may not call a method reserved for a person
+/// (matching `isocast mcp`'s `PERSON_ONLY` policy), as `NOT_PERMITTED`.
+///
+/// Machine-control, credential-import, overwrite, live-test, and
+/// unconditional-shutdown calls require [`is_local_unrestricted`].
+/// `hotkeys_input`, `unhide_app`, and `cover` with `on: false` stay available
+/// to paired remote operator windows (and granted plugins where their own
+/// guards allow), so only MCP callers are refused here.
+pub(crate) fn person_only_refusal(method: &Method) -> Option<RpcError> {
+    let (suffix, mcp_only) = match method {
+        Method::RemoteEnable(_)
+        | Method::RemoteDisable
+        | Method::RemotePairBegin
+        | Method::RemotePairFinish
+        | Method::RemoteRevoke(_)
+        | Method::WebsocketEnable(_)
+        | Method::WebsocketDisable
+        | Method::FolderRootsSet(_)
+        | Method::PluginAdd(_)
+        | Method::PluginRemove(_)
+        | Method::PluginSetEnabled(_)
+        | Method::VirtualCameraInstall
+        | Method::VirtualCameraRemove
+        | Method::DebugSet(_)
+        | Method::Shutdown => ("", false),
+        Method::BugReport(params) if params.submit => (" with submit", false),
+        Method::LibraryImportObs(params) if params.stream_key => (" with stream_key", false),
+        Method::SpeedTest(params) if params.allow_live => (" with allow_live", false),
+        Method::TakeExportNle(params) if params.replace => (" with replace", false),
+        Method::HotkeysInput(_) | Method::UnhideApp(_) => ("", true),
+        Method::Cover(params) if !params.on => (" with on: false", true),
+        _ => return None,
+    };
+    let blocked = if mcp_only {
+        is_mcp()
+    } else {
+        !is_local_unrestricted()
+    };
+    if !blocked {
+        return None;
+    }
+    let who = if mcp_only {
+        "MCP clients"
+    } else {
+        "MCP clients, plugins and other computers"
+    };
+    Some(RpcError {
+        code: RpcError::NOT_PERMITTED,
+        message: format!(
+            "{}{suffix}: {who} can't call this; run it in Isocast or with `isocast` on {}",
+            method.name(),
+            machine_name()
+        ),
+    })
+}
+
 /// `message` (a refusal after keys were cleared) with the keys already
 /// cleared, so nobody is told nothing changed when keys are gone.
 pub(crate) fn with_cleared(message: String, cleared: &[String]) -> String {

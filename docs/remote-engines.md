@@ -16,7 +16,7 @@ Already in place:
 - **`status.daemon`** carries the engine's version and build. Clients
   already fall back when an engine answers `METHOD_NOT_FOUND`.
 - **An encoded preview stream** (`frames`, H.264 per monitor; built for the
-  retired web app) and single JPEG stills (`frame`).
+  now-removed web app) and single JPEG stills (`frame`).
 - **An obs-websocket server** on TCP with a password, so OBS tools can
   already drive an engine over the network.
 

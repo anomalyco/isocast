@@ -786,6 +786,12 @@ impl Daemon {
     }
 
     pub(crate) fn hotkeys_input(&self, params: InputParams, owner: u64) -> Result<Value, RpcError> {
+        if crate::callers::is_mcp()
+            && let Some(error) =
+                crate::callers::person_only_refusal(&Method::HotkeysInput(params.clone()))
+        {
+            return Err(error);
+        }
         let chord = Chord::parse(&params.keys).map_err(|e| invalid(format!("keys: {e}")))?;
         let registered = self.hotkeys.registered.lock();
         let binding = registered
@@ -1033,6 +1039,18 @@ impl Daemon {
                         }),
                     ) {
                         return Err(error);
+                    }
+                    if let Some(error) =
+                        crate::callers::person_only_refusal(&Method::Cover(CoverParams {
+                            on: false,
+                            reason: None,
+                        }))
+                    {
+                        if self.cover.on() || self.cover.status().on {
+                            return Err(error);
+                        }
+                        self.set_cover(crate::cover::Ask::On, None);
+                        return Ok(());
                     }
                     if self.emergency.load(Ordering::SeqCst)
                         || self.shutting_down.load(Ordering::SeqCst)

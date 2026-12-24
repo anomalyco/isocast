@@ -54,6 +54,7 @@ fn no_canvas(setup: &Setup, canvas: CanvasId) -> String {
 /// An empty slot, for canvases whose buffer never ran.
 static NO_SLOT: ReplaySlot = ReplaySlot {
     generation: 0,
+    start_gen: 0,
     stop_gen: 0,
     buffer: None,
     starting: false,
@@ -65,7 +66,11 @@ static NO_SLOT: ReplaySlot = ReplaySlot {
 /// final status).
 #[derive(Default)]
 pub(super) struct ReplaySlot {
+    /// Buffers actually installed, so failed or cancelled starts never orphan
+    /// waiting replay cues.
     generation: u64,
+    /// Identifies the in-flight `replay_start` attempt owning `starting`.
+    start_gen: u64,
     /// Bumped by `replay_stop` / `replay_stop_all` to cancel an in-flight start.
     stop_gen: u64,
     pub(super) buffer: Option<Arc<ReplayBuffer>>,
@@ -129,10 +134,12 @@ impl ReplayOutput {
         self.slot(canvas).active()
     }
 
-    /// A save/stop planned while idle belongs to the next buffer only.
+    /// A save/stop planned while idle (or starting) belongs to the next
+    /// running buffer only.
     pub(super) fn cue_generation(&self, canvas: CanvasId) -> u64 {
         let slot = self.slot(canvas);
-        slot.generation + u64::from(!slot.active())
+        let running = slot.buffer.as_ref().is_some_and(|b| b.is_running());
+        slot.generation + u64::from(!running)
     }
 
     /// How to stop the running buffers, for messages refusing something
@@ -223,7 +230,7 @@ fn canvas_stopped_error(canvas: CanvasId, reason: &str) -> RpcError {
 struct ReplayStartGuard<'a> {
     daemon: &'a Daemon,
     canvas: CanvasId,
-    generation: u64,
+    start_gen: u64,
     active: bool,
 }
 
@@ -232,7 +239,7 @@ impl ReplayStartGuard<'_> {
         if self.active {
             self.active = false;
             if let Some(slot) = state.replay.existing_slot_mut(self.canvas)
-                && slot.generation == self.generation
+                && slot.start_gen == self.start_gen
             {
                 slot.starting = false;
             }
@@ -323,7 +330,7 @@ impl Daemon {
         self: &Arc<Self>,
         canvas: CanvasId,
     ) -> Result<ReplayStatus, RpcError> {
-        let (generation, stop_gen) = {
+        let (start_gen, stop_gen) = {
             let mut state = self.state.lock();
             if self.shutting_down.load(Ordering::SeqCst) {
                 return Err(wrong("the daemon is shutting down"));
@@ -350,17 +357,18 @@ impl Daemon {
             if native().retiring_video() {
                 return Err(wrong("wait for GPU recovery before starting replay"));
             }
+            self.check_cue(&state, false)?;
             // Until the buffer is in the state, this keeps the engine from
             // idling out and a second start out.
             let slot = state.replay.slot_mut(canvas);
-            slot.generation += 1;
+            slot.start_gen += 1;
             slot.starting = true;
-            (slot.generation, slot.stop_gen)
+            (slot.start_gen, slot.stop_gen)
         };
         let mut guard = ReplayStartGuard {
             daemon: self,
             canvas,
-            generation,
+            start_gen,
             active: true,
         };
         let engine = self.ensure_engine();
@@ -441,6 +449,7 @@ impl Daemon {
                 return Err(err);
             }
             let slot = state.replay.slot_mut(canvas);
+            slot.generation += 1;
             let previous = slot.buffer.replace(buffer.clone());
             slot.drops_reported = 0;
             slot.program_misses_reported = 0;
