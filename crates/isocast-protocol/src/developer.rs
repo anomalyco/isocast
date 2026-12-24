@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 /// Hours developer mode stays on unless `auto_off_hours` says otherwise.
 pub const DEFAULT_AUTO_OFF_HOURS: u32 = 24;
 
+/// Largest `auto_off_hours` accepted when changing developer mode (10 years;
+/// 0 keeps it on until turned off).
+pub const MAX_AUTO_OFF_HOURS: u32 = 24 * 365 * 10;
+
 /// The profile's developer mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

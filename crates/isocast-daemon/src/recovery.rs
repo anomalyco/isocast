@@ -39,6 +39,9 @@ impl Daemon {
         if self.emergency.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.engine_ready.notify_all();
+        let why = isocast_diagnostics::redact::Redactor::default().text(&why);
         let daemon = self.clone();
         std::thread::spawn(move || {
             let finished = Arc::new(AtomicBool::new(false));
@@ -63,44 +66,81 @@ impl Daemon {
                 "emergency stop: finalizing recording and stream",
                 serde_json::json!({"reason":why}),
             );
-            let (id, stream, engine) = {
+            let (done, stream, engine) = {
                 let mut state = daemon.state.lock();
-                let id = state.session.as_ref().map(|s| {
+                let done = state.session.as_ref().map(|s| {
                     s.stop.store(true, Ordering::SeqCst);
-                    s.id
+                    s.done.clone()
                 });
-                (id, std::mem::take(&mut state.streams), state.engine.clone())
+                #[cfg(windows)]
+                if let Some(control) = state.control() {
+                    control.shutdown_metadata();
+                    if done.is_some() {
+                        control.wake_recording();
+                    }
+                }
+                (
+                    done,
+                    std::mem::take(&mut state.streams),
+                    state.engine.clone(),
+                )
             };
-            // Stop the streams as well, while their sources still run.
+            let deadline = Instant::now() + Duration::from_secs(9);
+            // Stop the streams concurrently within the same deadline, while
+            // their sources still run, so one stalled stream cannot starve
+            // recording finalization.
+            let (stream_tx, stream_rx) = std::sync::mpsc::channel();
+            let mut stopping_streams = 0usize;
             for (_, output) in stream {
                 if let crate::streams::Output::Running(stream) = output {
-                    let _ = isocast_diagnostics::contain("emergency stream stop", || stream.stop());
+                    let tx = stream_tx.clone();
+                    if std::thread::Builder::new()
+                        .name("emergency stream stop".into())
+                        .spawn(move || {
+                            let _ = isocast_diagnostics::contain("emergency stream stop", || {
+                                stream.stop()
+                            });
+                            let _ = tx.send(());
+                        })
+                        .is_ok()
+                    {
+                        stopping_streams += 1;
+                    }
                 }
             }
-            let deadline = Instant::now() + Duration::from_secs(9);
-            let report = loop {
-                let state = daemon.state.read();
-                if id.is_none_or(|id| state.ended_session >= id) {
-                    break state.last.clone();
+            drop(stream_tx);
+            // Wait only on the active session's own outcome so an idle stop or
+            // a failed session never marks a prior clean `state.last` take.
+            let report = done.and_then(|done| {
+                let (outcome, ended) = &*done;
+                let mut outcome = outcome.lock();
+                while outcome.is_none() {
+                    if ended.wait_until(&mut outcome, deadline).timed_out() {
+                        break;
+                    }
                 }
-                drop(state);
-                if Instant::now() >= deadline {
-                    break None;
+                outcome.clone().and_then(Result::ok)
+            });
+            while stopping_streams > 0 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || stream_rx.recv_timeout(remaining).is_err() {
+                    break;
                 }
-                std::thread::sleep(Duration::from_millis(10));
-            };
+                stopping_streams -= 1;
+            }
             if let Some(report) = &report {
                 isocast_engine::record::mark_interrupted(report, &why);
             }
-            if let Some(engine) = engine {
-                let _ = isocast_diagnostics::contain("emergency engine stop", || engine.stop());
-            }
-            // Persist an explicit emergency reason independent of the log disk.
+            // Persist an explicit emergency reason independent of the log disk,
+            // before engine teardown in case a driver stalls until the watchdog.
             let path = isocast_protocol::api::setup_path().with_extension("emergency.json");
             let safe = isocast_diagnostics::redact::Redactor::default().value(
                 &serde_json::json!({"reason":why,"recording":report,"at":crate::now().as_nanos()}),
             );
-            let _ = std::fs::write(path, safe.to_string());
+            write_emergency_file(&path, &safe.to_string());
+            if let Some(engine) = engine {
+                let _ = isocast_diagnostics::contain("emergency engine stop", || engine.stop());
+            }
             isocast_diagnostics::emit(
                 "error",
                 "recovery",
@@ -183,5 +223,25 @@ impl Daemon {
             .map(|take| take.manifest.clone())
             .collect();
         *self.interrupted.lock() = recovered;
+    }
+}
+
+fn write_emergency_file(path: &std::path::Path, body: &str) {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let partial = path.with_added_extension("partial");
+    let _ = std::fs::remove_file(&partial);
+    if let Ok(mut file) = isocast_diagnostics::private_file(&partial) {
+        let ok = file.write_all(body.as_bytes()).is_ok()
+            && file.flush().is_ok()
+            && file.sync_all().is_ok();
+        drop(file);
+        if ok {
+            let _ = isocast_protocol::fs::replace(&partial, path);
+        } else {
+            let _ = std::fs::remove_file(&partial);
+        }
     }
 }

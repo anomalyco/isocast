@@ -195,8 +195,8 @@ impl Daemon {
         #[cfg(windows)]
         let _component = windows_camera_gate()?;
         // Only a local diagnostic build may exercise the publisher alone.
-        let publisher_probe = cfg!(all(windows, feature = "vcam-diagnostics"))
-            && crate::callers::current().is_local();
+        let publisher_probe =
+            cfg!(all(windows, feature = "vcam-diagnostics")) && crate::callers::is_local_owner();
         if !publisher_probe && let Some(reason) = unavailable() {
             return Err(refused(reason));
         }
@@ -220,7 +220,7 @@ impl Daemon {
         // A network caller only feeds a camera already installed and
         // current: installing or updating the system extension is done on
         // the machine itself (decision 25).
-        if !crate::callers::current().is_local() {
+        if !crate::callers::is_local_owner() {
             return tag(self.start_installed_camera());
         }
         #[cfg(target_os = "macos")]
