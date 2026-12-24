@@ -16,7 +16,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -122,9 +122,18 @@ const AUDIO_SHIM: &str = "if (window === window.top && window.chrome && window.c
      window.webkit.messageHandlers = { isocastAudio: { postMessage: (m) => window.chrome.webview.postMessage(m) } }; \
      window.webkit.messageHandlers.isocastAudio.postMessage('48000:'); }\n";
 
+/// Virtual host mapped to a local browser source's parent folder (or, for
+/// `--own`, a private folder holding only the single entry file). Using
+/// `.localhost` avoids a network DNS lookup (RFC 6761) while keeping an HTTPS
+/// secure context and blocking all `file://` access.
+const LOCAL_HOST: &str = "isocast-file.localhost";
+const SENSITIVE_FOLDERS: [&str; 3] = ["Downloads", "Desktop", "Documents"];
+
 struct Args {
     url: String,
-    allow_file: bool,
+    file_scope: Option<FileScope>,
+    nav_policy: NavPolicy,
+    warning: Option<&'static str>,
     width: u32,
     height: u32,
     fps: u32,
@@ -141,23 +150,6 @@ fn parse_args() -> Result<Args, String> {
         .read_line(&mut first)
         .map_err(|e| format!("reading the page from stdin: {e}"))?;
     let (location, css) = protocol::parse_page_line(&first)?;
-    let (url, allow_file) = match location {
-        protocol::Location::Url(url) => {
-            let is_file = url
-                .split_once(':')
-                .is_some_and(|(s, _)| s.eq_ignore_ascii_case("file"));
-            (url, is_file)
-        }
-        protocol::Location::File(path) => (
-            file_url(Path::new(
-                &String::from_utf8(path).map_err(|_| "the page's path isn't UTF-8")?,
-            )),
-            true,
-        ),
-    };
-    if !allowed_navigation(&url, allow_file) {
-        return Err("unsupported page URL scheme (expected http, https, or file)".into());
-    }
     let mut args = std::env::args().skip(1);
     let (mut width, mut height, mut fps, mut audio, mut own) = (0, 0, 0, false, false);
     while let Some(arg) = args.next() {
@@ -178,9 +170,12 @@ fn parse_args() -> Result<Args, String> {
     if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) || !(1..=240).contains(&fps) {
         return Err(format!("bad size or rate: {width}x{height} at {fps} fps"));
     }
+    let target = resolve_target(&location, own, user_home().as_deref())?;
     Ok(Args {
-        url,
-        allow_file,
+        url: target.url,
+        file_scope: target.file_scope,
+        nav_policy: target.nav_policy,
+        warning: target.warning,
         width,
         height,
         fps,
@@ -295,6 +290,11 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    if let Some(folder) = args.warning {
+        eprintln!(
+            "warning: browser source loads from ~/{folder}; the page can read sibling files there (move the overlay into its own subfolder to isolate it)"
+        );
+    }
     let main_thread = unsafe { GetCurrentThreadId() };
     let out = Out::start(records, move || {
         // isocastd closed stdout: wake the STA loop for clean shutdown, and
@@ -316,50 +316,451 @@ pub fn main() -> i32 {
     }
 }
 
-/// Top-level navigation schemes allowed for a browser source (`about:blank`
-/// is used by `unload`; `file:` is restricted to file sources).
-fn allowed_navigation(uri: &str, allow_file: bool) -> bool {
-    if uri.eq_ignore_ascii_case("about:blank") {
-        return true;
-    }
-    let Some((scheme, _)) = uri.split_once(':') else {
-        return false;
-    };
-    scheme.eq_ignore_ascii_case("http")
-        || scheme.eq_ignore_ascii_case("https")
-        || (allow_file && scheme.eq_ignore_ascii_case("file"))
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileScope {
+    /// Canonical entry file path (kept verbatim so long paths still open).
+    entry: PathBuf,
+    /// Canonical parent folder without `\\?\`, for `SetVirtualHostNameToFolderMapping`.
+    folder: PathBuf,
+    /// Entry file name inside `folder` (and inside the `--own` staging folder).
+    entry_name: String,
+    /// `true` for Isocast's own self-contained pages (`--own`).
+    single_file: bool,
 }
 
-/// `file:///C:/a%20b/page.html` for a local file.
-fn file_url(path: &Path) -> String {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw = path.to_string_lossy();
-    let stripped = match raw.strip_prefix(r"\\?\") {
-        Some(rest) => match rest
-            .strip_prefix(r"UNC\")
-            .or_else(|| rest.strip_prefix(r"unc\"))
-        {
-            Some(unc) => format!(r"\\{unc}"),
-            None => rest.to_string(),
-        },
-        None => raw.into_owned(),
-    };
-    let text = stripped.replace('\\', "/");
-    // A UNC path (//server/share) keeps its host; a drive path gets a slash.
-    let (prefix, rest) = match text.strip_prefix("//") {
-        Some(rest) => ("file://", rest),
-        None => ("file:///", text.as_str()),
-    };
-    let mut url = String::from(prefix);
-    for byte in rest.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => {
-                url.push(byte as char)
-            }
-            _ => url.push_str(&format!("%{byte:02X}")),
+impl FileScope {
+    fn new(
+        path: &Path,
+        single_file: bool,
+        home: Option<&Path>,
+    ) -> Result<(Self, Option<&'static str>), String> {
+        let resolved = std::fs::canonicalize(path)
+            .map_err(|e| format!("browser source file {}: {e}", path.display()))?;
+        let meta = std::fs::metadata(&resolved)
+            .map_err(|e| format!("browser source file {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "browser source file {} is not a regular file",
+                path.display()
+            ));
+        }
+        let warning = if single_file {
+            None
+        } else {
+            check_file_folder(&resolved, home)?
+        };
+        let clean = strip_verbatim_prefix(&resolved);
+        let Some(parent) = clean.parent() else {
+            return Err(format!(
+                "browser source file {} has no parent folder",
+                path.display()
+            ));
+        };
+        let Some(entry_name) = clean.file_name().and_then(|n| n.to_str()) else {
+            return Err(format!(
+                "browser source file {} has no UTF-8 file name",
+                path.display()
+            ));
+        };
+        Ok((
+            Self {
+                entry: resolved,
+                folder: parent.to_path_buf(),
+                entry_name: entry_name.to_string(),
+                single_file,
+            },
+            warning,
+        ))
+    }
+
+    fn nav_policy(&self) -> NavPolicy {
+        if self.single_file {
+            NavPolicy::OwnFile(self.entry_name.clone())
+        } else {
+            NavPolicy::LocalFolder
         }
     }
-    url
+}
+
+/// Navigation schemes allowed for top-level and subframe loads (`about:blank`
+/// is used by `unload`; `file:` is never allowed because local pages are
+/// served through `https://isocast-file.localhost`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NavPolicy {
+    Remote,
+    LocalFolder,
+    OwnFile(String),
+}
+
+impl NavPolicy {
+    fn allows(&self, uri: &str) -> bool {
+        if uri.eq_ignore_ascii_case("about:blank") {
+            return true;
+        }
+        match self {
+            Self::OwnFile(entry_name) => parse_local_entry_segment(uri)
+                .is_some_and(|name| name.to_lowercase() == entry_name.to_lowercase()),
+            Self::Remote => {
+                uri.eq_ignore_ascii_case("about:srcdoc")
+                    || (is_http_url(uri) && !is_local_host_url(uri))
+            }
+            Self::LocalFolder => uri.eq_ignore_ascii_case("about:srcdoc") || is_http_url(uri),
+        }
+    }
+}
+
+struct Target {
+    url: String,
+    file_scope: Option<FileScope>,
+    nav_policy: NavPolicy,
+    warning: Option<&'static str>,
+}
+
+fn resolve_target(
+    location: &protocol::Location,
+    own: bool,
+    home: Option<&Path>,
+) -> Result<Target, String> {
+    let (path, suffix) = match location {
+        protocol::Location::File(raw) => {
+            let text = std::str::from_utf8(raw).map_err(|_| "the page's path isn't UTF-8")?;
+            (PathBuf::from(text), "")
+        }
+        protocol::Location::Url(url) => {
+            let Some((scheme, _)) = url.split_once(':') else {
+                return Err("unsupported page URL scheme (expected http, https, or file)".into());
+            };
+            if scheme.eq_ignore_ascii_case("file") {
+                parse_file_url(url)?
+            } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                if is_local_host_url(url) {
+                    return Err(format!(
+                        "browser source URL may not use reserved host {LOCAL_HOST}"
+                    ));
+                }
+                return Ok(Target {
+                    url: url.clone(),
+                    file_scope: None,
+                    nav_policy: NavPolicy::Remote,
+                    warning: None,
+                });
+            } else {
+                return Err("unsupported page URL scheme (expected http, https, or file)".into());
+            }
+        }
+    };
+    let (scope, warning) = FileScope::new(&path, own, home)?;
+    let url = virtual_host_url(&scope.entry_name, suffix);
+    let nav_policy = scope.nav_policy();
+    Ok(Target {
+        url,
+        file_scope: Some(scope),
+        nav_policy,
+        warning,
+    })
+}
+
+fn user_home() -> Option<PathBuf> {
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(profile));
+    }
+    let mut full = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
+    let path = std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?;
+    full.push(path);
+    Some(PathBuf::from(full))
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return path.to_path_buf();
+    };
+    if let Some(prefix) = rest.get(..4)
+        && prefix.eq_ignore_ascii_case(r"UNC\")
+    {
+        PathBuf::from(format!(r"\\{}", &rest[4..]))
+    } else {
+        PathBuf::from(rest)
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn normalize_windows_key(path: &Path) -> String {
+    let clean = strip_verbatim_prefix(path);
+    let mut text = clean.to_string_lossy().replace('/', "\\");
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
+    }
+    text.to_lowercase()
+}
+
+fn same_windows_path(a: &Path, b: &Path) -> bool {
+    normalize_windows_key(a) == normalize_windows_key(b)
+}
+
+fn is_root_folder(folder: &Path) -> bool {
+    folder.parent().is_none()
+        || !folder
+            .components()
+            .any(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Pure check on an already-resolved parent folder (no filesystem or SMB I/O).
+fn check_resolved_folder(
+    folder: &Path,
+    display_path: &Path,
+    home: Option<&Path>,
+    sensitive_dirs: &[(&'static str, PathBuf)],
+) -> Result<Option<&'static str>, String> {
+    let folder = strip_verbatim_prefix(folder);
+    if is_root_folder(&folder) {
+        return Err(format!(
+            "browser source cannot load {} directly from a drive or share root; put the page in its own folder so sibling files stay unreadable",
+            display_path.display()
+        ));
+    }
+    if let Some(home) = home
+        && same_windows_path(&folder, home)
+    {
+        return Err(format!(
+            "browser source cannot load {} directly from your home folder; put the page in its own folder so sibling files stay unreadable",
+            display_path.display()
+        ));
+    }
+    for (name, dir) in sensitive_dirs {
+        if same_windows_path(&folder, dir) {
+            return Ok(Some(*name));
+        }
+    }
+    Ok(None)
+}
+
+/// Refuse mapping a drive/share root or `%USERPROFILE%`, and flag broad user
+/// folders (`Downloads`, `Desktop`, `Documents`) for a warning without
+/// breaking sibling-asset overlays stored there.
+fn check_file_folder(path: &Path, home: Option<&Path>) -> Result<Option<&'static str>, String> {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = match abs.canonicalize() {
+        Ok(canon) => strip_verbatim_prefix(&canon),
+        Err(_) => normalize_lexical(&strip_verbatim_prefix(&abs)),
+    };
+    let Some(parent) = resolved.parent() else {
+        return Err(format!(
+            "browser source file {} has no parent folder",
+            path.display()
+        ));
+    };
+    let folder = match parent.canonicalize() {
+        Ok(canon) => strip_verbatim_prefix(&canon),
+        Err(_) => parent.to_path_buf(),
+    };
+    let resolved_home = home.map(|h| match h.canonicalize() {
+        Ok(canon) => strip_verbatim_prefix(&canon),
+        Err(_) => {
+            let abs_home = std::path::absolute(h).unwrap_or_else(|_| h.to_path_buf());
+            normalize_lexical(&strip_verbatim_prefix(&abs_home))
+        }
+    });
+    let mut sensitive_dirs = Vec::new();
+    if let Some(home) = &resolved_home {
+        for name in SENSITIVE_FOLDERS {
+            let dir = home.join(name);
+            let dir = dir
+                .canonicalize()
+                .map(|c| strip_verbatim_prefix(&c))
+                .unwrap_or(dir);
+            sensitive_dirs.push((name, dir));
+        }
+    }
+    check_resolved_folder(&folder, path, resolved_home.as_deref(), &sensitive_dirs)
+}
+
+/// Copy only the canonical `--own` entry file into an isolated folder inside
+/// this helper's unique profile directory so `SetVirtualHostNameToFolderMapping`
+/// never exposes sibling files from the entry's original folder.
+fn stage_own_page(entry: &Path, stage_dir: &Path, file_name: &str) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(entry)
+        .map_err(|e| format!("browser source file {}: {e}", entry.display()))?;
+    if !same_windows_path(&canonical, entry) {
+        return Err(format!(
+            "browser source file {} changed target and was refused",
+            entry.display()
+        ));
+    }
+    std::fs::create_dir_all(stage_dir)
+        .map_err(|e| format!("creating isolated page folder {}: {e}", stage_dir.display()))?;
+    let mut src = std::fs::File::open(&canonical)
+        .map_err(|e| format!("opening browser source file {}: {e}", entry.display()))?;
+    let meta = src
+        .metadata()
+        .map_err(|e| format!("inspecting browser source file {}: {e}", entry.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "browser source file {} is not a regular file",
+            entry.display()
+        ));
+    }
+    let dest = stage_dir.join(file_name);
+    let mut dst = std::fs::File::create(&dest)
+        .map_err(|e| format!("staging browser source file {}: {e}", dest.display()))?;
+    std::io::copy(&mut src, &mut dst)
+        .map_err(|e| format!("copying browser source file {}: {e}", entry.display()))?;
+    Ok(())
+}
+
+fn is_http_url(uri: &str) -> bool {
+    uri.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+fn is_local_host_url(uri: &str) -> bool {
+    let (base, _) = split_url_suffix(uri);
+    let Some((_, rest)) = base.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '\\']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case(LOCAL_HOST)
+}
+
+fn split_url_suffix(uri: &str) -> (&str, &str) {
+    match uri.find(['?', '#']) {
+        Some(idx) => uri.split_at(idx),
+        None => (uri, ""),
+    }
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_val(*bytes.get(i + 1)?)?;
+            let lo = hex_val(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+fn encode_path_segment(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn virtual_host_url(entry_name: &str, suffix: &str) -> String {
+    format!(
+        "https://{LOCAL_HOST}/{}{suffix}",
+        encode_path_segment(entry_name.as_bytes())
+    )
+}
+
+fn parse_local_entry_segment(uri: &str) -> Option<String> {
+    let (base, _) = split_url_suffix(uri);
+    let (scheme, rest) = base.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let (host, raw_path) = rest.split_once('/')?;
+    if !host.eq_ignore_ascii_case(LOCAL_HOST) || raw_path.is_empty() || raw_path.contains('/') {
+        return None;
+    }
+    let bytes = percent_decode(raw_path)?;
+    if bytes.iter().any(|&b| matches!(b, b'\0' | b'/' | b'\\')) {
+        return None;
+    }
+    let name = String::from_utf8(bytes).ok()?;
+    if name == "." || name == ".." {
+        return None;
+    }
+    Some(name)
+}
+
+fn parse_file_url(url: &str) -> Result<(PathBuf, &str), String> {
+    let (base, suffix) = split_url_suffix(url);
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return Err("browser source file URL must start with file://".into());
+    };
+    if !scheme.eq_ignore_ascii_case("file") {
+        return Err("browser source file URL must start with file://".into());
+    }
+    let Some(slash) = rest.find('/') else {
+        return Err("browser source file URL has no path".into());
+    };
+    let authority = &rest[..slash];
+    let bytes = percent_decode(&rest[slash..])
+        .ok_or_else(|| "browser source file URL has invalid percent-encoding".to_string())?;
+    if bytes.contains(&0) {
+        return Err("browser source file URL contains a NUL byte".into());
+    }
+    let decoded = String::from_utf8(bytes)
+        .map_err(|_| "browser source file URL path isn't UTF-8".to_string())?;
+    if authority.is_empty() || authority.eq_ignore_ascii_case("localhost") {
+        let body = decoded.strip_prefix('/').unwrap_or(&decoded);
+        let raw = body.as_bytes();
+        let has_drive = raw.len() >= 3
+            && raw[0].is_ascii_alphabetic()
+            && raw[1] == b':'
+            && matches!(raw[2], b'/' | b'\\');
+        if !has_drive {
+            return Err("browser source file URL must include a drive letter".into());
+        }
+        Ok((PathBuf::from(body.replace('/', "\\")), suffix))
+    } else {
+        let valid_host = authority != "."
+            && authority != ".."
+            && authority
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+        if !valid_host {
+            return Err(format!(
+                "browser source file URL host {authority:?} is not supported"
+            ));
+        }
+        let body = decoded.replace('/', "\\");
+        Ok((PathBuf::from(format!(r"\\{authority}{body}")), suffix))
+    }
 }
 
 /// A JavaScript string literal of `text`.
@@ -1067,13 +1468,20 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
     target.SetRoot(&root).map_err(hr("SetRoot"))?;
 
     let profile = user_data_folder()?;
+    let webview_data = if args.file_scope.as_ref().is_some_and(|s| s.single_file) {
+        let dir = profile.0.join("webview");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        dir
+    } else {
+        profile.0.clone()
+    };
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe { options.set_additional_browser_arguments(BROWSER_ARGUMENTS.to_string()) };
     let options: ICoreWebView2EnvironmentOptions = options.into();
     let started = Instant::now();
     let environment = {
         let (send, receive) = mpsc::channel();
-        let folder = HSTRING::from(profile.0.as_os_str());
+        let folder = HSTRING::from(webview_data.as_os_str());
         CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
             Box::new(move |handler| unsafe {
                 CreateCoreWebView2EnvironmentWithOptions(
@@ -1171,6 +1579,35 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
             let _ = settings.SetAreDevToolsEnabled(false);
         }
     }
+    let own_stage = if let Some(scope) = &args.file_scope {
+        let mapped = if scope.single_file {
+            let dir = profile.0.join("own-page");
+            stage_own_page(&scope.entry, &dir, &scope.entry_name)?;
+            dir
+        } else {
+            scope.folder.clone()
+        };
+        let mapped_clean = strip_verbatim_prefix(&mapped);
+        let webview3: ICoreWebView2_3 = webview.cast().map_err(hr(
+            "this WebView2 Runtime is too old for local browser sources (no virtual host mapping)",
+        ))?;
+        let mapped_hstring = HSTRING::from(mapped_clean.as_os_str());
+        // SAFETY: `webview3` is a live WebView2 on this STA thread; `DENY`
+        // blocks all cross-origin access to the mapped folder while allowing
+        // same-origin loads from `https://isocast-file.localhost`.
+        unsafe {
+            webview3
+                .SetVirtualHostNameToFolderMapping(
+                    w!("isocast-file.localhost"),
+                    &mapped_hstring,
+                    COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY,
+                )
+                .map_err(hr("mapping the page's folder"))?;
+        }
+        scope.single_file.then_some(mapped)
+    } else {
+        None
+    };
 
     let state = Rc::new(PageState {
         loading: Cell::new(false),
@@ -1318,7 +1755,7 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
         }
         let starting = state.clone();
         let starting_capture = Rc::downgrade(&capture);
-        let allow_file = args.allow_file;
+        let nav_policy = args.nav_policy.clone();
         webview
             .add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |_, event| {
@@ -1326,12 +1763,15 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                     let mut has_id = false;
                     if let Some(event) = event {
                         let mut uri = PWSTR::null();
-                        if event.Uri(&mut uri).is_ok() {
+                        let allowed = if event.Uri(&mut uri).is_ok() {
                             let uri = CoTaskMemPWSTR::from(uri).to_string();
-                            if !allowed_navigation(&uri, allow_file) {
-                                let _ = event.SetCancel(true);
-                                return Ok(());
-                            }
+                            nav_policy.allows(&uri)
+                        } else {
+                            false
+                        };
+                        if !allowed {
+                            let _ = event.SetCancel(true);
+                            return Ok(());
                         }
                         has_id = event.NavigationId(&mut nav_id).is_ok();
                     }
@@ -1350,6 +1790,27 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                 &mut token,
             )
             .map_err(hr("NavigationStarting"))?;
+        let frame_policy = args.nav_policy.clone();
+        webview
+            .add_FrameNavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, event| {
+                    if let Some(event) = event {
+                        let mut uri = PWSTR::null();
+                        let allowed = if event.Uri(&mut uri).is_ok() {
+                            let uri = CoTaskMemPWSTR::from(uri).to_string();
+                            frame_policy.allows(&uri)
+                        } else {
+                            false
+                        };
+                        if !allowed {
+                            let _ = event.SetCancel(true);
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+            .map_err(hr("FrameNavigationStarting"))?;
         let completed = state.clone();
         webview
             .add_NavigationCompleted(
@@ -1488,9 +1949,16 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
             }
             while let Ok(command) = commands.try_recv() {
                 match command.trim() {
-                    "reload" if loaded => unsafe {
-                        let _ = webview.Reload();
-                    },
+                    "reload" if loaded => {
+                        if let (Some(scope), Some(dir)) = (&args.file_scope, &own_stage)
+                            && let Err(err) = stage_own_page(&scope.entry, dir, &scope.entry_name)
+                        {
+                            eprintln!("warning: {err}");
+                        }
+                        unsafe {
+                            let _ = webview.Reload();
+                        }
+                    }
                     "unload" if loaded => {
                         loaded = false;
                         cleared = false;
@@ -1517,6 +1985,11 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                         pacer.tick = 0;
                         last_sent = now;
                         reported = now;
+                        if let (Some(scope), Some(dir)) = (&args.file_scope, &own_stage)
+                            && let Err(err) = stage_own_page(&scope.entry, dir, &scope.entry_name)
+                        {
+                            eprintln!("warning: {err}");
+                        }
                         unsafe {
                             let _ = controller.SetIsVisible(true);
                             let _ = webview.Navigate(&url);
@@ -1735,34 +2208,209 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_files_become_file_urls() {
+    fn local_file_paths_and_urls_map_to_virtual_host() {
         assert_eq!(
-            file_url(Path::new(r"C:\Users\Alex Smith\page #1.html")),
-            "file:///C:/Users/Alex%20Smith/page%20%231.html"
+            strip_verbatim_prefix(Path::new(r"\\?\C:\a b\page.html")),
+            PathBuf::from(r"C:\a b\page.html")
         );
         assert_eq!(
-            file_url(Path::new(r"\\server\share\a.html")),
-            "file://server/share/a.html"
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\a.html")),
+            PathBuf::from(r"\\server\share\a.html")
         );
         assert_eq!(
-            file_url(Path::new(r"\\?\C:\a b\page.html")),
-            "file:///C:/a%20b/page.html"
+            strip_verbatim_prefix(Path::new(r"\\?\unc\server\share\a.html")),
+            PathBuf::from(r"\\server\share\a.html")
         );
         assert_eq!(
-            file_url(Path::new(r"\\?\UNC\server\share\a.html")),
-            "file://server/share/a.html"
+            strip_verbatim_prefix(Path::new(r"C:\ov\a.html")),
+            PathBuf::from(r"C:\ov\a.html")
         );
+        assert_eq!(
+            virtual_host_url("page #1?.html", "?k=1#top"),
+            "https://isocast-file.localhost/page%20%231%3F.html?k=1#top"
+        );
+        assert_eq!(
+            parse_file_url("file:///C:/Users/Alex%20Smith/ov/page%20%231.html?a=1#b").unwrap(),
+            (
+                PathBuf::from(r"C:\Users\Alex Smith\ov\page #1.html"),
+                "?a=1#b"
+            )
+        );
+        assert_eq!(
+            parse_file_url("file://localhost/C:/ov/a.html").unwrap(),
+            (PathBuf::from(r"C:\ov\a.html"), "")
+        );
+        assert_eq!(
+            parse_file_url("file://server/share/ov/a.html").unwrap(),
+            (PathBuf::from(r"\\server\share\ov\a.html"), "")
+        );
+        for bad in [
+            "file:/C:/ov/a.html",
+            "file://",
+            "file://C:/ov/a.html",
+            "file:///no-drive/a.html",
+            "file://./pipe/foo",
+            "file://?/C:/a.html",
+            "file://%3F/C:/a.html",
+            "file:///C:/ov/a%00.html",
+            "file:///C:/ov/a%2",
+        ] {
+            assert!(parse_file_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn file_folder_refuses_roots_and_home_and_stages_own_page_alone() {
+        let home = Path::new(r"C:\Users\Alex");
+        let sensitive = [
+            ("Downloads", home.join("Downloads")),
+            ("Desktop", home.join("Desktop")),
+            ("Documents", home.join("Documents")),
+        ];
+        // Pure checks avoid slow SMB lookups for synthetic UNC/drive roots.
+        for root in [r"C:\", r"D:\", r"\\?\C:\", r"\", r"\\server\share\"] {
+            assert!(
+                check_resolved_folder(Path::new(root), Path::new("a.html"), Some(home), &sensitive)
+                    .is_err(),
+                "{root}"
+            );
+        }
+        assert!(
+            check_resolved_folder(
+                Path::new(r"c:\users\ALEX\"),
+                Path::new("a.html"),
+                Some(home),
+                &sensitive
+            )
+            .is_err()
+        );
+        for name in ["Downloads", "Desktop", "Documents"] {
+            let lower = home.join(name.to_lowercase());
+            assert_eq!(
+                check_resolved_folder(&lower, Path::new("a.html"), Some(home), &sensitive).unwrap(),
+                Some(name)
+            );
+        }
+        assert_eq!(
+            check_resolved_folder(
+                Path::new(r"\\server\share\ov"),
+                Path::new("a.html"),
+                Some(home),
+                &sensitive
+            )
+            .unwrap(),
+            None
+        );
+        assert!(check_file_folder(Path::new(r"C:\isocast-missing-root.html"), Some(home)).is_err());
+        assert!(
+            check_file_folder(Path::new(r"\\?\C:\sub\..\isocast-missing.html"), Some(home))
+                .is_err()
+        );
+        assert!(
+            check_file_folder(Path::new(r"C:\Users\Alex\sub\..\missing.html"), Some(home)).is_err()
+        );
+        assert_eq!(
+            check_file_folder(Path::new(r"C:\Users\Alex\Downloads\ov\a.html"), Some(home)).unwrap(),
+            None
+        );
+
+        let base =
+            std::env::temp_dir().join(format!("isocast-browser-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let downloads = fake_home.join("Downloads");
+        let overlay = base.join("overlay");
+        let stage = base.join("stage");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(fake_home.join("root.html"), b"home").unwrap();
+        std::fs::write(downloads.join("dl.html"), b"dl").unwrap();
+        let entry = overlay.join("chat #1.html");
+        std::fs::write(&entry, b"<p>v1</p>").unwrap();
+        std::fs::write(overlay.join("sibling.txt"), b"secret").unwrap();
+
+        assert!(FileScope::new(&fake_home.join("root.html"), false, Some(&fake_home)).is_err());
+        assert!(FileScope::new(&overlay, false, Some(&fake_home)).is_err());
+        let (_, dl_warn) =
+            FileScope::new(&downloads.join("dl.html"), false, Some(&fake_home)).unwrap();
+        assert_eq!(dl_warn, Some("Downloads"));
+
+        let target = resolve_target(
+            &protocol::Location::File(entry.to_string_lossy().into_owned().into_bytes()),
+            false,
+            Some(&fake_home),
+        )
+        .unwrap();
+        assert_eq!(
+            target.url,
+            "https://isocast-file.localhost/chat%20%231.html"
+        );
+        assert_eq!(target.nav_policy, NavPolicy::LocalFolder);
+        let scope = target.file_scope.unwrap();
+        assert!(!scope.folder.to_string_lossy().starts_with(r"\\?\"));
+
+        // `OwnPage` stages only its single entry file and refreshes on reload.
+        let (own_scope, own_warn) = FileScope::new(&entry, true, Some(&fake_home)).unwrap();
+        assert_eq!(own_warn, None);
+        stage_own_page(&own_scope.entry, &stage, &own_scope.entry_name).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(stage.join("chat #1.html")).unwrap(),
+            "<p>v1</p>"
+        );
+        assert!(!stage.join("sibling.txt").exists());
+        assert_eq!(std::fs::read_dir(&stage).unwrap().count(), 1);
+        std::fs::write(&entry, b"<p>v2</p>").unwrap();
+        stage_own_page(&own_scope.entry, &stage, &own_scope.entry_name).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(stage.join("chat #1.html")).unwrap(),
+            "<p>v2</p>"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn navigation_schemes_profile_names_and_fatal_hresults() {
-        assert!(allowed_navigation("https://example.test/", false));
-        assert!(allowed_navigation("HTTP://example.test/", false));
-        assert!(allowed_navigation("about:blank", false));
-        assert!(!allowed_navigation("file:///C:/a.html", false));
-        assert!(allowed_navigation("file:///C:/a.html", true));
-        assert!(!allowed_navigation("ms-settings:display", true));
-        assert!(!allowed_navigation("javascript:alert(1)", true));
+        assert!(NavPolicy::Remote.allows("https://example.test/"));
+        assert!(NavPolicy::Remote.allows("HTTP://example.test/"));
+        assert!(NavPolicy::Remote.allows("about:blank"));
+        assert!(NavPolicy::Remote.allows("about:srcdoc"));
+        assert!(!NavPolicy::Remote.allows("file:///C:/a.html"));
+        assert!(!NavPolicy::Remote.allows("https://isocast-file.localhost/a.html"));
+        assert!(!NavPolicy::Remote.allows("https://user@isocast-file.localhost/a.html"));
+
+        assert!(NavPolicy::LocalFolder.allows("https://isocast-file.localhost/a.html"));
+        assert!(NavPolicy::LocalFolder.allows("https://example.test/"));
+        assert!(!NavPolicy::LocalFolder.allows("file:///C:/a.html"));
+        assert!(!NavPolicy::LocalFolder.allows("ms-settings:display"));
+        assert!(!NavPolicy::LocalFolder.allows("javascript:alert(1)"));
+
+        let own = NavPolicy::OwnFile("chat #1.html".into());
+        assert!(own.allows("https://isocast-file.localhost/chat%20%231.html"));
+        assert!(own.allows("HTTPS://ISOCAST-FILE.LOCALHOST/CHAT%20%231.html?v=1#top"));
+        assert!(own.allows("about:blank"));
+        assert!(!own.allows("http://isocast-file.localhost/chat%20%231.html"));
+        assert!(!own.allows("https://isocast-file.localhost/sibling.html"));
+        assert!(!own.allows("https://isocast-file.localhost/sub/chat%20%231.html"));
+        assert!(!own.allows("https://example.test/"));
+        assert!(!own.allows("file:///C:/chat.html"));
+
+        assert!(
+            resolve_target(
+                &protocol::Location::Url("https://isocast-file.localhost/a.html".into()),
+                false,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_target(
+                &protocol::Location::Url("javascript:alert(1)".into()),
+                false,
+                None
+            )
+            .is_err()
+        );
 
         assert_eq!(parse_profile_pid("1234"), Some(1234));
         assert_eq!(parse_profile_pid("1234-00ffAB12"), Some(1234));
