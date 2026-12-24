@@ -1,0 +1,180 @@
+/// Fragment-chain scanner for `isw2` (`free`->`moof` + `icmt` SHA-256 + `!`
+/// seal) and `isoc`/generic fMP4 (`moof` + `mdat` + `!` seal).
+namespace isocast_take_qa
+
+priv fn scan_fragments(
+    fd: std.os.Fd, file_len: u64, start: u64, is_isw2: bool,
+    mut mp: MoovParsed, mut mdats: Vec<MdatSpan>, mut mdat_bytes: u64,
+    mut box_count: u64, mut log: IssueLog,
+) -> (FragmentSummary, Option<BoxHeader>, bool)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let fs = frag_summary_empty()
+    fs.committed_end_offset = start
+    let committed: Vec<FragTrack> = Vec.with_capacity(mp.tracks.len())
+    for _ in 0..mp.tracks.len() { committed.push(frag_track_new()) }
+    let scratch = std.bytes.Bytes.with_capacity(64u64)
+    let w = win_new(file_len, WIN_CAP)
+    let final_moov: Option<BoxHeader> = .None
+    let saw_zero_size = false
+    let pos = start
+    while pos < file_len {
+        if !bump_box(mut box_count, mut log, "fragments") { break }
+        if is_isw2 {
+            // `!` seal MUST precede all size, data, and trailer interpretation.
+            let rem = file_len - pos
+            if rem >= 5u64 {
+                let want = if rem >= 8u64 { 8u64 } else { 5u64 }
+                if !read_exact_into(fd, pos, want, mut scratch)? { break }
+                if scratch.byte(4u64) == ABANDONED_BYTE {
+                    fs.tail_sealed = true; break
+                }
+            }
+            if rem < 8u64 { break }
+            let sz = std.bytes.load_u32_be(scratch.view_of(), 0u64).to_u64()
+            let kind = std.bytes.load_u32_be(scratch.view_of(), 4u64)
+            if sz == 0u64 { saw_zero_size = true; break }
+            if kind == FCC_MOOV && sz >= 8u64 && sz <= rem && sz <= MAX_INDEX_BYTES {
+                let mh = BoxHeader { off: pos, size: sz, hdr_len: 8u64, kind }
+                if moov_has_mvex(mut w, fd, mh)? is .Some(false) {
+                    if pos + sz == file_len {
+                        final_moov = .Some(mh); fs.unpatched_final_moov = true
+                        pos += sz; break
+                    }
+                }
+            }
+            if sz < 8u64 || sz > MAX_INDEX_BYTES || sz > rem { break }
+            let mdat_pos = pos + sz
+            if file_len - mdat_pos < 8u64 { break }
+            if !read_exact_into(fd, mdat_pos, 8u64, mut scratch)? { break }
+            let dsz = std.bytes.load_u32_be(scratch.view_of(), 0u64).to_u64()
+            let dkind = std.bytes.load_u32_be(scratch.view_of(), 4u64)
+            if dsz == 0u64 { saw_zero_size = true; break }
+            if dkind != FCC_MDAT || dsz < 8u64 || sz + dsz > std.i32.MAX.to_u64() { break }
+            if dsz > file_len - mdat_pos { break }
+            let data_start = mdat_pos + 8u64
+            let data_end = mdat_pos + dsz
+            if file_len - data_end < ICMT_LEN { break }
+            fs.moof_count += 1u64
+            let next_seq = (fs.committed_fragments + 1u64).to_u32()
+            if !verify_icmt(fd, pos, sz, data_end, next_seq, mut scratch)? {
+                fs.icmt_invalid += 1u64; break
+            }
+            let stage = committed.clone()
+            let (ok, tc, _) = parse_moof_staged(
+                mut w, fd, pos, 8u64, sz, data_start, data_end, mp,
+                true, next_seq, mut stage, mut box_count,
+            )?
+            if !ok { break }
+            committed = move stage
+            fs.committed_fragments += 1u64
+            fs.icmt_verified += 1u64
+            fs.trun_count += tc
+            if kind != FCC_MOOF { fs.unpublished_fragments += 1u64 }
+            box_count = std.u64.saturating_add(box_count, 2u64) // mdat + icmt
+            if mdats.len() < MAX_MDAT_RANGES {
+                mdats.push(MdatSpan { start: data_start, end: data_end })
+            }
+            mdat_bytes = std.u64.saturating_add(mdat_bytes, dsz - 8u64)
+            pos = data_end + ICMT_LEN
+            fs.committed_end_offset = pos
+        } else {
+            let hdr_res = read_hdr_direct(fd, pos, file_len, true, mut scratch)?
+            let h = match hdr_res {
+                .Ok(v) => v,
+                .Err(.Sealed) => { fs.tail_sealed = true; break },
+                .Err(.ZeroSize) => { saw_zero_size = true; break },
+                .Err(_) => break,
+            }
+            if h.kind == FCC_MOOV && h.size <= MAX_INDEX_BYTES {
+                if moov_has_mvex(mut w, fd, h)? is .Some(false) {
+                    if final_moov.is_none() { final_moov = .Some(h) }
+                    fs.unpatched_final_moov = true
+                    pos = box_end(h); continue
+                }
+                break
+            }
+            if h.kind == FCC_FREE || h.kind == FCC_SKIP || h.kind == FCC_WIDE
+                || h.kind == FCC_MFRA || h.kind == FCC_SIDX || h.kind == FCC_STYP
+                || h.kind == FCC_PRFT
+            {
+                pos = box_end(h); fs.committed_end_offset = pos; continue
+            }
+            if h.kind != FCC_MOOF || h.size > MAX_INDEX_BYTES { break }
+            fs.moof_count += 1u64
+            let mdat_pos = box_end(h)
+            let mh = match read_hdr_direct(fd, mdat_pos, file_len, true, mut scratch)? {
+                .Ok(v) => v,
+                .Err(.Sealed) => { fs.tail_sealed = true; break },
+                .Err(.ZeroSize) => { saw_zero_size = true; break },
+                .Err(_) => break,
+            }
+            if mh.kind != FCC_MDAT { break }
+            let ds = box_body_off(mh); let de = box_end(mh)
+            let stage = committed.clone()
+            let (ok, tc, _) = parse_moof_staged(
+                mut w, fd, h.off, h.hdr_len, h.size, ds, de, mp,
+                false, 0u32, mut stage, mut box_count,
+            )?
+            if !ok { break }
+            committed = move stage
+            fs.committed_fragments += 1u64
+            fs.trun_count += tc
+            box_count = std.u64.saturating_add(box_count, 1u64)
+            if mdats.len() < MAX_MDAT_RANGES {
+                mdats.push(MdatSpan { start: ds, end: de })
+            }
+            mdat_bytes = std.u64.saturating_add(mdat_bytes, box_body_len(mh))
+            pos = de
+            fs.committed_end_offset = pos
+        }
+    }
+    fs.unverified_tail_bytes = if pos < file_len { file_len - pos } else { 0u64 }
+    fs.committed_seconds = apply_frag_stats(mut mp, committed.view_of())
+    (move fs, final_moov, saw_zero_size)
+}
+
+priv fn apply_frag_stats(mut mp: MoovParsed, fts: [FragTrack]) -> f64 {
+    let longest = 0.0
+    for i in 0..mp.tracks.len() {
+        let ft = fts[i]
+        if ft.samples == 0u64 { continue }
+        let ts = mp.tracks[i].timescale
+        let skip = mp.frag_skips[i]
+        let gop = ft.max_gop
+        if ft.keyframes > 0u64 && ft.last_kf_idx <= ft.samples {
+            let tail = ft.samples - ft.last_kf_idx + 1u64
+            if tail > gop { gop = tail }
+        }
+        let s_ticks = std.u64.saturating_sub(ft.first_dts, skip)
+        let e_ticks = std.u64.saturating_sub(ft.last_end, skip)
+        let s_sec = ticks_to_sec(s_ticks, ts)
+        let e_sec = ticks_to_sec(e_ticks, ts)
+        let dur_ticks = std.u64.saturating_sub(ft.last_end, ft.first_dts)
+        mp.tracks[i].sample_count = ft.samples
+        mp.tracks[i].total_sample_bytes = ft.bytes
+        mp.tracks[i].zero_size_samples = ft.zero_sizes
+        mp.tracks[i].bounds_ok = true
+        mp.tracks[i].stts_duration_ticks = dur_ticks
+        mp.tracks[i].stts_min_delta = ft.min_delta
+        mp.tracks[i].stts_max_delta = ft.max_delta
+        mp.tracks[i].stts_nominal_delta = ft.first_delta
+        mp.tracks[i].vfr = ft.samples > 1u64 && ft.min_delta != ft.max_delta
+        if mp.is_video[i] && ts > 0u32 && ft.first_delta > 0u32 {
+            mp.tracks[i].nominal_fps = finite_opt(ts.to_f64() / ft.first_delta.to_f64())
+        }
+        mp.tracks[i].all_sync = !ft.has_nonsync
+        mp.tracks[i].keyframe_count = ft.keyframes
+        mp.tracks[i].first_is_keyframe = ft.first_kf
+        mp.tracks[i].max_gop = gop
+        mp.tracks[i].priming_ticks = skip
+        mp.tracks[i].priming_seconds = ticks_to_sec(skip, ts)
+        mp.tracks[i].media_duration_seconds = ticks_to_sec(dur_ticks, ts)
+        mp.tracks[i].start_seconds = s_sec
+        mp.tracks[i].end_seconds = e_sec
+        mp.tracks[i].duration_seconds = if e_sec >= s_sec { e_sec - s_sec } else { 0.0 }
+        if e_sec > longest { longest = e_sec }
+    }
+    finite_or_zero(longest)
+}

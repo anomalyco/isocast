@@ -1,0 +1,251 @@
+/// Zero-allocation ISOBMFF/QTFF hot parsers: box headers, `mdat` binary search,
+/// `stts` (with 128-bit duration and 16-slot mode tracker), `stss`, `stsz`,
+/// `elst` v0/v1, and RFC 9639 `dfLa` `STREAMINFO`.
+namespace isocast_take_qa
+
+pub const MAX_BOX_DEPTH: u64 = 16u64
+pub const MAX_BOX_COUNT: u64 = 262_144u64
+pub const MAX_TRACKS: u64 = 64u64
+pub const MAX_INDEX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const MAX_STSD_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_FTYP_BYTES: u64 = 4096u64
+pub const MAX_ELST_ENTRIES: u64 = 4096u64
+pub const MAX_MDAT_RANGES: u64 = 65_536u64
+pub const MAX_BRANDS: u64 = 64u64
+pub const PLACEHOLDER_LEN: u64 = 16u64
+pub const ICMT_LEN: u64 = 64u64
+pub const ISFN_LEN: u64 = 28u64
+pub const ABANDONED_BYTE: u8 = 0x21u8 // '!'
+pub const AAC_PRIMING: u64 = 2112u64
+pub const MOVIE_TIMESCALE_DEFAULT: u64 = 48_000u64
+
+@derive(Copy, Eq, Show)
+pub enum BoxErr {
+    TruncatedHeader,
+    ZeroSize,
+    SizeBelowHeader,
+    Overflow,
+    ExceedsParent,
+    Sealed,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BoxHeader {
+    pub off: u64
+    pub size: u64
+    pub hdr_len: u64
+    pub kind: u32
+}
+
+priv fn box_body_off(h: BoxHeader) -> u64 { h.off + h.hdr_len }
+priv fn box_end(h: BoxHeader) -> u64 { h.off + h.size }
+priv fn box_body_len(h: BoxHeader) -> u64 { h.size - h.hdr_len }
+
+priv fn box_err_code(e: BoxErr) -> str {
+    match e {
+        .TruncatedHeader => "truncated_box_header",
+        .ZeroSize => "zero_size_box",
+        .SizeBelowHeader => "invalid_box_size",
+        .Overflow => "box_size_overflow",
+        .ExceedsParent => "truncated_box",
+        .Sealed => "sealed_tail",
+    }
+}
+
+/// Parse one ISOBMFF box header from `raw` (8..=16 bytes starting at `off`),
+/// bounded by `limit`. Strictly rejects `size == 0`, `size < hdr_len`,
+/// `u64`/`i64` overflow, and `off + size > limit` (zero heap allocations).
+pub fn parse_box_header(raw: [u8], off: u64, limit: u64) -> std.Result<BoxHeader, BoxErr> {
+    if off > limit || limit > MAX_FILE_OFFSET { return .Err(.Overflow) }
+    let rem = limit - off
+    if rem < 8u64 || raw.len() < 8u64 { return .Err(.TruncatedHeader) }
+    let sz32 = std.bytes.load_u32_be(raw, 0u64)
+    let kind = std.bytes.load_u32_be(raw, 4u64)
+    if sz32 == 0u32 { return .Err(.ZeroSize) }
+    let hdr_len = 8u64
+    let size = sz32.to_u64()
+    if sz32 == 1u32 {
+        if rem < 16u64 || raw.len() < 16u64 { return .Err(.TruncatedHeader) }
+        hdr_len = 16u64
+        size = std.bytes.load_u64_be(raw, 8u64)
+        if size == 0u64 { return .Err(.ZeroSize) }
+    }
+    if size < hdr_len { return .Err(.SizeBelowHeader) }
+    if size > MAX_FILE_OFFSET || size > MAX_FILE_OFFSET - off { return .Err(.Overflow) }
+    if size > rem { return .Err(.ExceedsParent) }
+    .Ok(BoxHeader { off, size, hdr_len, kind })
+}
+
+@derive(Copy, Eq, Show)
+pub struct MdatSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Return true iff `[off, off + len)` sits completely inside a single sorted,
+/// disjoint `mdat` payload span (zero heap allocations).
+pub fn span_in_mdats(mdats: [MdatSpan], off: u64, len: u64) -> bool {
+    let n = mdats.len()
+    if n == 0u64 { return false }
+    if len > MAX_FILE_OFFSET || off > MAX_FILE_OFFSET - len { return false }
+    let end = off + len
+    if n == 1u64 {
+        let m = mdats[0u64]
+        return off >= m.start && end <= m.end
+    }
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let m = mdats[mid]
+        if off < m.start {
+            hi = mid
+        } else if off >= m.end {
+            lo = mid + 1u64
+        } else {
+            return end <= m.end
+        }
+    }
+    // Zero-length span right at `m.end` is still valid when `off == m.end`.
+    if len == 0u64 && lo > 0u64 && mdats[lo - 1u64].end == off {
+        return true
+    }
+    false
+}
+
+/// Zero-alloc `stts` pass-1 accumulator with 128-bit duration and a 16-slot
+/// frequency table to find the dominant (nominal) frame delta.
+@derive(Eq, Show)
+pub struct SttsAcc {
+    pub runs: u64
+    pub samples: u64
+    pub dur_hi: u64
+    pub dur_lo: u64
+    pub min_delta: u32
+    pub max_delta: u32
+    pub min_nonzero: u32
+    pub zero_delta_samples: u64
+    pub overflow: bool
+    pub hist_deltas: [u32; 16]
+    pub hist_counts: [u64; 16]
+    pub hist_len: u64
+}
+
+pub fn stts_acc_new() -> SttsAcc {
+    SttsAcc {
+        runs: 0u64, samples: 0u64, dur_hi: 0u64, dur_lo: 0u64,
+        min_delta: std.u32.MAX, max_delta: 0u32, min_nonzero: std.u32.MAX,
+        zero_delta_samples: 0u64, overflow: false,
+        hist_deltas: [0u32; 16], hist_counts: [0u64; 16], hist_len: 0u64,
+    }
+}
+
+priv fn stts_hist_add(mut acc: SttsAcc, delta: u32, count: u64) {
+    if delta == 0u32 || count == 0u64 { return }
+    for i in 0..acc.hist_len {
+        if acc.hist_deltas[i] == delta {
+            acc.hist_counts[i] = std.u64.saturating_add(acc.hist_counts[i], count)
+            return
+        }
+    }
+    if acc.hist_len < 16u64 {
+        let idx = acc.hist_len
+        acc.hist_deltas[idx] = delta
+        acc.hist_counts[idx] = count
+        acc.hist_len = idx + 1u64
+        return
+    }
+    // Space-Saving replacement of the smallest bucket.
+    let min_i = 0u64
+    for i in 1u64..16u64 {
+        if acc.hist_counts[i] < acc.hist_counts[min_i] { min_i = i }
+    }
+    if count > acc.hist_counts[min_i] {
+        acc.hist_deltas[min_i] = delta
+        acc.hist_counts[min_i] = count
+    }
+}
+
+/// Feed `entries` 8-byte `(sample_count, sample_delta)` records from `buf`.
+pub fn scan_stts_pass1(mut acc: SttsAcc, buf: [u8], entries: u64) -> bool {
+    if entries > buf.len() / 8u64 { return false }
+    let i = 0u64
+    while i < entries {
+        let p = i * 8u64
+        let cnt = std.bytes.load_u32_be(buf, p).to_u64()
+        let delta = std.bytes.load_u32_be(buf, p + 4u64)
+        acc.runs = std.u64.saturating_add(acc.runs, 1u64)
+        if cnt > 0u64 {
+            if cnt > std.u64.MAX - acc.samples {
+                acc.overflow = true
+                return false
+            }
+            acc.samples += cnt
+            let prod = u128_mul_u64(cnt, delta.to_u64())
+            let cur = U128 { hi: acc.dur_hi, lo: acc.dur_lo }
+            if u128_add_checked(cur, prod) is .Some(sum) {
+                acc.dur_hi = sum.hi
+                acc.dur_lo = sum.lo
+            } else {
+                acc.overflow = true
+                return false
+            }
+            if delta < acc.min_delta { acc.min_delta = delta }
+            if delta > acc.max_delta { acc.max_delta = delta }
+            if delta == 0u32 {
+                acc.zero_delta_samples = std.u64.saturating_add(acc.zero_delta_samples, cnt)
+            } else {
+                if delta < acc.min_nonzero { acc.min_nonzero = delta }
+                stts_hist_add(mut acc, delta, cnt)
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn stts_nominal_delta(acc: SttsAcc) -> u32 {
+    if acc.hist_len == 0u64 { return 0u32 }
+    let best_d = acc.hist_deltas[0u64]
+    let best_c = acc.hist_counts[0u64]
+    for i in 1u64..acc.hist_len {
+        let c = acc.hist_counts[i]
+        let d = acc.hist_deltas[i]
+        if c > best_c || (c == best_c && d < best_d) {
+            best_c = c
+            best_d = d
+        }
+    }
+    best_d
+}
+
+@derive(Copy, Eq, Show)
+pub struct GapAcc {
+    pub gap_events: u64
+    pub dropped_slots: u64
+}
+
+/// Pass 2 over `stts` (only invoked when `min_delta != max_delta`): count
+/// stretched samples (`delta >= 1.5 * nominal`) and inferred dropped slots.
+pub fn scan_stts_gaps(mut g: GapAcc, buf: [u8], entries: u64, nominal: u32) -> bool {
+    if nominal == 0u32 || entries > buf.len() / 8u64 { return false }
+    let nom = nominal.to_u64()
+    let thresh = nom * 3u64
+    let half = nom / 2u64
+    let i = 0u64
+    while i < entries {
+        let p = i * 8u64
+        let cnt = std.bytes.load_u32_be(buf, p).to_u64()
+        let delta = std.bytes.load_u32_be(buf, p + 4u64).to_u64()
+        if cnt > 0u64 && delta * 2u64 >= thresh {
+            let slots = (delta + half) / nom
+            if slots > 1u64 {
+                let lost = std.u64.saturating_mul(cnt, slots - 1u64)
+                g.gap_events = std.u64.saturating_add(g.gap_events, cnt)
+                g.dropped_slots = std.u64.saturating_add(g.dropped_slots, lost)
+            }
+        }
+        i += 1u64
+    }
+    true
+}

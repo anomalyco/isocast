@@ -1,0 +1,203 @@
+/// Streaming `traf` and `trun` validation for `isoc`, `isw2`, and generic fMP4.
+namespace isocast_take_qa
+
+priv fn parse_traf_staged(
+    mut w: FileWin, fd: std.os.Fd, th: BoxHeader, moof_off: u64, moof_end: u64,
+    data_start: u64, data_end: u64, mp: MoovParsed, strict_isw2: bool,
+    expected_off: u64, mut stage: Vec<FragTrack>, mut box_count: u64,
+) -> (bool, u64, u64, u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bad = (false, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let pos = box_body_off(th); let end = box_end(th)
+    let tfhd_sp: Option<Span> = .None
+    let tfdt_sp: Option<Span> = .None
+    let truns: Vec<Span> = []
+    let children = 0u64
+    while pos < end {
+        if box_count >= MAX_BOX_COUNT || children >= 256u64 { return bad }
+        box_count += 1u64; children += 1u64
+        let .Ok(ch) = read_hdr_win(mut w, fd, pos, end, moof_end)? else { return bad }
+        let sp = Span { off: box_body_off(ch), len: box_body_len(ch) }
+        if ch.kind == FCC_TFHD {
+            if tfhd_sp.is_some() { return bad }
+            tfhd_sp = .Some(sp)
+        } else if ch.kind == FCC_TFDT {
+            if tfdt_sp.is_some() { return bad }
+            tfdt_sp = .Some(sp)
+        } else if ch.kind == FCC_TRUN {
+            truns.push(sp)
+        } else if strict_isw2 {
+            return bad
+        }
+        pos = box_end(ch)
+    }
+    if strict_isw2 && (children != 3u64 || truns.len() != 1u64) { return bad }
+    let .Some(hs) = tfhd_sp else { return bad }
+    let .Some(ds) = tfdt_sp else { return bad }
+    if hs.len < 8u64 || !win_ensure(mut w, fd, hs.off, if hs.len < 32u64 { hs.len } else { 32u64 }, moof_end)? {
+        return bad
+    }
+    let hvf = win_u32_be(w, hs.off)
+    let hflags = hvf & 0x00ff_ffffu32
+    let tid = win_u32_be(w, hs.off + 4u64)
+    let .Some(ti) = find_track_idx(mp.tracks.view_of(), tid) else { return bad }
+    if strict_isw2 {
+        if hs.len != 12u64 || hvf != 0x0002_0002u32 || win_u32_be(w, hs.off + 8u64) != 1u32 {
+            return bad
+        }
+    }
+    let at = 8u64
+    let base = moof_off
+    if (hflags & 0x1u32) != 0u32 {
+        if at + 8u64 > hs.len { return bad }
+        base = win_u64_be(w, hs.off + at); at += 8u64
+    }
+    if (hflags & 0x2u32) != 0u32 {
+        if at + 4u64 > hs.len { return bad }
+        at += 4u64
+    }
+    let def_dur = 0u32
+    if (hflags & 0x8u32) != 0u32 {
+        if at + 4u64 > hs.len { return bad }
+        def_dur = win_u32_be(w, hs.off + at); at += 4u64
+    }
+    let def_sz = 0u32
+    if (hflags & 0x10u32) != 0u32 {
+        if at + 4u64 > hs.len { return bad }
+        def_sz = win_u32_be(w, hs.off + at); at += 4u64
+    }
+    let def_fl = 0u32
+    if (hflags & 0x20u32) != 0u32 {
+        if at + 4u64 > hs.len { return bad }
+        def_fl = win_u32_be(w, hs.off + at)
+    }
+    if ds.len < 8u64 || !win_ensure(mut w, fd, ds.off, if ds.len < 12u64 { ds.len } else { 12u64 }, moof_end)? {
+        return bad
+    }
+    let dvf = win_u32_be(w, ds.off)
+    let dver = (dvf >> 24).to_u8()
+    let raw_dts = if dver == 1u8 {
+        if ds.len < 12u64 { return bad }
+        win_u64_be(w, ds.off + 4u64)
+    } else if dver == 0u8 {
+        if strict_isw2 { return bad }
+        win_u32_be(w, ds.off + 4u64).to_u64()
+    } else { return bad }
+    if strict_isw2 && (ds.len != 12u64 || dvf != 0x0100_0000u32) { return bad }
+    let shift = mp.frag_shifts[ti]
+    let dts = if strict_isw2 {
+        if raw_dts < shift { return bad }
+        raw_dts - shift
+    } else {
+        std.u64.saturating_sub(raw_dts, shift)
+    }
+    let is_vid = mp.is_video[ti]
+    let ft = stage[ti].clone()
+    let total_sc = 0u64
+    let run_start = expected_off; let run_end = expected_off; let first_run = true
+    let cur_off = base
+    for ts in truns {
+        let (ok, sc, next_dts, rs, re) = parse_trun_staged(
+            mut w, fd, ts, moof_end, base, cur_off, data_start, data_end,
+            def_dur, def_sz, def_fl, dts, is_vid, strict_isw2, expected_off, mut ft,
+        )?
+        if !ok { return bad }
+        if first_run { run_start = rs; first_run = false }
+        run_end = re; cur_off = re; dts = next_dts
+        total_sc = std.u64.saturating_add(total_sc, sc)
+    }
+    stage[ti] = move ft
+    (true, ti, truns.len(), total_sc, run_start, run_end)
+}
+
+priv fn parse_trun_staged(
+    mut w: FileWin, fd: std.os.Fd, sp: Span, moof_end: u64,
+    base: u64, prev_off: u64, data_start: u64, data_end: u64,
+    def_dur: u32, def_sz: u32, def_fl: u32, start_dts: u64,
+    is_vid: bool, strict_isw2: bool, expected_off: u64, mut ft: FragTrack,
+) -> (bool, u64, u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bad = (false, 0u64, 0u64, 0u64, 0u64)
+    if sp.len < 8u64 || !win_ensure(mut w, fd, sp.off, if sp.len < 16u64 { sp.len } else { 16u64 }, moof_end)? {
+        return bad
+    }
+    let vf = win_u32_be(w, sp.off)
+    if (vf >> 24) > 1u32 { return bad }
+    let fl = vf & 0x00ff_ffffu32
+    if strict_isw2 {
+        let want = if is_vid { 0x701u32 } else { 0x301u32 }
+        if fl != want && fl != (want | 0x800u32) { return bad }
+    }
+    let count = win_u32_be(w, sp.off + 4u64).to_u64()
+    if strict_isw2 && count == 0u64 { return bad }
+    let hdr = 8u64
+    let off = prev_off
+    if (fl & 0x1u32) != 0u32 {
+        if hdr + 4u64 > sp.len { return bad }
+        let rel = sp.off + hdr - w.off
+        let delta = std.bytes.load_i32_be(w.buf.view_of(), rel).to_i64()
+        let .Some(o) = add_signed_u64(base, delta) else { return bad }
+        off = o; hdr += 4u64
+    }
+    let has_first_fl = (fl & 0x4u32) != 0u32
+    let first_fl = 0u32
+    if has_first_fl {
+        if hdr + 4u64 > sp.len { return bad }
+        first_fl = win_u32_be(w, sp.off + hdr); hdr += 4u64
+    }
+    let has_dur = (fl & 0x100u32) != 0u32
+    let has_sz = (fl & 0x200u32) != 0u32
+    let has_fl = (fl & 0x400u32) != 0u32
+    let has_cto = (fl & 0x800u32) != 0u32
+    let stride = (if has_dur { 4u64 } else { 0u64 }) + (if has_sz { 4u64 } else { 0u64 })
+        + (if has_fl { 4u64 } else { 0u64 }) + (if has_cto { 4u64 } else { 0u64 })
+    let run_start = off
+    if strict_isw2 && off != expected_off { return bad }
+    if count == 0u64 { return (true, 0u64, start_dts, run_start, run_start) }
+    if stride == 0u64 {
+        // O(1) path for all-default `trun` (prevents `count = u32::MAX` spin).
+        let .Some(bytes) = mul_u64(count, def_sz.to_u64()) else { return bad }
+        let .Some(rend) = add_off(off, bytes) else { return bad }
+        if off < data_start || rend > data_end { return bad }
+        let .Some(tdur) = mul_u64(count, def_dur.to_u64()) else { return bad }
+        let .Some(end_dts) = add_off(start_dts, tdur) else { return bad }
+        let sync0 = ((if has_first_fl { first_fl } else { def_fl }) & 0x1_0000u32) == 0u32
+        if !frag_track_push(mut ft, start_dts, def_dur, def_sz, sync0) { return bad }
+        if count > 1u64 {
+            let rest = count - 1u64
+            let sync_r = (def_fl & 0x1_0000u32) == 0u32
+            ft.samples = std.u64.saturating_add(ft.samples, rest)
+            ft.bytes = std.u64.saturating_add(ft.bytes, rest * def_sz.to_u64())
+            ft.last_dts = end_dts - def_dur.to_u64(); ft.last_end = end_dts
+            if sync_r { ft.keyframes += rest; ft.last_kf_idx = ft.samples }
+            else { ft.has_nonsync = true }
+        }
+        return (true, count, end_dts, run_start, rend)
+    }
+    if count > (sp.len - hdr) / stride { return bad }
+    if strict_isw2 && hdr + count * stride != sp.len { return bad }
+    let dts = start_dts
+    let tbl = sp.off + hdr
+    let i = 0u64
+    while i < count {
+        let p = tbl + i * stride
+        if !win_ensure(mut w, fd, p, stride, moof_end)? { return bad }
+        let q = p
+        let dur = if has_dur { let v = win_u32_be(w, q); q += 4u64; v } else { def_dur }
+        let sz = if has_sz { let v = win_u32_be(w, q); q += 4u64; v } else { def_sz }
+        let sfl = if has_fl { let v = win_u32_be(w, q); q += 4u64; v } else { def_fl }
+        if has_cto && strict_isw2 && win_u32_be(w, q) != 0u32 { return bad }
+        if i == 0u64 && has_first_fl { sfl = first_fl }
+        if strict_isw2 {
+            if sz == 0u32 || dur == 0u32 { return bad }
+            if ft.has_time && dts <= ft.last_dts { return bad }
+            if is_vid && sfl != 0x0200_0000u32 && sfl != 0x0101_0000u32 { return bad }
+        }
+        let .Some(next_off) = add_off(off, sz.to_u64()) else { return bad }
+        if off < data_start || next_off > data_end { return bad }
+        let sync = if is_vid { (sfl & 0x1_0000u32) == 0u32 } else { true }
+        if !frag_track_push(mut ft, dts, dur, sz, sync) { return bad }
+        off = next_off
+        dts += dur.to_u64()
+        i += 1u64
+    }
+    (true, count, dts, run_start, off)
+}

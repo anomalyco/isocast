@@ -1,0 +1,153 @@
+/// Fast, bounded, non-recursive, XXE-proof XML 1.0 parser (flat arena) for
+/// FCPXML and XMEML. Rejects DTD internal subsets, `<!ENTITY`, `SYSTEM`,
+/// `PUBLIC`, unknown entities, duplicate attributes, NULs, and invalid UTF-8.
+namespace isocast_take_qa
+
+pub const MAX_XML_DEPTH: u64 = 64u64
+pub const MAX_XML_NODES: u64 = 131_072u64
+pub const MAX_XML_ATTRS: u64 = 262_144u64
+pub const MAX_ATTRS_PER_ELEM: u64 = 128u64
+priv const XML_NONE: u64 = std.u64.MAX
+
+priv struct XmlAttr {
+    pub name: str
+    pub value: str
+}
+
+priv struct XmlElem {
+    pub name: str
+    pub attr_start: u64
+    pub attr_count: u64
+    pub first_child: u64
+    pub last_child: u64
+    pub next_sib: u64
+    pub text: str
+}
+
+priv struct XmlDoc {
+    pub elems: Vec<XmlElem>
+    pub attrs: Vec<XmlAttr>
+    pub root: u64
+}
+
+priv fn xml_attr(doc: XmlDoc, ei: u64, want: str) -> Option<str> {
+    let e = doc.elems[ei]
+    let end = e.attr_start + e.attr_count
+    for i in e.attr_start..end {
+        if doc.attrs[i].name == want { return .Some(doc.attrs[i].value.clone()) }
+    }
+    .None
+}
+
+priv fn xml_child(doc: XmlDoc, ei: u64, want: str) -> Option<u64> {
+    let cur = doc.elems[ei].first_child
+    while cur != XML_NONE {
+        if doc.elems[cur].name == want { return .Some(cur) }
+        cur = doc.elems[cur].next_sib
+    }
+    .None
+}
+
+priv fn xml_child_text(doc: XmlDoc, ei: u64, want: str) -> Option<str> {
+    let .Some(ci) = xml_child(doc, ei, want) else { return .None }
+    .Some(doc.elems[ci].text.trim())
+}
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_xml_name_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == ':' || b >= 0x80u8
+}
+
+priv fn is_xml_name_char(b: u8) -> bool {
+    is_xml_name_start(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
+}
+
+priv fn xml_skip_ws(src: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < src.len() && is_xml_ws(src[p]) { p += 1u64 }
+    p
+}
+
+priv fn xml_scan_name(src: [u8], pos: u64) -> u64 {
+    if pos >= src.len() || !is_xml_name_start(src[pos]) { return pos }
+    let p = pos + 1u64
+    while p < src.len() && is_xml_name_char(src[p]) { p += 1u64 }
+    p
+}
+
+priv fn xml_valid_scalar(cp: u32) -> bool {
+    cp == 0x9u32 || cp == 0xAu32 || cp == 0xDu32
+        || (cp >= 0x20u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xE000u32 && cp <= 0xFFFDu32)
+        || (cp >= 0x10000u32 && cp <= 0x10FFFFu32)
+}
+
+priv fn xml_unescape(src: [u8], from: u64, to: u64, in_attr: bool) -> std.Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let b = src[i]
+        if b == 0u8 || (b < 0x20u8 && b != '\t' && b != '\n' && b != '\r') {
+            return .Err("forbidden XML control character at byte $i")
+        }
+        if in_attr && b == '<' {
+            return .Err("'<' is not allowed in XML attribute value at byte $i")
+        }
+        if b == '&' {
+            let semi = std.bytes.find_byte(src, i + 1u64, to, ';')
+            if semi >= to || semi == i + 1u64 || semi - i > 16u64 {
+                return .Err("unterminated or invalid entity reference at byte $i")
+            }
+            let ent = src[i + 1u64..semi]
+            if std.bytes.eq(ent, b"amp") { out.push_byte('&') }
+            else if std.bytes.eq(ent, b"lt") { out.push_byte('<') }
+            else if std.bytes.eq(ent, b"gt") { out.push_byte('>') }
+            else if std.bytes.eq(ent, b"quot") { out.push_byte('"') }
+            else if std.bytes.eq(ent, b"apos") { out.push_byte('\'') }
+            else if ent[0u64] == '#' {
+                let cp = if ent.len() >= 3u64 && ent[1u64] == 'x' {
+                    let s = std.text.from_utf8_slice(ent[2u64..ent.len()]) ?? ""
+                    std.num.parse_u64_radix(s, 16u8) ?? 0xffff_ffffu64
+                } else if ent.len() >= 2u64 {
+                    let s = std.text.from_utf8_slice(ent[1u64..ent.len()]) ?? ""
+                    std.num.parse_u64(s) ?? 0xffff_ffffu64
+                } else { 0xffff_ffffu64 }
+                if cp > 0x10FFFFu64 || !xml_valid_scalar(cp.to_u32()) {
+                    return .Err("invalid numeric character reference at byte $i")
+                }
+                let _ = out.push_scalar(cp.to_u32())
+            } else {
+                return .Err("unknown XML entity reference at byte $i")
+            }
+            i = semi + 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { .Ok(out.to_str()?) } catch { _ => .Err("invalid UTF-8 in XML text") }
+}
+
+priv fn xml_unescape_safe(src: [u8], from: u64, to: u64, in_attr: bool) -> std.Result<str, str> {
+    // Fast path: no '&', '<', or control byte -> direct UTF-8 slice copy.
+    let clean = true
+    let i = from
+    while i < to {
+        let b = src[i]
+        if b == '&' || (in_attr && b == '<') || (b < 0x20u8 && b != '\t' && b != '\n' && b != '\r') {
+            clean = false; break
+        }
+        i += 1u64
+    }
+    if clean {
+        return try {
+            .Ok(std.text.from_utf8_slice(src[from..to])?)
+        } catch {
+            _ => .Err("invalid UTF-8 at byte $from"),
+        }
+    }
+    xml_unescape(src, from, to, in_attr)
+}

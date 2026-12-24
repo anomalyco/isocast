@@ -1,0 +1,165 @@
+/// `isocast-take-qa` CLI entry point.
+///
+/// Strictly read-only, zero-FFI, std-only offline MP4/MOV, take-manifest, and
+/// NLE inspector. Exit codes: 0 ok, 1 check failed, 2 usage or I/O error.
+namespace isocast_take_qa
+
+priv const USAGE: str = "Usage: isocast-take-qa <command> [options] <path>\n\nCommands:\n  inspect <file.mp4|mov>                 Inspect MP4/MOV (seeking, O(1) RAM)\n  check-take <take.session.json|folder>  Validate manifest, media & alignment\n  check-nle <file.fcpxml|xml|otio>       Validate NLE timeline [--take DIR]\n  boxes <file.mp4|mov>                   Print compact box tree [--depth N]\n\nOptions:\n  --json        Print compact JSON to stdout\n  --pretty      Print 2-space indented JSON (implies --json)\n  --strict      Treat warnings and unfinalized files as failures (exit 1)\n  --depth N     Max box-tree depth for `boxes` (0..=16, default: 8)\n  --take DIR    Verify NLE media files inside DIR (for `check-nle`)\n  -h, --help    Show this help\n  -V, --version Show version\n\nExit codes: 0 ok, 1 check failed, 2 usage/IO error\n"
+
+priv struct Args {
+    pub cmd: str
+    pub input: Option<str>
+    pub take_dir: Option<str>
+    pub depth: u64
+    pub has_depth: bool
+    pub json: bool
+    pub pretty: bool
+    pub strict: bool
+    pub help: bool
+    pub version: bool
+}
+
+priv fn parse_args(argv: [str]) -> Args fails { CliError } {
+    let a = Args {
+        cmd: "", input: .None, take_dir: .None, depth: 8u64, has_depth: false,
+        json: false, pretty: false, strict: false, help: false, version: false,
+    }
+    let end_flags = false
+    let i = 0u64
+    while i < argv.len() {
+        let tok = argv[i]
+        if !end_flags && tok == "--" {
+            end_flags = true
+        } else if !end_flags && (tok == "-h" || tok == "--help") {
+            a.help = true; return a
+        } else if !end_flags && (tok == "-V" || tok == "--version") {
+            a.version = true; return a
+        } else if !end_flags && tok == "--json" {
+            a.json = true
+        } else if !end_flags && tok == "--pretty" {
+            a.json = true; a.pretty = true
+        } else if !end_flags && tok == "--strict" {
+            a.strict = true
+        } else if !end_flags && tok == "--depth" {
+            if i + 1u64 >= argv.len() { fail cli_err("--depth", "missing value for --depth") }
+            i += 1u64
+            let raw = argv[i]
+            let v = try { std.num.parse_u64(raw)? } catch {
+                _ => fail cli_err("--depth", "invalid unsigned integer '$raw' (valid: 0..=$MAX_BOX_DEPTH)"),
+            }
+            if v > MAX_BOX_DEPTH {
+                fail cli_err("--depth", "depth $v exceeds max $MAX_BOX_DEPTH (valid: 0..=$MAX_BOX_DEPTH)")
+            }
+            a.depth = v; a.has_depth = true
+        } else if !end_flags && tok == "--take" {
+            if i + 1u64 >= argv.len() { fail cli_err("--take", "missing value for --take") }
+            i += 1u64
+            a.take_dir = .Some(argv[i].clone())
+        } else if !end_flags && tok.starts_with("-") && tok.len() > 1u64 {
+            fail cli_err(tok, "unknown flag '$tok' (valid: --json, --pretty, --strict, --depth, --take, -h, -V)")
+        } else if a.cmd.is_empty() {
+            if tok == "help" && !end_flags { a.help = true; return a }
+            a.cmd = tok.clone()
+        } else if a.input.is_none() {
+            a.input = .Some(tok.clone())
+        } else {
+            fail cli_err("args", "unexpected extra argument '$tok'")
+        }
+        i += 1u64
+    }
+    if a.cmd.is_empty() { a.help = true }
+    a
+}
+
+priv fn emit_text(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(s)?
+}
+
+priv fn emit_json<T: std.Json>(val: T, pretty: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = if pretty { std.json.encode_pretty(val) } else { std.json.encode(val) }
+    s.push("\n")
+    emit_text(s)?
+}
+
+/// Dispatch CLI arguments (testable under `MemFs`, `Stdio.Capture`, `Random.Fixed`).
+pub fn dispatch(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    try {
+        let a = parse_args(argv)?
+        if a.version { emit_text("isocast-take-qa $VERSION\n")?; return 0u8 }
+        if a.help { emit_text(USAGE)?; return 0u8 }
+        if a.cmd != "inspect" && a.cmd != "check-take" && a.cmd != "check-nle" && a.cmd != "boxes" {
+            fail cli_err("command", "unknown command '${a.cmd}' (valid: inspect, check-take, check-nle, boxes)")
+        }
+        if a.has_depth && a.cmd != "boxes" {
+            fail cli_err("--depth", "--depth is only valid with boxes")
+        }
+        if a.take_dir.is_some() && a.cmd != "check-nle" {
+            fail cli_err("--take", "--take is only valid with check-nle")
+        }
+        let .Some(inp) = a.input else {
+            fail cli_err("path", "missing required path for '${a.cmd}'")
+        }
+        if a.cmd == "inspect" {
+            let r = inspect_path(inp, a.strict)?
+            let ok = r.ok
+            if a.json { emit_json(r, a.pretty)? } else { emit_text(fmt_inspect(r))? }
+            return if ok { 0u8 } else { 1u8 }
+        }
+        if a.cmd == "check-take" {
+            let r = check_take_path(inp, a.strict)?
+            let ok = r.ok
+            if a.json { emit_json(r, a.pretty)? } else { emit_text(fmt_take(r))? }
+            return if ok { 0u8 } else { 1u8 }
+        }
+        if a.cmd == "check-nle" {
+            let r = check_nle_path(inp, a.take_dir, a.strict)?
+            let ok = r.ok
+            if a.json { emit_json(r, a.pretty)? } else { emit_text(fmt_nle(r))? }
+            return if ok { 0u8 } else { 1u8 }
+        }
+        let r = boxes_path(inp, a.depth, a.strict)?
+        let ok = r.ok
+        if a.json { emit_json(r, a.pretty)? } else { emit_text(fmt_boxes(r))? }
+        if ok { 0u8 } else { 1u8 }
+    } catch {
+        CliError { field, message } => {
+            std.sys.Stdio.eprintln("error: $field: $message")
+            2u8
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: io: $path: ${kind.message()}")
+            2u8
+        },
+    }
+}
+
+priv fn fast_print(s: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(s)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: stdout: ${kind.message()}")
+            2u8
+        },
+    }
+}
+
+/// Program entry point; fast-paths `--version` and `--help` before FS or RNG.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    match std.sys.Env.arg(0u64) {
+        .None => return fast_print(USAGE),
+        .Some(first) => {
+            if std.sys.Env.arg(1u64).is_none() {
+                if first == "-V" || first == "--version" {
+                    return fast_print("isocast-take-qa $VERSION\n")
+                }
+                if first == "-h" || first == "--help" {
+                    return fast_print(USAGE)
+                }
+            }
+        },
+    }
+    let args = std.os.args()
+    dispatch(args.view_of())
+}

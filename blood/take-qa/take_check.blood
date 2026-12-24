@@ -1,0 +1,243 @@
+/// `check-take`: resolve manifest, validate schema, inspect every referenced
+/// media file (confined to the take folder), and check ISO-vs-program alignment.
+namespace isocast_take_qa
+
+priv struct SourceSpan {
+    pub source: str
+    pub parts: u64
+    pub fps: u32
+    pub ended_early: bool
+    pub ended_sec: f64
+    pub has_inc: bool
+    pub has_vid: bool
+    pub v_start: f64
+    pub v_end: f64
+    pub has_aud: bool
+    pub a_start: f64
+    pub a_end: f64
+}
+
+priv fn resolve_manifest_path(input: str) -> (str, str)
+    needs { std.sys.Fs } fails { CliError, std.sys.IoError }
+{
+    if has_nul(input) { fail cli_err("path", "path contains NUL byte") }
+    let st = std.sys.Fs.stat(input)?
+    if st.kind is .Dir {
+        let entries = std.sys.Fs.list(input)?
+        let found: Vec<str> = []
+        for e in entries {
+            if !e.hidden && (e.kind is .File) && e.name.ends_with(".session.json") {
+                found.push(e.name.clone())
+            }
+        }
+        found.sort()
+        if found.is_empty() {
+            fail cli_err("path", "no .session.json manifest found in folder: $input")
+        }
+        if found.len() > 1u64 {
+            let names = std.text.join(found, ", ")
+            fail cli_err("path", "folder contains ${found.len()} manifests (pass one directly): $names")
+        }
+        let m = std.path.join(input, found[0u64])
+        return (move m, input.clone())
+    }
+    (input.clone(), path_parent_or_dot(input))
+}
+
+priv fn check_take_path(input: str, strict: bool) -> TakeReport
+    needs { std.sys.Fs, std.sys.Random }
+    fails { CliError, std.sys.IoError }
+{
+    let (mpath, folder) = resolve_manifest_path(input)?
+    let raw = read_regular_capped(mpath, MAX_MANIFEST_BYTES, false)?
+    let sip = new_sip_key()?
+    check_take_bytes(raw.view_of(), mpath, folder, strict, sip)
+}
+
+priv fn empty_take_report(mpath: str, folder: str, strict: bool) -> TakeReport {
+    TakeReport {
+        ok: false, strict, manifest: mpath.clone(), folder: folder.clone(),
+        version: 0u64, setup: "", status: "", started_at: "",
+        duration_seconds: .None, measured_duration_seconds: .None,
+        min_committed_seconds: .None, marker_count: 0u64, pause_count: 0u64,
+        incident_count: 0u64, history_limited: false, ended_early_count: 0u64,
+        manifest_error_count: 0u64, manifest_warning_count: 0u64,
+        files: [], alignment: [], error_count: 0u64, warning_count: 0u64, issues: [],
+    }
+}
+
+priv fn finish_take(move rep: TakeReport, move log: IssueLog) -> TakeReport {
+    rep.error_count = log.errors
+    rep.warning_count = log.warnings
+    rep.ok = is_ok(log.errors, log.warnings, rep.strict)
+    rep.issues = move log.items
+    rep
+}
+
+priv fn check_take_bytes(
+    raw: [u8], mpath: str, folder: str, strict: bool, sip: std.crypto.SipKey,
+) -> TakeReport needs { std.sys.Fs } {
+    let rep = empty_take_report(mpath, folder, strict)
+    let log = issues_new()
+    let opts = std.json.ParseOptions { max_depth: MAX_MANIFEST_DEPTH, surrogates: .Reject }
+    let doc = try {
+        std.json.Doc.parse_bytes_with(raw, opts)?
+    } catch {
+        b => {
+            push_err(mut log, "invalid_json", "manifest", b.format_in(raw))
+            return finish_take(move rep, move log)
+        },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        push_err(mut log, "bad_type", "manifest", "manifest root must be a JSON object")
+        return finish_take(move rep, move log)
+    }
+    if check_no_dup_keys(root, sip, 0u64, MAX_MANIFEST_DEPTH) is .Some(msg) {
+        push_err(mut log, "duplicate_json_key", "manifest", msg)
+        return finish_take(move rep, move log)
+    }
+    rep.version = j_req_u64(root, "version", "manifest", mut log)
+    if rep.version != 1u64 {
+        push_err(mut log, "unsupported_version", "manifest.version",
+            "unsupported manifest version ${rep.version} (expected 1)")
+    }
+    rep.setup = j_req_str(root, "setup", "manifest", mut log)
+    rep.status = j_req_str(root, "status", "manifest", mut log)
+    let st_ok = rep.status == "recording" || rep.status == "complete"
+        || rep.status == "failed" || rep.status == "interrupted"
+    if !st_ok && !rep.status.is_empty() {
+        push_err(mut log, "invalid_status", "manifest.status",
+            "invalid status '${rep.status}' (valid: recording, complete, failed, interrupted)")
+    } else if rep.status == "failed" || rep.status == "interrupted" || rep.status == "recording" {
+        push_warn(mut log, "take_not_complete", "manifest.status", "take status is '${rep.status}'")
+    }
+    rep.started_at = j_req_str(root, "started_at", "manifest", mut log)
+    if root.get("host_time_ns") is .Some(ht) {
+        if ht.as_i64().is_none() { push_err(mut log, "bad_type", "manifest.host_time_ns", "expected i64") }
+    } else {
+        push_err(mut log, "missing_field", "manifest.host_time_ns", "missing host_time_ns")
+    }
+    rep.duration_seconds = j_opt_nonneg_f64(root, "duration_seconds", "manifest", mut log)
+    if rep.status == "complete" && rep.duration_seconds.is_none() {
+        push_err(mut log, "missing_duration", "manifest.duration_seconds",
+            "complete manifest must have duration_seconds")
+    }
+    let top_committed = j_opt_nonneg_f64(root, "committed_seconds", "manifest", mut log)
+    let top_recov = j_opt_nonneg_f64(root, "recoverable_seconds", "manifest", mut log)
+    if root.get("errors") is .Some(ea) {
+        if ea.is_array() {
+            rep.manifest_error_count = ea.len()
+            if ea.len() > 0u64 && rep.status == "complete" {
+                push_warn(mut log, "complete_with_errors", "manifest.errors",
+                    "complete manifest lists ${ea.len()} error(s)")
+            }
+        } else { push_err(mut log, "bad_type", "manifest.errors", "expected array") }
+    } else { push_err(mut log, "missing_field", "manifest.errors", "missing errors array") }
+    if root.get("warnings") is .Some(wa) {
+        if wa.is_array() { rep.manifest_warning_count = wa.len() }
+        else if !wa.is_null() { push_err(mut log, "bad_type", "manifest.warnings", "expected array") }
+    }
+    let max_pause_recov = check_markers_and_pauses(root, rep.duration_seconds, mut rep, mut log)
+    if j_opt_str(root, "pointer", "manifest", mut log) is .Some(pp) {
+        if validate_rel_path(pp) is .Some(why) {
+            push_err(mut log, "unsafe_path", "manifest.pointer", "unsafe pointer path '$pp': $why")
+        } else {
+            let opened = try { let (pfd, _, _) = open_confined_ro(folder, pp)?; std.sys.Fs.close_quiet(move pfd); true }
+                catch { CliError { .. } => false, std.sys.IoError { .. } => false }
+            if !opened {
+                push_err(mut log, "missing_pointer", "manifest.pointer", "pointer file missing or unsafe: '$pp'")
+            }
+        }
+    }
+    let rec = if root.get("video_recovery") is .Some(vr) {
+        if vr.is_null() { empty_recovery(sip) } else { parse_video_recovery(vr, sip, mut log) }
+    } else { empty_recovery(sip) }
+    rep.incident_count = rec.incident_count
+    rep.history_limited = rec.history_limited
+    rep.ended_early_count = rec.ended_early_count
+    let promised = max_opt_f64(max_opt_f64(top_committed, top_recov), max_pause_recov)
+    check_take_files(root, folder, sip, rec, promised, move rep, move log)
+}
+
+priv fn empty_recovery(sip: std.crypto.SipKey) -> RecoveryInfo {
+    RecoveryInfo {
+        incident_count: 0u64, history_limited: false, ended_early_count: 0u64,
+        ended_slots: std.SecureMap.with_key<str, u64>(sip),
+        ended_fps: std.SecureMap.with_key<str, u32>(sip),
+        resumed_slots: std.SecureMap.with_key<str, u64>(sip),
+        has_incident: std.SecureMap.with_key<str, u8>(sip),
+        rollovers: [],
+    }
+}
+
+priv fn max_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x > y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn check_markers_and_pauses(
+    root: std.json.DocNode, take_dur: Option<f64>, mut rep: TakeReport, mut log: IssueLog,
+) -> Option<f64> {
+    if root.get("markers") is .Some(ma) {
+        if !ma.is_array() {
+            push_err(mut log, "bad_type", "manifest.markers", "expected array")
+        } else if ma.len() > MAX_MANIFEST_MARKERS {
+            push_err(mut log, "too_many_markers", "manifest.markers", "${ma.len()} exceeds $MAX_MANIFEST_MARKERS")
+        } else {
+            rep.marker_count = ma.len()
+            let prev = -1.0; let it = ma.elems(); let i = 0u64
+            while it.next(ma) is .Some(m) {
+                let f = "manifest.markers[$i]"
+                if !m.is_object() { push_err(mut log, "bad_type", f, "expected object") }
+                else {
+                    let _ = j_req_str(m, "label", f, mut log)
+                    if j_opt_nonneg_f64(m, "time_seconds", f, mut log) is .Some(t) {
+                        if t < prev { push_warn(mut log, "markers_unsorted", f, "marker out of order") }
+                        prev = t
+                        if take_dur is .Some(d) {
+                            if t > d + 0.05 {
+                                push_warn(mut log, "marker_past_end", f,
+                                    "marker at ${fmt_sec(t)}s exceeds duration ${fmt_sec(d)}s")
+                            }
+                        }
+                    } else if m.get("time_seconds").is_none() {
+                        push_err(mut log, "missing_field", "$f.time_seconds", "missing time_seconds")
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    let max_rec: Option<f64> = .None
+    if root.get("pauses") is .Some(pa) {
+        if !pa.is_array() {
+            push_err(mut log, "bad_type", "manifest.pauses", "expected array")
+        } else {
+            rep.pause_count = pa.len()
+            let it = pa.elems(); let i = 0u64
+            while it.next(pa) is .Some(p) {
+                let f = "manifest.pauses[$i]"
+                if !p.is_object() { push_err(mut log, "bad_type", f, "expected object") }
+                else {
+                    let ps = j_opt_nonneg_f64(p, "start_seconds", f, mut log)
+                    let pe = j_opt_nonneg_f64(p, "end_seconds", f, mut log)
+                    let _ = j_opt_nonneg_f64(p, "time_seconds", f, mut log)
+                    if ps is .Some(a) {
+                        if pe is .Some(b) {
+                            if b < a { push_err(mut log, "bad_pause_range", f, "pause end < start") }
+                        }
+                    }
+                    let pr = j_opt_nonneg_f64(p, "recoverable_seconds_at_pause", f, mut log)
+                    max_rec = max_opt_f64(max_rec, pr)
+                }
+                i += 1u64
+            }
+        }
+    }
+    max_rec
+}

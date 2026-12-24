@@ -1,0 +1,252 @@
+/// Inline tests: `@budget(max_heap_allocs: 0)` hot parsers, hostile headers,
+/// `stts`/`stss`/`stsz`/`elst`/`dfLa`, and synthetic MP4 builders.
+namespace isocast_take_qa
+
+@budget(max_heap_allocs: 0)
+priv fn noalloc_box_hdr(raw: [u8], off: u64, limit: u64) -> std.Result<BoxHeader, BoxErr> {
+    parse_box_header(raw, off, limit)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn noalloc_stts(mut acc: SttsAcc, mut g: GapAcc, buf: [u8], n: u64) -> (bool, u32, bool) {
+    let ok1 = scan_stts_pass1(mut acc, buf, n)
+    let nom = stts_nominal_delta(acc)
+    let ok2 = if nom > 0u32 { scan_stts_gaps(mut g, buf, n, nom) } else { true }
+    (ok1, nom, ok2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn noalloc_stsz_stss_elst_mdat(
+    mut sza: StszAcc, sz_buf: [u8], sz_n: u64,
+    mut ssa: StssAcc, ss_buf: [u8], ss_n: u64,
+    mut ela: ElstAcc, el_buf: [u8], el_n: u64,
+    mdats: [MdatSpan], dfla: [u8],
+) -> bool {
+    let s = scan_stsz_chunk(mut sza, sz_buf, sz_n)
+    let o1 = scan_stss_chunk(mut ssa, ss_buf, ss_n, 100u64)
+    stss_finish(mut ssa, 100u64)
+    let o2 = scan_elst_chunk(mut ela, el_buf, el_n, true)
+    let o3 = span_in_mdats(mdats, 4_500_000_000u64, 1024u64)
+    let o4 = parse_dfla(dfla).is_ok()
+    s.is_some() && o1 && o2 && o3 && o4
+}
+
+priv fn tb_box(tag: [u8], body: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(8u64 + body.len())
+    out.push_u32_be((8u64 + body.len()).to_u32())
+    out.push_bytes(tag)
+    out.push_bytes(body)
+    out
+}
+
+priv fn tb_full(tag: [u8], ver: u8, flags: u32, body: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(12u64 + body.len())
+    out.push_u32_be((12u64 + body.len()).to_u32())
+    out.push_bytes(tag)
+    out.push_byte(ver)
+    out.push_u24_be(flags & 0x00ff_ffffu32)
+    out.push_bytes(body)
+    out
+}
+
+priv fn tb_zeros(mut v: Vec<u8>, n: u64) {
+    for _ in 0..n { v.push_byte(0u8) }
+}
+
+priv fn tb_ftyp(maj: [u8], compat: [u8]) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(8u64 + compat.len())
+    b.push_bytes(maj); b.push_u32_be(1u32); b.push_bytes(compat)
+    tb_box(b"ftyp", b.view_of())
+}
+
+priv fn tb_placeholder() -> Vec<u8> {
+    let b = Vec.with_capacity_u8(16u64)
+    b.push_u32_be(16u32); b.push_bytes(b"free"); tb_zeros(mut b, 8u64)
+    b
+}
+
+priv fn tb_mvhd(ts: u32, dur: u32) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(96u64)
+    tb_zeros(mut b, 8u64); b.push_u32_be(ts); b.push_u32_be(dur)
+    b.push_u32_be(0x0001_0000u32); b.push_u16_be(0x0100u16)
+    tb_zeros(mut b, 70u64); b.push_u32_be(3u32)
+    tb_full(b"mvhd", 0u8, 0u32, b.view_of())
+}
+
+priv fn tb_tkhd(id: u32, dur: u32, w: u16, h: u16) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(80u64)
+    tb_zeros(mut b, 8u64); b.push_u32_be(id); b.push_u32_be(0u32); b.push_u32_be(dur)
+    tb_zeros(mut b, 52u64)
+    b.push_u32_be(w.to_u32() << 16); b.push_u32_be(h.to_u32() << 16)
+    tb_full(b"tkhd", 0u8, 0xfu32, b.view_of())
+}
+
+priv fn tb_mdhd(ts: u32, dur: u32) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(20u64)
+    tb_zeros(mut b, 8u64); b.push_u32_be(ts); b.push_u32_be(dur); b.push_u32_be(0x55c4_0000u32)
+    tb_full(b"mdhd", 0u8, 0u32, b.view_of())
+}
+
+priv fn tb_hdlr(kind: [u8]) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(21u64)
+    tb_zeros(mut b, 4u64); b.push_bytes(kind); tb_zeros(mut b, 13u64)
+    tb_full(b"hdlr", 0u8, 0u32, b.view_of())
+}
+
+priv fn tb_vid_entry(fcc: [u8], w: u16, h: u16, cfg_tag: [u8]) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(96u64)
+    tb_zeros(mut b, 6u64); b.push_u16_be(1u16); tb_zeros(mut b, 16u64)
+    b.push_u16_be(w); b.push_u16_be(h); tb_zeros(mut b, 50u64)
+    if cfg_tag.len() == 4u64 {
+        let c = tb_box(cfg_tag, [1u8, 2u8, 3u8, 4u8])
+        b.push_bytes(c.view_of())
+    }
+    tb_box(fcc, b.view_of())
+}
+
+priv fn tb_dfla_payload(sr: u32, ch: u8, bps: u8, total: u64, with_pad: bool) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(50u64)
+    b.push_u32_be(0u32) // ver/flags
+    b.push_byte(if with_pad { 0x00u8 } else { 0x80u8 })
+    b.push_u24_be(34u32)
+    b.push_u16_be(4096u16); b.push_u16_be(4096u16)
+    b.push_u24_be(100u32); b.push_u24_be(500u32)
+    let cm = (ch - 1u8).to_u32() & 7u32
+    let bm = (bps - 1u8).to_u32() & 31u32
+    b.push_byte(((sr >> 12) & 0xffu32).to_u8())
+    b.push_byte(((sr >> 4) & 0xffu32).to_u8())
+    b.push_byte((((sr & 0xfu32) << 4) | (cm << 1) | (bm >> 4)).to_u8())
+    b.push_byte((((bm & 0xfu32) << 4) | ((total >> 32) & 0xfu64).to_u32()).to_u8())
+    b.push_u32_be((total & 0xffff_ffffu64).to_u32())
+    for i in 0u64..16u64 { b.push_byte((i + 1u64).to_u8()) }
+    if with_pad {
+        b.push_byte(0x81u8); b.push_u24_be(4u32); tb_zeros(mut b, 4u64)
+    }
+    b
+}
+
+priv fn tb_simple_mp4(
+    brand: [u8], fcc: [u8], cfg: [u8], w: u16, h: u16,
+    ts: u32, frames: u32, delta: u32, use_co64: bool,
+) -> Vec<u8> {
+    let ftyp = tb_ftyp(b"mp42", brand)
+    let payload_len = frames.to_u64() * 10u64
+    let mdat_off = ftyp.len() + 8u64
+    let mdat_b = Vec.with_capacity_u8(payload_len)
+    tb_zeros(mut mdat_b, payload_len)
+    let mdat = tb_box(b"mdat", mdat_b.view_of())
+    let entry = tb_vid_entry(fcc, w, h, cfg)
+    let stsd_b = Vec.with_capacity_u8(4u64 + entry.len())
+    stsd_b.push_u32_be(1u32); stsd_b.push_bytes(entry.view_of())
+    let stts_b = Vec.with_capacity_u8(12u64)
+    stts_b.push_u32_be(1u32); stts_b.push_u32_be(frames); stts_b.push_u32_be(delta)
+    let stsc_b = Vec.with_capacity_u8(16u64)
+    stsc_b.push_u32_be(1u32); stsc_b.push_u32_be(1u32); stsc_b.push_u32_be(frames); stsc_b.push_u32_be(1u32)
+    let stsz_b = Vec.with_capacity_u8(8u64 + frames.to_u64() * 4u64)
+    stsz_b.push_u32_be(0u32); stsz_b.push_u32_be(frames)
+    for _ in 0..frames { stsz_b.push_u32_be(10u32) }
+    let co = if use_co64 {
+        let cb = Vec.with_capacity_u8(12u64)
+        cb.push_u32_be(1u32); cb.push_u64_be(mdat_off)
+        tb_full(b"co64", 0u8, 0u32, cb.view_of())
+    } else {
+        let cb = Vec.with_capacity_u8(8u64)
+        cb.push_u32_be(1u32); cb.push_u32_be(mdat_off.to_u32())
+        tb_full(b"stco", 0u8, 0u32, cb.view_of())
+    }
+    let stbl_b = Vec.new<u8>()
+    stbl_b.push_bytes(tb_full(b"stsd", 0u8, 0u32, stsd_b.view_of()).view_of())
+    stbl_b.push_bytes(tb_full(b"stts", 0u8, 0u32, stts_b.view_of()).view_of())
+    stbl_b.push_bytes(tb_full(b"stsc", 0u8, 0u32, stsc_b.view_of()).view_of())
+    stbl_b.push_bytes(tb_full(b"stsz", 0u8, 0u32, stsz_b.view_of()).view_of())
+    stbl_b.push_bytes(co.view_of())
+    let minf = tb_box(b"minf", tb_box(b"stbl", stbl_b.view_of()).view_of())
+    let mdia_b = Vec.new<u8>()
+    let dur = frames * delta
+    mdia_b.push_bytes(tb_mdhd(ts, dur).view_of())
+    mdia_b.push_bytes(tb_hdlr(b"vide").view_of())
+    mdia_b.push_bytes(minf.view_of())
+    let trak_b = Vec.new<u8>()
+    trak_b.push_bytes(tb_tkhd(1u32, dur, w, h).view_of())
+    trak_b.push_bytes(tb_box(b"mdia", mdia_b.view_of()).view_of())
+    let moov_b = Vec.new<u8>()
+    moov_b.push_bytes(tb_mvhd(ts, dur).view_of())
+    moov_b.push_bytes(tb_box(b"trak", trak_b.view_of()).view_of())
+    let out = Vec.new<u8>()
+    out.push_bytes(ftyp.view_of()); out.push_bytes(mdat.view_of())
+    out.push_bytes(tb_box(b"moov", moov_b.view_of()).view_of())
+    out
+}
+
+test "hot box-header, stts, stsz, stss, elst, mdat, and dfLa parsers allocate 0 bytes" {
+    let hdr = Vec.with_capacity_u8(16u64)
+    hdr.push_u32_be(1u32); hdr.push_bytes(b"mdat"); hdr.push_u64_be(5_000_000_000u64)
+    let r = noalloc_box_hdr(hdr.view_of(), 32u64, 5_000_000_032u64)
+    assert r is .Ok(h) && h.size == 5_000_000_000u64 && h.hdr_len == 16u64
+
+    let stts = Vec.with_capacity_u8(24u64)
+    stts.push_u32_be(10u32); stts.push_u32_be(1600u32)
+    stts.push_u32_be(1u32); stts.push_u32_be(4800u32) // 2 dropped slots
+    stts.push_u32_be(9u32); stts.push_u32_be(1600u32)
+    let acc = stts_acc_new()
+    let g = GapAcc { gap_events: 0u64, dropped_slots: 0u64 }
+    let (ok1, nom, ok2) = noalloc_stts(mut acc, mut g, stts.view_of(), 3u64)
+    assert ok1 && ok2 && nom == 1600u32 && acc.samples == 20u64 && acc.dur_lo == 35_200u64
+    assert g.gap_events == 1u64 && g.dropped_slots == 2u64
+
+    let sz = Vec.with_capacity_u8(8u64); sz.push_u32_be(100u32); sz.push_u32_be(250u32)
+    let ss = Vec.with_capacity_u8(8u64); ss.push_u32_be(1u32); ss.push_u32_be(61u32)
+    let el = Vec.with_capacity_u8(40u64)
+    el.push_u64_be(2400u64); el.push_u64_be(std.u64.MAX); el.push_u32_be(0x1_0000u32) // -1 empty edit
+    el.push_u64_be(48000u64); el.push_u64_be(2112u64); el.push_u32_be(0x1_0000u32)
+    let mdats: [MdatSpan; 2] = [
+        MdatSpan { start: 100u64, end: 200u64 },
+        MdatSpan { start: 4_000_000_000u64, end: 5_000_000_000u64 },
+    ]
+    let dfla = tb_dfla_payload(48_000u32, 2u8, 24u8, 96_000u64, true)
+    let sza = stsz_acc_new(); let ssa = stss_acc_new(); let ela = elst_acc_new()
+    assert noalloc_stsz_stss_elst_mdat(mut sza, sz.view_of(), 2u64, mut ssa, ss.view_of(), 2u64,
+        mut ela, el.view_of(), 2u64, mdats, dfla.view_of())
+    assert sza.sum == 350u64 && ssa.max_gop == 60u64
+    assert ela.leading_empty_ticks == 2400u64 && ela.priming_ticks == 2112u64 && ela.total_ticks == 50_400u64
+}
+
+test "parse_box_header rejects zero-size, truncated, below-header, and 64-bit overflow" {
+    let z = [0u8, 0u8, 0u8, 0u8, 0x66u8, 0x72u8, 0x65u8, 0x65u8]
+    assert parse_box_header(z, 0u64, 100u64) is .Err(.ZeroSize)
+    let small = [0u8, 0u8, 0u8, 7u8, 0x66u8, 0x72u8, 0x65u8, 0x65u8]
+    assert parse_box_header(small, 0u64, 100u64) is .Err(.SizeBelowHeader)
+    assert parse_box_header(small[0u64..7u64], 0u64, 100u64) is .Err(.TruncatedHeader)
+    let l1 = Vec.with_capacity_u8(16u64)
+    l1.push_u32_be(1u32); l1.push_bytes(b"mdat"); l1.push_u64_be(0u64)
+    assert parse_box_header(l1.view_of(), 0u64, 100u64) is .Err(.ZeroSize)
+    assert parse_box_header(l1.view_of()[0u64..12u64], 0u64, 100u64) is .Err(.TruncatedHeader)
+    let l2 = Vec.with_capacity_u8(16u64)
+    l2.push_u32_be(1u32); l2.push_bytes(b"mdat"); l2.push_u64_be(15u64)
+    assert parse_box_header(l2.view_of(), 0u64, 100u64) is .Err(.SizeBelowHeader)
+    let l3 = Vec.with_capacity_u8(16u64)
+    l3.push_u32_be(1u32); l3.push_bytes(b"mdat"); l3.push_u64_be(std.u64.MAX)
+    assert parse_box_header(l3.view_of(), 0u64, MAX_FILE_OFFSET) is .Err(.Overflow)
+    let l4 = Vec.with_capacity_u8(16u64)
+    l4.push_u32_be(1u32); l4.push_bytes(b"mdat"); l4.push_u64_be(MAX_FILE_OFFSET)
+    assert parse_box_header(l4.view_of(), 16u64, MAX_FILE_OFFSET) is .Err(.Overflow)
+    let l5 = Vec.with_capacity_u8(16u64)
+    l5.push_u32_be(1u32); l5.push_bytes(b"mdat"); l5.push_u64_be(200u64)
+    assert parse_box_header(l5.view_of(), 0u64, 100u64) is .Err(.ExceedsParent)
+    // stts u64 duration overflow captured in U128.hi
+    let big = Vec.with_capacity_u8(16u64)
+    big.push_u32_be(std.u32.MAX); big.push_u32_be(std.u32.MAX)
+    big.push_u32_be(std.u32.MAX); big.push_u32_be(std.u32.MAX)
+    let a = stts_acc_new()
+    assert scan_stts_pass1(mut a, big.view_of(), 2u64) && a.dur_hi == 1u64
+    // dfLa error cases
+    let d_bad = tb_dfla_payload(48_000u32, 2u8, 24u8, 0u64, false)
+    d_bad[0u64] = 1u8
+    assert parse_dfla(d_bad.view_of()) is .Err(.BadVersionFlags)
+    d_bad[0u64] = 0u8; d_bad[4u64] = 0x00u8
+    assert parse_dfla(d_bad.view_of()) is .Err(.MissingLastFlag)
+    d_bad[4u64] = 0x81u8
+    assert parse_dfla(d_bad.view_of()) is .Err(.FirstNotStreaminfo)
+    d_bad[4u64] = 0x80u8; d_bad.push_byte(0u8)
+    assert parse_dfla(d_bad.view_of()) is .Err(.TrailingBytes)
+}
