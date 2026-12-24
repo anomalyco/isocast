@@ -88,8 +88,9 @@ struct PageClock {
     window_best: Option<(u64, Time, i64)>,
     // Active after >= 1 s of continuous lag drops fell back to the self-healing
     // `now - MAX_LAG` clamp, keeping `observe_wall` from pulling `origin_host`
-    // back below `min_end` until a chunk arrives within `MAX_LAG`.
+    // back below `min_end` until a full window stays comfortably within `MAX_LAG`.
     clamped_skew: bool,
+    healthy_count: u8,
 }
 
 impl PageClock {
@@ -101,6 +102,7 @@ impl PageClock {
             window_count: 0,
             window_best: None,
             clamped_skew: false,
+            healthy_count: 0,
         }
     }
 
@@ -109,17 +111,29 @@ impl PageClock {
         self.origin_host = host_end;
         self.window_count = 0;
         self.window_best = None;
+        self.healthy_count = 0;
     }
 
     fn observe_wall(&mut self, end_us: u64, wall_us: Option<u64>, now: Time, min_end: Time) {
         const WINDOW: u8 = 64;
+        const SKEW_CLEAR_MARGIN: Duration = Duration::from_millis(20);
         let Some((anchored, signed_us)) = wall_anchor(end_us, wall_us, now) else {
             return;
         };
-        if anchored >= min_end {
-            self.clamped_skew = false;
-        } else if self.clamped_skew {
-            return;
+        if self.clamped_skew {
+            if anchored >= min_end + SKEW_CLEAR_MARGIN {
+                self.healthy_count = self.healthy_count.saturating_add(1);
+                if self.healthy_count < WINDOW {
+                    return;
+                }
+                self.clamped_skew = false;
+                self.healthy_count = 0;
+                self.window_count = 0;
+                self.window_best = None;
+            } else {
+                self.healthy_count = 0;
+                return;
+            }
         }
         if self
             .window_best
@@ -268,7 +282,7 @@ impl BrowserAudioStamper {
             Duration::from_nanos(frames as u64 * 1_000_000_000 / u64::from(crate::SAMPLE_RATE));
         let made = now - duration;
         let min_at = now - MAX_LAG;
-        match timing {
+        let target = match timing {
             BrowserAudioTiming::Continuous { end_us } | BrowserAudioTiming::Resumed { end_us } => {
                 // Only allow `source_end > now` to the extent this chunk's own
                 // `end_us` is ahead of host `wall_us` (output-latency compensation
@@ -341,6 +355,7 @@ impl BrowserAudioStamper {
                         let raw_at = source_end - duration;
                         if raw_at < min_at {
                             clock.clamped_skew = false;
+                            clock.healthy_count = 0;
                             return self.drop_or_clamp(
                                 end_us, raw_at, raw_at, duration, min_at, max_at, max_end, now,
                                 clock,
@@ -402,8 +417,8 @@ impl BrowserAudioStamper {
                         (at, gap)
                     } else if let Some((next, _)) = self.previous {
                         let (mut at, mut gap) = (desired_at, None);
-                        if desired_at.saturating_since(next) >= RESYNC {
-                            gap = Some(desired_at.saturating_since(next));
+                        if next < min_at || desired_at.saturating_since(next) >= RESYNC {
+                            gap = Some(desired_at.saturating_since(next)).filter(|g| !g.is_zero());
                         } else if next.saturating_since(desired_at) < RESYNC {
                             at = next.min(max_at + Duration::from_millis(8));
                         }
@@ -433,29 +448,31 @@ impl BrowserAudioStamper {
                     );
                 }
                 self.source = Some(PageClock::new(end_us, anchored));
+                desired_at
             }
             BrowserAudioTiming::Arrival => {
                 self.source = None;
+                made
             }
-        }
-        let (mut at, mut gap) = (made, None);
+        };
+        let (mut at, mut gap) = (target, None);
         if let Some((next, arrived)) = self.previous {
             // The bridge has samples but no page play/pause signal. If no
             // callback covered a whole resync window, this can be a paused
             // page: start a new run. Otherwise a forward snap means the
             // sample clock lost time while callbacks kept arriving (#203).
-            if made.saturating_since(arrived) < RESYNC {
-                if made.saturating_since(next) >= RESYNC {
-                    gap = Some(made.saturating_since(next));
-                } else if next.saturating_since(made) < RESYNC {
+            if target.saturating_since(arrived) < RESYNC {
+                if (next < min_at && target >= min_at) || target.saturating_since(next) >= RESYNC {
+                    gap = Some(target.saturating_since(next)).filter(|g| !g.is_zero());
+                } else if next.saturating_since(target) < RESYNC {
                     at = next;
                 }
             }
         }
-        if gap.is_none()
-            && let Some(d) = self.dropped.take()
-        {
-            gap = Some(at.saturating_since(d.from)).filter(|g| !g.is_zero());
+        if let Some(d) = self.dropped.take() {
+            let dropped_gap = at.saturating_since(d.from);
+            let merged = gap.map_or(dropped_gap, |g| g.max(dropped_gap));
+            gap = (!merged.is_zero()).then_some(merged);
         }
         self.previous = Some((at + duration, now));
         Some((at, gap))
@@ -1052,5 +1069,94 @@ mod tests {
         assert_eq!(Time::from_nanos(half_frame + 1).ticks_since(zero, 60), 1);
         assert_eq!(Time::from_nanos(-half_frame - 1).ticks_since(zero, 60), -1);
         assert_eq!(zero.saturating_since(Time::from_nanos(5)), Duration::ZERO);
+    }
+
+    #[test]
+    fn stamper_snaps_stale_next_merges_drops_and_holds_skew_hysteresis() {
+        let ms = |n: i64| Time::from_nanos(n * 1_000_000);
+
+        // `next < min_at` snaps forward to `desired_at` even when `< RESYNC`.
+        let mut s = BrowserAudioStamper::default();
+        assert_eq!(
+            s.stamp_timed(
+                480,
+                BrowserAudioTiming::Continuous { end_us: 100_000 },
+                Some(100_000),
+                ms(100),
+            ),
+            Some((ms(90), None))
+        );
+        assert_eq!(
+            s.stamp_timed(
+                480,
+                BrowserAudioTiming::Continuous { end_us: 200_000 },
+                Some(350_000),
+                ms(350),
+            ),
+            Some((ms(190), Some(Duration::from_millis(90))))
+        );
+
+        // Pending `dropped` is always consumed and merged when `Arrival` sets a gap.
+        let mut s = BrowserAudioStamper::default();
+        assert_eq!(
+            s.stamp_timed(
+                480,
+                BrowserAudioTiming::Continuous { end_us: 100_000 },
+                Some(200_000),
+                ms(200),
+            ),
+            Some((ms(90), None))
+        );
+        assert_eq!(
+            s.stamp_timed(
+                480,
+                BrowserAudioTiming::Continuous { end_us: 110_000 },
+                Some(310_000),
+                ms(310),
+            ),
+            None
+        );
+        assert_eq!(
+            s.stamp_timed(480, BrowserAudioTiming::Arrival, None, ms(320)),
+            Some((ms(310), Some(Duration::from_millis(210))))
+        );
+        assert_eq!(
+            s.stamp_timed(480, BrowserAudioTiming::Arrival, None, ms(330)),
+            Some((ms(320), None))
+        );
+
+        // Backward `end_us` uses the re-anchored `desired_at`, not `now - duration`.
+        let mut s = BrowserAudioStamper::default();
+        assert_eq!(
+            s.stamp_timed(
+                480,
+                BrowserAudioTiming::Continuous { end_us: 500_000 },
+                Some(500_000),
+                ms(100),
+            ),
+            Some((ms(90), None))
+        );
+        assert_eq!(
+            s.stamp_timed(
+                480,
+                BrowserAudioTiming::Continuous { end_us: 200_000 },
+                Some(250_000),
+                ms(400),
+            ),
+            Some((ms(340), None))
+        );
+
+        // `clamped_skew` clears only after 64 consecutive chunks past the margin.
+        let mut clock = PageClock::new(0, ms(0));
+        clock.clamped_skew = true;
+        clock.observe_wall(990_000, Some(1_000_000), ms(1000), ms(815));
+        assert!(clock.clamped_skew);
+        clock.observe_wall(820_000, Some(1_000_000), ms(1000), ms(815));
+        assert!(clock.clamped_skew);
+        assert_eq!(clock.healthy_count, 0);
+        for i in 0..64 {
+            clock.observe_wall(990_000, Some(1_000_000), ms(1000), ms(815));
+            assert_eq!(clock.clamped_skew, i < 63);
+        }
     }
 }

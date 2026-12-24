@@ -2,15 +2,14 @@
 //! aligned to the video on the session clock.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SendError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result, anyhow};
 use isocast_protocol::manifest::VideoFaultKind;
 use isocast_protocol::{Source, SourceKind};
-use parking_lot::Mutex;
 
 use super::pause::RecordingClock;
 use super::{
@@ -83,7 +82,7 @@ impl<W> SplitSender<W> {
     /// Hands `split` to the writer thread, or gives it back once that
     /// thread no longer takes splits.
     pub(super) fn send(&self, split: Split<W>) -> Result<(), SendError<Split<W>>> {
-        let closed = self.closed.lock();
+        let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
         if *closed {
             return Err(SendError(split));
         }
@@ -103,7 +102,7 @@ impl<W> SplitReceiver<W> {
 
     /// Refuses further splits and returns those not yet received.
     fn close(self) -> Vec<Split<W>> {
-        let mut closed = self.closed.lock();
+        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
         *closed = true;
         self.rx.try_iter().collect()
     }
@@ -366,6 +365,12 @@ pub(super) fn write_files<W: FileWriter>(
                     if let Some(stall) = split_stall {
                         thread::sleep(stall);
                     }
+                    let _ = split.plan.epoch.compare_exchange(
+                        i64::MIN,
+                        split.at.as_nanos(),
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
                     next = Some((
                         split.at,
                         split.take,
@@ -501,9 +506,16 @@ pub(super) fn write_files<W: FileWriter>(
                     {
                         c.failure = c.file.audio(*track, samples, *pts, c.at.min(end));
                     }
+                    let audio_wait = c
+                        .file
+                        .tracks
+                        .iter()
+                        .map(|t| t.timing.wait)
+                        .max()
+                        .unwrap_or(SPLIT_AUDIO_WAIT);
                     if c.failure.is_err()
                         || (progress >= c.at + SPLIT_FINISH_DELAY
-                            && (c.file.audio_complete(c.at) || progress >= c.at + SPLIT_AUDIO_WAIT))
+                            && (c.file.audio_complete(c.at) || progress >= c.at + audio_wait))
                     {
                         let c = closing.take().expect("checked");
                         finish(c.file, c.at, c.take, c.failure);
@@ -521,9 +533,13 @@ pub(super) fn write_files<W: FileWriter>(
                     }
                     continue;
                 };
+                // Silent program/vertical writers still poll so stale encoder
+                // pressure releases even when `monitors_device()` stays false.
                 if failure.is_err()
                     || (packet.is_none()
-                        && !(file.writer.monitors_device() || iso && file.crash_safe))
+                        && iso
+                        && !file.writer.monitors_device()
+                        && !file.crash_safe)
                 {
                     continue;
                 }
@@ -558,8 +574,9 @@ pub(super) fn write_files<W: FileWriter>(
                             && at < end
                         {
                             let (at, next_take, new) = next.take().expect("checked");
-                            // This picture starts the take; `from` below
-                            // stops asking for every one.
+                            // Keep asking for every picture until the new file
+                            // accepts one; `from` below updates `writer`.
+                            wanted.writer.store(i64::MIN, Ordering::Release);
                             wanted.split_settled(at);
                             let old = std::mem::replace(file, new);
                             let ended = close_at_split(old, at, take, Ok(()));
@@ -572,7 +589,7 @@ pub(super) fn write_files<W: FileWriter>(
                             take = next_take;
                             from = at;
                         }
-                        (file.video(Some(&frame), pts, end), pts)
+                        (file.video(Some(&frame), pts, end.min(shared.end())), pts)
                     }
                     // A tick ISO admission left out before drawing it: kept
                     // like a frame the encoder refused. A pending take starts
@@ -629,7 +646,7 @@ pub(super) fn write_files<W: FileWriter>(
                         let at = Time::from_nanos(file.plan.commit_at.load(Ordering::Relaxed));
                         let covered =
                             file.newest_input.is_some_and(|n| n >= at) && file.audio_complete(at);
-                        if covered || newest >= at + COMMIT_WAIT {
+                        if result.is_ok() && (covered || newest >= at + COMMIT_WAIT) {
                             match file.writer.commit() {
                                 Ok(_) => {
                                     // Only a commit that returned is a
@@ -668,15 +685,22 @@ pub(super) fn write_files<W: FileWriter>(
                 // or missing inputs still use the session's bounded tail wait.
                 if end != Time::MAX
                     && let Some(start) = file.start
-                    && file.last_video.is_some_and(|pts| {
-                        // Frame intervals aren't whole nanoseconds at 60 fps:
-                        // adding one to the last PTS can be 1 ns short of the
-                        // same boundary computed from the file's start.
-                        pts.ticks_since(start, file.fps()) + 1
-                            >= file_end(start, clock.state.read().map(end), file.fps())
-                                .ticks_since(start, file.fps())
-                    })
-                    && file.audio_complete(end)
+                    && {
+                        let cuts = clock.state.read();
+                        let mapped_end = cuts.map(end);
+                        // An open pause collapses a future scheduled `end` to
+                        // the pause start; do not finish early before `end`.
+                        (!cuts.paused(end) || now() >= end)
+                            && file.last_video.is_some_and(|pts| {
+                                // Frame intervals aren't whole nanoseconds at 60 fps:
+                                // adding one to the last PTS can be 1 ns short of the
+                                // same boundary computed from the file's start.
+                                pts.ticks_since(start, file.fps()) + 1
+                                    >= file_end(start, mapped_end, file.fps())
+                                        .ticks_since(start, file.fps())
+                            })
+                            && file.audio_complete_mapped(mapped_end)
+                    }
                 {
                     break;
                 }
@@ -695,7 +719,13 @@ pub(super) fn write_files<W: FileWriter>(
                     &reason,
                 );
             }
-            failure = Err(anyhow!("the capture stopped: {reason}"));
+            let message = format!("the capture stopped: {reason}");
+            file.plan.output_active.store(0, Ordering::Release);
+            let _ = file
+                .plan
+                .stopped
+                .set(format!("{}: {message}", file.plan.source));
+            failure = Err(anyhow!(message));
         }
         if let Some(c) = closing {
             finish(c.file, c.at.min(shared.end()), c.take, c.failure);
@@ -1129,7 +1159,15 @@ impl<W: FileWriter> OpenFile<W> {
             // Stopped before the take's first frame was due: the source
             // wasn't at fault.
             let epoch = self.plan.epoch.load(Ordering::SeqCst);
-            if epoch != i64::MIN && end <= Time::from_nanos(epoch).add_ticks(1, fps) {
+            if epoch != i64::MIN
+                && end
+                    <= self
+                        .clock
+                        .state
+                        .read()
+                        .map(Time::from_nanos(epoch))
+                        .add_ticks(1, fps)
+            {
                 return Err(anyhow!(
                     "{}: the recording stopped before its first frame, so nothing was written",
                     path.display()
@@ -1144,11 +1182,11 @@ impl<W: FileWriter> OpenFile<W> {
         // A timed take's planned end is not the end of a failed source.
         // Keep everything already accepted (including audio ahead of video),
         // but never stretch its last picture to a future scheduled stop.
+        let video = self
+            .recent
+            .back()
+            .map_or(start, |last| last.add_ticks(1, fps));
         let end = if failure.is_err() || end == Time::MAX {
-            let video = self
-                .recent
-                .back()
-                .map_or(start, |last| last.add_ticks(1, fps));
             let audio = self
                 .tracks
                 .iter()
@@ -1159,33 +1197,33 @@ impl<W: FileWriter> OpenFile<W> {
         } else {
             end
         };
-        let end = file_end(start, end, fps);
-        self.frames -= self.recent.iter().filter(|&&pts| pts >= end).count() as u64;
+        // Never shorten past an already-accepted picture if `shared.end()` was
+        // published retroactively from a slightly older clock sample.
+        let end = file_end(start, end.max(video), fps);
+        let trimmed = self.recent.iter().filter(|&&pts| pts >= end).count() as u64;
+        self.frames = self.frames.saturating_sub(trimmed);
         // Source failure doesn't mean the writer failed. Finish its short
-        // audio tail too; a broken writer still returns its write error.
-        let padded = (|| {
+        // audio tail too, preserving the original failure if padding fails.
+        let pad_result: Result<()> = (|| {
             for (i, track) in self.tracks.iter_mut().enumerate() {
                 track.pad_to(&mut self.writer, i, start, end)?;
             }
             Ok(())
-        })()
-        .and(failure);
+        })();
+        let padded = failure.and(pad_result);
         let mut dropouts = self.lost_packets + self.tracks.iter().map(|t| t.dropouts).sum::<u64>();
         // A failed file isn't in the report, so its error says what it holds
         // and what it lost: every frame due up to the end that it lacks. A
         // writer that repaired its file after failing says what the movie
         // holds; the counters then describe that movie, not what was accepted.
-        let epoch = self
-            .clock
-            .state
-            .read()
-            .map(Time::from_nanos(self.plan.epoch.load(Ordering::SeqCst)));
-        // A program that began after its take also lost the slots before
-        // its first picture (#150).
-        let head = if self.plan.epoch.load(Ordering::SeqCst) == i64::MIN {
-            0
+        let raw_epoch = self.plan.epoch.load(Ordering::SeqCst);
+        let (epoch, head) = if raw_epoch == i64::MIN {
+            (start, 0)
         } else {
-            super::head_dropped(&self.plan, epoch, start)
+            let epoch = self.clock.state.read().map(Time::from_nanos(raw_epoch));
+            // A program that began after its take also lost the slots before
+            // its first picture (#150).
+            (epoch, super::head_dropped(&self.plan, epoch, start))
         };
         let expected = end.ticks_since(start, fps).max(0) as u64 + head;
         let seconds = end.saturating_since(start).as_secs_f64();
@@ -1250,7 +1288,10 @@ impl<W: FileWriter> OpenFile<W> {
     /// Every audio track has reached `end` (rounded up to a frame
     /// boundary).
     fn audio_complete(&self, end: Time) -> bool {
-        let end = self.clock.state.read().map(end);
+        self.audio_complete_mapped(self.clock.state.read().map(end))
+    }
+
+    fn audio_complete_mapped(&self, end: Time) -> bool {
         let Some(start) = self.start else {
             return false;
         };
@@ -1500,8 +1541,8 @@ mod tests {
             commit_done: AtomicU64::new(0),
             stopped: Default::default(),
             stalled: AtomicBool::new(false),
-            failed_report: Mutex::new(None),
-            encoder: Mutex::new(None),
+            failed_report: parking_lot::Mutex::new(None),
+            encoder: parking_lot::Mutex::new(None),
             back: Default::default(),
             audio: Vec::new(),
             audio_timing: Vec::new(),
@@ -2257,5 +2298,169 @@ mod tests {
         assert_eq!(file.demand_from(None), i64::MAX);
         let split = epoch.add_ticks(30, 30);
         assert_eq!(file.demand_from(Some(split)), split.as_nanos());
+    }
+
+    #[test]
+    fn retroactive_end_clamps_and_finish_preserves_root_failure() {
+        #[derive(Default)]
+        struct Probe {
+            last: Option<Time>,
+            lost: u64,
+            fail_audio: bool,
+        }
+        impl FileWriter for Probe {
+            type Frame = ();
+            fn start(&mut self, _: Time) -> Result<()> {
+                Ok(())
+            }
+            fn append_video(&mut self, _: &(), pts: Time) -> Result<bool> {
+                self.last = Some(pts);
+                Ok(true)
+            }
+            fn append_audio(&mut self, _: usize, _: &[f32], _: Time) -> Result<bool> {
+                if self.fail_audio {
+                    return Err(anyhow!("pad error"));
+                }
+                Ok(true)
+            }
+            fn lost_frames(&mut self) -> u64 {
+                std::mem::take(&mut self.lost)
+            }
+            fn finish(self, end: Time) -> Result<crate::Finished> {
+                if self.last.is_some_and(|last| end <= last) {
+                    return Err(anyhow!("video.end: would shorten last accepted picture"));
+                }
+                Ok(crate::Finished::default())
+            }
+            fn cancel(self) {}
+        }
+
+        let sec = |s: i64| Time::from_nanos(s * 1_000_000_000);
+        let clock = Arc::new(RecordingClock::new(sec(10), [30].into_iter()));
+        let p = plan("program", sec(10));
+        p.epoch.store(i64::MIN, Ordering::SeqCst);
+        let mut file = OpenFile::new(
+            Probe {
+                lost: 1,
+                ..Default::default()
+            },
+            p,
+            clock.clone(),
+        );
+        file.video(Some(&()), sec(10), Time::MAX).unwrap();
+        let report = file.finish(sec(9), Ok(())).expect("clamped past last");
+        assert_eq!(report.frames, 0);
+        assert_eq!(report.start_offset_seconds, 0.0);
+
+        let mut p = plan("bars", sec(10));
+        let inner = Arc::get_mut(&mut p).unwrap();
+        inner.audio.push("mic".into());
+        inner.audio_timing.push(AudioTiming::new(None));
+        inner.spec.audio.push(crate::AudioTrackSpec { channels: 1 });
+        let mut file = OpenFile::new(
+            Probe {
+                fail_audio: true,
+                ..Default::default()
+            },
+            p,
+            clock,
+        );
+        file.video(Some(&()), sec(10), Time::MAX).unwrap();
+        let err = file
+            .finish(sec(11), Err(anyhow!("orig failure")))
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("orig failure"), "{msg}");
+        assert!(!msg.contains("pad error"), "{msg}");
+    }
+
+    #[test]
+    fn idle_program_writer_polls_device_and_tap_guards_retain() {
+        use std::sync::mpsc::TrySendError;
+
+        struct PollWriter(Arc<AtomicU64>);
+        impl FileWriter for PollWriter {
+            type Frame = ();
+            fn start(&mut self, _: Time) -> Result<()> {
+                Ok(())
+            }
+            fn append_video(&mut self, _: &(), _: Time) -> Result<bool> {
+                Ok(true)
+            }
+            fn append_audio(&mut self, _: usize, _: &[f32], _: Time) -> Result<bool> {
+                Ok(true)
+            }
+            fn poll_device(&mut self) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn finish(self, _: Time) -> Result<crate::Finished> {
+                Ok(crate::Finished::default())
+            }
+            fn cancel(self) {}
+        }
+
+        let epoch = Time::from_nanos(0);
+        let polls = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = super::super::tap::recording::<()>(0);
+        let (_split_tx, split_rx) = split_channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (_fault_tx, fault_rx) = std::sync::mpsc::channel();
+        let shared = Shared {
+            epoch,
+            end: AtomicI64::new(Time::MAX.as_nanos()),
+        };
+        let clock = Arc::new(RecordingClock::new(epoch, [30].into_iter()));
+        let handle = {
+            let polls = polls.clone();
+            thread::spawn(move || {
+                write_files(
+                    PollWriter(polls),
+                    plan("program", epoch),
+                    0,
+                    rx,
+                    split_rx,
+                    done_tx,
+                    &shared,
+                    clock,
+                    Arc::new(AtomicU64::new(0)),
+                    None,
+                    Arc::new(IsoDemand::default()),
+                    || epoch,
+                    fault_rx,
+                    |_| {},
+                    |_| {},
+                );
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while polls.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never polled idle program writer"
+            );
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(tx);
+        handle.join().unwrap();
+        assert!(done_rx.recv().is_ok());
+
+        fn never_retain(_: &(), _: crate::FrameUse) -> Option<()> {
+            panic!("retain must not run on a full or disconnected tap");
+        }
+        let (tx, rx) = super::super::tap::recording::<()>(0);
+        for _ in 0..super::super::QUEUE_DEPTH {
+            tx.try_send(Packet::Skipped { pts: epoch }).unwrap();
+        }
+        let out = super::super::tap::Output::from(tx);
+        assert!(matches!(
+            out.video(&(), epoch, 0, never_retain),
+            Err(TrySendError::Full(_))
+        ));
+        drop(rx);
+        assert!(matches!(
+            out.video(&(), epoch, 0, never_retain),
+            Err(TrySendError::Disconnected(_))
+        ));
     }
 }

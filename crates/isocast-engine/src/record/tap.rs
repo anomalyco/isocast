@@ -3,14 +3,16 @@
 //! Live taps evict old pictures, files keep the ones already accepted.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use parking_lot::{Condvar, Mutex};
-
 use super::Packet;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Raw pictures retained by a live tap, independent of its audio capacity.
 /// The platform's auxiliary reserve also covers the dequeued picture and
@@ -46,6 +48,15 @@ impl<F> Output<F> {
         cover: u64,
         retain: fn(&F, crate::FrameUse) -> Option<F>,
     ) -> Result<(), TrySendError<Packet<F>>> {
+        if let Self::Queued(tx) = self {
+            let state = lock(&tx.0.state);
+            if !state.receiving {
+                return Err(TrySendError::Disconnected(Packet::Skipped { pts }));
+            }
+            if state.video == tx.0.video_depth && tx.0.live_misses.is_none() {
+                return Err(TrySendError::Full(Packet::Skipped { pts }));
+            }
+        }
         let usage = if self.is_recording() {
             crate::FrameUse::Recording
         } else {
@@ -77,13 +88,14 @@ struct State<F> {
     packets: VecDeque<Packet<F>>,
     video: usize,
     audio: usize,
-    senders: usize,
+    waiters: usize,
     receiving: bool,
 }
 
 struct Queue<F> {
     state: Mutex<State<F>>,
     ready: Condvar,
+    senders: AtomicUsize,
     video_depth: usize,
     audio_depth: usize,
     // Only live taps can replace an older picture with a newer one.
@@ -120,10 +132,11 @@ fn queue<F>(audio_depth: usize, live_misses: Option<Arc<AtomicU64>>) -> (Sender<
             packets: VecDeque::with_capacity(audio_depth.saturating_add(video_depth)),
             video: 0,
             audio: 0,
-            senders: 1,
+            waiters: 0,
             receiving: true,
         }),
         ready: Condvar::new(),
+        senders: AtomicUsize::new(1),
         video_depth,
         audio_depth,
         live_misses,
@@ -133,14 +146,14 @@ fn queue<F>(audio_depth: usize, live_misses: Option<Arc<AtomicU64>>) -> (Sender<
 
 impl<F> Clone for Sender<F> {
     fn clone(&self) -> Self {
-        self.0.state.lock().senders += 1;
+        self.0.senders.fetch_add(1, Ordering::Relaxed);
         Self(self.0.clone())
     }
 }
 
 impl<F> Sender<F> {
     fn evict_video(&self, missed: &AtomicU64) {
-        let mut state = self.0.state.lock();
+        let mut state = lock(&self.0.state);
         let evicted = state
             .packets
             .iter()
@@ -155,7 +168,7 @@ impl<F> Sender<F> {
     }
 
     pub(super) fn try_send(&self, packet: Packet<F>) -> Result<(), TrySendError<Packet<F>>> {
-        let mut state = self.0.state.lock();
+        let mut state = lock(&self.0.state);
         if !state.receiving {
             return Err(TrySendError::Disconnected(packet));
         }
@@ -188,8 +201,11 @@ impl<F> Sender<F> {
             }
         }
         state.packets.push_back(packet);
+        let wake = state.waiters > 0;
         drop(state);
-        self.0.ready.notify_one();
+        if wake {
+            self.0.ready.notify_one();
+        }
         // CoreVideo releases can enter the kernel; never keep the queue
         // locked while releasing the evicted picture.
         drop(evicted);
@@ -199,26 +215,38 @@ impl<F> Sender<F> {
 
 impl<F> Drop for Sender<F> {
     fn drop(&mut self) {
-        self.0.state.lock().senders -= 1;
-        self.0.ready.notify_all();
+        if self.0.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Synchronize with `recv_timeout` entering `wait_timeout_while`.
+            let wake = lock(&self.0.state).waiters > 0;
+            if wake {
+                self.0.ready.notify_all();
+            }
+        }
     }
 }
 
 impl<F> Packets<F> {
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Packet<F>, RecvTimeoutError> {
-        let mut state = self.0.state.lock();
-        self.0.ready.wait_while_for(
-            &mut state,
-            |s| s.packets.is_empty() && s.senders != 0,
-            timeout,
-        );
+        let mut state = lock(&self.0.state);
+        if state.packets.is_empty() && self.0.senders.load(Ordering::Acquire) != 0 {
+            state.waiters += 1;
+            let (guard, _) = self
+                .0
+                .ready
+                .wait_timeout_while(state, timeout, |s| {
+                    s.packets.is_empty() && self.0.senders.load(Ordering::Acquire) != 0
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            state.waiters -= 1;
+        }
         if let Some(packet) = state.packets.pop_front() {
             match &packet {
                 Packet::Video { .. } | Packet::Skipped { .. } => state.video -= 1,
                 Packet::Audio { .. } | Packet::AudioGap { .. } => state.audio -= 1,
             }
             Ok(packet)
-        } else if state.senders == 0 {
+        } else if self.0.senders.load(Ordering::Acquire) == 0 {
             Err(RecvTimeoutError::Disconnected)
         } else {
             Err(RecvTimeoutError::Timeout)
@@ -228,8 +256,10 @@ impl<F> Packets<F> {
 
 impl<F> Drop for Packets<F> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock();
+        let mut state = lock(&self.0.state);
         state.receiving = false;
+        state.video = 0;
+        state.audio = 0;
         let packets = std::mem::take(&mut state.packets);
         drop(state);
         drop(packets);

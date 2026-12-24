@@ -8,8 +8,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,6 @@ use isocast_protocol::{
     CameraSource, ChatSource, MediaSource, Setup, SlideshowSource, Source, SourceKind,
     TestPatternSource, TextSource, ToneSource,
 };
-use parking_lot::{Condvar, Mutex};
 
 use crate::data::DataStore;
 use crate::device_match::{self, DeviceClaim, DeviceClaims};
@@ -33,6 +32,21 @@ use crate::{
     ScreenTarget, SourceOpenBudget, Time, VideoSink,
 };
 use crate::{chat, text};
+
+/// A `std::sync::Mutex` (priority-inheriting `os_unfair_lock` on macOS) that
+/// recovers from poisoning instead of propagating a contained panic.
+#[derive(Default)]
+pub(crate) struct Lock<T>(Mutex<T>);
+
+impl<T> Lock<T> {
+    fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// A source cannot open because the OS has not granted its privacy permission
 /// yet (e.g. macOS camera access is `NotDetermined`).
@@ -81,28 +95,33 @@ pub(crate) enum ActiveConsumer {
 pub(crate) struct Timeline {
     pub(crate) clocks: Arc<crate::pacing::Clocks>,
     start: Arc<OnceLock<Time>>,
+    /// The session's cover gate, recorded when its program slot is built so
+    /// screen pointers can suppress click rings made under Cover.
+    cover: OnceLock<Arc<crate::cover::Cover>>,
     /// Source ids on air in the program and when each came on air; `None`
     /// when there is no program, so every source counts as on air from the
     /// start.
-    on_air: Mutex<Option<HashMap<String, (Time, u64)>>>,
+    on_air: Lock<Option<HashMap<String, (Time, u64)>>>,
     /// Which bit of an on-air entry each canvas has (#84), main first.
-    canvas_bits: Mutex<Vec<isocast_protocol::CanvasId>>,
+    canvas_bits: Lock<Vec<isocast_protocol::CanvasId>>,
     /// The program has said what it shows at least once.
     published: AtomicBool,
     /// Sources currently needed by non-program consumers.
-    consumers: Mutex<HashMap<ActiveConsumer, HashSet<String>>>,
+    consumers: Lock<HashMap<ActiveConsumer, HashSet<String>>>,
     /// Direct source monitors (source projectors, source previews, virtual
     /// camera `target = source`), kept active until each deadline.
-    leased_sources: Mutex<HashMap<String, Instant>>,
-    /// Incremented whenever on-air or active-consumer membership changes, to
-    /// wake browser watchers immediately without polling lag.
-    air_seq: Mutex<u64>,
+    leased_sources: Lock<HashMap<String, Instant>>,
+    /// Incremented whenever on-air, active-consumer membership, timeline start
+    /// or a generator stop changes, to wake watchers without polling.
+    air_seq: Lock<u64>,
     air_changed: Condvar,
 }
 
 impl Timeline {
     pub(crate) fn set_start(&self, at: Time) {
-        let _ = self.start.set(at);
+        if self.start.set(at).is_ok() {
+            self.notify_air();
+        }
     }
 
     pub(crate) fn start(&self) -> Option<Time> {
@@ -124,26 +143,51 @@ impl Timeline {
         *self.air_seq.lock()
     }
 
+    fn wait_air(&self, seq: u64, stop: &AtomicBool) {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let guard = self.air_seq.lock();
+        let guard = self
+            .air_changed
+            .wait_while(guard, |cur| *cur == seq && !stop.load(Ordering::SeqCst))
+            .unwrap_or_else(|e| e.into_inner());
+        drop(guard);
+    }
+
     fn wait_air_change(&self, seq: u64, timeout: Duration, stop: &AtomicBool) {
         if timeout.is_zero() || stop.load(Ordering::SeqCst) {
             return;
         }
-        let mut guard = self.air_seq.lock();
-        if *guard == seq && !stop.load(Ordering::SeqCst) {
-            self.air_changed.wait_for(&mut guard, timeout);
-        }
+        let guard = self.air_seq.lock();
+        let (guard, _) = self
+            .air_changed
+            .wait_timeout_while(guard, timeout, |cur| {
+                *cur == seq && !stop.load(Ordering::SeqCst)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        drop(guard);
+    }
+
+    fn source_lease_until(&self, id: &str, now: Instant) -> Option<Instant> {
+        self.leased_sources
+            .lock()
+            .get(id)
+            .copied()
+            .filter(|&until| until > now)
     }
 
     /// Wait for the timeline to start, unless `stop` is set first.
     fn wait(&self, stop: &AtomicBool) -> Option<Time> {
         loop {
+            let seq = self.air_seq();
             if stop.load(Ordering::SeqCst) {
                 return None;
             }
             if let Some(at) = self.start() {
                 return Some(at);
             }
-            thread::sleep(Duration::from_millis(5));
+            self.wait_air_change(seq, Duration::from_millis(50), stop);
         }
     }
 
@@ -333,18 +377,19 @@ pub(crate) struct FrameSlot<F> {
     pub(crate) first_picture: OnceLock<Time>,
     /// Media's decoded next pictures. Timed readers can select them without
     /// waiting for the producer's delivery wake; untimed readers cannot.
-    ahead: Option<Mutex<VecDeque<(F, Time)>>>,
+    ahead: Option<Lock<VecDeque<(F, Time)>>>,
     /// The most frames kept.
     capacity: usize,
     /// Signalled when a frame arrives.
-    arrived: std::sync::Condvar,
-    stopped: Mutex<Option<String>>,
+    arrived: Condvar,
+    is_stopped: AtomicBool,
+    stopped: Lock<Option<String>>,
     /// Some only for an actual screen/window/application capture, even
     /// while an ISO pins it across an edit. A compiled scene may outlive
     /// its capture. Running alone says nothing about the pixels' freshness.
     pub(crate) screen_running: Option<AtomicBool>,
     screen_time_confirmed: fn(&F) -> bool,
-    pub(crate) screen_edge: OnceLock<Mutex<ScreenEdge>>,
+    pub(crate) screen_edge: OnceLock<Lock<ScreenEdge>>,
     /// The mouse pointer over a screen capture, where the platform can say,
     /// and its source's zoom to it.
     pub(crate) pointer: OnceLock<Arc<Pointer>>,
@@ -354,7 +399,7 @@ pub(crate) struct FrameSlot<F> {
     /// Total frames ever delivered into this slot (before or after timeline start).
     delivered: AtomicU64,
     /// When the last second's frames arrived, to measure the rate.
-    arrivals: Mutex<VecDeque<Instant>>,
+    arrivals: Lock<VecDeque<Instant>>,
     timeline: Arc<Timeline>,
 }
 
@@ -386,8 +431,9 @@ impl<F: Clone> FrameSlot<F> {
             first_picture: OnceLock::new(),
             ahead: None,
             capacity: capacity.max(1),
-            arrived: std::sync::Condvar::new(),
-            stopped: Mutex::new(None),
+            arrived: Condvar::new(),
+            is_stopped: AtomicBool::new(false),
+            stopped: Lock::new(None),
             screen_running: None,
             screen_time_confirmed: |_| true,
             screen_edge: OnceLock::new(),
@@ -395,7 +441,7 @@ impl<F: Clone> FrameSlot<F> {
             zoom: OnceLock::new(),
             captured: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
-            arrivals: Mutex::new(VecDeque::new()),
+            arrivals: Lock::new(VecDeque::new()),
             timeline,
         }
     }
@@ -404,6 +450,7 @@ impl<F: Clone> FrameSlot<F> {
     /// published under the same frames lock as its pixels. Recording
     /// routes are independent: they still receive every completed tick.
     pub(crate) fn program(timeline: Arc<Timeline>, cover: &Arc<crate::cover::Cover>) -> Self {
+        let _ = timeline.cover.set(cover.clone());
         let mut slot = Self::with_capacity(timeline, 1);
         slot.cover = Some(cover.clone());
         slot
@@ -419,36 +466,89 @@ impl<F: Clone> FrameSlot<F> {
         self.push_program(frame, at, 0);
     }
 
-    pub(crate) fn push_program(&self, frame: F, at: Time, generation: u64) {
+    fn record_arrival(&self, at: Time) {
         self.first_picture.get_or_init(|| at);
         self.delivered.fetch_add(1, Ordering::Relaxed);
-        let now = Instant::now();
-        let mut arrivals = self.arrivals.lock();
-        while arrivals
-            .front()
-            .is_some_and(|t| now - *t > Duration::from_secs(1))
-            || arrivals.len() >= 1000
-        {
-            arrivals.pop_front();
+        // `received_fps` is only read on source slots, never program slots.
+        if self.cover.is_none() {
+            let mut arrivals = self.arrivals.lock();
+            let now = Instant::now();
+            while arrivals
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(1))
+                || arrivals.len() >= 1000
+            {
+                arrivals.pop_front();
+            }
+            arrivals.push_back(now);
         }
-        arrivals.push_back(now);
-        drop(arrivals);
         if self.timeline.start().is_some_and(|start| at >= start) {
             self.captured.fetch_add(1, Ordering::Relaxed);
         }
-        let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(gate) = &self.cover {
-            if generation != gate.times() {
-                return;
+    }
+
+    pub(crate) fn push_program(&self, frame: F, at: Time, generation: u64) {
+        let mut evicted = None;
+        let mut extra = Vec::new();
+        {
+            let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(gate) = &self.cover {
+                if generation != gate.times() {
+                    drop(frames);
+                    drop(frame);
+                    return;
+                }
+                self.generation.store(generation, Ordering::SeqCst);
             }
-            self.generation.store(generation, Ordering::SeqCst);
+            while frames.len() >= self.capacity {
+                if let Some(old) = frames.pop_front() {
+                    if evicted.is_none() {
+                        evicted = Some(old);
+                    } else {
+                        extra.push(old);
+                    }
+                }
+            }
+            frames.push_back((frame, at));
         }
-        while frames.len() >= self.capacity {
-            frames.pop_front();
-        }
-        frames.push_back((frame, at));
-        drop(frames);
+        self.record_arrival(at);
         self.arrived.notify_all();
+        drop(evicted);
+        drop(extra);
+    }
+
+    /// Move the oldest decoded media frame from `ahead` into `frames`, holding
+    /// `ahead -> frames` only across the pop/push so arrival tracking, wakeups
+    /// and evicted-frame drops run outside both locks.
+    fn promote_ahead(&self) -> bool {
+        let Some(ahead) = &self.ahead else {
+            return false;
+        };
+        let mut evicted = None;
+        let mut extra = Vec::new();
+        let at = {
+            let mut pending = ahead.lock();
+            let Some((frame, pts)) = pending.pop_front() else {
+                return false;
+            };
+            let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+            while frames.len() >= self.capacity {
+                if let Some(old) = frames.pop_front() {
+                    if evicted.is_none() {
+                        evicted = Some(old);
+                    } else {
+                        extra.push(old);
+                    }
+                }
+            }
+            frames.push_back((frame, pts));
+            pts
+        };
+        self.record_arrival(at);
+        self.arrived.notify_all();
+        drop(evicted);
+        drop(extra);
+        true
     }
 
     /// The newest decoded media frame whose timestamp is in the reader's
@@ -496,9 +596,12 @@ impl<F: Clone> FrameSlot<F> {
     /// frame clock.
     pub(crate) fn peek_until_timed(&self, limit: Time) -> Option<(F, Time)> {
         if let Some(frame) = self.ahead_until(limit) {
-            return Some(frame);
+            return self.current().then_some(frame);
         }
         let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.current() {
+            return None;
+        }
         let (frame, at) = frames.iter().rev().find(|(_, at)| *at <= limit)?;
         Some((frame.clone(), *at))
     }
@@ -507,9 +610,12 @@ impl<F: Clone> FrameSlot<F> {
     /// it for the frame clock.
     pub(crate) fn peek_between(&self, from: Time, until: Time) -> Option<(F, Time)> {
         if let Some(frame) = self.ahead_until(until).filter(|(_, at)| *at >= from) {
-            return Some(frame);
+            return self.current().then_some(frame);
         }
         let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.current() {
+            return None;
+        }
         let (frame, at) = frames
             .iter()
             .rev()
@@ -520,46 +626,62 @@ impl<F: Clone> FrameSlot<F> {
     /// Frames received per second over the last second; 0 if fewer than
     /// two came, or none for half a second.
     pub(crate) fn received_fps(&self) -> f64 {
-        let now = Instant::now();
         let arrivals = self.arrivals.lock();
+        let now = Instant::now();
         let recent = arrivals
             .iter()
-            .filter(|t| now - **t <= Duration::from_secs(1));
+            .filter(|t| now.saturating_duration_since(**t) <= Duration::from_secs(1));
         let (first, last, count) = recent.fold((None, None, 0u32), |(first, _, n), t| {
             (first.or(Some(*t)), Some(*t), n + 1)
         });
         match (first, last) {
-            (Some(first), Some(last)) if count >= 2 && now - last <= Duration::from_millis(500) => {
-                f64::from(count - 1) / (last - first).as_secs_f64()
+            (Some(first), Some(last))
+                if count >= 2
+                    && now.saturating_duration_since(last) <= Duration::from_millis(500) =>
+            {
+                let span = last.saturating_duration_since(first);
+                if span < Duration::from_millis(1) {
+                    0.0
+                } else {
+                    f64::from(count - 1) / span.as_secs_f64()
+                }
             }
             _ => 0.0,
         }
     }
 
-    /// Forget every frame.
-    pub(crate) fn clear(&self) {
+    fn take_all(&self) -> [VecDeque<(F, Time)>; 2] {
         // Same lock order as media delivery: invalidation and promotion
         // of a pending picture must not leave either store selectable.
-        let mut ahead = self.ahead.as_ref().map(|ahead| ahead.lock());
+        let mut ahead = self.ahead.as_ref().map(Lock::lock);
         let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         self.generation.store(u64::MAX, Ordering::SeqCst);
-        frames.clear();
-        if let Some(ahead) = ahead.as_mut() {
-            ahead.clear();
-        }
+        let old_frames = std::mem::take(&mut *frames);
+        let old_ahead = match ahead.as_deref_mut() {
+            Some(queue) => std::mem::take(queue),
+            None => VecDeque::new(),
+        };
+        [old_frames, old_ahead]
+    }
+
+    /// Forget every frame, dropping them outside the slot locks.
+    pub(crate) fn clear(&self) {
+        let dropped = self.take_all();
+        drop(dropped);
     }
 
     /// A stinger starts a new play only after every canvas let it go.
     /// Hold the on-air lock through invalidation so a concurrent canvas
     /// cannot activate the shared source between the check and the clear.
     pub(crate) fn clear_if_inactive(&self, id: &str) {
-        let on_air = self.timeline.on_air.lock();
-        if on_air
-            .as_ref()
-            .is_none_or(|sources| !sources.contains_key(id))
-        {
-            self.clear();
-        }
+        let dropped = {
+            let on_air = self.timeline.on_air.lock();
+            on_air
+                .as_ref()
+                .is_none_or(|sources| !sources.contains_key(id))
+                .then(|| self.take_all())
+        };
+        drop(dropped);
     }
 
     /// The newest frame and when it was captured, leaving it for the frame
@@ -613,15 +735,18 @@ impl<F: Clone> FrameSlot<F> {
     /// A frame already queued for a later tick cannot fill this draw.
     /// On contention keep drawing the cover, never wait on a producer.
     pub(crate) fn waiting_for_screen(&self, from: Time, limit: Time) -> bool {
-        self.screen_running.is_some()
-            && from != Time::MAX
-            && from.as_nanos() != i64::MIN
-            && (self.inactive_screen()
-                || self
-                    .frames
-                    .try_lock()
-                    .ok()
-                    .is_none_or(|frames| self.screen_picture(&frames, from, limit).is_none()))
+        if self.screen_running.is_none() || from == Time::MAX || from.as_nanos() == i64::MIN {
+            return false;
+        }
+        if self.inactive_screen() {
+            return true;
+        }
+        let frames = match self.frames.try_lock() {
+            Ok(frames) => frames,
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(TryLockError::WouldBlock) => return true,
+        };
+        self.screen_picture(&frames, from, limit).is_none()
     }
 
     /// The newest frame, leaving it for the frame clock.
@@ -650,6 +775,7 @@ impl<F: Clone> FrameSlot<F> {
             pointer.close();
         }
         stopped.get_or_insert(reason);
+        self.is_stopped.store(true, Ordering::Release);
     }
 
     /// Housekeeping already takes state before stopped. Serialize with
@@ -662,18 +788,25 @@ impl<F: Clone> FrameSlot<F> {
     }
 
     pub(crate) fn stopped(&self) -> Option<String> {
+        if !self.is_stopped.load(Ordering::Acquire) {
+            return None;
+        }
         self.stopped.lock().clone()
     }
 
     /// Update a stopped output's reason without briefly making it healthy.
     pub(crate) fn replace_stop(&self, reason: String) {
-        *self.stopped.lock() = Some(reason);
+        let mut stopped = self.stopped.lock();
+        *stopped = Some(reason);
+        self.is_stopped.store(true, Ordering::Release);
     }
 
     /// Forget why it stopped: something feeds it again (a new compositor
     /// for a canvas whose last one failed).
     pub(crate) fn resume(&self) {
-        self.stopped.lock().take();
+        let mut stopped = self.stopped.lock();
+        stopped.take();
+        self.is_stopped.store(false, Ordering::Release);
     }
 }
 
@@ -682,7 +815,9 @@ impl<F: Clone> FrameSlot<F> {
 pub(crate) struct AudioFeed {
     /// The source has delivered audio (or is ready to).
     pub(crate) started: AtomicBool,
-    pub(crate) stopped: Mutex<Option<String>>,
+    /// Chunks dropped because [`AUDIO_QUEUE`] was full.
+    pub(crate) dropped: AtomicU64,
+    pub(crate) stopped: Lock<Option<String>>,
     pub(crate) gap: OnceLock<GapCallback>,
 }
 
@@ -728,8 +863,9 @@ pub(crate) struct Opened<P: Platform> {
 enum Running<P: Platform> {
     Capture {
         _capture: P::Capture,
-        /// Request at most once per uncover, across all canvases.
-        requested_after: Option<Time>,
+        /// Last uncover cutoff requested and when, so a dropped refresh is
+        /// retried periodically while the screen is still waiting.
+        requested_after: Option<(Time, Instant)>,
         /// A camera's metadata reader, from [`Platform::camera_metadata`].
         camera: Option<CameraMetadataReader>,
         /// Releases this source's claimed physical camera/microphone id when
@@ -745,7 +881,7 @@ enum Running<P: Platform> {
     /// The stand-in for a display ([`TestScreen`]).
     Scripted {
         _generator: Generator,
-        hidden: Arc<Mutex<LeftOut>>,
+        hidden: Arc<Lock<LeftOut>>,
     },
     /// A still picture: its frame stays in the slot.
     Still,
@@ -776,6 +912,7 @@ impl<P: Platform> Opened<P> {
         {
             hidden.lock().sent = false;
         }
+        const SCREEN_REFRESH_RETRY: Duration = Duration::from_millis(500);
         if let Running::Capture {
             _capture,
             requested_after,
@@ -783,10 +920,14 @@ impl<P: Platform> Opened<P> {
         } = &mut self._running
             && slot.screen_running.is_some()
             && !slot.inactive_screen()
-            && *requested_after != Some(from)
+            && slot.waiting_for_screen(from, Time::MAX)
         {
-            *requested_after = Some(from);
-            if slot.waiting_for_screen(from, Time::MAX) {
+            let now = Instant::now();
+            let due = requested_after.is_none_or(|(prev, at)| {
+                prev != from || now.saturating_duration_since(at) >= SCREEN_REFRESH_RETRY
+            });
+            if due {
+                *requested_after = Some((from, now));
                 platform.request_screen_frame(_capture);
             }
         }
@@ -869,24 +1010,26 @@ impl<P: Platform> Opened<P> {
 
 /// A thread producing a synthetic source, stopped when dropped.
 struct Generator {
-    failure: Arc<Mutex<Option<String>>>,
-    warning: Arc<Mutex<Option<String>>>,
+    failure: Arc<Lock<Option<String>>>,
+    warning: Arc<Lock<Option<String>>>,
     stop: Arc<AtomicBool>,
+    on_stop: Option<Box<dyn FnOnce() + Send + Sync>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Generator {
-    fn spawn(run: impl FnOnce(&AtomicBool) + Send + 'static) -> Self {
-        Self::spawn_with_warning(Arc::new(Mutex::new(None)), run)
+    fn spawn(name: &str, run: impl FnOnce(&AtomicBool) + Send + 'static) -> Self {
+        Self::spawn_with_warning(name, Arc::new(Lock::new(None)), run)
     }
 
     fn spawn_with_warning(
-        warning: Arc<Mutex<Option<String>>>,
+        name: &str,
+        warning: Arc<Lock<Option<String>>>,
         run: impl FnOnce(&AtomicBool) + Send + 'static,
     ) -> Self {
-        let failure = Arc::new(Mutex::new(None));
+        let failure = Arc::new(Lock::new(None));
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = thread::spawn({
+        let spawned = thread::Builder::new().name(name.into()).spawn({
             let stop = stop.clone();
             let failure = failure.clone();
             move || {
@@ -903,18 +1046,39 @@ impl Generator {
                 }
             }
         });
+        let thread = match spawned {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                *failure.lock() = Some(format!("could not spawn {name}: {err}"));
+                None
+            }
+        };
         Self {
             failure,
             warning,
             stop,
-            thread: Some(thread),
+            on_stop: None,
+            thread,
         }
+    }
+
+    fn on_stop(mut self, wake: impl FnOnce() + Send + Sync + 'static) -> Self {
+        self.on_stop = Some(Box::new(wake));
+        self
+    }
+
+    fn wake_timeline(self, timeline: &Arc<Timeline>) -> Self {
+        let timeline = timeline.clone();
+        self.on_stop(move || timeline.notify_air())
     }
 }
 
 impl Drop for Generator {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(wake) = self.on_stop.take() {
+            wake();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -977,7 +1141,7 @@ fn bounded_open<T: Send + 'static>(
 ) -> Result<T> {
     /// The opens still running, by slot: each one's token and when it
     /// began; notified as each returns.
-    type Running = (Mutex<HashMap<String, Vec<(u64, Instant)>>>, Condvar);
+    type Running = (Lock<HashMap<String, Vec<(u64, Instant)>>>, Condvar);
     static PENDING: OnceLock<Running> = OnceLock::new();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let pending = PENDING.get_or_init(Default::default);
@@ -1005,7 +1169,11 @@ fn bounded_open<T: Send + 'static>(
                     os = wording::OS
                 );
             }
-            pending.1.wait_for(&mut slots, deadline - now);
+            slots = pending
+                .1
+                .wait_timeout(slots, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         if slots.values().map(Vec::len).sum::<usize>() >= OPENS_AT_MOST {
             bail!(
@@ -1066,18 +1234,21 @@ fn bounded_open<T: Send + 'static>(
         outcome: None,
     };
     let (tx, rx) = sync_channel(1);
-    thread::spawn(move || {
-        let result = isocast_diagnostics::contain("native source open", run)
-            .map_err(anyhow::Error::msg)
-            .and_then(|r| r);
-        guard.outcome = Some(match &result {
-            Ok(_) => "opened, then closed".into(),
-            Err(err) => format!("failed: {err:#}"),
-        });
-        // A given-up open's capture is dropped (closed) here, unused.
-        let _ = tx.send(result);
-        drop(guard);
-    });
+    thread::Builder::new()
+        .name("src-open".into())
+        .spawn(move || {
+            let result = isocast_diagnostics::contain("native source open", run)
+                .map_err(anyhow::Error::msg)
+                .and_then(|r| r);
+            guard.outcome = Some(match &result {
+                Ok(_) => "opened, then closed".into(),
+                Err(err) => format!("failed: {err:#}"),
+            });
+            // A given-up open's capture is dropped (closed) here, unused.
+            let _ = tx.send(result);
+            drop(guard);
+        })
+        .context("could not spawn source open thread")?;
     match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(result) => result,
         Err(RecvTimeoutError::Timeout) => {
@@ -1133,7 +1304,7 @@ pub(crate) fn open_with_claims<P: Platform>(
     timeline: &Arc<Timeline>,
     data: &Arc<DataStore>,
     budget: SourceOpenBudget,
-    claims: Option<Arc<Mutex<DeviceClaims>>>,
+    claims: Option<Arc<parking_lot::Mutex<DeviceClaims>>>,
 ) -> Result<Opened<P>> {
     let kind = setup.source(id).map(|s| &s.kind);
     let permission = kind.and_then(|kind| platform.source_permission(kind));
@@ -1240,7 +1411,7 @@ fn open_native<P: Platform>(
     id: &str,
     timeline: &Arc<Timeline>,
     data: &Arc<DataStore>,
-    claims: Option<&Arc<Mutex<DeviceClaims>>>,
+    claims: Option<&Arc<parking_lot::Mutex<DeviceClaims>>>,
 ) -> Result<Opened<P>> {
     let Some(source) = setup.source(id) else {
         let ids: Vec<&str> = setup.sources.iter().map(|s| s.id.as_str()).collect();
@@ -1353,7 +1524,13 @@ fn open_native<P: Platform>(
                 Ok(candidates) => {
                     device_match::resolve_camera_and_claim(id, camera, &candidates, setup, claims)?
                 }
-                Err(_) => (camera.device.clone(), None, None),
+                Err(err) => {
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "source {id:?}: could not list cameras for fallback matching: {err:#}"
+                    );
+                    (camera.device.clone(), None, None)
+                }
             };
             let slot = Arc::new(FrameSlot::new(timeline.clone()));
             let request = CameraRequest {
@@ -1372,15 +1549,28 @@ fn open_native<P: Platform>(
             Ok(opened)
         }
         SourceKind::Microphone(microphone) => {
-            let (resolved_device, warning, claim) = match platform.microphone_identities() {
-                Ok(candidates) => device_match::resolve_microphone_and_claim(
-                    id,
-                    microphone,
-                    &candidates,
-                    setup,
-                    claims,
-                )?,
-                Err(_) => (microphone.device.clone(), None, None),
+            // `"default"` always passes through without fallback matching, so
+            // avoid enumerating devices (which probes cameras on platforms
+            // that inherit `Platform::microphone_identities`).
+            let (resolved_device, warning, claim) = if microphone.device == "default" {
+                (microphone.device.clone(), None, None)
+            } else {
+                match platform.microphone_identities() {
+                    Ok(candidates) => device_match::resolve_microphone_and_claim(
+                        id,
+                        microphone,
+                        &candidates,
+                        setup,
+                        claims,
+                    )?,
+                    Err(err) => {
+                        isocast_diagnostics::diagnostic!(
+                            "warn";
+                            "source {id:?}: could not list microphones for fallback matching: {err:#}"
+                        );
+                        (microphone.device.clone(), None, None)
+                    }
+                }
             };
             let (feed, sink, chunks) = audio_feed(id);
             let (capture, channels) = platform.capture_microphone(
@@ -1511,9 +1701,11 @@ fn open_native<P: Platform>(
                 let (id, timeline, control) = (id.to_string(), timeline.clone(), control.clone());
                 let (shutdown, refresh) =
                     (browser.shutdown_when_hidden, browser.refresh_when_shown);
-                Generator::spawn(move |stop| {
+                let wake = timeline.clone();
+                Generator::spawn("src-browser-air", move |stop| {
                     follow_air(&id, &timeline, &*control, shutdown, refresh, stop)
                 })
+                .wake_timeline(&wake)
             });
             Ok(Opened {
                 video: Some(Video {
@@ -1625,7 +1817,7 @@ fn screen<P: Platform>(
         move |reason: String, ended| {
             let detected = platform.now();
             let edge = slot.screen_edge.get_or_init(|| {
-                Mutex::new(ScreenEdge {
+                Lock::new(ScreenEdge {
                     reason: reason.clone(),
                     detected,
                     first: None,
@@ -1663,6 +1855,9 @@ fn screen<P: Platform>(
     if let Some(read) = platform.screen_pointer(&capture) {
         let size = (format.width, format.height);
         let pointer = Pointer::new(size, read, platform.clone());
+        if let Some(cover) = timeline.cover.get() {
+            pointer.set_cover(cover.clone());
+        }
         let _ = slot.pointer.set(Arc::new(pointer));
     }
     Ok(captured_video(slot, capture, format, None))
@@ -1702,11 +1897,15 @@ fn follow_air_with_grace(
     if timeline.wait(stop).is_none() {
         return;
     }
-    while !timeline.on_air_known() {
+    loop {
+        let seq = timeline.air_seq();
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        thread::sleep(Duration::from_millis(5));
+        if timeline.on_air_known() {
+            break;
+        }
+        timeline.wait_air(seq, stop);
     }
     // The page loaded when the source opened.
     let mut loaded = true;
@@ -1738,17 +1937,20 @@ fn follow_air_with_grace(
         }
         last_on_air = since;
         first = false;
-        let wait = if shutdown
+        if shutdown
             && loaded
             && let Some(started) = inactive_since
         {
-            grace
-                .saturating_sub(now.saturating_duration_since(started))
-                .min(Duration::from_millis(20))
+            let wait = grace.saturating_sub(now.saturating_duration_since(started));
+            timeline.wait_air_change(seq, wait, stop);
+        } else if shutdown
+            && loaded
+            && let Some(until) = timeline.source_lease_until(id, now)
+        {
+            timeline.wait_air_change(seq, until.saturating_duration_since(now), stop);
         } else {
-            Duration::from_millis(20)
-        };
-        timeline.wait_air_change(seq, wait, stop);
+            timeline.wait_air(seq, stop);
+        }
     }
 }
 
@@ -1834,8 +2036,12 @@ fn audio_feed(id: &str) -> (Arc<AudioFeed>, AudioSink, AudioChunks) {
         samples: Box::new({
             let feed = feed.clone();
             move |samples, at| {
-                feed.started.store(true, Ordering::SeqCst);
-                let _ = tx.try_send((samples.into(), at));
+                if !feed.started.load(Ordering::Relaxed) {
+                    feed.started.store(true, Ordering::SeqCst);
+                }
+                if let Err(TrySendError::Full(_)) = tx.try_send((samples.into(), at)) {
+                    feed.dropped.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }),
         stopped: Box::new({
@@ -1848,6 +2054,32 @@ fn audio_feed(id: &str) -> (Arc<AudioFeed>, AudioSink, AudioChunks) {
     (feed, sink, rx)
 }
 
+fn validate_test_pattern(id: &str, settings: &TestPatternSource) -> Result<()> {
+    for (field, value) in [("width", settings.width), ("height", settings.height)] {
+        if !(2..=8192).contains(&value) || !value.is_multiple_of(2) {
+            bail!("source {id:?} {field}: {value} must be an even number from 2 to 8192");
+        }
+    }
+    if !(1..=240).contains(&settings.fps) {
+        bail!(
+            "source {id:?} fps: fps must be between 1 and 240, got {}",
+            settings.fps
+        );
+    }
+    Ok(())
+}
+
+/// First whole tick of `rate` at or before `now` since `start` (0 before `start`),
+/// so generators opened mid-session jump to the present instead of replaying
+/// past uptime.
+fn current_tick(start: Time, now: Time, rate: u32) -> u64 {
+    let mut tick = now.ticks_since(start, rate).max(0) as u64;
+    if tick > 0 && start.add_ticks(tick, rate) > now {
+        tick -= 1;
+    }
+    tick
+}
+
 /// The test pattern: a first frame at once, then one frame per tick of the
 /// timeline, so its flashes fall exactly on whole seconds.
 fn test_pattern<P: Platform>(
@@ -1856,6 +2088,7 @@ fn test_pattern<P: Platform>(
     settings: &TestPatternSource,
     timeline: &Arc<Timeline>,
 ) -> Result<Opened<P>> {
+    validate_test_pattern(id, settings)?;
     let &TestPatternSource { width, height, fps } = settings;
     let pattern = TestPattern::new(id, width, height, fps);
     // Opt-in fault exercise for an isolated developer-mode engine: e.g.
@@ -1880,7 +2113,7 @@ fn test_pattern<P: Platform>(
     {
         slot.push(frame, platform.now());
     }
-    let generator = Generator::spawn({
+    let generator = Generator::spawn("src-pattern", {
         let (platform, slot, timeline) = (platform.clone(), slot.clone(), timeline.clone());
         move |stop| {
             // On time like a device's frames (#78): at the default QoS its
@@ -1893,7 +2126,7 @@ fn test_pattern<P: Platform>(
             // would, instead of drifting late.
             let late = Duration::from_secs(2) / fps;
             let mut pool = Some(pool);
-            for n in 0.. {
+            for n in current_tick(start, platform.now(), fps).. {
                 let pts = start.add_ticks(n, fps);
                 if !sleep_until(&platform, &mut clock, pts, stop) {
                     return;
@@ -1935,7 +2168,8 @@ fn test_pattern<P: Platform>(
                 }
             }
         }
-    });
+    })
+    .wake_timeline(timeline);
     Ok(Opened {
         video: Some(Video {
             slot,
@@ -2066,9 +2300,12 @@ fn scripted_screen<P: Platform>(
         ..FrameSlot::new(timeline.clone())
     });
     let pointer = Pointer::new((width, height), Box::new(read), platform.clone());
+    if let Some(cover) = timeline.cover.get() {
+        pointer.set_cover(cover.clone());
+    }
     let _ = slot.pointer.set(Arc::new(pointer));
     let mut pool = platform.frame_pool(width, height)?;
-    let hidden = Arc::new(Mutex::new(LeftOut {
+    let hidden = Arc::new(Lock::new(LeftOut {
         apps: hidden,
         from: platform.now(),
         sent: false,
@@ -2100,7 +2337,7 @@ fn scripted_screen<P: Platform>(
     let mut clock = timeline
         .clocks
         .start(format!("source:{id}:video"), Duration::from_secs(1) / fps);
-    let generator = Generator::spawn({
+    let generator = Generator::spawn("src-screen", {
         let (platform, slot, timeline) = (platform.clone(), slot.clone(), timeline.clone());
         let hidden = hidden.clone();
         move |stop| {
@@ -2108,7 +2345,7 @@ fn scripted_screen<P: Platform>(
             let Some(start) = timeline.wait(stop) else {
                 return;
             };
-            for n in 0.. {
+            for n in current_tick(start, platform.now(), fps).. {
                 let pts = start.add_ticks(n, fps);
                 if !sleep_until(&platform, &mut clock, pts, stop) {
                     return;
@@ -2140,7 +2377,8 @@ fn scripted_screen<P: Platform>(
                 }
             }
         }
-    });
+    })
+    .wake_timeline(timeline);
     Ok(Opened {
         video: Some(Video {
             slot,
@@ -2173,15 +2411,16 @@ fn tone_generator<P: Platform>(
     let mut clock = timeline
         .clocks
         .start(format!("source:{id}:audio"), Duration::from_millis(10));
-    let generator = Generator::spawn({
-        let (platform, timeline) = (platform.clone(), timeline.clone());
+    let generator = Generator::spawn("src-tone", {
+        let (platform, timeline, feed) = (platform.clone(), timeline.clone(), feed.clone());
         move |stop| {
             platform.audio_thread();
             let Some(start) = timeline.wait(stop) else {
                 return;
             };
             let channels = Tone::CHANNELS as usize;
-            for n in 0.. {
+            let rate = (u64::from(SAMPLE_RATE) / AUDIO_CHUNK) as u32;
+            for n in current_tick(start, platform.now(), rate).. {
                 let first = n * AUDIO_CHUNK;
                 if !sleep_until(
                     &platform,
@@ -2194,10 +2433,13 @@ fn tone_generator<P: Platform>(
                 let mut samples = vec![0.0; AUDIO_CHUNK as usize * channels];
                 tone.fill(first, &mut samples);
                 let pts = start.add_ticks(first, SAMPLE_RATE);
-                let _ = tx.try_send((samples.into(), pts));
+                if let Err(TrySendError::Full(_)) = tx.try_send((samples.into(), pts)) {
+                    feed.dropped.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
-    });
+    })
+    .wake_timeline(timeline);
     Opened {
         video: None,
         audio: Some(Audio {
@@ -2253,17 +2495,36 @@ fn animation<P: Platform>(
         .start(format!("source:{id}:video"), Duration::from_secs(1) / fps);
     let mut pool = platform.frame_pool(width, height)?;
     let slot = Arc::new(FrameSlot::new(timeline.clone()));
+    let opened_at = platform.now();
     if let Some(frame) = pool.draw(&mut |pixels, stride| frames[0].0.write_bgra(pixels, stride))? {
-        slot.push(frame, platform.now());
+        slot.push(frame, opened_at);
     }
-    let generator = Generator::spawn({
+    let generator = Generator::spawn("src-anim", {
         let (platform, slot, timeline) = (platform.clone(), slot.clone(), timeline.clone());
         move |stop| {
             let Some(start) = timeline.wait(stop) else {
                 return;
             };
-            let mut at = start;
+            let cycle: Duration = frames
+                .iter()
+                .map(|(_, d)| (*d).max(Duration::from_millis(1)))
+                .sum();
+            let mut at = start.max(opened_at);
             for (picture, delay) in frames.iter().cycle() {
+                let delay = (*delay).max(Duration::from_millis(1));
+                let now = platform.now();
+                if !cycle.is_zero() && now.saturating_since(at) >= cycle {
+                    let skips = now.saturating_since(at).as_nanos() / cycle.as_nanos();
+                    at = at + Duration::from_nanos((skips * cycle.as_nanos()) as u64);
+                }
+                let next_at = at + delay;
+                if now >= next_at {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    at = next_at;
+                    continue;
+                }
                 if !sleep_until(&platform, &mut clock, at, stop) {
                     return;
                 }
@@ -2272,10 +2533,11 @@ fn animation<P: Platform>(
                 {
                     slot.push(frame, at);
                 }
-                at = at + *delay;
+                at = next_at;
             }
         }
-    });
+    })
+    .wake_timeline(timeline);
     Ok(Opened {
         video: Some(Video {
             slot,
@@ -2327,11 +2589,12 @@ fn slideshow_generator<P: Platform>(
         })
         .unwrap_or((first.width, first.height));
     let first = first.fit(width, height);
-    let warning = Arc::new(Mutex::new(first_warning));
+    let warning = Arc::new(Lock::new(first_warning));
     let mut pool = platform.frame_pool(width, height)?;
     let slot = Arc::new(FrameSlot::new(timeline.clone()));
+    let opened_at = platform.now();
     if let Some(frame) = pool.draw(&mut |pixels, stride| first.write_bgra(pixels, stride))? {
-        slot.push(frame, platform.now());
+        slot.push(frame, opened_at);
     }
     let slide = Duration::from_millis(settings.slide_ms.into());
     let fade = if settings.transition.is_cut() {
@@ -2344,12 +2607,13 @@ fn slideshow_generator<P: Platform>(
         format!("source:{id}:video"),
         Duration::from_secs(1) / FADE_FPS,
     );
-    let generator = Generator::spawn_with_warning(warning.clone(), {
+    let generator = Generator::spawn_with_warning("src-slides", warning.clone(), {
         let (platform, slot, timeline) = (platform.clone(), slot.clone(), timeline.clone());
         move |stop| {
             let Some(start) = timeline.wait(stop) else {
                 return;
             };
+            let start = start.max(opened_at);
             // An image that can't be read shows as transparent.
             let load = |index: usize| match first_picture(&files[index % files.len()]) {
                 Ok((p, warn)) => {
@@ -2372,8 +2636,27 @@ fn slideshow_generator<P: Platform>(
                 }
             };
             let mut current = first;
-            for index in 0..u32::MAX {
+            let mut index: u32 = 0;
+            while index < u32::MAX {
                 let begins = start + slide * index;
+                let now = platform.now();
+                if !slide.is_zero() && now >= begins + slide {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let jump = (now.saturating_since(start).as_nanos() / slide.as_nanos())
+                        .min(u128::from(u32::MAX - 1)) as u32;
+                    let target = if repeat {
+                        jump
+                    } else {
+                        jump.min((files.len() - 1) as u32)
+                    };
+                    if target > index {
+                        index = target;
+                        current = load(index as usize);
+                        continue;
+                    }
+                }
                 if !sleep_until(&platform, &mut clock, begins, stop) {
                     return;
                 }
@@ -2382,19 +2665,28 @@ fn slideshow_generator<P: Platform>(
                     return;
                 }
                 let next = load(index as usize + 1);
-                let fade_from = begins + slide - fade;
+                let fade_from = begins + slide.saturating_sub(fade);
                 let steps = (fade.as_secs_f64() * f64::from(FADE_FPS)).round() as u32;
                 for step in 1..steps {
                     let at = fade_from + fade * step / steps;
+                    let next_step = fade_from + fade * (step + 1) / steps;
+                    if platform.now() >= next_step {
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        continue;
+                    }
                     if !sleep_until(&platform, &mut clock, at, stop) {
                         return;
                     }
                     show(&current.blend(&next, step as f32 / steps as f32), at);
                 }
                 current = next;
+                index += 1;
             }
         }
-    });
+    })
+    .wake_timeline(timeline);
     Ok(Opened {
         video: Some(Video {
             slot,
@@ -2422,12 +2714,13 @@ fn text_file<P: Platform>(
     timeline: &Arc<Timeline>,
     fps: u32,
 ) -> Result<Opened<P>> {
-    let read = |path: &std::path::Path| {
-        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        text::read_file_bounded(path).map(|(text, truncated)| (text, truncated, modified))
+    let file_stamp = |path: &std::path::Path| {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
     };
-    let (contents, file_truncated, mut modified) =
-        read(&path).with_context(|| format!("could not read {}", path.display()))?;
+    let mut last_stamp = file_stamp(&path);
+    let (mut shown, file_truncated) = text::read_file_bounded(&path)
+        .with_context(|| format!("could not read {}", path.display()))?;
     let render_file = |settings: &TextSource, contents: &str, file_truncated: bool| {
         let mut rendered = text::render_checked(settings, contents.trim_end());
         if file_truncated
@@ -2447,9 +2740,9 @@ fn text_file<P: Platform>(
         }
         rendered
     };
-    let first_rendered = render_file(settings, &contents, file_truncated);
+    let first_rendered = render_file(settings, &shown, file_truncated);
     let first = first_rendered.picture;
-    let warning = Arc::new(Mutex::new(first_rendered.warning));
+    let warning = Arc::new(Lock::new(first_rendered.warning));
     let mut settings = settings.clone();
     settings.width = Some(first.width);
     settings.height = Some(first.height);
@@ -2458,27 +2751,48 @@ fn text_file<P: Platform>(
     if let Some(frame) = pool.draw(&mut |pixels, stride| first.write_bgra(pixels, stride))? {
         slot.push(frame, platform.now());
     }
-    let generator = Generator::spawn_with_warning(warning.clone(), {
-        let (platform, slot) = (platform.clone(), slot.clone());
+    let wake = Arc::new((Lock::new(false), Condvar::new()));
+    let generator = Generator::spawn_with_warning("src-text-file", warning.clone(), {
+        let (platform, slot, wake) = (platform.clone(), slot.clone(), wake.clone());
         move |stop| {
             while !stop.load(Ordering::SeqCst) {
-                thread::sleep(TEXT_FILE_POLL);
-                let Ok((contents, file_truncated, now_modified)) = read(&path) else {
-                    continue;
-                };
-                if now_modified == modified {
+                {
+                    let guard = wake.0.lock();
+                    let (guard, _) = wake
+                        .1
+                        .wait_timeout_while(guard, TEXT_FILE_POLL, |stopped| !*stopped)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard || stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                }
+                let now_stamp = file_stamp(&path);
+                if now_stamp.is_some() && now_stamp == last_stamp {
                     continue;
                 }
-                modified = now_modified;
+                let Ok((contents, file_truncated)) = text::read_file_bounded(&path) else {
+                    continue;
+                };
+                last_stamp = now_stamp;
+                if contents == shown {
+                    continue;
+                }
                 let rendered = render_file(&settings, &contents, file_truncated);
                 *warning.lock() = rendered.warning;
                 if let Ok(Some(frame)) =
                     pool.draw(&mut |pixels, stride| rendered.picture.write_bgra(pixels, stride))
                 {
                     slot.push(frame, platform.now());
+                    shown = contents;
+                } else {
+                    last_stamp = None;
                 }
             }
         }
+    })
+    .on_stop(move || {
+        *wake.0.lock() = true;
+        wake.1.notify_all();
     });
     Ok(Opened {
         video: Some(Video {
@@ -2495,10 +2809,6 @@ fn text_file<P: Platform>(
     })
 }
 
-/// How long a text showing a data key waits for a change before looking
-/// whether it should stop.
-const TEXT_DATA_WAIT: Duration = Duration::from_millis(50);
-
 /// Text showing data key `key`'s value, drawn again whenever the value
 /// changes (at most once a canvas frame however often it changes), at the
 /// settings' fixed size or its own: set `width` and `height` for text
@@ -2512,18 +2822,9 @@ fn text_data<P: Platform>(
     timeline: &Arc<Timeline>,
     fps: u32,
 ) -> Result<Opened<P>> {
-    let first_text = data.text(key);
-    let first_rendered = text::render_checked(settings, &first_text);
-    let first = first_rendered.picture;
-    let warning = Arc::new(Mutex::new(first_rendered.warning));
-    let (width, height) = (first.width, first.height);
-    let mut pool = platform.frame_pool(width, height)?;
-    let slot = Arc::new(FrameSlot::new(timeline.clone()));
-    if let Some(frame) = pool.draw(&mut |pixels, stride| first.write_bgra(pixels, stride))? {
-        slot.push(frame, platform.now());
-    }
-    // Set when the key changes.
-    let changed = Arc::new((Mutex::new(false), Condvar::new()));
+    // Subscribe before reading the initial value so a write racing with
+    // initial rendering or pool creation cannot leave the source stale.
+    let changed = Arc::new((Lock::new(false), Condvar::new()));
     let key: Arc<str> = key.into();
     let listening = data.listen({
         let (changed, key) = (changed.clone(), key.clone());
@@ -2534,7 +2835,18 @@ fn text_data<P: Platform>(
             }
         })
     });
-    let generator = Generator::spawn_with_warning(warning.clone(), {
+    let first_text = data.text(&key);
+    let first_rendered = text::render_checked(settings, &first_text);
+    let first = first_rendered.picture;
+    let warning = Arc::new(Lock::new(first_rendered.warning));
+    let (width, height) = (first.width, first.height);
+    let mut pool = platform.frame_pool(width, height)?;
+    let slot = Arc::new(FrameSlot::new(timeline.clone()));
+    if let Some(frame) = pool.draw(&mut |pixels, stride| first.write_bgra(pixels, stride))? {
+        slot.push(frame, platform.now());
+    }
+    let wake_stop = changed.clone();
+    let generator = Generator::spawn_with_warning("src-text-data", warning.clone(), {
         let (platform, slot, data, settings) = (
             platform.clone(),
             slot.clone(),
@@ -2550,12 +2862,12 @@ fn text_data<P: Platform>(
             while !stop.load(Ordering::SeqCst) {
                 {
                     let (flag, wake) = &*changed;
-                    let mut flag = flag.lock();
-                    while !*flag {
-                        wake.wait_for(&mut flag, TEXT_DATA_WAIT);
-                        if stop.load(Ordering::SeqCst) {
-                            return;
-                        }
+                    let flag = flag.lock();
+                    let mut flag = wake
+                        .wait_while(flag, |f| !*f && !stop.load(Ordering::SeqCst))
+                        .unwrap_or_else(|e| e.into_inner());
+                    if stop.load(Ordering::SeqCst) {
+                        return;
                     }
                     *flag = false;
                 }
@@ -2564,7 +2876,17 @@ fn text_data<P: Platform>(
                 if let Some(since) = drawn.map(|at| at.elapsed())
                     && since < interval
                 {
-                    thread::sleep(interval - since);
+                    let (flag, wake) = &*changed;
+                    let flag = flag.lock();
+                    let (flag, _) = wake
+                        .wait_timeout_while(flag, interval - since, |_| {
+                            !stop.load(Ordering::SeqCst)
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                    drop(flag);
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                 }
                 let text = data.text(&key);
                 if text == shown {
@@ -2586,11 +2908,19 @@ fn text_data<P: Platform>(
                     pool.draw(&mut |pixels, stride| picture.write_bgra(pixels, stride))
                 {
                     slot.push(frame, platform.now());
+                    shown = text;
+                } else {
+                    // Retry after one frame interval instead of marking an
+                    // undrawn value as shown.
+                    *changed.0.lock() = true;
                 }
-                shown = text;
                 drawn = Some(Instant::now());
             }
         }
+    })
+    .on_stop(move || {
+        *wake_stop.0.lock() = true;
+        wake_stop.1.notify_all();
     });
     Ok(Opened {
         video: Some(Video {
@@ -2662,7 +2992,7 @@ fn text_countdown<P: Platform>(
     let mut shown = countdown_text(whole);
     let first_rendered = text::render_checked(settings, &shown);
     let first = first_rendered.picture;
-    let warning = Arc::new(Mutex::new(first_rendered.warning));
+    let warning = Arc::new(Lock::new(first_rendered.warning));
     let mut settings = settings.clone();
     settings.width = Some(first.width);
     settings.height = Some(first.height);
@@ -2671,7 +3001,7 @@ fn text_countdown<P: Platform>(
     if let Some(frame) = pool.draw(&mut |pixels, stride| first.write_bgra(pixels, stride))? {
         slot.push(frame, platform.now());
     }
-    let generator = Generator::spawn_with_warning(warning.clone(), {
+    let generator = Generator::spawn_with_warning("src-countdown", warning.clone(), {
         let (platform, slot) = (platform.clone(), slot.clone());
         let (id, timeline) = (id.to_string(), timeline.clone());
         move |stop| {
@@ -2717,10 +3047,15 @@ fn text_countdown<P: Platform>(
                         continue;
                     }
                 }
-                timeline.wait_air_change(seq, COUNTDOWN_POLL, stop);
+                if text != shown {
+                    timeline.wait_air_change(seq, COUNTDOWN_POLL, stop);
+                } else {
+                    timeline.wait_air(seq, stop);
+                }
             }
         }
-    });
+    })
+    .wake_timeline(timeline);
     Ok(Opened {
         warning: None,
         video: Some(Video {
@@ -2747,7 +3082,7 @@ fn media<P: Platform>(
     settings: &MediaSource,
     setup: &Setup,
     timeline: &Arc<Timeline>,
-    stinger: Option<(MediaInfo, Arc<Mutex<StingerAudio>>)>,
+    stinger: Option<(MediaInfo, Arc<parking_lot::Mutex<StingerAudio>>)>,
 ) -> Result<Opened<P>> {
     let files: Vec<std::path::PathBuf> = settings.files.iter().map(|f| expand_home(f)).collect();
     // Every file is checked now, so a missing one fails before recording.
@@ -2797,7 +3132,7 @@ fn media<P: Platform>(
             // this holds at most seven of macOS's base eight production
             // buffers. A decoder adds its own reorder depth to that budget.
             let mut slot = FrameSlot::with_capacity(timeline.clone(), 5);
-            slot.ahead = Some(Mutex::new(VecDeque::with_capacity(2)));
+            slot.ahead = Some(Lock::new(VecDeque::with_capacity(2)));
             let slot = Arc::new(slot);
             // The first frame now, so the source is ready at once.
             let first = playlist
@@ -2813,98 +3148,83 @@ fn media<P: Platform>(
             // source opened or reopened while already on air starts now in
             // sync rather than bursting from an earlier activation time.
             playlist.opened_at = platform.now();
-            generators.push(Generator::spawn({
-                let (platform, slot, timeline, playlist) = (
-                    platform.clone(),
-                    slot.clone(),
-                    timeline.clone(),
-                    playlist.clone(),
-                );
-                move |stop| {
-                    // Decode the following frame promptly too (#126).
-                    platform.real_time_thread();
-                    // Reported like a capture that stopped, so the engine
-                    // says so and opens it again once the file is back.
-                    let failed = |err: anyhow::Error| slot.stop(format!("{err:#}"));
-                    playlist.run(
-                        &platform,
-                        &timeline,
-                        MediaPart::Video,
-                        stop,
-                        &failed,
-                        |reader, base, on| {
-                            let ahead = slot.ahead.as_ref().expect("media slot");
-                            let mut ended = false;
-                            loop {
-                                if stop.load(Ordering::SeqCst) || !on() {
-                                    ahead.lock().clear();
-                                    return Ok(false);
-                                }
-                                // Keep two pictures decoded before pacing
-                                // delivery. A transient decoder stall must
-                                // not hide the next presentation's picture.
-                                if !ended && ahead.lock().len() < 2 {
-                                    let Some((frame, at)) = reader.next_video()? else {
-                                        // On a looping playlist, open the
-                                        // next file while this one's last
-                                        // picture is still queued. Reorder
-                                        // priming must not start at its first
-                                        // presentation deadline.
-                                        if playlist.repeat {
-                                            return Ok(true);
-                                        }
-                                        ended = true;
-                                        continue;
-                                    };
-                                    if !on() {
-                                        ahead.lock().clear();
-                                        return Ok(false);
-                                    }
-                                    let pts = base + at.div_f64(speed);
-                                    ahead.lock().push_back((frame, pts));
-                                    continue;
-                                }
-                                let Some(pts) = ahead.lock().front().map(|(_, at)| *at) else {
-                                    if ended {
-                                        return Ok(true);
-                                    }
-                                    continue;
-                                };
+            generators.push(
+                Generator::spawn("src-media-video", {
+                    let (platform, slot, timeline, playlist) = (
+                        platform.clone(),
+                        slot.clone(),
+                        timeline.clone(),
+                        playlist.clone(),
+                    );
+                    move |stop| {
+                        // Decode the following frame promptly too (#126).
+                        platform.real_time_thread();
+                        // Reported like a capture that stopped, so the engine
+                        // says so and opens it again once the file is back.
+                        let failed = |err: anyhow::Error| slot.stop(format!("{err:#}"));
+                        playlist.run(
+                            &platform,
+                            &timeline,
+                            MediaPart::Video,
+                            stop,
+                            &failed,
+                            |reader, base, on| {
+                                let ahead = slot.ahead.as_ref().expect("media slot");
+                                let mut ended = false;
                                 loop {
                                     if stop.load(Ordering::SeqCst) || !on() {
-                                        ahead.lock().clear();
+                                        clear_ahead(ahead);
                                         return Ok(false);
                                     }
-                                    let now = platform.now();
-                                    if now >= pts {
-                                        break;
+                                    // Keep two pictures decoded before pacing
+                                    // delivery. A transient decoder stall must
+                                    // not hide the next presentation's picture.
+                                    if !ended && ahead.lock().len() < 2 {
+                                        let Some((frame, at)) = reader.next_video()? else {
+                                            // On a looping playlist, open the
+                                            // next file while this one's last
+                                            // picture is still queued. Reorder
+                                            // priming must not start at its first
+                                            // presentation deadline.
+                                            if playlist.repeat {
+                                                return Ok(true);
+                                            }
+                                            ended = true;
+                                            continue;
+                                        };
+                                        if stop.load(Ordering::SeqCst) || !on() {
+                                            clear_ahead(ahead);
+                                            return Ok(false);
+                                        }
+                                        let pts = base + at.div_f64(speed);
+                                        ahead.lock().push_back((frame, pts));
+                                        continue;
                                     }
-                                    // A restart cancels its pending frame
-                                    // even in a low-frame-rate file.
-                                    let until = if playlist.restart {
-                                        pts.min(now + Duration::from_millis(5))
-                                    } else {
-                                        pts
+                                    let Some(pts) = ahead.lock().front().map(|(_, at)| *at) else {
+                                        if ended {
+                                            return Ok(true);
+                                        }
+                                        continue;
                                     };
-                                    if !sleep_until(&platform, &mut clock, until, stop) {
-                                        ahead.lock().clear();
+                                    // A restart cancels its pending frame even
+                                    // in a low-frame-rate file without 5 ms polling.
+                                    if !sleep_until_on(
+                                        &platform, &mut clock, &timeline, pts, stop, on,
+                                    ) {
+                                        clear_ahead(ahead);
                                         return Ok(false);
                                     }
-                                }
-                                let mut pending = ahead.lock();
-                                let Some((frame, pts)) = pending.pop_front() else {
-                                    // A second canvas can clear the shared
-                                    // slot without ending this activation.
-                                    // Discard only this picture; on() above
+                                    // A second canvas can clear the shared slot
+                                    // without ending this activation; on() above
                                     // decides whether the play has ended.
-                                    continue;
-                                };
-                                slot.push(frame, pts);
-                            }
-                        },
-                    );
-                }
-            }));
+                                    slot.promote_ahead();
+                                }
+                            },
+                        );
+                    }
+                })
+                .wake_timeline(timeline),
+            );
             Some(Video {
                 slot,
                 width,
@@ -2920,9 +3240,10 @@ fn media<P: Platform>(
         let mut clock = timeline
             .clocks
             .start(format!("source:{id}:audio"), Duration::from_millis(10));
+        let wake = timeline.clone();
         let platform = platform.clone();
         let timeline = timeline.clone();
-        generators.push(Generator::spawn(move |stop| {
+        let generator = Generator::spawn("src-stinger-aud", move |stop| {
             platform.audio_thread();
             playlist.run(
                 &platform,
@@ -2930,7 +3251,11 @@ fn media<P: Platform>(
                 MediaPart::Audio,
                 stop,
                 &|err| {
-                    isocast_diagnostics::diagnostic!("warn"; "could not play {} audio: {err:#}", playlist.id);
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "could not play {} audio: {err:#}",
+                        playlist.id
+                    );
                 },
                 |reader, began, on| {
                     while !stop.load(Ordering::SeqCst) && on() {
@@ -2960,10 +3285,12 @@ fn media<P: Platform>(
                             }
                         }
                     }
-                    Ok(true)
+                    Ok(!stop.load(Ordering::SeqCst) && on())
                 },
             );
-        }));
+        })
+        .wake_timeline(&wake);
+        generators.push(generator);
         None
     } else {
         let mut clock = timeline
@@ -2973,50 +3300,64 @@ fn media<P: Platform>(
         // Files are ready at once.
         feed.started.store(true, Ordering::SeqCst);
         let (tx, chunks) = sync_channel::<(Arc<[f32]>, Time)>(AUDIO_QUEUE);
-        generators.push(Generator::spawn({
-            let (platform, timeline, playlist, feed) = (
-                platform.clone(),
-                timeline.clone(),
-                playlist.clone(),
-                feed.clone(),
-            );
-            move |stop| {
-                platform.audio_thread();
-                let failed = |err: anyhow::Error| {
-                    feed.stopped.lock().get_or_insert(format!("{err:#}"));
-                };
-                playlist.run(
-                    &platform,
-                    &timeline,
-                    MediaPart::Audio,
-                    stop,
-                    &failed,
-                    |reader, base, on| {
-                        while let Some((samples, at)) = reader.next_audio()? {
-                            if !on() {
-                                return Ok(false);
-                            }
-                            let samples = resample(&samples, 2, speed);
-                            let pts = base + at.div_f64(speed);
-                            // A decoder buffer can span most of the mixer's 200 ms
-                            // delay, or exceed it at slow speeds. Release the played
-                            // samples every 10 ms, including the final partial block.
-                            for (i, chunk) in samples.chunks(2 * AUDIO_CHUNK as usize).enumerate() {
-                                let first = i as u64 * AUDIO_CHUNK;
-                                let end = first + (chunk.len() / 2) as u64;
-                                let until = pts.add_ticks(end, SAMPLE_RATE);
-                                if !sleep_until(&platform, &mut clock, until, stop) || !on() {
+        generators.push(
+            Generator::spawn("src-media-audio", {
+                let (platform, timeline, playlist, feed) = (
+                    platform.clone(),
+                    timeline.clone(),
+                    playlist.clone(),
+                    feed.clone(),
+                );
+                move |stop| {
+                    platform.audio_thread();
+                    let failed = |err: anyhow::Error| {
+                        feed.stopped.lock().get_or_insert(format!("{err:#}"));
+                    };
+                    playlist.run(
+                        &platform,
+                        &timeline,
+                        MediaPart::Audio,
+                        stop,
+                        &failed,
+                        |reader, base, on| {
+                            let mut resampler = Resampler::new(2, speed);
+                            while !stop.load(Ordering::SeqCst) && on() {
+                                let Some((samples, at)) = reader.next_audio()? else {
+                                    break;
+                                };
+                                if stop.load(Ordering::SeqCst) || !on() {
                                     return Ok(false);
                                 }
-                                let at = pts.add_ticks(first, SAMPLE_RATE);
-                                let _ = tx.try_send((chunk.into(), at));
+                                let (samples, pts) = resampler.process(samples, base, at);
+                                // A decoder buffer can span most of the mixer's 200 ms
+                                // delay, or exceed it at slow speeds. Release the played
+                                // samples every 10 ms, including the final partial block.
+                                for (i, chunk) in
+                                    samples.chunks(2 * AUDIO_CHUNK as usize).enumerate()
+                                {
+                                    let first = i as u64 * AUDIO_CHUNK;
+                                    let end = first + (chunk.len() / 2) as u64;
+                                    let until = pts.add_ticks(end, SAMPLE_RATE);
+                                    if !sleep_until_on(
+                                        &platform, &mut clock, &timeline, until, stop, on,
+                                    ) {
+                                        return Ok(false);
+                                    }
+                                    let at = pts.add_ticks(first, SAMPLE_RATE);
+                                    if let Err(TrySendError::Full(_)) =
+                                        tx.try_send((chunk.into(), at))
+                                    {
+                                        feed.dropped.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
                             }
-                        }
-                        Ok(true)
-                    },
-                );
-            }
-        }));
+                            Ok(!stop.load(Ordering::SeqCst) && on())
+                        },
+                    );
+                }
+            })
+            .wake_timeline(timeline),
+        );
         Some(Audio {
             feed,
             chunks,
@@ -3047,7 +3388,7 @@ pub(crate) fn stinger<P: Platform>(
     id: &str,
     file: &str,
     timeline: &Arc<Timeline>,
-    sound: &Arc<Mutex<StingerAudio>>,
+    sound: &Arc<parking_lot::Mutex<StingerAudio>>,
 ) -> Result<Stinger<P>> {
     let kind = SourceKind::Media(MediaSource {
         files: vec![file.to_string()],
@@ -3084,7 +3425,7 @@ fn stinger_native<P: Platform>(
     id: &str,
     file: &str,
     timeline: &Arc<Timeline>,
-    sound: Arc<Mutex<StingerAudio>>,
+    sound: Arc<parking_lot::Mutex<StingerAudio>>,
 ) -> Result<Stinger<P>> {
     let info = platform.media_info(&expand_home(file))?;
     if info.video.is_none() {
@@ -3121,7 +3462,7 @@ struct Playlist {
     repeat: bool,
     /// Play from the start each time it comes on air, and only then.
     restart: bool,
-    stinger: Option<Arc<Mutex<StingerAudio>>>,
+    stinger: Option<Arc<parking_lot::Mutex<StingerAudio>>>,
     /// When this source instance opened, so reopening while already on air
     /// starts from now in A/V sync instead of replaying past time.
     opened_at: Time,
@@ -3168,8 +3509,16 @@ impl Playlist {
             }
             return;
         }
+        const CUE_RETRY_MIN: Duration = Duration::from_millis(250);
+        const CUE_RETRY_MAX: Duration = Duration::from_secs(5);
+        let can_cue = self.files.first().is_some_and(|(_, info)| match part {
+            MediaPart::Video => info.video.is_some(),
+            MediaPart::Audio => info.audio,
+        });
         let mut played = None;
         let mut cued = None;
+        let mut cue_retry_at: Option<Instant> = None;
+        let mut cue_backoff = CUE_RETRY_MIN;
         let activation = || {
             // Stinger pictures are cued a frame early (and shared across
             // canvases). Sound starts at the switch itself, just as the
@@ -3182,12 +3531,28 @@ impl Playlist {
             timeline.on_air_since(&self.id)
         };
         while !stop.load(Ordering::SeqCst) {
-            if cued.is_none() {
+            if can_cue && cued.is_none() && cue_retry_at.is_none_or(|at| Instant::now() >= at) {
                 cued = self.cue(platform, part);
+                if cued.is_some() {
+                    cue_retry_at = None;
+                    cue_backoff = CUE_RETRY_MIN;
+                } else {
+                    cue_retry_at = Some(Instant::now() + cue_backoff);
+                    cue_backoff = (cue_backoff * 2).min(CUE_RETRY_MAX);
+                }
             }
+            // Read `air_seq` before `activation()` so a concurrent change
+            // cannot be missed before entering the condvar wait.
+            let seq = timeline.air_seq();
             let since = activation();
             if since.is_none() || since == played {
-                thread::sleep(Duration::from_millis(5));
+                match cue_retry_at {
+                    Some(at) => {
+                        let wait = at.saturating_duration_since(Instant::now());
+                        timeline.wait_air_change(seq, wait, stop);
+                    }
+                    None => timeline.wait_air(seq, stop),
+                }
                 continue;
             }
             played = since;
@@ -3198,7 +3563,7 @@ impl Playlist {
             } else {
                 self.starts(since)
             };
-            let played = self.play(
+            let outcome = self.play(
                 platform,
                 play_start,
                 part,
@@ -3207,8 +3572,16 @@ impl Playlist {
                 |reader, base| read(reader, base, &on),
             );
             // The next time it comes on air it tries again.
-            if let Err(err) = played {
-                failed(err);
+            match outcome {
+                Ok(()) => {
+                    cue_retry_at = None;
+                    cue_backoff = CUE_RETRY_MIN;
+                }
+                Err(err) => {
+                    cue_retry_at = Some(Instant::now() + cue_backoff);
+                    cue_backoff = (cue_backoff * 2).min(CUE_RETRY_MAX);
+                    failed(err);
+                }
             }
         }
     }
@@ -3228,6 +3601,7 @@ impl Playlist {
             reader: platform.open_media(file, part).ok()?,
             video: None,
             audio: None,
+            yielded: 0,
         };
         match part {
             MediaPart::Video => cued.video = cued.reader.next_video().ok()?,
@@ -3249,9 +3623,15 @@ impl Playlist {
         mut cued: Option<Cued<P::Media>>,
         mut read: impl FnMut(&mut Cued<P::Media>, Time) -> Result<bool>,
     ) -> Result<()> {
+        let min_pass = Duration::from_secs(1) / self.fps.max(1);
         let mut base = start;
         loop {
+            let pass_start = base;
+            let mut pass_yielded = 0u64;
             for (file, info) in &self.files {
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 let has = match part {
                     MediaPart::Video => info.video.is_some(),
                     MediaPart::Audio => info.audio,
@@ -3263,18 +3643,34 @@ impl Playlist {
                             reader: platform.open_media(file, part)?,
                             video: None,
                             audio: None,
+                            yielded: 0,
                         },
                     };
-                    if !read(&mut reader, base)? {
+                    let keep = read(&mut reader, base)?;
+                    pass_yielded = pass_yielded.saturating_add(reader.yielded);
+                    if !keep {
                         return Ok(());
                     }
                 }
-                base = base + info.duration.div_f64(self.speed);
+                let step = if self.speed == 1.0 {
+                    info.duration
+                } else {
+                    Duration::try_from_secs_f64(info.duration.as_secs_f64() / self.speed)
+                        .unwrap_or(Duration::ZERO)
+                };
+                if step.as_nanos() > i64::MAX as u128 {
+                    return Ok(());
+                }
+                let next_ns = i128::from(base.as_nanos()) + step.as_nanos() as i128;
+                if next_ns > i128::from(i64::MAX) {
+                    return Ok(());
+                }
+                base = Time::from_nanos(next_ns as i64);
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
             }
-            if !self.repeat {
+            if !self.repeat || pass_yielded == 0 || base.saturating_since(pass_start) < min_pass {
                 return Ok(());
             }
         }
@@ -3286,44 +3682,122 @@ struct Cued<M: MediaReader> {
     reader: M,
     video: Option<(M::Frame, Duration)>,
     audio: Option<(Vec<f32>, Duration)>,
+    yielded: u64,
 }
 
 impl<M: MediaReader> Cued<M> {
     fn next_video(&mut self) -> Result<Option<(M::Frame, Duration)>> {
-        match self.video.take() {
-            Some(frame) => Ok(Some(frame)),
-            None => self.reader.next_video(),
+        let next = match self.video.take() {
+            Some(frame) => Some(frame),
+            None => self.reader.next_video()?,
+        };
+        if next.is_some() {
+            self.yielded = self.yielded.saturating_add(1);
         }
+        Ok(next)
     }
 
     fn next_audio(&mut self) -> Result<Option<(Vec<f32>, Duration)>> {
-        match self.audio.take() {
-            Some(samples) => Ok(Some(samples)),
-            None => self.reader.next_audio(),
+        let next = match self.audio.take() {
+            Some(samples) => Some(samples),
+            None => self.reader.next_audio()?,
+        };
+        if next
+            .as_ref()
+            .is_some_and(|(samples, _)| !samples.is_empty())
+        {
+            self.yielded = self.yielded.saturating_add(1);
         }
+        Ok(next)
     }
 }
 
-/// Interleaved `samples` played `speed` times as fast (and higher), by
-/// linear interpolation.
-fn resample(samples: &[f32], channels: usize, speed: f64) -> Vec<f32> {
-    if speed == 1.0 {
-        return samples.to_vec();
-    }
-    let frames = samples.len() / channels;
-    let out_frames = (frames as f64 / speed).floor() as usize;
-    let mut out = Vec::with_capacity(out_frames * channels);
-    for i in 0..out_frames {
-        let at = i as f64 * speed;
-        let (index, t) = (at as usize, at.fract() as f32);
-        let next = (index + 1).min(frames - 1);
-        for c in 0..channels {
-            let a = samples[index * channels + c];
-            let b = samples[next * channels + c];
-            out.push(a + (b - a) * t);
+/// Linear resampler carrying fractional phase and the previous chunk's last
+/// frame across contiguous buffers so non-1x playback does not drop sub-frame
+/// remainders. Resets on PTS discontinuities; passes `1.0x` through by value.
+struct Resampler {
+    channels: usize,
+    speed: f64,
+    tail: Vec<f32>,
+    in_origin: Option<Duration>,
+    in_frames: u64,
+    out_origin: Duration,
+    emitted: u64,
+}
+
+impl Resampler {
+    fn new(channels: usize, speed: f64) -> Self {
+        Self {
+            channels,
+            speed,
+            tail: Vec::new(),
+            in_origin: None,
+            in_frames: 0,
+            out_origin: Duration::ZERO,
+            emitted: 0,
         }
     }
-    out
+
+    fn process(&mut self, samples: Vec<f32>, base: Time, at: Duration) -> (Vec<f32>, Time) {
+        const JUMP: Duration = Duration::from_millis(5);
+        if self.speed == 1.0 || !self.speed.is_finite() || self.speed <= 0.0 {
+            return (samples, base + at);
+        }
+        let ch = self.channels;
+        let frames = samples.len() / ch;
+        if frames == 0 {
+            return (Vec::new(), base + at.div_f64(self.speed));
+        }
+        let expected = self.in_origin.map(|origin| {
+            let ns = (u128::from(self.in_frames) * 1_000_000_000 / u128::from(SAMPLE_RATE))
+                .min(u128::from(u64::MAX)) as u64;
+            origin.saturating_add(Duration::from_nanos(ns))
+        });
+        if expected.is_none_or(|exp| exp.abs_diff(at) > JUMP) {
+            self.tail.clear();
+            self.in_origin = Some(at);
+            self.in_frames = 0;
+            self.out_origin = at.div_f64(self.speed);
+            self.emitted = 0;
+        }
+        let pts = (base + self.out_origin).add_ticks(self.emitted, SAMPLE_RATE);
+        let cap = ((frames as f64 / self.speed).ceil() as usize + 1) * ch;
+        let mut out = Vec::with_capacity(cap);
+        let last_index = (frames - 1) as f64;
+        loop {
+            let pos = self.emitted as f64 * self.speed - self.in_frames as f64;
+            if pos > last_index {
+                break;
+            }
+            if pos < 0.0 && self.tail.len() == ch {
+                let t = (pos + 1.0).clamp(0.0, 1.0) as f32;
+                for (&a, &b) in self.tail.iter().zip(&samples[..ch]) {
+                    out.push(a + (b - a) * t);
+                }
+            } else {
+                let clamped = pos.max(0.0);
+                let index = clamped.floor() as usize;
+                let t = (clamped - index as f64) as f32;
+                let next = (index + 1).min(frames - 1);
+                let cur = &samples[index * ch..index * ch + ch];
+                let nxt = &samples[next * ch..next * ch + ch];
+                for (&a, &b) in cur.iter().zip(nxt) {
+                    out.push(a + (b - a) * t);
+                }
+            }
+            self.emitted += 1;
+        }
+        self.tail.clear();
+        self.tail
+            .extend_from_slice(&samples[(frames - 1) * ch..frames * ch]);
+        self.in_frames += frames as u64;
+        (out, pts)
+    }
+}
+
+fn clear_ahead<F>(ahead: &Lock<VecDeque<(F, Time)>>) {
+    let dropped = std::mem::take(&mut *ahead.lock());
+    drop(dropped);
 }
 
 /// The first frame of an image file, with any scaling warning.
@@ -3352,6 +3826,37 @@ fn sleep_until<P: Platform>(
     }
 }
 
+/// Like [`sleep_until`], also aborting when `on()` turns false. Long waits
+/// sleep on `timeline`'s condvar so deactivation or stop wakes immediately,
+/// leaving the final lead-in to the media clock against timer coalescing.
+fn sleep_until_on<P: Platform>(
+    platform: &P,
+    clock: &mut crate::pacing::MediaClock,
+    timeline: &Timeline,
+    at: Time,
+    stop: &AtomicBool,
+    on: &dyn Fn() -> bool,
+) -> bool {
+    const STEP: Duration = Duration::from_millis(20);
+    const LEAD: Duration = Duration::from_millis(80);
+    loop {
+        let seq = timeline.air_seq();
+        if stop.load(Ordering::SeqCst) || !on() {
+            return false;
+        }
+        let now = platform.now();
+        if now >= at {
+            return true;
+        }
+        let left = at.saturating_since(now);
+        if left > LEAD + STEP {
+            timeline.wait_air_change(seq, left - LEAD, stop);
+        } else {
+            clock.sleep_until(platform, at.min(now + STEP));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3365,7 +3870,7 @@ mod tests {
 
     #[derive(Default)]
     struct SpyBrowser {
-        actions: Mutex<Vec<Action>>,
+        actions: Lock<Vec<Action>>,
         changed: Condvar,
     }
 
@@ -3382,7 +3887,11 @@ mod tests {
                 if left.is_zero() {
                     break;
                 }
-                self.changed.wait_for(&mut guard, left);
+                guard = self
+                    .changed
+                    .wait_timeout(guard, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
             guard.clone()
         }
@@ -3581,6 +4090,7 @@ mod tests {
         );
 
         stop.store(true, Ordering::SeqCst);
+        timeline.notify_air();
         handle.join().unwrap();
     }
 
@@ -3629,6 +4139,7 @@ mod tests {
         );
 
         stop.store(true, Ordering::SeqCst);
+        timeline.notify_air();
         handle.join().unwrap();
     }
 
@@ -3656,6 +4167,168 @@ mod tests {
         assert_eq!(actions, vec![Action::Refresh]);
 
         stop.store(true, Ordering::SeqCst);
+        timeline.notify_air();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn slot_rejects_stale_before_counting_recovers_poison_and_drops_unlocked() {
+        let timeline = started_timeline();
+        let cover = Arc::new(crate::cover::Cover::default());
+        let slot = Arc::new(FrameSlot::program(timeline.clone(), &cover));
+        let t1 = Time::from_nanos(1_000_000);
+        let t2 = Time::from_nanos(2_000_000);
+        slot.push_program(1u32, t1, 0);
+        assert_eq!(slot.captured.load(Ordering::Relaxed), 1);
+        assert_eq!(slot.peek_until_timed(t1), Some((1, t1)));
+        assert_eq!(slot.peek_between(t1, t2), Some((1, t1)));
+        // Stale generation is rejected without bumping counters, and `peek_*` hides old frames.
+        cover.on(t2, false);
+        assert_eq!(slot.peek_until_timed(t2), None);
+        assert_eq!(slot.peek_between(t1, t2), None);
+        slot.push_program(2u32, t2, 0);
+        assert_eq!(slot.captured.load(Ordering::Relaxed), 1);
+        assert_eq!(slot.delivered(), 1);
+        // Program slot records the session cover on the timeline.
+        assert!(timeline.cover.get().is_some());
+
+        // Evicted and cleared frames drop without holding `on_air`, `ahead` or `frames`.
+        type WeakSlot = std::sync::Weak<FrameSlot<DropCheck>>;
+        #[derive(Clone)]
+        struct DropCheck(Arc<OnceLock<WeakSlot>>, Arc<AtomicBool>);
+        impl Drop for DropCheck {
+            fn drop(&mut self) {
+                if let Some(slot) = self.0.get().and_then(std::sync::Weak::upgrade) {
+                    let free = slot.frames.try_lock().is_ok()
+                        && slot.ahead.as_ref().is_none_or(|a| a.0.try_lock().is_ok())
+                        && slot.timeline.on_air.0.try_lock().is_ok();
+                    if !free {
+                        self.1.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        let locked_on_drop = Arc::new(AtomicBool::new(false));
+        let holder = Arc::new(OnceLock::new());
+        let mut raw = FrameSlot::with_capacity(started_timeline(), 1);
+        raw.ahead = Some(Lock::new(VecDeque::new()));
+        let check_slot = Arc::new(raw);
+        let _ = holder.set(Arc::downgrade(&check_slot));
+        let mk = || DropCheck(holder.clone(), locked_on_drop.clone());
+        check_slot.push(mk(), t1);
+        check_slot.push(mk(), t2);
+        check_slot
+            .ahead
+            .as_ref()
+            .unwrap()
+            .lock()
+            .push_back((mk(), t2));
+        assert!(check_slot.promote_ahead());
+        check_slot.clear_if_inactive("unused");
+        assert!(!locked_on_drop.load(Ordering::SeqCst));
+
+        // Poisoned `frames` does not keep `waiting_for_screen` stuck forever.
+        let screen = FrameSlot {
+            screen_running: Some(AtomicBool::new(true)),
+            ..FrameSlot::new(started_timeline())
+        };
+        screen.push("fresh", t2);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = screen.frames.lock().unwrap();
+            panic!("poison");
+        }));
+        assert!(!screen.waiting_for_screen(t1, t2));
+
+        // Two arrivals within <1 ms report 0.0 instead of infinity.
+        let now = Instant::now();
+        {
+            let mut arrivals = screen.arrivals.lock();
+            arrivals.clear();
+            arrivals.push_back(now);
+            arrivals.push_back(now);
+        }
+        assert_eq!(screen.received_fps(), 0.0);
+    }
+
+    #[test]
+    fn pattern_bounds_current_tick_audio_drops_and_resampler_continuity() {
+        let ok = TestPatternSource {
+            width: 320,
+            height: 180,
+            fps: 60,
+        };
+        assert!(validate_test_pattern("bars", &ok).is_ok());
+        for (width, height, fps) in [
+            (0, 180, 60),
+            (321, 180, 60),
+            (8194, 180, 60),
+            (u32::MAX, 2, 60),
+            (320, 180, 0),
+            (320, 180, 241),
+        ] {
+            let bad = TestPatternSource { width, height, fps };
+            assert!(validate_test_pattern("bars", &bad).is_err(), "{bad:?}");
+        }
+
+        let start = Time::from_nanos(1_000_000_000);
+        assert_eq!(current_tick(start, Time::from_nanos(0), 60), 0);
+        assert_eq!(
+            current_tick(start, start + Duration::from_millis(6), 100),
+            0
+        );
+        assert_eq!(
+            current_tick(start, start + Duration::from_secs(7200), 100),
+            720_000
+        );
+
+        let (feed, sink, _rx) = audio_feed("mic");
+        for _ in 0..AUDIO_QUEUE + 3 {
+            (sink.samples)(&[0.0, 0.0], start);
+        }
+        assert!(feed.started.load(Ordering::SeqCst));
+        assert_eq!(feed.dropped.load(Ordering::Relaxed), 3);
+
+        // 3 * 1024 stereo frames at 1.5x yield exactly 2048 frames with linear
+        // interpolation across chunk boundaries, and reset on a PTS jump.
+        let mut r = Resampler::new(2, 1.5);
+        let mut total = 0usize;
+        let mut out_all = Vec::new();
+        for c in 0..3u64 {
+            let mut chunk = Vec::with_capacity(1024 * 2);
+            for i in 0..1024u64 {
+                let v = (c * 1024 + i) as f32;
+                chunk.extend([v, v]);
+            }
+            let at = Duration::from_nanos(c * 1024 * 1_000_000_000 / u64::from(SAMPLE_RATE));
+            let (out, pts) = r.process(chunk, start, at);
+            assert_eq!(pts, start.add_ticks(total as u64, SAMPLE_RATE));
+            total += out.len() / 2;
+            out_all.extend(out.iter().step_by(2).copied());
+        }
+        assert_eq!(total, 2048);
+        assert!((out_all[1365] - 2047.5).abs() < 1e-3, "{}", out_all[1365]);
+        let (jumped, pts) = r.process(vec![10.0, 10.0, 20.0, 20.0], start, Duration::from_secs(3));
+        assert_eq!(pts, start + Duration::from_secs(2));
+        assert_eq!(jumped, [10.0, 10.0]);
+
+        // 1.0x returns the input buffer without cloning.
+        let mut unity = Resampler::new(2, 1.0);
+        let buf = vec![1.0, 2.0, 3.0, 4.0];
+        let ptr = buf.as_ptr();
+        let (same, pts) = unity.process(buf, start, Duration::from_millis(10));
+        assert_eq!(same.as_ptr(), ptr);
+        assert_eq!(pts, start + Duration::from_millis(10));
+
+        // Dropping a Generator runs `on_stop` and wakes a blocked `wait_air`.
+        let tl = started_timeline();
+        let tl_run = tl.clone();
+        let worker = Generator::spawn("src-test-wake", move |stop| {
+            let seq = tl_run.air_seq();
+            tl_run.wait_air(seq, stop);
+        })
+        .wake_timeline(&tl);
+        let began = Instant::now();
+        drop(worker);
+        assert!(began.elapsed() < Duration::from_secs(2));
     }
 }
