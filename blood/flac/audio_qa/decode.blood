@@ -1,0 +1,396 @@
+/// Streaming WAV (PCM 8/16/24/32-bit, IEEE f32, `WAVE_FORMAT_EXTENSIBLE`) and
+/// raw PCM (`f32le`, `s16le`, `s24le`) loader with exact integer full-scale
+/// clipping and non-finite sample tracking.
+namespace isocast_audio_qa
+
+@derive(Eq, Show)
+pub struct QaError {
+    pub field: str
+    pub message: str
+}
+
+pub fn qerr(field: str, message: str) -> QaError {
+    QaError { field: field.clone(), message: message.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SampleKind {
+    U8,
+    S16,
+    S24,
+    S32,
+    F32,
+}
+
+pub struct DecodedAudio {
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub format_label: str
+    pub frames: u64
+    /// For 1 ch, stored as `[x0, 0, x1, 0, ...]` so `audio.analyze_qa_loop`
+    /// measures exact 1-channel BS.1770-4 loudness without a +3.01 dB boost.
+    /// For 2 ch, `[L0, R0, ...]`. For 3..=8 ch, interleaved `frames * channels`.
+    pub samples: Vec<f32>
+    pub clipped_samples: u64
+    pub clipped_runs: u64
+    pub clipped_per_channel: [u64; 8]
+    pub non_finite_samples: u64
+}
+
+@derive(Copy)
+priv struct PcmSpec {
+    sample_rate: u32
+    channels: u16
+    bits_per_sample: u16
+    kind: SampleKind
+    data_off: u64
+    data_len: u64
+}
+
+priv const KS_TAIL: [u8; 14] = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]
+
+priv fn kind_bytes(k: SampleKind) -> u64 {
+    match k {
+        .U8 => 1u64,
+        .S16 => 2u64,
+        .S24 => 3u64,
+        .S32 => 4u64,
+        .F32 => 4u64,
+    }
+}
+
+priv fn kind_label(k: SampleKind, is_wav: bool) -> str {
+    if is_wav {
+        match k {
+            .U8 => "wav/u8",
+            .S16 => "wav/s16le",
+            .S24 => "wav/s24le",
+            .S32 => "wav/s32le",
+            .F32 => "wav/f32le",
+        }
+    } else {
+        match k {
+            .U8 => "u8",
+            .S16 => "s16le",
+            .S24 => "s24le",
+            .S32 => "s32le",
+            .F32 => "f32le",
+        }
+    }
+}
+
+priv fn parse_wav_fmt(fv: [u8]) -> (u32, u16, u16, SampleKind) fails { QaError } {
+    if fv.len() < 16u64 { fail qerr("input.fmt", "WAV fmt chunk shorter than 16 bytes") }
+    let tag = std.bytes.load_u16_le(fv, 0)
+    let ch = std.bytes.load_u16_le(fv, 2)
+    let sr = std.bytes.load_u32_le(fv, 4)
+    let align = std.bytes.load_u16_le(fv, 12)
+    let bps = std.bytes.load_u16_le(fv, 14)
+    let code = if tag == 0xfffeu16 {
+        if fv.len() < 40u64 { fail qerr("input.fmt", "WAVE_FORMAT_EXTENSIBLE chunk must be >= 40 bytes") }
+        let vb = std.bytes.load_u16_le(fv, 18)
+        if vb != 0u16 && vb != bps {
+            fail qerr("input.fmt.valid_bits", "unsupported valid bits $vb (expected $bps)")
+        }
+        if !std.bytes.eq(fv[26..40], KS_TAIL) {
+            fail qerr("input.fmt.subformat", "unsupported WAVE_FORMAT_EXTENSIBLE GUID")
+        }
+        std.bytes.load_u16_le(fv, 24)
+    } else {
+        tag
+    }
+    let kind: SampleKind = if code == 1u16 && bps == 8u16 {
+        .U8
+    } else if code == 1u16 && bps == 16u16 {
+        .S16
+    } else if code == 1u16 && bps == 24u16 {
+        .S24
+    } else if code == 1u16 && bps == 32u16 {
+        .S32
+    } else if code == 3u16 && bps == 32u16 {
+        .F32
+    } else {
+        fail qerr("input.fmt", "unsupported WAV encoding tag=$code bits=$bps (valid: PCM 8/16/24/32, float 32)")
+    }
+    if ch == 0u16 || ch > 8u16 {
+        fail qerr("input.fmt.channels", "unsupported channel count $ch (valid: 1..=8)")
+    }
+    if sr == 0u32 || sr > 1_048_575u32 {
+        fail qerr("input.fmt.sample_rate", "unsupported sample rate $sr (valid: 1..=1048575)")
+    }
+    let want = ch.to_u64() * kind_bytes(kind)
+    if align.to_u64() != want {
+        fail qerr("input.fmt.block_align", "block_align $align does not match $want")
+    }
+    (sr, ch, bps, kind)
+}
+
+priv fn parse_wav_spec_fd(fd: std.os.Fd, file_len: u64) -> PcmSpec needs { std.sys.Fs } fails { QaError, std.sys.IoError } {
+    if file_len < 44u64 { fail qerr("input", "WAV file is shorter than 44 bytes") }
+    let h = std.sys.Fs.read_exact_at(fd, 0u64, 12u64)?
+    if !std.bytes.eq(h.view_of()[0..4], b"RIFF") || !std.bytes.eq(h.view_of()[8..12], b"WAVE") {
+        fail qerr("input", "expected RIFF/WAVE header (pass --format f32le|s16le|s24le for raw PCM)")
+    }
+    let rend = 8u64 + std.bytes.load_u32_le(h.view_of(), 4).to_u64()
+    let limit = if rend < file_len { rend } else { file_len }
+    let saw_fmt = false
+    let saw_data = false
+    let sr = 0u32
+    let ch = 0u16
+    let bps = 0u16
+    let kind = SampleKind.S16
+    let data_off = 0u64
+    let data_len = 0u64
+    let off = 12u64
+    while off + 8u64 <= limit {
+        let chdr = std.sys.Fs.read_exact_at(fd, off, 8u64)?
+        let csz = std.bytes.load_u32_le(chdr.view_of(), 4).to_u64()
+        let boff = off + 8u64
+        if csz > file_len - boff { fail qerr("input", "truncated WAV chunk at offset $off") }
+        if std.bytes.eq(chdr.view_of()[0..4], b"fmt ") {
+            if csz > 4096u64 { fail qerr("input.fmt", "WAV fmt chunk too large ($csz bytes)") }
+            let fb = std.sys.Fs.read_exact_at(fd, boff, csz)?
+            let (s, c, b, k) = parse_wav_fmt(fb.view_of())?
+            sr = s; ch = c; bps = b; kind = k; saw_fmt = true
+        } else if std.bytes.eq(chdr.view_of()[0..4], b"data") {
+            data_off = boff; data_len = csz; saw_data = true
+            if saw_fmt { break }
+        }
+        let pad = csz + (csz & 1u64)
+        if pad > limit - boff { break }
+        off = boff + pad
+    }
+    if !saw_fmt { fail qerr("input", "WAV file is missing a fmt chunk") }
+    if !saw_data { fail qerr("input", "WAV file is missing a data chunk") }
+    let stride = ch.to_u64() * kind_bytes(kind)
+    if data_len % stride != 0u64 {
+        fail qerr("input.data", "WAV data length $data_len is not a multiple of frame stride $stride")
+    }
+    PcmSpec { sample_rate: sr, channels: ch, bits_per_sample: bps, kind, data_off, data_len }
+}
+
+priv fn raw_spec(fmt_name: str, rate: u32, channels: u32, len: u64) -> PcmSpec fails { QaError } {
+    let (kind, bps) = if fmt_name == "s16le" {
+        (SampleKind.S16, 16u16)
+    } else if fmt_name == "s24le" {
+        (SampleKind.S24, 24u16)
+    } else if fmt_name == "f32le" {
+        (SampleKind.F32, 32u16)
+    } else {
+        fail qerr("--format", "invalid format '$fmt_name' (valid: auto, wav, f32le, s16le, s24le)")
+    }
+    if rate == 0u32 || rate > 1_048_575u32 {
+        fail qerr("--rate", "invalid sample rate $rate (valid: 1..=1048575)")
+    }
+    if channels == 0u32 || channels > 8u32 {
+        fail qerr("--channels", "invalid channel count $channels (valid: 1..=8)")
+    }
+    let stride = channels.to_u64() * kind_bytes(kind)
+    if len % stride != 0u64 {
+        fail qerr("input", "raw PCM length $len is not a multiple of frame stride $stride")
+    }
+    PcmSpec { sample_rate: rate, channels: channels.to_u16(), bits_per_sample: bps, kind, data_off: 0u64, data_len: len }
+}
+
+priv fn parse_wav_spec_slice(data: [u8]) -> PcmSpec fails { QaError } {
+    let flen = data.len()
+    if flen < 44u64 { fail qerr("input", "WAV input is shorter than 44 bytes") }
+    if !std.bytes.eq(data[0..4], b"RIFF") || !std.bytes.eq(data[8..12], b"WAVE") {
+        fail qerr("input", "expected RIFF/WAVE header (pass --format f32le|s16le|s24le for raw PCM)")
+    }
+    let rend = 8u64 + std.bytes.load_u32_le(data, 4).to_u64()
+    let limit = if rend < flen { rend } else { flen }
+    let saw_fmt = false
+    let saw_data = false
+    let sr = 0u32
+    let ch = 0u16
+    let bps = 0u16
+    let kind = SampleKind.S16
+    let data_off = 0u64
+    let data_len = 0u64
+    let off = 12u64
+    while off + 8u64 <= limit {
+        let csz = std.bytes.load_u32_le(data, off + 4u64).to_u64()
+        let boff = off + 8u64
+        if csz > flen - boff { fail qerr("input", "truncated WAV chunk at offset $off") }
+        if std.bytes.eq(data[off..off + 4u64], b"fmt ") {
+            if csz > 4096u64 { fail qerr("input.fmt", "WAV fmt chunk too large ($csz bytes)") }
+            let (s, c, b, k) = parse_wav_fmt(data[boff..boff + csz])?
+            sr = s; ch = c; bps = b; kind = k; saw_fmt = true
+        } else if std.bytes.eq(data[off..off + 4u64], b"data") {
+            data_off = boff; data_len = csz; saw_data = true
+            if saw_fmt { break }
+        }
+        let pad = csz + (csz & 1u64)
+        if pad > limit - boff { break }
+        off = boff + pad
+    }
+    if !saw_fmt { fail qerr("input", "WAV input is missing a fmt chunk") }
+    if !saw_data { fail qerr("input", "WAV input is missing a data chunk") }
+    let stride = ch.to_u64() * kind_bytes(kind)
+    if data_len % stride != 0u64 {
+        fail qerr("input.data", "WAV data length $data_len is not a multiple of frame stride $stride")
+    }
+    PcmSpec { sample_rate: sr, channels: ch, bits_per_sample: bps, kind, data_off, data_len }
+}
+
+priv fn decode_chunk_into(
+    raw: [u8],
+    kind: SampleKind,
+    channels: u64,
+    mut out: DecodedAudio,
+    mut in_clip_run: bool,
+) {
+    let wb = kind_bytes(kind)
+    let stride = channels * wb
+    let nframes = raw.len() / stride
+    let mono = channels == 1u64
+    for fi in 0..nframes {
+        let base = fi * stride
+        let frame_clip = false
+        for c in 0..channels {
+            let off = base + c * wb
+            let clipped = false
+            let v: f32 = match kind {
+                .S16 => {
+                    let s = std.bytes.load_i16_le(raw, off).to_i32()
+                    if s == 32767i32 || s == -32768i32 { clipped = true }
+                    s.to_f32() * (1.0 / 32768.0)
+                },
+                .S24 => {
+                    let s = std.bytes.load_i24_le(raw, off)
+                    if s == 8_388_607i32 || s == -8_388_608i32 { clipped = true }
+                    s.to_f32() * (1.0 / 8_388_608.0)
+                },
+                .F32 => {
+                    let x = std.f32.from_bits(std.bytes.load_u32_le(raw, off))
+                    if !std.f32.is_finite(x) {
+                        out.non_finite_samples += 1u64
+                    } else if x >= 1.0 || x <= -1.0 {
+                        clipped = true
+                    }
+                    x
+                },
+                .S32 => {
+                    let s = std.bytes.load_i32_le(raw, off)
+                    if s == 2_147_483_647i32 || s == -2_147_483_648i32 { clipped = true }
+                    (s.to_f64() / 2_147_483_648.0).to_f32()
+                },
+                .U8 => {
+                    let b = raw[off]
+                    if b == 0u8 || b == 255u8 { clipped = true }
+                    (b.to_i32() - 128i32).to_f32() * (1.0 / 128.0)
+                },
+            }
+            if clipped {
+                out.clipped_samples += 1u64
+                out.clipped_per_channel[c] += 1u64
+                frame_clip = true
+            }
+            out.samples.push(v)
+        }
+        if mono { out.samples.push(0.0) }
+        if frame_clip {
+            if !in_clip_run { out.clipped_runs += 1u64; in_clip_run = true }
+        } else {
+            in_clip_run = false
+        }
+    }
+}
+
+priv fn new_decoded(spec: PcmSpec, is_wav: bool, max_samples: u64) -> DecodedAudio fails { QaError } {
+    let ch = spec.channels.to_u64()
+    let stride = ch * kind_bytes(spec.kind)
+    let frames = spec.data_len / stride
+    let out_ch = if ch == 1u64 { 2u64 } else { ch }
+    if frames > max_samples / out_ch {
+        fail qerr("input", "audio has $frames frames ($ch ch), exceeding --max-samples limit ($max_samples)")
+    }
+    DecodedAudio {
+        sample_rate: spec.sample_rate,
+        channels: spec.channels,
+        bits_per_sample: spec.bits_per_sample,
+        format_label: kind_label(spec.kind, is_wav),
+        frames,
+        samples: Vec.with_capacity(frames * out_ch),
+        clipped_samples: 0u64,
+        clipped_runs: 0u64,
+        clipped_per_channel: [0u64; 8],
+        non_finite_samples: 0u64,
+    }
+}
+
+/// Decode an in-memory buffer (used for stdin `-` and unit tests).
+pub fn decode_bytes(data: [u8], fmt_name: str, rate: u32, channels: u32, max_samples: u64) -> DecodedAudio fails { QaError } {
+    let is_wav = fmt_name == "wav" || fmt_name == "auto"
+    let spec = if is_wav {
+        parse_wav_spec_slice(data)?
+    } else {
+        raw_spec(fmt_name, rate, channels, data.len())?
+    }
+    let out = new_decoded(spec, is_wav, max_samples)?
+    let in_clip = false
+    decode_chunk_into(data[spec.data_off..spec.data_off + spec.data_len], spec.kind, spec.channels.to_u64(), mut out, mut in_clip)
+    out
+}
+
+/// Stream-read a file in 256 KiB chunks directly into `DecodedAudio.samples`
+/// (avoiding holding both the raw file and decoded float buffer in RAM).
+pub fn load_audio(
+    path: str,
+    fmt_name: str,
+    rate: u32,
+    channels: u32,
+    max_samples: u64,
+) -> DecodedAudio needs { std.sys.Fs, std.sys.Stdio } fails { QaError, std.sys.IoError } {
+    if path == "-" {
+        let max_raw = if max_samples > (std.u64.MAX - 1_048_576u64) / 4u64 {
+            std.u64.MAX
+        } else {
+            max_samples * 4u64 + 1_048_576u64
+        }
+        let raw = std.bytes.Bytes.with_capacity(65_536u64)
+        while std.sys.Stdio.read_in(mut raw)? > 0u64 {
+            if raw.len() > max_raw {
+                fail qerr("input", "stdin exceeds --max-samples byte budget ($max_raw bytes)")
+            }
+        }
+        return decode_bytes(raw.view_of(), fmt_name, rate, channels, max_samples)?
+    }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let flen = std.sys.Fs.size(fd)?
+    let is_wav = fmt_name == "wav" || fmt_name == "auto"
+    let spec = if is_wav {
+        parse_wav_spec_fd(fd, flen)?
+    } else {
+        raw_spec(fmt_name, rate, channels, flen)?
+    }
+    let out = new_decoded(spec, is_wav, max_samples)?
+    let ch = spec.channels.to_u64()
+    let stride = ch * kind_bytes(spec.kind)
+    let chunk_frames = std.num.max<u64>(1u64, (256u64 * 1024u64) / stride)
+    let chunk_cap = chunk_frames * stride
+    let buf = std.bytes.Bytes.with_capacity(chunk_cap)
+    let cur = spec.data_off
+    let rem = spec.data_len
+    let in_clip = false
+    while rem > 0u64 {
+        let want = if rem < chunk_cap { rem } else { chunk_cap }
+        buf.clear()
+        let got = 0u64
+        while got < want {
+            let n = std.sys.Fs.read_at(fd, cur + got, want - got, mut buf)?
+            if n == 0u64 { fail qerr("input", "unexpected EOF at offset ${cur + got}") }
+            got += n
+        }
+        decode_chunk_into(buf.view_of(), spec.kind, ch, mut out, mut in_clip)
+        cur += want
+        rem -= want
+    }
+    out
+}

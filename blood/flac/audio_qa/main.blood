@@ -1,0 +1,196 @@
+/// `isocast-audio-qa` CLI entry point (pretty `--json` matching `isocast-cli`).
+namespace isocast_audio_qa
+
+priv const DEFAULT_MAX_SAMPLES: u64 = 256u64 * 1024u64 * 1024u64 // 1 GiB of f32 (~46 min 48 kHz stereo)
+
+priv const USAGE: str = """
+usage: isocast-audio-qa <input|-> [options]
+
+Offline post-take and E2E audio QA powered by Blood pkg/audio/verify (ITU-R
+BS.1770-4 integrated/short-term/momentary LUFS, 4x true peak dBTP, LRA, DC
+offset, clipping, silence/dropout gaps, and click/seam discontinuities).
+
+options:
+  --format FMT            auto|wav|f32le|s16le|s24le (default: auto)
+  --rate HZ               Raw PCM sample rate (default: 48000)
+  --channels N            Raw PCM channels 1..=8 (default: 2)
+  --target-lufs LUFS      Optional integrated LUFS target (unchecked if omitted)
+  --lufs-tol LU           Tolerance around --target-lufs (default: 2.0)
+  --max-dbtp DBTP         Max allowed true peak in dBTP (default: -1.0)
+  --max-dc VAL            Max allowed |DC offset| linear (default: 0.005)
+  --silence-db DBFS       Silence threshold in dBFS (default: -60.0)
+  --min-silence-ms MS     Minimum silence/dropout gap duration (default: 20.0)
+  --allow-dropouts        Do not fail `passed` on interior silence gaps (e.g. speech)
+  --click-threshold VAL   Min sample step for click detection (default: 0.42)
+  --click-ratio VAL       Step-to-local-slope-RMS ratio (default: 14.0)
+  --max-seam-delta VAL    Check cyclic last->first wrap step against VAL
+  --max-events N          Cap emitted click/silence_gap arrays (default: 64)
+  --max-samples N         Max decoded f32 slots (default: 268435456)
+  --strict                Exit 1 when `passed` is false
+  --json                  Print pretty JSON to stdout
+  -h, --help              Show this help
+"""
+
+priv struct CliArgs {
+    input: Option<str>
+    format: str
+    rate: u32
+    channels: u32
+    max_samples: u64
+    opts: QaOptions
+    strict: bool
+    json: bool
+    help: bool
+}
+
+priv fn need_arg(argv: [str], i: u64, flag: str) -> str fails { QaError } {
+    if i + 1u64 >= argv.len() { fail qerr(flag, "missing value for $flag") }
+    argv[i + 1u64].clone()
+}
+
+priv fn parse_f64_arg(flag: str, raw: str) -> f64 fails { QaError } {
+    let v = try {
+        std.num.parse_f64(raw)?
+    } catch {
+        _ => fail qerr(flag, "invalid number '$raw'"),
+    }
+    if !std.f64.is_finite(v) { fail qerr(flag, "expected finite number, got '$raw'") }
+    v
+}
+
+priv fn parse_u64_arg(flag: str, raw: str) -> u64 fails { QaError } {
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        _ => fail qerr(flag, "invalid unsigned integer '$raw'"),
+    }
+}
+
+priv fn parse_cli(argv: [str]) -> CliArgs fails { QaError } {
+    let a = CliArgs {
+        input: .None, format: "auto", rate: 48_000u32, channels: 2u32,
+        max_samples: DEFAULT_MAX_SAMPLES, opts: default_options(),
+        strict: false, json: false, help: false,
+    }
+    if argv.is_empty() { a.help = true; return a }
+    let i = 0u64
+    while i < argv.len() {
+        let t = argv[i]
+        if t == "-h" || t == "--help" {
+            a.help = true; return a
+        } else if t == "--json" {
+            a.json = true
+        } else if t == "--strict" {
+            a.strict = true
+        } else if t == "--allow-dropouts" {
+            a.opts.fail_on_dropout = false
+        } else if t == "--format" {
+            let f = need_arg(argv, i, t)?
+            if f != "auto" && f != "wav" && f != "f32le" && f != "s16le" && f != "s24le" {
+                fail qerr("--format", "invalid format '$f' (valid: auto, wav, f32le, s16le, s24le)")
+            }
+            a.format = f; i += 1u64
+        } else if t == "--rate" {
+            let v = parse_u64_arg(t, need_arg(argv, i, t)?)?
+            if v == 0u64 || v > 1_048_575u64 { fail qerr("--rate", "invalid sample rate $v (valid: 1..=1048575)") }
+            a.rate = v.to_u32(); i += 1u64
+        } else if t == "--channels" {
+            let v = parse_u64_arg(t, need_arg(argv, i, t)?)?
+            if v == 0u64 || v > 8u64 { fail qerr("--channels", "invalid channel count $v (valid: 1..=8)") }
+            a.channels = v.to_u32(); i += 1u64
+        } else if t == "--target-lufs" {
+            a.opts.target_lufs = .Some(parse_f64_arg(t, need_arg(argv, i, t)?)?); i += 1u64
+        } else if t == "--lufs-tol" {
+            let v = parse_f64_arg(t, need_arg(argv, i, t)?)?
+            if v < 0.0 { fail qerr(t, "must be >= 0") }
+            a.opts.lufs_tol = v; i += 1u64
+        } else if t == "--max-dbtp" {
+            a.opts.max_dbtp = parse_f64_arg(t, need_arg(argv, i, t)?)?; i += 1u64
+        } else if t == "--max-dc" {
+            let v = parse_f64_arg(t, need_arg(argv, i, t)?)?
+            if v < 0.0 { fail qerr(t, "must be >= 0") }
+            a.opts.max_dc = v; i += 1u64
+        } else if t == "--silence-db" {
+            a.opts.silence_db = parse_f64_arg(t, need_arg(argv, i, t)?)?; i += 1u64
+        } else if t == "--min-silence-ms" {
+            let v = parse_f64_arg(t, need_arg(argv, i, t)?)?
+            if v <= 0.0 { fail qerr(t, "must be > 0") }
+            a.opts.min_silence_ms = v; i += 1u64
+        } else if t == "--click-threshold" {
+            let v = parse_f64_arg(t, need_arg(argv, i, t)?)?
+            if v <= 0.0 { fail qerr(t, "must be > 0") }
+            a.opts.click_threshold = v; i += 1u64
+        } else if t == "--click-ratio" {
+            let v = parse_f64_arg(t, need_arg(argv, i, t)?)?
+            if v <= 0.0 { fail qerr(t, "must be > 0") }
+            a.opts.click_ratio = v; i += 1u64
+        } else if t == "--max-seam-delta" {
+            let v = parse_f64_arg(t, need_arg(argv, i, t)?)?
+            if v < 0.0 { fail qerr(t, "must be >= 0") }
+            a.opts.max_seam_delta = .Some(v); i += 1u64
+        } else if t == "--max-events" {
+            a.opts.max_events = parse_u64_arg(t, need_arg(argv, i, t)?)?; i += 1u64
+        } else if t == "--max-samples" {
+            let v = parse_u64_arg(t, need_arg(argv, i, t)?)?
+            if v == 0u64 { fail qerr(t, "must be > 0") }
+            a.max_samples = v; i += 1u64
+        } else if t != "-" && t.starts_with("-") {
+            fail qerr(t, "unknown flag '$t' (run with --help for valid options)")
+        } else if a.input.is_none() {
+            a.input = .Some(t.clone())
+        } else {
+            fail qerr("args", "unexpected extra positional argument '$t'")
+        }
+        i += 1u64
+    }
+    a
+}
+
+priv fn format_text(r: AudioQaReport) -> str {
+    let joined = std.text.join(r.failures, ", ")
+    let status = if r.passed { "PASS" } else { "FAIL ($joined)" }
+    let s = "isocast-audio-qa: $status — ${r.path}\n"
+    s.push("  format      : ${r.format}, ${r.sample_rate} Hz, ${r.channels} ch, ${r.bits_per_sample}-bit, ${r.frames} frames (${r.duration_ms} ms)\n")
+    s.push("  loudness    : I=${r.integrated_lufs} LUFS  S_max=${r.max_short_term_lufs} LUFS  M_max=${r.max_momentary_lufs} LUFS  LRA=${r.lra_lu} LU\n")
+    s.push("  peaks       : TP=${r.true_peak_dbtp} dBTP  sample=${r.peak_dbfs} dBFS  RMS=${r.rms_dbfs} dBFS  crest=${r.crest_factor_db} dB\n")
+    s.push("  hygiene     : DC=${r.dc_offset}  corr=${r.stereo_correlation}  clipped=${r.clipped_samples} (${r.clipped_runs} runs)  non_finite=${r.non_finite_samples}\n")
+    s.push("  continuity  : clicks=${r.click_count} (max_step=${r.max_step} @ ${r.max_step_frame})  seam=${r.seam_delta} (ok=${r.seam_ok})  dropouts=${r.dropout_count}  silence_gaps=${r.silence_gap_count} (${r.total_silence_ms} ms)\n")
+    s
+}
+
+pub fn dispatch(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = parse_cli(argv)?
+        if a.help {
+            std.sys.Stdio.write_out(USAGE)?
+            return 0u8
+        }
+        let .Some(inp) = a.input else {
+            fail qerr("input", "missing required input path (or '-' for stdin)")
+        }
+        let dec = load_audio(inp, a.format, a.rate, a.channels, a.max_samples)?
+        let rep = analyze_audio(inp, move dec, a.opts)
+        let passed = rep.passed
+        if a.json {
+            std.sys.Stdio.write_out(std.json.encode_pretty(rep))?
+            std.sys.Stdio.write_out("\n")?
+        } else {
+            std.sys.Stdio.write_out(format_text(rep))?
+        }
+        if a.strict && !passed { 1u8 } else { 0u8 }
+    } catch {
+        QaError { field, message } => {
+            std.sys.Stdio.eprintln("error: $field: $message")
+            2u8
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: io: $path: ${kind.message()}")
+            2u8
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    dispatch(args.view_of())
+}

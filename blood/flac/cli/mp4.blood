@@ -1,0 +1,227 @@
+/// Minimal ISOBMFF `fLaC` + `dfLa` (RFC 9639 §10.3) audio-only MP4 builder and
+/// verifier. Mirrors `crates/isocast-mux/src/mp4.rs`'s `ftyp` (`mp42`) and
+/// `AudioSampleEntry` v0 layout so `isocast-flac` can prove `fLaC`+`dfLa`
+/// interoperability against `ffprobe`/`ffmpeg` without touching Rust crates.
+namespace isocast_flac
+
+priv fn mp4_box(fourcc: [u8], body: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(8u64 + body.len())
+    out.push_u32_be((8u64 + body.len()).to_u32())
+    out.push_bytes(fourcc)
+    out.push_bytes(body)
+    out
+}
+
+priv fn mp4_full(fourcc: [u8], version: u8, flags: u32, body: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(12u64 + body.len())
+    out.push_u32_be((12u64 + body.len()).to_u32())
+    out.push_bytes(fourcc)
+    out.push_byte(version)
+    out.push_u24_be(flags & 0xff_ffffu32)
+    out.push_bytes(body)
+    out
+}
+
+priv fn push_zeros(mut out: Vec<u8>, n: u64) {
+    for _ in 0..n { out.push_byte(0u8) }
+}
+
+priv fn push_identity_matrix(mut out: Vec<u8>) {
+    out.push_u32_be(0x0001_0000u32)
+    push_zeros(mut out, 12u64)
+    out.push_u32_be(0x0001_0000u32)
+    push_zeros(mut out, 12u64)
+    out.push_u32_be(0x4000_0000u32)
+}
+
+/// Build the 86-byte `fLaC` `AudioSampleEntry` v0 wrapping a 42-byte `dfLa` payload.
+pub fn build_flac_sample_entry(fmt: flac.Format, dfla_payload: [u8]) -> Vec<u8> fails { CliError } {
+    if fmt.sample_rate > 65_535u32 {
+        fail err("sample_rate", "AudioSampleEntry v0 requires sample_rate <= 65535 (got ${fmt.sample_rate})")
+    }
+    let dfla_box = mp4_box(b"dfLa", dfla_payload)
+    let body = Vec.with_capacity_u8(28u64 + dfla_box.len())
+    push_zeros(mut body, 6u64)
+    body.push_u16_be(1u16)
+    push_zeros(mut body, 8u64)
+    body.push_u16_be(fmt.channels.to_u16())
+    body.push_u16_be(fmt.bits_per_sample.to_u16())
+    push_zeros(mut body, 4u64)
+    body.push_u32_be(fmt.sample_rate << 16)
+    body.push_bytes(dfla_box.view_of())
+    mp4_box(b"fLaC", body.view_of())
+}
+
+/// Build `ftyp` matching `crates/isocast-mux/src/mp4.rs` (`mp42`, 32 bytes).
+pub fn build_ftyp() -> Vec<u8> {
+    let body = Vec.with_capacity_u8(24u64)
+    body.push_bytes(b"mp42")
+    body.push_u32_be(0u32)
+    body.push_bytes(b"mp42mp41isomiso6")
+    mp4_box(b"ftyp", body.view_of())
+}
+
+/// Build `moov` for one contiguous audio chunk of FLAC frames starting at `mdat_data_off`.
+pub fn build_flac_moov(
+    fmt: flac.Format,
+    dfla_payload: [u8],
+    sizes: [u32],
+    full_blocks: u64,
+    tail_samples: u64,
+    total_samples: u64,
+    mdat_data_off: u64,
+) -> Vec<u8> fails { CliError } {
+    let v1 = total_samples > std.u32.MAX.to_u64()
+    let ver: u8 = if v1 { 1u8 } else { 0u8 }
+
+    // mvhd
+    let mvhd_b = Vec.with_capacity_u8(112u64)
+    if v1 {
+        push_zeros(mut mvhd_b, 16u64)
+        mvhd_b.push_u32_be(fmt.sample_rate)
+        mvhd_b.push_u64_be(total_samples)
+    } else {
+        push_zeros(mut mvhd_b, 8u64)
+        mvhd_b.push_u32_be(fmt.sample_rate)
+        mvhd_b.push_u32_be(total_samples.to_u32())
+    }
+    mvhd_b.push_u32_be(0x0001_0000u32)
+    mvhd_b.push_u16_be(0x0100u16)
+    push_zeros(mut mvhd_b, 10u64)
+    push_identity_matrix(mut mvhd_b)
+    push_zeros(mut mvhd_b, 24u64)
+    mvhd_b.push_u32_be(2u32)
+    let mvhd = mp4_full(b"mvhd", ver, 0u32, mvhd_b.view_of())
+
+    // tkhd (enabled | in_movie = 3)
+    let tkhd_b = Vec.with_capacity_u8(96u64)
+    if v1 {
+        push_zeros(mut tkhd_b, 16u64)
+        tkhd_b.push_u32_be(1u32)
+        push_zeros(mut tkhd_b, 4u64)
+        tkhd_b.push_u64_be(total_samples)
+    } else {
+        push_zeros(mut tkhd_b, 8u64)
+        tkhd_b.push_u32_be(1u32)
+        push_zeros(mut tkhd_b, 4u64)
+        tkhd_b.push_u32_be(total_samples.to_u32())
+    }
+    push_zeros(mut tkhd_b, 12u64)
+    tkhd_b.push_u16_be(0x0100u16)
+    push_zeros(mut tkhd_b, 2u64)
+    push_identity_matrix(mut tkhd_b)
+    push_zeros(mut tkhd_b, 8u64)
+    let tkhd = mp4_full(b"tkhd", ver, 3u32, tkhd_b.view_of())
+
+    // mdhd
+    let mdhd_b = Vec.with_capacity_u8(32u64)
+    if v1 {
+        push_zeros(mut mdhd_b, 16u64)
+        mdhd_b.push_u32_be(fmt.sample_rate)
+        mdhd_b.push_u64_be(total_samples)
+    } else {
+        push_zeros(mut mdhd_b, 8u64)
+        mdhd_b.push_u32_be(fmt.sample_rate)
+        mdhd_b.push_u32_be(total_samples.to_u32())
+    }
+    mdhd_b.push_u16_be(0x55c4u16) // "und"
+    mdhd_b.push_u16_be(0u16)
+    let mdhd = mp4_full(b"mdhd", ver, 0u32, mdhd_b.view_of())
+
+    // hdlr
+    let hdlr_b = Vec.with_capacity_u8(36u64)
+    push_zeros(mut hdlr_b, 4u64)
+    hdlr_b.push_bytes(b"soun")
+    push_zeros(mut hdlr_b, 12u64)
+    hdlr_b.push_bytes(b"SoundHandler")
+    hdlr_b.push_byte(0u8)
+    let hdlr = mp4_full(b"hdlr", 0u8, 0u32, hdlr_b.view_of())
+
+    // smhd + dinf
+    let smhd = mp4_full(b"smhd", 0u8, 0u32, [0u8, 0u8, 0u8, 0u8])
+    let url = mp4_full(b"url ", 0u8, 1u32, [])
+    let dref_b = Vec.with_capacity_u8(4u64 + url.len())
+    dref_b.push_u32_be(1u32)
+    dref_b.push_bytes(url.view_of())
+    let dref = mp4_full(b"dref", 0u8, 0u32, dref_b.view_of())
+    let dinf = mp4_box(b"dinf", dref.view_of())
+
+    // stsd
+    let entry = build_flac_sample_entry(fmt, dfla_payload)?
+    let stsd_b = Vec.with_capacity_u8(4u64 + entry.len())
+    stsd_b.push_u32_be(1u32)
+    stsd_b.push_bytes(entry.view_of())
+    let stsd = mp4_full(b"stsd", 0u8, 0u32, stsd_b.view_of())
+
+    // stts
+    let stts_cnt = (if full_blocks > 0u64 { 1u32 } else { 0u32 }) + (if tail_samples > 0u64 { 1u32 } else { 0u32 })
+    let stts_b = Vec.with_capacity_u8(4u64 + stts_cnt.to_u64() * 8u64)
+    stts_b.push_u32_be(stts_cnt)
+    if full_blocks > 0u64 {
+        stts_b.push_u32_be(full_blocks.to_u32())
+        stts_b.push_u32_be(4096u32)
+    }
+    if tail_samples > 0u64 {
+        stts_b.push_u32_be(1u32)
+        stts_b.push_u32_be(tail_samples.to_u32())
+    }
+    let stts = mp4_full(b"stts", 0u8, 0u32, stts_b.view_of())
+
+    // stsc (1 chunk containing all frames)
+    let stsc_b = Vec.with_capacity_u8(16u64)
+    stsc_b.push_u32_be(1u32)
+    stsc_b.push_u32_be(1u32)
+    stsc_b.push_u32_be(sizes.len().to_u32())
+    stsc_b.push_u32_be(1u32)
+    let stsc = mp4_full(b"stsc", 0u8, 0u32, stsc_b.view_of())
+
+    // stsz
+    let stsz_b = Vec.with_capacity_u8(8u64 + sizes.len() * 4u64)
+    stsz_b.push_u32_be(0u32)
+    stsz_b.push_u32_be(sizes.len().to_u32())
+    for sz in sizes { stsz_b.push_u32_be(sz) }
+    let stsz = mp4_full(b"stsz", 0u8, 0u32, stsz_b.view_of())
+
+    // stco / co64
+    let stco = if mdat_data_off <= std.u32.MAX.to_u64() {
+        let b = Vec.with_capacity_u8(8u64)
+        b.push_u32_be(1u32)
+        b.push_u32_be(mdat_data_off.to_u32())
+        mp4_full(b"stco", 0u8, 0u32, b.view_of())
+    } else {
+        let b = Vec.with_capacity_u8(12u64)
+        b.push_u32_be(1u32)
+        b.push_u64_be(mdat_data_off)
+        mp4_full(b"co64", 0u8, 0u32, b.view_of())
+    }
+
+    let stbl_b = Vec.with_capacity_u8(stsd.len() + stts.len() + stsc.len() + stsz.len() + stco.len())
+    stbl_b.push_bytes(stsd.view_of())
+    stbl_b.push_bytes(stts.view_of())
+    stbl_b.push_bytes(stsc.view_of())
+    stbl_b.push_bytes(stsz.view_of())
+    stbl_b.push_bytes(stco.view_of())
+    let stbl = mp4_box(b"stbl", stbl_b.view_of())
+
+    let minf_b = Vec.with_capacity_u8(smhd.len() + dinf.len() + stbl.len())
+    minf_b.push_bytes(smhd.view_of())
+    minf_b.push_bytes(dinf.view_of())
+    minf_b.push_bytes(stbl.view_of())
+    let minf = mp4_box(b"minf", minf_b.view_of())
+
+    let mdia_b = Vec.with_capacity_u8(mdhd.len() + hdlr.len() + minf.len())
+    mdia_b.push_bytes(mdhd.view_of())
+    mdia_b.push_bytes(hdlr.view_of())
+    mdia_b.push_bytes(minf.view_of())
+    let mdia = mp4_box(b"mdia", mdia_b.view_of())
+
+    let trak_b = Vec.with_capacity_u8(tkhd.len() + mdia.len())
+    trak_b.push_bytes(tkhd.view_of())
+    trak_b.push_bytes(mdia.view_of())
+    let trak = mp4_box(b"trak", trak_b.view_of())
+
+    let moov_b = Vec.with_capacity_u8(mvhd.len() + trak.len())
+    moov_b.push_bytes(mvhd.view_of())
+    moov_b.push_bytes(trak.view_of())
+    mp4_box(b"moov", moov_b.view_of())
+}

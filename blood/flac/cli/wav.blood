@@ -1,0 +1,198 @@
+/// Strict, streaming-friendly RIFF/WAVE header parser and writer (16/24-bit PCM,
+/// 1–8 channels, including `WAVE_FORMAT_EXTENSIBLE` PCM subformat).
+namespace isocast_flac
+
+@derive(Eq, Show)
+pub struct CliError {
+    pub field: str
+    pub message: str
+}
+
+pub fn err(field: str, message: str) -> CliError {
+    CliError { field: field.clone(), message: message.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WavHeader {
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub data_off: u64
+    pub data_len: u64
+}
+
+/// KSDATAFORMAT_SUBTYPE_PCM tail bytes (bytes 2..16 of the 16-byte GUID).
+priv const KS_PCM_TAIL: [u8; 14] = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]
+
+/// Standard RFC 9639 §9.1.3 / WAVEFORMATEXTENSIBLE speaker masks for 1..=8 ch.
+priv fn flac_channel_mask(channels: u16) -> u32 {
+    match channels {
+        1u16 => 0x0004u32, // FC
+        2u16 => 0x0003u32, // FL FR
+        3u16 => 0x0007u32, // FL FR FC
+        4u16 => 0x0033u32, // FL FR BL BR
+        5u16 => 0x0037u32, // FL FR FC BL BR
+        6u16 => 0x003fu32, // FL FR FC LFE BL BR
+        7u16 => 0x070fu32, // FL FR FC LFE BC SL SR (6.1)
+        _ => 0x063fu32,    // FL FR FC LFE BL BR SL SR (7.1)
+    }
+}
+
+/// Read and validate a RIFF/WAVE header from `fd` without loading `data`.
+pub fn read_wav_header(fd: std.os.Fd, file_len: u64) -> WavHeader needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    if file_len < 44u64 {
+        fail err("input", "WAV file is shorter than 44 bytes")
+    }
+    let head = std.sys.Fs.read_exact_at(fd, 0u64, 12u64)?
+    if !std.bytes.eq(head.view_of()[0..4], b"RIFF") || !std.bytes.eq(head.view_of()[8..12], b"WAVE") {
+        fail err("input", "expected RIFF/WAVE header (pass --format s16le|s24le for raw PCM)")
+    }
+    let riff_end_raw = 8u64 + std.bytes.load_u32_le(head.view_of(), 4).to_u64()
+    let limit = if riff_end_raw < file_len { riff_end_raw } else { file_len }
+
+    let saw_fmt = false
+    let sr: u32 = 0u32
+    let ch: u16 = 0u16
+    let bps: u16 = 0u16
+    let saw_data = false
+    let data_off: u64 = 0u64
+    let data_len: u64 = 0u64
+
+    let off: u64 = 12u64
+    while off + 8u64 <= limit {
+        let chdr = std.sys.Fs.read_exact_at(fd, off, 8u64)?
+        let csize = std.bytes.load_u32_le(chdr.view_of(), 4).to_u64()
+        let body_off = off + 8u64
+        if csize > file_len - body_off {
+            fail err("input", "truncated WAV chunk at offset $off")
+        }
+        if std.bytes.eq(chdr.view_of()[0..4], b"fmt ") {
+            if csize < 16u64 || csize > 4096u64 {
+                fail err("input.fmt", "invalid WAV fmt chunk size $csize")
+            }
+            let fb = std.sys.Fs.read_exact_at(fd, body_off, csize)?
+            let fv = fb.view_of()
+            let tag = std.bytes.load_u16_le(fv, 0)
+            ch = std.bytes.load_u16_le(fv, 2)
+            sr = std.bytes.load_u32_le(fv, 4)
+            let block_align = std.bytes.load_u16_le(fv, 12)
+            bps = std.bytes.load_u16_le(fv, 14)
+            let fmt_code = if tag == 0xfffeu16 {
+                if csize < 40u64 {
+                    fail err("input.fmt", "WAVE_FORMAT_EXTENSIBLE fmt chunk must be >= 40 bytes")
+                }
+                let valid_bits = std.bytes.load_u16_le(fv, 18)
+                if valid_bits != 0u16 && valid_bits != bps {
+                    fail err("input.fmt.valid_bits", "unsupported valid bits $valid_bits (expected $bps)")
+                }
+                if !std.bytes.eq(fv[26..40], KS_PCM_TAIL) {
+                    fail err("input.fmt.subformat", "unsupported WAVE_FORMAT_EXTENSIBLE GUID (expected PCM)")
+                }
+                std.bytes.load_u16_le(fv, 24)
+            } else {
+                tag
+            }
+            if fmt_code != 1u16 {
+                fail err("input.fmt.format_tag", "unsupported WAV format tag $fmt_code (valid: 1 = PCM, 0xFFFE = extensible PCM)")
+            }
+            if bps != 16u16 && bps != 24u16 {
+                fail err("input.fmt.bits_per_sample", "unsupported bit depth $bps (valid: 16, 24)")
+            }
+            if ch == 0u16 || ch > 8u16 {
+                fail err("input.fmt.channels", "unsupported channel count $ch (valid: 1..=8)")
+            }
+            if sr == 0u32 || sr > 1_048_575u32 {
+                fail err("input.fmt.sample_rate", "unsupported sample rate $sr (valid: 1..=1048575)")
+            }
+            let want_align = ch.to_u64() * (bps.to_u64() / 8u64)
+            if block_align.to_u64() != want_align {
+                fail err("input.fmt.block_align", "block_align $block_align does not match $want_align")
+            }
+            saw_fmt = true
+        } else if std.bytes.eq(chdr.view_of()[0..4], b"data") {
+            data_off = body_off
+            data_len = csize
+            saw_data = true
+            if saw_fmt { break }
+        }
+        let padded = csize + (csize & 1u64)
+        if padded > limit - body_off { break }
+        off = body_off + padded
+    }
+    if !saw_fmt { fail err("input", "WAV file is missing a fmt chunk") }
+    if !saw_data { fail err("input", "WAV file is missing a data chunk") }
+    let stride = ch.to_u64() * (bps.to_u64() / 8u64)
+    if data_len == 0u64 || data_len % stride != 0u64 {
+        fail err("input.data", "WAV data length $data_len is empty or not a multiple of frame stride $stride")
+    }
+    WavHeader { sample_rate: sr, channels: ch, bits_per_sample: bps, data_off, data_len }
+}
+
+/// Build a RIFF/WAVE header (44 B for 1–2 ch, 68 B `WAVE_FORMAT_EXTENSIBLE` for 3–8 ch).
+pub fn build_wav_header(fmt: flac.Format, data_len: u64) -> Vec<u8> fails { CliError } {
+    let ch = fmt.channels.to_u16()
+    let bps = fmt.bits_per_sample.to_u16()
+    let ext = ch > 2u16
+    let hdr_len = if ext { 68u64 } else { 44u64 }
+    if data_len > std.u32.MAX.to_u64() - (hdr_len - 8u64) {
+        fail err("output", "decoded PCM ($data_len bytes) exceeds 4 GiB RIFF/WAVE limit; use --format raw")
+    }
+    let align = ch * (bps / 8u16)
+    let byte_rate = fmt.sample_rate * align.to_u32()
+    let out = Vec.with_capacity_u8(hdr_len)
+    out.push_bytes(b"RIFF")
+    out.push_u32_le((data_len + hdr_len - 8u64).to_u32())
+    out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt ")
+    if ext {
+        out.push_u32_le(40u32)
+        out.push_u16_le(0xfffeu16)
+    } else {
+        out.push_u32_le(16u32)
+        out.push_u16_le(1u16)
+    }
+    out.push_u16_le(ch)
+    out.push_u32_le(fmt.sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(align)
+    out.push_u16_le(bps)
+    if ext {
+        out.push_u16_le(22u16)
+        out.push_u16_le(bps)
+        out.push_u32_le(flac_channel_mask(ch))
+        out.push_u16_le(1u16)
+        out.push_bytes(KS_PCM_TAIL)
+    }
+    out.push_bytes(b"data")
+    out.push_u32_le(data_len.to_u32())
+    out
+}
+
+pub fn hex_lower(bytes: [u8]) -> str {
+    let digits = b"0123456789abcdef"
+    let out = Vec.with_capacity_u8(bytes.len() * 2u64)
+    for b in bytes {
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 0x0fu8).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn fmt_ratio(num: u64, den: u64, decimals: u32) -> str {
+    if den == 0u64 { return "0.0000" }
+    let scale: u64 = if decimals == 2u32 { 100u64 } else { 10_000u64 }
+    let scaled = ((num.to_f64() / den.to_f64()) * scale.to_f64() + 0.5).to_u64()
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let s = "$whole."
+    let pad = scale / 10u64
+    while pad > 1u64 && frac < pad {
+        s.push("0")
+        pad /= 10u64
+    }
+    s.push("$frac")
+    s
+}

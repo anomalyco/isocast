@@ -1,0 +1,124 @@
+/// Zero-allocation chunked standalone `.flac` stream writer operations over
+/// `EncState` (`caps: []`; the caller owns the destination file/buffer and
+/// patches the finalized 42-byte header at offset 0 after `stream_finish`).
+namespace isoflac
+
+priv fn stream_begin(mut st: EncState, mut out: [u8]) -> i32 {
+    if st.finished || st.header_emitted || st.frames_encoded > 0u64 {
+        return ERR_STATE.to_i32()
+    }
+    if out.len() < STREAM_HEADER_BYTES { return ERR_BUFFER.to_i32() }
+    let hdr = st.enc.stream_header()
+    let _ = std.slice.copy_bytes(mut out[0..STREAM_HEADER_BYTES], hdr)
+    st.header_emitted = true
+    STREAM_HEADER_BYTES.to_i32()
+}
+
+priv fn emit_block(mut st: EncState, block_pcm: [u8], mut out: [u8], at: u64) -> i64 {
+    let res: Result<flac.FrameInfo, flac.Error> = try st.enc.encode_frame_into(block_pcm, mut st.pkt)
+    if res.is_err() { return ERR_INPUT }
+    let n = st.pkt.len()
+    if n > out.len() - at { return ERR_BUFFER }
+    let _ = std.slice.copy_bytes(mut out[at..at + n], st.pkt.view_of())
+    st.frames_encoded += 1u64
+    st.bytes_encoded += n
+    if block_pcm.len() < st.block_bytes { st.finished = true }
+    n.to_i64()
+}
+
+/// Push arbitrary frame-aligned PCM bytes into the standalone `.flac` stream.
+/// Emits the placeholder 42-byte header on the first non-empty push if
+/// `stream_begin` was not called, encodes every completed 4,096-sample block
+/// (bypassing `pending` when already aligned), and buffers any tail `< 4,096`.
+priv fn stream_push(mut st: EncState, pcm_le: [u8], mut out: [u8]) -> i64 {
+    let need = push_bound(st, pcm_le.len())
+    if need < 0 { return need }
+    if pcm_le.is_empty() { return 0 }
+    if out.len() < need.to_u64() { return ERR_BUFFER }
+
+    let written: u64 = 0u64
+    if !st.header_emitted {
+        let hdr = st.enc.stream_header()
+        let _ = std.slice.copy_bytes(mut out[0..STREAM_HEADER_BYTES], hdr)
+        st.header_emitted = true
+        written = STREAM_HEADER_BYTES
+    }
+
+    let pos: u64 = 0u64
+    let total_in = pcm_le.len()
+    if !st.pending.is_empty() {
+        let room = st.block_bytes - st.pending.len()
+        let take = if total_in < room { total_in } else { room }
+        st.pending.push_bytes(pcm_le[0..take])
+        pos = take
+        if st.pending.len() == st.block_bytes {
+            // Disjoint field borrow: encode directly from `st.pending` into `st.pkt`.
+            let res: Result<flac.FrameInfo, flac.Error> = try st.enc.encode_frame_into(
+                st.pending.view_of(), mut st.pkt,
+            )
+            if res.is_err() { return ERR_INPUT }
+            let n = st.pkt.len()
+            let _ = std.slice.copy_bytes(mut out[written..written + n], st.pkt.view_of())
+            st.frames_encoded += 1u64
+            st.bytes_encoded += n
+            written += n
+            st.pending.clear()
+        }
+    }
+
+    while total_in - pos >= st.block_bytes {
+        let end = pos + st.block_bytes
+        let rc = emit_block(mut st, pcm_le[pos..end], mut out, written)
+        if rc < 0 { return rc }
+        written += rc.to_u64()
+        pos = end
+    }
+
+    if pos < total_in {
+        st.pending.push_bytes(pcm_le[pos..total_in])
+    }
+    written.to_i64()
+}
+
+/// Flush any buffered tail (`1..4095` samples/ch) into `out_tail`, mark the
+/// stream finished, and write the finalized 42-byte `fLaC` + `STREAMINFO`
+/// header (with `min_frame`, `max_frame`, `total_samples`, and MD5) into
+/// `out_header` for the caller to overwrite byte offset 0.
+priv fn stream_finish(mut st: EncState, mut out_tail: [u8], mut out_header: [u8]) -> i64 {
+    if st.finished { return ERR_STATE }
+    let has_pending = !st.pending.is_empty()
+    if st.enc.info().samples_per_channel == 0u64 && !has_pending { return ERR_INPUT }
+    if out_header.len() < STREAM_HEADER_BYTES { return ERR_BUFFER }
+    let hdr_need = if st.header_emitted { 0u64 } else { STREAM_HEADER_BYTES }
+    let tail_need = hdr_need + (if has_pending { st.max_pkt } else { 0u64 })
+    if out_tail.len() < tail_need { return ERR_BUFFER }
+
+    let written: u64 = 0u64
+    if !st.header_emitted {
+        let hdr0 = st.enc.stream_header()
+        let _ = std.slice.copy_bytes(mut out_tail[0..STREAM_HEADER_BYTES], hdr0)
+        st.header_emitted = true
+        written = STREAM_HEADER_BYTES
+    }
+    if has_pending {
+        let res: Result<flac.FrameInfo, flac.Error> = try st.enc.encode_frame_into(
+            st.pending.view_of(), mut st.pkt,
+        )
+        if res.is_err() { return ERR_INPUT }
+        let n = st.pkt.len()
+        let _ = std.slice.copy_bytes(mut out_tail[written..written + n], st.pkt.view_of())
+        st.frames_encoded += 1u64
+        st.bytes_encoded += n
+        written += n
+        st.pending.clear()
+    }
+    st.finished = true
+    let final_hdr = st.enc.stream_header()
+    let _ = std.slice.copy_bytes(mut out_header[0..STREAM_HEADER_BYTES], final_hdr)
+    if hdr_need > 0u64 {
+        // Caller never received a prior header, so place the finalized header
+        // at the front of `out_tail` as well.
+        let _ = std.slice.copy_bytes(mut out_tail[0..STREAM_HEADER_BYTES], final_hdr)
+    }
+    written.to_i64()
+}

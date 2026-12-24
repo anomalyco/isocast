@@ -1,0 +1,332 @@
+/// Standalone pure-Blood C11 ABI for `libisoflac.a` (`caps: []`, zero `unsafe`).
+///
+/// Build with `--emit staticlib --rt-prefix isoflac --emit-header <path>`.
+/// The five runtime host hooks are published as `isoflac_thread_enter`,
+/// `isoflac_thread_leave`, `isoflac_last_trap_code`, `isoflac_last_trap_msg`,
+/// and `isoflac_cdylib_last_trap`.
+///
+/// Handles are generational, type-tagged `u64` slots backed by `std.hot` with a
+/// precomputed `BoxKey` (no per-call BLAKE3, no heap allocations on claim).
+/// Handles may move across threads; concurrent access to one handle is rejected
+/// with `ISOFLAC_ERR_BUSY` (`-5`) rather than racing.
+namespace isoflac
+
+priv const ENC_KEY: std.hot.BoxKey<EncState> = std.hot.box_key<EncState>()
+
+/// Returns the `isoflac` C11 ABI version (`1`).
+@export("isoflac_abi_version")
+pub fn c_abi_version() -> u32 { ABI_VERSION }
+
+/// Returns the fixed full-frame block size in samples per channel (`4096`).
+@export("isoflac_block_samples")
+pub fn c_block_samples() -> u32 { BLOCK_SAMPLES.to_u32() }
+
+/// Returns the strict upper bound on one encoded frame for `(channels, bits_per_sample)`,
+/// or `ISOFLAC_ERR_INPUT` (`-3`).
+@export("isoflac_max_frame_bytes_for")
+pub fn c_max_frame_bytes_for(channels: u32, bits_per_sample: u32) -> i64 {
+    max_frame_bound(channels, bits_per_sample)
+}
+
+/// Returns the current thread's Blood runtime heap-allocation counter
+/// (`std.perf.heap_allocs()`), for verifying zero-alloc steady-state encoding.
+@export("isoflac_heap_allocs")
+pub fn c_heap_allocs() -> u64 { std.perf.heap_allocs() }
+
+/// Opens a streaming 16- or 24-bit FLAC encoder (`1..=8` channels,
+/// `1..=1_048_575` Hz; Isocast uses `48000`). Returns a non-zero handle, or `0`
+/// on invalid parameters or handle-table exhaustion.
+@export("isoflac_encoder_open")
+pub fn c_encoder_open(sample_rate: u32, channels: u32, bits_per_sample: u32) -> u64 {
+    let .Some(st) = open_state(sample_rate, channels, bits_per_sample) else { return 0u64 }
+    match std.hot.try_box_new_shared_with_key<EncState>(move st, ENC_KEY) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+/// Closes and frees an encoder handle (`0` is a no-op returning `0`).
+/// Returns `0`, `ISOFLAC_ERR_HANDLE` (`-1`), or `ISOFLAC_ERR_BUSY` (`-5`).
+@export("isoflac_encoder_close")
+pub fn c_encoder_close(handle: u64) -> i32 {
+    if handle == 0u64 { return OK }
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, _st) = move pair
+            std.hot.box_retire<EncState>(move lease)
+            OK
+        },
+        .Invalid => ERR_HANDLE.to_i32(),
+        .Busy => ERR_BUSY.to_i32(),
+    }
+}
+
+/// Strict upper bound on one encoded FLAC frame for `handle`, or `< 0`.
+@export("isoflac_encoder_max_frame_bytes")
+pub fn c_encoder_max_frame_bytes(handle: u64) -> i64 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let n = st.max_pkt.to_i64()
+            std.hot.box_restore<EncState>(move lease, move st)
+            n
+        },
+        .Invalid => ERR_HANDLE,
+        .Busy => ERR_BUSY,
+    }
+}
+
+/// Total interchannel samples encoded so far (excluding buffered `pending`), or `< 0`.
+@export("isoflac_encoder_total_samples")
+pub fn c_encoder_total_samples(handle: u64) -> i64 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let n = st.enc.info().samples_per_channel.to_i64()
+            std.hot.box_restore<EncState>(move lease, move st)
+            n
+        },
+        .Invalid => ERR_HANDLE,
+        .Busy => ERR_BUSY,
+    }
+}
+
+/// Total FLAC frames emitted so far, or `< 0`.
+@export("isoflac_encoder_frames_encoded")
+pub fn c_encoder_frames_encoded(handle: u64) -> i64 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let n = st.frames_encoded.to_i64()
+            std.hot.box_restore<EncState>(move lease, move st)
+            n
+        },
+        .Invalid => ERR_HANDLE,
+        .Busy => ERR_BUSY,
+    }
+}
+
+/// Interchannel samples currently buffered by `isoflac_stream_push`, or `< 0`.
+@export("isoflac_encoder_pending_samples")
+pub fn c_encoder_pending_samples(handle: u64) -> i64 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let n = (st.pending.len() / st.stride).to_i64()
+            std.hot.box_restore<EncState>(move lease, move st)
+            n
+        },
+        .Invalid => ERR_HANDLE,
+        .Busy => ERR_BUSY,
+    }
+}
+
+/// Returns `1` if a short final frame or `isoflac_stream_finish` completed the
+/// stream, `0` if still open, or `< 0` on handle error.
+@export("isoflac_encoder_is_finished")
+pub fn c_encoder_is_finished(handle: u64) -> i32 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let v = if st.finished { 1i32 } else { 0i32 }
+            std.hot.box_restore<EncState>(move lease, move st)
+            v
+        },
+        .Invalid => ERR_HANDLE.to_i32(),
+        .Busy => ERR_BUSY.to_i32(),
+    }
+}
+
+priv fn impl_encode_frame(handle: u64, pcm_le: [u8], mut out: [u8]) -> i64 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let rc = encode_one_frame(mut st, pcm_le, mut out)
+            std.hot.box_restore<EncState>(move lease, move st)
+            rc
+        },
+        .Invalid => ERR_HANDLE,
+        .Busy => ERR_BUSY,
+    }
+}
+
+/// Encodes one standalone FLAC frame (`1..=4096` interleaved signed LE
+/// samples/ch) into `out` (must be at least `isoflac_encoder_max_frame_bytes`).
+/// Returns encoded byte length (`> 0`) or a negative `ISOFLAC_ERR_*` code.
+/// Performs zero heap allocations after `isoflac_encoder_open`.
+@export("isoflac_encoder_encode_frame")
+pub fn c_encoder_encode_frame(handle: u64, pcm_le: [u8], mut out: [u8]) -> i64 {
+    impl_encode_frame(handle, pcm_le, mut out)
+}
+
+/// Writes the 34-byte RFC 9639 §8.2 `STREAMINFO` body reflecting frames encoded so far.
+@export("isoflac_encoder_streaminfo")
+pub fn c_encoder_streaminfo(handle: u64, mut out: [u8]) -> i32 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let rc = if out.len() < STREAMINFO_BYTES {
+                ERR_BUFFER.to_i32()
+            } else {
+                let si = st.enc.streaminfo()
+                let _ = std.slice.copy_bytes(mut out[0..STREAMINFO_BYTES], si)
+                STREAMINFO_BYTES.to_i32()
+            }
+            std.hot.box_restore<EncState>(move lease, move st)
+            rc
+        },
+        .Invalid => ERR_HANDLE.to_i32(),
+        .Busy => ERR_BUSY.to_i32(),
+    }
+}
+
+/// Writes the 42-byte native `fLaC` marker + `STREAMINFO` metadata block.
+@export("isoflac_encoder_stream_header")
+pub fn c_encoder_stream_header(handle: u64, mut out: [u8]) -> i32 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let rc = if out.len() < STREAM_HEADER_BYTES {
+                ERR_BUFFER.to_i32()
+            } else {
+                let hdr = st.enc.stream_header()
+                let _ = std.slice.copy_bytes(mut out[0..STREAM_HEADER_BYTES], hdr)
+                STREAM_HEADER_BYTES.to_i32()
+            }
+            std.hot.box_restore<EncState>(move lease, move st)
+            rc
+        },
+        .Invalid => ERR_HANDLE.to_i32(),
+        .Busy => ERR_BUSY.to_i32(),
+    }
+}
+
+/// Writes the 42-byte ISOBMFF `dfLa` full-box payload (`version=0`, `flags=0`,
+/// last-block `STREAMINFO` header, and 34-byte `STREAMINFO`; RFC 9639 §10.3).
+/// Wrap with `boxed(b"dfLa", &payload)` (not `full(...)`) to add the 8-byte box
+/// header, or call `isoflac_encoder_dfla_box` for the full 50-byte box.
+@export("isoflac_encoder_dfla")
+pub fn c_encoder_dfla(handle: u64, mut out: [u8]) -> i32 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let rc = if out.len() < DFLA_PAYLOAD_BYTES {
+                ERR_BUFFER.to_i32()
+            } else {
+                let d = st.enc.dfla()
+                let _ = std.slice.copy_bytes(mut out[0..DFLA_PAYLOAD_BYTES], d)
+                DFLA_PAYLOAD_BYTES.to_i32()
+            }
+            std.hot.box_restore<EncState>(move lease, move st)
+            rc
+        },
+        .Invalid => ERR_HANDLE.to_i32(),
+        .Busy => ERR_BUSY.to_i32(),
+    }
+}
+
+/// Writes the complete 50-byte ISOBMFF `dfLa` box (`[50 BE]["dfLa"]` + 42-byte payload).
+@export("isoflac_encoder_dfla_box")
+pub fn c_encoder_dfla_box(handle: u64, mut out: [u8]) -> i32 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let rc = write_dfla_box(st, mut out)
+            std.hot.box_restore<EncState>(move lease, move st)
+            rc
+        },
+        .Invalid => ERR_HANDLE.to_i32(),
+        .Busy => ERR_BUSY.to_i32(),
+    }
+}
+
+/// Writes the complete 86-byte ISOBMFF `fLaC` `AudioSampleEntry` v0 box
+/// (containing the 50-byte `dfLa` box). Returns `ISOFLAC_ERR_UNSUPPORTED` (`-6`)
+/// when `sample_rate > 65535`.
+@export("isoflac_encoder_mp4_sample_entry")
+pub fn c_encoder_mp4_sample_entry(handle: u64, mut out: [u8]) -> i32 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let rc = write_mp4_sample_entry(st, mut out)
+            std.hot.box_restore<EncState>(move lease, move st)
+            rc
+        },
+        .Invalid => ERR_HANDLE.to_i32(),
+        .Busy => ERR_BUSY.to_i32(),
+    }
+}
+
+/// Writes the initial 42-byte placeholder `fLaC` + `STREAMINFO` header for a
+/// standalone `.flac` stream. Optional: `isoflac_stream_push` emits it on the
+/// first non-empty push if omitted.
+@export("isoflac_stream_begin")
+pub fn c_stream_begin(handle: u64, mut out: [u8]) -> i32 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let rc = stream_begin(mut st, mut out)
+            std.hot.box_restore<EncState>(move lease, move st)
+            rc
+        },
+        .Invalid => ERR_HANDLE.to_i32(),
+        .Busy => ERR_BUSY.to_i32(),
+    }
+}
+
+/// Returns the strict upper bound on bytes `isoflac_stream_push` may write for
+/// `pcm_bytes` of input (including the 42-byte header if not yet emitted).
+@export("isoflac_stream_push_bound")
+pub fn c_stream_push_bound(handle: u64, pcm_bytes: u64) -> i64 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let rc = push_bound(st, pcm_bytes)
+            std.hot.box_restore<EncState>(move lease, move st)
+            rc
+        },
+        .Invalid => ERR_HANDLE,
+        .Busy => ERR_BUSY,
+    }
+}
+
+priv fn impl_stream_push(handle: u64, pcm_le: [u8], mut out: [u8]) -> i64 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let rc = stream_push(mut st, pcm_le, mut out)
+            std.hot.box_restore<EncState>(move lease, move st)
+            rc
+        },
+        .Invalid => ERR_HANDLE,
+        .Busy => ERR_BUSY,
+    }
+}
+
+/// Feeds arbitrary frame-aligned interleaved signed LE PCM into the standalone
+/// `.flac` stream writer, emitting completed 4,096-sample frames into `out`.
+/// Requires `out.len >= isoflac_stream_push_bound(handle, pcm_le.len)`.
+/// Zero heap allocations after `isoflac_encoder_open`.
+@export("isoflac_stream_push")
+pub fn c_stream_push(handle: u64, pcm_le: [u8], mut out: [u8]) -> i64 {
+    impl_stream_push(handle, pcm_le, mut out)
+}
+
+/// Flushes any remaining buffered samples (`1..4095`) into `out_tail`, marks
+/// the encoder finished, and writes the finalized 42-byte `fLaC` + `STREAMINFO`
+/// header (with `min_frame`, `max_frame`, `total_samples`, and MD5) into
+/// `out_header` so the caller can patch byte offset 0 of the `.flac` file.
+/// Returns tail bytes written (`>= 0`) or a negative `ISOFLAC_ERR_*` code.
+@export("isoflac_stream_finish")
+pub fn c_stream_finish(handle: u64, mut out_tail: [u8], mut out_header: [u8]) -> i64 {
+    match std.hot.try_box_lease<EncState>(handle, ENC_KEY) {
+        .Claimed(pair) => {
+            let (lease, st) = move pair
+            let rc = stream_finish(mut st, mut out_tail, mut out_header)
+            std.hot.box_restore<EncState>(move lease, move st)
+            rc
+        },
+        .Invalid => ERR_HANDLE,
+        .Busy => ERR_BUSY,
+    }
+}
