@@ -126,7 +126,13 @@ impl Daemon {
                 severity: ProblemSeverity::Warning,
                 location: "cover".into(),
                 what: "the program is covered: viewers don't see the scene on air".into(),
-                fix: "when the person says it is safe, call `cover` with {\"on\": false}".into(),
+                fix: if caller_is_mcp() {
+                    "when the person says it is safe, ask them to turn Cover off in Isocast or \
+                     with `isocast cover off`"
+                        .into()
+                } else {
+                    "when the person says it is safe, call `cover` with {\"on\": false}".into()
+                },
             });
         }
         sort_problems(&mut overview.problems);
