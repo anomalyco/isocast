@@ -241,6 +241,11 @@ def verify(app, unsigned):
 
 RESTRICTED_PREFIXES = ("com.apple.developer.", "com.apple.application-identifier")
 MIN_PROFILE_DAYS = 30
+# Warn early so the Developer ID certificate can be rotated before expiry, while
+# keeping the hard floor at 7 days so urgent releases aren't blocked mid-rotation.
+WARN_CERT_DAYS = 45
+MIN_CERT_DAYS = 7
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
 def decode_profile(path):
@@ -248,9 +253,30 @@ def decode_profile(path):
     return plistlib.loads(command("/usr/bin/security", "cms", "-D", "-i", str(path)).stdout)
 
 
-def certificate_digests(profile):
+def profile_certificates(profile):
     import hashlib
-    return {hashlib.sha1(bytes(der)).hexdigest().upper() for der in profile.get("DeveloperCertificates", [])}
+    return {hashlib.sha1(bytes(der)).hexdigest().upper(): bytes(der)
+            for der in profile.get("DeveloperCertificates", [])}
+
+
+def certificate_digests(profile):
+    return set(profile_certificates(profile))
+
+
+def certificate_not_after(der):
+    """UTC notAfter of a DER-encoded X.509 certificate, read in memory via openssl."""
+    openssl = "/usr/bin/openssl" if Path("/usr/bin/openssl").is_file() else "openssl"
+    result = subprocess.run([openssl, "x509", "-inform", "DER", "-noout", "-enddate"],
+                            input=bytes(der), capture_output=True, check=False)
+    require(result.returncode == 0,
+            f"openssl x509 failed to read certificate expiry (exit {result.returncode}): "
+            + result.stderr.decode(errors="replace").strip())
+    line = result.stdout.decode(errors="replace").strip()
+    match = re.fullmatch(r"notAfter=([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})\s+GMT", line)
+    require(match and match.group(1) in _MONTHS, f"unexpected openssl enddate output: {line!r}")
+    month = _MONTHS.index(match.group(1)) + 1
+    day, hour, minute, second, year = (int(match.group(i)) for i in range(2, 7))
+    return datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc)
 
 
 def check_release_profile(path, expected, certificate=None):
@@ -266,18 +292,43 @@ def check_release_profile(path, expected, certificate=None):
     # Developer ID profiles run on any Mac; development/ad-hoc ones list devices.
     require(profile.get("ProvisionsAllDevices") is True and not profile.get("ProvisionedDevices"),
             f"{name}: not a Developer ID profile (it lists devices); make it under Distribution > Developer ID")
+    now = datetime.datetime.now(datetime.timezone.utc)
     expiration = profile.get("ExpirationDate")
     require(isinstance(expiration, datetime.datetime), f"{name}: profile has no expiration date")
-    left = expiration.replace(tzinfo=datetime.timezone.utc) - datetime.datetime.now(datetime.timezone.utc)
+    left = expiration.replace(tzinfo=datetime.timezone.utc) - now
     require(left.days >= MIN_PROFILE_DAYS,
             f"{name}: profile expires {expiration:%Y-%m-%d} ({left.days} days); renew it (at least {MIN_PROFILE_DAYS} days needed)")
     if expected == HOST:
         require(allowed.get("com.apple.developer.system-extension.install") is True,
                 f"{name}: profile lacks the System Extension capability (com.apple.developer.system-extension.install)")
+    certs = profile_certificates(profile)
+    require(bool(certs), f"{name}: profile contains no DeveloperCertificates")
     if certificate:
-        require(certificate.upper() in certificate_digests(profile),
+        digest = certificate.upper()
+        require(digest in certs,
                 f"{name}: profile doesn't include the signing certificate {certificate[:8]}…; regenerate it for that Developer ID Application certificate")
-    print(f"Provisioning profile checked: {name}, Developer ID, team {TEAM}, expires {expiration:%Y-%m-%d}")
+        cert_expiry = certificate_not_after(certs[digest])
+        cert_left = (cert_expiry - now).days
+        require(cert_left >= MIN_CERT_DAYS,
+                f"{name}: signing certificate {digest[:8]}… expires {cert_expiry:%Y-%m-%d} ({cert_left} days); "
+                f"rotate it and regenerate the profile (at least {MIN_CERT_DAYS} days needed)")
+        if cert_left < WARN_CERT_DAYS:
+            print(f"WARNING: {name}: signing certificate {digest[:8]}… expires {cert_expiry:%Y-%m-%d} "
+                  f"({cert_left} days); rotate it and regenerate the profile before it expires", file=sys.stderr)
+    else:
+        expiries = [(digest, certificate_not_after(der)) for digest, der in certs.items()]
+        valid = [(digest, exp) for digest, exp in expiries if (exp - now).days >= MIN_CERT_DAYS]
+        best_digest, cert_expiry = max(expiries, key=lambda item: item[1])
+        cert_left = (cert_expiry - now).days
+        require(bool(valid),
+                f"{name}: no signing certificate in the profile has at least {MIN_CERT_DAYS} days left "
+                f"(latest {best_digest[:8]}… expires {cert_expiry:%Y-%m-%d}, {cert_left} days); "
+                "rotate it and regenerate the profile")
+        if cert_left < WARN_CERT_DAYS:
+            print(f"WARNING: {name}: latest signing certificate {best_digest[:8]}… expires {cert_expiry:%Y-%m-%d} "
+                  f"({cert_left} days); rotate it and regenerate the profile before it expires", file=sys.stderr)
+    print(f"Provisioning profile checked: {name}, Developer ID, team {TEAM}, "
+          f"expires {expiration:%Y-%m-%d}, certificate expires {cert_expiry:%Y-%m-%d}")
     return profile
 
 

@@ -270,6 +270,7 @@ def tracks(path):
         if s.get("codec_type") not in ("video", "audio"):
             continue
         packets = [p for p in data.get("packets", []) if p.get("stream_index") == s["index"]
+                   and number(p.get("pos"), -1) >= 0 and number(p.get("size"), -1) >= 0
                    and number(p.get("pos"), -1) + number(p.get("size"), 0) <= size]
         ends = [float(p.get("pts_time") or 0) + float(p.get("duration_time") or 0) for p in packets]
         result.append({"type": s["codec_type"], "codec": s.get("codec_name"),
@@ -497,6 +498,7 @@ def plan(args):
 def snapshot(st):
     live = (st or {}).get("live") or {}
     return {"elapsed": live.get("elapsed_seconds"), "paused": live.get("paused"),
+            "paths": [str(Path(p).resolve()) for p in (st or {}).get("files") or []],
             "files": [{k: f.get(k) for k in ("source", "frames", "dropped_frames", "committed_seconds")}
                       for f in live.get("files") or []]}
 
@@ -536,9 +538,12 @@ def kill_run(h, spec):
             row["resume_reply"] = eng.rpc("resume")
             time.sleep(0.05 + delay * 1.5)
         elif mode == "split":
+            row["before_split"] = snapshot(eng.status())
             reply = eng.rpc("split")
             row["split_reply"] = reply
-            current = [str(Path(p).resolve()) for p in (reply or {}).get("files", [])] or current
+            split_files = [str(Path(p).resolve()) for p in (reply or {}).get("files", [])]
+            row["split_files"] = split_files
+            current = split_files or current
             begins_in = 0.6
             try:
                 # The API writes milliseconds; Python 3.9 needs an explicit UTC offset.
@@ -606,8 +611,20 @@ def kill_run(h, spec):
         for e in engines:
             e.close()
 
-    row["manifests"] = {str(m): {k: (read_json(m) or {}).get(k) for k in ("status", "errors", "pauses")}
-                        for m in manifests_in(rec)}
+    manifests = {}
+    for m in manifests_in(rec):
+        data = read_json(m)
+        if not isinstance(data, dict):
+            manifests[str(m)] = None
+        else:
+            manifests[str(m)] = {
+                "status": data.get("status"),
+                "errors": data.get("errors"),
+                "pauses": data.get("pauses"),
+                "files": [{"path": f.get("path"), "source": f.get("source")}
+                          for f in data.get("files") or [] if isinstance(f, dict)],
+            }
+    row["manifests"] = manifests
     row["files"] = h.probe(media_in(rec))
     check_run(row, rec, current, failures, args)
     row["failures"] = failures
@@ -624,20 +641,72 @@ def check_run(row, rec, current, failures, args):
         parent = Path(p).parent
         if parent.parent != rec or not (parent / ".isocast-project.json").exists():
             failures.append(f"{p} is not in a project folder of {rec}")
+    first_set = set(row.get("started_files") or [])
+    split_set = set(row.get("split_files") or [])
+    current_set = set(current)
+    if mode == "split" and not split_set:
+        failures.append("split returned no files for take 2")
     if not row["manifests"]:
         failures.append("no take manifest")
+    source_by_path = {}
+    take1_status = None
+    seen_take1 = seen_take2 = False
     for m, info in row["manifests"].items():
-        if info.get("status") == "recording":
-            failures.append(f"{Path(m).name} still says recording after the next launch")
+        if not isinstance(info, dict):
+            failures.append(f"{Path(m).name}: unreadable or corrupt manifest JSON")
+            continue
+        m_paths = set()
+        for mf in info.get("files") or []:
+            if mf.get("path"):
+                mp = str((Path(m).parent / mf["path"]).resolve())
+                m_paths.add(mp)
+                source_by_path[mp] = mf.get("source")
+        is_take1_manifest = mode == "split" and bool(m_paths & first_set) and not (m_paths & split_set)
+        if is_take1_manifest:
+            seen_take1 = True
+            take1_status = info.get("status")
+        if mode == "split" and (m_paths & split_set):
+            seen_take2 = True
+        allowed = ("interrupted", "complete") if (mode == "stop" or is_take1_manifest) else ("interrupted",)
+        if info.get("status") not in allowed:
+            failures.append(f"{Path(m).name}: status {info.get('status')!r}, expected {' or '.join(allowed)}")
+    if mode == "split":
+        if not seen_take1:
+            failures.append("split: missing manifest for take 1")
+        if split_set and not seen_take2:
+            failures.append("split: missing manifest for take 2")
     for p, raw in row["raw"].items():
-        if p not in row["files"] and any(t["packets"] for t in raw["tracks"] or []):
-            failures.append(f"{Path(p).name} vanished at repair")
+        if p not in row["files"] and not raw.get("placeholder"):
+            failures.append(f"{Path(p).name} vanished at repair (size {raw.get('size')})")
+    if not row["files"]:
+        failures.append("no media files found after repair")
+    present = {str(Path(p).resolve()) for p in row["files"]}
+    if mode == "split":
+        missing = sorted(Path(p).name for p in (first_set - present))
+        if missing:
+            failures.append(f"split: missing take 1 files after repair: {missing}")
     before = row["before_kill"]
     elapsed = before.get("elapsed") or 0
-    committed = [f["committed_seconds"] for f in before["files"] if f.get("committed_seconds") is not None]
-    floor = min(committed) if committed and len(committed) == len(before["files"]) else None
-    row["committed_floor"] = floor
-    expect_media = (floor or 0) > 0
+    if mode == "pause" and before.get("paused") is not True:
+        failures.append("pause: status did not report paused=true before the kill")
+    # In split mode, status.live updates on its own interval: decide whether
+    # before_kill's per-file counters still describe take 1 or have switched to take 2.
+    take1_snap = take2_snap = None
+    if mode == "split":
+        pre = row.get("before_split") or {"elapsed": 0, "files": []}
+        pre_frames = {x["source"]: x.get("frames") or 0 for x in pre.get("files") or []}
+        now_frames = {x["source"]: x.get("frames") or 0 for x in before.get("files") or []}
+        pre_elapsed = pre.get("elapsed") or 0
+        still_take1 = (set(before.get("paths") or []) == first_set and bool(first_set)) or (
+            bool(pre_frames) and any(n > 0 for n in pre_frames.values())
+            and all(now_frames.get(s, -1) >= n for s, n in pre_frames.items())
+            and elapsed - pre_elapsed < pre_elapsed
+        )
+        take1_snap = before if still_take1 else pre
+        take2_snap = None if still_take1 else before
+    committed = [x["committed_seconds"] for x in before["files"] if x.get("committed_seconds") is not None]
+    row["committed_floor"] = min(committed) if committed else None
+    row["committed_by_file"] = {}
     promised = bool(committed) or row["committed_seen"]
     video_budget = args.interval + 9 / args.fps
     audio_budget = args.interval + (2112 + 1024) / 48000 + args.mixer_latency
@@ -645,14 +714,32 @@ def check_run(row, rec, current, failures, args):
                           "paused": args.pause_loss}
     row["losses"] = {}
     row["no_media"] = []
+    split_ends = {}  # (source, type, idx) -> [take1_end, take2_end]
     for p, f in row["files"].items():
         name = Path(p).name
+        rp = str(Path(p).resolve())
+        src = source_by_path.get(rp)
+        if mode == "split" and rp in first_set:
+            snap, is_take1, is_take2 = take1_snap, True, False
+        elif mode == "split" and rp in split_set:
+            snap, is_take1, is_take2 = take2_snap, False, True
+        elif rp in current_set:
+            snap, is_take1, is_take2 = before, False, False
+        else:
+            snap, is_take1, is_take2 = None, False, False
+        live_entry = next((x for x in (snap or {}).get("files", []) if src and x.get("source") == src), None)
+        file_floor = live_entry.get("committed_seconds") if live_entry else None
+        if file_floor is not None:
+            row["committed_by_file"][name] = file_floor
+        expect_media = (file_floor or 0) > 0
         raw = row["raw"].get(p) or {}
-        new_split = mode == "split" and p in current and not committed and all(
-            f["frames"] == 0 for f in before["files"])
+        new_split = is_take2 and not expect_media
         if (not promised or new_split) and raw.get("placeholder") and placeholder(p):
             # Killed before any fragment: the placeholder stays, with nothing promised.
             row["no_media"].append(name)
+            continue
+        if f.get("size", 0) <= 0:
+            failures.append(f"{name}: empty media file (0 bytes)")
             continue
         if f["tracks"] is None:
             failures.append(f"{name}: ffprobe failed: {f['probe_error']}")
@@ -663,38 +750,72 @@ def check_run(row, rec, current, failures, args):
         if av is not None:
             if av.get("error") or not av.get("playable"):
                 failures.append(f"{name}: AVFoundation: {av.get('error') or 'not playable'}")
-            for t in av.get("tracks") or []:
+            av_tracks = av.get("tracks") or []
+            if expect_media and not av_tracks:
+                failures.append(f"{name}: AVFoundation returned no tracks though {file_floor}s was committed")
+            for t in av_tracks:
                 if t.get("status") != 2:
                     failures.append(f"{name}: AVFoundation {t.get('type')} read status {t.get('status')} {t.get('error')}")
-        kinds = {t["type"] for t in f["tracks"] if t["packets"]}
-        if p in current and expect_media and kinds != {"video", "audio"}:
-            failures.append(f"{name}: has {sorted(kinds)} though {floor}s was committed")
+                if expect_media and (t.get("buffers") or 0) <= 0:
+                    failures.append(f"{name}: AVFoundation {t.get('type')} decoded 0 buffers")
+                if file_floor is not None and (t.get("end") or 0) < file_floor - args.committed_slack:
+                    failures.append(f"{name}: AVFoundation {t.get('type')} ends at {t.get('end')}, "
+                                    f"before committed {file_floor}")
+        if expect_media:
+            nv = sum(1 for t in f["tracks"] if t["type"] == "video" and t["packets"])
+            na = sum(1 for t in f["tracks"] if t["type"] == "audio" and t["packets"])
+            # recording.program.audio mixes ["a", "b"] into one track; ISO writes one per source.
+            want_audio = 1 if src == "program" else 2
+            if (nv, na) != (1, want_audio):
+                failures.append(f"{name}: has {nv} video and {na} audio track(s) "
+                                f"(expected 1 and {want_audio}) though {file_floor}s was committed")
         # Every frame per track: nothing the kill left complete on disk is dropped.
-        raw = raw.get("tracks") or []
-        for i, rt in enumerate(raw):
+        raw_tracks = raw.get("tracks") or []
+        for i, rt in enumerate(raw_tracks):
             if not rt["packets"]:
                 continue  # Recovery omits empty tracks; no sample was lost.
             same = [t for t in f["tracks"] if t["type"] == rt["type"]]
-            idx = [t for t in raw[:i] if t["type"] == rt["type"] and t["packets"]]
+            idx = [t for t in raw_tracks[:i] if t["type"] == rt["type"] and t["packets"]]
             got = same[len(idx)] if len(same) > len(idx) else None
             if got is None or got["packets"] < rt["packets"]:
                 failures.append(f"{name}: {rt['type']} track kept {got and got['packets']} of the "
                                 f"{rt['packets']} packets on disk at the kill")
-        if p not in current:
+        if mode == "split" and src and (is_take1 or is_take2):
+            counts = {}
+            for t in f["tracks"]:
+                k = counts.get(t["type"], 0)
+                counts[t["type"]] = k + 1
+                pair = split_ends.setdefault((src, t["type"], k), [0.0, 0.0])
+                pair[0 if is_take1 else 1] = t["end"] or 0.0
+        if snap is None:
             continue
+        snap_elapsed = snap.get("elapsed") or 0
         for t in f["tracks"]:
             end = t["end"] or 0
-            if floor is not None and end < floor - args.committed_slack:
-                failures.append(f"{name}: {t['type']} ends at {end}, before committed {floor}")
-            if mode in ("plain", "pause", "resume", "stop", "recover"):
-                loss = round(elapsed - end, 4)
+            if file_floor is not None and end < file_floor - args.committed_slack:
+                failures.append(f"{name}: {t['type']} ends at {end}, before committed {file_floor}")
+            # live.elapsed_seconds is session-wide, so take 2 of a split is checked
+            # combined with take 1 below rather than against snap_elapsed alone.
+            if mode in ("plain", "pause", "resume", "stop", "recover") or is_take1:
+                loss = round(snap_elapsed - end, 4)
                 row["losses"].setdefault(name, {}).setdefault(t["type"], []).append(loss)
                 bound = video_budget if t["type"] == "video" else audio_budget
-                if before.get("paused"):
+                if mode == "pause" or snap.get("paused"):
                     bound = min(bound, args.pause_loss)
                 if loss > bound:
-                    failures.append(f"{name}: {t['type']} ends at {end}, {round(elapsed - end, 3)}s "
-                                    f"before the kill at {elapsed} (bound {bound})")
+                    failures.append(f"{name}: {t['type']} ends at {end}, {round(snap_elapsed - end, 3)}s "
+                                    f"before the kill at {snap_elapsed} (bound {bound})")
+    if mode == "split" and elapsed > 0:
+        # Both takes together must reach the session-wide elapsed time within the
+        # fragment loss budget (twice if take 1 was also interrupted mid-flush).
+        mult = 1 if take1_status == "complete" else 2
+        for (src, kind, idx), (e1, e2) in sorted(split_ends.items()):
+            bound = (video_budget if kind == "video" else audio_budget) * mult
+            loss = round(elapsed - (e1 + e2), 4)
+            row["losses"].setdefault(f"split:{src}", {}).setdefault(kind, []).append(loss)
+            if loss > bound:
+                failures.append(f"split {src} {kind}[{idx}]: take1 {e1}s + take2 {e2}s = {round(e1 + e2, 3)}s, "
+                                f"{round(loss, 3)}s before kill at {elapsed} (bound {round(bound, 4)})")
     if args.crash_safe != "off" and not row["committed_seen"] and row["max_elapsed"] >= 1.5:
         failures.append("no live file ever reported committed_seconds: not the crash-safe writer")
 

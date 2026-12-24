@@ -47,9 +47,13 @@ there.
 
 import argparse
 import concurrent.futures
+import contextlib
 import ctypes
 import datetime
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
 import ntpath
 import os
@@ -114,6 +118,7 @@ BUSY_GPU_PERCENT = 20
 BUSY_AGX_MS_PER_S = 50.0  # 5% average over a sample window
 
 STOP = threading.Event()   # end the session early (fatal failure or signal)
+SIGNAL = None              # first signal caught by interrupted(); recorded on main thread
 LOCK = threading.Lock()
 FAILS = []
 OUT = None
@@ -158,26 +163,36 @@ def fail(kind, message, fatal=False):
 
 # ------------------------------------------------------------- process metrics
 
-_libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+_libproc = None
+
+
+def _get_libproc():
+    global _libproc
+    if _libproc is None and sys.platform == "darwin":
+        _libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    return _libproc
 
 
 def process_metrics(pid):
     """Footprint (what Activity Monitor shows), RSS, threads and open fds."""
+    libproc = _get_libproc()
+    if libproc is None:
+        return None
     usage = (ctypes.c_uint64 * 40)()
-    if _libproc.proc_pid_rusage(pid, 2, ctypes.byref(usage)):  # RUSAGE_INFO_V2
+    if libproc.proc_pid_rusage(pid, 2, ctypes.byref(usage)):  # RUSAGE_INFO_V2
         return None
     # rusage_info_v2: 16-byte uuid, then user, system, idle wakeups,
     # interrupt wakeups, pageins, wired, resident, phys_footprint, ...
     resident, footprint = usage[2 + 6], usage[2 + 7]
     task = ctypes.create_string_buffer(96)  # struct proc_taskinfo
     threads = None
-    if _libproc.proc_pidinfo(pid, 4, 0, task, 96) == 96:  # PROC_PIDTASKINFO
+    if libproc.proc_pidinfo(pid, 4, 0, task, 96) == 96:  # PROC_PIDTASKINFO
         threads = int.from_bytes(task.raw[84:88], "little")  # pti_threadnum
-    size = _libproc.proc_pidinfo(pid, 1, 0, None, 0)  # PROC_PIDLISTFDS
+    size = libproc.proc_pidinfo(pid, 1, 0, None, 0)  # PROC_PIDLISTFDS
     fds = None
     if size > 0:
         buf = ctypes.create_string_buffer(size + 8 * 64)
-        used = _libproc.proc_pidinfo(pid, 1, 0, buf, len(buf))
+        used = libproc.proc_pidinfo(pid, 1, 0, buf, len(buf))
         fds = used // 8 if used > 0 else None  # struct proc_fdinfo is 8 bytes
     return {"footprint_mb": round(footprint / 2**20, 1), "rss_mb": round(resident / 2**20, 1),
             "threads": threads, "fds": fds}
@@ -561,14 +576,17 @@ def daemon_log_files(root):
     return [path for path in files if path.is_file()]
 
 
-def decode(file, timeout, paced=False):
+def decode(file, timeout, paced=False, xerror=False):
     """A full decode of every stream. The hardware profile decodes video with
-    VideoToolbox (4K60 HEVC is too slow on one CPU thread to keep up), at
-    most 4x real time while recording so it can't starve the encoders."""
-    hw = ["-hwaccel", "videotoolbox"] if PROFILE["strict"] else []
+    VideoToolbox (4K60 HEVC is too slow on one CPU thread to keep up), keeping
+    frames in videotoolbox_vld to skip NV12 download copies, at most 4x real
+    time while recording so it can't starve the encoders."""
+    hw = (["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"]
+          if PROFILE["strict"] and sys.platform == "darwin" else [])
     pace = ["-readrate", "4"] if PROFILE["strict"] and paced else []
+    strict = ["-xerror"] if xerror else []
     return e2e.command(["nice", "-n", "10", "ffmpeg", "-nostdin", "-hide_banner", "-v", "error",
-                        "-progress", "pipe:1", "-nostats", "-threads", "1", *hw, *pace, "-i", file,
+                        *strict, "-progress", "pipe:1", "-nostats", "-threads", "1", *hw, *pace, "-i", file,
                         "-map", "0", "-f", "null", "-"], timeout=timeout, check=False)
 
 
@@ -624,13 +642,17 @@ class Soak:
             self.remote_port = rng.randrange(20000, 60000)
             if not self.remote_listening():
                 break
+        else:
+            self.remote_port = None
+            raise e2e.Failure(f"could not find a free receiver port on {self.args.receiver}")
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             self.port = reservation.getsockname()[1]
-        self.tunnel = subprocess.Popen(
-            [*self.ssh(), "-N", "-o", "ExitOnForwardFailure=yes",
-             "-L", f"127.0.0.1:{self.port}:127.0.0.1:{self.remote_port}", self.args.receiver],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(OUT / "tunnel.log", "wb"))
+        with open(OUT / "tunnel.log", "wb") as tunnel_log:
+            self.tunnel = subprocess.Popen(
+                [*self.ssh(), "-N", "-o", "ExitOnForwardFailure=yes",
+                 "-L", f"127.0.0.1:{self.port}:127.0.0.1:{self.remote_port}", self.args.receiver],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=tunnel_log)
 
         def up():
             e2e.require(self.tunnel.poll() is None, "the ssh tunnel exited; see tunnel.log")
@@ -651,12 +673,13 @@ class Soak:
                 self.tunnel.kill()
         if not self.remote_port:
             return
-        url = f"rtmp://127.0.0.1:{self.remote_port}/"
+        # Bracket the first character so pkill -f never matches its own sh -c.
+        pattern = f"[r]tmp://127.0.0.1:{self.remote_port}/"
         try:
             # Killing the local ssh leaves a listener that is still waiting
             # for a connection (the loop opens one after each stream ends)
             # running there: stopping it here is the normal path.
-            self.remote(f"pkill -f '{url}'; sleep 2; pkill -9 -f '{url}'; true")
+            self.remote(f"pkill -f '{pattern}'; sleep 2; pkill -9 -f '{pattern}'; true")
             left = self.remote_listening()
             if left:
                 fail("stream", f"port {self.remote_port} on {self.args.receiver} is still listening "
@@ -687,8 +710,11 @@ class Soak:
     # --------------------------------------------------------------- monitor
     def monitor(self, t0):
         last_sample = -1e9
+        last_files = set()
         last_sizes = {}
-        stalls = 0
+        stalls = {}
+        reported_stalls = set()
+        was_paused = False
         while not STOP.is_set():
             started = now()
             code = self.e.process.poll()
@@ -716,23 +742,35 @@ class Soak:
             if s is not None and now() - last_sample >= self.args.sample_seconds:
                 last_sample = now()
                 sample = self.sample(s, now() - t0)
-                # Stalled writes: recording, not paused, nothing written since the last sample.
+                # Stalled writes per file: reset on pause/split, one-sample grace after resume.
+                active_files = set(s.get("files") or [])
                 sizes = {}
-                for f in s.get("files") or []:
+                for f in active_files:
                     try:
                         sizes[f] = os.path.getsize(f)
                     except OSError:
                         pass
-                grew = any(sizes[f] > last_sizes.get(f, -1) for f in sizes)
                 live = s.get("live") or {}
-                if self.recording and not live.get("paused") and last_sizes and sizes and not grew:
-                    stalls += 1
-                    if stalls >= 2:
-                        fail("disk", f"no recording file grew for two samples ({self.args.sample_seconds:.0f}s apart)")
-                        stalls = -1000  # report once
-                elif grew and stalls > 0:
-                    stalls = 0
-                last_sizes = sizes
+                paused = bool(live.get("paused"))
+                if not self.recording or paused:
+                    stalls.clear()
+                elif was_paused or active_files != last_files:
+                    stalls.clear()
+                    reported_stalls.clear()
+                else:
+                    for f in sorted(active_files):
+                        prev = last_sizes.get(f)
+                        cur = sizes.get(f)
+                        if prev is not None and cur is not None and cur > prev:
+                            stalls[f] = 0
+                            reported_stalls.discard(f)
+                        elif prev is not None or cur is None:
+                            stalls[f] = stalls.get(f, 0) + 1
+                            if stalls[f] >= 2 and f not in reported_stalls:
+                                reported_stalls.add(f)
+                                fail("disk", f"{Path(f).name} did not grow for two samples "
+                                             f"({self.args.sample_seconds:.0f}s apart)")
+                last_files, last_sizes, was_paused = active_files, sizes, paused
                 if sample.get("free_gb") is not None and sample["free_gb"] < self.args.min_free_gb:
                     fail("disk", f"free space {sample['free_gb']} GB is under {self.args.min_free_gb} GB", fatal=True)
             STOP.wait(max(0.0, 5.0 - (now() - started)))
@@ -857,8 +895,8 @@ class Soak:
             problems.append("file missing" if not file.is_file() else "unfinished counters")
             return row
         row["bytes"] = file.stat().st_size
-        out = e2e.command(["ffprobe", "-v", "error", "-count_packets", "-show_streams", "-show_format",
-                           "-of", "json", file], timeout=600, check=False)
+        out = e2e.command(["nice", "-n", "10", "ffprobe", "-v", "error", "-count_packets",
+                           "-show_streams", "-show_format", "-of", "json", file], timeout=600, check=False)
         if out.returncode or out.stderr.strip():
             problems.append(f"ffprobe: {out.stderr.decode(errors='replace')[-500:]}")
             return row
@@ -891,7 +929,7 @@ class Soak:
                             f"{entry['repeated_frames']} repeated = {accounted}, expected {slots} slots ±2")
         # A full decode of every stream; any error or warning fails the file.
         started = now()
-        decoded = decode(file, timeout=max(900, 2 * vd), paced=True)
+        decoded = decode(file, timeout=max(900, 2 * vd), paced=self.recording)
         frames = [int(m) for m in re.findall(rb"^frame=(\d+)", decoded.stdout, re.M)]
         row["decoded"] = frames[-1] if frames else None
         row["decode_seconds"] = round(now() - started, 1)
@@ -906,6 +944,7 @@ class Soak:
         remote = bool(self.args.receiver)
         url = f"rtmp://127.0.0.1:{self.remote_port if remote else self.port}/live/e2e"
         n = 0
+        backoff = 0.5
         while not self.receiver_stop.is_set():
             n += 1
             progress = OUT / f"receiver-{n}.progress"
@@ -922,6 +961,7 @@ class Soak:
                 self.listener = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                                                  stdout=pipe if remote else subprocess.DEVNULL, stderr=errors)
                 opened = time.strftime("%H:%M:%S")
+                started_at = now()
                 code = self.listener.wait()
             text = progress.read_text(encoding="utf-8", errors="replace") if progress.exists() else ""
             frames = re.findall(r"^frame=(\d+)", text, re.M)
@@ -937,6 +977,12 @@ class Soak:
                 self.receiver["connections"].append(row)
                 log(f"receiver connection {n} closed: {row['frames']} frames, {row['seconds']:.1f}s, exit {code}")
             progress.unlink(missing_ok=True)
+            if self.receiver_stop.is_set():
+                break
+            if row["frames"] or now() - started_at >= 5.0:
+                backoff = 0.5
+            self.receiver_stop.wait(backoff)
+            backoff = min(backoff * 2, 10.0)
 
     # --------------------------------------------------------------- session
     def run(self, cfg, planned):
@@ -1081,6 +1127,9 @@ class Soak:
         live = self.e.rpc("status").get("live") or {}
         if not paused:
             res["expected_seconds"] = live.get("elapsed_seconds")
+        committed = {lf.get("source"): lf["committed_seconds"]
+                     for lf in live.get("files") or [] if lf.get("committed_seconds") is not None}
+        res["committed_seconds"] = committed
         pid = self.e.process.pid
         os.kill(pid, signal.SIGKILL)
         self.e.process.wait(timeout=30)
@@ -1104,6 +1153,7 @@ class Soak:
         if man.get("status") != "interrupted":
             problems.append(f"manifest status {man.get('status')}, expected interrupted")
         fps = {f["path"]: f.get("fps") or FPS for f in man.get("files", [])}
+        sources = {f["path"]: f.get("source") for f in man.get("files", [])}
         res["files"] = []
         expect = res["expected_seconds"]
         for f in files:
@@ -1113,14 +1163,15 @@ class Soak:
                 problems.append(f"{f.name}: missing")
                 continue
             row["bytes"] = f.stat().st_size
-            d = decode(f, timeout=600)
+            floor = committed.get(sources.get(f.name))
+            d = decode(f, timeout=600, xerror=True)
             frames = [int(m) for m in re.findall(rb"^frame=(\d+)", d.stdout, re.M)]
             row["decoded"] = frames[-1] if frames else 0
             row["decode_exit"] = d.returncode
-            row["decode_errors"] = d.stderr.decode(errors="replace")[-500:]
+            row["decode_errors"] = d.stderr.decode(errors="replace").strip()[-500:]
             row["playable_seconds"] = round(row["decoded"] / fps.get(f.name, FPS), 3)
-            if d.returncode or not row["decoded"]:
-                problems.append(f"{f.name}: does not decode (exit {d.returncode}): {row['decode_errors'][-200:]}")
+            if d.returncode or row["decode_errors"] or not row["decoded"]:
+                problems.append(f"{f.name}: does not decode cleanly (exit {d.returncode}): {row['decode_errors'][-200:]}")
             elif expect is None:
                 problems.append("no elapsed time at the kill to compare with")
             else:
@@ -1128,6 +1179,26 @@ class Soak:
                 if not -1.0 <= row["short_by"] <= 2.5:
                     problems.append(f"{f.name}: plays {row['playable_seconds']}s, expected {expect:.1f}s "
                                     "(short by more than 2.5 s)")
+            probed = e2e.command(["ffprobe", "-v", "error", "-show_streams", "-of", "json", f],
+                                 timeout=120, check=False)
+            if probed.returncode or probed.stderr.strip():
+                problems.append(f"{f.name}: ffprobe failed: {probed.stderr.decode(errors='replace')[-200:]}")
+                continue
+            streams = json.loads(probed.stdout or "{}").get("streams", [])
+            video = next((s for s in streams if s.get("codec_type") == "video"), None)
+            audio = [s for s in streams if s.get("codec_type") == "audio"]
+            vd = float(video["duration"]) if video and video.get("duration") not in (None, "N/A") else row["playable_seconds"]
+            if floor is not None and vd < floor - 0.05:
+                problems.append(f"{f.name}: video {vd:.3f}s ends before committed {floor:.3f}s")
+            row["audio_seconds"] = [round(0.0 if a.get("duration") in (None, "N/A") else float(a["duration"]), 3)
+                                    for a in audio]
+            if not audio:
+                problems.append(f"{f.name}: no audio track after recovery")
+            for a_sec in row["audio_seconds"]:
+                if expect is not None and not -1.0 <= expect - a_sec <= 2.5:
+                    problems.append(f"{f.name}: audio plays {a_sec}s, expected {expect:.1f}s")
+                if floor is not None and a_sec < floor - 0.05:
+                    problems.append(f"{f.name}: audio {a_sec:.3f}s ends before committed {floor:.3f}s")
         if not self.args.keep:
             for f in files:
                 f.unlink(missing_ok=True)
@@ -1232,9 +1303,12 @@ def analyze(soak, report_stop, args):
                 if o["dropped"] or o["audio_dropouts"]:
                     fail("drops", f"the program dropped {o['dropped']} frames and had "
                                   f"{o['audio_dropouts']} audio dropouts")
-            elif slots and o["dropped"] / slots > args.max_iso_drop_ratio:
-                fail("drops", f"ISO {name} dropped {o['dropped']} of {slots} frames "
-                              f"({o['dropped'] / slots:.3%}), limit {args.max_iso_drop_ratio:.3%}")
+            else:
+                if slots and o["dropped"] / slots > args.max_iso_drop_ratio:
+                    fail("drops", f"ISO {name} dropped {o['dropped']} of {slots} frames "
+                                  f"({o['dropped'] / slots:.3%}), limit {args.max_iso_drop_ratio:.3%}")
+                if o["audio_dropouts"]:
+                    fail("drops", f"ISO {name} had {o['audio_dropouts']} audio dropouts")
         if final and (final.get("dropped_frames") or final.get("audio_dropouts")):
             fail("drops", f"the stream dropped {final.get('dropped_frames')} frames and had "
                           f"{final.get('audio_dropouts')} audio dropouts")
@@ -1373,8 +1447,23 @@ def summary(report):
 # ----------------------------------------------------------------------- main
 
 def interrupted(signum, _frame):
-    if not any(f["kind"] == "interrupted" for f in FAILS):
-        fail("interrupted", f"signal {signum}: stopping early", fatal=True)
+    # Signal-safe: never acquire LOCK, print or open files here.
+    global SIGNAL
+    if SIGNAL is None:
+        SIGNAL = signum
+    STOP.set()
+
+
+def record_signal():
+    """Record a caught signal as a failure on the main thread."""
+    sig = SIGNAL
+    if sig is None:
+        return False
+    with LOCK:
+        already = any(f["kind"] == "interrupted" for f in FAILS)
+    if not already:
+        fail("interrupted", f"signal {sig}: stopping early", fatal=True)
+    return True
 
 
 def scene_setup(root, codec):
@@ -1404,7 +1493,8 @@ def main():
                 pass
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     target = Path(os.environ.get("CARGO_TARGET_DIR", e2e.REPO / "target"))
-    scratch = Path(os.environ.get("ISOCAST_SCRATCH", tempfile.gettempdir()))
+    scratch = Path(os.environ.get("ISOCAST_SCRATCH", "/Volumes/IsocastBuild" if
+                                 Path("/Volumes/IsocastBuild").exists() else tempfile.gettempdir()))
     parser.add_argument("--hours", type=float, default=5.0)
     parser.add_argument("--deadline", type=float, help="Unix time by which the report must be written")
     parser.add_argument("--scale", type=float, default=1.0,
@@ -1436,10 +1526,12 @@ def main():
         print(summary(json.loads(args.summary.read_text(encoding="utf-8"))), end="")
         return 0
     args.seed = args.seed if args.seed is not None else int(time.time())
+    if args.out.is_symlink():
+        parser.error(f"--out must not be a symlink: {args.out}")
     OUT = args.out.resolve()
-    if OUT.exists():
-        shutil.rmtree(OUT)
-    (OUT / "manifests").mkdir(parents=True)
+    if OUT.exists() and (not OUT.is_dir() or any(OUT.iterdir())):
+        parser.error(f"--out exists and is not empty: {OUT} (pass a fresh or empty folder)")
+    (OUT / "manifests").mkdir(parents=True, exist_ok=True)
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     use_profile(args.profile)
@@ -1447,15 +1539,37 @@ def main():
               "profile": args.profile, "receiver": args.receiver,
               "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     root = engine = soak = None
+
+    def close_session():
+        nonlocal soak, engine
+        STOP.set()
+        if soak:
+            try:
+                soak.stop_receiver()
+            except Exception as exc:  # noqa: BLE001
+                log(f"could not stop receiver: {exc}")
+            soak = None
+        if engine:
+            try:
+                engine.close(check=False)
+            except Exception as exc:  # noqa: BLE001
+                log(f"could not close engine: {exc}")
+            engine = None
+
     try:
         e2e.require(sys.platform == "darwin", "macOS is required")
         for tool in ("ffmpeg", "ffprobe", "codesign"):
             e2e.require(shutil.which(tool), f"missing required tool: {tool}")
         e2e.require(args.daemon.is_file(), f"daemon not found: {args.daemon}; build release first")
         scratch.mkdir(parents=True, exist_ok=True)
-        with open(scratch / ".bench.lock", "a") as lock:
+        with open(scratch / ".bench.lock", "a") as lock, contextlib.ExitStack() as held:
             log("waiting for the benchmark lock")
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            if fcntl:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            # Stop the receiver and engine before releasing .bench.lock.
+            held.callback(close_session)
+            if record_signal():
+                return 1
             caps = e2e.capabilities()
             caps["record_codec"] = PROFILE["codec"] or ("h264" if caps["h264"] else "prores422")
             e2e.require(caps.get(caps["record_codec"], True),
@@ -1507,7 +1621,7 @@ def main():
             _, stop_report = soak.run(cfg, planned)
             report["session_minutes"] = round(getattr(soak, "session_seconds", 0) / 60, 1)
             report["analysis"] = analyze(soak, stop_report, args)
-            signalled = any(f["kind"] == "interrupted" for f in FAILS)
+            signalled = record_signal() or any(f["kind"] == "interrupted" for f in FAILS)
             low_disk = any(f["kind"] == "disk" and "free space" in f["message"] for f in FAILS)
             if PROFILE["strict"] and not args.no_crash_tests:
                 if soak.lost or signalled or low_disk or engine.process.poll() is not None:
@@ -1515,7 +1629,7 @@ def main():
                 else:
                     report["crash_tests"] = []
                     for label, paused in (("recording", False), ("paused", True)):
-                        if any(f["kind"] == "interrupted" for f in FAILS):
+                        if record_signal() or any(f["kind"] == "interrupted" for f in FAILS):
                             break
                         try:
                             report["crash_tests"].append(soak.crash_test(label, paused))
@@ -1539,11 +1653,8 @@ def main():
         report["error"] = traceback.format_exc()
         log(f"FAIL harness: {exc}")
     finally:
-        STOP.set()
-        if soak:
-            soak.stop_receiver()
-        if engine:
-            engine.close()
+        close_session()
+        record_signal()
         if root:
             try:
                 copy_logs(root)

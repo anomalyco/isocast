@@ -88,10 +88,10 @@ import ctypes
 import fcntl
 import hashlib
 import json
-import math
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -237,6 +237,36 @@ def instruction_rate(before, after, seconds):
     """Million instructions/s; don't compare partial or replaced process trees."""
     delta = cpu_delta(before, after) if before is not None and after is not None else None
     return round(delta / seconds / 1e6, 3) if delta is not None else None
+
+
+def activity_counts(pids):
+    """CPU cycles and package-idle / interrupt wakeups by stable process
+    identity (same-UID processes only; WindowServer fails with EPERM)."""
+    if not pids:
+        return None
+    counts = {}
+    for pid in pids:
+        usage = _RusageInfoV4()
+        if _libproc.proc_pid_rusage(pid, 4, ctypes.byref(usage)) != 0:
+            return None
+        counts[(pid, usage.proc_start_abstime)] = (usage.cycles, usage.pkg_idle_wkups, usage.interrupt_wkups)
+    return counts
+
+
+def activity_rates(before, after, seconds):
+    """Per-second cycle (millions/s) and wakeup rates; None when unavailable."""
+    if before is None or after is None or seconds <= 0:
+        return {"million_cycles_s": None, "pkg_idle_wakeups_s": None, "interrupt_wakeups_s": None}
+    cycles, idle_wkups, intr_wkups = (
+        cpu_delta({k: v[i] for k, v in before.items()}, {k: v[i] for k, v in after.items()})
+        for i in range(3)
+    )
+    has_cycles = cycles is not None and all(v[0] > 0 for v in after.values())
+    return {
+        "million_cycles_s": round(cycles / seconds / 1e6, 3) if has_cycles else None,
+        "pkg_idle_wakeups_s": round(idle_wkups / seconds, 2) if idle_wkups is not None else None,
+        "interrupt_wakeups_s": round(intr_wkups / seconds, 2) if intr_wkups is not None else None,
+    }
 
 
 def cpu_delta(before, after):
@@ -489,17 +519,42 @@ def measure(args, daemon, label, index, cleanup):
     camera_filters = args.compare_camera_filters if base else args.camera_filters
     cli = args.cli
     listeners = []
+    pid = None
+
+    def stop_listener(listener):
+        if listener.poll() is None:
+            listener.terminate()
+            try:
+                listener.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                listener.kill()
+                listener.wait(timeout=5)
 
     def shutdown():
         # Also runs on a failed start: never leave an isolated engine or
         # listener competing with the next benchmark after releasing the lock.
         for listener in listeners:
-            if listener.poll() is None:
-                listener.terminate()
-                listener.wait(timeout=10)
-        subprocess.run(["nc", "-U", sock],
-                       input='{"jsonrpc":"2.0","id":1,"method":"shutdown"}\n',
-                       capture_output=True, text=True, timeout=10)
+            stop_listener(listener)
+        try:
+            subprocess.run(["nc", "-U", sock],
+                           input='{"jsonrpc":"2.0","id":1,"method":"shutdown"}\n',
+                           capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        if isinstance(pid, int) and pid > 0:
+            for sig, wait_s in ((None, 10), (signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+                if sig is not None:
+                    try:
+                        os.kill(pid, sig)
+                    except (ProcessLookupError, PermissionError):
+                        return
+                deadline = time.monotonic() + wait_s
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(pid, 0)
+                    except (ProcessLookupError, PermissionError):
+                        return
+                    time.sleep(0.05)
 
     cleanup.callback(shutdown)
     folder = work / "runs" / f"{time.strftime('%Y%m%d-%H%M%S')}-{label}-{index}"
@@ -520,8 +575,13 @@ def measure(args, daemon, label, index, cleanup):
     run([REPO / "scripts/sign-dev.sh", daemon], env=env)
     if run([cli, "restart"], env=env, check=False).returncode != 0:
         run([cli, "status"], env=env, check=False)
-    pid = (pids_of(f"{dev_app}/Contents/MacOS/isocastd") or [None])[0]
-    if pid is None:
+    started = run([cli, "status", "--json"], env=env, check=False)
+    if started.returncode == 0:
+        try:
+            pid = (json.loads(started.stdout).get("daemon") or {}).get("pid")
+        except ValueError:
+            pid = None
+    if not isinstance(pid, int) or pid <= 0:
         sys.exit("bench: isocastd didn't start")
     # Make the scenario the live setup and let its sources settle.
     rev = json.loads(run([cli, "get", "--json"], env=env).stdout)["revision"]
@@ -537,9 +597,13 @@ def measure(args, daemon, label, index, cleanup):
         run([cli, "projector", "close", "--all"], env=env, check=False)
         prefs = work / f"ui-prefs-{label}.json"
         prefs.unlink(missing_ok=True)
+        rune_prefs = work / f"rune-prefs-{label}"
+        shutil.rmtree(rune_prefs, ignore_errors=True)
+        rune_prefs.mkdir(parents=True, exist_ok=True)
         app_log = open(folder / "app.log", "w")
         app_proc = subprocess.Popen(
             [args.app], env=dict(env, ISOCAST_BACKGROUND="1", ISOCAST_UI_PREFS=str(prefs),
+                                 RUNE_PREFS_DIR=str(rune_prefs),
                                  ISOCAST_PROJECTOR_STATS=str(stats)),
             stdout=app_log, stderr=subprocess.STDOUT)
         app_pid = app_proc.pid
@@ -595,6 +659,9 @@ def measure(args, daemon, label, index, cleanup):
     g0 = gpu_ns()
     gt0 = time.monotonic()
     i0, t0 = instruction_counts(owned0), time.time()
+    act0 = activity_counts(owned0)
+    app_i0 = instruction_counts(app0) if app_pid else None
+    app_act0 = activity_counts(app0) if app_pid else None
     r0 = resource_counts(owned0)
     d0 = developer_bytes()
     time.sleep(args.seconds)
@@ -603,10 +670,14 @@ def measure(args, daemon, label, index, cleanup):
     app1 = process_tree(app_pid) if app_pid else []
     c1, v1, a1 = cpu_times(owned1), cpu_times(vt), cpu_times(app1)
     i1, t1 = instruction_counts(owned1), time.time()
+    act1 = activity_counts(owned1)
+    app_i1 = instruction_counts(app1) if app_pid else None
+    app_act1 = activity_counts(app1) if app_pid else None
     g1 = gpu_ns()
     gt1 = time.monotonic()
     r1 = resource_counts(owned1)
     disk_mb, logical_mb, energy_j = resource_deltas(r0, r1)
+    daemon_act = activity_rates(act0, act1, t1 - t0)
     d1 = developer_bytes()
     vt_delta = cpu_delta(v0, v1)
     memory = sum(rss_mb(p) for p in owned1)
@@ -638,8 +709,7 @@ def measure(args, daemon, label, index, cleanup):
                                              env=env).stdout)
             run([cli, "stream", "stop", "--canvas", canvas], env=env, check=False)
         for listener in listeners:
-            listener.terminate()
-            listener.wait(timeout=10)
+            stop_listener(listener)
     if recording:
         # Wait for the session to end: its manifest exists from the start
         # and says "recording" until the files are finished.
@@ -666,6 +736,9 @@ def measure(args, daemon, label, index, cleanup):
         "isocastd_cpu": round(100 * daemon_cpu_delta / (t1 - t0), 1) if daemon_cpu_delta is not None else None,
         "daemon_pids_before": owned0, "daemon_pids_after": owned1,
         "isocastd_million_instructions_s": instruction_rate(i0, i1, t1 - t0),
+        "isocastd_million_cycles_s": daemon_act["million_cycles_s"],
+        "isocastd_pkg_idle_wakeups_s": daemon_act["pkg_idle_wakeups_s"],
+        "isocastd_interrupt_wakeups_s": daemon_act["interrupt_wakeups_s"],
         "vt_services_cpu": round(100 * vt_delta / (t1 - t0), 1) if vt_delta is not None else None,
         "rss_mb": round(memory), "files": [],
         "disk_mb_written": disk_mb, "logical_mb_written": logical_mb, "energy_j": energy_j,
@@ -678,6 +751,8 @@ def measure(args, daemon, label, index, cleanup):
         result["app"] = {
             "pids": app1,
             "cpu": round(100 * app_delta / (t1 - t0), 1) if app_delta is not None else None,
+            "million_instructions_s": instruction_rate(app_i0, app_i1, t1 - t0),
+            **activity_rates(app_act0, app_act1, t1 - t0),
             "gpu_ms_per_s": gpu_ms_per_s(g0, g1, app1, gt1 - gt0),
             "footprint": app_footprint,
             "projectors": [view for view, _ in projectors],
@@ -895,11 +970,12 @@ def gate(results, work, scenario):
     must have finished, counted outputs; and when the base lost no video or
     audio, the new build must lose none either. Then per metric the median
     of the paired (new - base) differences of interleaved runs (pairs in
-    alternating order) against noise, the largest of three scale estimates
-    (1.4826 x median absolute deviation of the base runs, of the new runs,
-    and of the differences / sqrt 2): a metric regresses when the new build
-    is worse by more than max(2.5 x noise, its relative and absolute floor)
-    in at least two thirds of the pairs. A required metric missing from any
+    alternating order) against base noise (1.4826 x median absolute deviation
+    of the base runs only, so a wildly unstable new build cannot widen its own
+    threshold): a metric regresses when the new build is worse by more than
+    max(2.5 x noise, its relative and absolute floor) in at least two thirds of
+    the pairs; extreme new-build spread without two thirds of pairs over the
+    threshold is INCONCLUSIVE. A required metric missing from any
     run is INCONCLUSIVE (not a pass); GPU time missing from both builds is
     reported as not measured. Writes gate.json; returns PASS, FAIL or
     INCONCLUSIVE."""
@@ -947,16 +1023,24 @@ def gate(results, work, scenario):
             continue
         bs, ns = [b for b, _ in valid], [n for _, n in valid]
         deltas = [n - b for b, n in valid]
-        noise = max(mad(bs), mad(ns), mad(deltas) / math.sqrt(2))
+        noise = mad(bs)
+        new_noise = mad(ns)
         base_median = statistics.median(bs)
         threshold = max(2.5 * noise, rel * abs(base_median), floor)
         change = statistics.median(deltas)
+        over = sum(d > threshold for d in deltas) * 3 >= 2 * len(deltas)
         worse = change > threshold and sum(d > 0 for d in deltas) * 3 >= 2 * len(deltas)
-        if worse:
+        if worse and (over or 2.5 * new_noise <= threshold):
+            row_verdict = "REGRESSION"
             verdict = worst(verdict, "FAIL")
+        elif worse or (not over and new_noise > 2 * threshold):
+            row_verdict = "INCONCLUSIVE"
+            verdict = worst(verdict, "INCONCLUSIVE")
+        else:
+            row_verdict = "ok"
         rows.append({"metric": name, "base_median": round(base_median, 2), "new_median": round(statistics.median(ns), 2),
-                     "change": round(change, 2), "noise": round(noise, 2), "threshold": round(threshold, 2),
-                     "pairs": len(valid), "verdict": "REGRESSION" if worse else "ok"})
+                     "change": round(change, 2), "noise": round(noise, 2), "new_noise": round(new_noise, 2),
+                     "threshold": round(threshold, 2), "pairs": len(valid), "verdict": row_verdict})
     print("\n| metric | base | new | change | noise (1.48 MAD) | fails above | pairs | verdict |")
     print("|---|---:|---:|---:|---:|---:|---:|---|")
     for r in rows:
@@ -969,7 +1053,7 @@ def gate(results, work, scenario):
     print(f"\nbench gate: {verdict}: " + {
         "PASS": "every output complete and counted, and the new build is not worse than the base beyond noise",
         "FAIL": "the new build is worse than the base beyond noise, or lost media the base didn't",
-        "INCONCLUSIVE": "outputs or measurements are missing or unfinished: nothing was compared"}[verdict])
+        "INCONCLUSIVE": "outputs or measurements are missing, unfinished, or too noisy in the new build"}[verdict])
     return verdict
 
 

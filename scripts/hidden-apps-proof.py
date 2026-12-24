@@ -27,15 +27,18 @@ import os
 import pathlib
 import plistlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import e2e
 
 FPS = 30
+EXPECTED_SOURCES = {"program", "screen"}
 APP, NAME = "dev.isocast.testwindow", "MagentaWindow"
 
 
@@ -78,15 +81,62 @@ def close():
 
 def magenta(path, width=160, height=90):
     """The frames of a movie that show it, by number, and how many there are."""
-    raw = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(path), "-vf", f"scale={width}:{height}:flags=neighbor",
-                            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
-    size, shown, count = width * height * 3, [], 0
-    while len(frame := raw.stdout.read(size)) == size:
-        hits = sum(r > 170 and g < 100 and b > 170 for r, g, b in zip(frame[::3], frame[1::3], frame[2::3]))
-        if hits >= 4:
-            shown.append(count)
-        count += 1
+    raw = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path),
+                            "-vf", f"scale={width}:{height}:flags=neighbor",
+                            "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    err_buf = []
+    drain = threading.Thread(target=lambda: err_buf.append(raw.stderr.read()), daemon=True)
+    drain.start()
+    size, shown, count, partial = width * height * 3, [], 0, 0
+    try:
+        while True:
+            frame = raw.stdout.read(size)
+            if not frame:
+                break
+            if len(frame) != size:
+                partial = len(frame)
+                break
+            hits = sum(r > 170 and g < 100 and b > 170 for r, g, b in zip(frame[::3], frame[1::3], frame[2::3]))
+            if hits >= 4:
+                shown.append(count)
+            count += 1
+        code = raw.wait(timeout=60)
+    except BaseException:
+        raw.kill()
+        raw.wait()
+        raise
+    finally:
+        drain.join(timeout=5)
+        raw.stdout.close()
+        raw.stderr.close()
+    err = b"".join(err_buf).decode(errors="replace").strip()
+    if code != 0 or err or partial:
+        raise RuntimeError(f"ffmpeg failed decoding {path} (exit {code}, trailing {partial} B): {err[-500:]}")
     return shown, count
+
+
+def stop_pid(pid):
+    """Wait for the scratch isocastd to exit, escalating TERM then KILL."""
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    for sig, wait_s in ((None, 15), (signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+        if sig is not None:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                return
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                print(f"cannot inspect scratch engine pid {pid}", file=sys.stderr)
+                return
+            time.sleep(0.05)
+    print(f"scratch engine pid {pid} survived SIGKILL", file=sys.stderr)
 
 
 def main():
@@ -123,20 +173,35 @@ def main():
         rpc("start")
         began = time.monotonic()
         said = during(lambda: time.monotonic() - began)
+        elapsed = time.monotonic() - began
         report = rpc("stop")
         files = {}
-        for file in report["files"]:
-            shown, count = magenta(file["path"])
-            files[file["source"]] = (shown, count)
-            print(f"  {name}: {file['source']}: {len(shown)} of {count} frames show it, {file['dropped_frames']} dropped")
-            if file["dropped_frames"]:
-                print("    dropped frames: look into them")
+        min_frames = max(1, int(elapsed * FPS * 0.5))
+        for file in report.get("files") or []:
+            try:
+                shown, count = magenta(file["path"])
+            except RuntimeError as err:
+                quit_with(2, f"{name}: {file.get('source')}: {err}")
+            source = file["source"]
+            expected = file.get("frames")
+            dropped = file.get("dropped_frames")
+            files[source] = (shown, count)
+            print(f"  {name}: {source}: {len(shown)} of {count} frames show it, {dropped} dropped")
+            if count == 0 or expected is None or count != expected:
+                quit_with(2, f"{name}: {source}: decoded {count} frames, expected {expected}")
+            if count < min_frames:
+                quit_with(2, f"{name}: {source}: only {count} frames for a {elapsed:.1f} s take (need >= {min_frames})")
+            if dropped is None or dropped != 0:
+                failed.append(f"{name}: {source}: {dropped} dropped frames (expected 0)")
+        if not files or set(files) != EXPECTED_SOURCES:
+            quit_with(2, f"{name}: expected files for {sorted(EXPECTED_SOURCES)}, got {sorted(files)}")
         return files, said, report
 
     def show(*documents):
         subprocess.run(["open", "-a", str(marker), *map(str, documents)], check=True)
 
     failed = []
+    daemon_pid = None
     try:
         marker = build(root)
         setup = e2e.setup(root, "hevc", iso=True, fps=FPS)
@@ -150,12 +215,13 @@ def main():
         if granted != "granted":
             quit_with(2, f"Screen Recording is {granted} for {args.app}: allow it there first")
         cli("engine", "start")
+        daemon_pid = (rpc("status").get("daemon") or {}).get("pid")
         first, second = document(root, "first"), document(root, "second")
 
         show(first)
         time.sleep(3)
         files, _, _ = take("not hidden", lambda clock: time.sleep(2))
-        if not all(shown for shown, _ in files.values()):
+        if set(files) != EXPECTED_SOURCES or not all(shown for shown, _ in files.values()):
             quit_with(2, "the marker isn't in the pictures even unhidden: is its window covered?")
 
         def hide(clock):
@@ -176,9 +242,12 @@ def main():
                 close()
                 time.sleep([0, 0.05, 0.4][n % 3])
                 show(first)
+                e2e.until(running, 10, f"{NAME} to launch (round {n + 1})")
                 time.sleep([0.3, 1.2, 2][n % 3])
                 show(second)
                 time.sleep(0.8)
+                if not running():
+                    quit_with(2, f"{NAME} exited early during round {n + 1}")
         files, _, _ = take(f"{args.rounds} relaunches", relaunch)
         failed += [f"{source}: {len(shown)} frames, first at {shown[0] / FPS:.2f} s"
                    for source, (shown, _) in files.items() if shown]
@@ -196,11 +265,19 @@ def main():
                  for line in log.read_text().splitlines() if "hidden app was left out" in line]
         print("  held the picture for (ms):", sorted(h for h in holds if h is not None))
     finally:
-        close()
         try:
-            rpc("shutdown")
-        except (OSError, ValueError, RuntimeError) as err:
-            print(f"the scratch engine didn't stop by itself: {err}", file=sys.stderr)
+            close()
+        finally:
+            if daemon_pid is None:
+                try:
+                    daemon_pid = (rpc("status").get("daemon") or {}).get("pid")
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            try:
+                rpc("shutdown")
+            except (OSError, ValueError, RuntimeError) as err:
+                print(f"the scratch engine didn't stop by itself: {err}", file=sys.stderr)
+            stop_pid(daemon_pid)
         if args.keep:
             shutil.copytree(root, args.keep, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*.sock"))
         shutil.rmtree(root, ignore_errors=True)
