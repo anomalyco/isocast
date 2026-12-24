@@ -134,9 +134,20 @@ pub(crate) fn encode(values: &[Amf]) -> Vec<u8> {
     out
 }
 
+/// Deepest container nesting `decode` accepts, keeping decode and drop off
+/// the thread stack limit.
+const MAX_DEPTH: usize = 32;
+/// Most AMF values `decode` accepts in one message.
+const MAX_NODES: usize = 4_096;
+
 /// Every value in a message body.
 pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Amf>> {
-    let mut reader = Reader { bytes, at: 0 };
+    let mut reader = Reader {
+        bytes,
+        at: 0,
+        depth: 0,
+        nodes: 0,
+    };
     let mut values = Vec::new();
     while reader.at < bytes.len() {
         values.push(reader.value()?);
@@ -147,15 +158,30 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Amf>> {
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
+    depth: usize,
+    nodes: usize,
 }
 
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> Result<&[u8]> {
-        let Some(slice) = self.bytes.get(self.at..self.at + n) else {
+        let Some(end) = self.at.checked_add(n) else {
             bail!("an AMF value runs past the end of its message");
         };
-        self.at += n;
+        let Some(slice) = self.bytes.get(self.at..end) else {
+            bail!("an AMF value runs past the end of its message");
+        };
+        self.at = end;
         Ok(slice)
+    }
+
+    fn enter<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_DEPTH {
+            bail!("an AMF value is nested deeper than {MAX_DEPTH} levels");
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
     }
 
     fn u8(&mut self) -> Result<u8> {
@@ -188,6 +214,10 @@ impl Reader<'_> {
     }
 
     fn value(&mut self) -> Result<Amf> {
+        if self.nodes >= MAX_NODES {
+            bail!("an AMF message has more than {MAX_NODES} values");
+        }
+        self.nodes += 1;
         Ok(match self.u8()? {
             NUMBER => Amf::Number(f64::from_be_bytes(self.take(8)?.try_into()?)),
             BOOLEAN => Amf::Boolean(self.u8()? != 0),
@@ -199,11 +229,11 @@ impl Reader<'_> {
                 let len = self.u32()? as usize;
                 Amf::String(self.string(len)?)
             }
-            OBJECT => Amf::Object(self.properties()?),
+            OBJECT => Amf::Object(self.enter(Self::properties)?),
             TYPED_OBJECT => {
                 let len = usize::from(self.u16()?);
                 self.take(len)?;
-                Amf::Object(self.properties()?)
+                Amf::Object(self.enter(Self::properties)?)
             }
             NULL => Amf::Null,
             UNDEFINED | UNSUPPORTED => Amf::Undefined,
@@ -213,15 +243,17 @@ impl Reader<'_> {
             }
             ECMA_ARRAY => {
                 self.u32()?;
-                Amf::EcmaArray(self.properties()?)
+                Amf::EcmaArray(self.enter(Self::properties)?)
             }
             STRICT_ARRAY => {
                 let count = self.u32()?;
-                let mut values = Vec::new();
-                for _ in 0..count {
-                    values.push(self.value()?);
-                }
-                Amf::StrictArray(values)
+                self.enter(|reader| {
+                    let mut values = Vec::new();
+                    for _ in 0..count {
+                        values.push(reader.value()?);
+                    }
+                    Ok(Amf::StrictArray(values))
+                })?
             }
             DATE => {
                 let ms = f64::from_be_bytes(self.take(8)?.try_into()?);
@@ -265,5 +297,41 @@ mod tests {
     fn truncated_values_are_errors() {
         let bytes = encode(&[Amf::string("onStatus")]);
         assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn deep_nesting_node_floods_and_length_overflow_are_rejected() {
+        assert!(decode(&[OBJECT, 0, 0].repeat(35_000)).is_err());
+        assert!(decode(&[STRICT_ARRAY, 0, 0, 0, 1].repeat(20_000)).is_err());
+        assert!(decode(&[ECMA_ARRAY, 0, 0, 0, 1, 0, 0].repeat(MAX_DEPTH + 1)).is_err());
+        assert!(decode(&[TYPED_OBJECT, 0, 0, 0, 0].repeat(MAX_DEPTH + 1)).is_err());
+
+        let nested = |depth: usize| {
+            let mut bytes = Vec::new();
+            for _ in 0..depth {
+                bytes.extend_from_slice(&[OBJECT, 0, 1, b'a']);
+            }
+            bytes.push(NULL);
+            for _ in 0..depth {
+                bytes.extend_from_slice(&[0, 0, OBJECT_END]);
+            }
+            bytes
+        };
+        assert!(decode(&nested(MAX_DEPTH)).is_ok());
+        assert!(decode(&nested(MAX_DEPTH + 1)).is_err());
+
+        let mut many = vec![NULL; MAX_NODES];
+        assert!(decode(&many).is_ok());
+        many.push(NULL);
+        assert!(decode(&many).is_err());
+
+        assert!(decode(&[LONG_STRING, 0xff, 0xff, 0xff, 0xff]).is_err());
+        let mut reader = Reader {
+            bytes: &[1, 2],
+            at: 1,
+            depth: 0,
+            nodes: 0,
+        };
+        assert!(reader.take(usize::MAX).is_err());
     }
 }

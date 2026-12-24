@@ -11,15 +11,15 @@
 //! sends too few, the bytes the connection took in the second half of the
 //! test are used instead, once the socket's buffers are full.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use isocast_protocol::stream::ServerUrl;
 
 use super::amf::{self, Amf};
 use super::flv;
-use super::rtmp::Connection;
+use super::rtmp::{self, Connection};
 
 /// How long connecting may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -27,6 +27,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACK_WINDOW: u32 = 256 * 1024;
 /// Each video message carries this much filler.
 const FRAME_BYTES: usize = 32 * 1024;
+/// How often to poll the server for acknowledgements and errors.
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How long to wait for the last acknowledgements after sending.
 const DRAIN: Duration = Duration::from_millis(1500);
 
@@ -77,13 +79,32 @@ pub fn upload_test(
     cap_kbps: u32,
     stop: &AtomicBool,
 ) -> Result<Measured> {
-    let mut connection = Connection::publish(server, key, CONNECT_TIMEOUT, stop, false)?;
-    let result = send(&mut connection, seconds, cap_kbps);
+    let limit = Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|d| !d.is_zero())
+        .context("seconds must be a positive finite duration")?;
+    let mut connection = Connection::publish(server, key, CONNECT_TIMEOUT, stop, false)
+        .map_err(|err| rtmp::redact_error(err, key))?;
+    let result =
+        send(&mut connection, limit, cap_kbps, stop).map_err(|err| rtmp::redact_error(err, key));
     connection.close(key);
     result
 }
 
-fn send(connection: &mut Connection, seconds: f64, cap_kbps: u32) -> Result<Measured> {
+/// Whether a measured rate reached the configured ceiling (within 5%).
+pub(super) fn is_capped(kbps: u32, cap_kbps: u32) -> bool {
+    cap_kbps > 0 && u64::from(kbps) * 100 >= u64::from(cap_kbps) * 95
+}
+
+fn send(
+    connection: &mut Connection,
+    limit: Duration,
+    cap_kbps: u32,
+    stop: &AtomicBool,
+) -> Result<Measured> {
+    if stop.load(Ordering::SeqCst) {
+        bail!("the upload test was stopped");
+    }
     connection.ask_acknowledgements(ACK_WINDOW)?;
     connection.send_metadata(&amf::encode(&[
         Amf::string("@setDataFrame"),
@@ -100,13 +121,24 @@ fn send(connection: &mut Connection, seconds: f64, cap_kbps: u32) -> Result<Meas
         ]),
     ]))?;
     connection.send_video(0, &flv::avc_sequence_header(&decoder_configuration()))?;
-    let frame = filler_frame();
+    let filler = filler_frame();
+    let first_frame = {
+        let mut nal_units = Vec::with_capacity(4 + IDR.len() + filler.len());
+        nal_units.extend_from_slice(&(IDR.len() as u32).to_be_bytes());
+        nal_units.extend_from_slice(&IDR);
+        nal_units.extend_from_slice(&filler);
+        flv::avc_frame(true, 0, &nal_units)
+    };
+    let inter_frame = flv::avc_frame(false, 0, &filler);
     let began = Instant::now();
     let start_bytes = connection.bytes_sent;
     let mut half: Option<(Instant, u64)> = None;
     let mut keyframe = true;
-    let limit = Duration::from_secs_f64(seconds);
+    let mut next_poll = began + POLL_INTERVAL;
     while began.elapsed() < limit {
+        if stop.load(Ordering::SeqCst) {
+            bail!("the upload test was stopped");
+        }
         let elapsed = began.elapsed();
         if half.is_none() && elapsed >= limit / 2 {
             half = Some((Instant::now(), connection.bytes_sent));
@@ -116,32 +148,38 @@ fn send(connection: &mut Connection, seconds: f64, cap_kbps: u32) -> Result<Meas
         let allowed = f64::from(cap_kbps) * 1000.0 * elapsed.as_secs_f64();
         if sent_bits > allowed {
             std::thread::sleep(Duration::from_millis(2));
-            connection.poll().context("the server stopped the test")?;
-            continue;
-        }
-        let body = if keyframe {
-            let mut nal_units = (IDR.len() as u32).to_be_bytes().to_vec();
-            nal_units.extend_from_slice(&IDR);
-            nal_units.extend_from_slice(&frame);
-            flv::avc_frame(true, 0, &nal_units)
         } else {
-            flv::avc_frame(false, 0, &frame)
-        };
-        keyframe = false;
-        connection.send_video(elapsed.as_millis() as u32, &body)?;
-        connection.poll().context("the server stopped the test")?;
+            let body = if keyframe { &first_frame } else { &inter_frame };
+            keyframe = false;
+            connection.send_video(elapsed.as_millis() as u32, body)?;
+        }
+        let now = Instant::now();
+        if now >= next_poll {
+            next_poll = now + POLL_INTERVAL;
+            connection.poll().context("the server stopped the test")?;
+        }
+    }
+    if stop.load(Ordering::SeqCst) {
+        bail!("the upload test was stopped");
     }
     let sent_at = Instant::now();
-    let total = connection.bytes_sent - start_bytes;
+    let end_bytes = connection.bytes_sent;
+    let total = end_bytes - start_bytes;
     let elapsed = began.elapsed().as_secs_f64();
+    connection.poll().context("the server stopped the test")?;
     // The last acknowledgements.
     while sent_at.elapsed() < DRAIN {
-        std::thread::sleep(Duration::from_millis(20));
+        if stop.load(Ordering::SeqCst) {
+            bail!("the upload test was stopped");
+        }
+        std::thread::sleep(POLL_INTERVAL);
+        if stop.load(Ordering::SeqCst) {
+            bail!("the upload test was stopped");
+        }
         if connection.poll().is_err() {
             break;
         }
     }
-    let capped_rate = total as f64 * 8.0 / elapsed / 1000.0 >= f64::from(cap_kbps) * 0.95;
     if let Some(((first_at, first), (last_at, last))) = connection.acknowledgements()
         && last_at.duration_since(first_at) >= Duration::from_secs(1)
         && last > first
@@ -153,18 +191,18 @@ fn send(connection: &mut Connection, seconds: f64, cap_kbps: u32) -> Result<Meas
             method: "acknowledged",
             seconds: elapsed,
             bytes: total,
-            capped: capped_rate,
+            capped: is_capped(kbps, cap_kbps),
         });
     }
     let (half_at, half_bytes) = half.context("the test ended before it was half done")?;
     let span = sent_at.duration_since(half_at).as_secs_f64().max(0.001);
-    let kbps = ((connection.bytes_sent - half_bytes) as f64 * 8.0 / span / 1000.0) as u32;
+    let kbps = ((end_bytes - half_bytes) as f64 * 8.0 / span / 1000.0) as u32;
     Ok(Measured {
         kbps,
         method: "sent",
         seconds: elapsed,
         bytes: total,
-        capped: capped_rate,
+        capped: is_capped(kbps, cap_kbps),
     })
 }
 
