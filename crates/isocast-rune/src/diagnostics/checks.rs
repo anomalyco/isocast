@@ -27,6 +27,7 @@ impl State {
 }
 
 pub(super) fn refresh(s: &mut App) {
+    super::ensure_devices(s);
     if s.diagnostics.checks.busy {
         return;
     }
@@ -128,9 +129,13 @@ fn severity(status: CheckStatus) -> (&'static str, rune::Color) {
 
 fn title(s: &App, name: &str) -> String {
     if let Some(id) = name.strip_prefix("source: ") {
-        return format!("Source “{}”", source_name(s, id));
+        return format!("Source “{}”", clean(&source_name(s, id)));
     }
-    let mut chars = name.chars();
+    if let Some(id) = name.strip_prefix("live media source: ") {
+        return format!("Live media source “{}”", clean(&source_name(s, id)));
+    }
+    let cleaned = clean(name);
+    let mut chars = cleaned.chars();
     chars
         .next()
         .into_iter()
@@ -302,6 +307,8 @@ fn copy_checks(s: &mut App, tx: &mut Tx) {
     for check in &doctor.checks {
         let name = if check.name.starts_with("source: ") {
             "Source"
+        } else if check.name.starts_with("live media source: ") {
+            "Live media source"
         } else {
             &check.name
         };

@@ -726,6 +726,10 @@ fn drag(s: &mut App, d: &Drag, tx: &mut Tx, surface: Surface) {
 /// The shell can route unhandled shortcuts here when focus is outside
 /// the viewer. Source rows and text fields get their own bindings first.
 pub fn key(s: &mut App, ev: &KeyEvent) -> bool {
+    key_with_repeat(s, ev, false)
+}
+
+fn key_with_repeat(s: &mut App, ev: &KeyEvent, repeat: bool) -> bool {
     if s.canvas.menu.is_some() || !s.dialog.is_empty() || s.confirmation.is_some() {
         return false;
     }
@@ -753,7 +757,10 @@ pub fn key(s: &mut App, ev: &KeyEvent) -> bool {
         Key::Up => super::nudge(s, 0, -n),
         Key::Down => super::nudge(s, 0, n),
         Key::Enter if !ev.mods.shift && s.session.studio && s.session.staged().is_some() => {
-            s.take(None);
+            // Holding Return must take once, even past `DOUBLE_CLICK`.
+            if !repeat {
+                s.take(None);
+            }
             true
         }
         _ => false,
@@ -1013,7 +1020,7 @@ pub(super) fn overlay(s: &App, m: &Monitor<'_>) -> El {
                 },
             );
         })
-        .on_key(move |s: &mut App, ev, _| match ev.key {
+        .on_key(move |s: &mut App, ev, tx| match ev.key {
             Key::Escape if ev.mods.is_empty() && leave_mask(s) => true,
             Key::Escape if ev.mods.is_empty() && s.session.selection.is_some() => {
                 s.select("");
@@ -1028,7 +1035,7 @@ pub(super) fn overlay(s: &App, m: &Monitor<'_>) -> El {
                 });
                 true
             }
-            _ => super::key(s, ev),
+            _ => key_with_repeat(s, ev, tx.key_repeat()),
         });
     let step = gesture.and_then(|g| g.last.as_ref());
     if let Some(step) = step {

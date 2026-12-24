@@ -188,10 +188,7 @@ fn main() -> Result<()> {
         .app_id("dev.isocast.Isocast")
         .args(flags)
         .settle_ready(std::time::Duration::from_secs(6), App::capture_ready)
-        .on_key_capture(|s, event, tx| {
-            palette::key_first(s, event, tx.key_repeat(), tx.clock())
-                || s.quit == desktop::Quit::Idle && s.menu.is_none() && hotkeys::key(s, event, tx)
-        })
+        .on_key_capture(key_capture)
         .on_key_up_capture(|s, event, tx| {
             palette::key_up(s, event);
             hotkeys::key_up(s, event, tx)
@@ -226,7 +223,15 @@ fn main() -> Result<()> {
             ..rune::Chrome::DEFAULT
         });
     } else {
-        window = window.on_placement(projectors::placement);
+        // Standard titled frame on macOS so traffic lights never cover
+        // windowed single-view video and the projector title stays visible;
+        // fullscreen still offsets multiview by `chrome.top` in `tiles.rs`.
+        window = window
+            .chrome(rune::Chrome {
+                full_size_content: false,
+                ..rune::Chrome::DEFAULT
+            })
+            .on_placement(projectors::placement);
     }
     #[cfg(windows)]
     match compositor::windows_gpu() {
@@ -249,6 +254,12 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     update::cleanup();
     result
+}
+
+/// `hotkeys::key` enforces `quit`, `menu`, and `confirmation` blocks itself so
+/// non-typing `cover.on` and `cover.toggle` still reach the engine.
+fn key_capture(s: &mut App, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    palette::key_first(s, event, tx.key_repeat(), tx.clock()) || hotkeys::key(s, event, tx)
 }
 
 fn on_exit() {
