@@ -17,8 +17,8 @@
 
 use isocast_protocol::layout::{
     AlignItems, FlexDirection, FlexWrap, GridAutoFlow, GridPlace, GridRepeat, GridTrack,
-    JustifyContent, LayoutDisplay, Length, LengthValue, Overflow, Position, TrackMax, TrackMin,
-    TrackSize,
+    JustifyContent, LayoutDisplay, Length, LengthValue, MAX_GRID_TRACKS, MIN_AUTO_REPEAT_PERCENT,
+    MIN_AUTO_REPEAT_PX, Overflow, Position, TrackMax, TrackMin, TrackSize,
 };
 use isocast_protocol::{CanvasId, Content, Fit, Layout, Rect, Scene, SceneItem, Setup, SourceKind};
 use taffy::prelude::{
@@ -153,11 +153,12 @@ impl Layouter {
     ) {
         self.tree.clear();
         self.nodes.clear();
+        let root_bounds = (canvas.0 as f32, canvas.1 as f32);
         let mut root_style = Style::DEFAULT;
-        container(scene.layout.as_ref(), &mut root_style);
+        container(scene.layout.as_ref(), &mut root_style, root_bounds);
         root_style.size = Size {
-            width: Dimension::length(canvas.0 as f32),
-            height: Dimension::length(canvas.1 as f32),
+            width: Dimension::length(root_bounds.0),
+            height: Dimension::length(root_bounds.1),
         };
         let mut sizes = Sizes {
             canvas,
@@ -165,7 +166,7 @@ impl Layouter {
             content,
             used,
         };
-        let children = self.items(&scene.items, &mut sizes);
+        let children = self.items(&scene.items, &mut sizes, root_bounds);
         let root = self
             .tree
             .new_with_children(root_style, &children)
@@ -188,7 +189,12 @@ impl Layouter {
 
     /// Add `items` (and their children) to the tree, in order; returns
     /// their nodes.
-    fn items(&mut self, items: &[SceneItem], sizes: &mut Sizes<'_, '_>) -> Vec<TaffyNode> {
+    fn items(
+        &mut self,
+        items: &[SceneItem],
+        sizes: &mut Sizes<'_, '_>,
+        parent_bounds: (f32, f32),
+    ) -> Vec<TaffyNode> {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let index = self.nodes.len();
@@ -209,7 +215,8 @@ impl Layouter {
                 }),
                 (None, None, None) => None,
             };
-            let children = self.items(&item.children, sizes);
+            let bounds = item_bounds(item, parent_bounds);
+            let children = self.items(&item.children, sizes, bounds);
             // Text with children is a container to taffy, which then
             // doesn't measure it: it takes its own size, as a picture.
             let leaf = match leaf {
@@ -225,7 +232,7 @@ impl Layouter {
                 Some(Leaf::Picture(picture)) => Some(picture),
                 _ => None,
             };
-            let style = item_style(item, picture, !children.is_empty());
+            let style = item_style(item, picture, !children.is_empty(), bounds);
             let node = match (leaf, children.is_empty()) {
                 (Some(leaf), true) => self.tree.new_leaf_with_context(style, leaf),
                 _ => self.tree.new_with_children(style, &children),
@@ -588,9 +595,14 @@ fn measure(
 
 /// The taffy style of `item`: from its `layout`, or its `rect` (absolute,
 /// at exactly those pixels), out of layout altogether while hidden.
-fn item_style(item: &SceneItem, picture: Option<Picture>, children: bool) -> Style {
+fn item_style(
+    item: &SceneItem,
+    picture: Option<Picture>,
+    children: bool,
+    bounds: (f32, f32),
+) -> Style {
     let mut style = Style::DEFAULT;
-    container(item.layout.as_ref(), &mut style);
+    container(item.layout.as_ref(), &mut style, bounds);
     match (&item.layout, &item.rect) {
         (Some(layout), _) => place(layout, &mut style),
         (None, Some(rect)) => {
@@ -641,7 +653,7 @@ fn item_style(item: &SceneItem, picture: Option<Picture>, children: bool) -> Sty
 
 /// Set the fields of `style` that lay out children from `layout` (block
 /// layout if it has none).
-fn container(layout: Option<&Layout>, style: &mut Style) {
+fn container(layout: Option<&Layout>, style: &mut Style, bounds: (f32, f32)) {
     style.display = taffy::Display::Block;
     let Some(layout) = layout else {
         return;
@@ -688,10 +700,10 @@ fn container(layout: Option<&Layout>, style: &mut Style) {
     style.align_content = layout.align_content.map(content);
     style.align_items = layout.align_items.map(items);
     if let Some(tracks) = &layout.grid_template_columns {
-        style.grid_template_columns = template(tracks.tracks().unwrap_or_default());
+        style.grid_template_columns = template(tracks.tracks().unwrap_or_default(), bounds.0);
     }
     if let Some(tracks) = &layout.grid_template_rows {
-        style.grid_template_rows = template(tracks.tracks().unwrap_or_default());
+        style.grid_template_rows = template(tracks.tracks().unwrap_or_default(), bounds.1);
     }
     if let Some(flow) = layout.grid_auto_flow {
         style.grid_auto_flow = match flow {
@@ -786,9 +798,18 @@ fn value(length: &Length) -> LengthValue {
 }
 
 fn dimension(length: &Length) -> Dimension {
+    // Flush sub-micro-pixel values to 0 so percentage auto-repeat tracks
+    // cannot underflow to 0.0 against a tiny positive container size.
+    let flush = |v: f32| {
+        if v.is_finite() && v.abs() >= 1e-6 {
+            v
+        } else {
+            0.0
+        }
+    };
     match value(length) {
-        LengthValue::Px(px) => Dimension::length(px),
-        LengthValue::Percent(percent) => Dimension::percent(percent / 100.0),
+        LengthValue::Px(px) => Dimension::length(flush(px)),
+        LengthValue::Percent(percent) => Dimension::percent(flush(percent) / 100.0),
         LengthValue::Auto => Dimension::auto(),
     }
 }
@@ -835,24 +856,259 @@ fn items(value: AlignItems) -> taffy::AlignItems {
     }
 }
 
-fn template(tracks: Vec<GridTrack>) -> Vec<GridTemplateComponent<String>> {
-    tracks
+/// Conservative upper bound on an item's `(width, height)` in pixels so
+/// `auto-fill` / `auto-fit` track sizes can be floored before taffy divides
+/// the container size into a `u16` repetition count.
+fn item_bounds(item: &SceneItem, parent: (f32, f32)) -> (f32, f32) {
+    let Some(layout) = &item.layout else {
+        return match item.rect {
+            Some(rect) => (rect.width as f32, rect.height as f32),
+            None => parent,
+        };
+    };
+    let resolve = |len: &Option<Length>, basis: f32| -> Option<f32> {
+        match len.as_ref().map(value)? {
+            LengthValue::Px(px) => Some(px.max(0.0)),
+            LengthValue::Percent(pct) => Some((basis * (pct / 100.0)).max(0.0)),
+            LengthValue::Auto => None,
+        }
+    };
+    let neg_extra = |len: Option<&Length>, basis: f32| -> f32 {
+        match len.map(value) {
+            Some(LengthValue::Px(px)) if px < 0.0 => -px,
+            Some(LengthValue::Percent(pct)) if pct < 0.0 => basis * (-pct / 100.0),
+            _ => 0.0,
+        }
+    };
+    let mut inset = layout
+        .inset
+        .as_ref()
+        .map_or([None; 4], |s| s.sides().map(Some));
+    for (i, side) in [&layout.top, &layout.right, &layout.bottom, &layout.left]
         .into_iter()
-        .map(|track| match track {
-            GridTrack::Size(size) => GridTemplateComponent::Single(track_size(size)),
-            GridTrack::Repeat(count, sizes) => {
-                GridTemplateComponent::Repeat(GridTemplateRepetition {
-                    count: match count {
-                        GridRepeat::Count(n) => RepetitionCount::Count(n),
-                        GridRepeat::AutoFill => RepetitionCount::AutoFill,
-                        GridRepeat::AutoFit => RepetitionCount::AutoFit,
-                    },
+        .enumerate()
+    {
+        if let Some(side) = side {
+            inset[i] = Some(side);
+        }
+    }
+    let margin = layout
+        .margin
+        .as_ref()
+        .map_or([None; 4], |s| s.sides().map(Some));
+    let max_parent = parent.0.max(parent.1);
+    let span_w = parent.0
+        + neg_extra(inset[3], parent.0)
+        + neg_extra(inset[1], parent.0)
+        + neg_extra(margin[3], max_parent)
+        + neg_extra(margin[1], max_parent);
+    let span_h = parent.1
+        + neg_extra(inset[0], parent.1)
+        + neg_extra(inset[2], parent.1)
+        + neg_extra(margin[0], max_parent)
+        + neg_extra(margin[2], max_parent);
+    let own_w = resolve(&layout.width, parent.0);
+    let own_h = resolve(&layout.height, parent.1);
+    let mut w = own_w.unwrap_or(span_w);
+    let mut h = own_h.unwrap_or(span_h);
+    if layout.flex_grow.is_some_and(|g| g > 0.0) {
+        w = w.max(span_w);
+        h = h.max(span_h);
+    }
+    if let Some(basis) = resolve(&layout.flex_basis, max_parent) {
+        w = w.max(basis);
+        h = h.max(basis);
+    }
+    if let Some(min_w) = resolve(&layout.min_width, parent.0) {
+        w = w.max(min_w);
+    }
+    if let Some(min_h) = resolve(&layout.min_height, parent.1) {
+        h = h.max(min_h);
+    }
+    if own_w.is_none()
+        && let Some(max_w) = resolve(&layout.max_width, parent.0)
+    {
+        w = w.max(max_w);
+    }
+    if own_h.is_none()
+        && let Some(max_h) = resolve(&layout.max_height, parent.1)
+    {
+        h = h.max(max_h);
+    }
+    if let Some(ratio) = layout.aspect_ratio
+        && ratio.is_finite()
+        && ratio > 0.0
+    {
+        let (w0, h0) = (w, h);
+        w = w0.max(h0 * ratio);
+        h = h0.max(w0 / ratio);
+    }
+    (w, h)
+}
+
+fn definite_bounds(size: TrackSize) -> (f32, f32) {
+    let pos = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    match size {
+        TrackSize::Px(px) => (pos(px), 0.0),
+        TrackSize::Percent(pct) => (0.0, pos(pct)),
+        TrackSize::MinMax(min, max) => {
+            let (mut px, mut pct) = (0.0_f32, 0.0_f32);
+            match min {
+                TrackMin::Px(v) => px = px.max(pos(v)),
+                TrackMin::Percent(v) => pct = pct.max(pos(v)),
+                TrackMin::Auto | TrackMin::MinContent | TrackMin::MaxContent => {}
+            }
+            match max {
+                TrackMax::Px(v) => px = px.max(pos(v)),
+                TrackMax::Percent(v) => pct = pct.max(pos(v)),
+                TrackMax::Fr(_) | TrackMax::Auto | TrackMax::MinContent | TrackMax::MaxContent => {}
+            }
+            (px, pct)
+        }
+        TrackSize::Fr(_) | TrackSize::Auto | TrackSize::MinContent | TrackSize::MaxContent => {
+            (0.0, 0.0)
+        }
+    }
+}
+
+fn clamp_auto_repeat_track(size: TrackSize, min_px: f32, min_pct: f32) -> TrackSize {
+    let fix_px = |px: f32| {
+        if px.is_finite() {
+            px.max(min_px)
+        } else {
+            min_px
+        }
+    };
+    let fix_pct = |pct: f32| {
+        if pct.is_finite() {
+            pct.max(min_pct)
+        } else {
+            min_pct
+        }
+    };
+    match size {
+        TrackSize::Px(px) => TrackSize::Px(fix_px(px)),
+        TrackSize::Percent(pct) => TrackSize::Percent(fix_pct(pct)),
+        TrackSize::MinMax(min, max) => {
+            let (def_px, def_pct) = definite_bounds(size);
+            if def_px >= min_px || def_pct >= min_pct {
+                return size;
+            }
+            let min = match min {
+                TrackMin::Px(px) => TrackMin::Px(fix_px(px)),
+                TrackMin::Percent(pct) => TrackMin::Percent(fix_pct(pct)),
+                other => other,
+            };
+            let max = match max {
+                TrackMax::Px(px) => TrackMax::Px(fix_px(px)),
+                TrackMax::Percent(pct) => TrackMax::Percent(fix_pct(pct)),
+                other => other,
+            };
+            TrackSize::MinMax(min, max)
+        }
+        other => other,
+    }
+}
+
+fn template(tracks: Vec<GridTrack>, axis_bound: f32) -> Vec<GridTemplateComponent<String>> {
+    // Defensively enforce the protocol's grid limits and floor auto-repeat
+    // sizes against `axis_bound` so taffy cannot overflow `u16` or allocate a
+    // multi-gigabyte `CellOccupancyMatrix`.
+    let max_tracks = usize::from(MAX_GRID_TRACKS);
+    let mut auto_repeats = 0usize;
+    let mut non_auto = 0usize;
+    let mut all_fixed = true;
+    for track in &tracks {
+        match track {
+            GridTrack::Size(size) => {
+                non_auto = non_auto.saturating_add(1);
+                all_fixed &= size.has_fixed_component();
+            }
+            GridTrack::Repeat(GridRepeat::Count(n), sizes) => {
+                non_auto = non_auto.saturating_add(usize::from(*n).saturating_mul(sizes.len()));
+                all_fixed &= sizes.iter().all(|s| s.has_fixed_component());
+            }
+            GridTrack::Repeat(GridRepeat::AutoFill | GridRepeat::AutoFit, sizes) => {
+                auto_repeats += 1;
+                all_fixed &= sizes.iter().all(|s| s.has_fixed_component());
+            }
+        }
+    }
+    if auto_repeats > 1 || (auto_repeats == 1 && !all_fixed) {
+        return Vec::new();
+    }
+    let auto_budget = max_tracks.saturating_sub(non_auto);
+    let mut remaining_fixed = max_tracks;
+    let mut out = Vec::with_capacity(tracks.len().min(max_tracks));
+    for track in tracks {
+        match track {
+            GridTrack::Size(size) => {
+                if remaining_fixed == 0 {
+                    continue;
+                }
+                remaining_fixed -= 1;
+                out.push(GridTemplateComponent::Single(track_size(size)));
+            }
+            GridTrack::Repeat(GridRepeat::Count(n), mut sizes) => {
+                if n == 0 || sizes.is_empty() || remaining_fixed == 0 {
+                    continue;
+                }
+                sizes.truncate(remaining_fixed);
+                let count = usize::from(n).min(remaining_fixed / sizes.len());
+                remaining_fixed -= count * sizes.len();
+                out.push(GridTemplateComponent::Repeat(GridTemplateRepetition {
+                    count: RepetitionCount::Count(count as u16),
                     tracks: sizes.into_iter().map(track_size).collect(),
                     line_names: Vec::new(),
-                })
+                }));
             }
-        })
-        .collect()
+            GridTrack::Repeat(kind @ (GridRepeat::AutoFill | GridRepeat::AutoFit), mut sizes) => {
+                if sizes.is_empty() || auto_budget == 0 {
+                    continue;
+                }
+                sizes.truncate(auto_budget);
+                let len = sizes.len();
+                let max_reps = (auto_budget / len).max(1) as f32;
+                let (sum_px, sum_pct) = sizes.iter().fold((0.0_f32, 0.0_f32), |(px, pct), &s| {
+                    let (s_px, s_pct) = definite_bounds(s);
+                    (px + s_px, pct + s_pct)
+                });
+                let min_rep_px = if axis_bound.is_finite() && axis_bound > 0.0 {
+                    (axis_bound / max_reps).max(MIN_AUTO_REPEAT_PX)
+                } else {
+                    MIN_AUTO_REPEAT_PX
+                };
+                let min_rep_pct = (100.0 / max_reps).max(MIN_AUTO_REPEAT_PERCENT);
+                let (floor_px, floor_pct) = if sum_px >= min_rep_px || sum_pct >= min_rep_pct {
+                    (MIN_AUTO_REPEAT_PX, MIN_AUTO_REPEAT_PERCENT)
+                } else {
+                    (
+                        (min_rep_px / len as f32).max(MIN_AUTO_REPEAT_PX),
+                        (min_rep_pct / len as f32).max(MIN_AUTO_REPEAT_PERCENT),
+                    )
+                };
+                let clamped = sizes
+                    .into_iter()
+                    .map(|s| track_size(clamp_auto_repeat_track(s, floor_px, floor_pct)))
+                    .collect();
+                let count = if !axis_bound.is_finite()
+                    || (axis_bound < 1.0 && sum_px < MIN_AUTO_REPEAT_PX)
+                {
+                    RepetitionCount::Count(1)
+                } else if kind == GridRepeat::AutoFill {
+                    RepetitionCount::AutoFill
+                } else {
+                    RepetitionCount::AutoFit
+                };
+                out.push(GridTemplateComponent::Repeat(GridTemplateRepetition {
+                    count,
+                    tracks: clamped,
+                    line_names: Vec::new(),
+                }));
+            }
+        }
+    }
+    out
 }
 
 /// A track size as CSS reads it: `1fr` is `minmax(auto, 1fr)`, a length
@@ -905,10 +1161,11 @@ fn track_size(size: TrackSize) -> TrackSizingFunction {
 }
 
 fn line((start, end): (GridPlace, GridPlace)) -> taffy::Line<GridPlacement<String>> {
+    let max_line = MAX_GRID_TRACKS as i16;
     let place = |place: GridPlace| match place {
-        GridPlace::Auto => GridPlacement::Auto,
-        GridPlace::Line(line) => GridPlacement::Line(line.into()),
-        GridPlace::Span(span) => GridPlacement::Span(span),
+        GridPlace::Auto | GridPlace::Line(0) => GridPlacement::Auto,
+        GridPlace::Line(line) => GridPlacement::Line(line.clamp(-max_line, max_line).into()),
+        GridPlace::Span(span) => GridPlacement::Span(span.clamp(1, MAX_GRID_TRACKS)),
     };
     taffy::Line {
         start: place(start),
@@ -1361,5 +1618,99 @@ encoder = { codec = "h264", quality = 70 }
         assert_eq!(items[0].rect.width, 450.0);
         assert_eq!(items[1].rect.x, 550.0);
         assert_eq!(items[1].rect.width, 450.0);
+    }
+
+    #[test]
+    fn grid_templates_and_lines_clamp_extreme_counts_and_auto_repeats() {
+        let capped = template(
+            vec![GridTrack::Repeat(
+                GridRepeat::Count(40_000),
+                vec![TrackSize::Px(1.0), TrackSize::Px(1.0)],
+            )],
+            1920.0,
+        );
+        assert!(matches!(
+            capped.as_slice(),
+            [GridTemplateComponent::Repeat(rep)]
+                if rep.count == RepetitionCount::Count(500) && rep.tracks.len() == 2
+        ));
+        assert!(
+            template(
+                vec![GridTrack::Repeat(
+                    GridRepeat::AutoFill,
+                    vec![TrackSize::Fr(1.0)],
+                )],
+                1920.0,
+            )
+            .is_empty()
+        );
+
+        let placed = line((GridPlace::Line(i16::MIN), GridPlace::Span(u16::MAX)));
+        assert_eq!(
+            placed.start,
+            GridPlacement::Line((-(MAX_GRID_TRACKS as i16)).into())
+        );
+        assert_eq!(placed.end, GridPlacement::Span(MAX_GRID_TRACKS));
+        let zero = line((GridPlace::Line(0), GridPlace::Span(0)));
+        assert_eq!(zero.start, GridPlacement::Auto);
+        assert_eq!(zero.end, GridPlacement::Span(1));
+
+        // Direct unvalidated auto-fill tracks must not overflow u16 or OOM taffy.
+        for size in [
+            TrackSize::Px(0.0),
+            TrackSize::Px(0.03),
+            TrackSize::Percent(0.0),
+        ] {
+            let mut tree: TaffyTree<()> = TaffyTree::new();
+            let mut child_style = Style::DEFAULT;
+            child_style.grid_column = line((GridPlace::Line(i16::MAX), GridPlace::Auto));
+            let child = tree.new_with_children(child_style, &[]).unwrap();
+            let mut root_style = Style::DEFAULT;
+            root_style.display = taffy::Display::Grid;
+            root_style.size = Size {
+                width: Dimension::length(1920.0),
+                height: Dimension::length(1080.0),
+            };
+            root_style.grid_template_columns = template(
+                vec![GridTrack::Repeat(GridRepeat::AutoFill, vec![size])],
+                1920.0,
+            );
+            root_style.grid_template_rows = template(
+                vec![GridTrack::Repeat(GridRepeat::AutoFit, vec![size])],
+                1080.0,
+            );
+            let root = tree.new_with_children(root_style, &[child]).unwrap();
+            tree.compute_layout_with_measure(
+                root,
+                Size {
+                    width: AvailableSpace::Definite(1920.0),
+                    height: AvailableSpace::Definite(1080.0),
+                },
+                |_, _, _, _, _| Size {
+                    width: 0.0,
+                    height: 0.0,
+                },
+            )
+            .unwrap();
+        }
+
+        // A valid `repeat(auto-fill, 1px)` inside a huge container is floored to
+        // keep the repetition count within MAX_GRID_TRACKS, while normal sizes stay exact.
+        let s = setup(
+            r##"
+[[scenes]]
+id = "huge"
+items = [
+  { id = "box", layout = { display = "grid", width = 100000, height = 100000, grid_template_columns = "repeat(auto-fill, 1px)", grid_template_rows = "repeat(auto-fill, 1px)" }, children = [{ id = "cell", layout = {}, style = { background = "#f00" } }] },
+]
+[[scenes]]
+id = "normal"
+layout = { display = "grid", grid_template_columns = "repeat(auto-fill, 100px)" }
+items = [{ id = "cell", layout = { height = 50 }, style = { background = "#0f0" } }]
+"##,
+        );
+        let got = rects(&s);
+        assert_eq!(got[0][1], [0, 0, 100, 100]);
+        assert_eq!(got[1][0], [0, 0, 100, 50]);
     }
 }

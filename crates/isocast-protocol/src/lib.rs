@@ -2470,6 +2470,20 @@ impl Setup {
         }
         for (i, scene) in self.scenes.iter_mut().enumerate() {
             contents(&mut scene.items, &format!("scenes[{i}].items"), f);
+            if let Some(vertical) = &mut scene.vertical {
+                contents(
+                    &mut vertical.items,
+                    &format!("scenes[{i}].vertical.items"),
+                    f,
+                );
+            }
+            for (canvas, arrangement) in &mut scene.canvases {
+                contents(
+                    &mut arrangement.items,
+                    &format!("scenes[{i}].canvases.{canvas}.items"),
+                    f,
+                );
+            }
             filters(&mut scene.filters, &format!("scenes[{i}]"), f);
         }
         for source in &mut self.sources {
@@ -2532,9 +2546,9 @@ impl Setup {
             };
             let kind = match (name, arg) {
                 ("test-pattern", None) => SourceKind::TestPattern(TestPatternSource::default()),
-                ("test-pattern", Some(arg)) => parse_pattern(arg).ok_or_else(|| {
-                    format!("{spec:?}: expected test-pattern:WIDTHxHEIGHT or test-pattern:WIDTHxHEIGHT@FPS")
-                })?,
+                ("test-pattern", Some(arg)) => {
+                    parse_pattern(arg).map_err(|err| format!("{spec:?}: {err}"))?
+                }
                 ("screen", None) => SourceKind::Display(DisplaySource {
                     display: "main".into(),
                     cursor: true,
@@ -2553,7 +2567,9 @@ impl Setup {
                 ("app-audio", Some(app)) => SourceKind::ApplicationAudio(ApplicationAudioSource {
                     app: app.to_string(),
                 }),
-                ("mic", arg) => SourceKind::Microphone(MicrophoneSource::new(arg.unwrap_or("default"))),
+                ("mic", arg) => {
+                    SourceKind::Microphone(MicrophoneSource::new(arg.unwrap_or("default")))
+                }
                 ("system-audio", None) => SourceKind::SystemAudio(SystemAudioSource::default()),
                 ("system-audio", Some(arg)) => match arg.strip_prefix("except=") {
                     Some(apps) if !apps.trim().is_empty() => {
@@ -3361,12 +3377,31 @@ impl Setup {
         ] {
             if filename.trim().is_empty() {
                 issues.add(path, "must not be empty");
-            } else if filename.contains(['/', '\0']) {
+            } else if filename.contains(['/', '\\']) {
                 issues.add(
                     path,
                     format!(
-                        "{filename:?} must be a file name without \"/\"; the files go in \
+                        "{filename:?} must be a file name without \"/\" or \"\\\"; the files go in \
                          recording.folder (or start's --folder)"
+                    ),
+                );
+            } else if filename
+                .chars()
+                .any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+            {
+                issues.add(
+                    path,
+                    format!(
+                        "{filename:?} must not contain ':', '<', '>', '\"', '|', '?', '*' or \
+                         control characters"
+                    ),
+                );
+            } else if is_reserved_device_name(filename) {
+                issues.add(
+                    path,
+                    format!(
+                        "{filename:?} is a reserved Windows device name (such as CON, PRN, AUX, \
+                         NUL, COM1–COM9 or LPT1–LPT9); pick another file name"
                     ),
                 );
             }
@@ -4248,18 +4283,49 @@ pub const QUICK_SOURCES: &[&str] = &[
     "tone[:HZ]",
 ];
 
-/// `WIDTHxHEIGHT` or `WIDTHxHEIGHT@FPS`.
-fn parse_pattern(arg: &str) -> Option<SourceKind> {
+/// `WIDTHxHEIGHT` or `WIDTHxHEIGHT@FPS`, within [`TestPatternSource`]'s bounds.
+fn parse_pattern(arg: &str) -> Result<SourceKind, String> {
+    let syntax =
+        || "expected test-pattern:WIDTHxHEIGHT or test-pattern:WIDTHxHEIGHT@FPS".to_string();
     let (size, fps) = match arg.split_once('@') {
-        Some((size, fps)) => (size, fps.parse().ok()?),
+        Some((size, fps)) => (size, fps.parse().map_err(|_| syntax())?),
         None => (arg, source::pattern_fps()),
     };
-    let (width, height) = size.split_once('x')?;
-    Some(SourceKind::TestPattern(TestPatternSource {
-        width: width.parse().ok()?,
-        height: height.parse().ok()?,
+    let (width, height) = size.split_once('x').ok_or_else(syntax)?;
+    let pattern = TestPatternSource {
+        width: width.parse().map_err(|_| syntax())?,
+        height: height.parse().map_err(|_| syntax())?,
         fps,
-    }))
+    };
+    let mut issues = Issues::default();
+    source::Kind::check(&pattern, "test-pattern", &mut issues);
+    if let Some(issue) = issues.0.into_iter().next() {
+        return Err(format!("{}: {}", issue.path, issue.message));
+    }
+    Ok(SourceKind::TestPattern(pattern))
+}
+
+/// Whether `filename`'s stem (before the first `.`, ignoring trailing spaces)
+/// is a reserved Windows device name, matching `isocast-mux`'s name policy.
+fn is_reserved_device_name(filename: &str) -> bool {
+    let stem = filename
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) || port.is_some_and(|n| {
+        matches!(
+            n,
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+    })
 }
 
 fn is_valid_id(id: &str) -> bool {
@@ -5399,5 +5465,181 @@ program = { encoder = { codec = "hevc", quality = 70 } }
             unknown: Default::default(),
         });
         assert!(!invalid_0011.validate_loaded().is_empty());
+    }
+
+    #[test]
+    fn file_paths_and_resolve_paths_walk_extra_canvas_items() {
+        let mut setup = Setup::quick(&["test-pattern".into()]).unwrap();
+        setup.scenes = serde_json::from_value(json!([{
+            "id": "main",
+            "items": [
+                { "id": "m", "content": { "kind": "image", "path": "main.png" },
+                  "rect": { "x": 0, "y": 0, "width": 10, "height": 10 } }
+            ],
+            "vertical": {
+                "items": [{
+                    "id": "v",
+                    "content": { "kind": "text", "file": "~/outside/secret.txt" },
+                    "rect": { "x": 0, "y": 0, "width": 10, "height": 10 },
+                    "children": [{
+                        "id": "vc",
+                        "content": { "kind": "image", "path": "vert.png" },
+                        "rect": { "x": 0, "y": 0, "width": 10, "height": 10 }
+                    }]
+                }]
+            },
+            "canvases": {
+                "shorts": {
+                    "items": [{
+                        "id": "s",
+                        "content": { "kind": "image", "path": "shorts.png" },
+                        "rect": { "x": 0, "y": 0, "width": 10, "height": 10 },
+                        "children": [{
+                            "id": "sc",
+                            "content": { "kind": "text", "file": "note.txt" },
+                            "rect": { "x": 0, "y": 0, "width": 10, "height": 10 }
+                        }]
+                    }]
+                }
+            }
+        }]))
+        .unwrap();
+
+        let base = std::path::Path::new("assets");
+        setup.resolve_paths(base);
+        let files = setup.file_paths();
+        let joined = |name: &str| base.join(name).to_string_lossy().into_owned();
+        assert_eq!(
+            files,
+            vec![
+                ("scenes[0].items[0].content.path".into(), joined("main.png")),
+                (
+                    "scenes[0].vertical.items[0].content.file".into(),
+                    "~/outside/secret.txt".into()
+                ),
+                (
+                    "scenes[0].vertical.items[0].children[0].content.path".into(),
+                    joined("vert.png")
+                ),
+                (
+                    "scenes[0].canvases.shorts.items[0].content.path".into(),
+                    joined("shorts.png")
+                ),
+                (
+                    "scenes[0].canvases.shorts.items[0].children[0].content.file".into(),
+                    joined("note.txt")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn recording_filenames_reject_traversal_invalid_chars_and_dos_devices() {
+        let mut base = Setup::quick(&["test-pattern".into()]).unwrap();
+        base.recording.program.enabled = true;
+        for valid in [
+            "{date} {time}",
+            "{SOURCE}-{date} {time}",
+            "{source}_take-1",
+            "%Y-%m-%d_%H-%M-%S",
+            "console",
+            "com10",
+            "CON-{date}",
+        ] {
+            let mut setup = base.clone();
+            setup.recording.program.filename = valid.into();
+            setup.recording.iso.filename = valid.into();
+            let issues = setup.validate();
+            assert!(
+                !issues.iter().any(|i| i.path.ends_with(".filename")),
+                "expected {valid:?} to be valid, got {issues:?}"
+            );
+        }
+
+        for bad in [
+            "../x",
+            r"..\x",
+            r"sub\x",
+            r"C:\x",
+            "C:x",
+            r"\\host\share\x",
+            "a:b",
+            "a\0b",
+            "a\nb",
+            "a\x1fb",
+            "a\x7fb",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "CON",
+            "con.mp4",
+            "CON ",
+            "CON.{date}",
+            "PRN",
+            "aux.mov",
+            "NUL",
+            "COM1",
+            "com9.mp4",
+            "LPT1",
+            "lpt9.mkv",
+            "CLOCK$",
+            "CONIN$",
+            "CONOUT$",
+        ] {
+            let mut setup = base.clone();
+            setup.recording.program.filename = bad.into();
+            setup.recording.iso.filename = bad.into();
+            setup.vertical = Some(VerticalCanvas {
+                recording: Some(VerticalRecording {
+                    enabled: false,
+                    filename: bad.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            setup.canvases = vec![VerticalCanvas {
+                id: Some("shorts".into()),
+                recording: Some(VerticalRecording {
+                    enabled: false,
+                    filename: bad.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }];
+            let issues = setup.validate();
+            for expected in [
+                "recording.program.filename",
+                "recording.iso.filename",
+                "vertical.recording.filename",
+                "canvases[0].recording.filename",
+            ] {
+                assert!(
+                    issues.iter().any(|i| i.path == expected),
+                    "expected {bad:?} to fail at {expected}, got {issues:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quick_test_pattern_rejects_out_of_range_dimensions_and_fps() {
+        assert!(Setup::quick(&["test-pattern:320x180@30".into()]).is_ok());
+        assert!(Setup::quick(&["test-pattern:640x360".into()]).is_ok());
+        for bad in [
+            "test-pattern:4294967295x1@30",
+            "test-pattern:8194x64@30",
+            "test-pattern:64x8194@30",
+            "test-pattern:0x64@30",
+            "test-pattern:64x0@30",
+            "test-pattern:63x64@30",
+            "test-pattern:64x64@0",
+            "test-pattern:64x64@241",
+            "test-pattern:bogus",
+        ] {
+            assert!(Setup::quick(&[bad.into()]).is_err(), "{bad}");
+        }
     }
 }
