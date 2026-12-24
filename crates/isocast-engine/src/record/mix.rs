@@ -789,7 +789,7 @@ struct MixPlan<F> {
     sparse: HashSet<String>,
     cover: Arc<Cover>,
     /// Matches `SessionControl::stinger_audio` in `record/mod.rs`.
-    stinger: Arc<parking_lot::Mutex<StingerAudio>>,
+    stinger: Arc<super::Lock<StingerAudio>>,
     outputs: Vec<Arc<Routes<F>>>,
 }
 

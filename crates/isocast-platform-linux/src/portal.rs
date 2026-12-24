@@ -380,8 +380,18 @@ impl Drop for Share {
 /// A running screen or window capture. Its fields drop in order: PipeWire
 /// stops before the portal session closes.
 pub struct Capture {
-    _video: pipewire_video::Capture,
+    video: pipewire_video::Capture,
     share: Share,
+}
+
+impl Capture {
+    pub fn request_frame(&self) {
+        self.video.request_frame();
+    }
+
+    pub fn note(&self) -> Option<String> {
+        self.video.note()
+    }
 }
 
 impl Drop for Capture {
@@ -1089,10 +1099,7 @@ pub fn capture(
         }
     })?;
     Ok((
-        crate::platform::Capture::Screen(Capture {
-            _video: video,
-            share,
-        }),
+        crate::platform::Capture::Screen(Capture { video, share }),
         format,
     ))
 }

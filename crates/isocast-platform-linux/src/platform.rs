@@ -534,8 +534,16 @@ impl Platform for LinuxPlatform {
         portal::capture(target, fps, ten_bit, cursor, sink)
     }
     fn request_screen_frame(&self, capture: &Capture) {
-        if let Capture::X11(capture) = capture {
-            capture.refresh();
+        match capture {
+            Capture::Screen(capture) => capture.request_frame(),
+            Capture::X11(capture) => capture.refresh(),
+            _ => {}
+        }
+    }
+    fn capture_note(&self, capture: &Capture) -> Option<String> {
+        match capture {
+            Capture::Screen(capture) => capture.note(),
+            _ => None,
         }
     }
     fn screen_time_confirmed(frame: &Frame) -> bool {

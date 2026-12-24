@@ -222,7 +222,7 @@ pub struct SessionControl {
     audio_filters: Arc<LiveAudioFilters>,
     /// How long each loaded stinger plays and whether it has sound, by file.
     stingers: Lock<HashMap<String, (Duration, bool)>>,
-    stinger_audio: Arc<Mutex<mix::StingerAudio>>,
+    stinger_audio: Arc<Lock<mix::StingerAudio>>,
     /// Stinger videos the setup gained that are still being loaded, by
     /// file: a switch to one waits a moment for it.
     loading_stingers: Lock<Vec<String>>,

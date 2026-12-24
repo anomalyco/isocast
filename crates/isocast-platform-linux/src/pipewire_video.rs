@@ -38,9 +38,14 @@ const MAX_TIMESTAMP_FUTURE_NS: i64 = 1_000_000;
 const DROP_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_DIMENSION: u32 = 8192;
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+const UNDATED_NOTE: &str = "using estimated frame timing because the desktop omitted a monotonic \
+                            capture timestamp; Cover stays held after uncover until a confirmed \
+                            frame arrives";
 
 struct Stop {
     cancelled: AtomicBool,
+    refresh: AtomicBool,
+    undated: AtomicBool,
     wake: OwnedFd,
 }
 
@@ -54,16 +59,40 @@ impl Stop {
         }
         Ok(Self {
             cancelled: AtomicBool::new(false),
+            refresh: AtomicBool::new(false),
+            undated: AtomicBool::new(false),
             // SAFETY: eventfd succeeded and returned a fresh owned descriptor.
             wake: unsafe { OwnedFd::from_raw_fd(fd) },
         })
     }
 
-    fn request(&self) {
-        self.cancelled.store(true, Ordering::Release);
+    fn signal(&self) {
         let one = 1u64.to_ne_bytes();
         // SAFETY: wake is a live non-blocking eventfd; 8 bytes is its exact write size.
         unsafe { libc::write(self.wake.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+    }
+
+    fn request(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.signal();
+    }
+
+    fn request_frame(&self) {
+        if !self.refresh.swap(true, Ordering::AcqRel) {
+            self.signal();
+        }
+    }
+
+    fn take_refresh(&self) -> bool {
+        self.refresh.swap(false, Ordering::AcqRel)
+    }
+
+    fn set_undated(&self, undated: bool) {
+        self.undated.store(undated, Ordering::Release);
+    }
+
+    fn is_undated(&self) -> bool {
+        self.undated.load(Ordering::Acquire)
     }
 
     fn is_set(&self) -> bool {
@@ -80,6 +109,19 @@ impl Stop {
 pub struct Capture {
     stop: Arc<Stop>,
     thread: Option<JoinHandle<()>>,
+}
+
+impl Capture {
+    /// Ask the PipeWire loop thread to flush queued buffers and cycle the
+    /// stream active state so the producer emits a fresh frame.
+    pub fn request_frame(&self) {
+        self.stop.request_frame();
+    }
+
+    /// Why Cover may stay held after uncover on this capture, if applicable.
+    pub fn note(&self) -> Option<String> {
+        self.stop.is_undated().then(|| UNDATED_NOTE.to_string())
+    }
 }
 
 impl Drop for Capture {
@@ -704,6 +746,12 @@ fn run(
             !fb_deadline.is_some_and(|at| Instant::now() >= at),
             "producer did not renegotiate a fallback screen format within 5 seconds"
         );
+        if is_started && stop.take_refresh() {
+            refresh_stream(&stream);
+            if failure.borrow().is_some() {
+                continue;
+            }
+        }
         let next_deadline = match ((!is_started).then_some(deadline), fb_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -713,6 +761,36 @@ fn run(
     // Locals drop in reverse order; the stream disconnects and flushes its
     // queued callbacks on this thread.
     Ok(End::Cancelled)
+}
+
+fn refresh_stream(stream: &pw::stream::Stream) {
+    if !matches!(
+        stream.state(),
+        pw::stream::StreamState::Streaming | pw::stream::StreamState::Paused
+    ) {
+        return;
+    }
+    // Pause, discard stale queued buffers without draining, and reactivate so
+    // the producer sends a fresh frame. Never confirm undated frames by
+    // draining N buffers: a compositor may reuse a cached picture.
+    if let Err(error) = stream.set_active(false) {
+        isocast_diagnostics::diagnostic!(
+            "warn";
+            "PipeWire screen refresh: set_active(false) failed: {error}"
+        );
+    }
+    if let Err(error) = stream.flush(false) {
+        isocast_diagnostics::diagnostic!(
+            "warn";
+            "PipeWire screen refresh: flush failed: {error}"
+        );
+    }
+    if let Err(error) = stream.set_active(true) {
+        isocast_diagnostics::diagnostic!(
+            "warn";
+            "PipeWire screen refresh: set_active(true) failed: {error}"
+        );
+    }
 }
 
 fn configure(stream: &pw::stream::Stream, state: &mut State, pod: &Pod, fps: u32) -> Result<()> {
@@ -1247,6 +1325,7 @@ fn read_frame(
     if let (Some(stats), Some(waited)) = (&mut state.wait_stats, waited) {
         stats.record(transport, waited);
     }
+    state.stop.set_undated(!confirmed);
     if !confirmed {
         if !std::mem::replace(&mut state.warned_undated, true) {
             isocast_diagnostics::diagnostic!(
@@ -2561,5 +2640,27 @@ mod tests {
         assert!(!is_probe_error(pw::core::PW_ID_CORE, &proxies));
         assert!(is_probe_error(7, &proxies));
         assert!(!is_probe_error(8, &proxies));
+    }
+
+    #[test]
+    fn capture_coalesces_refresh_and_tracks_undated_note() {
+        let stop = Arc::new(Stop::new().unwrap());
+        let capture = Capture {
+            stop: stop.clone(),
+            thread: None,
+        };
+        assert!(capture.note().is_none());
+        stop.set_undated(true);
+        assert_eq!(capture.note().as_deref(), Some(UNDATED_NOTE));
+        stop.set_undated(false);
+        assert!(capture.note().is_none());
+
+        assert!(!stop.take_refresh());
+        capture.request_frame();
+        capture.request_frame();
+        assert!(!stop.is_set());
+        assert!(stop.take_refresh());
+        assert!(!stop.take_refresh());
+        stop.drain();
     }
 }

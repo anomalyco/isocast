@@ -613,7 +613,7 @@ impl Daemon {
         let old = state.setup.clone();
         let revision = state.revision;
         let change = resolve_checked_change(&params, old.as_ref())?;
-        let is_local = crate::callers::is_local_owner();
+        let is_local = crate::callers::is_local_unrestricted();
         let planned = if is_local {
             let mut check_shader =
                 |field: &str, path: &str| self.check_shader_file(field, path, old.as_ref());

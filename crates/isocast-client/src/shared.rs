@@ -2,7 +2,8 @@
 //! daemon's GPU draws each frame into a surface shared with this process,
 //! and [`SharedFrames::next`] hands it over, ready for this process's GPU.
 //!
-//! ```no_run
+#![cfg_attr(feature = "wgpu", doc = " ```no_run")]
+#![cfg_attr(not(feature = "wgpu"), doc = " ```ignore")]
 //! # fn show(_: &wgpu::Texture, _: Option<u64>) {}
 //! # fn main() -> anyhow::Result<()> {
 //! # let device: wgpu::Device = todo!();
@@ -265,7 +266,6 @@ impl SharedFrames {
                     let surfaces =
                         isocast_surfaces::fetch(&self.info.service, token, FETCH_TIMEOUT)
                             .context("could not fetch the shared surfaces")?;
-                    #[cfg(windows)]
                     if surfaces.is_empty() {
                         self.ring.take();
                         continue;
