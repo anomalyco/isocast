@@ -18,16 +18,16 @@ use windows::Foundation::{IClosable, IPropertyValue, TypedEventHandler};
 use windows::Graphics::Imaging::{BitmapBufferAccessMode, BitmapPixelFormat};
 use windows::Media::Capture::Frames::{
     MediaFrameFormat, MediaFrameReader, MediaFrameReaderStartStatus, MediaFrameReference,
-    MediaFrameSourceGroup, MediaFrameSourceKind,
+    MediaFrameSourceGroup, MediaFrameSourceInfo, MediaFrameSourceKind,
 };
 use windows::Media::Capture::{
     MediaCapture, MediaCaptureFailedEventHandler, MediaCaptureInitializationSettings,
-    MediaCaptureMemoryPreference, MediaCaptureSharingMode, StreamingCaptureMode,
+    MediaCaptureMemoryPreference, MediaCaptureSharingMode, MediaStreamType, StreamingCaptureMode,
 };
 use windows::Win32::Foundation::{S_OK, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Threading::WaitForMultipleObjects;
+use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject};
 use windows::Win32::System::WinRT::{IBufferByteAccess, IMemoryBufferByteAccess};
 use windows::core::{GUID, HRESULT, Interface, Ref, implement};
 
@@ -47,9 +47,11 @@ const MAX_FORMATS: u32 = 512;
 const IN_FLIGHT: usize = 8;
 const START_WAIT: Duration = Duration::from_secs(5);
 const COPY_WAIT: Duration = Duration::from_secs(5);
-// A failed copy signal or a hung GPU must not let retries accumulate retained
-// camera sources forever. Existing captures also stop requesting new samples.
-static QUARANTINED: AtomicBool = AtomicBool::new(false);
+const MAX_CONSECUTIVE_BAD_FRAMES: u32 = 30;
+const MAX_TIMESTAMP_AGE_NS: i64 = 10_000_000_000;
+// Scoped to the GPU generation whose DXGI sample copy could not be confirmed,
+// so a failed copy on one generation cannot block a replacement generation.
+static QUARANTINED_GENERATIONS: Mutex<Vec<u64>> = parking_lot::const_mutex(Vec::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CameraFormat {
@@ -111,6 +113,7 @@ struct Counters {
 struct State {
     stop: Event,
     wake: Event,
+    copied: Event,
     stopping: AtomicBool,
     mailbox: Mutex<Mailbox>,
     counts: Counters,
@@ -264,7 +267,7 @@ impl State {
     fn wait(&self, milliseconds: u32) -> Result<()> {
         let result = unsafe {
             WaitForMultipleObjects(
-                &[self.stop.handle(), self.wake.handle()],
+                &[self.stop.handle(), self.wake.handle(), self.copied.handle()],
                 false,
                 milliseconds,
             )
@@ -272,7 +275,11 @@ impl State {
         if result == WAIT_FAILED {
             return Err(windows::core::Error::from_thread()).context("MF camera wait");
         }
-        if result != WAIT_OBJECT_0 && result.0 != WAIT_OBJECT_0.0 + 1 && result != WAIT_TIMEOUT {
+        if result != WAIT_OBJECT_0
+            && result.0 != WAIT_OBJECT_0.0 + 1
+            && result.0 != WAIT_OBJECT_0.0 + 2
+            && result != WAIT_TIMEOUT
+        {
             bail!("unexpected MF camera wait result: {}", result.0);
         }
         Ok(())
@@ -423,9 +430,31 @@ impl Drop for CameraCapture {
     }
 }
 
+/// Enumerate camera identities (symbolic link and friendly name) via
+/// `MFEnumDeviceSources` only, without activating any webcam or reading modes.
+pub(crate) fn camera_identities() -> Result<Vec<CameraDevice>> {
+    thread::Builder::new()
+        .name("Windows camera identities".into())
+        .spawn(|| {
+            let result = (|| -> Result<_> {
+                let _apartment = Apartment::new()?;
+                let _runtime = Runtime::new()?;
+                Ok(identities()?
+                    .into_iter()
+                    .map(|identity| identity.device)
+                    .collect())
+            })();
+            result.map_err(|error| format!("Windows camera identities: {error:#}"))
+        })?
+        .join()
+        .map_err(|_| anyhow!("Windows camera identity enumeration panicked"))?
+        .map_err(anyhow::Error::msg)
+}
+
 /// Enumerate identities and native modes on a private, joined COM thread.
 /// Bad devices keep their identity with empty formats and a diagnostic; they
-/// cannot prevent listing another camera. No ReadSample is issued here.
+/// cannot prevent listing another camera. Modes come directly from the video
+/// stream's `IMFMediaTypeHandler` without creating a Source Reader.
 pub fn camera_devices() -> Result<Vec<CameraDevice>> {
     thread::Builder::new()
         .name("Windows camera devices".into())
@@ -438,14 +467,8 @@ pub fn camera_devices() -> Result<Vec<CameraDevice>> {
                     let mut device = identity.device.clone();
                     let formats = (|| -> Result<_> {
                         let source = Source::open(identity.activation)?;
-                        let reader =
-                            unsafe { MFCreateSourceReaderFromMediaSource(&source.raw, None) }?;
-                        Ok(
-                            native_formats(&reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)?
-                                .into_iter()
-                                .map(|mode| mode.format)
-                                .collect(),
-                        )
+                        let (_, handler) = video_stream(&source.raw)?;
+                        source_formats(&handler)
                     })();
                     match formats {
                         Ok(formats) => device.formats = formats,
@@ -482,80 +505,90 @@ pub fn capture_camera(
     {
         bail!("camera.size: width and height must be 1..=16384");
     }
-    check_quarantine()?;
+    check_quarantine(graphics)?;
     let state = Arc::new(State {
         stop: Event::new()?,
         wake: Event::new()?,
+        copied: Event::new()?,
         stopping: AtomicBool::new(false),
         mailbox: Mutex::new(Mailbox::default()),
         counts: Counters::default(),
         observed: Arc::new(ObservedFlags::default()),
     });
-    let (started, ready) = mpsc::sync_channel(1);
+    let (started, ready) = mpsc::sync_channel(0);
     let query = device.to_owned();
     let canvas = canvas.clone();
-    let worker =
-        {
-            let graphics = graphics.clone();
-            let state = state.clone();
-            thread::Builder::new()
-                .name("Windows camera capture".into())
-                .spawn(move || {
-                    let mut running = false;
-                    let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-                            let _apartment = Apartment::new()?;
-                            let _runtime = Runtime::new()?;
-                            thread_start();
-                            let identity = resolve(&query)?;
-                            let device = identity.device.clone();
-                            let result = (|| {
-                                let mut capture = Session::new(
-                                    graphics.clone(),
-                                    identity,
-                                    request,
-                                    &canvas,
-                                    state.clone(),
-                                )?;
-                                capture.run(&sink, &started, &mut running)
-                            })();
-                            // A controlling source cannot start while another app
-                            // owns the camera. Release only OUR source and attach
-                            // read-only; never change the owner's selected format.
-                            if !running
-                                && result.as_ref().is_err_and(|error| {
-                                    error.downcast_ref::<windows::core::Error>().is_some_and(
-                                        |error| error.code() == MF_E_HW_MFT_FAILED_START_STREAMING,
-                                    )
-                                })
-                            {
-                                let mut shared =
-                                    SharedCamera::new(graphics, device, request, state.clone())
-                                        .context("camera shared-mode fallback")?;
-                                shared.run(&sink, &started, &mut running)
-                            } else {
-                                result
-                            }
-                        }));
-                    // Also covers failures after callback registration but before
-                    // Session construction. No queued COM reference may be left
-                    // for the caller's apartment to release.
-                    state.close();
-                    let error = match result {
-                        Ok(Ok(())) => return,
-                        Ok(Err(error)) => format!("Windows camera capture: {error:#}"),
-                        Err(_) => "Windows camera capture worker panicked".into(),
-                    };
-                    if !running {
-                        let _ = started.send(Err(error));
-                    } else if !state.stopping.load(Ordering::Acquire) {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            (sink.stopped)(error)
-                        }));
-                    }
-                })?
-        };
-    match ready.recv_timeout(Duration::from_secs(8)) {
+    let worker = {
+        let graphics = graphics.clone();
+        let state = state.clone();
+        thread::Builder::new()
+            .name("Windows camera capture".into())
+            .spawn(move || {
+                let mut running = false;
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                        let _apartment = Apartment::new()?;
+                        let _runtime = Runtime::new()?;
+                        thread_start();
+                        let identity = resolve(&query)?;
+                        let device = identity.device.clone();
+                        let result = (|| {
+                            let mut capture = Session::new(
+                                graphics.clone(),
+                                identity,
+                                request,
+                                &canvas,
+                                state.clone(),
+                            )?;
+                            capture.run(&sink, &started, &mut running)
+                        })();
+                        // A controlling source cannot start while another app
+                        // owns the camera. Release only OUR source and attach
+                        // read-only; never change the owner's selected format.
+                        if !running
+                            && result.as_ref().is_err_and(|error| {
+                                error
+                                    .downcast_ref::<windows::core::Error>()
+                                    .is_some_and(|error| {
+                                        matches!(
+                                            error.code(),
+                                            MF_E_HW_MFT_FAILED_START_STREAMING
+                                                | MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED
+                                        )
+                                    })
+                            })
+                        {
+                            let mut shared =
+                                SharedCamera::new(graphics, device, request, state.clone())
+                                    .context("camera shared-mode fallback")?;
+                            shared.run(&sink, &started, &mut running)
+                        } else {
+                            result
+                        }
+                    }));
+                // Also covers failures after callback registration but before
+                // Session construction. No queued COM reference may be left
+                // for the caller's apartment to release.
+                state.close();
+                let error = match result {
+                    Ok(Ok(())) => return,
+                    Ok(Err(error)) => format!("Windows camera capture: {error:#}"),
+                    Err(_) => "Windows camera capture worker panicked".into(),
+                };
+                if !running {
+                    let _ = started.send(Err(error));
+                } else if !state.stopping.load(Ordering::Acquire) {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (sink.stopped)(error)
+                    }));
+                }
+            })?
+    };
+    let outcome = ready.recv_timeout(Duration::from_secs(8));
+    // Drop `ready` before joining `worker` so a concurrent rendezvous
+    // `started.send` returns Err instead of deadlocking.
+    drop(ready);
+    match outcome {
         Ok(Ok((device, format))) => Ok((
             CameraCapture {
                 state,
@@ -911,12 +944,7 @@ fn native_formats(reader: &IMFSourceReader, stream: u32) -> Result<Vec<NativeFor
             }
             Err(error) => return Err(error).context("enumerate native MF camera modes"),
         };
-        match qualified_format(&raw).and_then(|format| {
-            if format.pixel_format != CameraPixelFormat::Mjpg {
-                input_layout(&raw, format)?;
-            }
-            Ok(format)
-        }) {
+        match qualify_media_type(&raw) {
             Ok(format) => {
                 formats.push(NativeFormat { raw, format });
             }
@@ -988,7 +1016,40 @@ fn select_format(
     )
 }
 
-fn video_stream(source: &IMFMediaSource) -> Result<u32> {
+fn qualify_media_type(raw: &IMFMediaType) -> Result<CameraFormat> {
+    let format = qualified_format(raw)?;
+    if format.pixel_format != CameraPixelFormat::Mjpg {
+        input_layout(raw, format)?;
+    }
+    Ok(format)
+}
+
+fn source_formats(handler: &IMFMediaTypeHandler) -> Result<Vec<CameraFormat>> {
+    let count = unsafe { handler.GetMediaTypeCount() }.context("count native MF camera modes")?;
+    let mut formats = Vec::new();
+    let mut rejected = 0;
+    let mut last_rejection = String::new();
+    for index in 0..count.min(MAX_FORMATS) {
+        let raw = match unsafe { handler.GetMediaTypeByIndex(index) } {
+            Ok(raw) => raw,
+            Err(error) if error.code() == MF_E_NO_MORE_TYPES => break,
+            Err(error) => return Err(error).context("enumerate native MF camera modes"),
+        };
+        match qualify_media_type(&raw) {
+            Ok(format) => formats.push(format),
+            Err(error) => {
+                rejected += 1;
+                last_rejection = format!("{error:#}");
+            }
+        }
+    }
+    if formats.is_empty() {
+        bail!("camera.format: no qualified native modes ({rejected} rejected): {last_rejection}");
+    }
+    Ok(formats)
+}
+
+fn video_stream(source: &IMFMediaSource) -> Result<(u32, IMFMediaTypeHandler)> {
     let presentation = unsafe { source.CreatePresentationDescriptor() }?;
     let count = unsafe { presentation.GetStreamDescriptorCount() }?;
     if count > MAX_DEVICES {
@@ -999,8 +1060,9 @@ fn video_stream(source: &IMFMediaSource) -> Result<u32> {
         let mut descriptor = None;
         unsafe { presentation.GetStreamDescriptorByIndex(index, &mut selected, &mut descriptor) }?;
         let descriptor = descriptor.context("MF camera returned no stream descriptor")?;
-        if unsafe { descriptor.GetMediaTypeHandler()?.GetMajorType() }? == MFMediaType_Video {
-            return Ok(index);
+        let handler = unsafe { descriptor.GetMediaTypeHandler() }?;
+        if unsafe { handler.GetMajorType() }? == MFMediaType_Video {
+            return Ok((index, handler));
         }
     }
     bail!("MF camera exposes no video stream")
@@ -1008,8 +1070,16 @@ fn video_stream(source: &IMFMediaSource) -> Result<u32> {
 
 struct Pending {
     frame: Frame,
-    _sample: IMFSample,
+    /// Retained only for `Delivery::*Gpu` (DXGI) samples; CPU uploads finish
+    /// copying before `CameraPixels::sample` returns.
+    sample: Option<IMFSample>,
     submitted: Instant,
+}
+
+enum CopyOutcome {
+    Frame(Frame),
+    PoolDrop,
+    BadJpeg(anyhow::Error),
 }
 
 struct Resources {
@@ -1022,12 +1092,14 @@ struct Resources {
     decoder: Option<JpegDecoder>,
     graphics: GraphicsDevice,
     pending: VecDeque<Pending>,
+    armed: Option<u64>,
     uncertain: Option<IMFSample>,
 }
 
 impl Resources {
     fn reap(&mut self) -> Result<()> {
         if self.pending.is_empty() {
+            self.armed = None;
             return Ok(());
         }
         let completed = self.graphics.completed()?;
@@ -1037,6 +1109,9 @@ impl Resources {
             .is_some_and(|pending| pending.frame.ready_value() <= completed)
         {
             self.pending.pop_front();
+        }
+        if self.armed.is_some_and(|value| value <= completed) {
+            self.armed = None;
         }
         Ok(())
     }
@@ -1059,7 +1134,7 @@ impl Session {
         canvas: &Canvas,
         state: Arc<State>,
     ) -> Result<Self> {
-        check_quarantine()?;
+        check_quarantine(&graphics)?;
         // Resolution has finished before this sole device is activated.
         let source = Source::open(identity.activation).with_context(|| {
             format!(
@@ -1067,7 +1142,7 @@ impl Session {
                 identity.device.name, identity.device.id
             )
         })?;
-        let stream = video_stream(&source.raw)?;
+        let (stream, _) = video_stream(&source.raw)?;
         let mut token = 0;
         let mut manager = None;
         unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager) }?;
@@ -1135,6 +1210,7 @@ impl Session {
                 decoder,
                 graphics,
                 pending: VecDeque::with_capacity(IN_FLIGHT),
+                armed: None,
                 uncertain: None,
             }),
             state,
@@ -1153,11 +1229,12 @@ impl Session {
     ) -> Result<()> {
         let deadline = Instant::now() + START_WAIT;
         let mut outstanding = false;
+        let mut bad_frames = 0u32;
         loop {
             if self.state.stopping.load(Ordering::Acquire) {
                 return Ok(());
             }
-            check_quarantine()?;
+            check_quarantine(&self.resources.as_ref().expect("open camera").graphics)?;
             if !*running && Instant::now() >= deadline {
                 bail!("MF camera delivered no supported frame within 5 seconds");
             }
@@ -1185,13 +1262,52 @@ impl Session {
                         outstanding = false;
                         self.check_flags(flags, *running)?;
                         if let Some(sample) = sample {
-                            let at = self.timestamp(&sample, arrived).inspect_err(|_| {
-                                self.state
-                                    .counts
-                                    .timestamp_errors
-                                    .fetch_add(1, Ordering::Relaxed);
-                            })?;
-                            if let Some(frame) = self.copy(sample)? {
+                            // Reap completed copies and issue the next ReadSample
+                            // before decoding/uploading so capture overlaps CPU
+                            // MJPEG decode; reserve one slot for this frame.
+                            {
+                                let resources = self.resources.as_mut().expect("open camera");
+                                resources.reap()?;
+                                if !self.state.stopping.load(Ordering::Acquire)
+                                    && resources.pending.len() + 1 < IN_FLIGHT
+                                {
+                                    outstanding = true;
+                                    unsafe {
+                                        resources.reader.ReadSample(
+                                            self.stream,
+                                            0,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                        )
+                                    }
+                                    .context("MF camera ReadSample")?;
+                                }
+                            }
+                            let at = match sample_time(&self.state, self.previous, &sample, arrived)
+                            {
+                                Ok(at) => at,
+                                Err(error) => {
+                                    self.state
+                                        .counts
+                                        .timestamp_errors
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    skip_bad_frame(&mut bad_frames, "timestamp", error)?;
+                                    continue;
+                                }
+                            };
+                            let frame = match self.copy(sample)? {
+                                CopyOutcome::Frame(frame) => Some(frame),
+                                CopyOutcome::PoolDrop => None,
+                                CopyOutcome::BadJpeg(error) => {
+                                    skip_bad_frame(&mut bad_frames, "JPEG", error)?;
+                                    continue;
+                                }
+                            };
+                            bad_frames = 0;
+                            record_timestamp(&self.state, &mut self.previous, self.format.fps, at);
+                            if let Some(frame) = frame {
                                 if !*running {
                                     let format = CaptureFormat {
                                         width: self.format.width,
@@ -1236,8 +1352,18 @@ impl Session {
                 }
                 .context("MF camera ReadSample")?;
             }
-            // A full copy ring is the only steady-state CPU pressure wait.
-            // Otherwise the callback event wakes the worker immediately.
+            // Wake as soon as the oldest in-flight GPU copy finishes so a
+            // small (3-4 buffer) DXGI/UVC pool never waits out the 100 ms poll.
+            if let Some(front) = resources.pending.front()
+                && (resources.pending.len() == IN_FLIGHT
+                    || resources.pending.iter().any(|p| p.sample.is_some()))
+            {
+                let ready = front.frame.ready_value();
+                if resources.armed != Some(ready) {
+                    resources.graphics.notify(ready, &self.state.copied)?;
+                    resources.armed = Some(ready);
+                }
+            }
             self.state.wait(if resources.pending.len() == IN_FLIGHT {
                 10
             } else {
@@ -1310,65 +1436,52 @@ impl Session {
         Ok(())
     }
 
-    fn timestamp(&mut self, sample: &IMFSample, arrived: Time) -> Result<Time> {
-        sample_time(
-            &self.state,
-            &mut self.previous,
-            self.format.fps,
-            sample,
-            arrived,
-        )
-    }
-
-    fn copy(&mut self, sample: IMFSample) -> Result<Option<Frame>> {
+    fn copy(&mut self, sample: IMFSample) -> Result<CopyOutcome> {
         let (interlaced, bottom_first) = sample_fields(&self.state, self.format, &sample)?;
         let resources = self.resources.as_mut().expect("open camera");
-        let decoded = resources
-            .decoder
-            .as_mut()
-            .map(|decoder| decoder.decode(&sample))
-            .transpose()?;
-        // Retain the original GPU sample before any possible GPU submission.
-        // A software decoder's CPU output is copied by UpdateSubresource
-        // before returning, so it is not an asynchronous input lease.
-        resources.uncertain = Some(sample.clone());
-        let converted = resources.pixels.sample(decoded.as_ref().unwrap_or(&sample));
-        if converted.is_err() && !resources.pixels.uncertain() {
+        let decoded = match resources.decoder.as_mut() {
+            Some(decoder) => match decoder.decode(&sample) {
+                Ok(decoded) => Some(decoded),
+                Err(error) => return Ok(CopyOutcome::BadJpeg(error)),
+            },
+            None => None,
+        };
+        // Only a raw (non-decoded) sample can carry a DXGI texture read by the
+        // GPU. A software decoder's CPU output is copied before `sample()`
+        // returns, so it is never an asynchronous input lease.
+        if decoded.is_none() {
+            resources.uncertain = Some(sample.clone());
+        }
+        let converted = resources.pixels.sample(decoded.unwrap_or(&sample));
+        if !resources.pixels.uncertain() {
             resources.uncertain = None;
         }
         let converted = converted?;
-        let sample = resources.uncertain.take().expect("copy source retained");
-        let frame = if let Some((frame, delivery)) = converted {
+        resources.uncertain = None;
+        let outcome = if let Some((frame, delivery)) = converted {
             note_delivery(&self.state, delivery);
             count_fields(&self.state, interlaced, bottom_first);
+            let retained =
+                matches!(delivery, Delivery::NativeGpu | Delivery::ConvertedGpu).then_some(sample);
             resources.pending.push_back(Pending {
                 frame: frame.clone(),
-                _sample: sample,
+                sample: retained,
                 submitted: Instant::now(),
             });
-            Some(frame)
+            CopyOutcome::Frame(frame)
         } else {
             self.state.counts.pool_drops.fetch_add(1, Ordering::Relaxed);
-            None
+            CopyOutcome::PoolDrop
         };
-        Ok(frame)
+        Ok(outcome)
     }
 }
 
-fn sample_time(
-    state: &State,
-    previous: &mut Option<Time>,
-    fps: u32,
-    sample: &IMFAttributes,
+pub(crate) fn validate_sample_timestamp(
+    ticks: u64,
+    previous: Option<Time>,
     arrived: Time,
 ) -> Result<Time> {
-    if optional_u32(sample, &MFSampleExtension_Discontinuity)?.unwrap_or(0) != 0 {
-        state.counts.discontinuities.fetch_add(1, Ordering::Relaxed);
-    }
-    // DeviceTimestamp is absolute QPC in 100 ns units. SampleTime may be
-    // stream-relative; arrival is only a future-timestamp sanity check.
-    let ticks = unsafe { sample.GetUINT64(&MFSampleExtension_DeviceTimestamp) }
-        .context("camera.timestamp: missing QPC device timestamp; no arrival-time fallback")?;
     let nanos = ticks
         .checked_mul(100)
         .and_then(|nanos| i64::try_from(nanos).ok())
@@ -1377,18 +1490,55 @@ fn sample_time(
     if ticks == 0
         || previous.is_some_and(|previous| at <= previous)
         || nanos > arrived.as_nanos().saturating_add(100_000_000)
+        || arrived.as_nanos().saturating_sub(nanos) > MAX_TIMESTAMP_AGE_NS
     {
         bail!(
-            "camera.timestamp: zero, non-advancing or future QPC device timestamp {ticks} (arrival {}ns)",
+            "camera.timestamp: zero, non-advancing, stale (>10s) or future QPC device timestamp {ticks} (arrival {}ns)",
             arrived.as_nanos()
         );
     }
-    if previous.is_some_and(|previous| nanos - previous.as_nanos() > 1_500_000_000 / i64::from(fps))
+    Ok(at)
+}
+
+fn sample_time(
+    state: &State,
+    previous: Option<Time>,
+    sample: &IMFAttributes,
+    arrived: Time,
+) -> Result<Time> {
+    if optional_u32(sample, &MFSampleExtension_Discontinuity)?.unwrap_or(0) != 0 {
+        state.counts.discontinuities.fetch_add(1, Ordering::Relaxed);
+    }
+    // DeviceTimestamp is absolute QPC in 100 ns units. SampleTime may be
+    // stream-relative; arrival bounds both stale/stream-relative and future
+    // timestamps without rebasing them.
+    let ticks = unsafe { sample.GetUINT64(&MFSampleExtension_DeviceTimestamp) }
+        .context("camera.timestamp: missing QPC device timestamp; no arrival-time fallback")?;
+    validate_sample_timestamp(ticks, previous, arrived)
+}
+
+fn record_timestamp(state: &State, previous: &mut Option<Time>, fps: u32, at: Time) {
+    if previous.is_some_and(|prev| at.as_nanos() - prev.as_nanos() > 1_500_000_000 / i64::from(fps))
     {
         state.counts.gap_events.fetch_add(1, Ordering::Relaxed);
     }
     *previous = Some(at);
-    Ok(at)
+}
+
+fn skip_bad_frame(bad_frames: &mut u32, kind: &str, error: anyhow::Error) -> Result<()> {
+    *bad_frames += 1;
+    if *bad_frames >= MAX_CONSECUTIVE_BAD_FRAMES {
+        return Err(error.context(format!(
+            "camera skipped {bad_frames} consecutive bad frames"
+        )));
+    }
+    if *bad_frames == 1 {
+        isocast_diagnostics::diagnostic!(
+            "warn";
+            "Windows camera skipping bad {kind} frame: {error:#}"
+        );
+    }
+    Ok(())
 }
 
 fn sample_fields(
@@ -1455,47 +1605,125 @@ impl Drop for Session {
             },
             "reader flush",
         );
-        let deadline = Instant::now() + COPY_WAIT;
         let drained = (|| -> Result<()> {
             if resources.uncertain.is_some() {
-                bail!("copy submission failed without a trustworthy completion fence");
-            }
-            loop {
-                resources.reap()?;
-                if resources.pending.is_empty() {
-                    return Ok(());
+                if unsafe { resources.graphics.raw().GetDeviceRemovedReason() }.is_ok() {
+                    bail!("copy submission failed without a trustworthy completion fence");
                 }
-                if Instant::now() >= deadline {
-                    bail!("GPU copies did not finish within 5 seconds");
-                }
-                // Teardown only: no event registration can outlive this wait.
-                thread::sleep(Duration::from_millis(1));
+                resources.uncertain = None;
             }
+            drain_pending(
+                &resources.graphics,
+                &self.state.copied,
+                &mut resources.pending,
+                resources.armed,
+                |pending| &pending.frame,
+            )
         })();
         if let Err(error) = drained {
-            QUARANTINED.store(true, Ordering::Release);
-            // Flush cancels the reader request; Stop additionally stops the
-            // producer. Do not destroy it or its outstanding sample storage
-            // while a queued GPU copy might still be reading that storage.
-            shutdown_result(
-                unsafe { resources._source.raw.Stop() },
-                "quarantined source stop",
-            );
-            eprintln!(
-                "Windows camera teardown: {error:#}; retaining source, samples, frames and device until process exit; camera capture disabled"
-            );
-            // No detached cleanup thread and no use-after-recycle. This is a
-            // fatal GPU quarantine, not a reusable stop/reopen path.
-            resources.graphics.generation().clone().quarantine();
-            std::mem::forget(resources);
+            let holds_dxgi = resources.uncertain.is_some()
+                || resources
+                    .pending
+                    .iter()
+                    .any(|pending| pending.sample.is_some());
+            if holds_dxgi {
+                quarantine_generation(&resources.graphics);
+                // Flush cancels the reader request; Stop additionally stops the
+                // producer. Do not destroy it or its outstanding sample storage
+                // while a queued GPU copy might still be reading that storage.
+                shutdown_result(
+                    unsafe { resources._source.raw.Stop() },
+                    "quarantined source stop",
+                );
+                eprintln!(
+                    "Windows camera teardown: {error:#}; retaining source, samples, frames and device until process exit; camera capture disabled for GPU generation {}",
+                    resources.graphics.generation().number()
+                );
+                std::mem::forget(resources);
+            } else {
+                eprintln!(
+                    "Windows camera teardown: {error:#}; only CPU-uploaded frames remained, dropping without quarantine"
+                );
+            }
         }
     }
 }
 
-fn check_quarantine() -> Result<()> {
-    if QUARANTINED.load(Ordering::Acquire) {
+fn raw_completed(graphics: &GraphicsDevice, frame: &Frame) -> Option<u64> {
+    // Bypass `GraphicsDevice::completed()` during teardown: it rejects retired
+    // generations and `u64::MAX` TDRs, whereas a retired generation's fence
+    // still advances and a removed device has abandoned queued GPU work.
+    if unsafe { graphics.raw().GetDeviceRemovedReason() }.is_err() {
+        return None;
+    }
+    let value = unsafe { frame.fence().GetCompletedValue() };
+    (value != u64::MAX).then_some(value)
+}
+
+fn drain_pending<T>(
+    graphics: &GraphicsDevice,
+    copied: &Event,
+    pending: &mut VecDeque<T>,
+    mut armed: Option<u64>,
+    frame_of: impl Fn(&T) -> &Frame,
+) -> Result<()> {
+    let deadline = Instant::now() + COPY_WAIT;
+    while let Some(front) = pending.front() {
+        let Some(completed) = raw_completed(graphics, frame_of(front)) else {
+            pending.clear();
+            return Ok(());
+        };
+        while pending
+            .front()
+            .is_some_and(|item| frame_of(item).ready_value() <= completed)
+        {
+            pending.pop_front();
+        }
+        if armed.is_some_and(|value| value <= completed) {
+            armed = None;
+        }
+        let Some(front) = pending.front() else {
+            return Ok(());
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("GPU copies did not finish within 5 seconds");
+        }
+        let ready = frame_of(front).ready_value();
+        if armed != Some(ready) {
+            if graphics.notify(ready, copied).is_ok() {
+                armed = Some(ready);
+            } else if unsafe { graphics.raw().GetDeviceRemovedReason() }.is_err() {
+                pending.clear();
+                return Ok(());
+            } else {
+                let _ = clock::sleep_until(Time::from_nanos(
+                    clock::now().as_nanos().saturating_add(1_000_000),
+                ));
+                continue;
+            }
+        }
+        let wait_ms = remaining.min(Duration::from_millis(50)).as_millis().max(1) as u32;
+        let _ = unsafe { WaitForSingleObject(copied.handle(), wait_ms) };
+    }
+    Ok(())
+}
+
+fn quarantine_generation(graphics: &GraphicsDevice) {
+    let number = graphics.generation().number();
+    let mut quarantined = QUARANTINED_GENERATIONS.lock();
+    if !quarantined.contains(&number) {
+        quarantined.push(number);
+    }
+    drop(quarantined);
+    graphics.generation().clone().quarantine();
+}
+
+fn check_quarantine(graphics: &GraphicsDevice) -> Result<()> {
+    let number = graphics.generation().number();
+    if QUARANTINED_GENERATIONS.lock().contains(&number) {
         bail!(
-            "camera GPU resources were quarantined after a failed copy; restart the process before reopening capture"
+            "camera GPU resources in generation {number} were quarantined after a failed copy; replace the GPU generation or restart the process before reopening capture"
         );
     }
     Ok(())
@@ -1506,6 +1734,59 @@ fn check_quarantine() -> Result<()> {
 // controlling application's mode. Compressed buffers and CPU bitmaps share
 // the Source Reader's conversion path; GPU-only Frame Server surfaces are
 // rejected rather than silently downloaded.
+struct CompressedSample {
+    sample: IMFSample,
+    buffer: IMFMediaBuffer,
+    capacity: u32,
+}
+
+enum SharedOutcome {
+    Frame(Frame, Time),
+    PoolDrop,
+    Skipped(&'static str, anyhow::Error),
+}
+
+/// Symbolic link carried by a Frame Server source info using only enabled
+/// `windows` features (`DeviceInformation` requires `Devices_Enumeration`).
+fn source_info_link(info: &MediaFrameSourceInfo) -> Option<String> {
+    if let Ok(properties) = info.Properties()
+        && properties
+            .HasKey(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)
+            .unwrap_or(false)
+        && let Ok(value) =
+            properties.Lookup(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)
+        && let Ok(value) = value.cast::<IPropertyValue>()
+        && let Ok(link) = value.GetString()
+    {
+        return Some(link.to_string_lossy());
+    }
+    // Frame Server formats source IDs as `Source#<n>@<symbolic link>`.
+    let id = info.Id().ok()?.to_string_lossy();
+    let (_, link) = id.split_once('@')?;
+    (!link.is_empty()).then(|| link.to_owned())
+}
+
+fn source_info_matches(info: &MediaFrameSourceInfo, device_id: &str) -> bool {
+    if let Some(link) = source_info_link(info) {
+        return link.eq_ignore_ascii_case(device_id);
+    }
+    info.Id()
+        .is_ok_and(|id| id.to_string_lossy().eq_ignore_ascii_case(device_id))
+}
+
+/// Rank usable color video pins: prefer `VideoRecord` over `VideoPreview`, and
+/// reject `Photo` still pins, `Audio`, and `Metadata`.
+fn color_video_rank(info: &MediaFrameSourceInfo) -> Option<u8> {
+    if info.SourceKind().ok()? != MediaFrameSourceKind::Color {
+        return None;
+    }
+    match info.MediaStreamType().ok()? {
+        MediaStreamType::VideoRecord => Some(0),
+        MediaStreamType::VideoPreview => Some(1),
+        _ => None,
+    }
+}
+
 struct SharedCamera {
     capture: MediaCapture,
     reader: Option<MediaFrameReader>,
@@ -1518,8 +1799,10 @@ struct SharedCamera {
     graphics: GraphicsDevice,
     pixels: Option<CameraPixels>,
     decoder: Option<JpegDecoder>,
+    compressed: Option<CompressedSample>,
     layout: Option<Layout>,
     pending: VecDeque<(Frame, Instant)>,
+    armed: Option<u64>,
     staging: Vec<u8>,
     previous: Option<Time>,
 }
@@ -1531,21 +1814,40 @@ impl SharedCamera {
         request: CameraRequest,
         state: Arc<State>,
     ) -> Result<Self> {
-        check_quarantine()?;
-        let group = MediaFrameSourceGroup::FindAllAsync()?
+        check_quarantine(&graphics)?;
+        let groups: Vec<_> = MediaFrameSourceGroup::FindAllAsync()?
             .join()?
             .into_iter()
+            .collect();
+        let (group, group_matches_id) = groups
+            .iter()
             .find(|group| {
                 group
                     .Id()
                     .is_ok_and(|id| id.to_string_lossy().eq_ignore_ascii_case(&device.id))
+            })
+            .map(|group| (group.clone(), true))
+            .or_else(|| {
+                groups
+                    .iter()
+                    .find(|group| {
+                        group.SourceInfos().is_ok_and(|infos| {
+                            infos.into_iter().any(|info| {
+                                source_info_matches(&info, &device.id)
+                                    && color_video_rank(&info).is_some()
+                            })
+                        })
+                    })
+                    .map(|group| (group.clone(), false))
             })
             .context("camera.device: no Frame Server group for the resolved symbolic link")?;
         let settings = MediaCaptureInitializationSettings::new()?;
         settings.SetSourceGroup(&group)?;
         settings.SetSharingMode(MediaCaptureSharingMode::SharedReadOnly)?;
         settings.SetStreamingCaptureMode(StreamingCaptureMode::Video)?;
-        settings.SetMemoryPreference(MediaCaptureMemoryPreference::Auto)?;
+        // `Auto` delivers `Direct3DSurface` (null `SoftwareBitmap`) on GPU PCs,
+        // potentially on a different D3D11 device; request CPU frames instead.
+        settings.SetMemoryPreference(MediaCaptureMemoryPreference::Cpu)?;
         let mut session = Self {
             capture: MediaCapture::new()?,
             reader: None,
@@ -1558,8 +1860,10 @@ impl SharedCamera {
             graphics: graphics.clone(),
             pixels: None,
             decoder: None,
+            compressed: None,
             layout: None,
             pending: VecDeque::with_capacity(IN_FLIGHT),
+            armed: None,
             staging: Vec::new(),
             previous: None,
         };
@@ -1591,13 +1895,21 @@ impl SharedCamera {
             .FrameSources()?
             .into_iter()
             .filter_map(|pair| pair.Value().ok())
-            .find(|source| {
-                source
-                    .Info()
-                    .and_then(|info| info.SourceKind())
-                    .is_ok_and(|kind| kind == MediaFrameSourceKind::Color)
+            .filter_map(|source| {
+                let info = source.Info().ok()?;
+                let stream_rank = color_video_rank(&info)?;
+                let id_rank = if source_info_matches(&info, &session.device.id) {
+                    0u8
+                } else if group_matches_id && source_info_link(&info).is_none() {
+                    1u8
+                } else {
+                    return None;
+                };
+                Some(((id_rank, stream_rank), source))
             })
-            .context("camera.device: shared group has no color source")?;
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, source)| source)
+            .context("camera.device: shared group has no matching color video source")?;
         // Never call SetFormatAsync: the controlling application's choice wins.
         let media_type = shared_media_type(&source.CurrentFormat()?)?;
         let format = qualified_format(&media_type)?;
@@ -1650,7 +1962,9 @@ impl SharedCamera {
         running: &mut bool,
     ) -> Result<()> {
         let mut last = Instant::now();
+        let mut bad_frames = 0u32;
         while !self.state.stopping.load(Ordering::Acquire) {
+            check_quarantine(&self.graphics)?;
             if let Some(error) = self.error.lock().take() {
                 bail!("{error}");
             }
@@ -1667,7 +1981,17 @@ impl SharedCamera {
             {
                 self.pending.pop_front();
             }
+            if self.armed.is_some_and(|value| value <= completed) {
+                self.armed = None;
+            }
             if self.pending.len() == IN_FLIGHT {
+                if let Some((front, _)) = self.pending.front() {
+                    let ready = front.ready_value();
+                    if self.armed != Some(ready) {
+                        self.graphics.notify(ready, &self.state.copied)?;
+                        self.armed = Some(ready);
+                    }
+                }
                 self.state.wait(10)?;
                 continue;
             }
@@ -1690,23 +2014,42 @@ impl SharedCamera {
             // Decoding and the synchronous CPU upload are finished; nothing on the
             // GPU refers to the compressed source buffer after this point.
             let closed = reference.Close();
-            let Some((frame, at)) = frame? else {
-                closed?;
-                last = Instant::now();
-                continue;
+            let (frame, at) = match frame? {
+                SharedOutcome::Frame(frame, at) => {
+                    closed?;
+                    bad_frames = 0;
+                    last = Instant::now();
+                    (frame, at)
+                }
+                SharedOutcome::PoolDrop => {
+                    closed?;
+                    bad_frames = 0;
+                    last = Instant::now();
+                    continue;
+                }
+                SharedOutcome::Skipped(kind, error) => {
+                    // Do not reset `last` on skipped frames so a broken stream
+                    // still triggers the stall timeout at low frame rates.
+                    closed?;
+                    skip_bad_frame(&mut bad_frames, kind, error)?;
+                    continue;
+                }
             };
-            closed?;
-            last = Instant::now();
             if !*running {
                 let format = self.format.expect("shared format");
-                started.send(Ok((
-                    self.device.clone(),
-                    CaptureFormat {
-                        width: format.width,
-                        height: format.height,
-                        fps: format.fps,
-                    },
-                )))?;
+                if started
+                    .send(Ok((
+                        self.device.clone(),
+                        CaptureFormat {
+                            width: format.width,
+                            height: format.height,
+                            fps: format.fps,
+                        },
+                    )))
+                    .is_err()
+                {
+                    return Ok(());
+                }
                 *running = true;
             }
             if self.state.stopping.load(Ordering::Acquire) {
@@ -1721,7 +2064,7 @@ impl SharedCamera {
         Ok(())
     }
 
-    fn decode(&mut self, reference: &MediaFrameReference) -> Result<Option<(Frame, Time)>> {
+    fn decode(&mut self, reference: &MediaFrameReference) -> Result<SharedOutcome> {
         self.state
             .counts
             .received_frames
@@ -1759,19 +2102,16 @@ impl SharedCamera {
             u64::try_from(reference.SystemRelativeTime()?.Value()?.Duration)?
         };
         unsafe { sample.SetUINT64(&MFSampleExtension_DeviceTimestamp, ticks) }?;
-        let at = sample_time(
-            &self.state,
-            &mut self.previous,
-            format.fps,
-            &sample,
-            clock::now(),
-        )
-        .inspect_err(|_| {
-            self.state
-                .counts
-                .timestamp_errors
-                .fetch_add(1, Ordering::Relaxed);
-        })?;
+        let at = match sample_time(&self.state, self.previous, &sample, clock::now()) {
+            Ok(at) => at,
+            Err(error) => {
+                self.state
+                    .counts
+                    .timestamp_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(SharedOutcome::Skipped("timestamp", error));
+            }
+        };
         let (interlaced, bottom_first) = sample_fields(&self.state, format, &sample)?;
         let converted = match reference.BufferMediaFrame() {
             Ok(raw) => {
@@ -1788,12 +2128,15 @@ impl SharedCamera {
                 }
                 let bytes = unsafe { std::slice::from_raw_parts(pointer, length) };
                 if let Some(decoder) = &mut self.decoder {
-                    let compressed = compressed_sample(bytes, ticks)?;
-                    let decoded = decoder.decode(&compressed)?;
+                    let compressed = fill_compressed_sample(&mut self.compressed, bytes, ticks)?;
+                    let decoded = match decoder.decode(compressed) {
+                        Ok(decoded) => decoded,
+                        Err(error) => return Ok(SharedOutcome::Skipped("JPEG", error)),
+                    };
                     self.pixels
                         .as_mut()
                         .expect("shared pixels")
-                        .sample(&decoded)?
+                        .sample(decoded)?
                 } else {
                     self.pixels
                         .as_mut()
@@ -1804,16 +2147,17 @@ impl SharedCamera {
             Err(error) if error.code() == S_OK => self.bitmap(reference)?,
             Err(error) => return Err(error).context("camera.frame: shared buffer"),
         };
-        let frame = if let Some((frame, delivery)) = converted {
+        record_timestamp(&self.state, &mut self.previous, format.fps, at);
+        let outcome = if let Some((frame, delivery)) = converted {
             note_delivery(&self.state, delivery);
             count_fields(&self.state, interlaced, bottom_first);
             self.pending.push_back((frame.clone(), Instant::now()));
-            Some(frame)
+            SharedOutcome::Frame(frame, at)
         } else {
             self.state.counts.pool_drops.fetch_add(1, Ordering::Relaxed);
-            None
+            SharedOutcome::PoolDrop
         };
-        Ok(frame.map(|frame| (frame, at)))
+        Ok(outcome)
     }
 
     fn bitmap(&mut self, reference: &MediaFrameReference) -> Result<Option<(Frame, Delivery)>> {
@@ -1909,23 +2253,36 @@ impl Drop for CloseOnDrop {
     }
 }
 
-fn compressed_sample(bytes: &[u8], ticks: u64) -> Result<IMFSample> {
-    let sample = unsafe { MFCreateSample() }?;
-    let buffer = unsafe { MFCreateMemoryBuffer(bytes.len().try_into()?) }?;
+fn fill_compressed_sample<'a>(
+    slot: &'a mut Option<CompressedSample>,
+    bytes: &[u8],
+    ticks: u64,
+) -> Result<&'a IMFSample> {
+    let len: u32 = bytes.len().try_into()?;
+    if slot.as_ref().is_none_or(|entry| entry.capacity < len) {
+        let sample = unsafe { MFCreateSample() }?;
+        let buffer = unsafe { MFCreateMemoryBuffer(len) }?;
+        unsafe { sample.AddBuffer(&buffer) }?;
+        *slot = Some(CompressedSample {
+            sample,
+            buffer,
+            capacity: len,
+        });
+    }
+    let entry = slot.as_ref().expect("allocated above");
     let mut pointer = std::ptr::null_mut();
-    unsafe { buffer.Lock(&mut pointer, None, None) }?;
+    unsafe { entry.buffer.Lock(&mut pointer, None, None) }?;
     if pointer.is_null() {
-        let _ = unsafe { buffer.Unlock() };
-        bail!("camera.decode: null compressed buffer")
+        let _ = unsafe { entry.buffer.Unlock() };
+        bail!("camera.decode: null compressed buffer");
     }
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
-        buffer.Unlock()?;
-        buffer.SetCurrentLength(bytes.len() as u32)?;
-        sample.AddBuffer(&buffer)?;
-        sample.SetSampleTime(ticks.try_into()?)?;
+        entry.buffer.Unlock()?;
+        entry.buffer.SetCurrentLength(len)?;
+        entry.sample.SetSampleTime(ticks.try_into()?)?;
     }
-    Ok(sample)
+    Ok(&entry.sample)
 }
 
 impl Drop for SharedCamera {
@@ -1943,38 +2300,33 @@ impl Drop for SharedCamera {
             let _ = self.capture.RemoveFailed(token);
         }
         let _ = self.capture.Close();
-        let deadline = Instant::now() + COPY_WAIT;
-        let drained = (|| -> Result<()> {
-            if self.pixels.as_ref().is_some_and(CameraPixels::uncertain) {
-                bail!("shared camera GPU write completion is unknown")
-            }
-            while !self.pending.is_empty() {
-                let completed = self.graphics.completed()?;
-                while self
-                    .pending
-                    .front()
-                    .is_some_and(|(frame, _)| frame.ready_value() <= completed)
-                {
-                    self.pending.pop_front();
-                }
-                if self.pending.is_empty() {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    bail!("shared camera GPU writes did not finish within5s")
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            Ok(())
-        })();
+        let uncertain = self.pixels.as_ref().is_some_and(CameraPixels::uncertain);
+        let drained =
+            if uncertain && unsafe { self.graphics.raw().GetDeviceRemovedReason() }.is_ok() {
+                Err(anyhow!("shared camera GPU write completion is unknown"))
+            } else {
+                drain_pending(
+                    &self.graphics,
+                    &self.state.copied,
+                    &mut self.pending,
+                    self.armed,
+                    |(frame, _)| frame,
+                )
+            };
         if let Err(error) = drained {
-            QUARANTINED.store(true, Ordering::Release);
-            eprintln!(
-                "Windows shared camera teardown: {error:#}; retaining owned GPU resources until process exit"
-            );
-            self.graphics.generation().clone().quarantine();
-            std::mem::forget(self.pixels.take());
-            std::mem::forget(std::mem::take(&mut self.pending));
+            if uncertain && unsafe { self.graphics.raw().GetDeviceRemovedReason() }.is_ok() {
+                quarantine_generation(&self.graphics);
+                eprintln!(
+                    "Windows shared camera teardown: {error:#}; retaining owned GPU resources until process exit (GPU generation {})",
+                    self.graphics.generation().number()
+                );
+                std::mem::forget(self.pixels.take());
+                std::mem::forget(std::mem::take(&mut self.pending));
+            } else {
+                eprintln!(
+                    "Windows shared camera teardown: {error:#}; only CPU-uploaded frames remained, dropping without quarantine"
+                );
+            }
         }
     }
 }

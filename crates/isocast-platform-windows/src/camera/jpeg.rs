@@ -12,7 +12,8 @@
 //! - `decode` takes one raw compressed frame (one JPEG per sample) and returns
 //!   one CPU sample in `layout()`: a single contiguous buffer holding at least
 //!   `stride * height` (YUY2) or `stride * height * 3 / 2` (NV12) bytes. The
-//!   returned sample owns its buffer independently of later decodes. Timestamps on
+//!   returned `&IMFSample` borrows the decoder's reused output buffer and is
+//!   valid only until the next `decode` call (or drop). Timestamps on
 //!   the output are the MFT's and must not be used to rebase capture time.
 //! - The input sample is only read (its buffer is locked briefly to validate
 //!   the JPEG header); the caller keeps it alive until `decode` returns.
@@ -38,6 +39,13 @@ const MAX_OUTPUT: u64 = 256 * 1024 * 1024;
 /// Available output types are tiny lists; never loop unbounded on a bad MFT.
 const MAX_TYPES: u32 = 64;
 
+struct ReusableOutput {
+    sample: IMFSample,
+    buffer: IMFMediaBuffer,
+    capacity: u32,
+    alignment: u32,
+}
+
 pub(super) struct JpegDecoder {
     transform: IMFTransform,
     /// The exact type accepted at open; re-applied once after a stream change.
@@ -47,6 +55,9 @@ pub(super) struct JpegDecoder {
     height: u32,
     frame_bytes: u32,
     output_info: MFT_OUTPUT_STREAM_INFO,
+    // Declared before `_activation` so output samples release before shutdown.
+    reusable: Option<ReusableOutput>,
+    last_output: Option<IMFSample>,
     _activation: Activation,
 }
 
@@ -147,19 +158,25 @@ impl JpegDecoder {
                 height,
                 frame_bytes,
                 output_info,
+                reusable: None,
+                last_output: None,
                 _activation: activation,
             })
         }
     }
 
-    pub(super) fn decode(&mut self, input: &IMFSample) -> Result<IMFSample> {
+    pub(super) fn decode(&mut self, input: &IMFSample) -> Result<&IMFSample> {
+        // Release any prior MFT-provided sample before requesting the next one.
+        self.last_output = None;
         validate_input(input, self.width, self.height)?;
-        let result = self.decode_checked(input);
-        if result.is_err() {
-            // Never leave a half-consumed frame in the MFT for the next one.
-            self.reset();
+        match self.decode_checked(input) {
+            Ok(sample) => Ok(self.last_output.insert(sample)),
+            Err(error) => {
+                // Never leave a half-consumed frame in the MFT for the next one.
+                self.reset();
+                Err(error)
+            }
         }
-        result
     }
 
     fn decode_checked(&mut self, input: &IMFSample) -> Result<IMFSample> {
@@ -181,27 +198,56 @@ impl JpegDecoder {
         Ok(produced)
     }
 
-    /// Output sample to hand the MFT: None when it provides its own.
+    /// Output sample to hand the MFT: None only when it insists on providing
+    /// its own (`PROVIDES_SAMPLES`). `CAN_PROVIDE_SAMPLES` accepts our reused
+    /// buffer, avoiding a multi-MB allocation per frame.
     fn output_sample(&mut self) -> Result<Option<IMFSample>> {
-        if self.output_info.dwFlags
-            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
-                as u32
-            != 0
-        {
+        if self.output_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0 {
             return Ok(None);
         }
         let size = self.output_info.cbSize.max(self.frame_bytes);
-        let alignment = self.output_info.cbAlignment;
-        if alignment > 1 && !alignment.is_power_of_two() {
-            bail!("camera.decode.output: unsupported buffer alignment {alignment}");
+        let raw_alignment = self.output_info.cbAlignment;
+        if raw_alignment > 1 && !raw_alignment.is_power_of_two() {
+            bail!("camera.decode.output: unsupported buffer alignment {raw_alignment}");
         }
-        let sample = unsafe {
-            let sample = MFCreateSample()?;
-            let buffer = MFCreateAlignedMemoryBuffer(size, alignment.saturating_sub(1))?;
-            sample.AddBuffer(&buffer)?;
-            sample
-        };
-        Ok(Some(sample))
+        let alignment = raw_alignment.max(16);
+        let needs_alloc = self
+            .reusable
+            .as_ref()
+            .is_none_or(|out| out.capacity < size || out.alignment < alignment);
+        if needs_alloc {
+            let (sample, buffer) = unsafe {
+                let sample = MFCreateSample()?;
+                let buffer = MFCreateAlignedMemoryBuffer(size, alignment - 1)?;
+                sample.AddBuffer(&buffer)?;
+                (sample, buffer)
+            };
+            self.reusable = Some(ReusableOutput {
+                sample,
+                buffer,
+                capacity: size,
+                alignment,
+            });
+        } else {
+            let out = self.reusable.as_ref().expect("checked above");
+            unsafe {
+                out.buffer.SetCurrentLength(0)?;
+                let _ = out.sample.DeleteAllItems();
+                if out.sample.GetBufferCount().ok() != Some(1)
+                    || out.sample.GetBufferByIndex(0).ok().as_ref() != Some(&out.buffer)
+                {
+                    out.sample.RemoveAllBuffers()?;
+                    out.sample.AddBuffer(&out.buffer)?;
+                }
+            }
+        }
+        Ok(Some(
+            self.reusable
+                .as_ref()
+                .expect("allocated above")
+                .sample
+                .clone(),
+        ))
     }
 
     fn process_output(&mut self, mut sample: Option<IMFSample>) -> Result<IMFSample> {

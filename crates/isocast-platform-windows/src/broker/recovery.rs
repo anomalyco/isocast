@@ -5,13 +5,19 @@ use isocast_protocol::api::WindowsDisplayOwner;
 use std::collections::BTreeMap;
 use windows::Win32::Foundation::{HANDLE, HWND, LUID};
 use windows::Win32::Security::AllocateLocallyUniqueId;
-use windows::Win32::UI::WindowsAndMessaging::{GetPropW, RemovePropW, SetPropW};
+use windows::Win32::UI::WindowsAndMessaging::{GetPropW, IsIconic, RemovePropW, SetPropW};
 use windows::core::{PCWSTR, w};
 
 const PIN_NAME: PCWSTR = w!("Isocast.Capture.WindowLifetime");
 // Overlapping sources capturing one HWND share its registration, not its
 // helper job. Serialize install and last-drop; no weak/stale entry buildup.
-static PINS: Mutex<BTreeMap<usize, (usize, usize)>> = parking_lot::const_mutex(BTreeMap::new());
+struct PinEntry {
+    token: usize,
+    owners: usize,
+    owned: bool,
+}
+
+static PINS: Mutex<BTreeMap<usize, PinEntry>> = parking_lot::const_mutex(BTreeMap::new());
 
 struct WindowPin {
     handle: usize,
@@ -23,19 +29,32 @@ impl WindowPin {
         let mut pins = PINS.lock();
         let hwnd = HWND(handle as _);
         let current = unsafe { GetPropW(hwnd, PIN_NAME) }.0 as usize;
-        if let Some((token, owners)) = pins.get_mut(&handle)
-            && current == *token
+        if let Some(entry) = pins.get_mut(&handle)
+            && current == entry.token
         {
-            *owners += 1;
+            entry.owners += 1;
             return Ok(Self {
                 handle,
-                token: *token,
+                token: entry.token,
             });
         }
-        anyhow::ensure!(
-            current == 0,
-            "window lifetime property is owned by another capture"
-        );
+        if current != 0 {
+            // Another capture or a previously killed daemon already installed a
+            // boot-unique token on this HWND. Reuse it read-only without
+            // overwriting it or removing it on drop.
+            pins.insert(
+                handle,
+                PinEntry {
+                    token: current,
+                    owners: 1,
+                    owned: false,
+                },
+            );
+            return Ok(Self {
+                handle,
+                token: current,
+            });
+        }
         // Unique on this computer until reboot (which destroys every HWND).
         // Never allocate a global atom per capture, truncate a LUID to fit,
         // store a process pointer in a window, or re-install on retry.
@@ -44,7 +63,14 @@ impl WindowPin {
         let token = usize::try_from((u64::from(id.HighPart as u32) << 32) | u64::from(id.LowPart))?;
         anyhow::ensure!(token != 0, "window lifetime token is zero");
         unsafe { SetPropW(hwnd, PIN_NAME, Some(HANDLE(token as _))) }?;
-        pins.insert(handle, (token, 1));
+        pins.insert(
+            handle,
+            PinEntry {
+                token,
+                owners: 1,
+                owned: true,
+            },
+        );
         Ok(Self { handle, token })
     }
     fn valid(&self) -> bool {
@@ -55,17 +81,17 @@ impl WindowPin {
 impl Drop for WindowPin {
     fn drop(&mut self) {
         let mut pins = PINS.lock();
-        let Some((token, owners)) = pins.get_mut(&self.handle) else {
+        let Some(entry) = pins.get_mut(&self.handle) else {
             return;
         };
-        if *token != self.token {
+        if entry.token != self.token {
             return;
         } // HWND has been recycled and freshly pinned
-        *owners -= 1;
-        if *owners != 0 {
+        entry.owners -= 1;
+        if entry.owners != 0 {
             return;
         }
-        if self.valid() {
+        if entry.owned && self.valid() {
             let _ = unsafe { RemovePropW(HWND(self.handle as _), PIN_NAME) };
         }
         pins.remove(&self.handle);
@@ -147,9 +173,12 @@ impl Drop for PinnedCapture {
             active.child.upgrade()
         };
         if let Some(child) = child {
-            child.process.kill();
+            child.stopping.store(true, Ordering::Release);
+            child.process.shutdown(false);
         }
-        if let Some(worker) = self.worker.take() {
+        if let Some(worker) = self.worker.take()
+            && worker.thread().id() != thread::current().id()
+        {
             let _ = worker.join();
         }
     }
@@ -206,6 +235,34 @@ impl Pictures {
         self.first_import.get_or_insert(now);
         true
     }
+
+    fn remaining_deadline(
+        &mut self,
+        now: Instant,
+        elapsed: Duration,
+        paused: bool,
+    ) -> Option<Duration> {
+        if self.last.is_some() {
+            return None;
+        }
+        let end = self.deadline.as_mut()?;
+        if paused {
+            // A minimized window does not paint; shift the deadline forward by
+            // the minimized interval so restoring it keeps its remaining window.
+            *end = end.checked_add(elapsed).unwrap_or(*end);
+            if *end <= now {
+                *end = now + Duration::from_millis(80);
+            }
+            return None;
+        }
+        Some(end.saturating_duration_since(now))
+    }
+}
+
+#[derive(Default)]
+struct StartupGate {
+    open: bool,
+    held: Option<(Frame, Time)>,
 }
 
 pub(crate) fn open(
@@ -219,11 +276,13 @@ pub(crate) fn open(
     let pin = Arc::new(Pin::new(selected));
     let helper = std::env::current_exe()?.with_file_name("isocast-capture.exe");
     let active = Arc::new(Mutex::new(Active::default()));
-    let (tx, rx) = mpsc::sync_channel(1);
+    let (tx, rx) = mpsc::sync_channel(0);
     let run = {
         let active = active.clone();
         move || {
             let mut startup = Some(tx);
+            let published = Arc::new(AtomicBool::new(false));
+            let gate = Arc::new(Mutex::new(StartupGate::default()));
             let sink = Arc::new(sink);
             let result = (|| -> Result<()> {
                 let mut budget = Budget::default();
@@ -260,7 +319,8 @@ pub(crate) fn open(
                     let fixture = fixture_mode().is_some() && fixture_pixel(target).is_some();
                     unsafe { device.raw().GetDeviceRemovedReason() }
                         .context("D3D11 device lost; cannot restart the capture helper")?;
-                    let deadline = replacing.then(|| Instant::now() + Duration::from_secs(5));
+                    let mut last_tick = Instant::now();
+                    let deadline = replacing.then(|| last_tick + Duration::from_secs(5));
                     let epoch = Arc::new(Epoch {
                         pin: pin.clone(),
                         active: active.clone(),
@@ -279,7 +339,16 @@ pub(crate) fn open(
                         frame: Box::new({
                             let sink = sink.clone();
                             let pictures = pictures.clone();
+                            let published = published.clone();
+                            let gate = gate.clone();
                             move |frame, at| {
+                                if !published.load(Ordering::Acquire) {
+                                    let mut guard = gate.lock();
+                                    if !guard.open {
+                                        guard.held = Some((frame, at));
+                                        return;
+                                    }
+                                }
                                 if pictures.lock().admit(at, Instant::now()) {
                                     (sink.video.frame)(frame, at);
                                 }
@@ -305,19 +374,37 @@ pub(crate) fn open(
                         move || pictures.upgrade().is_some_and(|p| p.lock().last.is_some())
                     }));
                     if let Some(tx) = startup.take() {
-                        tx.send(Ok(format))
-                            .map_err(|_| anyhow::anyhow!("capture cancelled"))?;
+                        if tx.send(Ok(format)).is_err() {
+                            return Ok(());
+                        }
+                        let mut guard = gate.lock();
+                        if let Some((frame, at)) = guard.held.take() {
+                            // Drop `pictures` lock before invoking the sink.
+                            let admitted = pictures.lock().admit(at, Instant::now());
+                            if admitted {
+                                (sink.video.frame)(frame, at);
+                            }
+                        }
+                        guard.open = true;
+                        published.store(true, Ordering::Release);
                     }
+                    let mut retired = false;
                     let why = loop {
                         if active.lock().stop {
                             return Ok(());
                         }
                         if platform.retiring_video() {
+                            retired = true;
                             break "recording GPU removed".into();
                         }
-                        let timeout = deadline
-                            .filter(|_| pictures.lock().last.is_none())
-                            .map(|end| end.saturating_duration_since(Instant::now()));
+                        let now = Instant::now();
+                        let elapsed = now.saturating_duration_since(last_tick);
+                        last_tick = now;
+                        let minimized = matches!(
+                            target,
+                            CaptureTarget::Window(h) if unsafe { IsIconic(HWND(h as _)) }.as_bool()
+                        );
+                        let timeout = pictures.lock().remaining_deadline(now, elapsed, minimized);
                         if timeout == Some(Duration::ZERO) {
                             bail!(
                                 "replacement capture helper delivered no fresh picture before its deadline"
@@ -355,13 +442,34 @@ pub(crate) fn open(
                     if active.lock().stop {
                         return Ok(());
                     }
-                    last_at = pictures.lock().last;
-                    pin.resolve(true)?;
-                    let device_lost = platform.recording_device_failed();
+                    last_at = pictures.lock().last.or(last_at);
+                    let transport_lost = epoch.transport_lost.load(Ordering::Acquire);
+                    // Retain `retired` in case the take ended before this check,
+                    // and retry briefly on a removed device when a contended
+                    // lock or busy graph causes a transient `false`.
+                    let mut device_lost = retired || platform.recording_device_failed();
+                    if !device_lost
+                        && !transport_lost
+                        && unsafe { device.raw().GetDeviceRemovedReason() }.is_err()
+                    {
+                        for _ in 0..5 {
+                            if active.lock().stop {
+                                return Ok(());
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                            if platform.recording_device_failed() {
+                                device_lost = true;
+                                break;
+                            }
+                        }
+                    }
+                    // Target pin resolution runs at the top of the next loop
+                    // iteration after `retiring_video()` clears, so transient
+                    // TDR topology loss does not abort recovery early.
                     // Device retirement is also a helper relaunch. Charge the
                     // same budget and require fresh pictures between attempts.
                     budget.next(
-                        device_lost || epoch.transport_lost.load(Ordering::Acquire),
+                        device_lost || transport_lost,
                         pictures
                             .lock()
                             .first_import
@@ -407,9 +515,11 @@ pub(crate) fn open(
         active,
         worker: Some(worker),
     };
-    let format = rx
-        .recv_timeout(Duration::from_secs(9))?
-        .map_err(anyhow::Error::msg)?;
+    let outcome = rx.recv_timeout(Duration::from_secs(9));
+    // Drop `rx` before `capture` can drop and join `worker`, so a concurrent
+    // rendezvous `tx.send` returns Err instead of deadlocking.
+    drop(rx);
+    let format = outcome?.map_err(anyhow::Error::msg)?;
     Ok((capture, format))
 }
 
@@ -531,5 +641,187 @@ mod tests {
         assert!(pictures.admit(stamp(21), t + Duration::from_secs(4)));
         // A static, already-resumed window is not required to produce every five seconds.
         assert!(pictures.admit(stamp(120), t + Duration::from_secs(12)));
+    }
+
+    #[test]
+    fn existing_window_pin_is_reused_read_only() -> Result<()> {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("orphaned"),
+                WS_POPUP,
+                0,
+                0,
+                32,
+                32,
+                None,
+                None,
+                None,
+                None,
+            )
+        }?;
+        let token = 0x42usize;
+        unsafe { SetPropW(hwnd, PIN_NAME, Some(HANDLE(token as _))) }?;
+        let first = WindowPin::new(hwnd.0 as usize)?;
+        let second = WindowPin::new(hwnd.0 as usize)?;
+        assert_eq!(first.token, token);
+        assert!(first.valid() && second.valid());
+        drop(second);
+        drop(first);
+        // Must not remove a property owned by another or crashed process.
+        assert_eq!(unsafe { GetPropW(hwnd, PIN_NAME) }.0 as usize, token);
+        let _ = unsafe { RemovePropW(hwnd, PIN_NAME) };
+        unsafe { DestroyWindow(hwnd)? };
+        Ok(())
+    }
+
+    #[test]
+    fn minimized_window_pauses_replacement_deadline() {
+        let t = Instant::now();
+        let mut pictures = Pictures {
+            opened: Some(Time::from_nanos(10)),
+            previous: None,
+            deadline: Some(t + Duration::from_secs(5)),
+            last: None,
+            first_import: None,
+        };
+        assert_eq!(
+            pictures.remaining_deadline(t + Duration::from_secs(10), Duration::from_secs(10), true),
+            None
+        );
+        let remaining =
+            pictures.remaining_deadline(t + Duration::from_secs(11), Duration::from_secs(1), false);
+        assert!(
+            remaining.is_some_and(
+                |d| (Duration::from_millis(3999)..=Duration::from_millis(4001)).contains(&d)
+            ),
+            "unexpected remaining deadline: {remaining:?}"
+        );
+        assert!(pictures.admit(Time::from_nanos(20), t + Duration::from_secs(12)));
+        assert_eq!(
+            pictures.remaining_deadline(t + Duration::from_secs(30), Duration::from_secs(1), false),
+            None
+        );
+        let mut expired = Pictures {
+            opened: Some(Time::from_nanos(10)),
+            previous: None,
+            deadline: Some(t + Duration::from_secs(5)),
+            last: None,
+            first_import: None,
+        };
+        assert_eq!(
+            expired.remaining_deadline(t + Duration::from_secs(5), Duration::from_secs(5), false),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn helper_and_worker_panics_are_restartable() {
+        assert!(is_helper_panic(helper::HELPER_PANIC));
+        assert!(is_helper_panic(&format!(
+            "capture helper: {}",
+            crate::capture::WORKER_PANIC
+        )));
+        assert!(!is_helper_panic(
+            "capture helper: the captured window closed"
+        ));
+    }
+
+    #[test]
+    fn wgc_pacer_keeps_rate_and_flushes_final_idle_frame() {
+        use crate::capture::{Pace, Pacer};
+        for (src_hz, dst_fps) in [
+            (60u32, 60u32),
+            (75, 60),
+            (90, 60),
+            (100, 60),
+            (144, 60),
+            (165, 60),
+            (144, 120),
+            (60, 50),
+        ] {
+            let mut pacer = Pacer::new(dst_fps);
+            let mut deferred: Option<Time> = None;
+            let mut delivered = Vec::new();
+            let mut last_src = Time::from_nanos(0);
+            for i in 0..src_hz {
+                let at =
+                    Time::from_nanos((i128::from(i) * 1_000_000_000 / i128::from(src_hz)) as i64);
+                last_src = at;
+                if let (Some(held), Some(due)) = (deferred, pacer.next_due())
+                    && at >= due
+                {
+                    deferred = None;
+                    pacer.record_delivered(held, due.max(held));
+                    delivered.push(held);
+                }
+                match pacer.classify(at) {
+                    Pace::Drop => {}
+                    Pace::Defer => deferred = Some(at),
+                    Pace::Deliver => {
+                        deferred = None;
+                        pacer.record_delivered(at, at);
+                        delivered.push(at);
+                    }
+                }
+            }
+            if let Some(held) = deferred.take() {
+                let due = pacer.next_due().unwrap();
+                pacer.record_delivered(held, due.max(held));
+                delivered.push(held);
+            }
+            assert!(
+                (dst_fps as usize..=dst_fps as usize + 1).contains(&delivered.len()),
+                "{src_hz}->{dst_fps}: delivered {}",
+                delivered.len()
+            );
+            assert_eq!(delivered.last().copied(), Some(last_src));
+            assert!(delivered.windows(2).all(|w| w[0] < w[1]));
+        }
+        // Jittered 60 Hz and duplicate/regressed timestamps.
+        let mut pacer = Pacer::new(60);
+        for ns in [0i64, 18_000_000, 33_300_000] {
+            let at = Time::from_nanos(ns);
+            assert_eq!(pacer.classify(at), Pace::Deliver);
+            pacer.record_delivered(at, at);
+        }
+        assert_eq!(pacer.classify(Time::from_nanos(33_300_000)), Pace::Drop);
+        assert_eq!(pacer.classify(Time::from_nanos(30_000_000)), Pace::Drop);
+    }
+
+    #[test]
+    fn camera_timestamp_bounds_and_bgra8_name() {
+        use crate::camera::{CameraPixelFormat, validate_sample_timestamp};
+        let arrived = Time::from_nanos(20_000_000_000);
+        assert!(validate_sample_timestamp(0, None, arrived).is_err());
+        assert!(validate_sample_timestamp(u64::MAX, None, arrived).is_err());
+        // Exact 10 s lower bound and 100 ms future bound.
+        assert_eq!(
+            validate_sample_timestamp(100_000_000, None, arrived).unwrap(),
+            Time::from_nanos(10_000_000_000)
+        );
+        assert!(validate_sample_timestamp(99_999_999, None, arrived).is_err());
+        assert_eq!(
+            validate_sample_timestamp(201_000_000, None, arrived).unwrap(),
+            Time::from_nanos(20_100_000_000)
+        );
+        assert!(validate_sample_timestamp(201_000_001, None, arrived).is_err());
+        let prev = Some(Time::from_nanos(19_000_000_000));
+        assert!(validate_sample_timestamp(190_000_000, prev, arrived).is_err());
+        assert!(validate_sample_timestamp(189_999_999, prev, arrived).is_err());
+        assert_eq!(
+            validate_sample_timestamp(190_000_001, prev, arrived).unwrap(),
+            Time::from_nanos(19_000_000_100)
+        );
+        assert_eq!(
+            CameraPixelFormat::from_name("BGRA8").unwrap(),
+            CameraPixelFormat::Argb32
+        );
+        assert_eq!(
+            CameraPixelFormat::from_name("bgra8").unwrap(),
+            CameraPixelFormat::Argb32
+        );
+        assert!(CameraPixelFormat::from_name("I420").is_err());
     }
 }

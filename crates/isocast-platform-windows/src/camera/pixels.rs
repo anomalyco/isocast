@@ -6,7 +6,7 @@
 //! * Every other raw format (NV12 with another matrix or full range, YUY2,
 //!   UYVY, RGB24, RGB32, ARGB32) is converted to BGRA by one pixel-shader draw
 //!   into an `OutputPool` frame (`Delivery::Converted*`). CPU samples are sent
-//!   to the GPU as raw bytes with one `UpdateSubresource` (a raw
+//!   to the GPU as raw bytes via a dynamic `WRITE_DISCARD` upload (a raw
 //!   `ByteAddressBuffer`, so RGB24 works at any size) and are never converted
 //!   or expanded on the CPU. DXGI samples are never locked or read back: the
 //!   visible region is copied into a private sampleable texture on the same
@@ -14,9 +14,10 @@
 //!   is an error, not a download.
 //! * Camera alpha is ignored; every converted picture is opaque.
 //!
-//! The caller keeps the source `IMFSample` alive until the returned frame's
-//! ready fence completes, and on ANY error quarantines this whole object and
-//! the sample: a failed call may already have queued GPU work.
+//! For `Delivery::*Gpu`, the caller keeps the source `IMFSample` alive until
+//! the returned frame's ready fence completes. `uncertain()` is set only when
+//! a DXGI sample read was queued and signaling its fence failed on a live
+//! device; CPU uploads and pre-submit or device-removal errors never set it.
 
 use std::collections::HashMap;
 
@@ -93,7 +94,12 @@ impl CameraPixelFormat {
         })
     }
 
-    pub(super) fn from_name(name: &str) -> Result<Self> {
+    pub(crate) fn from_name(name: &str) -> Result<Self> {
+        // WinRT MediaEncodingSubtypes.Bgra8 names the same little-endian
+        // [B, G, R, A] layout as MFVideoFormat_ARGB32 (alpha is ignored).
+        if name.eq_ignore_ascii_case("BGRA8") {
+            return Ok(Self::Argb32);
+        }
         [
             Self::Nv12,
             Self::Yuy2,
@@ -107,7 +113,7 @@ impl CameraPixelFormat {
         .find(|format| format.name().eq_ignore_ascii_case(name))
         .with_context(|| {
             format!(
-                "camera.format: unknown pixel format {name:?}; valid formats: {}",
+                "camera.format: unknown pixel format {name:?}; valid formats: {}, BGRA8",
                 Self::NAMES
             )
         })
@@ -297,14 +303,10 @@ impl CameraPixels {
                 self.staging.resize(whole as usize, 0);
                 &self.staging
             };
-            self.uncertain = true;
             let result = self
                 .textures
-                .upload_nv12(layout.width, layout.height, data, pitch);
-            if result.is_ok() {
-                self.uncertain = false;
-            }
-            return Ok(result?.map(|frame| (frame, Delivery::NativeUpload)));
+                .upload_nv12(layout.width, layout.height, data, pitch)?;
+            return Ok(result.map(|frame| (frame, Delivery::NativeUpload)));
         }
         // `required` is below 256 MiB. Upload whole 32-bit words: from the
         // caller's memory when it extends far enough, else from a zero-padded
@@ -321,27 +323,28 @@ impl CameraPixels {
             self.staging.resize(words, 0);
             &self.staging
         };
+        self.device.generation().check()?;
         if self.draw.is_none() {
             self.draw = Some(Draw::new(&self.device, &layout)?);
         }
-        self.draw
-            .as_mut()
-            .expect("made above")
-            .ensure_upload(words)?;
         let params = params(&layout, pitch, stride < 0);
         let draw = self.draw.as_mut().expect("made above");
-        self.uncertain = true;
+        draw.ensure_upload(words)?;
+        // Copy into the dynamic buffer before entering `output.render`, so the
+        // multi-MB memcpy runs outside the shared D3D11 submit lock.
+        draw.write_upload(data)?;
         let frame = self
             .output
-            .render(|context, target| draw.run_buffer(context, target, data, &params, &layout));
-        if frame.is_ok() {
-            self.uncertain = false;
-        }
-        Ok(frame?.map(|frame| (frame, Delivery::ConvertedUpload)))
+            .render(|context, target| draw.run_buffer(context, target, &params, &layout))?;
+        Ok(frame.map(|frame| (frame, Delivery::ConvertedUpload)))
     }
 
     pub(super) fn uncertain(&self) -> bool {
         self.uncertain
+    }
+
+    fn device_live(&self) -> bool {
+        unsafe { self.device.raw().GetDeviceRemovedReason() }.is_ok()
     }
 
     fn gpu(&mut self, dxgi: &IMFDXGIBuffer) -> Result<Option<(Frame, Delivery)>> {
@@ -387,12 +390,21 @@ impl CameraPixels {
             );
         }
         if is_native_nv12(&layout) {
-            self.uncertain = true;
-            let result =
-                self.textures
-                    .copy_subresource(&texture, subresource, layout.width, layout.height);
-            if result.is_ok() {
-                self.uncertain = false;
+            let mut submitted = false;
+            let result = self.textures.copy_with(
+                &texture,
+                subresource,
+                layout.width,
+                layout.height,
+                |_, _| {
+                    submitted = true;
+                    Ok(())
+                },
+            );
+            // Only a failed Signal after CopySubresourceRegion on a still-live
+            // device leaves a DXGI sample read unconfirmed.
+            if result.is_err() && submitted && self.device_live() {
+                self.uncertain = true;
             }
             return Ok(result?.map(|frame| (frame, Delivery::NativeGpu)));
         }
@@ -405,12 +417,13 @@ impl CameraPixels {
             .prepare_copy(desc.Format, &layout)?;
         let params = params(&layout, 0, false);
         let draw = self.draw.as_mut().expect("made above");
-        self.uncertain = true;
+        draw.source_read_queued = false;
         let frame = self.output.render(|context, target| {
             draw.run_texture(context, target, &texture, subresource, &params, &layout)
         });
-        if frame.is_ok() {
-            self.uncertain = false;
+        let submitted = draw.source_read_queued;
+        if frame.is_err() && submitted && self.device_live() {
+            self.uncertain = true;
         }
         Ok(frame?.map(|frame| (frame, Delivery::ConvertedGpu)))
     }
@@ -455,11 +468,16 @@ impl CameraPixels {
                     layout.height
                 );
             }
+            let len = length as usize;
+            if self.contiguous.len() != len {
+                if len > self.contiguous.len() {
+                    self.contiguous
+                        .try_reserve_exact(len - self.contiguous.len())
+                        .context("camera.frame: could not allocate contiguous bytes")?;
+                }
+                self.contiguous.resize(len, 0);
+            }
             let mut copy = std::mem::take(&mut self.contiguous);
-            copy.clear();
-            copy.try_reserve_exact(length as usize)
-                .context("camera.frame: could not allocate contiguous bytes")?;
-            copy.resize(length as usize, 0);
             let result = unsafe { buffer.ContiguousCopyTo(&mut copy) }
                 .context("camera.frame: contiguous copy of 2-D buffer")
                 .and_then(|()| self.bytes(&copy, stride));
@@ -599,8 +617,15 @@ fn region(
     if scanline0.is_null() || start.is_null() {
         bail!("camera.frame: 2-D buffer returned a null address");
     }
+    isize::try_from(length).context("camera.frame: 2-D buffer length exceeds isize::MAX")?;
     let magnitude = check_pitch(layout, pitch)?;
     let required = required_len(layout, magnitude)?;
+    let mut rows = u64::from(layout.height);
+    if layout.format == CameraPixelFormat::Nv12 {
+        rows += u64::from(layout.height / 2);
+    }
+    let whole = u64::from(magnitude).saturating_mul(rows);
+    let wanted = whole.max(required.next_multiple_of(4));
     let first = scanline0 as usize;
     let begin = start as usize;
     let end = begin
@@ -616,7 +641,13 @@ fn region(
     let high = low.and_then(|low| low.checked_add(required as usize));
     match (low, high) {
         (Some(low), Some(high)) if low >= begin && high <= end => {
-            Ok((low as *const u8, required as usize))
+            // Expose trailing row/word padding already inside the locked buffer
+            // so padded NV12 and non-4-byte-aligned rows skip a staging memcpy.
+            let len = wanted.min((end - low) as u64) as usize;
+            // SAFETY: `begin <= low` and `low + len <= end = begin + length`
+            // with `length <= isize::MAX`, preserving `start`'s provenance.
+            let ptr = unsafe { start.add(low - begin) }.cast_const();
+            Ok((ptr, len))
         }
         _ => bail!(
             "camera.frame: pitch {pitch} places a {}x{} {} picture outside its {length}-byte 2-D buffer",
@@ -827,10 +858,13 @@ struct Private {
 /// and cleared here; the context is never reset, since others use it too.
 struct Draw {
     device: ID3D11Device5,
+    context: ID3D11DeviceContext,
     vertex: ID3D11VertexShader,
     buffer_pixel: ID3D11PixelShader,
     texture_pixel: Option<ID3D11PixelShader>,
     constants: ID3D11Buffer,
+    last_params: Option<Params>,
+    source_read_queued: bool,
     raster: ID3D11RasterizerState,
     blend: ID3D11BlendState,
     depth: ID3D11DepthStencilState,
@@ -846,6 +880,15 @@ impl Draw {
         let device = device.raw().clone();
         let format = shader_format(layout.format);
         unsafe {
+            let context = device
+                .GetImmediateContext()
+                .context("get camera immediate context")?;
+            let multithread: ID3D11Multithread =
+                context.cast().context("get camera context lock")?;
+            anyhow::ensure!(
+                multithread.GetMultithreadProtected().as_bool(),
+                "camera D3D11 immediate context must be multithread-protected"
+            );
             let vertex_code = compile(SOURCE_BUFFER, 0, s!("vs"), s!("vs_5_0"))?;
             let mut vertex = None;
             device
@@ -946,6 +989,9 @@ impl Draw {
                 blend: blend.context("D3D11 returned no camera blend state")?,
                 depth: depth.context("D3D11 returned no camera depth state")?,
                 device,
+                context,
+                last_params: None,
+                source_read_queued: false,
                 upload: None,
                 copy: None,
                 targets: HashMap::new(),
@@ -972,8 +1018,9 @@ impl Draw {
                 .CreateBuffer(
                     &D3D11_BUFFER_DESC {
                         ByteWidth: byte_width,
-                        Usage: D3D11_USAGE_DEFAULT,
+                        Usage: D3D11_USAGE_DYNAMIC,
                         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
                         MiscFlags: D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
                         ..Default::default()
                     },
@@ -1144,41 +1191,94 @@ impl Draw {
         Ok(view)
     }
 
+    /// Copy CPU bytes into the dynamic upload buffer outside `Frame::render`'s
+    /// `submit` lock. `GraphicsDevice` enables `ID3D11Multithread`, so `Map`
+    /// and `Unmap` each lock the immediate context only for the call itself;
+    /// the memcpy itself runs unlocked against the discarded backing range.
+    fn write_upload(&self, data: &[u8]) -> Result<()> {
+        let upload = self
+            .upload
+            .as_ref()
+            .context("camera upload buffer was not prepared")?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context
+                .Map(
+                    &upload.buffer,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped),
+                )
+                .context("map camera upload buffer")?;
+        }
+        struct Unmap<'a>(&'a ID3D11DeviceContext, &'a ID3D11Buffer);
+        impl Drop for Unmap<'_> {
+            fn drop(&mut self) {
+                unsafe { self.0.Unmap(self.1, 0) };
+            }
+        }
+        let _unmap = Unmap(&self.context, &upload.buffer);
+        if mapped.pData.is_null() {
+            bail!("camera.frame: mapped upload buffer is null");
+        }
+        // SAFETY: `ensure_upload(data.len())` ensured `capacity >= data.len()`,
+        // and `WRITE_DISCARD` returns an exclusive writable buffer of that size.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.pData.cast::<u8>(), data.len());
+        }
+        Ok(())
+    }
+
+    fn update_constants(&mut self, context: &ID3D11DeviceContext4, params: &Params) -> Result<()> {
+        if self.last_params.as_ref() == Some(params) {
+            return Ok(());
+        }
+        unsafe {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(
+                    &self.constants,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped),
+                )
+                .context("map camera constants")?;
+            std::ptr::copy_nonoverlapping(
+                params.as_ptr().cast::<u8>(),
+                mapped.pData.cast::<u8>(),
+                size_of::<Params>(),
+            );
+            context.Unmap(&self.constants, 0);
+        }
+        self.last_params = Some(*params);
+        Ok(())
+    }
+
     /// Runs inside the output pool's render transaction: the shared context is
     /// locked and this picture's draw is ordered with every other use of it.
     fn run_buffer(
         &mut self,
         context: &ID3D11DeviceContext4,
         target: &ID3D11Texture2D,
-        data: &[u8],
         params: &Params,
         layout: &Layout,
     ) -> Result<()> {
         let view = self.target_view(target)?;
+        self.update_constants(context, params)?;
         let upload = self
             .upload
             .as_ref()
             .context("camera upload buffer was not prepared")?;
-        let region = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: data.len() as u32,
-            bottom: 1,
-            back: 1,
-        };
-        // The single CPU to GPU copy of this picture.
-        unsafe {
-            context.UpdateSubresource(&upload.buffer, 0, Some(&region), data.as_ptr().cast(), 0, 0)
-        };
         self.draw(
             context,
             &view,
             &self.buffer_pixel,
             &upload.views[..1],
-            params,
             layout,
-        )
+        );
+        Ok(())
     }
 
     fn run_texture(
@@ -1190,7 +1290,10 @@ impl Draw {
         params: &Params,
         layout: &Layout,
     ) -> Result<()> {
+        // Complete all fallible setup before queuing CopySubresourceRegion so
+        // pre-submit errors never mark the DXGI source sample as uncertain.
         let view = self.target_view(target)?;
+        self.update_constants(context, params)?;
         let copy = self
             .copy
             .as_ref()
@@ -1222,14 +1325,9 @@ impl Draw {
                 Some(&region),
             )
         };
-        self.draw(
-            context,
-            &view,
-            pixel,
-            &copy.views[..copy.count],
-            params,
-            layout,
-        )
+        self.source_read_queued = true;
+        self.draw(context, &view, pixel, &copy.views[..copy.count], layout);
+        Ok(())
     }
 
     fn draw(
@@ -1238,27 +1336,9 @@ impl Draw {
         target: &ID3D11RenderTargetView,
         pixel: &ID3D11PixelShader,
         views: &[Option<ID3D11ShaderResourceView>],
-        params: &Params,
         layout: &Layout,
-    ) -> Result<()> {
+    ) {
         unsafe {
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context
-                .Map(
-                    &self.constants,
-                    0,
-                    D3D11_MAP_WRITE_DISCARD,
-                    0,
-                    Some(&mut mapped),
-                )
-                .context("map camera constants")?;
-            std::ptr::copy_nonoverlapping(
-                params.as_ptr().cast::<u8>(),
-                mapped.pData.cast::<u8>(),
-                size_of::<Params>(),
-            );
-            context.Unmap(&self.constants, 0);
-
             context.IASetInputLayout(None::<&ID3D11InputLayout>);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&self.vertex, None);
@@ -1292,6 +1372,5 @@ impl Draw {
             context.PSSetShader(None::<&ID3D11PixelShader>, None);
             context.VSSetShader(None::<&ID3D11VertexShader>, None);
         }
-        Ok(())
     }
 }

@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use isocast_engine::{CaptureFormat, VideoSink};
+use isocast_engine::{CaptureFormat, Time, VideoSink};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -18,24 +18,145 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HWND, POINT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    E_INVALIDARG, E_NOINTERFACE, HANDLE, HWND, POINT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
-use windows::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CreateWaitableTimerExW, INFINITE,
+    SetWaitableTimerEx, TIMER_ALL_ACCESS, WaitForMultipleObjects,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-use windows::core::{IInspectable, Interface};
+use windows::core::{IInspectable, Interface, Owned, PCWSTR};
 
 use crate::clock::from_100ns;
 use crate::frames::{Frame, GraphicsDevice, TexturePool};
 use crate::native::{Apartment, Event};
 
-const CAPTURE_BUFFERS: i32 = 8;
+// Three buffers (not two): one may be held by a deferred early frame while one
+// finishes its GPU copy and WGC fills the third.
+const CAPTURE_BUFFERS: i32 = 3;
 const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+pub(crate) const WORKER_PANIC: &str = "Windows screen capture worker panicked";
+
+/// One-shot waitable timer that prefers Windows 10 1803+ high resolution so
+/// sub-15.6 ms waits do not snap to the default system tick, with a standard
+/// waitable-timer fallback on older builds.
+pub(crate) struct WaitTimer(Owned<HANDLE>);
+
+impl WaitTimer {
+    pub(crate) fn new() -> Result<Self> {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .or_else(|error| {
+                if error.code() == E_INVALIDARG {
+                    CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0)
+                } else {
+                    Err(error)
+                }
+            })
+        }
+        .context("create waitable media timer")?;
+        Ok(Self(unsafe { Owned::new(handle) }))
+    }
+
+    pub(crate) fn handle(&self) -> HANDLE {
+        *self.0
+    }
+
+    /// Arm for a relative delay until `deadline` (QPC), rounded up to 100 ns.
+    /// Returns `false` if `deadline` has already passed.
+    pub(crate) fn arm_until(&self, deadline: Time) -> Result<bool> {
+        let remaining = deadline
+            .as_nanos()
+            .saturating_sub(crate::clock::now().as_nanos());
+        if remaining <= 0 {
+            return Ok(false);
+        }
+        // A positive due time is UTC FILETIME, not QPC.
+        let due = -(remaining / 100 + i64::from(remaining % 100 != 0));
+        unsafe { SetWaitableTimerEx(*self.0, &due, 0, None, None, None, 0) }
+            .context("arm waitable media timer")?;
+        Ok(true)
+    }
+
+    pub(crate) fn cancel(&self) {
+        let _ = unsafe { CancelWaitableTimer(*self.0) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pace {
+    Drop,
+    Defer,
+    Deliver,
+}
+
+/// Slot-advancing QPC rate limiter. Advances `next_due` by `1 / fps` instead
+/// of resetting phase to each delivered frame, so non-multiple refresh rates
+/// (such as 144 -> 60 Hz) keep the full target rate and early frames can be
+/// held until `next_due` instead of losing the final update before idle.
+pub(crate) struct Pacer {
+    interval_ns: i64,
+    tolerance_ns: i64,
+    last_delivered: Option<Time>,
+    next_due: Option<Time>,
+}
+
+impl Pacer {
+    pub(crate) fn new(fps: u32) -> Self {
+        let interval_ns = 1_000_000_000 / i64::from(fps);
+        Self {
+            interval_ns,
+            tolerance_ns: (interval_ns / 16).min(1_000_000),
+            last_delivered: None,
+            next_due: None,
+        }
+    }
+
+    pub(crate) fn next_due(&self) -> Option<Time> {
+        self.next_due
+    }
+
+    pub(crate) fn classify(&self, at: Time) -> Pace {
+        if self.last_delivered.is_some_and(|prev| at <= prev) {
+            return Pace::Drop;
+        }
+        match self.next_due {
+            Some(due) if at.as_nanos().saturating_add(self.tolerance_ns) < due.as_nanos() => {
+                Pace::Defer
+            }
+            _ => Pace::Deliver,
+        }
+    }
+
+    pub(crate) fn record_delivered(&mut self, at: Time, reference: Time) {
+        self.last_delivered = Some(at);
+        let next = match self.next_due {
+            Some(due) => {
+                let candidate = due.as_nanos().saturating_add(self.interval_ns);
+                if candidate <= reference.as_nanos() {
+                    reference.as_nanos().saturating_add(self.interval_ns)
+                } else {
+                    candidate
+                }
+            }
+            None => reference.as_nanos().saturating_add(self.interval_ns),
+        };
+        self.next_due = Some(Time::from_nanos(next));
+    }
+}
 
 /// Native targets resolved by the platform's device/window discovery. These
 /// handles are local to the interactive desktop, not persisted source ids.
@@ -108,7 +229,7 @@ pub fn capture_screen(
     }
     let stop = Arc::new(Event::new()?);
     let counts = Arc::new(Counters::default());
-    let (started, ready) = mpsc::sync_channel(1);
+    let (started, ready) = mpsc::sync_channel(0);
     let worker = {
         let device = device.clone();
         let stop = stop.clone();
@@ -185,7 +306,7 @@ pub fn capture_screen(
                 let error = match result {
                     Ok(Ok(())) => return,
                     Ok(Err(error)) => format!("Windows screen capture: {error:#}"),
-                    Err(_) => "Windows screen capture worker panicked".into(),
+                    Err(_) => WORKER_PANIC.into(),
                 };
                 // Startup errors go to the caller, runtime errors to the source.
                 if running {
@@ -202,7 +323,11 @@ pub fn capture_screen(
         worker: Some(worker),
         counts,
     };
-    match ready.recv_timeout(Duration::from_secs(8)) {
+    let outcome = ready.recv_timeout(Duration::from_secs(8));
+    // Drop the receiver before joining the worker so a concurrent rendezvous
+    // `started.send` returns Err instead of deadlocking.
+    drop(ready);
+    match outcome {
         Ok(Ok(format)) => Ok((capture, format)),
         Ok(Err(error)) => bail!("{error}"),
         Err(error) => {
@@ -289,6 +414,13 @@ impl Session {
             .session
             .SetIsCursorCaptureEnabled(cursor)
             .context("screen.cursor requires Windows 10 version 2004 or newer")?;
+        // Windows 11 draws a yellow capture border by default. Windows 10 lacks
+        // IGraphicsCaptureSession3 and returns E_NOINTERFACE; ignore it there.
+        if let Err(error) = capture.session.SetIsBorderRequired(false)
+            && error.code() != E_NOINTERFACE
+        {
+            eprintln!("Windows screen capture: SetIsBorderRequired(false): {error}");
+        }
         capture.on_frame = Some(capture.pool.FrameArrived(&TypedEventHandler::<
             Direct3D11CaptureFramePool,
             IInspectable,
@@ -321,15 +453,20 @@ impl Session {
         fps: u32,
     ) -> Result<()> {
         let mut textures = TexturePool::new(device.clone());
+        let timer = WaitTimer::new()?;
         let handles = [
             stop.handle(),
             self.closed.handle(),
             self.arrived.handle(),
             self.copied.handle(),
+            timer.handle(),
         ];
         let mut size = self.size;
         let mut resize = None;
-        let mut last = None;
+        let mut pacer = Pacer::new(fps);
+        let mut deferred: Option<(Lease, Time)> = None;
+        let mut timer_armed = false;
+        let mut armed: Option<u64> = None;
         loop {
             // Windows 10 can stop sending frames without Item.Closed when
             // the owning process exits (observed on build 19045). Bound that
@@ -339,7 +476,12 @@ impl Session {
             } else {
                 INFINITE
             };
-            let event = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
+            let wait_handles = if timer_armed {
+                &handles[..]
+            } else {
+                &handles[..4]
+            };
+            let event = unsafe { WaitForMultipleObjects(wait_handles, false, timeout) };
             if event == WAIT_FAILED {
                 return Err(windows::core::Error::from_thread().into());
             }
@@ -358,6 +500,7 @@ impl Session {
                 0 => return Ok(()),
                 1 => bail!("the captured display or window closed"),
                 2 | 3 => {}
+                4 if timer_armed => {}
                 _ => bail!("unexpected capture wait result: {}", event.0),
             }
             let completed = device.completed()?;
@@ -368,9 +511,15 @@ impl Session {
             {
                 self.pending.pop_front();
             }
+            if armed.is_some_and(|value| value <= completed) {
+                armed = None;
+            }
             if let Some(next) = resize
                 && self.pending.is_empty()
             {
+                if deferred.take().is_some() {
+                    counts.resize_skipped.fetch_add(1, Ordering::Relaxed);
+                }
                 self.pool
                     .Recreate(&self.device, PIXEL_FORMAT, CAPTURE_BUFFERS, next)?;
                 size = next;
@@ -388,40 +537,93 @@ impl Session {
                 counts.received.fetch_add(1, Ordering::Relaxed);
                 let content = captured.0.ContentSize()?;
                 if content != size || resize.is_some() {
+                    // Drain the pool to the newest ContentSize instead of
+                    // recreating once per intermediate drag-resize frame.
                     if content.Width > 0 && content.Height > 0 {
                         resize = Some(content);
                     }
                     counts.resize_skipped.fetch_add(1, Ordering::Relaxed);
-                    // Wake even if no more frame arrives (a window minimized
-                    // during resize); the outer loop can now recreate safely.
-                    self.copied.signal();
-                    break;
-                }
-                let at = from_100ns(captured.0.SystemRelativeTime()?.Duration);
-                if last.is_some_and(|previous| {
-                    at.saturating_since(previous).as_nanos() + 1_000_000
-                        < 1_000_000_000 / u128::from(fps)
-                }) {
-                    counts.rate_skipped.fetch_add(1, Ordering::Relaxed);
+                    if deferred.take().is_some() {
+                        counts.resize_skipped.fetch_add(1, Ordering::Relaxed);
+                    }
                     continue;
                 }
-                let access: IDirect3DDxgiInterfaceAccess = captured.0.Surface()?.cast()?;
-                let source: ID3D11Texture2D = unsafe { access.GetInterface() }?;
-                let Some(frame) = textures.copy(&source, size.Width as u32, size.Height as u32)?
-                else {
+                let at = from_100ns(captured.0.SystemRelativeTime()?.Duration);
+                match pacer.classify(at) {
+                    Pace::Drop => {
+                        counts.rate_skipped.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    Pace::Defer => {
+                        if deferred.as_ref().is_some_and(|(_, prev)| at <= *prev)
+                            || deferred.replace((captured, at)).is_some()
+                        {
+                            counts.rate_skipped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    Pace::Deliver => {
+                        if deferred.take().is_some() {
+                            counts.rate_skipped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                let Some(frame) = copy_lease(&mut textures, &captured, size)? else {
                     counts.pool_dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
                 self.pending.push_back((frame.ready_value(), captured));
-                last = Some(at);
+                pacer.record_delivered(at, at);
                 counts.delivered.fetch_add(1, Ordering::Relaxed);
                 (sink.frame)(frame, at);
             }
-            if let Some((value, _)) = self.pending.front() {
-                device.notify(*value, &self.copied)?;
+            let was_armed = timer_armed;
+            timer_armed = false;
+            if resize.is_none()
+                && deferred.is_some()
+                && let Some(due) = pacer.next_due()
+            {
+                if timer.arm_until(due)? {
+                    timer_armed = true;
+                } else if let Some((captured, at)) = deferred.take() {
+                    let now = crate::clock::now();
+                    if let Some(frame) = copy_lease(&mut textures, &captured, size)? {
+                        self.pending.push_back((frame.ready_value(), captured));
+                        pacer.record_delivered(at, now.max(at));
+                        counts.delivered.fetch_add(1, Ordering::Relaxed);
+                        (sink.frame)(frame, at);
+                    } else {
+                        counts.pool_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            if was_armed && !timer_armed {
+                timer.cancel();
+            }
+            let held = self.pending.len() + usize::from(deferred.is_some());
+            if resize.is_some() && self.pending.is_empty() {
+                // Wake even if no more frame arrives (a window minimized
+                // during resize); the outer loop can now recreate safely.
+                self.copied.signal();
+            } else if (resize.is_some() || held >= (CAPTURE_BUFFERS as usize) - 1)
+                && let Some(&(value, _)) = self.pending.front()
+                && armed != Some(value)
+            {
+                device.notify(value, &self.copied)?;
+                armed = Some(value);
             }
         }
     }
+}
+
+fn copy_lease(
+    textures: &mut TexturePool,
+    captured: &Lease,
+    size: SizeInt32,
+) -> Result<Option<Frame>> {
+    let access: IDirect3DDxgiInterfaceAccess = captured.0.Surface()?.cast()?;
+    let source: ID3D11Texture2D = unsafe { access.GetInterface() }?;
+    textures.copy(&source, size.Width as u32, size.Height as u32)
 }
 
 impl Drop for Session {

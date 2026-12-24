@@ -27,7 +27,7 @@ struct Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         // SAFETY: both threads retain the same kernel event until after join.
-        unsafe { SetEvent(HANDLE(self.stop.as_raw_handle())) }.expect("live stop event");
+        let _ = unsafe { SetEvent(HANDLE(self.stop.as_raw_handle())) };
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -84,6 +84,8 @@ struct Grab {
     key: Key,
     vk: u32,
     down: bool,
+    just_pressed: bool,
+    warned_immediate_release: bool,
 }
 
 fn run(
@@ -95,10 +97,7 @@ fn run(
 ) {
     let mut grabs = Vec::<Grab>::new();
     let mut results = Vec::with_capacity(keys.len());
-    // SAFETY: query the keyboard layout of the foreground window at registration
-    // time (thread 0 means this thread when there is no foreground window).
-    let layout =
-        unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), None)) };
+    let layout = active_layout();
     for key in keys {
         let mut result = Registration {
             binding: key.binding.clone(),
@@ -118,6 +117,8 @@ fn run(
                         key,
                         vk,
                         down: false,
+                        just_pressed: false,
+                        warned_immediate_release: false,
                     });
                 }
                 Err(e) => {
@@ -166,7 +167,15 @@ fn run(
                     MWMO_INPUTAVAILABLE,
                 )
             };
-            if wake == WAIT_OBJECT_0 || wake == WAIT_FAILED {
+            if wake == WAIT_OBJECT_0 {
+                break;
+            }
+            if wake == WAIT_FAILED {
+                let error = windows::core::Error::from_thread();
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "Windows global hotkey wait failed; unregistering hotkeys: {error}"
+                );
                 break;
             }
             let mut msg = MSG::default();
@@ -183,12 +192,26 @@ fn run(
                 }
                 send(g, Phase::Press);
                 g.down = g.key.hold;
+                g.just_pressed = g.key.hold;
                 if !g.down {
                     send(g, Phase::Release);
                 }
             }
             for g in grabs.iter_mut().filter(|g| g.down) {
+                let just_pressed = std::mem::take(&mut g.just_pressed);
                 if !held(g.vk, g.key.chord.modifiers) {
+                    // Never ignore 0 from GetAsyncKeyState: RegisterHotKey sends
+                    // no key-up, so ignoring 0 under UIPI would stick a hold
+                    // binding (such as push-to-talk) open. Release and warn once.
+                    if just_pressed && !g.warned_immediate_release {
+                        g.warned_immediate_release = true;
+                        isocast_diagnostics::diagnostic!(
+                            "warn";
+                            "Windows hold hotkey {} ({}) read as released immediately on WM_HOTKEY; an elevated foreground window (UIPI) blocks GetAsyncKeyState, or the key was tapped briefly",
+                            g.key.binding,
+                            g.key.chord.canonical()
+                        );
+                    }
                     g.down = false;
                     send(g, Phase::Release);
                 }
@@ -206,10 +229,31 @@ fn run(
     }
 }
 
+fn active_layout() -> HKL {
+    // SAFETY: query the foreground window's keyboard layout at registration
+    // time; fall back to this thread's layout when Windows returns a null or
+    // invalid HKL (for example, a console or exited foreground thread).
+    let foreground =
+        unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), None)) };
+    resolve_layout(foreground, || unsafe { GetKeyboardLayout(0) })
+}
+
+fn resolve_layout(foreground: HKL, fallback: impl FnOnce() -> HKL) -> HKL {
+    if foreground.is_invalid() {
+        fallback()
+    } else {
+        foreground
+    }
+}
+
 fn held(vk: u32, bits: u32) -> bool {
     // SAFETY: only the primary key and required modifiers of the active grab
     // are queried. The high bit is current state; the low bit isn't reliable.
-    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) < 0 };
+    held_from(vk, bits, |vk| unsafe { GetAsyncKeyState(vk) })
+}
+
+fn held_from(vk: u32, bits: u32, state: impl Fn(i32) -> i16) -> bool {
+    let down = |vk: i32| state(vk) < 0;
     down(vk as i32)
         && [(1, VK_CONTROL), (2, VK_MENU), (4, VK_SHIFT)]
             .into_iter()
@@ -376,5 +420,34 @@ mod tests {
         assert!(register(&rival, vec![key.clone()])[0].global);
         drop(rival);
         assert!(register(&native, vec![key])[0].global);
+    }
+
+    #[test]
+    fn null_layout_falls_back_and_uipi_zero_releases_hold() {
+        let fallback = unsafe { GetKeyboardLayout(0) };
+        assert_eq!(resolve_layout(HKL::default(), || fallback), fallback);
+        let valid = HKL(0x0409_0409usize as *mut _);
+        assert_eq!(
+            resolve_layout(valid, || panic!("unexpected fallback")),
+            valid
+        );
+        // Under UIPI GetAsyncKeyState returns 0; hold bindings must report
+        // released (never stick open), and the low bit alone is not held.
+        let vk = u32::from(VK_F18.0);
+        assert!(!held_from(vk, 0, |_| 0));
+        assert!(!held_from(vk, 0, |_| 1));
+        assert!(held_from(vk, 0, |_| i16::MIN));
+        assert!(!held_from(vk, 1, |k| if k == vk as i32 {
+            i16::MIN
+        } else {
+            0
+        }));
+        assert!(held_from(vk, 8, |k| {
+            if k == vk as i32 || k == i32::from(VK_RWIN.0) {
+                i16::MIN
+            } else {
+                0
+            }
+        }));
     }
 }

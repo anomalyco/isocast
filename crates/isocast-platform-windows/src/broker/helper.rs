@@ -14,8 +14,11 @@ use windows::Win32::System::Threading::WaitForMultipleObjects;
 
 use super::IsolatedCaptureStats;
 use super::wire::{self, Init, MAX_LEASES, MAX_SURFACES, Message, Picture};
+use crate::capture::WaitTimer;
 use crate::native::{Apartment, Event};
 use crate::{DisplayCapture, Frame, GraphicsDevice, capture_screen};
+
+pub(super) const HELPER_PANIC: &str = "capture helper panicked";
 
 enum Command {
     Init(Init),
@@ -29,6 +32,9 @@ enum Command {
 /// associations. Nothing may print to stdout except the framed protocol.
 pub fn capture_helper_main() -> ! {
     let mut output = std::io::stdout().lock();
+    if let Err(error) = crate::native::ensure_normal_priority() {
+        eprintln!("capture helper priority: {error:#}");
+    }
     let wake = match Event::new() {
         Ok(event) => Arc::new(event),
         Err(error) => {
@@ -43,6 +49,9 @@ pub fn capture_helper_main() -> ! {
         .spawn({
             let wake = wake.clone();
             move || {
+                if let Err(error) = crate::native::video_thread() {
+                    eprintln!("capture helper input scheduling: {error:#}");
+                }
                 let mut input = std::io::stdin().lock();
                 let mut initialized = false;
                 loop {
@@ -108,7 +117,7 @@ pub fn capture_helper_main() -> ! {
             1
         }
         Err(_) => {
-            let _ = Message::Error("capture helper panicked".into()).write(&mut output);
+            let _ = Message::Error(HELPER_PANIC.into()).write(&mut output);
             1
         }
     };
@@ -155,6 +164,9 @@ fn serve(
     commands: &mpsc::Receiver<Command>,
 ) -> Result<i32> {
     let _apartment = Apartment::new()?;
+    if let Err(error) = crate::native::video_thread() {
+        eprintln!("capture helper publisher scheduling: {error:#}");
+    }
     let device = GraphicsDevice::on_adapter(init.luid)?;
     if device.adapter_luid() != init.luid {
         bail!(
@@ -248,6 +260,9 @@ impl Publisher {
         copied: &Event,
         commands: &mpsc::Receiver<Command>,
     ) -> Result<()> {
+        const STATS_INTERVAL: Duration = Duration::from_millis(250);
+        let timer = WaitTimer::new()?;
+        let mut timer_armed = false;
         loop {
             // Control always wins over incoming pictures or GPU completion.
             while let Ok(command) = commands.try_recv() {
@@ -289,7 +304,8 @@ impl Publisher {
                 }
                 self.publish(frame, output)?;
             }
-            let mut timeout = Duration::from_millis(250).saturating_sub(self.last_stats.elapsed());
+            let mut timeout = STATS_INTERVAL.saturating_sub(self.last_stats.elapsed());
+            let mut early_deadline = None;
             if let Some(frame) = self.pending.front() {
                 let remaining = Duration::from_secs(2).saturating_sub(frame.arrived.elapsed());
                 if remaining.is_zero() {
@@ -307,29 +323,56 @@ impl Publisher {
                     // without another copy or a larger queue. Do not re-arm an
                     // already completed fence: that would spin on this event.
                     self.armed = None;
-                    timeout = timeout.min(frame.at.saturating_since(crate::now()));
+                    early_deadline = Some(frame.at);
                 } else if self.armed != Some(ready) {
                     device.notify(ready, copied)?;
                     self.armed = Some(ready);
                 }
             }
-            if timeout.is_zero() {
+            if self.last_stats.elapsed() >= STATS_INTERVAL {
                 Message::Stats(self.stats(capture)).write(output)?;
                 self.last_stats = Instant::now();
                 continue;
             }
-            // Event-driven GPU completion, never CPU pixel readback or a spin.
+            let mut use_timer = false;
+            if let Some(at) = early_deadline {
+                if timer.arm_until(at)? {
+                    use_timer = true;
+                } else {
+                    // `frame.at` crossed `now()` since the publish loop above;
+                    // loop to publish without emitting a spurious Stats frame.
+                    if timer_armed {
+                        timer.cancel();
+                        timer_armed = false;
+                    }
+                    continue;
+                }
+            } else if timer_armed {
+                timer.cancel();
+            }
+            timer_armed = use_timer;
+            if timeout.is_zero() {
+                continue;
+            }
+            let handles = [wake.handle(), copied.handle(), timer.handle()];
+            let wait_handles = if use_timer {
+                &handles[..]
+            } else {
+                &handles[..2]
+            };
+            // Event-driven GPU completion and high-res presentation wake, never
+            // CPU pixel readback or a spin.
             let event = unsafe {
-                WaitForMultipleObjects(
-                    &[wake.handle(), copied.handle()],
-                    false,
-                    timeout.as_millis().max(1) as u32,
-                )
+                WaitForMultipleObjects(wait_handles, false, timeout.as_millis().max(1) as u32)
             };
             if event == WAIT_FAILED {
                 return Err(windows::core::Error::from_thread().into());
             }
-            if event != WAIT_OBJECT_0 && event.0 != WAIT_OBJECT_0.0 + 1 && event != WAIT_TIMEOUT {
+            if event != WAIT_OBJECT_0
+                && event.0 != WAIT_OBJECT_0.0 + 1
+                && !(use_timer && event.0 == WAIT_OBJECT_0.0 + 2)
+                && event != WAIT_TIMEOUT
+            {
                 bail!("capture helper wait returned an unexpected value");
             }
         }
