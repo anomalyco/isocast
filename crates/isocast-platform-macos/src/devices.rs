@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::{Mutex, Once, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ use isocast_protocol::devices::{
     Camera, CameraKind, Devices, Display, FrameRateRange, Microphone, Permission, PermissionKind,
     Permissions, VideoFormat, Window,
 };
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::Bool;
 use objc2::{MainThreadMarker, Message};
 use objc2_app_kit::NSScreen;
@@ -69,9 +69,9 @@ unsafe extern "C" {
 /// Let iPhone and iPad screens connected over USB show up as capture
 /// devices, as QuickTime does. They are hidden from every process until it
 /// opts in.
-pub(crate) fn allow_device_screens() {
-    static ALLOW: Once = Once::new();
-    ALLOW.call_once(|| {
+fn allow_device_screens_at() -> Instant {
+    static ALLOWED_AT: OnceLock<Instant> = OnceLock::new();
+    *ALLOWED_AT.get_or_init(|| {
         let address = CmioPropertyAddress {
             selector: u32::from_be_bytes(*b"yes "), // AllowScreenCaptureDevices
             scope: u32::from_be_bytes(*b"glob"),
@@ -89,7 +89,12 @@ pub(crate) fn allow_device_screens() {
                 (&raw const allow).cast(),
             )
         };
-    });
+        Instant::now()
+    })
+}
+
+pub(crate) fn allow_device_screens() {
+    let _ = allow_device_screens_at();
 }
 
 #[link(name = "ColorSync", kind = "framework")]
@@ -101,19 +106,25 @@ unsafe extern "C" {
 
 /// The privacy permissions as they stand, without asking.
 pub(crate) fn permissions() -> Result<Permissions> {
-    Ok(Permissions {
-        screen_recording: if CGPreflightScreenCaptureAccess() {
-            Permission::Granted
-        } else {
-            Permission::NotGranted
-        },
-        camera: authorization(unsafe { AVMediaTypeVideo })?,
-        microphone: authorization(unsafe { AVMediaTypeAudio })?,
-        system_audio: crate::tap::permission(),
+    autoreleasepool(|_| {
+        Ok(Permissions {
+            screen_recording: if CGPreflightScreenCaptureAccess() {
+                Permission::Granted
+            } else {
+                Permission::NotGranted
+            },
+            camera: authorization(unsafe { AVMediaTypeVideo })?,
+            microphone: authorization(unsafe { AVMediaTypeAudio })?,
+            system_audio: crate::tap::permission(),
+        })
     })
 }
 
 pub fn devices() -> Result<Devices> {
+    autoreleasepool(|_| devices_inner())
+}
+
+fn devices_inner() -> Result<Devices> {
     let permissions = permissions()?;
     let screen_recording = permissions.screen_recording;
 
@@ -137,7 +148,10 @@ pub fn devices() -> Result<Devices> {
         })
         .collect();
     let windows = if screen_recording == Permission::Granted {
-        windows()?
+        windows().unwrap_or_else(|err| {
+            notes.push(format!("windows aren't listed: {err:#}"));
+            Vec::new()
+        })
     } else {
         Vec::new()
     };
@@ -169,6 +183,10 @@ pub fn devices() -> Result<Devices> {
 /// window enumeration and per-camera format tables (neither is included in
 /// `overview`), keeping latency well under 150 ms.
 pub fn overview_devices() -> Result<Devices> {
+    autoreleasepool(|_| overview_devices_inner())
+}
+
+fn overview_devices_inner() -> Result<Devices> {
     let permissions = permissions()?;
     let audio_outputs = crate::output::audio_outputs().unwrap_or_default();
     let audio_apps = match crate::tap::backend() {
@@ -191,6 +209,10 @@ pub fn overview_devices() -> Result<Devices> {
 /// Diagnostics inventory: never ask ScreenCaptureKit to enumerate windows,
 /// which can trigger a picker-consent prompt. Device formats need no capture.
 pub(crate) fn inventory() -> Result<Devices> {
+    autoreleasepool(|_| inventory_inner())
+}
+
+fn inventory_inner() -> Result<Devices> {
     Ok(Devices {
         displays: displays()?.into_iter().map(|(_, d)| d).collect(),
         windows: Vec::new(),
@@ -209,6 +231,13 @@ pub(crate) fn inventory() -> Result<Devices> {
 /// hasn't been decided (only `only`, if given), showing its prompts, and
 /// wait up to `timeout` for the answers. Returns the permissions afterwards.
 pub(crate) fn request_permissions(
+    timeout: Duration,
+    only: Option<PermissionKind>,
+) -> Result<Permissions> {
+    autoreleasepool(|_| request_permissions_inner(timeout, only))
+}
+
+fn request_permissions_inner(
     timeout: Duration,
     only: Option<PermissionKind>,
 ) -> Result<Permissions> {
@@ -363,8 +392,8 @@ pub(crate) fn find_display(query: &str) -> Result<(CGDirectDisplayID, Display)> 
     match pick(&displays, query) {
         Some(found) => Ok(found),
         None => {
-            if let Some(name) = asleep(query) {
-                anyhow::bail!("display {name:?} {DISPLAY_ASLEEP}");
+            if let Some((_, display)) = pick(&sleeping_displays(), query) {
+                anyhow::bail!("display {:?} {DISPLAY_ASLEEP}", display.name);
             }
             let valid: Vec<String> = displays
                 .iter()
@@ -393,25 +422,42 @@ pub(crate) fn display_uuid(id: CGDirectDisplayID) -> Option<String> {
 fn display_names() -> BTreeMap<CGDirectDisplayID, String> {
     static LAST: Mutex<BTreeMap<CGDirectDisplayID, String>> = Mutex::new(BTreeMap::new());
     let names = crate::on_main_thread(MAIN_QUEUE_TIMEOUT, main_thread_display_names);
+    let mut online_ids = [0; 32];
+    let mut online_count = 0;
+    let online_ok = unsafe {
+        CGGetOnlineDisplayList(
+            online_ids.len() as u32,
+            online_ids.as_mut_ptr(),
+            &mut online_count,
+        )
+    }
+    .0 == 0;
+    let online = if online_ok {
+        &online_ids[..(online_count as usize).min(online_ids.len())]
+    } else {
+        &[]
+    };
     let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
     last.extend(names.unwrap_or_default());
-    last.retain(|_, name| !name.trim().is_empty());
+    last.retain(|id, name| !name.trim().is_empty() && (!online_ok || online.contains(id)));
     last.clone()
 }
 
 fn main_thread_display_names() -> BTreeMap<CGDirectDisplayID, String> {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return BTreeMap::new();
-    };
-    let key = NSString::from_str("NSScreenNumber");
-    NSScreen::screens(mtm)
-        .iter()
-        .filter_map(|screen| {
-            let number = screen.deviceDescription().objectForKey(&key)?;
-            let number = number.downcast::<NSNumber>().ok()?;
-            Some((number.as_u32(), screen.localizedName().to_string()))
-        })
-        .collect()
+    autoreleasepool(|_| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return BTreeMap::new();
+        };
+        let key = NSString::from_str("NSScreenNumber");
+        NSScreen::screens(mtm)
+            .iter()
+            .filter_map(|screen| {
+                let number = screen.deviceDescription().objectForKey(&key)?;
+                let number = number.downcast::<NSNumber>().ok()?;
+                Some((number.as_u32(), screen.localizedName().to_string()))
+            })
+            .collect()
+    })
 }
 
 fn windows() -> Result<Vec<Window>> {
@@ -437,20 +483,20 @@ fn list_content(on_screen: bool) -> Result<Retained<SCShareableContent>> {
     let (tx, rx) = mpsc::channel();
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
-            let result = match unsafe { content.as_ref() } {
+            let result = autoreleasepool(|_| match unsafe { content.as_ref() } {
                 Some(content) => Ok(Content(content.retain())),
                 None => Err(unsafe { error.as_ref() }
                     .map(|e| e.localizedDescription().to_string())
                     .unwrap_or_else(|| "unknown error".into())),
-            };
+            });
             let _ = tx.send(result);
         },
     );
-    unsafe {
+    autoreleasepool(|_| unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
             on_screen, on_screen, &handler,
         )
-    };
+    });
     let content = rx
         .recv_timeout(CONTENT_TIMEOUT)
         .context("ScreenCaptureKit did not answer in time")?
@@ -523,28 +569,36 @@ pub(crate) fn is_device_screen(device: &AVCaptureDevice) -> bool {
 /// "Ryan iPhone Desk View Camera". Waits briefly for devices that appear
 /// late.
 pub(crate) fn find_camera(query: &str) -> Result<Retained<AVCaptureDevice>> {
-    let deadline = Instant::now() + DEVICE_WAIT;
+    // Only wait out the initial window after opting into USB device screens;
+    // later lookups for a missing camera fail immediately instead of stalling.
+    let deadline = allow_device_screens_at() + DEVICE_WAIT;
     loop {
-        let devices = camera_devices();
-        if let Some(device) = match_device(&devices, query) {
+        let found = autoreleasepool(|_| -> Result<Option<Retained<AVCaptureDevice>>> {
+            let devices = camera_devices();
+            if let Some(device) = match_device(&devices, query) {
+                return Ok(Some(device));
+            }
+            if Instant::now() >= deadline {
+                let names: Vec<String> = devices
+                    .iter()
+                    .map(|d| {
+                        let (id, name, ..) = identity(d);
+                        format!("{name:?} (id {id})")
+                    })
+                    .collect();
+                anyhow::bail!(
+                    "no camera matches {query:?}; cameras: {}",
+                    if names.is_empty() {
+                        "none".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                );
+            }
+            Ok(None)
+        })?;
+        if let Some(device) = found {
             return Ok(device);
-        }
-        if Instant::now() >= deadline {
-            let names: Vec<String> = devices
-                .iter()
-                .map(|d| {
-                    let (id, name, ..) = identity(d);
-                    format!("{name:?} (id {id})")
-                })
-                .collect();
-            anyhow::bail!(
-                "no camera matches {query:?}; cameras: {}",
-                if names.is_empty() {
-                    "none".to_string()
-                } else {
-                    names.join(", ")
-                }
-            );
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -595,10 +649,12 @@ fn cameras_with_formats(include_formats: bool) -> Result<Vec<Camera>> {
             let kind = unsafe {
                 if is_device_screen(device) {
                     CameraKind::DeviceScreen
+                } else if is(AVCaptureDeviceTypeDeskViewCamera) {
+                    // Check before `isContinuityCamera()`, which is also true
+                    // for an iPhone's Desk View camera.
+                    CameraKind::DeskView
                 } else if device.isContinuityCamera() || is(AVCaptureDeviceTypeContinuityCamera) {
                     CameraKind::Continuity
-                } else if is(AVCaptureDeviceTypeDeskViewCamera) {
-                    CameraKind::DeskView
                 } else if is_virtual(device) {
                     CameraKind::Virtual
                 } else if is(AVCaptureDeviceTypeBuiltInWideAngleCamera) {
@@ -697,6 +753,10 @@ fn microphone_devices() -> Vec<Retained<AVCaptureDevice>> {
 
 /// Find a microphone by "default", id, name, or part of a name.
 pub(crate) fn find_microphone(query: &str) -> Result<Retained<AVCaptureDevice>> {
+    autoreleasepool(|_| find_microphone_inner(query))
+}
+
+fn find_microphone_inner(query: &str) -> Result<Retained<AVCaptureDevice>> {
     if query == "default" {
         let audio = unsafe { AVMediaTypeAudio }.context("missing AVMediaTypeAudio")?;
         return unsafe { AVCaptureDevice::defaultDeviceWithMediaType(audio) }
@@ -781,23 +841,27 @@ fn discover(
 }
 
 pub(crate) fn camera_identities() -> Vec<isocast_engine::DeviceIdentity> {
-    camera_devices()
-        .iter()
-        .map(|d| {
-            let (id, name, model, _) = identity(d);
-            isocast_engine::DeviceIdentity { id, name, model }
-        })
-        .collect()
+    autoreleasepool(|_| {
+        camera_devices()
+            .iter()
+            .map(|d| {
+                let (id, name, model, _) = identity(d);
+                isocast_engine::DeviceIdentity { id, name, model }
+            })
+            .collect()
+    })
 }
 
 pub(crate) fn microphone_identities() -> Vec<isocast_engine::DeviceIdentity> {
-    microphone_devices()
-        .iter()
-        .map(|d| {
-            let (id, name, model, _) = identity(d);
-            isocast_engine::DeviceIdentity { id, name, model }
-        })
-        .collect()
+    autoreleasepool(|_| {
+        microphone_devices()
+            .iter()
+            .map(|d| {
+                let (id, name, model, _) = identity(d);
+                isocast_engine::DeviceIdentity { id, name, model }
+            })
+            .collect()
+    })
 }
 
 fn identity(device: &AVCaptureDevice) -> (String, String, String, String) {

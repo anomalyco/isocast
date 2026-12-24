@@ -185,7 +185,7 @@ fn inspect(
         Parameters::H264 { sets, .. } => {
             ("H.264", MFVideoFormat_H264, false, &[&sets.sps, &sets.pps])
         }
-        Parameters::Hevc { sets, depth } => (
+        Parameters::Hevc { sets, depth, .. } => (
             "HEVC",
             MFVideoFormat_HEVC,
             *depth == 10,
@@ -214,15 +214,7 @@ fn inspect(
         checks.lock().missing_decoders.push(subtype);
         return Ok(missing());
     }
-    let mut bytes = Vec::with_capacity(idr.len());
-    for nal in arrays
-        .iter()
-        .flat_map(|sets| sets.iter().map(Vec::as_slice))
-        .chain(isocast_protocol::h264::nal_units(idr))
-    {
-        bytes.extend_from_slice(&[0, 0, 0, 1]);
-        bytes.extend_from_slice(nal);
-    }
+    let bytes = annex_b_access_unit(subtype == MFVideoFormat_HEVC, arrays, idr);
     let sample = unsafe {
         let buffer = MFCreateMemoryBuffer(bytes.len().try_into()?)?;
         let mut at = std::ptr::null_mut();
@@ -252,22 +244,96 @@ fn inspect(
     try_decoders(attempts, codec, (frame.width(), frame.height()))
 }
 
+#[derive(Debug)]
+struct LumaMismatch(String);
+
+impl std::fmt::Display for LumaMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LumaMismatch {}
+
+fn is_aud(hevc: bool, nal: &[u8]) -> bool {
+    let Some(&first) = nal.first() else {
+        return false;
+    };
+    if hevc {
+        (first >> 1) & 63 == 35
+    } else {
+        first & 31 == 9
+    }
+}
+
+fn annex_b_access_unit(hevc: bool, headers: &[&[Vec<u8>]], idr: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(idr.len());
+    let mut push = |nal: &[u8]| {
+        bytes.extend_from_slice(&[0, 0, 0, 1]);
+        bytes.extend_from_slice(nal);
+    };
+    // H.264 7.4.1.2.3 / H.265 7.4.2.4.3 require an AUD, when present, to be the
+    // first NAL unit in the access unit, before VPS/SPS/PPS.
+    let mut nals = isocast_protocol::h264::nal_units(idr).peekable();
+    if let Some(aud) = nals.next_if(|nal| is_aud(hevc, nal)) {
+        push(aud);
+    }
+    for nal in headers
+        .iter()
+        .flat_map(|sets| sets.iter().map(Vec::as_slice))
+    {
+        push(nal);
+    }
+    for nal in nals.filter(|nal| !is_aud(hevc, nal)) {
+        push(nal);
+    }
+    bytes
+}
+
 fn try_decoders(
     attempts: impl Iterator<Item = Result<Decoded>>,
     codec: &str,
     (width, height): (u32, u32),
 ) -> Result<Decoded> {
     let mut failures = Vec::new();
+    let mut first_error = None;
     for attempt in attempts {
-        match attempt? {
-            Decoded::Valid => return Ok(Decoded::Valid),
-            Decoded::Unavailable(limit) => failures.push(format!("{limit:#}")),
+        match attempt {
+            Ok(Decoded::Valid) => return Ok(Decoded::Valid),
+            Ok(Decoded::Unavailable(limit)) => failures.push(format!("{limit:#}")),
+            Err(error) if error.is::<LumaMismatch>() => return Err(error),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
         }
+    }
+    // Never downgrade a negotiated decoder's runtime error to Unavailable.
+    if let Some(error) = first_error {
+        return Err(error);
     }
     Ok(Decoded::Unavailable(anyhow::anyhow!(
         "no usable {codec} decoder for {width}x{height}: {}",
         failures.join("; ")
     )))
+}
+
+fn decoder_enum_flags(subtype: GUID) -> MFT_ENUM_FLAG {
+    let base = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER | MFT_ENUM_FLAG_LOCALMFT;
+    if subtype == MFVideoFormat_HEVC {
+        base | MFT_ENUM_FLAG_UNTRUSTED_STOREMFT
+    } else {
+        base
+    }
+}
+
+fn preferred_decoder(subtype: GUID) -> Option<GUID> {
+    if subtype == MFVideoFormat_HEVC {
+        Some(CLSID_MSH265DecoderMFT)
+    } else if subtype == MFVideoFormat_H264 {
+        Some(CLSID_MSH264DecoderMFT)
+    } else {
+        None
+    }
 }
 
 fn decoders(subtype: GUID) -> Result<Vec<IMFActivate>> {
@@ -283,10 +349,7 @@ fn decoders(subtype: GUID) -> Result<Vec<IMFActivate>> {
     unsafe {
         MFTEnumEx(
             MFT_CATEGORY_VIDEO_DECODER,
-            MFT_ENUM_FLAG_SYNCMFT
-                | MFT_ENUM_FLAG_SORTANDFILTER
-                | MFT_ENUM_FLAG_LOCALMFT
-                | MFT_ENUM_FLAG_UNTRUSTED_STOREMFT,
+            decoder_enum_flags(subtype),
             Some(&input),
             None,
             &mut list,
@@ -294,11 +357,10 @@ fn decoders(subtype: GUID) -> Result<Vec<IMFActivate>> {
         )
     }?;
     let mut choices = unsafe { super::take_activations(list, count) };
-    if subtype == MFVideoFormat_HEVC {
+    if let Some(preferred) = preferred_decoder(subtype) {
         // Stable: preserve MF's relative preference for the alternatives.
         choices.sort_by_key(|a| {
-            unsafe { a.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) }.ok()
-                != Some(CLSID_MSH265DecoderMFT)
+            unsafe { a.GetGUID(&MFT_TRANSFORM_CLSID_Attribute) }.ok() != Some(preferred)
         });
     }
     Ok(choices)
@@ -502,12 +564,15 @@ fn check_row(row: &[u8], width: usize, p010: bool, input: PixelFormat) -> Result
             bars,
         )
     };
-    ensure!(
-        [limited, full]
-            .into_iter()
-            .any(|pair| measured.iter().zip(pair).all(|(a, b)| a.abs_diff(b) <= 10)),
-        "probe bar luma mismatch: measured {measured:?}, expected {limited:?} or {full:?} ±10 (8-bit Y)"
-    );
+    if ![limited, full]
+        .into_iter()
+        .any(|pair| measured.iter().zip(pair).all(|(a, b)| a.abs_diff(b) <= 10))
+    {
+        return Err(LumaMismatch(format!(
+            "probe bar luma mismatch: measured {measured:?}, expected {limited:?} or {full:?} ±10 (8-bit Y)"
+        ))
+        .into());
+    }
     Ok(())
 }
 
@@ -584,10 +649,22 @@ mod tests {
         }
         let process_input = |hr| input_accepted(Err(windows::core::Error::from_hresult(hr)));
         assert!(!process_input(MF_E_NOTACCEPTING).unwrap());
-        let attempts = [
+        // A runtime error tries remaining decoders, succeeding if one is valid,
+        // and is preserved (never downgraded to Unavailable) if none succeed.
+        let recovered = [
             Ok(Decoded::Unavailable(anyhow::anyhow!("failed activation"))),
             process_input(MF_E_INVALID_STREAM_DATA).map(|_| Decoded::Valid),
             Ok(Decoded::Valid),
+        ];
+        assert!(
+            qualification(try_decoders(recovered.into_iter(), "H.264", (320, 180)))
+                .unwrap()
+                .is_none()
+        );
+        let attempts = [
+            Ok(Decoded::Unavailable(anyhow::anyhow!("failed activation"))),
+            process_input(MF_E_INVALID_STREAM_DATA).map(|_| Decoded::Valid),
+            Ok(Decoded::Unavailable(anyhow::anyhow!("no output type"))),
         ];
         let refused =
             qualification(try_decoders(attempts.into_iter(), "H.264", (320, 180))).unwrap_err();
@@ -596,6 +673,265 @@ mod tests {
                 .to_string()
                 .contains("negotiated decoder refused the probe input sample")
         );
+        // A decoded luma mismatch rejects immediately without trying fallbacks.
+        let mut tried_after_mismatch = false;
+        let mismatch = [0, 1].into_iter().map(|i| {
+            if i == 0 {
+                check_row(&[16; 4], 4, false, PixelFormat::Bgra8).map(|()| Decoded::Valid)
+            } else {
+                tried_after_mismatch = true;
+                Ok(Decoded::Valid)
+            }
+        });
+        let err = qualification(try_decoders(mismatch, "H.264", (320, 180))).unwrap_err();
+        assert!(err.to_string().contains("probe bar luma mismatch"));
+        assert!(!tried_after_mismatch);
+    }
+
+    #[test]
+    fn annex_b_access_unit_places_aud_before_headers_and_checks_decoder_policy() {
+        let avcc = |nals: &[&[u8]]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for nal in nals {
+                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                out.extend_from_slice(nal);
+            }
+            out
+        };
+        let sps = [vec![0x67, 0x64, 0x00, 0x1f]];
+        let pps = [vec![0x68, 0xee]];
+        let h264_idr = avcc(&[&[0x09, 0x10], &[0x06, 0x05], &[0x09, 0x10], &[0x65, 0x88]]);
+        let h264 = annex_b_access_unit(false, &[&sps, &pps], &h264_idr);
+        assert_eq!(
+            crate::h264::annex_b(&h264).unwrap(),
+            [
+                &[0x09, 0x10][..],
+                &[0x67, 0x64, 0x00, 0x1f],
+                &[0x68, 0xee],
+                &[0x06, 0x05],
+                &[0x65, 0x88],
+            ]
+        );
+        let no_aud = annex_b_access_unit(false, &[&sps, &pps], &avcc(&[&[0x65, 0x88]]));
+        assert_eq!(
+            crate::h264::annex_b(&no_aud).unwrap()[0],
+            &[0x67, 0x64, 0x00, 0x1f][..]
+        );
+
+        let vps = [vec![32 << 1, 1, 0xaa]];
+        let hevc_sps = [vec![33 << 1, 1, 0xbb]];
+        let hevc_pps = [vec![34 << 1, 1, 0xcc]];
+        let hevc_idr = avcc(&[&[35 << 1, 1, 0x50], &[19 << 1, 1, 0xdd]]);
+        let hevc = annex_b_access_unit(true, &[&vps, &hevc_sps, &hevc_pps], &hevc_idr);
+        assert_eq!(
+            crate::h264::annex_b(&hevc).unwrap(),
+            [
+                &[35 << 1, 1, 0x50][..],
+                &[32 << 1, 1, 0xaa],
+                &[33 << 1, 1, 0xbb],
+                &[34 << 1, 1, 0xcc],
+                &[19 << 1, 1, 0xdd],
+            ]
+        );
+
+        assert!(!decoder_enum_flags(MFVideoFormat_H264).contains(MFT_ENUM_FLAG_UNTRUSTED_STOREMFT));
+        assert!(decoder_enum_flags(MFVideoFormat_HEVC).contains(MFT_ENUM_FLAG_UNTRUSTED_STOREMFT));
+        assert_eq!(
+            preferred_decoder(MFVideoFormat_H264),
+            Some(CLSID_MSH264DecoderMFT)
+        );
+        assert_eq!(
+            preferred_decoder(MFVideoFormat_HEVC),
+            Some(CLSID_MSH265DecoderMFT)
+        );
+    }
+
+    #[test]
+    fn mf_receive_step_and_vbr_bitrate_order() {
+        use super::super::{ReceiveState, ReceiveStep, next_receive_step, vbr_bitrate_order};
+        use std::time::Duration;
+
+        let wait = Duration::from_millis(400);
+        let base = ReceiveState {
+            asynchronous: true,
+            have_output: 0,
+            pending_empty: false,
+            finishing: false,
+            drain_complete: false,
+            stop_for_input: false,
+        };
+        // Queued async output credits drain immediately, even with zero timeout.
+        assert_eq!(
+            next_receive_step(
+                ReceiveState {
+                    have_output: 1,
+                    ..base
+                },
+                true,
+                Duration::ZERO
+            ),
+            ReceiveStep::Continue
+        );
+        // Empty pending queue never sleeps when not finishing, but waits during drain.
+        assert_eq!(
+            next_receive_step(
+                ReceiveState {
+                    pending_empty: true,
+                    ..base
+                },
+                false,
+                wait
+            ),
+            ReceiveStep::Done
+        );
+        assert_eq!(
+            next_receive_step(
+                ReceiveState {
+                    pending_empty: true,
+                    finishing: true,
+                    ..base
+                },
+                false,
+                wait,
+            ),
+            ReceiveStep::Wait(wait)
+        );
+        // encode_live stops waiting once an input credit and slot are ready.
+        assert_eq!(
+            next_receive_step(
+                ReceiveState {
+                    stop_for_input: true,
+                    ..base
+                },
+                false,
+                wait
+            ),
+            ReceiveStep::Done
+        );
+        assert_eq!(
+            next_receive_step(base, false, wait),
+            ReceiveStep::Wait(wait)
+        );
+        // Sync MFTs retry non-picture outputs and stop immediately when empty.
+        let sync = ReceiveState {
+            asynchronous: false,
+            ..base
+        };
+        assert_eq!(
+            next_receive_step(sync, true, Duration::ZERO),
+            ReceiveStep::Continue
+        );
+        assert_eq!(
+            next_receive_step(
+                ReceiveState {
+                    finishing: true,
+                    ..sync
+                },
+                false,
+                wait
+            ),
+            ReceiveStep::Done
+        );
+
+        assert_eq!(
+            vbr_bitrate_order(1_000_000, 2_000_000),
+            (
+                &CODECAPI_AVEncCommonMaxBitRate,
+                &CODECAPI_AVEncCommonMeanBitRate
+            )
+        );
+        assert_eq!(
+            vbr_bitrate_order(2_000_000, 1_000_000),
+            (
+                &CODECAPI_AVEncCommonMeanBitRate,
+                &CODECAPI_AVEncCommonMaxBitRate
+            )
+        );
+    }
+
+    #[test]
+    fn mf_worker_timeout_is_sticky_and_detaches_cleanly() {
+        use super::super as mf;
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        assert!(mf::check_detached_cap(mf::MAX_DETACHED_WORKERS - 1).is_ok());
+        assert!(mf::check_detached_cap(mf::MAX_DETACHED_WORKERS).is_err());
+
+        let before = mf::DETACHED_WORKERS.load(Ordering::Acquire);
+        let (tx, rx) = mpsc::sync_channel::<mf::Job>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let lifecycle = Arc::new(mf::WorkerLifecycle::default());
+        let exit = lifecycle.clone();
+        let worker = std::thread::spawn(move || {
+            let _exit = mf::ExitGuard(exit);
+            // Keep the job (and its reply sender) alive while blocked.
+            let _job = rx.recv();
+            let _ = release_rx.recv();
+        });
+        let encoder = mf::MfEncoder {
+            jobs: Some(tx),
+            worker: Some(worker),
+            lifecycle: lifecycle.clone(),
+            call_gate: parking_lot::Mutex::new(()),
+            timed_out: AtomicBool::new(false),
+            info: mf::MfEncoderInfo {
+                pixel_check_skipped: None,
+                name: "stuck".into(),
+                hardware: false,
+                asynchronous: false,
+                d3d11: false,
+                b_picture_control: false,
+                encoding: crate::VideoEncoding::H264,
+                requested_quality: None,
+                quality: None,
+            },
+            rejected: Vec::new(),
+            low_latency: true,
+            recording: false,
+            ready: VecDeque::new(),
+            dropped: 0,
+            native_dropped: Arc::new(AtomicU64::new(0)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            rate_uncertain: Arc::new(AtomicBool::new(false)),
+            decoder_config: Arc::new(parking_lot::Mutex::new(Some(vec![1, 2, 3].into()))),
+        };
+        // Cached decoder_config serves without hitting the worker.
+        assert_eq!(encoder.decoder_config().unwrap(), [1, 2, 3]);
+
+        let err = encoder
+            .call_timeout::<()>(Duration::from_millis(20), |_| unreachable!())
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert!(lifecycle.retired.load(Ordering::Acquire));
+
+        let started = Instant::now();
+        let err = encoder
+            .call_timeout::<()>(Duration::from_secs(5), |_| unreachable!())
+            .unwrap_err();
+        assert!(err.to_string().contains("previously timed out"));
+        encoder.retire_failed();
+        drop(encoder);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(mf::DETACHED_WORKERS.load(Ordering::Acquire), before + 1);
+
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut state = lifecycle.state.lock();
+        while !state.exited {
+            if lifecycle
+                .changed
+                .wait_until(&mut state, deadline)
+                .timed_out()
+                && !state.exited
+            {
+                panic!("detached MF test worker did not exit");
+            }
+        }
+        drop(state);
+        assert_eq!(mf::DETACHED_WORKERS.load(Ordering::Acquire), before);
     }
 
     /// Exercise the HEVC bitstream + optional pixel check even on a WARP

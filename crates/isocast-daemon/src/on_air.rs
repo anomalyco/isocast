@@ -36,12 +36,23 @@ struct OnAir {
     unsettled: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+enum Settle {
+    #[default]
+    Settled,
+    /// Scenes were put back after a crash; the settle timer waits until the
+    /// live engine actually starts running.
+    WaitingForEngine,
+    /// The live engine started running at this instant.
+    Running(Instant),
+}
+
 #[derive(Default)]
 pub(crate) struct Runtime {
     /// Where it is kept, from the start until the engine stops.
     file: Mutex<Option<PathBuf>>,
-    /// When scenes were put back after a crash.
-    resumed: Mutex<Option<Instant>>,
+    /// Whether scenes put back after a crash have settled on a running engine.
+    resumed: Mutex<Settle>,
     changed: Mutex<bool>,
     wake: Condvar,
     stopped: AtomicBool,
@@ -85,6 +96,9 @@ impl OnAir {
     /// Not flushed to the drive: it is for a crash of the engine, not of the
     /// computer.
     fn write(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let partial = path.with_added_extension("partial");
         std::fs::write(&partial, serde_json::to_vec(self)?)?;
         isocast_protocol::fs::replace(&partial, path)?;
@@ -109,13 +123,17 @@ impl OnAir {
             let Ok(canvas) = CanvasId::parse(&canvas) else {
                 continue;
             };
-            let exists = |id: &String| setup.scenes.iter().any(|s| &s.id == id);
-            let Some(scene) = view.scene.filter(exists) else {
-                continue;
-            };
             if canvas_link(state, canvas) != Some(false) {
                 continue;
             }
+            let exists = |id: &String| setup.scenes.iter().any(|s| &s.id == id);
+            let Some(scene) = view
+                .scene
+                .filter(exists)
+                .or_else(|| state.canvas_scenes.get(&canvas).cloned())
+            else {
+                continue;
+            };
             // As `CollectionView::restore`: Studio Mode stays.
             let preview = view.preview.map(|id| match exists(&id) {
                 true => id,
@@ -134,6 +152,30 @@ impl OnAir {
 impl Runtime {
     /// An event went out: it may have been about what is on air.
     pub(crate) fn on_event(&self, event: &Event) {
+        if let Event::EngineChanged { running } = event {
+            let mut resumed = self.resumed.lock();
+            let updated = match (*resumed, *running) {
+                (Settle::WaitingForEngine, true) => {
+                    *resumed = Settle::Running(Instant::now());
+                    true
+                }
+                (Settle::Running(at), false) => {
+                    *resumed = if at.elapsed() >= SETTLED {
+                        Settle::Settled
+                    } else {
+                        Settle::WaitingForEngine
+                    };
+                    true
+                }
+                _ => false,
+            };
+            drop(resumed);
+            if updated {
+                *self.changed.lock() = true;
+                self.wake.notify_one();
+            }
+            return;
+        }
         if matches!(
             event,
             Event::SceneChanged { .. }
@@ -151,15 +193,35 @@ impl Runtime {
 
     /// The engine stops as it should: the next one starts afresh.
     pub(crate) fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
+        {
+            let mut changed = self.changed.lock();
+            self.stopped.store(true, Ordering::SeqCst);
+            *changed = true;
+        }
         if let Some(path) = self.file.lock().take() {
+            let _ = std::fs::remove_file(path.with_added_extension("partial"));
             let _ = std::fs::remove_file(path);
         }
-        self.wake.notify_one();
+        self.wake.notify_all();
     }
 
-    fn unsettled(&self) -> bool {
-        self.resumed.lock().is_some_and(|at| at.elapsed() < SETTLED)
+    /// Whether the resumed scenes are still unsettled, and when they settle
+    /// if the engine is currently running.
+    fn settle_state(&self) -> (bool, Option<Instant>) {
+        let mut resumed = self.resumed.lock();
+        match *resumed {
+            Settle::Settled => (false, None),
+            Settle::WaitingForEngine => (true, None),
+            Settle::Running(at) => {
+                let due = at + SETTLED;
+                if due > Instant::now() {
+                    (true, Some(due))
+                } else {
+                    *resumed = Settle::Settled;
+                    (false, None)
+                }
+            }
+        }
     }
 
     fn keep(&self, state: &OnAir) -> Result<()> {
@@ -186,15 +248,20 @@ impl Daemon {
                 // Written first: drawing them may be what crashes it.
                 kept.unsettled = true;
                 if let Err(error) = kept.write(&path) {
-                    isocast_diagnostics::diagnostic!("warn"; "isocastd: {}: {error:#}", path.display());
-                }
-                let mut state = self.state.lock();
-                if kept.resume(&mut state) {
-                    *self.on_air.resumed.lock() = Some(Instant::now());
-                    isocast_diagnostics::diagnostic!("warn";
-                        "isocastd: the last engine didn't stop as it should; {:?} is on air again",
-                        state.scene.as_deref().unwrap_or_default()
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "isocastd: {}: {error:#}; starting afresh",
+                        path.display()
                     );
+                } else {
+                    let mut state = self.state.lock();
+                    if kept.resume(&mut state) {
+                        *self.on_air.resumed.lock() = Settle::WaitingForEngine;
+                        isocast_diagnostics::diagnostic!("warn";
+                            "isocastd: the last engine didn't stop as it should; {:?} is on air again",
+                            state.scene.as_deref().unwrap_or_default()
+                        );
+                    }
                 }
             }
             Ok(None) => {}
@@ -208,25 +275,47 @@ impl Daemon {
     /// Keep what is on air as it changes, until the engine stops.
     pub(crate) fn keep_on_air(self: &Arc<Self>) {
         let mut kept: Option<OnAir> = None;
+        let mut retry_at: Option<Instant> = None;
+        let mut backoff = Duration::from_secs(1);
         while !self.on_air.stopped.load(Ordering::SeqCst) {
             let mut now = OnAir::of(&self.state.read());
-            now.unsettled = self.on_air.unsettled();
-            let unsettled = now.unsettled;
-            if kept.as_ref() != Some(&now) {
-                if let Err(error) = self.on_air.keep(&now) {
-                    isocast_diagnostics::diagnostic!("warn"; "isocastd: {error:#}");
+            let unsettled = self.on_air.settle_state().0;
+            now.unsettled = unsettled;
+            if kept.as_ref() == Some(&now) {
+                retry_at = None;
+                backoff = Duration::from_secs(1);
+            } else if retry_at.is_none_or(|at| Instant::now() >= at) {
+                match self.on_air.keep(&now) {
+                    Ok(()) => {
+                        kept = Some(now);
+                        retry_at = None;
+                        backoff = Duration::from_secs(1);
+                    }
+                    Err(error) => {
+                        isocast_diagnostics::diagnostic!("warn"; "isocastd: {error:#}");
+                        retry_at = Some(Instant::now() + backoff);
+                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                    }
                 }
-                kept = Some(now);
             }
             let mut changed = self.on_air.changed.lock();
-            while !*changed
-                && !self.on_air.stopped.load(Ordering::SeqCst)
-                && unsettled == self.on_air.unsettled()
-            {
-                // Also now and then: `stop` can come just before the wait.
-                self.on_air
-                    .wake
-                    .wait_for(&mut changed, Duration::from_secs(1));
+            while !*changed && !self.on_air.stopped.load(Ordering::SeqCst) {
+                let (still_unsettled, settle_due) = self.on_air.settle_state();
+                if still_unsettled != unsettled {
+                    break;
+                }
+                let deadline = match (settle_due, retry_at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                match deadline {
+                    Some(at) => {
+                        if self.on_air.wake.wait_until(&mut changed, at).timed_out() {
+                            break;
+                        }
+                    }
+                    None => self.on_air.wake.wait(&mut changed),
+                }
             }
             *changed = false;
         }
@@ -331,5 +420,32 @@ mod tests {
         next.state.lock().scene = Some("two".into());
         next.resume_on_air(path);
         assert_eq!(on_air(&next).main.scene.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn deleted_extra_canvas_scene_keeps_preview_and_settle_waits_for_engine() {
+        let path = file("preview-settle");
+        std::fs::write(
+            &path,
+            r#"{"collection": null, "main": {"scene": "two", "preview": null},
+                "canvases": {"vertical": {"scene": "gone", "preview": "three"}}}"#,
+        )
+        .unwrap();
+        let next = daemon();
+        next.resume_on_air(path.clone());
+        let now = on_air(&next);
+        assert_eq!(now.canvases["vertical"].scene.as_deref(), Some("two"));
+        assert_eq!(now.canvases["vertical"].preview.as_deref(), Some("three"));
+        assert_eq!(next.on_air.settle_state(), (true, None));
+        next.on_air
+            .on_event(&Event::EngineChanged { running: true });
+        assert!(matches!(next.on_air.settle_state(), (true, Some(_))));
+        next.on_air
+            .on_event(&Event::EngineChanged { running: false });
+        assert_eq!(next.on_air.settle_state(), (true, None));
+        let partial = path.with_added_extension("partial");
+        std::fs::write(&partial, b"{}").unwrap();
+        next.on_air.stop();
+        assert!(!path.exists() && !partial.exists());
     }
 }

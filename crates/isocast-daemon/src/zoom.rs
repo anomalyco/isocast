@@ -43,7 +43,7 @@ impl Daemon {
         };
         if let Some(why) = unavailable() {
             return Err(RpcError {
-                code: RpcError::FAILED,
+                code: RpcError::UNSUPPORTED,
                 message: format!("mouse_zoom: {why}"),
             });
         }
@@ -82,13 +82,16 @@ impl Daemon {
         let shown = on_air
             .filter_map(|scene| setup.scenes.iter().find(|s| s.id == *scene))
             .any(|scene| scene.video_sources(&setup.scenes).contains(&id.as_str()));
-        let (on, changed) = self.zoom.zooms.switch(&id, now(), on);
-        if changed && let Some(control) = state.control() {
-            // A take says when it was zoomed at once, so a crash keeps it.
-            control.note_changed();
-        }
+        // Release `state` before `switch`, which queries WindowServer for
+        // display bounds and the current pointer location.
         drop(state);
+        let (on, changed) = self.zoom.zooms.switch(&id, now(), on);
         if changed {
+            let control = self.state.read().control();
+            if let Some(control) = control {
+                // A take says when it was zoomed at once, so a crash keeps it.
+                control.note_changed();
+            }
             self.publish(Event::MouseZoomChanged {
                 source: id.clone(),
                 on,

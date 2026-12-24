@@ -43,8 +43,19 @@ pub struct AudioConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
     pub interval: Duration,
-    /// Optional drive flush cadence, checked when a fragment is written.
-    /// Explicit commit and finish always flush, irrespective of this setting.
+    /// Optional sync cadence, checked when a fragment is written. When due (and
+    /// on `commit`, plus `finish` when `Some`), `mp4` issues a write barrier
+    /// after `mdat` (before `icmt`) and after `icmt` (before flipping `free` to
+    /// `moof`). Apple platforms use `F_BARRIERFSYNC` (with `sync_data` fallback
+    /// on unsupported filesystems); Linux and Windows call `sync_data`
+    /// (`fdatasync` / `FlushFileBuffers`) synchronously on the caller's thread.
+    ///
+    /// Defaults to `None` so Windows callers do not stall the encode thread on
+    /// slow disks; Linux sets `Some(1s)` over 500 ms fragments. Fragments
+    /// written without a sync (including between `sync_every` ticks, or all
+    /// non-`commit` fragments when `None`) carry no power-loss ordering barrier
+    /// between `mdat` and `icmt`/`moof`. Explicit `commit` and `finish` always
+    /// call `sync_data`, irrespective of this setting.
     pub sync_every: Option<Duration>,
 }
 
@@ -394,7 +405,7 @@ impl Writer {
     pub fn commit(&mut self) -> Result<Progress> {
         self.healthy()?;
         self.release_held();
-        self.flush()?;
+        self.flush_with(true)?;
         let synced = self.mux.as_ref().context("movie is finished")?.sync();
         self.keep_error(synced)?;
         self.last_sync = Instant::now();
@@ -407,7 +418,7 @@ impl Writer {
     pub fn finish(mut self) -> Result<Progress> {
         self.healthy()?;
         self.release_held();
-        self.flush()?;
+        self.flush_with(self.config.sync_every.is_some())?;
         let mux = self.mux.take().context("movie is finished")?;
         mux.finish()?;
         Ok(self.progress())
@@ -455,12 +466,21 @@ impl Writer {
     }
 
     fn remaining_samples(&self) -> usize {
-        mp4::MAX_SAMPLES
-            - self
-                .pending
-                .iter()
-                .map(|p| p.accepted as usize)
-                .sum::<usize>()
+        let accepted: usize = self.pending.iter().map(|p| p.accepted as usize).sum();
+        let by_count = mp4::MAX_SAMPLES.saturating_sub(accepted);
+        if by_count == 0 {
+            return 0;
+        }
+        let committed: usize = self.pending.iter().map(|p| p.count as usize).sum();
+        let unflushed = accepted.saturating_sub(committed);
+        if self
+            .mux
+            .as_ref()
+            .is_some_and(|mux| !mux.has_index_room(unflushed + 1))
+        {
+            return 0;
+        }
+        by_count
     }
 
     fn room_for_sample(&self) -> Result<()> {
@@ -543,6 +563,10 @@ impl Writer {
     }
 
     fn flush(&mut self) -> Result<()> {
+        self.flush_with(false)
+    }
+
+    fn flush_with(&mut self, force_sync: bool) -> Result<()> {
         self.healthy()?;
         if self.pending.iter().all(|p| p.samples.is_empty()) {
             return Ok(());
@@ -569,11 +593,16 @@ impl Writer {
                 data: &p.data,
             })
             .collect();
+        let sync = force_sync
+            || self
+                .config
+                .sync_every
+                .is_some_and(|every| self.last_sync.elapsed() >= every);
         let written = self
             .mux
             .as_mut()
             .context("movie is finished")?
-            .write_fragment(&parts);
+            .write_fragment_ordered(&parts, sync);
         self.keep_error(written)?;
         for part in &mut self.pending {
             if let Some(last) = part.samples.last() {
@@ -585,13 +614,7 @@ impl Writer {
         }
         self.bytes = 0;
         self.fragments = next;
-        if self
-            .config
-            .sync_every
-            .is_some_and(|every| self.last_sync.elapsed() >= every)
-        {
-            let synced = self.mux.as_ref().context("movie is finished")?.sync();
-            self.keep_error(synced)?;
+        if sync {
             self.last_sync = Instant::now();
         }
         Ok(())

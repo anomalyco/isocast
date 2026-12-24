@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{ManuallyDrop, size_of};
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::{Mutex, Once};
@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use isocast_engine::{MediaInfo, MediaPart, SAMPLE_RATE};
+use objc2::rc::autoreleasepool;
 use objc2_audio_toolbox::{
     AudioConverterDispose, AudioConverterFillComplexBuffer, AudioConverterNew, AudioConverterRef,
     AudioConverterSetProperty, kAudioConverterDecompressionMagicCookie,
@@ -41,9 +42,10 @@ use objc2_core_video::{
     CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
     CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
     kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimaries_ITU_R_2020,
-    kCVImageBufferColorPrimaries_SMPTE_C, kCVImageBufferColorPrimariesKey,
-    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferTransferFunction_ITU_R_2100_HLG,
-    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunctionKey,
+    kCVImageBufferColorPrimaries_P3_D65, kCVImageBufferColorPrimaries_SMPTE_C,
+    kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferTransferFunction_ITU_R_2100_HLG, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+    kCVImageBufferTransferFunction_sRGB, kCVImageBufferTransferFunctionKey,
     kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
     kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVImageBufferYCbCrMatrix_SMPTE_240M_1995,
     kCVImageBufferYCbCrMatrixKey, kCVPixelBufferIOSurfacePropertiesKey,
@@ -60,7 +62,7 @@ use objc2_video_toolbox::{
 };
 
 use crate::frames::{FramePool, PixelBuffer};
-use crate::matroska::{Colour, Demuxer, MAX_DURATION_NS, Packet, Track, TrackKind};
+use crate::matroska::{Colour, Demuxer, FileKey, MAX_DURATION_NS, Packet, Track, TrackKind};
 use crate::vp8::{Vp8Video, take_waiting};
 
 /// Decoded frames held back to put H.264 and HEVC (whose frames are
@@ -71,6 +73,29 @@ const REORDER_DEPTH: usize = 4;
 const AUDIO_CHUNK: u32 = 1024;
 /// The input callback's status when the file can't be read.
 const READ_FAILED: i32 = 0x72656164; // 'read'
+/// `kVTParameterErr`.
+const VT_PARAMETER_ERR: i32 = -12902;
+/// Longest `CodecDelay` honoured (10 seconds, in nanoseconds).
+const MAX_CODEC_DELAY_NS: u64 = 10_000_000_000;
+/// Accepted HE-AAC SBR output rates (Hz).
+pub(crate) const AAC_SBR_RATES: std::ops::RangeInclusive<u32> = 7_350..=192_000;
+/// Accepted input audio sample rates (Hz).
+const SAMPLE_RATES: std::ops::RangeInclusive<u32> = 1_000..=384_000;
+/// Largest AAC `AudioSpecificConfig` wrapped in an `esds` cookie.
+const MAX_AAC_CONFIG: usize = 64 * 1024;
+/// Maximum cached file durations.
+const DURATION_CACHE_LIMIT: usize = 64;
+
+static DURATIONS: Mutex<Vec<(FileKey, u64)>> = Mutex::new(Vec::new());
+
+fn clamp_step(ns: u64) -> i64 {
+    i64::try_from(ns).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn delay_frames(delay_ns: u64, rate: u32) -> u64 {
+    let capped = delay_ns.min(MAX_CODEC_DELAY_NS);
+    (u128::from(capped) * u128::from(rate) / 1_000_000_000) as u64
+}
 
 /// Information about a Matroska/WebM file, checking that macOS can decode
 /// its video (an error naming the codec if not). Audio macOS can't decode
@@ -89,11 +114,12 @@ pub fn media_info(path: &Path) -> Result<MediaInfo> {
     };
     let audio = match demuxer.track(TrackKind::Audio).cloned() {
         Some(track) => {
-            let mut demuxer = Demuxer::open(path)?;
+            demuxer.rewind()?;
             match AudioReader::new(&mut demuxer, &track, &shown, container) {
                 Ok(_) => true,
                 Err(err) if video.is_some() => {
                     eprintln!("isocastd media: {err:#}; the video plays without sound");
+                    demuxer.rewind()?;
                     false
                 }
                 Err(err) => return Err(err),
@@ -104,10 +130,14 @@ pub fn media_info(path: &Path) -> Result<MediaInfo> {
     if video.is_none() && !audio {
         bail!("{shown} has no video or audio track");
     }
+    let duration = media_duration(&mut demuxer)?;
+    if duration == 0 {
+        bail!("{shown}: duration unknown or zero");
+    }
     Ok(MediaInfo {
         video,
         audio,
-        duration: Duration::from_nanos(media_duration(path, &demuxer)?),
+        duration: Duration::from_nanos(duration),
     })
 }
 
@@ -115,24 +145,53 @@ pub fn media_info(path: &Path) -> Result<MediaInfo> {
 /// frame, unless the file says it lasts noticeably longer (sound going on
 /// after the picture). Matroska's stated duration includes an audio
 /// encoder's padding, which would hold the last frame and leave a gap
-/// each time a looping file starts over.
-fn media_duration(path: &Path, demuxer: &Demuxer) -> Result<u64> {
+/// each time a looping file starts over. Rewinds `demuxer` on a cache miss.
+fn media_duration(demuxer: &mut Demuxer) -> Result<u64> {
+    let key = demuxer.file_key();
+    if let Some(&(_, cached)) = DURATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == key)
+    {
+        return Ok(cached);
+    }
+    let duration = compute_duration(demuxer)?;
+    demuxer.rewind()?;
+    let mut cache = DURATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.iter().any(|(k, _)| *k == key) {
+        if cache.len() >= DURATION_CACHE_LIMIT {
+            cache.remove(0);
+        }
+        cache.push((key, duration));
+    }
+    Ok(duration)
+}
+
+pub(crate) fn choose_duration(stated: Option<u64>, video: u64) -> u64 {
+    match stated {
+        Some(stated) if video == 0 || stated > video.saturating_add(100_000_000) => stated,
+        _ => video,
+    }
+}
+
+fn compute_duration(demuxer: &mut Demuxer) -> Result<u64> {
     let stated = demuxer.duration;
-    if let Some(track) = demuxer.track(TrackKind::Video) {
-        let mut scan = Demuxer::open(path)?;
-        // Damaged Cues aren't worth refusing a file whose frames read.
-        if let Some((last, gap)) = scan.last_frame(track.number).ok().flatten() {
-            let step = track.default_duration.map_or(gap, |ns| ns as i64);
-            let video = whole_ticks(last.saturating_add(step), demuxer.tick());
-            return Ok(match stated {
-                Some(stated) if stated > video + 100_000_000 => stated,
-                _ => video,
-            });
+    let tick = demuxer.tick();
+    // Damaged Cues aren't worth refusing a file whose frames read.
+    if let Some(track) = demuxer.track(TrackKind::Video).cloned()
+        && let Some((last, gap)) = demuxer.last_frame(track.number).ok().flatten()
+    {
+        let step = track.default_duration.map_or(gap, clamp_step);
+        let video = whole_ticks(last.saturating_add(step), tick);
+        let chosen = choose_duration(stated, video);
+        if chosen > 0 || stated.is_some() {
+            return Ok(chosen);
         }
     }
     match stated {
         Some(ns) => Ok(ns),
-        None => scan_duration(path),
+        None => scan_duration(demuxer),
     }
 }
 
@@ -142,20 +201,12 @@ fn media_duration(path: &Path, demuxer: &Demuxer) -> Result<u64> {
 fn whole_ticks(ns: i64, tick: u64) -> u64 {
     // At most the longest duration believed, so a damaged file's absurd
     // times can't make a loop wait for years.
-    ((ns.max(0) as u64 + tick / 2) / tick * tick).min(MAX_DURATION_NS)
+    let clamped = (ns.max(0) as u64).min(MAX_DURATION_NS);
+    ((clamped + tick / 2) / tick * tick).min(MAX_DURATION_NS)
 }
 
-/// How long a file without a stated duration (a live recording) lasts:
-/// its last frame's time plus one frame.
-fn scan_duration(path: &Path) -> Result<u64> {
-    let mut demuxer = Demuxer::open(path)?;
-    let Some(track) = demuxer
-        .track(TrackKind::Video)
-        .or_else(|| demuxer.track(TrackKind::Audio))
-        .cloned()
-    else {
-        return Ok(0);
-    };
+fn scan_track_duration(demuxer: &mut Demuxer, track: &Track) -> Result<u64> {
+    demuxer.rewind()?;
     demuxer.times_only = true;
     // The two latest frame times (frames may be stored out of order).
     let (mut last, mut before) = (None::<i64>, None::<i64>);
@@ -172,8 +223,26 @@ fn scan_duration(path: &Path) -> Result<u64> {
     };
     let step = track
         .default_duration
-        .map_or(last.saturating_sub(before.unwrap_or(last)), |ns| ns as i64);
+        .map_or(last.saturating_sub(before.unwrap_or(last)), clamp_step);
     Ok(whole_ticks(last.saturating_add(step), demuxer.tick()))
+}
+
+/// How long a file without a stated duration (a live recording) lasts:
+/// its last frame's time plus one frame (checking audio too if video is
+/// absent or a single frame at t=0 without a default duration).
+fn scan_duration(demuxer: &mut Demuxer) -> Result<u64> {
+    let video = demuxer.track(TrackKind::Video).cloned();
+    let audio = demuxer.track(TrackKind::Audio).cloned();
+    if let Some(track) = &video {
+        let duration = scan_track_duration(demuxer, track)?;
+        if duration > 0 {
+            return Ok(duration);
+        }
+    }
+    if let Some(track) = &audio {
+        return scan_track_duration(demuxer, track);
+    }
+    Ok(0)
 }
 
 fn container(demuxer: &Demuxer) -> &'static str {
@@ -215,8 +284,17 @@ pub fn open(path: &Path, part: MediaPart) -> Result<Reader> {
             Reader::Video(Box::new(reader))
         }
         MediaPart::Audio => {
+            // Only trim trailing encoder padding when the file states a
+            // duration; otherwise a cue-less file would be rescanned on every
+            // loop, and a 1-frame video at t=0 must not clip all audio.
+            let end = if demuxer.duration.is_some() {
+                let ns = media_duration(&mut demuxer)?;
+                (ns > 0).then_some(ns.min(i64::MAX as u64) as i64)
+            } else {
+                None
+            };
             let mut reader = AudioReader::new(&mut demuxer, &track, &shown, container)?;
-            reader.end = Some(media_duration(path, &demuxer)?.min(i64::MAX as u64) as i64);
+            reader.end = end;
             reader.demuxer = Some(demuxer);
             Reader::Audio(Box::new(reader))
         }
@@ -318,7 +396,7 @@ struct Bits<'a> {
 
 impl Bits<'_> {
     fn left(&self) -> usize {
-        (self.data.len() * 8).saturating_sub(self.at)
+        self.data.len().saturating_mul(8).saturating_sub(self.at)
     }
 
     fn read(&mut self, count: u32) -> Option<u32> {
@@ -390,13 +468,15 @@ fn vp9_header(data: &[u8]) -> Option<Vp9Header> {
 
 /// A VP9 stream's `vpcC` box contents (version 1), from its keyframe
 /// header and the track's colour description.
-fn vpcc(header: &Vp9Header, colour: &Colour) -> Vec<u8> {
+fn vpcc(header: &Vp9Header, colour: &Colour, full_range: bool) -> Vec<u8> {
     let chroma = match (header.subsampling_x, header.subsampling_y) {
         (true, true) => 1, // 4:2:0, colocated with luma (libvpx's)
         (true, false) => 2,
         _ => 3,
     };
     let (primaries, transfer, matrix) = vp9_colour_codes(header);
+    let code =
+        |given: Option<u64>, fallback: u64| u8::try_from(given.unwrap_or(fallback)).unwrap_or(2);
     vec![
         1,
         0,
@@ -405,10 +485,10 @@ fn vpcc(header: &Vp9Header, colour: &Colour) -> Vec<u8> {
         header.profile,
         // Level: unknown, which VideoToolbox accepts.
         0,
-        (header.bit_depth << 4) | (chroma << 1) | u8::from(header.full_range),
-        colour.primaries.unwrap_or(primaries) as u8,
-        colour.transfer.unwrap_or(transfer) as u8,
-        colour.matrix.unwrap_or(matrix) as u8,
+        (header.bit_depth << 4) | (chroma << 1) | u8::from(full_range),
+        code(colour.primaries, primaries),
+        code(colour.transfer, transfer),
+        code(colour.matrix, matrix),
         0,
         0,
     ]
@@ -431,29 +511,45 @@ fn vp9_colour_codes(header: &Vp9Header) -> (u64, u64, u64) {
 /// else what the codec said, else Rec. 709 (the engine's assumption for
 /// untagged video).
 struct Tags {
-    matrix: &'static CFString,
-    primaries: &'static CFString,
-    transfer: &'static CFString,
+    matrix: Option<&'static CFString>,
+    primaries: Option<&'static CFString>,
+    transfer: Option<&'static CFString>,
 }
 
-fn tags(matrix: Option<u64>, primaries: Option<u64>, transfer: Option<u64>) -> Tags {
+impl Tags {
+    fn is_empty(&self) -> bool {
+        self.matrix.is_none() && self.primaries.is_none() && self.transfer.is_none()
+    }
+}
+
+fn tags(
+    matrix: Option<u64>,
+    primaries: Option<u64>,
+    transfer: Option<u64>,
+    default_709: bool,
+) -> Tags {
     unsafe {
         Tags {
             matrix: match matrix {
-                Some(5 | 6) => kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-                Some(7) => kCVImageBufferYCbCrMatrix_SMPTE_240M_1995,
-                Some(9 | 10) => kCVImageBufferYCbCrMatrix_ITU_R_2020,
-                _ => kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                Some(1) => Some(kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+                Some(5 | 6) => Some(kCVImageBufferYCbCrMatrix_ITU_R_601_4),
+                Some(7) => Some(kCVImageBufferYCbCrMatrix_SMPTE_240M_1995),
+                Some(9 | 10) => Some(kCVImageBufferYCbCrMatrix_ITU_R_2020),
+                _ => default_709.then_some(kCVImageBufferYCbCrMatrix_ITU_R_709_2),
             },
             primaries: match primaries {
-                Some(5 | 6) => kCVImageBufferColorPrimaries_SMPTE_C,
-                Some(9) => kCVImageBufferColorPrimaries_ITU_R_2020,
-                _ => kCVImageBufferColorPrimaries_ITU_R_709_2,
+                Some(1) => Some(kCVImageBufferColorPrimaries_ITU_R_709_2),
+                Some(5 | 6) => Some(kCVImageBufferColorPrimaries_SMPTE_C),
+                Some(9) => Some(kCVImageBufferColorPrimaries_ITU_R_2020),
+                Some(12) => Some(kCVImageBufferColorPrimaries_P3_D65),
+                _ => default_709.then_some(kCVImageBufferColorPrimaries_ITU_R_709_2),
             },
             transfer: match transfer {
-                Some(16) => kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
-                Some(18) => kCVImageBufferTransferFunction_ITU_R_2100_HLG,
-                _ => kCVImageBufferTransferFunction_ITU_R_709_2,
+                Some(1 | 6 | 14 | 15) => Some(kCVImageBufferTransferFunction_ITU_R_709_2),
+                Some(13) => Some(kCVImageBufferTransferFunction_sRGB),
+                Some(16) => Some(kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ),
+                Some(18) => Some(kCVImageBufferTransferFunction_ITU_R_2100_HLG),
+                _ => default_709.then_some(kCVImageBufferTransferFunction_ITU_R_709_2),
             },
         }
     }
@@ -474,8 +570,9 @@ struct Decoded {
 
 /// One VTDecompressionSession and the format of what it decodes.
 struct Decoder {
-    session: CFRetained<VTDecompressionSession>,
-    format: CFRetained<CMFormatDescription>,
+    // Released inside an autorelease pool in `Drop`.
+    session: ManuallyDrop<CFRetained<VTDecompressionSession>>,
+    format: ManuallyDrop<CFRetained<CMFormatDescription>>,
     // Boxed so the callback's pointer to it stays put.
     decoded: Box<Mutex<Decoded>>,
 }
@@ -493,19 +590,29 @@ unsafe extern "C-unwind" fn on_decoded(
     _pts: CMTime,
     _duration: CMTime,
 ) {
-    // SAFETY: the refcon is the decoder's boxed `Decoded`, which outlives
-    // its session.
-    let decoded = unsafe { &*(refcon as *const Mutex<Decoded>) };
-    let mut decoded = decoded.lock().unwrap();
-    if status != 0 {
-        decoded.error = Some(status);
+    if refcon.is_null() {
         return;
     }
-    if let Some(image) = NonNull::new(image) {
-        let modifiable = flags.contains(VTDecodeInfoFlags::ImageBufferModifiable);
-        decoded
-            .frames
-            .push_back((unsafe { CFRetained::retain(image) }, modifiable));
+    // Never unwind across VideoToolbox's C callback frame.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: the refcon is the decoder's boxed `Decoded`, which outlives
+        // its session.
+        let decoded = unsafe { &*(refcon as *const Mutex<Decoded>) };
+        let mut decoded = decoded.lock().unwrap_or_else(|e| e.into_inner());
+        if status != 0 {
+            decoded.error = Some(status);
+            return;
+        }
+        if let Some(image) = NonNull::new(image) {
+            let modifiable = flags.contains(VTDecodeInfoFlags::ImageBufferModifiable);
+            decoded
+                .frames
+                .push_back((unsafe { CFRetained::retain(image) }, modifiable));
+        }
+    }));
+    if outcome.is_err() {
+        let decoded = unsafe { &*(refcon as *const Mutex<Decoded>) };
+        decoded.lock().unwrap_or_else(|e| e.into_inner()).error = Some(VT_PARAMETER_ERR);
     }
 }
 
@@ -528,19 +635,25 @@ impl Decoder {
         let mut keys: Vec<&CFString> =
             vec![unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms }];
         let mut values: Vec<&CFType> = vec![&atoms];
+        let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+            return Err(VT_PARAMETER_ERR);
+        };
+        if w <= 0 || h <= 0 {
+            return Err(VT_PARAMETER_ERR);
+        }
         if let Some(tags) = tags {
-            unsafe {
-                keys.extend([
-                    kCVImageBufferYCbCrMatrixKey,
-                    kCVImageBufferColorPrimariesKey,
-                    kCVImageBufferTransferFunctionKey,
-                ]);
+            if let Some(matrix) = tags.matrix {
+                keys.push(unsafe { kCVImageBufferYCbCrMatrixKey });
+                values.push(matrix);
             }
-            values.extend([
-                tags.matrix as &CFType,
-                tags.primaries as &CFType,
-                tags.transfer as &CFType,
-            ]);
+            if let Some(primaries) = tags.primaries {
+                keys.push(unsafe { kCVImageBufferColorPrimariesKey });
+                values.push(primaries);
+            }
+            if let Some(transfer) = tags.transfer {
+                keys.push(unsafe { kCVImageBufferTransferFunctionKey });
+                values.push(transfer);
+            }
         }
         if let Some(full) = full_range {
             keys.push(unsafe { kCMFormatDescriptionExtension_FullRangeVideo });
@@ -552,8 +665,8 @@ impl Decoder {
             CMVideoFormatDescriptionCreate(
                 None,
                 codec,
-                width as i32,
-                height as i32,
+                w,
+                h,
                 Some(extensions.as_opaque()),
                 NonNull::from(&mut format),
             )
@@ -595,8 +708,8 @@ impl Decoder {
             .filter(|_| status == 0)
             .ok_or(status)?;
         Ok(Self {
-            session: unsafe { CFRetained::from_raw(session) },
-            format,
+            session: ManuallyDrop::new(unsafe { CFRetained::from_raw(session) }),
+            format: ManuallyDrop::new(format),
             decoded,
         })
     }
@@ -608,6 +721,9 @@ impl Decoder {
         data: &[u8],
         time: i64,
     ) -> std::result::Result<Vec<(CFRetained<CVImageBuffer>, bool)>, i32> {
+        if data.is_empty() {
+            return Err(VT_PARAMETER_ERR);
+        }
         let mut block = ptr::null_mut();
         // The block points at `data`, which outlives this synchronous
         // decode; kCFAllocatorNull means CoreMedia never frees it.
@@ -654,7 +770,7 @@ impl Decoder {
                 .decode_frame(&sample, VTDecodeFrameFlags(0), ptr::null_mut(), &mut info)
         };
         unsafe { self.session.wait_for_asynchronous_frames() };
-        let mut decoded = self.decoded.lock().unwrap();
+        let mut decoded = self.decoded.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(error) = decoded.error.take() {
             decoded.frames.clear();
             return Err(error);
@@ -669,7 +785,13 @@ impl Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        unsafe { self.session.invalidate() };
+        // SAFETY: `session` and `format` are not accessed after drop; drain
+        // any objects VideoToolbox autoreleases on this long-lived thread.
+        autoreleasepool(|_| unsafe {
+            self.session.invalidate();
+            ManuallyDrop::drop(&mut self.session);
+            ManuallyDrop::drop(&mut self.format);
+        });
     }
 }
 
@@ -695,7 +817,7 @@ pub struct VideoReader {
     tags: Option<Tags>,
     /// BGRA frames for combining colour and alpha into when VideoToolbox's
     /// own buffers can't be written.
-    pool: Option<FramePool>,
+    pool: Option<(FramePool, (u32, u32))>,
     /// Decoded frames waiting to be put in presentation order.
     pending: Vec<(i64, PixelBuffer)>,
     frames: std::sync::Arc<crate::frames::Budget>,
@@ -722,14 +844,24 @@ impl VideoReader {
         if track.encoded {
             return Err(unsupported(" (its frames use Matroska compression)"));
         }
+        let max = isocast_protocol::MAX_PICTURE_DIMENSION;
+        if !(1..=max).contains(&track.width) || !(1..=max).contains(&track.height) {
+            bail!(
+                "{shown}: video size {}×{} is outside the 1..={max} px limit",
+                track.width,
+                track.height
+            );
+        }
         let first = demuxer
             .next_packet(track.number)?
             .with_context(|| format!("{shown} has a video track with no frames"))?;
         let size = (track.width, track.height);
         let colour = track.colour;
+        // Only attach Colour fields the container explicitly specified, so
+        // unset fields don't overwrite the bitstream's own SPS/sequence tags.
         let tags_of = |matrix, primaries, transfer| {
-            (colour.matrix.is_some() || colour.primaries.is_some() || colour.transfer.is_some())
-                .then(|| tags(matrix, primaries, transfer))
+            let built = tags(matrix, primaries, transfer, false);
+            (!built.is_empty()).then_some(built)
         };
         // 8-bit 4:2:0 in video range, like the AVFoundation path asks for;
         // BGRA when alpha is combined in.
@@ -742,7 +874,7 @@ impl VideoReader {
         let (color, tags, reorder) = match track.codec.as_str() {
             "V_VP8" => {
                 // Untagged VP8 is Rec. 709, like untagged video everywhere.
-                let tags = tags(colour.matrix, colour.primaries, colour.transfer);
+                let tags = tags(colour.matrix, colour.primaries, colour.transfer, true);
                 let vp8 = Vp8Video::new(track.alpha, colour, shown)?;
                 (Codec::Vp8(Box::new(vp8)), Some(tags), 0)
             }
@@ -759,12 +891,13 @@ impl VideoReader {
                     pick(colour.matrix, matrix),
                     pick(colour.primaries, primaries),
                     pick(colour.transfer, transfer),
+                    true,
                 );
                 let full = colour.range.map_or(header.full_range, |range| range == 2);
                 let decoder = Decoder::new(
                     kCMVideoCodecType_VP9,
                     size,
-                    ("vpcC", &vpcc(&header, &colour)),
+                    ("vpcC", &vpcc(&header, &colour, full)),
                     Some(&tags),
                     Some(full),
                     output,
@@ -783,6 +916,9 @@ impl VideoReader {
                 (Codec::Toolbox(decoder), Some(tags), 0)
             }
             "V_AV1" => {
+                if track.alpha {
+                    return Err(unsupported(" with an alpha channel"));
+                }
                 if !unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) } {
                     return Err(unsupported(
                         " on this Mac (AV1 needs an M3 or later, whose media engine decodes it)",
@@ -845,7 +981,7 @@ impl VideoReader {
             frames: crate::frames::Budget::with_decoder_reorder(
                 "matroska decoder",
                 size,
-                0,
+                output,
                 reorder,
             ),
             reorder,
@@ -881,6 +1017,9 @@ impl VideoReader {
 
     /// Decode `packet` (and its alpha) into `pending`.
     fn decode(&mut self, packet: Packet) -> Result<()> {
+        if packet.data.is_empty() {
+            bail!("{} has an empty video frame", self.shown);
+        }
         if let Some(vp8) = self.vp8.as_mut() {
             if let Some(frame) = vp8.decode(&packet.data, packet.alpha.as_deref())? {
                 self.push(packet.time, frame);
@@ -919,15 +1058,21 @@ impl VideoReader {
         if let Some(tags) = &self.tags {
             let mode = CVAttachmentMode::ShouldPropagate;
             unsafe {
-                frame
-                    .0
-                    .set_attachment(kCVImageBufferYCbCrMatrixKey, tags.matrix, mode);
-                frame
-                    .0
-                    .set_attachment(kCVImageBufferColorPrimariesKey, tags.primaries, mode);
-                frame
-                    .0
-                    .set_attachment(kCVImageBufferTransferFunctionKey, tags.transfer, mode);
+                if let Some(matrix) = tags.matrix {
+                    frame
+                        .0
+                        .set_attachment(kCVImageBufferYCbCrMatrixKey, matrix, mode);
+                }
+                if let Some(primaries) = tags.primaries {
+                    frame
+                        .0
+                        .set_attachment(kCVImageBufferColorPrimariesKey, primaries, mode);
+                }
+                if let Some(transfer) = tags.transfer {
+                    frame
+                        .0
+                        .set_attachment(kCVImageBufferTransferFunctionKey, transfer, mode);
+                }
             }
         }
         self.pending.push((time, frame));
@@ -939,6 +1084,9 @@ impl VideoReader {
         data: &[u8],
         time: i64,
     ) -> Result<Option<CFRetained<CVImageBuffer>>> {
+        if data.is_empty() {
+            return Ok(None);
+        }
         if self.alpha.is_none() {
             // The alpha stream starts at a keyframe of its own, whose
             // header gives its format.
@@ -956,7 +1104,10 @@ impl VideoReader {
             let decoder = Decoder::new(
                 kCMVideoCodecType_VP9,
                 self.size(),
-                ("vpcC", &vpcc(&header, &Colour::default())),
+                (
+                    "vpcC",
+                    &vpcc(&header, &Colour::default(), header.full_range),
+                ),
                 None,
                 Some(header.full_range),
                 format,
@@ -1005,10 +1156,14 @@ impl VideoReader {
                 CVPixelBufferGetWidth(&color) as u32,
                 CVPixelBufferGetHeight(&color) as u32,
             );
-            if self.pool.is_none() {
-                self.pool = Some(FramePool::new(width, height)?);
+            if self
+                .pool
+                .as_ref()
+                .is_none_or(|(_, size)| *size != (width, height))
+            {
+                self.pool = Some((FramePool::new(width, height)?, (width, height)));
             }
-            let pool = self.pool.as_mut().expect("set above");
+            let pool = &mut self.pool.as_mut().expect("set above").0;
             // The pool caps frames in flight; wait briefly for one back.
             let target = take_waiting(pool).context("no free frame to combine alpha into")?;
             copy_bgra(&color, &target.0)?;
@@ -1048,19 +1203,33 @@ impl VideoReader {
                     // SAFETY: both buffers are locked, and their rows were
                     // checked to hold this many bytes.
                     let row =
-                        unsafe { std::slice::from_raw_parts_mut(base.add(y * stride), w * 4) };
+                        unsafe { std::slice::from_raw_parts_mut(base.add(y * stride), width * 4) };
+                    let (covered, right) = row.split_at_mut(w * 4);
                     let source = unsafe {
                         std::slice::from_raw_parts(plane.add(y * plane_stride), row_bytes)
                     };
                     if deep {
                         let samples = source.as_chunks::<2>().0;
-                        for (pixel, sample) in row.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+                        for (pixel, sample) in
+                            covered.as_chunks_mut::<4>().0.iter_mut().zip(samples)
+                        {
                             pixel[3] = sample[1];
                         }
                     } else {
-                        for (pixel, &a) in row.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+                        for (pixel, &a) in covered.as_chunks_mut::<4>().0.iter_mut().zip(source) {
                             pixel[3] = a;
                         }
+                    }
+                    for pixel in right.as_chunks_mut::<4>().0 {
+                        pixel[3] = 255;
+                    }
+                }
+                for y in h..height {
+                    // SAFETY: locked, and each row checked to hold this much.
+                    let row =
+                        unsafe { std::slice::from_raw_parts_mut(base.add(y * stride), width * 4) };
+                    for pixel in row.as_chunks_mut::<4>().0 {
+                        pixel[3] = 255;
                     }
                 }
             }
@@ -1161,11 +1330,10 @@ fn copy_bgra(from: &CVImageBuffer, to: &CVImageBuffer) -> Result<()> {
 
 // Audio.
 
-/// Samples (at 48 kHz) in an Opus packet, from its TOC byte.
-fn opus_samples(packet: &[u8]) -> u32 {
-    let Some(&toc) = packet.first() else {
-        return 960;
-    };
+/// Samples (at 48 kHz) in an Opus packet, from its TOC byte (RFC 6716:
+/// at most 120 ms = 5,760 samples per packet).
+pub(crate) fn opus_samples(packet: &[u8]) -> Option<u32> {
+    let &toc = packet.first()?;
     let config = toc >> 3;
     // Tenths of a millisecond per frame.
     let tenths = match config {
@@ -1176,9 +1344,10 @@ fn opus_samples(packet: &[u8]) -> u32 {
     let frames = match toc & 3 {
         0 => 1,
         1 | 2 => 2,
-        _ => u32::from(packet.get(1).map_or(1, |b| b & 0x3f)),
+        _ => u32::from(*packet.get(1)? & 0x3f),
     };
-    frames * tenths * 48 / 10
+    let samples = frames * tenths * 48 / 10;
+    (1..=5_760).contains(&samples).then_some(samples)
 }
 
 /// How much later AudioToolbox's HE-AAC decoder plays than its AAC-LC
@@ -1191,16 +1360,16 @@ const HE_AAC_DECODER_DELAY: u64 = 2112;
 /// needs: the core's channel configuration, and whether (and at what
 /// output rate) SBR doubles it (HE-AAC).
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct AacConfig {
+pub(crate) struct AacConfig {
     /// 1 or 2; `None` for other configurations (the track says).
     channels: Option<u32>,
     /// The output rate when SBR is signalled, explicitly or by a
     /// backward-compatible sync extension.
-    sbr_rate: Option<u32>,
+    pub(crate) sbr_rate: Option<u32>,
 }
 
 impl AacConfig {
-    fn parse(config: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(config: &[u8]) -> Option<Self> {
         let mut bits = Bits {
             data: config,
             at: 0,
@@ -1237,7 +1406,7 @@ impl AacConfig {
                 && bits.read(5) == Some(5)
                 && bits.read(1) == Some(1)
             {
-                sbr_rate = Some(rate(&mut bits).unwrap_or(core_rate * 2));
+                sbr_rate = Some(rate(&mut bits).unwrap_or_else(|| core_rate.saturating_mul(2)));
             }
         }
         Some(Self { channels, sbr_rate })
@@ -1276,6 +1445,9 @@ impl AacConfig {
         // extensionFlag would need fields a two-byte config can't hold.
         let ga_flags = bits.read(3)?;
         if ga_flags & 0b011 != 0 {
+            return None;
+        }
+        if !output_rate.is_finite() || !(1_000.0..=384_000.0).contains(&output_rate) {
             return None;
         }
         let output_rate = output_rate.round() as u32;
@@ -1401,16 +1573,20 @@ impl Vorbis {
     fn new(private: &[u8]) -> std::result::Result<Self, String> {
         let [identification, comment, setup] = xiph_headers(private)
             .ok_or_else(|| "its track has no valid Vorbis headers".to_string())?;
-        let ident = lewton::header::read_header_ident(identification)
+        let (ident, setup) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ident = lewton::header::read_header_ident(identification)
+                .map_err(|err| format!("its Vorbis headers are damaged ({err:?})"))?;
+            lewton::header::read_header_comment(comment)
+                .map_err(|err| format!("its Vorbis headers are damaged ({err:?})"))?;
+            let setup = lewton::header::read_header_setup(
+                setup,
+                ident.audio_channels,
+                (ident.blocksize_0, ident.blocksize_1),
+            )
             .map_err(|err| format!("its Vorbis headers are damaged ({err:?})"))?;
-        lewton::header::read_header_comment(comment)
-            .map_err(|err| format!("its Vorbis headers are damaged ({err:?})"))?;
-        let setup = lewton::header::read_header_setup(
-            setup,
-            ident.audio_channels,
-            (ident.blocksize_0, ident.blocksize_1),
-        )
-        .map_err(|err| format!("its Vorbis headers are damaged ({err:?})"))?;
+            Ok::<_, String>((ident, setup))
+        }))
+        .map_err(|_| "its Vorbis headers are damaged".to_string())??;
         Ok(Self {
             ident,
             setup,
@@ -1439,7 +1615,11 @@ impl Vorbis {
         // A damaged packet can decode far out of range; keep it to full scale.
         let mut samples = decoded.samples;
         for sample in &mut samples {
-            *sample = sample.clamp(-1.0, 1.0);
+            *sample = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
         }
         Ok(samples)
     }
@@ -1456,7 +1636,7 @@ fn xiph_headers(private: &[u8]) -> Option<[&[u8]; 3]> {
         loop {
             let (&byte, tail) = rest.split_first()?;
             rest = tail;
-            *size += usize::from(byte);
+            *size = size.checked_add(usize::from(byte))?;
             if byte < 255 {
                 break;
             }
@@ -1472,7 +1652,7 @@ unsafe impl Send for AudioReader {}
 
 impl Drop for AudioReader {
     fn drop(&mut self) {
-        unsafe { AudioConverterDispose(self.converter) };
+        autoreleasepool(|_| unsafe { AudioConverterDispose(self.converter) });
     }
 }
 
@@ -1496,19 +1676,27 @@ impl AudioReader {
             .with_context(|| format!("{shown} has an audio track with no sound"))?;
         let channels = track.channels;
         let mut vorbis = None;
+        if first.data.is_empty() {
+            return Err(unsupported(" (its first audio packet is empty)"));
+        }
+        let mut opus_first_samples = None;
         let (input, cookie, skip, offset) = match track.codec.as_str() {
             "A_OPUS" => {
+                let frames_per_packet = opus_samples(&first.data)
+                    .ok_or_else(|| unsupported(" (its first Opus packet is invalid)"))?;
+                opus_first_samples = Some(frames_per_packet);
+                let codec_delay = track.codec_delay.min(MAX_CODEC_DELAY_NS);
                 // OpusHead: the pre-skip is a little-endian u16 at byte 10.
                 let pre_skip = match track.private.get(10..12) {
                     Some(bytes) => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
-                    None => track.codec_delay * 48_000 / 1_000_000_000,
+                    None => delay_frames(codec_delay, 48_000),
                 };
                 let input = AudioStreamBasicDescription {
                     mSampleRate: 48_000.0,
                     mFormatID: kAudioFormatOpus,
                     mFormatFlags: 0,
                     mBytesPerPacket: 0,
-                    mFramesPerPacket: opus_samples(&first.data),
+                    mFramesPerPacket: frames_per_packet,
                     mBytesPerFrame: 0,
                     mChannelsPerFrame: channels,
                     mBitsPerChannel: 0,
@@ -1517,12 +1705,25 @@ impl AudioReader {
                 // Samples before the pre-skip are dropped; the first kept
                 // one plays at the first block's time less the codec delay
                 // plus the pre-skip (Matroska's Opus mapping).
-                let offset = (pre_skip * 1_000_000_000 / 48_000) as i64 - track.codec_delay as i64;
+                let pre_skip_ns = (u128::from(pre_skip) * 1_000_000_000 / 48_000) as i64;
+                let offset = pre_skip_ns.saturating_sub(codec_delay as i64);
                 (input, None, pre_skip, offset)
             }
             codec if codec.starts_with("A_AAC") => {
                 if track.private.is_empty() {
                     return Err(unsupported(" (its track has no AAC configuration)"));
+                }
+                if track.private.len() > MAX_AAC_CONFIG {
+                    return Err(unsupported(" (its AAC configuration is too large)"));
+                }
+                if !track.sample_rate.is_finite()
+                    || !(f64::from(*SAMPLE_RATES.start())..=f64::from(*SAMPLE_RATES.end()))
+                        .contains(&track.sample_rate)
+                {
+                    return Err(unsupported(&format!(
+                        " (unsupported sample rate {} Hz)",
+                        track.sample_rate
+                    )));
                 }
                 let private = track
                     .output_sample_rate
@@ -1548,13 +1749,20 @@ impl AudioReader {
                 };
                 // The encoder's priming samples (CodecDelay), dropped so
                 // the first kept sample plays at the first block's time.
-                let mut priming = track.codec_delay * u64::from(SAMPLE_RATE) / 1_000_000_000;
+                let mut priming = delay_frames(track.codec_delay, SAMPLE_RATE);
                 // AudioToolbox's HE-AAC decoder (SBR, with or without
                 // PS) gives its sound 2112 frames (at the stream's output
                 // rate) later than its LC decoder, which it doesn't report
                 // as PrimeInfo: dropped too (#64; 44 ms at 48 kHz).
                 if let Some(rate) = config.and_then(|c| c.sbr_rate) {
-                    priming += HE_AAC_DECODER_DELAY * u64::from(SAMPLE_RATE) / u64::from(rate);
+                    if !AAC_SBR_RATES.contains(&rate) {
+                        return Err(unsupported(&format!(
+                            " (unsupported HE-AAC sample rate {rate} Hz)"
+                        )));
+                    }
+                    let extra = u128::from(HE_AAC_DECODER_DELAY) * u128::from(SAMPLE_RATE)
+                        / u128::from(rate);
+                    priming = priming.saturating_add(extra as u64);
                 }
                 (input, Some(esds(&private)), priming, 0)
             }
@@ -1563,6 +1771,12 @@ impl AudioReader {
                     Vorbis::new(&track.private).map_err(|why| unsupported(&format!(" ({why})")))?;
                 if u32::from(decoder.ident.audio_channels) != channels {
                     return Err(unsupported(" (its track and stream disagree on channels)"));
+                }
+                if !SAMPLE_RATES.contains(&decoder.ident.audio_sample_rate) {
+                    return Err(unsupported(&format!(
+                        " (unsupported sample rate {} Hz)",
+                        decoder.ident.audio_sample_rate
+                    )));
                 }
                 // Decoded to floats here; the converter only resamples.
                 let input = AudioStreamBasicDescription {
@@ -1577,7 +1791,7 @@ impl AudioReader {
                     mReserved: 0,
                 };
                 vorbis = Some(Box::new(decoder));
-                (input, None, 0, 0)
+                (input, None, delay_frames(track.codec_delay, SAMPLE_RATE), 0)
             }
             _ => return Err(unsupported("")),
         };
@@ -1644,11 +1858,10 @@ impl AudioReader {
                 )));
             }
         }
-        if track.codec == "A_OPUS" {
+        if let Some(expected) = opus_first_samples {
             // Apple's Opus decoder drops the start of what it decodes
             // itself (120 samples on macOS 27), which counts toward the
             // pre-skip. Decode the first packet alone to see how much.
-            let expected = opus_samples(&reader.first.as_ref().expect("read above").data);
             reader.probing = true;
             let decoded = reader.fill(4 * 5760);
             reader.probing = false;
@@ -1715,6 +1928,9 @@ impl AudioReader {
                 return Ok(None);
             };
             let Some(vorbis) = self.vorbis.as_mut() else {
+                if packet.data.is_empty() {
+                    bail!("an empty audio packet");
+                }
                 return Ok(Some(packet));
             };
             let samples = vorbis.decode(&packet.data)?;
@@ -1755,18 +1971,23 @@ impl AudioReader {
                 continue;
             }
             let start = self.start.unwrap_or(0);
-            let at =
-                start + (self.returned as i128 * 1_000_000_000 / i128::from(SAMPLE_RATE)) as i64;
+            let elapsed =
+                i64::try_from(u128::from(self.returned) * 1_000_000_000 / u128::from(SAMPLE_RATE))
+                    .unwrap_or(i64::MAX);
+            let at = start.saturating_add(elapsed);
             if let Some(end) = self.end {
-                let left =
-                    ((end - at).max(0) as i128 * i128::from(SAMPLE_RATE) / 1_000_000_000) as usize;
+                let rem_ns = end.saturating_sub(at).max(0) as u128;
+                let left = usize::try_from(rem_ns * u128::from(SAMPLE_RATE) / 1_000_000_000)
+                    .unwrap_or(usize::MAX);
                 if left == 0 {
                     self.ended = true;
                     return Ok(None);
                 }
                 samples.truncate(left.min(samples.len() / channels) * channels);
             }
-            self.returned += (samples.len() / channels) as u64;
+            self.returned = self
+                .returned
+                .saturating_add((samples.len() / channels) as u64);
             let stereo = if channels == 1 {
                 samples.iter().flat_map(|&s| [s, s]).collect()
             } else {
@@ -1785,50 +2006,79 @@ unsafe extern "C-unwind" fn supply(
     descriptions: *mut *mut AudioStreamPacketDescription,
     user: *mut c_void,
 ) -> i32 {
-    // SAFETY: `user` is the reader filling the buffer.
-    let reader = unsafe { &mut *(user as *mut AudioReader) };
-    let list = unsafe { &mut *data.as_ptr() };
-    // Probing, the first packet is all there is.
-    let packet = match reader.probing && reader.lent.is_some() {
-        true => Ok(None),
-        false => reader.packet(),
-    };
-    let packet = match packet {
-        Ok(packet) => packet,
-        Err(err) => {
-            reader.error = Some(err);
-            None
-        }
-    };
-    let Some(packet) = packet else {
-        // No packets and no error: the end of the stream, which lets the
-        // converter flush what it holds.
+    let clear = |list: &mut AudioBufferList| {
         unsafe { *count.as_ptr() = 0 };
         list.mBuffers[0].mDataByteSize = 0;
         list.mBuffers[0].mData = ptr::null_mut();
-        return if reader.error.is_some() {
-            READ_FAILED
-        } else {
-            0
+    };
+    // Never unwind across AudioConverterFillComplexBuffer.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> i32 {
+        // SAFETY: `user` is the reader filling the buffer.
+        let reader = unsafe { &mut *(user as *mut AudioReader) };
+        let list = unsafe { &mut *data.as_ptr() };
+        // Probing, the first packet is all there is.
+        let packet = match reader.probing && reader.lent.is_some() {
+            true => Ok(None),
+            false => reader.packet(),
         };
-    };
-    if reader.start.is_none() {
-        reader.start = Some(packet.time + reader.offset);
+        let packet = match packet {
+            Ok(packet) => packet,
+            Err(err) => {
+                reader.error = Some(err);
+                None
+            }
+        };
+        let Some(packet) = packet else {
+            // No packets and no error: the end of the stream, which lets the
+            // converter flush what it holds.
+            clear(list);
+            return if reader.error.is_some() {
+                READ_FAILED
+            } else {
+                0
+            };
+        };
+        let Ok(byte_len) = u32::try_from(packet.data.len()) else {
+            reader.error = Some(anyhow!("an oversized audio packet"));
+            clear(list);
+            return READ_FAILED;
+        };
+        // Decoded Vorbis is linear PCM, whose packets are its frames.
+        let packets = match reader.vorbis {
+            Some(_) => byte_len / (4 * reader.channels),
+            None => 1,
+        };
+        if byte_len == 0 || packets == 0 {
+            reader.error = Some(anyhow!("an empty audio packet"));
+            clear(list);
+            return READ_FAILED;
+        }
+        if reader.start.is_none() {
+            reader.start = Some(packet.time.saturating_add(reader.offset));
+        }
+        reader.description.mDataByteSize = byte_len;
+        list.mBuffers[0].mNumberChannels = reader.channels;
+        list.mBuffers[0].mDataByteSize = byte_len;
+        list.mBuffers[0].mData = packet.data.as_ptr() as *mut c_void;
+        if !descriptions.is_null() && reader.vorbis.is_none() {
+            unsafe { *descriptions = &mut reader.description };
+        }
+        unsafe { *count.as_ptr() = packets };
+        // Kept until the next call, while the converter reads it.
+        reader.lent = Some(packet);
+        0
+    }));
+    match outcome {
+        Ok(status) => status,
+        Err(_) => {
+            // SAFETY: `user` and `data` remain valid for the callback.
+            let list = unsafe { &mut *data.as_ptr() };
+            clear(list);
+            if !user.is_null() {
+                let reader = unsafe { &mut *(user as *mut AudioReader) };
+                reader.error = Some(anyhow!("the audio reader failed on a damaged packet"));
+            }
+            READ_FAILED
+        }
     }
-    reader.description.mDataByteSize = packet.data.len() as u32;
-    list.mBuffers[0].mNumberChannels = reader.channels;
-    list.mBuffers[0].mDataByteSize = packet.data.len() as u32;
-    list.mBuffers[0].mData = packet.data.as_ptr() as *mut c_void;
-    // Decoded Vorbis is linear PCM, whose packets are its frames.
-    let packets = match reader.vorbis {
-        Some(_) => packet.data.len() as u32 / (4 * reader.channels),
-        None => 1,
-    };
-    if !descriptions.is_null() && reader.vorbis.is_none() {
-        unsafe { *descriptions = &mut reader.description };
-    }
-    unsafe { *count.as_ptr() = packets };
-    // Kept until the next call, while the converter reads it.
-    reader.lent = Some(packet);
-    0
 }

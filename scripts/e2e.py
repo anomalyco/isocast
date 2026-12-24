@@ -4796,7 +4796,13 @@ def scenario_cues(e, cfg, evidence):
         require(outcomes["privacy"]["outcome"] == "fired" and outcomes["shot-4"]["outcome"] == "cancelled"
                 and outcomes["shot-5"]["outcome"] == "skipped" and "busy" in outcomes["shot-5"]["why"],
                 f"outcomes under load: {outcomes}")
-        require(len(list(e.root.glob("shot-*.png"))) == 4, "wrong number of screenshots under load")
+        # Cover fired mid-capture: withhold all four instead of writing pre-Cover PNGs.
+        require(all(outcomes[f"shot-{i}"]["outcome"] == "failed"
+                    and "Cover changed during capture" in (outcomes[f"shot-{i}"].get("why") or "")
+                    for i in range(4)),
+                f"in-flight screenshots were not withheld after Cover: {outcomes}")
+        require(len(list(e.root.glob("shot-*.png"))) == 0,
+                f"pre-Cover screenshots written to disk: {sorted(p.name for p in e.root.glob('shot-*.png'))}")
         e.rpc("cover", {"on": False})
         evidence["overload"] = outcomes
 

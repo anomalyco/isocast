@@ -14,7 +14,9 @@ use chrono::{DateTime, Utc};
 use isocast_diagnostics::{developer, emit, emit_developer, set_developer};
 use isocast_protocol::api::{ApplyParams, RpcError, Status};
 use isocast_protocol::change::Change;
-use isocast_protocol::developer::{DebugSetParams, DeveloperSettings, DeveloperStatus};
+use isocast_protocol::developer::{
+    DebugSetParams, DeveloperSettings, DeveloperStatus, MAX_AUTO_OFF_HOURS,
+};
 use serde_json::{Value, json};
 
 use crate::Daemon;
@@ -50,8 +52,8 @@ fn settings(daemon: &Daemon) -> (DeveloperSettings, Option<String>) {
 
 /// Make the gate follow the profile's setting (after any setup change).
 pub(crate) fn sync(daemon: &Daemon, reason: &str) {
-    let (settings, profile) = settings(daemon);
     let mut since = SINCE.lock();
+    let (settings, profile) = settings(daemon);
     match (settings.enabled, since.is_some()) {
         (true, false) => {
             // A restarted isocastd keeps the time it was turned on.
@@ -102,8 +104,14 @@ fn write_since(at: DateTime<Utc>) {
     let _ = std::fs::remove_file(&temp);
     if let Ok(mut file) = isocast_diagnostics::private_file(&temp) {
         use std::io::Write;
-        if writeln!(file, "{}", json!({"since":at.to_rfc3339()})).is_ok() {
-            let _ = std::fs::rename(&temp, &path);
+        let ok = writeln!(file, "{}", json!({"since":at.to_rfc3339()})).is_ok()
+            && file.flush().is_ok()
+            && file.sync_all().is_ok();
+        drop(file);
+        if ok {
+            let _ = isocast_protocol::fs::replace(&temp, &path);
+        } else {
+            let _ = std::fs::remove_file(&temp);
         }
     }
 }
@@ -119,10 +127,16 @@ pub(crate) fn set(daemon: &Daemon, params: DebugSetParams) -> Result<DeveloperSt
                 .into(),
         });
     }
-    if params.enabled == Some(true) {
-        // Turning it on (again) starts its auto-off time afresh.
-        *SINCE.lock() = None;
-        let _ = std::fs::remove_file(since_file());
+    if let Some(hours) = params.auto_off_hours
+        && hours > MAX_AUTO_OFF_HOURS
+    {
+        return Err(RpcError {
+            code: RpcError::INVALID_PARAMS,
+            message: format!(
+                "auto_off_hours: {hours} is over the maximum {MAX_AUTO_OFF_HOURS} (use 0 to keep \
+                 developer mode on until turned off)"
+            ),
+        });
     }
     // Another client's change can land between reading the revision and
     // applying: read it again and retry, rather than fail the toggle.
@@ -157,8 +171,22 @@ pub(crate) fn set(daemon: &Daemon, params: DebugSetParams) -> Result<DeveloperSt
             Err(error) => return Err(error),
         }
     }
+    if params.enabled == Some(true) {
+        // Turning it on (again) starts its auto-off time afresh, only once
+        // the profile change itself succeeded.
+        let mut since = SINCE.lock();
+        *since = None;
+        let _ = std::fs::remove_file(since_file());
+    }
     sync(daemon, "debug_set");
     Ok(status(daemon))
+}
+
+pub(crate) fn auto_off_at(since: Option<DateTime<Utc>>, hours: u32) -> Option<String> {
+    since
+        .filter(|_| hours > 0)
+        .and_then(|t| t.checked_add_signed(chrono::Duration::hours(hours.into())))
+        .map(|t| t.to_rfc3339())
 }
 
 pub(crate) fn status(daemon: &Daemon) -> DeveloperStatus {
@@ -179,9 +207,7 @@ pub(crate) fn status(daemon: &Daemon) -> DeveloperStatus {
         active: developer(),
         auto_off_hours: settings.auto_off_hours,
         since: since.map(|t| t.to_rfc3339()),
-        auto_off_at: since
-            .filter(|_| settings.auto_off_hours > 0)
-            .map(|t| (t + chrono::Duration::hours(settings.auto_off_hours.into())).to_rfc3339()),
+        auto_off_at: auto_off_at(since, settings.auto_off_hours),
         profile,
         logs_folder: folder,
         log_bytes,

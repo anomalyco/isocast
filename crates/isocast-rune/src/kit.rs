@@ -2,7 +2,11 @@
 
 mod icons;
 
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 use rune::{
     Align, Color, Cursor, Cx, El, Family, Provided, TextEdit, TextStyle, col, edit_access, el,
@@ -342,9 +346,14 @@ pub fn toggle(
 
 // A view receives strings, but Rune edits a persistent model. Share a read-only
 // snapshot while composing; Rune's edit lens writes to the owning window's state.
+struct Snapshot(Rc<HashMap<Rc<str>, TextEdit>>);
+
 #[derive(Clone, Default)]
 pub struct State {
     fields: Rc<HashMap<Rc<str>, TextEdit>>,
+    // Built lazily and dropped before mutating `fields`, so unrelated
+    // rebuilds keep one `Provided` id and `Rc::make_mut` stays in place.
+    provided: RefCell<Option<Provided<Snapshot>>>,
 }
 
 impl State {
@@ -352,7 +361,17 @@ impl State {
         if self.fields.is_empty() {
             return view(cx);
         }
-        cx.provide(&Provided::new(self.clone()), view)
+        let shared = self
+            .provided
+            .borrow_mut()
+            .get_or_insert_with(|| Provided::new(Snapshot(self.fields.clone())))
+            .clone();
+        cx.provide(&shared, view)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn provided_id(&self) -> Option<u64> {
+        self.provided.borrow().as_ref().map(Provided::id)
     }
 
     /// An input method is still composing what goes into this field.
@@ -369,10 +388,10 @@ fn editor(
     change: impl Fn(&mut App, String) + 'static,
 ) -> El {
     let key: Rc<str> = key.into();
-    let state = provided::<State>();
+    let state = provided::<Snapshot>();
     let previous = state
         .as_ref()
-        .and_then(|s| s.fields.get(&key))
+        .and_then(|s| s.0.get(&key))
         .filter(|edit| edit.is_secure() == secure);
     let mut seed = None;
     let model = match previous {
@@ -427,6 +446,7 @@ fn editor(
     focusable(input)
         .focus_ring_always()
         .on_edit(edit_access(move |s: &mut App| {
+            s.kit.provided.get_mut().take();
             let edit = Rc::make_mut(&mut s.kit.fields)
                 .entry(edit_key.clone())
                 .or_default();
@@ -445,7 +465,8 @@ fn editor(
             }
         })
         .on_focus_change(move |s: &mut App, focused, _| {
-            if !focused {
+            if !focused && s.kit.fields.contains_key(&key) {
+                s.kit.provided.get_mut().take();
                 Rc::make_mut(&mut s.kit.fields).remove(&key);
             }
         })

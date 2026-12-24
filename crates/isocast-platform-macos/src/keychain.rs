@@ -1,4 +1,5 @@
 //! The media backend's credential-store seam and bundle identity.
+use objc2::rc::autoreleasepool;
 use objc2_foundation::{NSBundle, NSString};
 use std::path::Path;
 
@@ -11,15 +12,17 @@ pub use isocast_platform_credentials::{delete_secret, has_secret, secret, set_se
 /// them apart.
 pub fn app_identifier() -> Option<String> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let app = exe
-        .ancestors()
+    // Skip outer non-bundle directories that merely happen to end in `.app`.
+    exe.ancestors()
         .filter(|dir| dir.extension().is_some_and(|ext| ext == "app"))
-        .last()?;
-    bundle_identifier(app)
+        .filter_map(bundle_identifier)
+        .last()
 }
 
 fn bundle_identifier(app: &Path) -> Option<String> {
-    let path = NSString::from_str(app.to_str()?);
-    let bundle = NSBundle::bundleWithPath(&path)?;
-    Some(bundle.bundleIdentifier()?.to_string()).filter(|id| !id.is_empty())
+    autoreleasepool(|_| {
+        let path = NSString::from_str(app.to_str()?);
+        let bundle = NSBundle::bundleWithPath(&path)?;
+        Some(bundle.bundleIdentifier()?.to_string()).filter(|id| !id.is_empty())
+    })
 }

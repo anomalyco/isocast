@@ -132,7 +132,7 @@ fn is_unc(path: &Path) -> bool {
         matches!(
             path.components().next(),
             Some(Component::Prefix(prefix))
-                if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..))
+                if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
         )
     }
     #[cfg(not(windows))]
@@ -170,15 +170,15 @@ fn caseless(path: &Path) -> bool {
         loop {
             if at.exists() {
                 let Ok(c) = std::ffi::CString::new(at.as_os_str().as_bytes()) else {
-                    return true;
+                    return false;
                 };
                 // SAFETY: a valid NUL-terminated path; pathconf only reads it.
                 let sensitive = unsafe { libc::pathconf(c.as_ptr(), libc::_PC_CASE_SENSITIVE) };
-                return sensitive != 1;
+                return sensitive == 0;
             }
             match at.parent() {
                 Some(parent) => at = parent,
-                None => return true,
+                None => return false,
             }
         }
     }
@@ -206,6 +206,47 @@ fn resolve_parts(path: &Path) -> Result<(PathBuf, usize), String> {
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
         return Err("give a path without `.` or `..` in it".into());
+    }
+    #[cfg(windows)]
+    for part in path.components() {
+        if let Component::Normal(name) = part {
+            let text = name.to_string_lossy();
+            if text.contains(':') || text.ends_with(['.', ' ']) {
+                return Err(format!("invalid Windows path component {text:?}"));
+            }
+            let stem = text
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            if matches!(
+                stem.as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+            ) {
+                return Err(format!("reserved Windows device name {text:?}"));
+            }
+        }
     }
     let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
@@ -332,11 +373,32 @@ impl Runtime {
         let path = settings_path();
         let partial = path.with_extension("json.partial");
         let bytes = serde_json::to_vec_pretty(&saved).map_err(|err| failed(err.into()))?;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         std::fs::write(&partial, bytes)
             .and_then(|()| isocast_protocol::fs::replace(&partial, &path))
             .map_err(|err| failed(anyhow::anyhow!("could not save {}: {err}", path.display())))?;
         *self.saved.lock() = Some(saved);
         Ok(())
+    }
+}
+
+fn push_root(roots: &mut Vec<Root>, shown: PathBuf, read_only: bool, why: &'static str) {
+    // A network share isn't resolved (that would connect to it).
+    let path = if is_unc(&shown) {
+        Ok((shown.clone(), shown.components().count()))
+    } else {
+        resolve_parts(&shown)
+    };
+    if let Ok((path, existing)) = path {
+        roots.push(Root {
+            path,
+            existing,
+            shown,
+            read_only,
+            why,
+        });
     }
 }
 
@@ -346,35 +408,65 @@ impl Daemon {
         let saved = self.roots.saved();
         let custom = saved.folders.is_some();
         let mut roots = Vec::new();
-        let mut add = |shown: PathBuf, read_only: bool, why: &'static str| {
-            // A network share isn't resolved (that would connect to it).
-            let path = if is_unc(&shown) {
-                Ok((shown.clone(), shown.components().count()))
-            } else {
-                resolve_parts(&shown)
-            };
-            if let Ok((path, existing)) = path {
-                roots.push(Root {
-                    path,
-                    existing,
-                    shown,
-                    read_only,
-                    why,
-                });
-            }
-        };
         for folder in saved.folders.unwrap_or_else(default_folders) {
-            add(
+            push_root(
+                &mut roots,
                 expand_home(&folder),
                 false,
                 if custom { "chosen" } else { "default" },
             );
         }
         for folder in saved.recording_folders {
-            add(expand_home(&folder), false, "recordings");
+            push_root(&mut roots, expand_home(&folder), false, "recordings");
         }
         for folder in font_folders() {
-            add(folder, true, "fonts");
+            push_root(&mut roots, folder, true, "fonts");
+        }
+        roots
+    }
+
+    /// Recordings folders usable without taking `self.state` (safe from
+    /// `check_shader_file` while `state` is locked).
+    fn plugin_recording_roots(&self, read_only: bool) -> Vec<Root> {
+        let mut roots = Vec::new();
+        for folder in self.roots.saved().recording_folders {
+            push_root(&mut roots, expand_home(&folder), read_only, "recordings");
+        }
+        for folder in self.remembered_recording_folders() {
+            push_root(&mut roots, folder, read_only, "recordings");
+        }
+        push_root(
+            &mut roots,
+            expand_home(isocast_protocol::init::DEFAULT_FOLDER),
+            read_only,
+            "recordings",
+        );
+        roots
+    }
+
+    /// The roots enforced for the current caller: a plugin gets only its own
+    /// folders, granted `permissions.files`, granted `permissions.recordings`,
+    /// and system fonts (never remote `folder_roots`).
+    fn caller_roots(&self) -> Vec<Root> {
+        let Some(scope) = crate::PluginCaller::scope() else {
+            return self.roots();
+        };
+        let mut roots = Vec::new();
+        if let Some(folder) = scope.own_plugin() {
+            push_root(&mut roots, folder.to_path_buf(), true, "plugin");
+        }
+        if let Some(folder) = scope.own_data() {
+            push_root(&mut roots, folder.to_path_buf(), false, "plugin data");
+        }
+        for file in scope.files() {
+            push_root(&mut roots, expand_home(file), true, "plugin files");
+        }
+        if let Some(access) = scope.recordings() {
+            let read_only = access == isocast_protocol::plugin::RecordingsAccess::Read;
+            roots.extend(self.plugin_recording_roots(read_only));
+        }
+        for folder in font_folders() {
+            push_root(&mut roots, folder, true, "fonts");
         }
         roots
     }
@@ -382,7 +474,7 @@ impl Daemon {
     /// A local caller's live setup records into `folder`: it is a
     /// recordings folder set on this machine, a root from now on.
     pub(crate) fn note_local_recording_folder(&self, folder: &str) {
-        if !callers::current().is_local() {
+        if !callers::is_local_owner() {
             return;
         }
         let mut saved = self.roots.saved();
@@ -447,7 +539,7 @@ impl Daemon {
             roots: self
                 .roots()
                 .into_iter()
-                .filter(|root| root.path.is_dir())
+                .filter(|root| !is_unc(&root.path) && root.path.is_dir())
                 .map(|root| FolderRoot {
                     path: root.shown,
                     read_only: root.read_only,
@@ -463,7 +555,7 @@ impl Daemon {
     /// inside one too (a link out of the roots is left out). Listing only:
     /// nothing is opened but the folder.
     pub(crate) fn files_list(&self, params: FilesListParams) -> Result<FilesList, RpcError> {
-        let local = callers::current().is_local();
+        let local = callers::is_local_owner();
         let shown = params.path.display().to_string();
         let invalid = |problem: String| RpcError {
             code: RpcError::INVALID_PARAMS,
@@ -480,7 +572,11 @@ impl Daemon {
         } else {
             params.path.clone()
         };
-        let roots = if local { Vec::new() } else { self.roots() };
+        let roots = if local {
+            Vec::new()
+        } else {
+            self.caller_roots()
+        };
         let allowed =
             |path: &Path| local || self.resolve_in(&roots, "", path, Access::Read).is_ok();
         let read = std::fs::read_dir(&path).map_err(|err| invalid(err.to_string()))?;
@@ -590,6 +686,13 @@ impl Daemon {
             .filter(|root| !(access == Access::Write && root.read_only))
             .map(|root| format!("{:?}", root.shown.display().to_string()))
             .collect();
+        if let Some(plugin) = crate::PluginCaller::current() {
+            return Err(refused(format!(
+                "{field}: {shown:?} isn't in a folder plugin {plugin} is granted ({}); grant it \
+                 in permissions.files or permissions.recordings",
+                list.join(", ")
+            )));
+        }
         Err(refused(format!(
             "{field}: {shown:?} isn't in a folder other computers can use ({}); choose those \
              on {machine} (`isocast roots set`)",
@@ -629,10 +732,30 @@ impl Daemon {
         path: &str,
         access: Access,
     ) -> Result<PathBuf, RpcError> {
-        if callers::current().is_local() {
+        if callers::is_local_owner() {
             return Ok(PathBuf::from(path));
         }
-        self.resolve_in(&self.roots(), field, &expand_home(path), access)
+        self.resolve_in(&self.caller_roots(), field, &expand_home(path), access)
+    }
+
+    /// Resolve a recording destination folder for `start` or `recording.folder`:
+    /// a plugin granted `start` may ask the engine to record into an existing
+    /// recordings folder without holding `permissions.recordings` itself (its
+    /// sandbox still keeps it from reading or writing those files).
+    pub(crate) fn checked_recording_path(
+        &self,
+        field: &str,
+        path: &str,
+    ) -> Result<PathBuf, RpcError> {
+        if callers::is_local_owner() {
+            return Ok(PathBuf::from(path));
+        }
+        let roots = if crate::PluginCaller::current().is_some() {
+            self.plugin_recording_roots(false)
+        } else {
+            self.roots()
+        };
+        self.resolve_in(&roots, field, &expand_home(path), Access::Write)
     }
 
     /// A browser source's URL from a network caller, parsed as a browser
@@ -660,6 +783,15 @@ impl Daemon {
                 self.resolve_in(roots, field, &path, Access::Read).map(drop)
             }
             "http" | "https" => {
+                if let Some(scope) = crate::PluginCaller::scope()
+                    && !scope.has_network()
+                {
+                    return Err(refused(format!(
+                        "{field}: {raw:?}: plugin {} has no `permissions.network` grant to open \
+                         http(s) browser URLs",
+                        scope.id
+                    )));
+                }
                 let addresses: Vec<IpAddr> = match parsed.host() {
                     Some(url::Host::Ipv4(ip)) => vec![IpAddr::V4(ip)],
                     Some(url::Host::Ipv6(ip)) => vec![IpAddr::V6(ip)],
@@ -701,7 +833,7 @@ impl Daemon {
     /// Paths `old` already has pass (the user put them there). Local
     /// callers pass.
     pub(crate) fn check_setup(&self, new: &Setup, old: Option<&Setup>) -> Result<(), RpcError> {
-        if callers::current().is_local() {
+        if callers::is_local_owner() {
             return Ok(());
         }
         let default_developer = isocast_protocol::developer::DeveloperSettings::default();
@@ -712,7 +844,7 @@ impl Daemon {
                 callers::machine_name()
             )));
         }
-        let roots = self.roots();
+        let roots = self.caller_roots();
         let had: Vec<String> = old
             .map(|old| old.file_paths().into_iter().map(|(_, p)| p).collect())
             .unwrap_or_default();
@@ -730,12 +862,7 @@ impl Daemon {
             }
         }
         if old.is_none_or(|old| old.recording.folder != new.recording.folder) {
-            self.check_path_in(
-                &roots,
-                "recording.folder",
-                &new.recording.folder,
-                Access::Write,
-            )?;
+            self.checked_recording_path("recording.folder", &new.recording.folder)?;
         }
         let had_hotkeys = old
             .map(|old| hotkey_paths(&old.hotkeys))
@@ -761,7 +888,7 @@ impl Daemon {
         path: &str,
         old: Option<&Setup>,
     ) -> Result<(), String> {
-        if callers::current().is_local() {
+        if callers::is_local_owner() {
             return Ok(());
         }
         if old.is_some_and(|old| {
@@ -771,7 +898,7 @@ impl Daemon {
         }) {
             return Ok(());
         }
-        self.check_path_in(&self.roots(), field, path, Access::Read)
+        self.check_path_in(&self.caller_roots(), field, path, Access::Read)
             .map_err(|err| err.message)
     }
     /// The paths a network caller's request names, checked before it runs
@@ -780,10 +907,10 @@ impl Daemon {
     /// too. Setups given with a request are checked like a change of the
     /// live setup. Local callers pass, untouched.
     pub(crate) fn check_params(&self, method: &mut Method) -> Result<(), RpcError> {
-        if callers::current().is_local() {
+        if callers::is_local_owner() {
             return Ok(());
         }
-        let roots = self.roots();
+        let roots = self.caller_roots();
         let resolve_buf = |field: &str, path: &mut PathBuf, access: Access| {
             *path =
                 self.resolve_in(&roots, field, &expand_home(&path.to_string_lossy()), access)?;
@@ -806,6 +933,7 @@ impl Daemon {
             name.contains('/')
                 || name.contains('\\')
                 || name.starts_with('~')
+                || (cfg!(windows) && name.contains(':'))
                 || name.to_ascii_lowercase().ends_with(ext)
         };
         let transition_file =
@@ -819,14 +947,27 @@ impl Daemon {
         let live = || self.state.read().setup.clone();
         match method {
             Method::Start(params) => {
-                resolve_opt("params.folder", &mut params.folder, Access::Write)
+                if let Some(folder) = &mut params.folder {
+                    *folder =
+                        self.checked_recording_path("params.folder", &folder.to_string_lossy())?;
+                }
+                Ok(())
+            }
+            Method::HideApp(params)
+                if params.app.contains(['/', '\\']) || params.app.starts_with('~') =>
+            {
+                Err(refused(
+                    "params.app: give an app name or bundle id, not a file path, from a plugin or \
+                     another computer"
+                        .into(),
+                ))
             }
             Method::TakeExportNle(params) => {
                 resolve_buf("params.take", &mut params.take, Access::Read)?;
                 resolve_opt("params.folder", &mut params.folder, Access::Write)?;
                 resolve_opt("params.path", &mut params.path, Access::Write)
             }
-            Method::BugReport(params) if !params.preview && params.preview_id.is_none() => {
+            Method::BugReport(params) if !params.preview => {
                 // Where the report would go by default is checked too.
                 let out = params
                     .out
@@ -1094,6 +1235,102 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
             }
         }
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn plugins_are_scoped_to_granted_files_not_remote_roots() {
+        use isocast_protocol::api::HideAppParams;
+        use isocast_protocol::plugin::Permissions;
+        let tmp = std::env::temp_dir().join(format!("isocast-plugin-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let remote_root = tmp.join("remote");
+        let granted_dir = tmp.join("granted");
+        let rec_dir = tmp.join("rec");
+        for dir in [&remote_root, &granted_dir, &rec_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let daemon = Daemon::default();
+        *daemon.roots.saved.lock() = Some(Saved {
+            folders: Some(vec![remote_root.to_string_lossy().into_owned()]),
+            recording_folders: vec![rec_dir.to_string_lossy().into_owned()],
+        });
+        let scope = Arc::new(crate::plugins::Scope::new(
+            "plug",
+            &Permissions {
+                methods: vec!["apply".into(), "start".into(), "hide_app".into()],
+                files: vec![granted_dir.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+        ));
+        let _caller = crate::PluginCaller::set(&scope);
+        // Remote folder_roots are not granted to a plugin; permissions.files is read-only.
+        assert!(
+            daemon
+                .checked_path(
+                    "p",
+                    &remote_root.join("a.png").to_string_lossy(),
+                    Access::Read
+                )
+                .is_err()
+        );
+        assert!(
+            daemon
+                .checked_path(
+                    "p",
+                    &granted_dir.join("a.png").to_string_lossy(),
+                    Access::Read
+                )
+                .is_ok()
+        );
+        assert!(
+            daemon
+                .checked_path(
+                    "p",
+                    &granted_dir.join("a.png").to_string_lossy(),
+                    Access::Write
+                )
+                .is_err()
+        );
+        // Without permissions.recordings, checked_path refuses rec_dir, while
+        // checked_recording_path still lets the engine record into it.
+        assert!(
+            daemon
+                .checked_path("p", &rec_dir.to_string_lossy(), Access::Read)
+                .is_err()
+        );
+        assert!(
+            daemon
+                .checked_recording_path("folder", &rec_dir.to_string_lossy())
+                .is_ok()
+        );
+        // Plugins cannot promote recording folders, toggle developer mode, or
+        // pass path-like HideApp targets.
+        daemon.note_local_recording_folder(&remote_root.to_string_lossy());
+        assert_eq!(daemon.roots.saved().recording_folders.len(), 1);
+        let mut old = Setup::quick(&["test-pattern".into()]).unwrap();
+        old.recording.folder = rec_dir.to_string_lossy().into_owned();
+        let mut new = old.clone();
+        new.developer.enabled = true;
+        assert_eq!(
+            daemon.check_setup(&new, Some(&old)).unwrap_err().code,
+            RpcError::NOT_PERMITTED
+        );
+        for app in [
+            "/Applications/Secret.app",
+            "~/Desktop/Secret.app",
+            r"C:\Secret.app",
+        ] {
+            let mut m = Method::HideApp(HideAppParams {
+                app: app.into(),
+                source: None,
+            });
+            assert_eq!(
+                daemon.check_params(&mut m).unwrap_err().code,
+                RpcError::NOT_PERMITTED,
+                "{app}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

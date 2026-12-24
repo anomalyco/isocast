@@ -54,6 +54,12 @@ pub(crate) struct HotkeyRuntime {
     // A lost edge invalidates only the queue it was destined for.
     overflow: Arc<AtomicBool>,
     urgent_overflow: Arc<AtomicBool>,
+    /// Set when a `cover.on` press could not be queued (or raced overflow),
+    /// so the urgent worker never drops it and commits Cover on.
+    pending_cover_on: Arc<AtomicBool>,
+    /// Mirrors `registered.generation` so native callbacks can ignore stale
+    /// `cover.on` edges without taking `registered`.
+    current_generation: Arc<AtomicU64>,
     #[cfg(windows)]
     native: isocast_platform_windows::hotkeys::WindowsHotkeys,
     #[cfg(target_os = "linux")]
@@ -166,10 +172,16 @@ pub(crate) struct FocusedConnection<'a> {
 
 impl Drop for FocusedConnection<'_> {
     fn drop(&mut self) {
-        if let Some(sender) = self.daemon.hotkeys.sender.get()
-            && sender.try_send(Input::Disconnect(self.id)).is_err()
-        {
-            self.daemon.hotkeys.overflow.store(true, Ordering::Release);
+        if let Some(sender) = self.daemon.hotkeys.sender.get() {
+            match sender.try_send(Input::Disconnect(self.id)) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    self.daemon.hotkeys.overflow.store(true, Ordering::Release);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.daemon.clear_hotkey_holds();
+                }
+            }
         }
     }
 }
@@ -237,8 +249,11 @@ impl Daemon {
         // Before `sender`: refresh_hotkeys starts once `sender` is set.
         #[cfg(target_os = "linux")]
         let _ = self.hotkeys.daemon.set(Arc::downgrade(self));
-        let _ = self.hotkeys.urgent.set(self.hotkey_worker(true));
-        let _ = self.hotkeys.sender.set(self.hotkey_worker(false));
+        let _ = self.hotkeys.urgent.get_or_init(|| self.hotkey_worker(true));
+        let _ = self
+            .hotkeys
+            .sender
+            .get_or_init(|| self.hotkey_worker(false));
     }
 
     /// A thread firing the bindings whose edges it is sent, in order.
@@ -248,114 +263,214 @@ impl Daemon {
         } else {
             self.hotkeys.overflow.clone()
         };
+        let pending_cover_on = self.hotkeys.pending_cover_on.clone();
+        let name = if urgent { "cover hotkeys" } else { "hotkeys" };
         let (tx, rx) = mpsc::sync_channel(256);
         let weak = Arc::downgrade(self);
-        std::thread::spawn(move || {
-            let mut pressed = Presses::default();
-            while let Ok(input) = rx.recv() {
-                let Some(daemon) = weak.upgrade() else {
-                    break;
-                };
-                if overflow.swap(false, Ordering::AcqRel) {
-                    for _ in rx.try_iter() {}
-                    pressed = Presses::default();
-                    let message = if urgent {
-                        "cover hotkey input queue overflowed; pending cover actions cancelled"
-                    } else {
-                        daemon.clear_hotkey_holds();
-                        "hotkey input queue overflowed; pending actions cancelled and push keys released"
+        let spawned = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let mut pressed = Presses::default();
+                while let Ok(input) = rx.recv() {
+                    let Some(daemon) = weak.upgrade() else {
+                        break;
                     };
-                    daemon.publish(Event::Warning {
-                        message: message.into(),
+                    let step = isocast_diagnostics::contain(name, || {
+                        daemon.handle_hotkey_input(
+                            urgent,
+                            &overflow,
+                            &pending_cover_on,
+                            &rx,
+                            &mut pressed,
+                            input,
+                        );
                     });
-                    continue;
-                }
-                let (edge, source, owner, at, plugin, caller, request_by) = match input {
-                    Input::Key(edge, source, owner, at, plugin, caller, request_by) => {
-                        (edge, source, owner, at, plugin, caller, request_by)
-                    }
-                    Input::Disconnect(owner) => {
-                        let released = pressed.disconnect(owner);
-                        let mut state = daemon.state.lock();
-                        let count = state.hotkey_holds.len();
-                        for id in released {
-                            state.hotkey_holds.remove(&format!("press:{id}"));
+                    if let Err(message) = step {
+                        pressed = Presses::default();
+                        if !urgent {
+                            let _ = isocast_diagnostics::contain("hotkey hold cleanup", || {
+                                daemon.clear_hotkey_holds();
+                            });
                         }
-                        let changed = count != state.hotkey_holds.len();
-                        if changed
-                            && let (Some(engine), Some(setup)) = (&state.engine, &state.setup)
-                            && let Err(message) =
-                                engine.update(&state.with_hotkey_holds(setup), state.revision)
-                        {
-                            eprintln!("isocastd: releasing disconnected push keys: {message}");
-                        }
-                        drop(state);
-                        if changed {
-                            daemon.mic_watch_sync();
-                        }
-                        continue;
+                        daemon.worker_failed(message);
                     }
-                };
-                let binding = {
-                    let registered = daemon.hotkeys.registered.lock();
-                    if registered.generation != edge.generation {
-                        continue;
+                    if urgent && pending_cover_on.swap(false, Ordering::AcqRel) {
+                        daemon.contain("cover hotkey commit", || {
+                            daemon.set_cover(crate::cover::Ask::On, None);
+                        });
                     }
-                    registered.bindings.get(&edge.binding).cloned()
-                };
-                let Some(binding) = binding else {
-                    continue;
-                };
-                let token = (edge.generation, edge.binding.clone(), source, owner);
-                let stroke = match edge.phase {
-                    Phase::Press => pressed.press(token, at),
-                    Phase::Release => pressed.release(&token).filter(|_| binding.hold()),
-                };
-                let Some(stroke) = stroke else {
-                    continue;
-                };
-                let hold_id = format!("press:{stroke}");
-                let result = {
-                    let _caller = plugin.as_ref().map(crate::PluginCaller::set);
-                    // Every path an action takes (methods, setup patches,
-                    // library switches) sees who pressed it.
-                    let _entered = crate::callers::enter(caller.clone());
-                    let _request_by = crate::callers::enter_request_by(request_by);
-                    daemon.fire_hotkey(&hold_id, &binding, edge.phase, None)
-                };
-                if let Err(error) = &result {
-                    daemon.note_refusal(&caller, &format!("hotkey {}", binding.action), error);
                 }
-                let error = result.err().map(|e| {
-                    let field = if e.message.starts_with("args") || e.message.starts_with("action:")
-                    {
-                        ""
-                    } else {
-                        "action: "
-                    };
-                    hotkeys::bounded(
-                        &format!("hotkeys.{}.{field}{}", edge.binding, e.message),
-                        8192,
-                    )
-                });
-                if let Some(message) = &error {
-                    daemon.publish(Event::Warning {
-                        message: format!(
-                            "hotkeys.{} ({}): {message}",
-                            edge.binding, binding.action
-                        ),
-                    });
-                }
-                daemon.publish(Event::HotkeyFired {
-                    binding: edge.binding,
-                    action: binding.action,
-                    source,
-                    phase: edge.phase,
-                    error,
-                });
-            }
-        });
+            });
+        if let Err(err) = spawned {
+            isocast_diagnostics::diagnostic!(
+                "error";
+                "isocastd: could not start {name} worker: {err}"
+            );
+        }
         tx
+    }
+
+    fn handle_hotkey_input(
+        self: &Arc<Self>,
+        urgent: bool,
+        overflow: &AtomicBool,
+        pending_cover_on: &AtomicBool,
+        rx: &mpsc::Receiver<Input>,
+        pressed: &mut Presses,
+        input: Input,
+    ) {
+        if overflow.swap(false, Ordering::AcqRel) {
+            let mut need_cover_on = urgent && pending_cover_on.swap(false, Ordering::AcqRel);
+            if urgent {
+                let (cur_gen, cover_ons): (u64, HashSet<String>) = {
+                    let registered = self.hotkeys.registered.lock();
+                    (
+                        registered.generation,
+                        registered
+                            .bindings
+                            .iter()
+                            .filter(|(_, b)| is_cover_on(b))
+                            .map(|(id, _)| id.clone())
+                            .collect(),
+                    )
+                };
+                for item in std::iter::once(input).chain(rx.try_iter()) {
+                    if let Input::Key(edge, _, _, _, plugin, _, _) = item
+                        && edge.phase == Phase::Press
+                        && edge.generation == cur_gen
+                        && cover_ons.contains(&edge.binding)
+                        && plugin.as_ref().is_none_or(|s| {
+                            s.method_refusal("hotkeys_input").is_none()
+                                && s.method_refusal("cover").is_none()
+                        })
+                    {
+                        need_cover_on = true;
+                    }
+                }
+                need_cover_on |= pending_cover_on.swap(false, Ordering::AcqRel);
+            } else {
+                for _ in rx.try_iter() {}
+            }
+            *pressed = Presses::default();
+            let message = if urgent {
+                if need_cover_on {
+                    self.set_cover(crate::cover::Ask::On, None);
+                    "cover hotkey input queue overflowed; pending cover actions cancelled, Cover kept on"
+                } else {
+                    "cover hotkey input queue overflowed; pending cover actions cancelled"
+                }
+            } else {
+                self.clear_hotkey_holds();
+                "hotkey input queue overflowed; pending actions cancelled and push keys released"
+            };
+            self.publish(Event::Warning {
+                message: message.into(),
+            });
+            return;
+        }
+        let (edge, source, owner, at, plugin, caller, request_by) = match input {
+            Input::Key(edge, source, owner, at, plugin, caller, request_by) => {
+                (edge, source, owner, at, plugin, caller, request_by)
+            }
+            Input::Disconnect(owner) => {
+                let released = pressed.disconnect(owner);
+                let mut state = self.state.lock();
+                let count = state.hotkey_holds.len();
+                for id in released {
+                    state.hotkey_holds.remove(&format!("press:{id}"));
+                }
+                let changed = count != state.hotkey_holds.len();
+                if changed
+                    && let (Some(engine), Some(setup)) = (&state.engine, &state.setup)
+                    && let Err(message) =
+                        engine.update(&state.with_hotkey_holds(setup), state.revision)
+                {
+                    eprintln!("isocastd: releasing disconnected push keys: {message}");
+                }
+                drop(state);
+                if changed {
+                    self.mic_watch_sync();
+                }
+                return;
+            }
+        };
+        let binding = {
+            let registered = self.hotkeys.registered.lock();
+            if registered.generation != edge.generation {
+                return;
+            }
+            registered.bindings.get(&edge.binding).cloned()
+        };
+        let Some(binding) = binding else {
+            return;
+        };
+        if urgent
+            && pending_cover_on.load(Ordering::Acquire)
+            && edge.phase == Phase::Press
+            && is_cover(&binding)
+            && !is_cover_on(&binding)
+        {
+            // A newer `cover.on` is already waiting; do not uncover ahead of it.
+            return;
+        }
+        // Always let a held push-key release even after a plugin is revoked,
+        // so a revoked plugin can never strand a hot microphone.
+        let release_hold = edge.phase == Phase::Release && binding.hold();
+        let result = if !release_hold
+            && let Some(scope) = &plugin
+            && let Some(message) = scope
+                .method_refusal("hotkeys_input")
+                .or_else(|| plugin_action_refusal(scope, &binding.action))
+        {
+            // Refused before `pressed.press` so a denied plugin press cannot
+            // suppress a real global press in the dedup window.
+            Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message,
+            })
+        } else {
+            let token = (edge.generation, edge.binding.clone(), source, owner);
+            let stroke = match edge.phase {
+                Phase::Press => pressed.press(token, at),
+                Phase::Release => pressed.release(&token).filter(|_| binding.hold()),
+            };
+            let Some(stroke) = stroke else {
+                return;
+            };
+            let hold_id = format!("press:{stroke}");
+            let _caller = plugin.as_ref().map(crate::PluginCaller::set);
+            // Every path an action takes (methods, setup patches,
+            // library switches) sees who pressed it.
+            let _entered = crate::callers::enter(caller.clone());
+            let _request_by = crate::callers::enter_request_by(request_by);
+            self.fire_hotkey(&hold_id, &binding, edge.phase, None)
+        };
+        if let Err(error) = &result {
+            self.note_refusal(&caller, &format!("hotkey {}", binding.action), error);
+        }
+        let error = result.err().map(|e| {
+            let field = if e.message.starts_with("args") || e.message.starts_with("action:") {
+                ""
+            } else {
+                "action: "
+            };
+            hotkeys::bounded(
+                &format!("hotkeys.{}.{field}{}", edge.binding, e.message),
+                8192,
+            )
+        });
+        if let Some(message) = &error {
+            self.publish(Event::Warning {
+                message: format!("hotkeys.{} ({}): {message}", edge.binding, binding.action),
+            });
+        }
+        self.publish(Event::HotkeyFired {
+            binding: edge.binding,
+            action: binding.action,
+            source,
+            phase: edge.phase,
+            error,
+        });
     }
 
     pub(crate) fn refresh_hotkeys(&self) {
@@ -398,6 +513,9 @@ impl Daemon {
             warnings: warnings.clone(),
             ..Default::default()
         };
+        self.hotkeys
+            .current_generation
+            .store(generation, Ordering::Release);
         drop(registered);
         self.clear_hotkey_holds();
         let keys: Vec<_> = bindings
@@ -417,11 +535,26 @@ impl Daemon {
             .filter(|(_, binding)| is_cover(binding))
             .map(|(id, _)| id.clone())
             .collect();
+        let cover_ons: HashSet<String> = bindings
+            .iter()
+            .filter(|(_, binding)| is_cover_on(binding))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let shutter = self.cover.shutter();
+        let current_generation = self.hotkeys.current_generation.clone();
+        let pending_cover_on = self.hotkeys.pending_cover_on.clone();
         let overflow = self.hotkeys.overflow.clone();
         let urgent_overflow = self.hotkeys.urgent_overflow.clone();
         // Overflow is signalled by a separate flag; callbacks never block the
         // main thread, including while an output start/stop takes a long time.
         let on_key = Arc::new(move |edge: Edge| {
+            let cover_on = edge.phase == Phase::Press
+                && cover_ons.contains(&edge.binding)
+                && edge.generation == current_generation.load(Ordering::Acquire);
+            if cover_on {
+                // Close the Cover gate at once without waiting on the worker.
+                shutter.shut();
+            }
             let (sender, overflow) = if covers.contains(&edge.binding) {
                 (&urgent, &urgent_overflow)
             } else {
@@ -429,19 +562,28 @@ impl Daemon {
             };
             // The queue fits a whole profile's edges. A full queue is handled
             // below by the same enqueue path for focused input.
-            if sender
-                .try_send(Input::Key(
-                    edge,
-                    InputSource::Global,
-                    0,
-                    Instant::now(),
-                    None,
-                    Caller::local(),
-                    None,
-                ))
-                .is_err()
-            {
-                overflow.store(true, Ordering::Release);
+            match sender.try_send(Input::Key(
+                edge,
+                InputSource::Global,
+                0,
+                Instant::now(),
+                None,
+                Caller::local(),
+                None,
+            )) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {
+                    if cover_on {
+                        pending_cover_on.store(true, Ordering::Release);
+                    }
+                    overflow.store(true, Ordering::Release);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    isocast_diagnostics::diagnostic!(
+                        "error";
+                        "isocastd: hotkey worker disconnected; dropped global hotkey edge"
+                    );
+                }
             }
         });
         #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
@@ -646,18 +788,47 @@ impl Daemon {
     pub(crate) fn hotkeys_input(&self, params: InputParams, owner: u64) -> Result<Value, RpcError> {
         let chord = Chord::parse(&params.keys).map_err(|e| invalid(format!("keys: {e}")))?;
         let registered = self.hotkeys.registered.lock();
-        if registered.pending {
-            return Err(invalid(
-                "hotkeys: registration update in progress; retry after it completes",
-            ));
-        }
         let binding = registered
             .bindings
             .iter()
             .find(|(_, b)| Chord::parse(&b.keys).ok().as_ref() == Some(&chord));
+        let cover_on_press =
+            params.phase == Phase::Press && binding.is_some_and(|(_, b)| is_cover_on(b));
+        let release_hold = params.phase == Phase::Release && binding.is_some_and(|(_, b)| b.hold());
+        if !release_hold {
+            plugin_method_check("hotkeys_input")?;
+        }
+        if registered.pending && !cover_on_press {
+            return Err(invalid(
+                "hotkeys: registration update in progress; retry after it completes",
+            ));
+        }
         let Some((id, binding)) = binding else {
             return Ok(json!({"queued":false}));
         };
+        if !release_hold
+            && let Some(scope) = crate::PluginCaller::scope()
+            && let Some(message) = plugin_action_refusal(&scope, &binding.action)
+        {
+            return Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message,
+            });
+        }
+        if cover_on_press {
+            if let Some(error) = crate::callers::refusal(
+                &crate::callers::current(),
+                &Method::Cover(CoverParams {
+                    on: true,
+                    reason: None,
+                }),
+            ) {
+                return Err(error);
+            }
+            // Shut the gate immediately; never wait behind a stalled cover.off
+            // save or lose panic cover.on to urgent queue overflow.
+            self.cover.shut();
+        }
         let queue = if is_cover(binding) {
             &self.hotkeys.urgent
         } else {
@@ -666,34 +837,53 @@ impl Daemon {
         let sender = queue
             .get()
             .ok_or_else(|| invalid("hotkeys are not running"))?;
-        if sender
-            .try_send(Input::Key(
-                Edge {
-                    binding: id.clone(),
-                    generation: registered.generation,
-                    phase: params.phase,
-                },
-                InputSource::Focused,
-                owner,
-                Instant::now(),
-                crate::PluginCaller::scope(),
-                crate::callers::current(),
-                crate::callers::request_by(),
-            ))
-            .is_err()
-        {
-            if is_cover(binding) {
-                self.hotkeys.urgent_overflow.store(true, Ordering::Release);
-                return Err(invalid(
-                    "cover hotkey input queue full; pending cover actions will be cancelled",
-                ));
+        match sender.try_send(Input::Key(
+            Edge {
+                binding: id.clone(),
+                generation: registered.generation,
+                phase: params.phase,
+            },
+            InputSource::Focused,
+            owner,
+            Instant::now(),
+            crate::PluginCaller::scope(),
+            crate::callers::current(),
+            crate::callers::request_by(),
+        )) {
+            Ok(()) => Ok(json!({"queued":true})),
+            Err(mpsc::TrySendError::Full(_)) => {
+                if is_cover(binding) {
+                    if cover_on_press {
+                        self.hotkeys.pending_cover_on.store(true, Ordering::Release);
+                        self.hotkeys.urgent_overflow.store(true, Ordering::Release);
+                        return Ok(json!({"queued":true}));
+                    }
+                    self.hotkeys.urgent_overflow.store(true, Ordering::Release);
+                    return Err(invalid(
+                        "cover hotkey input queue full; pending cover actions will be cancelled",
+                    ));
+                }
+                self.hotkeys.overflow.store(true, Ordering::Release);
+                Err(invalid(
+                    "hotkeys input queue full; held keys will be released",
+                ))
             }
-            self.hotkeys.overflow.store(true, Ordering::Release);
-            return Err(invalid(
-                "hotkeys input queue full; held keys will be released",
-            ));
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                let is_cover_key = is_cover(binding);
+                drop(registered);
+                if cover_on_press {
+                    self.set_cover(crate::cover::Ask::On, None);
+                }
+                Err(RpcError {
+                    code: RpcError::FAILED,
+                    message: if is_cover_key {
+                        "cover hotkey worker is not running".into()
+                    } else {
+                        "hotkey worker is not running".into()
+                    },
+                })
+            }
         }
-        Ok(json!({"queued":true}))
     }
 
     fn clear_hotkey_holds(&self) {
@@ -718,6 +908,10 @@ impl Daemon {
         mute: bool,
         phase: Phase,
     ) -> Result<(), RpcError> {
+        if phase == Phase::Press {
+            self.refuse_hotkey_if_stopping()?;
+            plugin_method_check("apply")?;
+        }
         let mut state = self.state.lock();
         let setup = state
             .setup
@@ -748,12 +942,24 @@ impl Daemon {
         Ok(())
     }
 
+    fn refuse_hotkey_if_stopping(&self) -> Result<(), RpcError> {
+        if self.emergency.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+            return Err(RpcError {
+                code: RpcError::WRONG_STATE,
+                message: "the daemon is shutting down; wait for it to finish".into(),
+            });
+        }
+        Ok(())
+    }
+
     fn hotkey_patch(
         &self,
         revision: u64,
         patch: Value,
         message: Option<String>,
     ) -> Result<(), RpcError> {
+        self.refuse_hotkey_if_stopping()?;
+        plugin_method_check("apply")?;
         self.apply(ApplyParams {
             message,
             by: None,
@@ -775,6 +981,19 @@ impl Daemon {
     ) -> Result<(), RpcError> {
         let args = binding.arguments().map_err(invalid)?;
         let action = binding.action.as_str();
+        let release_hold = phase == Phase::Release && binding.hold();
+        if !release_hold
+            && let Some(scope) = crate::PluginCaller::scope()
+            && scope.revoked()
+        {
+            return Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message: format!(
+                    "the plugin {} was removed or turned off, so it can't call isocastd",
+                    scope.id
+                ),
+            });
+        }
         let method = match args {
             Arguments::Empty => match action {
                 "recording.start" => Method::Start(Box::default()),
@@ -805,14 +1024,46 @@ impl Daemon {
                     reason: None,
                 }),
                 "cover.toggle" => {
+                    plugin_method_check("cover")?;
+                    if let Some(error) = crate::callers::refusal(
+                        &crate::callers::current(),
+                        &Method::Cover(CoverParams {
+                            on: true,
+                            reason: None,
+                        }),
+                    ) {
+                        return Err(error);
+                    }
+                    if self.emergency.load(Ordering::SeqCst)
+                        || self.shutting_down.load(Ordering::SeqCst)
+                    {
+                        // During shutdown or emergency stop, Cover may turn
+                        // on, never off.
+                        if self.cover.on() || self.cover.status().on {
+                            return Err(RpcError {
+                                code: RpcError::WRONG_STATE,
+                                message: "the daemon is shutting down; Cover stays on".into(),
+                            });
+                        }
+                        self.set_cover(crate::cover::Ask::On, None);
+                        return Ok(());
+                    }
                     // Decided where changes to it are serialized, not here:
                     // two presses must not both see it off.
                     self.set_cover(crate::cover::Ask::Toggle, None);
                     return Ok(());
                 }
                 "studio.toggle" => {
+                    self.refuse_hotkey_if_stopping()?;
                     let mut state = self.state.lock();
                     if state.preview.is_some() {
+                        plugin_method_check("clear_preview")?;
+                        if let Some(error) = crate::callers::refusal(
+                            &crate::callers::current(),
+                            &Method::ClearPreview,
+                        ) {
+                            return Err(error);
+                        }
                         state.preview = None;
                         if let Some(engine) = &state.engine {
                             engine.set_preview(None);
@@ -821,10 +1072,20 @@ impl Daemon {
                         // get/hotkeys_get expose studio state to thin clients.
                         self.publish(Event::PreviewCleared);
                     } else {
+                        plugin_method_check("preview")?;
                         let scene = state
                             .scene
                             .clone()
                             .ok_or_else(|| invalid("studio.toggle: no program scene"))?;
+                        if let Some(error) = crate::callers::refusal(
+                            &crate::callers::current(),
+                            &Method::Preview {
+                                scene: scene.clone(),
+                                canvas: isocast_protocol::CanvasId::Main,
+                            },
+                        ) {
+                            return Err(error);
+                        }
                         drop(state);
                         self.preview(scene, isocast_protocol::CanvasId::Main)?;
                     }
@@ -910,6 +1171,8 @@ impl Daemon {
                         phase,
                     );
                 }
+                self.refuse_hotkey_if_stopping()?;
+                plugin_method_check("apply")?;
                 let state = self.state.read();
                 let setup = state
                     .setup
@@ -931,6 +1194,8 @@ impl Daemon {
                 );
             }
             Arguments::Item(args) => {
+                self.refuse_hotkey_if_stopping()?;
+                plugin_method_check("apply")?;
                 let state = self.state.read();
                 let setup = state
                     .setup
@@ -986,19 +1251,39 @@ impl Daemon {
                 collection: (action == "collection.switch").then_some(args.id),
             }),
             Arguments::Screenshot(args) => {
-                // Fired by a network caller: the file goes inside the folder
-                // roots (a guard rail, decision 26), written where checked.
+                self.refuse_hotkey_if_stopping()?;
+                plugin_method_check("snapshot")?;
+                let snap_params = SnapshotParams {
+                    source: None,
+                    scene: None,
+                    preview: false,
+                    width: None,
+                };
+                if let Some(error) = crate::callers::refusal(
+                    &crate::callers::current(),
+                    &Method::Snapshot(snap_params.clone()),
+                ) {
+                    return Err(error);
+                }
+                if crate::PluginCaller::current().is_some() {
+                    let folder = args.path.parent().unwrap_or(&args.path);
+                    let root = crate::plugin_root_of("args.path", folder)?;
+                    crate::plugin_folder_refusal("args.path", &root, &self.recording_roots())?;
+                }
+                // Fired by a network caller or plugin: the file goes inside
+                // the allowed roots, written where checked.
                 let path = self.checked_path(
                     "args.path",
                     &args.path.to_string_lossy(),
                     crate::roots::Access::Write,
                 )?;
-                let shot = self.snapshot(SnapshotParams {
-                    source: None,
-                    scene: None,
-                    preview: false,
-                    width: None,
-                })?;
+                let cover_before = (self.cover.gate.times(), self.cover.on());
+                let shot = self.snapshot(snap_params)?;
+                if (self.cover.gate.times(), self.cover.on()) != cover_before {
+                    return Err(failed(anyhow::anyhow!(
+                        "Cover changed during capture; try the screenshot again"
+                    )));
+                }
                 let png = base64::engine::general_purpose::STANDARD
                     .decode(shot.png_base64)
                     .map_err(|e| failed(e.into()))?;
@@ -1020,7 +1305,15 @@ impl Daemon {
         if let Some(error) = crate::callers::refusal(&crate::callers::current(), &method) {
             return Err(error);
         }
-        let response = self.call(Request::new(0, method));
+        if let Some(scope) = crate::PluginCaller::scope()
+            && let Some(message) = scope.refusal(&method)
+        {
+            return Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message,
+            });
+        }
+        let response = self.call(Request::new(0, method).with_by(crate::callers::request_by()));
         response.error.map_or(Ok(()), |mut error| {
             // A canvas that can't do it (none, or following the main one).
             if error.message.starts_with("canvas: ") {
@@ -1070,6 +1363,67 @@ impl Daemon {
 /// Whether `binding` is one of the cover's keys.
 fn is_cover(binding: &Binding) -> bool {
     binding.action.starts_with("cover.")
+}
+
+fn is_cover_on(binding: &Binding) -> bool {
+    binding.action == "cover.on"
+}
+
+/// The engine method grant(s) a plugin needs to bind or press `action`.
+pub(crate) fn action_methods(action: &str) -> Option<&'static [&'static str]> {
+    Some(match action {
+        "recording.start" => &["start"],
+        "recording.stop" => &["request_stop"],
+        "recording.toggle" => &["start", "request_stop"],
+        "recording.pause" => &["pause"],
+        "recording.resume" => &["resume"],
+        "recording.pause_toggle" => &["pause", "resume"],
+        "recording.split" => &["split"],
+        "recording.marker" => &["marker"],
+        "studio.toggle" => &["preview", "clear_preview"],
+        "cover.on" | "cover.off" | "cover.toggle" => &["cover"],
+        "streaming.start" => &["stream_start"],
+        "streaming.stop" => &["stream_stop"],
+        "streaming.toggle" => &["stream_start", "stream_stop"],
+        "replay.start" => &["replay_start"],
+        "replay.stop" => &["replay_stop"],
+        "replay.toggle" => &["replay_start", "replay_stop"],
+        "replay.save" => &["replay_save"],
+        "transition.take" | "transition.take_with" => &["take"],
+        "scene.switch" | "scene.switch_index" => &["switch_scene"],
+        "scene.preview" | "scene.preview_index" => &["preview"],
+        "item.show" | "item.hide" | "item.toggle" | "audio.mute" | "audio.unmute"
+        | "audio.toggle" | "audio.push_to_talk" | "audio.push_to_mute" | "transition.set" => {
+            &["apply"]
+        }
+        "source.zoom_to_mouse" => &["mouse_zoom"],
+        "program.screenshot" => &["snapshot"],
+        "profile.switch" | "collection.switch" => &["library_switch"],
+        _ => return None,
+    })
+}
+
+/// Why `scope` may not bind or fire hotkey `action`, if it may not.
+pub(crate) fn plugin_action_refusal(scope: &crate::plugins::Scope, action: &str) -> Option<String> {
+    let Some(methods) = action_methods(action) else {
+        return Some(format!("action {action:?} is unavailable to plugins"));
+    };
+    methods
+        .iter()
+        .find_map(|method| scope.method_refusal(method))
+}
+
+fn plugin_method_check(name: &str) -> Result<(), RpcError> {
+    let Some(scope) = crate::PluginCaller::scope() else {
+        return Ok(());
+    };
+    match scope.method_refusal(name) {
+        Some(message) => Err(RpcError {
+            code: RpcError::NOT_PERMITTED,
+            message,
+        }),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn check_audio(setup: &Setup, source: &str) -> Result<(), RpcError> {
@@ -1356,5 +1710,127 @@ mod tests {
         assert_ne!(next, first);
         assert_eq!(presses.release(&global), None);
         assert_eq!(presses.release(&new), Some(next));
+    }
+
+    #[test]
+    fn plugin_hotkeys_enforce_target_grants_and_allow_release_after_revoke() {
+        use isocast_protocol::plugin::Permissions;
+        let daemon = Arc::new(Daemon::default());
+        let setup = Setup::quick(&["tone".into()]).unwrap();
+        daemon.state.lock().setup = Some(setup);
+        let mk = |methods: &[&str]| {
+            Arc::new(crate::plugins::Scope::new(
+                "deck",
+                &Permissions {
+                    methods: methods.iter().map(|m| (*m).to_string()).collect(),
+                    ..Default::default()
+                },
+            ))
+        };
+        let bind = |action: &str, args: Value| Binding {
+            keys: "f13".into(),
+            action: action.into(),
+            args,
+        };
+        {
+            let _p = crate::PluginCaller::set(&mk(&["hotkeys_input"]));
+            for (action, args) in [
+                ("cover.off", json!({})),
+                ("cover.toggle", json!({})),
+                ("studio.toggle", json!({})),
+                ("streaming.start", json!({})),
+                ("audio.mute", json!({"source": "tone"})),
+                ("audio.push_to_talk", json!({"source": "tone"})),
+                (
+                    "program.screenshot",
+                    json!({"path": std::env::temp_dir().join("shot.png")}),
+                ),
+            ] {
+                let err = daemon
+                    .fire_hotkey("press:1", &bind(action, args), Phase::Press, None)
+                    .unwrap_err();
+                assert_eq!(err.code, RpcError::NOT_PERMITTED, "{action}: {err:?}");
+            }
+        }
+        // Cues invoke fire_hotkey with only the target grant (no hotkeys_input).
+        {
+            let _p = crate::PluginCaller::set(&mk(&["cue_set", "cover"]));
+            daemon
+                .fire_hotkey("cue:1", &bind("cover.on", json!({})), Phase::Press, None)
+                .unwrap();
+            assert!(daemon.cover.on());
+            let err = daemon
+                .hotkeys_input(
+                    InputParams {
+                        keys: "f13".into(),
+                        phase: Phase::Press,
+                    },
+                    1,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, RpcError::NOT_PERMITTED);
+        }
+        // A held push-key must still release after the plugin scope is revoked.
+        let ptt_scope = mk(&["hotkeys_input", "apply"]);
+        let ptt = bind("audio.push_to_talk", json!({"source": "tone"}));
+        {
+            let _p = crate::PluginCaller::set(&ptt_scope);
+            daemon
+                .fire_hotkey("press:9", &ptt, Phase::Press, None)
+                .unwrap();
+            assert!(daemon.state.read().hotkey_holds.contains_key("press:9"));
+            ptt_scope.revoke();
+            assert_eq!(
+                daemon
+                    .fire_hotkey("press:10", &ptt, Phase::Press, None)
+                    .unwrap_err()
+                    .code,
+                RpcError::NOT_PERMITTED
+            );
+            daemon
+                .fire_hotkey("press:9", &ptt, Phase::Release, None)
+                .unwrap();
+            assert!(!daemon.state.read().hotkey_holds.contains_key("press:9"));
+        }
+    }
+
+    #[test]
+    fn cover_on_shuts_gate_on_full_or_pending_and_shutdown_blocks_toggle_off() {
+        let daemon = Arc::new(Daemon::default());
+        let (urgent, _blocked) = mpsc::sync_channel(0);
+        assert!(daemon.hotkeys.urgent.set(urgent).is_ok());
+        {
+            let mut reg = daemon.hotkeys.registered.lock();
+            reg.pending = true;
+            reg.bindings = serde_json::from_value(json!({
+                "hide": {"keys": "f14", "action": "cover.on"}
+            }))
+            .unwrap();
+        }
+        let reply = daemon
+            .hotkeys_input(
+                InputParams {
+                    keys: "f14".into(),
+                    phase: Phase::Press,
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!(reply["queued"], true);
+        assert!(daemon.cover.on());
+        assert!(daemon.hotkeys.pending_cover_on.load(Ordering::Acquire));
+
+        daemon.set_cover(crate::cover::Ask::On, None);
+        daemon.shutting_down.store(true, Ordering::SeqCst);
+        let toggle = Binding {
+            keys: "f15".into(),
+            action: "cover.toggle".into(),
+            args: json!({}),
+        };
+        let err = daemon
+            .fire_hotkey("press:1", &toggle, Phase::Press, None)
+            .unwrap_err();
+        assert_eq!(err.code, RpcError::WRONG_STATE);
+        assert!(daemon.cover.on());
     }
 }

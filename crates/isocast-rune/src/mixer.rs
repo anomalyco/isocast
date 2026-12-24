@@ -61,6 +61,8 @@ fn edit_audio(s: &mut App, id: &str, fields: Value) {
 // keep the original mutes across switches from one solo to another.
 struct Solo {
     id: String,
+    /// Whether the soloed source itself was muted while solo stayed active.
+    muted_self: bool,
     before: HashMap<String, bool>,
 }
 
@@ -72,17 +74,21 @@ fn solo(s: &App) -> Option<&Solo> {
         .sources
         .iter()
         .filter(|src| src.kind.has_audio())
-        .all(|src| !solo.before.contains_key(&src.id) || src.audio.muted == (src.id != solo.id))
+        .all(|src| {
+            let expected = src.id != solo.id || solo.muted_self;
+            !solo.before.contains_key(&src.id) || src.audio.muted == expected
+        })
         .then_some(solo)
 }
 
-fn change_mix(s: &mut App, solo_id: Option<&str>, mute: Option<(&str, bool)>) {
+fn change_mix(s: &mut App, solo_id: Option<&str>) {
     let Some(setup) = s.session.setup.as_deref() else {
         return;
     };
     let previous = solo(s);
     let mut next = solo_id.map(|id| Solo {
         id: id.into(),
+        muted_self: false,
         before: HashMap::new(),
     });
     let mut changes = Vec::new();
@@ -94,8 +100,6 @@ fn change_mix(s: &mut App, solo_id: Option<&str>, mute: Option<(&str, bool)>) {
         let muted = if let Some(target) = &mut next {
             target.before.insert(src.id.clone(), original);
             src.id != target.id
-        } else if let Some((_, on)) = mute.filter(|(id, _)| *id == src.id) {
-            on
         } else {
             original
         };
@@ -106,6 +110,18 @@ fn change_mix(s: &mut App, solo_id: Option<&str>, mute: Option<(&str, bool)>) {
     s.mixer.solo = next;
     if !changes.is_empty() {
         s.edit(json!({"sources": changes}));
+    }
+}
+
+/// Keep solo tracking accurate for a single-source mute without ever unmuting
+/// another source.
+fn note_mute(s: &mut App, id: &str, muted: bool) {
+    if solo(s).is_some_and(|active| active.id == id) {
+        if let Some(active) = &mut s.mixer.solo {
+            active.muted_self = muted;
+        }
+    } else if !muted || solo(s).is_none() {
+        s.mixer.solo = None;
     }
 }
 
@@ -122,7 +138,8 @@ fn press_mute(s: &mut App, id: &str) {
 fn toggle_mute(s: &mut App, id: &str) {
     if let Some(src) = source(s, id) {
         let muted = !src.audio.muted;
-        change_mix(s, None, Some((id, muted)));
+        note_mute(s, id, muted);
+        edit_audio(s, id, json!({"muted": muted}));
     }
 }
 
@@ -173,7 +190,7 @@ pub(crate) fn unmute(s: &mut App, id: &str) {
 fn toggle_solo(s: &mut App, id: &str) {
     if source(s, id).is_some() {
         let on = solo(s).is_none_or(|old| old.id != id);
-        change_mix(s, on.then_some(id), None);
+        change_mix(s, on.then_some(id));
     }
 }
 
@@ -453,25 +470,28 @@ fn strip(
         ));
     if !narrow {
         let on = a.monitor != Monitoring::Off;
-        let label = if on { "Stop monitoring" } else { "Monitor" };
-        let mut monitor = kit::icon(
-            format!("mixer:monitor:{id}"),
-            "headphones",
-            format!("{label} {name}"),
-            {
-                let id = id.clone();
-                move |s| {
-                    if let Some(src) = source(s, &id) {
-                        let mode = if src.audio.monitor == Monitoring::Off {
-                            Monitoring::MonitorAndOutput
-                        } else {
-                            Monitoring::Off
-                        };
-                        set_monitor(s, &id, mode);
+        let label = match a.monitor {
+            Monitoring::Off => format!("Monitor {name}"),
+            Monitoring::MonitorOnly => format!("Stop monitoring and mute {name}"),
+            Monitoring::MonitorAndOutput => format!("Stop monitoring {name}"),
+        };
+        let mut monitor = kit::icon(format!("mixer:monitor:{id}"), "headphones", label, {
+            let id = id.clone();
+            move |s| {
+                if let Some(src) = source(s, &id) {
+                    match src.audio.monitor {
+                        Monitoring::Off => set_monitor(s, &id, Monitoring::MonitorAndOutput),
+                        Monitoring::MonitorOnly => {
+                            // Leaving monitor-only puts the source back in
+                            // the program mix; mute it in the same patch.
+                            note_mute(s, &id, true);
+                            edit_audio(s, &id, json!({"monitor": Monitoring::Off, "muted": true}));
+                        }
+                        Monitoring::MonitorAndOutput => set_monitor(s, &id, Monitoring::Off),
                     }
                 }
-            },
-        )
+            }
+        })
         .size(22., 22.)
         .checked(on);
         if on {
@@ -643,10 +663,8 @@ pub fn dock(s: &App) -> El {
     if let Some(active) = solo {
         let name = source(s, &active.id).map_or(active.id.as_str(), model::source_name);
         tools.push_child(
-            kit::quiet("mixer:clear-solo", "End Solo", |s| {
-                change_mix(s, None, None)
-            })
-            .help(format!("Restore the mix before soloing {name}")),
+            kit::quiet("mixer:clear-solo", "End Solo", |s| change_mix(s, None))
+                .help(format!("Restore the mix before soloing {name}")),
         );
     }
     let footer = row()

@@ -44,12 +44,28 @@ struct Saved {
 const MAX_WAITING: usize = 16;
 
 #[derive(Default)]
-pub(super) struct ProjectorState {
-    saved: Mutex<Saved>,
+struct OwnerConnections {
     /// Each remote client's open connections, and a count of its
     /// disconnections (so a grace period ending after it came back and
     /// went again doesn't close its new projectors early).
-    connections: Mutex<HashMap<String, (usize, u64)>>,
+    counts: HashMap<String, (usize, u64)>,
+    /// Pending grace expirations by `client_id`: `(deadline, generation, name)`.
+    pending: HashMap<String, (std::time::Instant, u64, String)>,
+    timer_running: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ProjectorState {
+    saved: Mutex<Saved>,
+    connections: Arc<(Mutex<OwnerConnections>, Condvar)>,
+}
+
+impl Drop for ProjectorState {
+    fn drop(&mut self) {
+        let mut conn = self.connections.0.lock();
+        conn.pending.clear();
+        self.connections.1.notify_one();
+    }
 }
 
 /// How long a remote client's projectors outlive its last connection: a
@@ -58,6 +74,22 @@ const OWNER_GRACE: Duration = Duration::from_secs(20);
 
 fn path() -> PathBuf {
     isocast_protocol::api::setup_path().with_extension("projectors.json")
+}
+
+fn check_remote_owner(projector: &Projector) -> Result<(), RpcError> {
+    if let isocast_protocol::caller::Origin::Remote { client_id, .. } = callers::current().origin
+        && projector.owner.as_deref() != Some(client_id.as_str())
+    {
+        return Err(RpcError {
+            code: RpcError::NOT_PERMITTED,
+            message: format!(
+                "id: {:?} belongs to another computer; a remote client can only change its own \
+                 projectors",
+                projector.id
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn invalid(message: impl Into<String>) -> RpcError {
@@ -301,14 +333,12 @@ impl Daemon {
             Err(_) => canvas,
         };
         // The live setup's canvases (#120), for the checks below.
-        let canvas_ids: Vec<CanvasId> = {
-            let state = self.state.lock();
-            state
-                .setup
-                .as_ref()
-                .map(|s| s.canvas_ids())
-                .unwrap_or_else(|| vec![CanvasId::Main])
-        };
+        let state = self.state.read();
+        let canvas_ids: Vec<CanvasId> = state
+            .setup
+            .as_ref()
+            .map(|s| s.canvas_ids())
+            .unwrap_or_else(|| vec![CanvasId::Main]);
         let listed = || {
             canvas_ids
                 .iter()
@@ -405,7 +435,6 @@ impl Daemon {
             }
         };
         {
-            let state = self.state.lock();
             let setup = state.setup.as_ref();
             let has_vertical = setup.is_some_and(|s| s.vertical.is_some());
             if (vertical || params.vertical == Some(true)) && !has_vertical {
@@ -469,6 +498,7 @@ impl Daemon {
                 _ => {}
             }
         }
+        drop(state);
         if let Some(frame) = params.frame
             && !(frame.width > 0.0 && frame.height > 0.0)
         {
@@ -476,15 +506,33 @@ impl Daemon {
                 "frame: width and height must be more than 0 (points)",
             ));
         }
+        // Opened by another computer: its app shows it on its own displays
+        // (decision 24), so never resolve or prune against this engine's.
+        let remote_owner = match callers::current().origin {
+            isocast_protocol::caller::Origin::Remote {
+                client_id, name, ..
+            } => Some((client_id, name)),
+            _ => None,
+        };
+        let is_remote = remote_owner.is_some();
         // Resolve explicit and remembered targets against one inventory,
         // before taking the lock: listing displays asks macOS.
-        let attached = displays();
-        let display = match params.display.as_deref() {
-            Some(query) => Some(find_display(&attached, query)?.id.clone()),
-            None if params.fullscreen == Some(true) => {
-                attached.iter().find(|d| d.main).map(|d| d.id.clone())
-            }
-            None => None,
+        let (attached, display) = if is_remote {
+            (Vec::new(), params.display.clone())
+        } else {
+            let attached = displays();
+            let display = match params.display.as_deref() {
+                Some(query) => Some(find_display(&attached, query)?.id.clone()),
+                None if params.fullscreen == Some(true) => {
+                    attached.iter().find(|d| d.main).map(|d| d.id.clone())
+                }
+                None => None,
+            };
+            (attached, display)
+        };
+        let (owner, owner_name) = match remote_owner {
+            Some((id, name)) => (Some(id), Some(name)),
+            None => (None, None),
         };
         let mut projector = Projector {
             id: String::new(),
@@ -498,21 +546,11 @@ impl Daemon {
             canvases: tile_canvases.clone().unwrap_or_default(),
             placement: Placement::default(),
             shown: false,
-            owner: None,
-            owner_name: None,
+            owner,
+            owner_name,
         };
-        // Opened by another computer: its app shows it (decision 24).
-        if let isocast_protocol::caller::Origin::Remote {
-            client_id, name, ..
-        } = callers::current().origin
-        {
-            projector.owner = Some(client_id);
-            projector.owner_name = Some(name);
-        }
         let opened = {
             let mut saved = self.projectors.saved.lock();
-            // Opened again by hand: no longer waiting for its display.
-            saved.waiting.retain(|p| !p.same_view(&projector));
             // An open/move can precede the app's first placement report.
             let remembered = saved
                 .open
@@ -547,7 +585,7 @@ impl Daemon {
                     }
                     // Its display isn't connected: a window, rather than
                     // covering another display.
-                    if display_missing(&placement, &attached) {
+                    if !is_remote && display_missing(&placement, &attached) {
                         placement = Placement::default();
                     }
                     placement
@@ -555,7 +593,10 @@ impl Daemon {
             };
             // A window last on a display that isn't connected would open
             // off screen: the app places it afresh (#95).
-            if params.frame.is_none() && window_display_missing(&projector.placement, &attached) {
+            if !is_remote
+                && params.frame.is_none()
+                && window_display_missing(&projector.placement, &attached)
+            {
                 projector.placement.display = None;
                 projector.placement.frame = None;
             }
@@ -592,10 +633,12 @@ impl Daemon {
                     )));
                 }
             }
+            // Opened again by hand: no longer waiting for its display.
+            saved.waiting.retain(|p| !p.same_view(&projector));
             match saved.open.iter_mut().find(|p| p.same_view(&projector)) {
                 Some(open) => {
                     open.placement = projector.placement.clone();
-                    if projector.layout.is_some() {
+                    if params.layout.is_some() {
                         open.layout = projector.layout;
                     }
                     if params.vertical.is_some() {
@@ -643,7 +686,10 @@ impl Daemon {
                     }
                 },
                 (Some(id), false) => match saved.open.iter().position(|p| &p.id == id) {
-                    Some(index) => vec![saved.open.remove(index)],
+                    Some(index) => {
+                        check_remote_owner(&saved.open[index])?;
+                        vec![saved.open.remove(index)]
+                    }
                     None => {
                         let ids: Vec<&str> = saved.open.iter().map(|p| p.id.as_str()).collect();
                         return Err(invalid(format!(
@@ -694,6 +740,7 @@ impl Daemon {
                     }
                 )));
             };
+            check_remote_owner(open)?;
             // A transient native report without a monitor must not turn
             // a pinned full-screen projector into an unpinned one.
             if open.placement.fullscreen
@@ -717,54 +764,56 @@ impl Daemon {
 
     /// A display came: projectors waiting for it open again.
     pub(super) fn projectors_display_came(&self) {
+        if self.projectors.saved.lock().waiting.is_empty() {
+            return;
+        }
         self.projectors_waiting(&displays());
     }
 
     /// A display went away: full-screen projectors on it close.
     pub(super) fn projectors_display_gone(&self, id: &str, name: &str) {
-        let closing: Vec<String> = self
-            .projectors
-            .saved
-            .lock()
-            .open
-            .iter()
-            // This machine's displays: another computer's projectors are
-            // on its own.
-            .filter(|p| {
-                p.owner.is_none()
-                    && p.placement.fullscreen
-                    && p.placement
-                        .display
-                        .as_deref()
-                        .is_some_and(|target| same_display(target, id))
-            })
-            .map(|p| p.id.clone())
-            .collect();
-        for projector in closing {
-            let _ = self.projector_close(CloseParams {
-                id: Some(projector),
-                all: false,
-                reason: Some(format!("the display {name} was disconnected")),
-            });
+        let closed = {
+            let mut saved = self.projectors.saved.lock();
+            let (closing, kept): (Vec<Projector>, Vec<Projector>) =
+                std::mem::take(&mut saved.open).into_iter().partition(|p| {
+                    // This machine's displays: another computer's projectors
+                    // are on its own.
+                    p.owner.is_none()
+                        && p.placement.fullscreen
+                        && p.placement
+                            .display
+                            .as_deref()
+                            .is_some_and(|target| same_display(target, id))
+                });
+            saved.open = kept;
+            let closed = !closing.is_empty();
+            for projector in closing {
+                saved
+                    .placements
+                    .insert(key(&projector), projector.placement.clone());
+            }
+            closed
+        };
+        if closed {
+            self.projectors_changed(Some(format!("the display {name} was disconnected")));
         }
     }
 
     /// A remote client connected (each of its connections counts).
     pub(super) fn projector_owner_connected(&self, client_id: &str) {
-        self.projectors
-            .connections
-            .lock()
-            .entry(client_id.to_string())
-            .or_default()
-            .0 += 1;
+        let mut conn = self.projectors.connections.0.lock();
+        conn.counts.entry(client_id.to_string()).or_default().0 += 1;
+        if conn.pending.remove(client_id).is_some() {
+            self.projectors.connections.1.notify_one();
+        }
     }
 
     /// One of a remote client's connections ended: once it has none left
     /// for [`OWNER_GRACE`], its projectors close (decision 24).
     pub(super) fn projector_owner_disconnected(self: &Arc<Self>, client_id: &str, name: &str) {
         let generation = {
-            let mut connections = self.projectors.connections.lock();
-            let entry = connections.entry(client_id.to_string()).or_default();
+            let mut conn = self.projectors.connections.0.lock();
+            let entry = conn.counts.entry(client_id.to_string()).or_default();
             entry.0 = entry.0.saturating_sub(1);
             if entry.0 > 0 {
                 return;
@@ -782,25 +831,94 @@ impl Daemon {
         if !owns {
             return;
         }
+        let shared = self.projectors.connections.clone();
+        let spawn = {
+            let mut conn = shared.0.lock();
+            if !conn
+                .counts
+                .get(client_id)
+                .is_some_and(|(open, latest)| *open == 0 && *latest == generation)
+            {
+                return;
+            }
+            conn.pending.insert(
+                client_id.to_string(),
+                (
+                    std::time::Instant::now() + OWNER_GRACE,
+                    generation,
+                    name.to_string(),
+                ),
+            );
+            let spawn = !conn.timer_running;
+            conn.timer_running = true;
+            spawn
+        };
+        shared.1.notify_one();
+        if !spawn {
+            return;
+        }
         let daemon = Arc::downgrade(self);
-        let (client_id, name) = (client_id.to_string(), name.to_string());
-        let _ = std::thread::Builder::new()
+        let worker_shared = shared.clone();
+        let spawned = std::thread::Builder::new()
             .name("projector owner grace".into())
             .spawn(move || {
-                std::thread::sleep(OWNER_GRACE);
-                let Some(daemon) = daemon.upgrade() else {
-                    return;
-                };
-                let gone = daemon
-                    .projectors
-                    .connections
-                    .lock()
-                    .get(&client_id)
-                    .is_some_and(|(open, latest)| *open == 0 && *latest == generation);
-                if gone {
-                    daemon.projectors_close_owned(&client_id, &name);
+                struct TimerGuard<'a>(&'a Mutex<OwnerConnections>, bool);
+                impl Drop for TimerGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.1 {
+                            self.0.lock().timer_running = false;
+                        }
+                    }
+                }
+                let mut guard = TimerGuard(&worker_shared.0, true);
+                loop {
+                    let due = {
+                        let mut conn = worker_shared.0.lock();
+                        let now = std::time::Instant::now();
+                        let expired: Vec<String> = conn
+                            .pending
+                            .iter()
+                            .filter(|(_, (at, _, _))| *at <= now)
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        let mut due = Vec::new();
+                        for id in expired {
+                            if let Some((_, generation, name)) = conn.pending.remove(&id)
+                                && conn.counts.get(&id).is_some_and(|(open, latest)| {
+                                    *open == 0 && *latest == generation
+                                })
+                            {
+                                due.push((id, name));
+                            }
+                        }
+                        if due.is_empty() {
+                            match conn.pending.values().map(|(at, _, _)| *at).min() {
+                                None => {
+                                    conn.timer_running = false;
+                                    guard.1 = false;
+                                    return;
+                                }
+                                Some(next) => {
+                                    worker_shared
+                                        .1
+                                        .wait_for(&mut conn, next.saturating_duration_since(now));
+                                    continue;
+                                }
+                            }
+                        }
+                        due
+                    };
+                    let Some(daemon) = daemon.upgrade() else {
+                        return;
+                    };
+                    for (id, name) in due {
+                        daemon.projectors_close_owned(&id, &name);
+                    }
                 }
             });
+        if spawned.is_err() {
+            shared.0.lock().timer_running = false;
+        }
     }
 
     /// Close every projector a remote client opened.

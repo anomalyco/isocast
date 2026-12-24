@@ -64,6 +64,10 @@ impl Item {
         self.draft != self.original
     }
 
+    pub fn commit(&mut self) {
+        self.original = self.draft.clone();
+    }
+
     pub fn patch(&self, s: &App) -> Result<Value, String> {
         let stale = "The selected item changed. Revert to reload its transform.";
         if self.locked
@@ -88,10 +92,7 @@ impl Item {
                 if delta.keys().any(|k| now[k] != before[k]) {
                     return None;
                 }
-                Some(
-                    s.session
-                        .canvas_item_patch(&scene.id, chain, Value::Object(delta)),
-                )
+                crate::canvas::item_patch(s, scene, chain, Value::Object(delta))
             })
             .flatten()
             .ok_or_else(|| stale.into())

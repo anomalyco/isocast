@@ -3,7 +3,7 @@ use super::begin;
 use crate::{App, kit, model};
 use isocast_protocol::{
     Setup, Source,
-    api::{CapacityEstimate, CapacityParams, Method},
+    api::{CapacityEstimate, CapacityParams, Method, RpcError},
 };
 use rune::{El, TextStyle, col, row};
 use serde_json::{Value, json};
@@ -22,7 +22,12 @@ fn set(s: &mut App, id: &str, on: bool) {
     else {
         return;
     };
-    let mut ids = setup.recording.iso.sources.clone();
+    let iso = &setup.recording.iso;
+    let mut ids = if on && !iso.enabled {
+        Vec::new()
+    } else {
+        iso.sources.clone()
+    };
     ids.retain(|v| v != id);
     if on {
         ids.push(id.to_owned());
@@ -46,7 +51,10 @@ fn toggle(s: &mut App, id: &str) {
         return;
     }
     let id = id.to_owned();
-    let before = setup.recording.iso.sources.clone();
+    let before = (
+        setup.recording.iso.enabled,
+        setup.recording.iso.sources.clone(),
+    );
     s.sources.estimating = Some(id.clone());
     let params = CapacityParams {
         add_iso: Some(id.clone()),
@@ -63,18 +71,41 @@ fn toggle(s: &mut App, id: &str) {
             if enabled(setup, &id) {
                 return;
             }
-            if before != setup.recording.iso.sources {
+            if before.0 != setup.recording.iso.enabled || before.1 != setup.recording.iso.sources {
                 s.error("ISO recording changed. Choose the source again.");
                 return;
             }
-            let Some(admission) = result
-                .ok()
-                .and_then(|v| serde_json::from_value::<CapacityEstimate>(v).ok())
-                .and_then(|estimate| estimate.admission)
-            else {
-                // Engines without a capacity estimate still support ISO recording.
-                set(s, &id, true);
-                return;
+            let admission = match result {
+                Ok(value) => match serde_json::from_value::<CapacityEstimate>(value) {
+                    Ok(estimate) => match estimate.admission {
+                        Some(admission) => admission,
+                        None => {
+                            set(s, &id, true);
+                            return;
+                        }
+                    },
+                    Err(error) => {
+                        s.error(format!("Couldn’t check ISO capacity: {error}"));
+                        return;
+                    }
+                },
+                // Engines without a capacity estimate still support ISO
+                // recording. Keep INVALID_PARAMS until Windows/Linux daemons
+                // report UNSUPPORTED instead.
+                Err(error)
+                    if error.is_unknown_method()
+                        || matches!(
+                            error.code,
+                            Some(RpcError::UNSUPPORTED | RpcError::INVALID_PARAMS)
+                        ) =>
+                {
+                    set(s, &id, true);
+                    return;
+                }
+                Err(error) => {
+                    s.error(format!("Couldn’t check ISO capacity: {error}"));
+                    return;
+                }
             };
             let name = model::source_name(src).to_owned();
             if !admission.on {
@@ -90,6 +121,15 @@ fn toggle(s: &mut App, id: &str) {
                         s.toast(format!("{} · {detail}", admission.description));
                     }
                 });
+            } else {
+                if !admission.as_is {
+                    let reason = admission
+                        .reason
+                        .as_deref()
+                        .unwrap_or("Reloading the setup.");
+                    s.error(format!("Couldn’t record “{name}” separately. {reason}"));
+                }
+                s.reload();
             }
         },
     );

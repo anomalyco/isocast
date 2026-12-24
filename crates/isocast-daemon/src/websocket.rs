@@ -356,13 +356,44 @@ impl Engine for Bridge {
         let line = serde_json::to_string(&request).unwrap_or_default();
         let mut audit = diagnostics::ApiCall::new(&line, &caller.peer().unwrap_or_default());
         let method = callers::method_name(&request.method);
-        let response = match callers::refusal(&caller, &request.method) {
-            Some(error) => Response::err(Some(request.id), error),
+        let picture = matches!(request.method, Method::Snapshot(_) | Method::Frame(_));
+        let cover_before = picture.then(|| (daemon.cover.gate.times(), daemon.cover.on()));
+        let req_id = request.id;
+        let mut response = match callers::refusal(&caller, &request.method) {
+            Some(error) => Response::err(Some(req_id), error),
+            None if cover_before.is_some_and(|(_, on)| on) => Response::err(
+                Some(req_id),
+                RpcError {
+                    code: RpcError::NOT_PERMITTED,
+                    message: "Cover is on; screenshots and frames are refused over obs-websocket \
+                              while covered"
+                        .into(),
+                },
+            ),
             None => {
                 let _entered = callers::enter(caller.clone());
-                daemon.call(request)
+                match isocast_diagnostics::contain("obs-websocket request", || daemon.call(request))
+                {
+                    Ok(response) => response,
+                    Err(message) => {
+                        daemon.worker_failed(message.clone());
+                        Response::err(Some(req_id), failed(anyhow::anyhow!("{message}")))
+                    }
+                }
             }
         };
+        if response.error.is_none()
+            && let Some((generation, _)) = cover_before
+            && (daemon.cover.on() || daemon.cover.gate.times() != generation)
+        {
+            response = Response::err(
+                Some(req_id),
+                RpcError {
+                    code: RpcError::NOT_PERMITTED,
+                    message: "Cover changed during capture; screenshot withheld".into(),
+                },
+            );
+        }
         if let Some(error) = &response.error {
             daemon.note_refusal(&caller, &method, error);
         }

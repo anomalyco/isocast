@@ -20,9 +20,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FileRenameInformationEx, NtCreateFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, NTSTATUS, OBJ_CASE_INSENSITIVE,
-    RtlNtStatusToDosError, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_SUPPORTED, UNICODE_STRING,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_WRITE_PROTECT, NTSTATUS, OBJ_CASE_INSENSITIVE,
+    RtlNtStatusToDosError, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_INFO_CLASS,
+    STATUS_INVALID_PARAMETER, STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
@@ -37,6 +37,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{MetadataBlocked, OpenMode};
+
+pub(super) const WRITE_PROTECT_ERROR: i32 = ERROR_WRITE_PROTECT as i32;
 
 fn publication_error(error: io::Error) -> anyhow::Error {
     if isocast_protocol::fs::is_replace_busy(&error) {
@@ -366,7 +368,11 @@ fn rename_metadata_with(
     let mut status = set_info(info, bytes as u32, FileRenameInformationEx);
     if matches!(
         status,
-        STATUS_INVALID_INFO_CLASS | STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED
+        STATUS_INVALID_INFO_CLASS
+            | STATUS_INVALID_PARAMETER
+            | STATUS_NOT_SUPPORTED
+            | STATUS_INVALID_DEVICE_REQUEST
+            | STATUS_NOT_IMPLEMENTED
     ) {
         // Older kernels/filesystems may lack the extended class or flags.
         // Never fall back for access/sharing failures or other operational errors.
@@ -684,6 +690,10 @@ pub(super) fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<usize
     file.seek_write(buf, offset)
 }
 
+pub(super) fn sync_barrier(file: &File) -> io::Result<()> {
+    file.sync_data()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,6 +723,8 @@ mod tests {
             STATUS_INVALID_INFO_CLASS,
             STATUS_INVALID_PARAMETER,
             STATUS_NOT_SUPPORTED,
+            STATUS_INVALID_DEVICE_REQUEST,
+            STATUS_NOT_IMPLEMENTED,
             STATUS_ACCESS_DENIED,
             STATUS_SHARING_VIOLATION,
             STATUS_OBJECT_NAME_COLLISION,
@@ -746,6 +758,8 @@ mod tests {
                 STATUS_INVALID_INFO_CLASS,
                 STATUS_INVALID_PARAMETER,
                 STATUS_NOT_SUPPORTED,
+                STATUS_INVALID_DEVICE_REQUEST,
+                STATUS_NOT_IMPLEMENTED,
             ]
             .contains(&status)
             {

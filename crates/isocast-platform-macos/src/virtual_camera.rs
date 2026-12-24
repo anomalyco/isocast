@@ -15,6 +15,7 @@ unsafe extern "C" {
         error: *mut i32,
         stage: *mut i32,
     ) -> *mut c_void;
+    fn isocast_camera_ready(handle: *mut c_void) -> i32;
     fn isocast_camera_send(handle: *mut c_void, pixels: *const c_void, pts: i64) -> i32;
     fn isocast_camera_close(handle: *mut c_void);
     #[cfg(feature = "vcam-diagnostics")]
@@ -137,6 +138,9 @@ pub fn request_deactivation() -> Deactivation {
         Some(0) if said.contains("already absent") => Deactivation::Absent,
         Some(0) => Deactivation::Removed,
         Some(2) if said.starts_with("Restart macOS") => Deactivation::RestartNeeded,
+        Some(2) if said.starts_with("Approve macOS") => Deactivation::Failed(
+            "virtual_camera: approve macOS's request to remove Isocast Virtual Camera in System Settings, then try again".into(),
+        ),
         Some(2) => Deactivation::Failed(
             "virtual_camera: macOS didn't remove Isocast Virtual Camera (no administrator password in 3 minutes); try again".into(),
         ),
@@ -219,18 +223,44 @@ pub fn embedded_extension() -> Option<std::path::PathBuf> {
 }
 
 /// An activation request waiting for the user's approval in System Settings.
-pub struct ApprovalWait(std::process::Child);
+pub struct ApprovalWait(Option<std::process::Child>);
 
 impl ApprovalWait {
     /// Blocks until the user allows the extension (true), or the request
     /// fails or gives up after 15 minutes (false).
     pub fn wait(mut self) -> bool {
-        let ok = self.0.wait().is_ok_and(|status| status.success());
+        let ok = self
+            .0
+            .take()
+            .is_some_and(|mut child| child.wait().is_ok_and(|status| status.success()));
         if !ok {
             isocast_diagnostics::diagnostic!("warn"; "virtual camera: the activation request ended without approval");
         }
         ok
     }
+}
+
+impl Drop for ApprovalWait {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Whether `path` sits inside a top-level `/Applications/<name>.app` bundle,
+/// matching the camera extension's producer path check (not a subfolder like
+/// `/Applications/Sub/Isocast.app`).
+fn in_top_level_applications(path: &std::path::Path) -> bool {
+    let Ok(rest) = path.strip_prefix("/Applications") else {
+        return false;
+    };
+    let Some(std::path::Component::Normal(first)) = rest.components().next() else {
+        return false;
+    };
+    let name = first.to_string_lossy();
+    name.len() > 4 && name.ends_with(".app")
 }
 
 pub enum Activation {
@@ -255,10 +285,10 @@ pub fn request_activation() -> Activation {
             "virtual_camera: {NOT_INSTALLED}, and this engine doesn't carry it; run scripts/vcam-install.sh"
         ));
     };
-    // sysextd only activates extensions of apps in /Applications.
-    if !extension.starts_with("/Applications/") {
+    // sysextd and the extension's producer check require a top-level app in /Applications.
+    if !in_top_level_applications(&extension) {
         return Activation::Failed(
-            "virtual_camera: move Isocast into the Applications folder, then start the virtual camera again (macOS only activates camera extensions from there)".into(),
+            "virtual_camera: move Isocast directly into the Applications folder (not a subfolder), then start the virtual camera again".into(),
         );
     }
     let exe = match std::env::current_exe() {
@@ -300,7 +330,7 @@ pub fn request_activation() -> Activation {
             isocast_diagnostics::diagnostic!(
                 "virtual camera: macOS asked the user to allow the extension"
             );
-            return Activation::NeedsApproval(ApprovalWait(child));
+            return Activation::NeedsApproval(ApprovalWait(Some(child)));
         }
         match child.try_wait() {
             Ok(Some(status)) => {

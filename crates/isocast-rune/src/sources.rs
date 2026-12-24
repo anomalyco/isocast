@@ -477,8 +477,12 @@ fn key(s: &mut App, path: &str, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Command('c') => items::copy(s, path),
         Key::Command('v') => items::paste(s, None, false),
         Key::Command('d') => items::paste(s, Some(path), true),
-        Key::Command('g') if event.mods.shift => items::ungroup(s, path),
-        Key::Command('g') => items::group(s, path, None),
+        Key::Command('g') if event.mods.shift && crate::desktop::plain_command(event.mods) => {
+            items::ungroup(s, path)
+        }
+        Key::Command('g') if crate::desktop::plain_command(event.mods) => {
+            items::group(s, path, None)
+        }
         Key::Command('l') => items::toggle(s, path, "locked"),
         _ => return false,
     }

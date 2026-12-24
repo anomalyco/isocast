@@ -59,24 +59,89 @@ pub(super) fn calls(p: &State, source: &str) -> Vec<Method> {
     hide.chain(show).collect()
 }
 
-/// The source's list after a call, for the open draft.
-pub(super) fn answered(p: &mut State, source: &str, answer: Value) {
+pub(super) enum Step {
+    Hide(String),
+    Unhide(String),
+}
+
+pub(super) fn step(method: &Method) -> Option<Step> {
+    match method {
+        Method::HideApp(params) => Some(Step::Hide(params.app.clone())),
+        Method::UnhideApp(params) => Some(Step::Unhide(params.app.clone())),
+        _ => None,
+    }
+}
+
+fn put(source: &mut Value, apps: &[Value]) {
+    if apps.is_empty() {
+        if let Some(obj) = source.as_object_mut() {
+            obj.remove(FIELD);
+        }
+    } else {
+        source[FIELD] = Value::Array(apps.to_vec());
+    }
+}
+
+/// Replace only the draft's `hidden_apps` field (preserving pending picks and
+/// removals after a setup patch lands).
+pub(super) fn put_draft(p: &mut State, apps: Option<Value>) {
+    let items = apps
+        .as_ref()
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    put(&mut p.source, items);
+}
+
+/// The source's list after one call, updating only the finished entry in the
+/// open draft so a later failure in the same queue keeps pending edits.
+pub(super) fn answered(p: &mut State, source: &str, step: Option<&Step>, answer: Value) {
     let Ok(answer) = serde_json::from_value::<HiddenApps>(answer) else {
         return;
     };
-    if let Some(now) = answer.sources.into_iter().find(|s| s.source == source) {
-        set(p, json!(now.hidden_apps));
+    let Some(now) = answer.sources.into_iter().find(|s| s.source == source) else {
+        return;
+    };
+    let after: Vec<Value> = now.hidden_apps.into_iter().map(|app| json!(app)).collect();
+    let before = list(&p.original).to_vec();
+    put(&mut p.original, &after);
+    let mut draft = list(&p.source).to_vec();
+    match step {
+        Some(Step::Hide(path)) => {
+            let added: Vec<Value> = missing(&after, &before).cloned().collect();
+            let mut at = match draft
+                .iter()
+                .position(|app| app["path"].as_str() == Some(path.as_str()))
+            {
+                Some(i) => {
+                    draft.remove(i);
+                    i
+                }
+                None => draft.len(),
+            };
+            for app in added {
+                if !draft.iter().any(|other| same(&app, other)) {
+                    draft.insert(at, app);
+                    at += 1;
+                }
+            }
+        }
+        Some(Step::Unhide(id)) => {
+            draft.retain(|app| {
+                !app["id"]
+                    .as_str()
+                    .is_some_and(|other| other.eq_ignore_ascii_case(id))
+            });
+        }
+        None => return,
     }
+    put(&mut p.source, &draft);
 }
 
 /// The source hides `apps` now, and the draft too.
 pub(super) fn set(p: &mut State, apps: Value) {
-    for source in [&mut p.original, &mut p.source] {
-        match apps.as_array().is_none_or(Vec::is_empty) {
-            true => drop(source.as_object_mut().and_then(|s| s.remove(FIELD))),
-            false => source[FIELD] = apps.clone(),
-        }
-    }
+    let items = apps.as_array().map_or(&[][..], Vec::as_slice);
+    put(&mut p.original, items);
+    put(&mut p.source, items);
 }
 
 fn add(p: &mut State, app: Value) {

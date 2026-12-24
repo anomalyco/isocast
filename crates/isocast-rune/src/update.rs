@@ -27,8 +27,8 @@
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    automatic, available, busy, check_now, feed_url, set_automatic, staged, start, stopping_engine,
-    tick,
+    automatic, available, busy, check_busy, check_now, feed_url, next_wake, set_automatic, staged,
+    start, stopping_engine, tick,
 };
 
 #[cfg(windows)]
@@ -107,9 +107,12 @@ fn busy_with(
     {
         Some("the virtual camera")
     } else if replay_active
-        || status
-            .and_then(|s| s.replay.as_ref())
-            .is_some_and(|r| r.state == isocast_protocol::replay::ReplayState::Running)
+        || status.is_some_and(|s| {
+            s.replay
+                .iter()
+                .chain(s.canvases.iter().filter_map(|c| c.replay.as_ref()))
+                .any(|r| r.state == isocast_protocol::replay::ReplayState::Running)
+        })
     {
         Some("the replay buffer")
     } else {
@@ -135,6 +138,11 @@ mod mac {
 
     /// The menu item's tag, to find it again after the menu bar is rebuilt.
     const MENU_TAG: isize = 0x150CA57;
+
+    struct StaleCache {
+        daemon: Option<isocast_protocol::api::DaemonBuild>,
+        stale: Option<isocast_client::StaleEngine>,
+    }
 
     struct Sparkle {
         controller: Retained<AnyObject>,
@@ -170,6 +178,8 @@ mod mac {
         /// Replies from the engine that was just stopped on purpose keep
         /// arriving (failed) for a moment; until then they aren't errors.
         static QUIET_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+        /// Cached `stale_engine` result for the last seen `status.daemon`.
+        static STALE_CACHE: RefCell<Option<StaleCache>> = const { RefCell::new(None) };
     }
 
     define_class!(
@@ -198,6 +208,7 @@ mod mac {
                 match busy {
                     Some(what) if check == IN_BACKGROUND => {
                         DEFERRED.set(true);
+                        host::dispatch(|| {});
                         isocast_diagnostics::diagnostic!("info";
                             "updates: scheduled check waits until {what} stops");
                         if !error.is_null() {
@@ -230,6 +241,7 @@ mod mac {
                 STAGED.set(true);
                 TOLD.set(false);
                 RETRY_AT.set(None);
+                host::dispatch(|| {});
                 // The next main-window tick observes this request after
                 // Sparkle has received our postponement.
                 Bool::YES
@@ -265,11 +277,14 @@ mod mac {
             fn aborted(&self, _updater: &AnyObject, error: &AnyObject) {
                 if is_deferral(error) {
                     isocast_diagnostics::diagnostic!("info"; "updates: {}", describe(error));
-                } else {
-                    isocast_diagnostics::diagnostic!("warn";
-                        "updates: stopped: {}", describe(error));
-                    STAGED.set(false);
+                    return;
                 }
+                isocast_diagnostics::diagnostic!("warn";
+                    "updates: stopped: {}", describe(error));
+                STAGED.set(false);
+                INSTALL.with(|i| *i.borrow_mut() = None);
+                TOLD.set(false);
+                RETRY_AT.set(None);
                 recover_engine("the update was aborted");
             }
 
@@ -349,9 +364,20 @@ mod mac {
         });
         let replay = s.busy_replay
             || s.replay
-                .as_ref()
-                .is_some_and(|r| r.state == isocast_protocol::replay::ReplayState::Running);
+                .iter()
+                .chain(s.canvases.iter().filter_map(|c| c.replay.as_ref()))
+                .any(|r| r.state == isocast_protocol::replay::ReplayState::Running);
         super::busy_with(s.status.as_ref(), stream, camera, replay)
+    }
+
+    /// Like [`busy`], but also treats an unknown or disconnected engine as
+    /// busy so scheduled background checks wait until status is known. Never
+    /// used to gate `INSTALL`, which must proceed while `isocastd` is stopped.
+    pub fn check_busy(s: &Session) -> Option<&'static str> {
+        busy(s).or_else(|| {
+            (s.link != Some(daemon::Link::Connected) || s.status.is_none())
+                .then_some("the engine’s work")
+        })
     }
 
     /// Start Sparkle if this bundle carries it (released builds do).
@@ -440,6 +466,9 @@ mod mac {
     }
 
     pub fn set_automatic(on: bool) {
+        if !on {
+            DEFERRED.set(false);
+        }
         SPARKLE.with(|s| {
             if let Some(s) = s.borrow().as_ref() {
                 // SAFETY: as above; Sparkle keeps it in user defaults.
@@ -459,9 +488,38 @@ mod mac {
         });
     }
 
-    /// Every second: run a check that waited, and finish an update once
-    /// isocastd is idle.
+    /// How soon `tick` needs to run again on its own, or `None` when only a
+    /// session change or Sparkle callback can advance it.
+    pub fn next_wake() -> Option<Duration> {
+        let deadlines = [
+            INSTALLED_AT
+                .get()
+                .map(|at| at + Duration::from_secs(60) + Duration::from_millis(50)),
+            RETRY_AT.get(),
+            RESTART_PAUSE.get(),
+        ];
+        if deadlines.iter().all(Option::is_none) {
+            return None;
+        }
+        let now = Instant::now();
+        deadlines
+            .into_iter()
+            .flatten()
+            .map(|at| {
+                at.saturating_duration_since(now)
+                    .max(Duration::from_millis(50))
+            })
+            .min()
+    }
+
+    /// Run a check that waited, and finish an update once isocastd is idle.
     pub fn tick(s: &Session) {
+        if RETRY_AT.get().is_some_and(|at| Instant::now() >= at) {
+            RETRY_AT.set(None);
+        }
+        if RESTART_PAUSE.get().is_some_and(|at| Instant::now() >= at) {
+            RESTART_PAUSE.set(None);
+        }
         // Sparkle had the go-ahead a minute ago and the app still runs: the
         // installation didn't happen without an abort being reported.
         if INSTALLED_AT
@@ -480,7 +538,7 @@ mod mac {
             // The waiting installation supersedes a waiting check.
             DEFERRED.set(false);
         }
-        if busy.is_none() && DEFERRED.replace(false) {
+        if DEFERRED.get() && check_busy(s).is_none() && DEFERRED.replace(false) && automatic() {
             SPARKLE.with(|s| {
                 if let Some(s) = s.borrow().as_ref() {
                     isocast_diagnostics::diagnostic!("info"; "updates: running the check that waited");
@@ -505,10 +563,52 @@ mod mac {
             }
             return;
         }
-        if RETRY_AT.get().is_some_and(|at| Instant::now() < at) {
+        if RETRY_AT.get().is_some() {
             return;
         }
         finish();
+    }
+
+    /// Compare `status.daemon` against the bundled engine's `Info.plist` off
+    /// the UI thread, caching the result until `status.daemon` changes or the
+    /// link drops.
+    fn cached_stale(s: &Session) -> Option<isocast_client::StaleEngine> {
+        if s.link != Some(daemon::Link::Connected) {
+            STALE_CACHE.with(|c| *c.borrow_mut() = None);
+            return None;
+        }
+        let current = s.status.as_ref()?.daemon.as_ref();
+        let hit = STALE_CACHE.with(|c| {
+            let mut slot = c.borrow_mut();
+            if let Some(entry) = slot.as_ref()
+                && entry.daemon.as_ref() == current
+            {
+                return Some(entry.stale.clone());
+            }
+            *slot = Some(StaleCache {
+                daemon: current.cloned(),
+                stale: None,
+            });
+            None
+        });
+        if let Some(stale) = hit {
+            return stale;
+        }
+        let asked = current.cloned();
+        std::thread::spawn(move || {
+            let stale = isocast_client::stale_engine(asked.as_ref());
+            host::dispatch(move || {
+                STALE_CACHE.with(|c| {
+                    let mut slot = c.borrow_mut();
+                    if let Some(entry) = slot.as_mut()
+                        && entry.daemon == asked
+                    {
+                        entry.stale = stale;
+                    }
+                });
+            });
+        });
+        None
     }
 
     /// An engine older than the one this app bundles (left running from
@@ -523,18 +623,14 @@ mod mac {
         if !crate::engine::is_local() {
             return;
         }
-        if RESTART_PAUSE
-            .get()
-            .is_some_and(|until| Instant::now() < until)
-        {
+        if s.link != Some(daemon::Link::Connected) {
+            STALE_CACHE.with(|c| *c.borrow_mut() = None);
             return;
         }
-        let stale = s
-            .status
-            .as_ref()
-            .filter(|_| s.link == Some(daemon::Link::Connected))
-            .and_then(|status| isocast_client::stale_engine(status.daemon.as_ref()));
-        let Some(stale) = stale else { return };
+        if RESTART_PAUSE.get().is_some() {
+            return;
+        }
+        let Some(stale) = cached_stale(s) else { return };
         if let Some(what) = busy {
             // The shared local handshake already showed its busy notice.
             if !s.link_error.is_empty() {
@@ -662,6 +758,7 @@ mod mac {
                 _ => Stopped::Failed(format!("{error:#}")),
             };
         }
+        drop(client);
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             match isocast_client::Engine::Local.connect() {
@@ -676,11 +773,13 @@ mod mac {
         FINISHING.set(false);
         match result {
             Stopped::Done => {
-                isocast_diagnostics::diagnostic!("info"; "updates: isocastd stopped; installing");
                 let install = INSTALL.with(|i| i.borrow_mut().take());
                 if let Some(install) = install {
+                    isocast_diagnostics::diagnostic!("info"; "updates: isocastd stopped; installing");
                     INSTALLED_AT.set(Some(Instant::now()));
                     install.call(());
+                } else {
+                    recover_engine("the update was aborted while isocastd was stopping");
                 }
             }
             Stopped::Busy(what) => {

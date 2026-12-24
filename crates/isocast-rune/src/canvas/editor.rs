@@ -574,7 +574,7 @@ fn begin(s: &mut App, surface: Surface, d: &Drag) -> Option<Gesture> {
 /// A list containing an anonymous box is replaced as a whole by the
 /// protocol, rather than merged by id. Expand only those lists, from the
 /// inside out, preserving the other items exactly as the editor saw them.
-pub(super) fn item_patch(
+pub(crate) fn item_patch(
     s: &App,
     scene: &Scene,
     chain: &[&SceneItem],
@@ -587,12 +587,14 @@ pub(super) fn item_patch(
             .or_else(|| v["scene"].as_str())
     }
 
-    fn expand(items: &[Value], patch: &mut Value) -> Option<()> {
+    fn expand(items: &[Value], patch: &mut Value, depth: usize) -> Option<()> {
         let change = patch.get_mut(0)?;
         let id = key(change)?;
         let at = items.iter().position(|v| key(v) == Some(id))?;
-        if let Some(children) = change.get_mut("children") {
-            expand(items[at]["children"].as_array()?, children)?;
+        if depth > 0
+            && let Some(children) = change.get_mut("children")
+        {
+            expand(items[at]["children"].as_array()?, children, depth - 1)?;
         }
         if items.iter().any(|v| key(v).is_none()) {
             let mut full = items.to_vec();
@@ -610,7 +612,11 @@ pub(super) fn item_patch(
                 .as_array()?
                 .iter()
                 .find(|v| v["id"] == scene.id)?;
-            expand(raw["items"].as_array()?, &mut patch["scenes"][0]["items"])?;
+            expand(
+                raw["items"].as_array()?,
+                &mut patch["scenes"][0]["items"],
+                chain.len().saturating_sub(1),
+            )?;
             break;
         }
         siblings = &item.children;
@@ -723,7 +729,7 @@ pub fn key(s: &mut App, ev: &KeyEvent) -> bool {
     if s.canvas.menu.is_some() || !s.dialog.is_empty() || s.confirmation.is_some() {
         return false;
     }
-    if !ev.mods.shift && !ev.mods.alt {
+    if !ev.mods.shift && crate::desktop::plain_command(ev.mods) {
         for (key, action) in [
             ('e', "transform_edit"),
             ('f', "fit_screen"),

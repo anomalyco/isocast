@@ -16,6 +16,8 @@ use rune::{Cursor, El, ScrollSpec, Tx, col, el, row};
 use crate::palette::Item;
 use crate::{App, daemon, engine, kit, model, session::Session};
 
+#[cfg(test)]
+pub(crate) use tiles::key;
 pub use tiles::{targets, view};
 pub use window::placement;
 
@@ -23,8 +25,11 @@ pub use window::placement;
 pub struct State {
     viewer: Option<window::Viewer>,
     chrome: Cell<bool>,
+    chrome_top: Cell<f32>,
+    full_screen: Cell<bool>,
     list: Projectors,
     children: HashMap<String, window::Child>,
+    backoff: HashMap<String, f64>,
     // An event that passed an outstanding list read wins over its reply.
     generation: u64,
     reading: bool,
@@ -88,13 +93,21 @@ fn sync(s: &mut App, mut list: Projectors) {
     state
         .children
         .retain(|id, _| list.projectors.iter().any(|p| p.id == *id));
+    state
+        .backoff
+        .retain(|id, _| list.projectors.iter().any(|p| p.id == *id));
     if !s.headless {
         for p in &list.projectors {
             if let Some(child) = state.children.get(&p.id) {
                 if state.list.displays != list.displays || !state.list.projectors.contains(p) {
                     child.update(p, &list.displays);
                 }
+            } else if let Some(&until) = state.backoff.get(&p.id)
+                && s.now < until
+            {
+                state.refresh_at = state.refresh_at.min(until);
             } else {
+                state.backoff.remove(&p.id);
                 let child = window::Child::launch(p, &list.displays, s.waker.clone());
                 state.children.insert(p.id.clone(), child);
             }
@@ -196,18 +209,33 @@ fn close(s: &mut App, id: String) {
                     s.projectors.refresh_at = 0.0;
                 }
             }
-            Ok(_) => {}
+            Ok(_) => s.projectors.refresh_at = 0.0,
             Err(error) => {
                 // If the link failed after the native window exited, the
-                // next list must be able to launch that entry again.
-                if s.projectors
+                // next list must be able to launch that entry again, after a
+                // short backoff so a failing close cannot spin-respawn it.
+                let exited = s
+                    .projectors
                     .children
                     .get(&id)
-                    .is_some_and(window::Child::exited)
-                {
+                    .is_some_and(window::Child::exited);
+                if exited {
                     s.projectors.children.remove(&id);
                 }
-                s.projectors.refresh_at = 0.0;
+                if error.code == Some(isocast_protocol::api::RpcError::INVALID_PARAMS)
+                    && error.message.contains("isn't an open projector")
+                {
+                    s.projectors.backoff.remove(&id);
+                    s.projectors.refresh_at = 0.0;
+                    return;
+                }
+                if exited {
+                    let until = s.now + 2.0;
+                    s.projectors.backoff.insert(id, until);
+                    s.projectors.refresh_at = s.projectors.refresh_at.min(until);
+                } else {
+                    s.projectors.refresh_at = 0.0;
+                }
                 s.error(format!("Couldn’t close the projector: {error}"));
             }
         },

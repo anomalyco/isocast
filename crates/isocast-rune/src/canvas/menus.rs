@@ -147,7 +147,14 @@ fn records(s: &App, canvas: CanvasId) -> bool {
 /// Full-width top stage header. Chrome padding stays inside each zero-basis
 /// wing so `center` stays aligned with the midpoint of `width` even when only
 /// one side holds window controls (such as macOS traffic lights).
-pub(super) fn bar(width: f32, leading: f32, trailing: f32, left: El, center: El, right: El) -> El {
+pub(super) fn bar(
+    width: f32,
+    chrome: ChromeInsets,
+    trailing: f32,
+    left: El,
+    center: El,
+    right: El,
+) -> El {
     let wing = |pl: f32, pr: f32, end: bool, child: El| {
         let mut inner = row()
             .w_full()
@@ -169,18 +176,18 @@ pub(super) fn bar(width: f32, leading: f32, trailing: f32, left: El, center: El,
             .child(inner)
     };
     // macOS's buttons are centred lower than this row, at `LIGHTS`.
-    let drop = if leading + trailing > 0. {
+    let drop = if chrome.leading + chrome.trailing > 0. {
         2. * super::LIGHTS.1 + Chrome::TRAFFIC_LIGHT - HEAD
     } else {
         0.
     };
     row()
-        .absolute(0., 0.)
+        .absolute(0., chrome.top.max(0.))
         .size(width, HEAD)
         .pt(drop)
         .items_center()
         .clip_soft(0.)
-        .child(wing(EDGE + leading, 8., false, left))
+        .child(wing(EDGE + chrome.leading, 8., false, left))
         .child(center)
         .child(wing(8., EDGE + trailing, true, right))
 }
@@ -214,15 +221,12 @@ pub(super) fn header(
         .h(HEAD);
     if m.role == Role::Editor && !s.session.studio {
         let width = slot.w + 2. * slot.x;
-        let trailing = if width < stage_w - 1. {
-            0.
-        } else {
-            chrome.trailing
-        };
+        let trailing = (chrome.trailing - (stage_w - width).max(0.)).max(0.);
+        let bar_bottom = chrome.top.max(0.) + HEAD;
         let format = format!("{info} · Rec. 709");
         return bar(
             width,
-            chrome.leading,
+            chrome,
             trailing,
             hint(&format)
                 .key("canvas:editor:format")
@@ -238,8 +242,8 @@ pub(super) fn header(
             row()
                 .items_center()
                 .gap(10.)
-                .child(scale(s, zoom, width - 82. - trailing, HEAD))
-                .child(view_button(s, width - EDGE - trailing, HEAD)),
+                .child(scale(s, zoom, width - 82. - trailing, bar_bottom))
+                .child(view_button(s, width - EDGE - trailing, bar_bottom)),
         )
         .key("canvas:bar")
         .role("group")

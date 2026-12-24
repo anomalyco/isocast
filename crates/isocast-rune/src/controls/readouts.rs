@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use isocast_protocol::api::EngineState;
+use isocast_protocol::manifest::VideoRecoveryState;
 use isocast_protocol::stream::{StreamService, StreamState, StreamStatus};
 use isocast_protocol::{CanvasId, counted, plural};
 use rune::{Color, Cursor, El, Family, TextStyle, Tx, col, el, row};
@@ -66,11 +67,43 @@ fn live_stream(s: &App) -> Option<&StreamStatus> {
         .find(|x| matches!(x.state, StreamState::Live | StreamState::Reconnecting))
 }
 
-fn dropped(s: &App) -> u64 {
+#[derive(Default)]
+struct StreamTotals {
+    dropped: u64,
+    sent: u64,
+    outage: u64,
+    kbps: f64,
+}
+
+/// Every destination across main and extra canvases, without double-counting
+/// `session.stream` (which summarizes `session.streams`).
+fn all_streams(s: &App) -> impl Iterator<Item = &StreamStatus> {
+    let main = if s.session.streams.is_empty() {
+        s.session.stream.as_slice()
+    } else {
+        s.session.streams.as_slice()
+    };
+    main.iter()
+        .chain(extra_streams(s).flat_map(|(_, streams)| streams))
+}
+
+fn stream_totals(s: &App) -> StreamTotals {
+    all_streams(s)
+        .filter(|x| matches!(x.state, StreamState::Live | StreamState::Reconnecting))
+        .fold(StreamTotals::default(), |mut acc, x| {
+            acc.dropped = acc.dropped.saturating_add(x.dropped_frames);
+            acc.sent = acc.sent.saturating_add(x.frames_sent);
+            acc.outage = acc.outage.saturating_add(x.outage_frames);
+            acc.kbps += x.total_kbps;
+            acc
+        })
+}
+
+fn rec_dropped(s: &App) -> u64 {
     if recording(s) || s.session.finalizing() {
         live(s).map_or(0, |l| l.files.iter().map(|x| x.dropped_frames).sum())
     } else {
-        live_stream(s).map_or(0, |x| x.dropped_frames)
+        0
     }
 }
 
@@ -220,7 +253,37 @@ fn lcd(s: &App) -> El {
             )
         },
     ));
-    let drops = dropped(s);
+    let rec_on = recording(s) || s.session.finalizing();
+    let rec_drops = rec_dropped(s);
+    let net_drops = stream_totals(s).dropped;
+    let drops = rec_drops.saturating_add(net_drops);
+    let both = rec_on && stream.is_some();
+    let drop_label = if both && drops > 0 {
+        format!(
+            "{} dropped ({} recording, {} stream)",
+            counted(drops, "frame"),
+            count(rec_drops),
+            count(net_drops)
+        )
+    } else {
+        format!("{} dropped", counted(drops, "frame"))
+    };
+    let drop_help = if both {
+        format!(
+            "{} dropped in this take · {} dropped by the stream",
+            count(rec_drops),
+            count(net_drops)
+        )
+    } else if streaming {
+        "Frames dropped by the stream".to_owned()
+    } else {
+        "Frames dropped in this take".to_owned()
+    };
+    let drop_action: fn(&mut App) = if streaming || (both && rec_drops == 0 && net_drops > 0) {
+        stream_info
+    } else {
+        recording_info
+    };
     let drop_cell = clickable(
         cell(
             "DROPPED",
@@ -230,18 +293,10 @@ fn lcd(s: &App) -> El {
             88.,
         ),
         "lcd-dropped",
-        &format!("{} dropped", counted(drops, "frame")),
-        if streaming {
-            stream_info
-        } else {
-            recording_info
-        },
+        &drop_label,
+        drop_action,
     )
-    .help(if streaming {
-        "Frames dropped by the stream"
-    } else {
-        "Frames dropped in this take"
-    });
+    .help(drop_help);
     let cpu = status.and_then(|x| x.cpu_percent);
     let cpu_text = format!("{:.1}%", cpu.unwrap_or(0.));
     let lead = if cpu.is_none() || engine.is_none() {
@@ -500,14 +555,10 @@ fn summary(s: &App) -> (String, bool) {
         parts.push("Starting recording…".into());
     }
     if let Some(x) = live_stream(s) {
-        let n = session
-            .streams
-            .iter()
+        let n = all_streams(s)
             .filter(|x| x.state == StreamState::Live)
             .count();
-        let all = session
-            .streams
-            .iter()
+        let all = all_streams(s)
             .filter(|x| x.enabled || x.is_active())
             .count();
         let target = if all > 1 {
@@ -521,11 +572,12 @@ fn summary(s: &App) -> (String, bool) {
                 clock(x.elapsed_seconds)
             ));
         }
-        if x.outage_frames > 0 {
+        let outage = stream_totals(s).outage;
+        if outage > 0 {
             parts.push(format!(
                 "{} {} lost to outages",
-                count(x.outage_frames),
-                plural(x.outage_frames, "frame")
+                count(outage),
+                plural(outage, "frame")
             ));
         }
     } else if stream_on(s) || (s.session.busy_stream && s.controls.starting_stream) {
@@ -552,19 +604,36 @@ fn summary(s: &App) -> (String, bool) {
             _ => health(x).to_owned(),
         };
         // Its id only helps when there are others.
-        let others = session
-            .streams
-            .iter()
-            .chain(extra_streams(s).flat_map(|(_, streams)| streams))
-            .any(|y| y.id != x.id && (y.enabled || y.is_active()));
+        let others = all_streams(s)
+            .any(|y| (y.canvas, &y.id) != (x.canvas, &x.id) && (y.enabled || y.is_active()));
+        let who = if x.canvas.is_main() {
+            x.id.clone()
+        } else {
+            format!("{} {}", session.canvas_label(x.canvas), x.id)
+        };
         parts.insert(
             0,
             if others {
-                format!("{} · {said}", x.id)
+                format!("{who} · {said}")
             } else {
                 said
             },
         );
+        warn = true;
+    }
+    let stopped_files = crate::alerts::ended_outputs(s);
+    if !stopped_files.is_empty() {
+        let label = match stopped_files.as_slice() {
+            [one] => {
+                let state = match one.state {
+                    VideoRecoveryState::EndedEarly => "ended early",
+                    _ => "stopped",
+                };
+                format!("{} {state}", crate::alerts::output_label(s, &one.owner_id))
+            }
+            many => format!("{} recording files ended early", many.len()),
+        };
+        parts.insert(0, label);
         warn = true;
     }
     if let Some(cut) = status.and_then(|x| x.interrupted_streams.first()) {
@@ -649,9 +718,12 @@ fn readout(key: &str, text: String, color: Color, help: &str, action: fn(&mut Ap
 pub fn status(s: &App) -> El {
     let st = s.session.status.as_ref();
     let live = live(s);
-    let drops = dropped(s);
+    let rec_on = recording(s) || s.session.finalizing();
+    let rec_drops = rec_dropped(s);
+    let totals = stream_totals(s);
+    let drops = rec_drops.saturating_add(totals.dropped);
     let stream = live_stream(s);
-    let by_stream = !recording(s) && !s.session.finalizing() && stream.is_some();
+    let by_stream = !rec_on && stream.is_some();
     let info = if by_stream {
         stream_info
     } else {
@@ -728,19 +800,41 @@ pub fn status(s: &App) -> El {
             .truncate()
             .help(message),
     );
-    let drop_text = match stream.filter(|_| by_stream) {
-        Some(x) => format!("{} dropped ({:.1}%)", count(drops), drop_percent(x)),
-        None => format!("{} dropped", count(drops)),
-    };
+    let (drop_text, drop_help, drop_info): (String, &str, fn(&mut App)) =
+        if rec_on && stream.is_some() && drops > 0 {
+            (
+                format!(
+                    "{} rec · {} stream dropped",
+                    count(rec_drops),
+                    count(totals.dropped)
+                ),
+                "Dropped frames (recording and stream)",
+                if rec_drops == 0 {
+                    stream_info
+                } else {
+                    recording_info
+                },
+            )
+        } else if by_stream {
+            let pct = 100. * totals.dropped as f64
+                / totals.sent.saturating_add(totals.dropped).max(1) as f64;
+            (
+                format!("{} dropped ({pct:.1}%)", count(totals.dropped)),
+                "Dropped frames",
+                stream_info,
+            )
+        } else {
+            (format!("{} dropped", count(drops)), "Dropped frames", info)
+        };
     line.push_child(readout(
         "status-drops",
         drop_text,
         if drops > 0 { warning() } else { kit::dim() },
-        "Dropped frames",
-        info,
+        drop_help,
+        drop_info,
     ));
-    let kbps = if let Some(x) = stream {
-        x.total_kbps
+    let kbps = if stream.is_some() {
+        totals.kbps
     } else {
         live.and_then(|l| l.disk.as_ref())
             .map_or(0., |d| d.write_bytes_per_second * 8. / 1000.)
@@ -850,7 +944,14 @@ fn path_row(path: &Path) -> El {
     item
 }
 
-fn file_row(s: &App, source: &str, frames: u64, dropped: u64, gaps: u64) -> El {
+fn file_row(
+    s: &App,
+    source: &str,
+    frames: u64,
+    dropped: u64,
+    gaps: u64,
+    ended: Option<&str>,
+) -> El {
     let label = if source == "program" {
         "Program"
     } else {
@@ -860,13 +961,16 @@ fn file_row(s: &App, source: &str, frames: u64, dropped: u64, gaps: u64) -> El {
             .and_then(|x| model::find_source(x, source))
             .map_or(source, model::source_name)
     };
-    let details = format!(
+    let mut details = format!(
         "{} {} · {} dropped · {}",
         count(frames),
         plural(frames, "frame"),
         count(dropped),
         counted(gaps, "audio gap")
     );
+    if let Some(state) = ended {
+        details = format!("{state} · {details}");
+    }
     row()
         .w_full()
         .items_center()
@@ -878,11 +982,13 @@ fn file_row(s: &App, source: &str, frames: u64, dropped: u64, gaps: u64) -> El {
                 .truncate()
                 .help_when_truncated(label),
         )
-        .child(kit::muted(details).color(if dropped > 0 || gaps > 0 {
-            warning()
-        } else {
-            kit::dim()
-        }))
+        .child(
+            kit::muted(details).color(if ended.is_some() || dropped > 0 || gaps > 0 {
+                warning()
+            } else {
+                kit::dim()
+            }),
+        )
 }
 
 fn replay_details(s: &App) -> Option<El> {
@@ -967,13 +1073,22 @@ pub(super) fn recording_details(s: &App) -> El {
         if l.handover {
             body.push_child(kit::muted("Switching takes…"));
         }
+        let stopped_files = crate::alerts::ended_outputs(s);
         for f in &l.files {
+            let ended = stopped_files
+                .iter()
+                .find(|i| i.owner_id == f.source)
+                .map(|i| match i.state {
+                    VideoRecoveryState::EndedEarly => "Ended early",
+                    _ => "Stopped",
+                });
             body.push_child(file_row(
                 s,
                 &f.source,
                 f.frames,
                 f.dropped_frames,
                 f.audio_dropouts,
+                ended,
             ));
             if let Some(seconds) = f.committed_seconds {
                 body.push_child(kit::muted(format!(
@@ -1011,6 +1126,7 @@ pub(super) fn recording_details(s: &App) -> El {
                     f.frames,
                     f.dropped_frames,
                     f.audio_dropouts,
+                    None,
                 ));
                 body.push_child(path_row(&f.path));
             }

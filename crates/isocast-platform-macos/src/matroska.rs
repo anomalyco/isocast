@@ -5,8 +5,9 @@
 //! isn't read into memory. Cues aren't read: media sources and stingers
 //! always play from the start.
 
-use std::fs::File;
-use std::io::{BufReader, Read};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -79,8 +80,34 @@ const SEGMENT_CHILDREN: [u32; 8] = [
 /// The longest stated duration believed: 30 days, in nanoseconds.
 pub const MAX_DURATION_NS: u64 = 30 * 24 * 3600 * 1_000_000_000;
 
-/// The largest element read into memory (a frame, codec setup).
+/// The largest frame payload read into memory.
 const MAX_ELEMENT: u64 = 256 << 20;
+/// The largest `CodecPrivate` element read into memory.
+const MAX_CODEC_PRIVATE: u64 = 4 << 20;
+/// The largest EBML string element read into memory.
+const MAX_STRING: u64 = 4 << 10;
+/// The most tracks read from a file's track list.
+const MAX_TRACKS: usize = 128;
+
+/// Identity of an opened regular file for caching derived metadata.
+pub type FileKey = (u64, u64, i64, i64, u64);
+
+/// Open `path` without blocking on FIFOs or special files, rejecting anything
+/// other than a regular file.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<(File, Metadata)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, meta))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
@@ -168,9 +195,12 @@ pub struct Demuxer {
     /// recording), when it runs to the end of the file.
     segment_start: u64,
     segment_end: Option<u64>,
+    /// Where the first cluster starts (or the end of the header).
+    first_cluster: u64,
     /// Where the Cues are, if the file says.
     cues: Option<u64>,
     file_len: u64,
+    file_key: FileKey,
     /// Nanoseconds per timestamp tick.
     scale: u64,
     /// "webm" or "matroska".
@@ -189,16 +219,25 @@ pub struct Demuxer {
 impl Demuxer {
     /// Open `path` and read its header and tracks.
     pub fn open(path: &Path) -> Result<Self> {
-        let file =
-            File::open(path).with_context(|| format!("could not open {}", path.display()))?;
-        let file_len = file.metadata()?.len();
+        let (file, meta) =
+            open_regular(path).with_context(|| format!("could not open {}", path.display()))?;
+        let file_len = meta.len();
+        let file_key = (
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            file_len,
+        );
         let mut demuxer = Self {
             reader: BufReader::with_capacity(256 << 10, file),
             pos: 0,
             segment_start: 0,
             segment_end: None,
+            first_cluster: 0,
             cues: None,
             file_len,
+            file_key,
             scale: 1_000_000,
             doc_type: String::new(),
             duration: None,
@@ -209,6 +248,22 @@ impl Demuxer {
         };
         demuxer.read_header()?;
         Ok(demuxer)
+    }
+
+    /// Identity of the opened file (`dev, ino, mtime, mtime_nsec, len`).
+    pub fn file_key(&self) -> FileKey {
+        self.file_key
+    }
+
+    /// Return to the first cluster so this demuxer can be read again without
+    /// reopening and re-parsing the header.
+    pub fn rewind(&mut self) -> Result<()> {
+        self.reader.seek(SeekFrom::Start(self.first_cluster))?;
+        self.pos = self.first_cluster;
+        self.cluster = None;
+        self.queued.clear();
+        self.times_only = false;
+        Ok(())
     }
 
     /// Nanoseconds per timestamp tick.
@@ -230,10 +285,10 @@ impl Demuxer {
             bail!("not a Matroska or WebM file");
         }
         let size = size.context("the EBML header has no size")?;
-        let header_end = self.pos + size;
+        let header_end = self.bounded_end(size, self.file_len)?;
         let mut doc_type = String::new();
         while self.pos < header_end {
-            let (id, size) = self.child_header()?;
+            let (id, size) = self.child_header(header_end)?;
             if id == DOC_TYPE {
                 doc_type = self.string(size)?;
             } else {
@@ -249,11 +304,12 @@ impl Demuxer {
             let (id, size) = self.element_header()?;
             if id == SEGMENT {
                 self.segment_start = self.pos;
-                self.segment_end = size.map(|size| self.pos + size);
+                self.segment_end = size.map(|size| self.pos.saturating_add(size));
                 break;
             }
             self.skip(size.context("an element of unknown size before the segment")?)?;
         }
+        let limit = self.segment_limit();
         let mut have_tracks = false;
         loop {
             if self.at_segment_end() {
@@ -261,36 +317,42 @@ impl Demuxer {
             }
             let start = self.pos;
             let (id, size) = self.element_header()?;
+            if self.pos > limit {
+                bail!("an element header extends past the segment");
+            }
+            if id == CLUSTER {
+                // Blocks start here; read them from this cluster on.
+                self.seek(start)?;
+                break;
+            }
+            let size = self.known(size)?;
+            self.bounded_end(size, limit)?;
             match id {
-                INFO => self.read_info(self.known(size)?)?,
-                SEEK_HEAD => self.read_seek_head(self.known(size)?)?,
+                INFO => self.read_info(size)?,
+                SEEK_HEAD => self.read_seek_head(size)?,
                 CUES => {
                     self.cues = Some(start);
-                    self.skip(self.known(size)?)?;
+                    self.skip(size)?;
                 }
                 TRACKS => {
-                    self.read_tracks(self.known(size)?)?;
+                    self.read_tracks(size)?;
                     have_tracks = true;
                 }
-                CLUSTER => {
-                    // Blocks start here; read them from this cluster on.
-                    self.seek(start)?;
-                    break;
-                }
-                _ => self.skip(self.known(size)?)?,
+                _ => self.skip(size)?,
             }
         }
         if !have_tracks {
             bail!("has no track list before its first frames");
         }
+        self.first_cluster = self.pos;
         Ok(())
     }
 
     /// Note where the SeekHead says the Cues are.
     fn read_seek_head(&mut self, size: u64) -> Result<()> {
-        let end = self.pos + size;
+        let end = self.bounded_end(size, self.segment_limit())?;
         while self.pos < end {
-            let (id, size) = self.child_header()?;
+            let (id, size) = self.child_header(end)?;
             if id != SEEK {
                 self.skip(size)?;
                 continue;
@@ -298,7 +360,7 @@ impl Demuxer {
             let seek_end = self.pos + size;
             let (mut target, mut position) = (0, None);
             while self.pos < seek_end {
-                let (id, size) = self.child_header()?;
+                let (id, size) = self.child_header(seek_end)?;
                 match id {
                     SEEK_ID => target = self.uint(size)?,
                     SEEK_POSITION => position = Some(self.uint(size)?),
@@ -315,35 +377,38 @@ impl Demuxer {
     /// The time of the last frame of track `number` and the gap before
     /// it, found from the last cue point on (the Cues point at clusters
     /// that start with keyframes), without reading the whole file. `None`
-    /// if the file has no Cues. Moves the read position: use a demuxer of
-    /// its own.
+    /// if the file has no Cues. Moves the read position; call [`Self::rewind`]
+    /// before reading from the start again.
     pub fn last_frame(&mut self, number: u64) -> Result<Option<(i64, i64)>> {
-        let Some(cues) = self.cues.filter(|&cues| cues < self.file_len) else {
+        let limit = self.segment_limit();
+        let Some(cues) = self.cues.filter(|&cues| cues < limit) else {
             return Ok(None);
         };
-        self.seek(cues)?;
+        // Seek directly so a prior failed read cannot leave `pos` out of sync.
+        self.reader.seek(SeekFrom::Start(cues))?;
+        self.pos = cues;
         let (id, size) = self.element_header()?;
-        if id != CUES {
+        if id != CUES || self.pos > limit {
             return Ok(None);
         }
-        let end = self.pos + self.known(size)?;
+        let end = self.bounded_end(self.known(size)?, limit)?;
         let mut last_cluster = None;
         while self.pos < end {
-            let (id, size) = self.child_header()?;
+            let (id, size) = self.child_header(end)?;
             if id != CUE_POINT {
                 self.skip(size)?;
                 continue;
             }
             let point_end = self.pos + size;
             while self.pos < point_end {
-                let (id, size) = self.child_header()?;
+                let (id, size) = self.child_header(point_end)?;
                 if id != CUE_TRACK_POSITIONS {
                     self.skip(size)?;
                     continue;
                 }
                 let positions_end = self.pos + size;
                 while self.pos < positions_end {
-                    let (id, size) = self.child_header()?;
+                    let (id, size) = self.child_header(positions_end)?;
                     if id == CUE_CLUSTER_POSITION {
                         let position = self.uint(size)?;
                         last_cluster = last_cluster.max(Some(position));
@@ -356,31 +421,36 @@ impl Demuxer {
         let Some(cluster) = last_cluster else {
             return Ok(None);
         };
-        let Some(cluster) = self.segment_start.checked_add(cluster) else {
+        let Some(cluster) = self
+            .segment_start
+            .checked_add(cluster)
+            .filter(|&pos| pos < limit)
+        else {
             return Ok(None);
         };
         self.seek(cluster)?;
         self.cluster = None;
         self.queued.clear();
         self.times_only = true;
-        let mut times = Vec::new();
+        // Track only the two latest presentation times (H.264/HEVC frames
+        // are stored out of presentation order).
+        let (mut last, mut before) = (None::<i64>, None::<i64>);
         while let Some(packet) = self.next_packet(number)? {
-            times.push(packet.time);
+            let time = Some(packet.time);
+            if time >= last {
+                (before, last) = (last, time);
+            } else if time > before {
+                before = time;
+            }
         }
-        // In presentation order (H.264's frames are stored out of it).
-        times.sort_unstable();
-        Ok(match times[..] {
-            [] => None,
-            [only] => Some((only, 0)),
-            [.., before, last] => Some((last, last.saturating_sub(before))),
-        })
+        Ok(last.map(|last| (last, before.map_or(0, |before| last.saturating_sub(before)))))
     }
 
     fn read_info(&mut self, size: u64) -> Result<()> {
-        let end = self.pos + size;
+        let end = self.bounded_end(size, self.segment_limit())?;
         let mut duration = None;
         while self.pos < end {
-            let (id, size) = self.child_header()?;
+            let (id, size) = self.child_header(end)?;
             match id {
                 // Up to a second a tick, so times stay in range.
                 TIMESTAMP_SCALE => self.scale = self.uint(size)?.clamp(1, 1_000_000_000),
@@ -398,17 +468,20 @@ impl Demuxer {
     }
 
     fn read_tracks(&mut self, size: u64) -> Result<()> {
-        let end = self.pos + size;
+        let end = self.bounded_end(size, self.segment_limit())?;
         while self.pos < end {
-            let (id, size) = self.child_header()?;
+            let (id, size) = self.child_header(end)?;
             if id != TRACK_ENTRY {
                 self.skip(size)?;
                 continue;
             }
+            if self.tracks.len() >= MAX_TRACKS {
+                bail!("too many tracks (at most {MAX_TRACKS})");
+            }
             let entry_end = self.pos + size;
             let mut track = Track::new();
             while self.pos < entry_end {
-                let (id, size) = self.child_header()?;
+                let (id, size) = self.child_header(entry_end)?;
                 match id {
                     TRACK_NUMBER => track.number = self.uint(size)?,
                     TRACK_TYPE => {
@@ -420,7 +493,10 @@ impl Demuxer {
                     }
                     FLAG_ENABLED => track.enabled = self.uint(size)? != 0,
                     CODEC_ID => track.codec = self.string(size)?,
-                    CODEC_PRIVATE => track.private = self.bytes(size)?,
+                    CODEC_PRIVATE => {
+                        track.private =
+                            self.bytes_capped(size, MAX_CODEC_PRIVATE, "codec setup")?;
+                    }
                     DEFAULT_DURATION => track.default_duration = Some(self.uint(size)?),
                     CODEC_DELAY => track.codec_delay = self.uint(size)?,
                     CONTENT_ENCODINGS => {
@@ -429,15 +505,18 @@ impl Demuxer {
                     }
                     VIDEO => self.read_video(size, &mut track)?,
                     AUDIO => {
-                        let end = self.pos + size;
-                        while self.pos < end {
-                            let (id, size) = self.child_header()?;
+                        let audio_end = self.pos + size;
+                        while self.pos < audio_end {
+                            let (id, size) = self.child_header(audio_end)?;
                             match id {
                                 SAMPLING_FREQUENCY => track.sample_rate = self.float(size)?,
                                 OUTPUT_SAMPLING_FREQUENCY => {
                                     track.output_sample_rate = Some(self.float(size)?)
                                 }
-                                CHANNELS => track.channels = self.uint(size)? as u32,
+                                CHANNELS => {
+                                    track.channels = u32::try_from(self.uint(size)?)
+                                        .context("audio channel count out of range")?;
+                                }
                                 _ => self.skip(size)?,
                             }
                         }
@@ -445,25 +524,35 @@ impl Demuxer {
                     _ => self.skip(size)?,
                 }
             }
+            if track.kind == TrackKind::Other {
+                track.private.clear();
+                track.private.shrink_to_fit();
+            }
             self.tracks.push(track);
         }
         Ok(())
     }
 
     fn read_video(&mut self, size: u64, track: &mut Track) -> Result<()> {
-        let end = self.pos + size;
+        let end = self.bounded_end(size, self.segment_limit())?;
         while self.pos < end {
-            let (id, size) = self.child_header()?;
+            let (id, size) = self.child_header(end)?;
             match id {
-                PIXEL_WIDTH => track.width = self.uint(size)? as u32,
-                PIXEL_HEIGHT => track.height = self.uint(size)? as u32,
+                PIXEL_WIDTH => {
+                    track.width =
+                        u32::try_from(self.uint(size)?).context("video width out of range")?;
+                }
+                PIXEL_HEIGHT => {
+                    track.height =
+                        u32::try_from(self.uint(size)?).context("video height out of range")?;
+                }
                 ALPHA_MODE => track.alpha = self.uint(size)? == 1,
                 COLOUR => {
-                    let end = self.pos + size;
+                    let colour_end = self.pos + size;
                     // 2 ("unspecified") and 0 ("reserved"/unknown) say nothing.
                     let given = |code: u64| (code != 2 && code != 0).then_some(code);
-                    while self.pos < end {
-                        let (id, size) = self.child_header()?;
+                    while self.pos < colour_end {
+                        let (id, size) = self.child_header(colour_end)?;
                         match id {
                             MATRIX_COEFFICIENTS => {
                                 // 0 is identity (RGB) for the matrix, so keep it.
@@ -520,21 +609,33 @@ impl Demuxer {
                     Err(_) if self.segment_end.is_none() => return Ok(false),
                     Err(err) => return Err(err),
                 };
+                let limit = self.segment_limit();
+                if self.pos > limit {
+                    return Ok(false);
+                }
                 if id == CLUSTER {
-                    self.cluster = Some((0, size.map(|size| self.pos + size)));
+                    self.cluster = Some((0, size.map(|size| self.pos.saturating_add(size))));
                 } else {
                     match size {
-                        Some(size) => self.skip(size)?,
+                        Some(size) => {
+                            let Some(end) = self.pos.checked_add(size) else {
+                                bail!("an element size overflows");
+                            };
+                            if end > self.file_len {
+                                return Ok(false);
+                            }
+                            if end > limit {
+                                bail!("an element extends past the segment");
+                            }
+                            self.seek(end)?;
+                        }
                         None => return Ok(false),
                     }
                 }
                 continue;
             };
-            let ended = match cluster_end {
-                Some(end) => self.pos >= end,
-                None => self.at_segment_end(),
-            };
-            if ended {
+            let cluster_limit = cluster_end.unwrap_or(u64::MAX).min(self.segment_limit());
+            if self.pos >= cluster_limit {
                 self.cluster = None;
                 continue;
             }
@@ -554,9 +655,15 @@ impl Demuxer {
             let Some(size) = size else {
                 bail!("a block of unknown size at byte {start}");
             };
-            if self.pos + size > self.file_len {
+            let Some(elem_end) = self.pos.checked_add(size) else {
+                bail!("a block size overflows at byte {start}");
+            };
+            if elem_end > self.file_len {
                 // Cut off part way through this element.
                 return Ok(false);
+            }
+            if elem_end > cluster_limit {
+                bail!("a block extends past its cluster at byte {start}");
             }
             match id {
                 CLUSTER_TIMESTAMP => {
@@ -564,7 +671,7 @@ impl Demuxer {
                     self.cluster = Some((time, cluster_end));
                 }
                 SIMPLE_BLOCK => {
-                    if self.block_track()? != number {
+                    if self.block_track(size)? != number {
                         self.skip(size)?;
                         continue;
                     }
@@ -584,22 +691,28 @@ impl Demuxer {
 
     /// The track number at the start of a block, leaving the position
     /// where it was.
-    fn block_track(&mut self) -> Result<u64> {
+    fn block_track(&mut self, size: u64) -> Result<u64> {
+        if size == 0 {
+            bail!("an empty block");
+        }
         let start = self.pos;
-        let (number, _) = self.vint(false)?;
+        let (number, len) = self.vint(false)?;
+        if (len as u64) > size {
+            bail!("a block too short for its track number");
+        }
         self.seek(start)?;
         number.context("a block with no track number")
     }
 
     fn read_group(&mut self, number: u64, cluster_time: u64, size: u64) -> Result<bool> {
-        let end = self.pos + size;
+        let end = self.bounded_end(size, self.segment_limit())?;
         let mut block = None;
         let mut alpha = None;
         while self.pos < end {
-            let (id, size) = self.child_header()?;
+            let (id, size) = self.child_header(end)?;
             match id {
                 BLOCK => {
-                    if self.block_track()? != number {
+                    if self.block_track(size)? != number {
                         self.seek(end)?;
                         return Ok(false);
                     }
@@ -608,7 +721,7 @@ impl Demuxer {
                 BLOCK_ADDITIONS => {
                     let additions_end = self.pos + size;
                     while self.pos < additions_end {
-                        let (id, size) = self.child_header()?;
+                        let (id, size) = self.child_header(additions_end)?;
                         if id != BLOCK_MORE {
                             self.skip(size)?;
                             continue;
@@ -616,7 +729,7 @@ impl Demuxer {
                         let more_end = self.pos + size;
                         let (mut add_id, mut data) = (1, None);
                         while self.pos < more_end {
-                            let (id, size) = self.child_header()?;
+                            let (id, size) = self.child_header(more_end)?;
                             match id {
                                 BLOCK_ADD_ID => add_id = self.uint(size)?,
                                 BLOCK_ADDITIONAL if self.times_only => self.skip(size)?,
@@ -650,7 +763,7 @@ impl Demuxer {
     ) -> Result<()> {
         let mut at = 0;
         vint_at(block, &mut at, false).context("a block with no track number")?;
-        if block.len() < at + 3 {
+        if block.len() - at < 3 {
             bail!("a block too short for its header");
         }
         let relative = i16::from_be_bytes([block[at], block[at + 1]]);
@@ -663,12 +776,14 @@ impl Demuxer {
             0 => vec![&block[at..]],
             lacing => laced(&block[at..], lacing)?,
         };
-        let step = self
-            .tracks
-            .iter()
-            .find(|track| track.number == number)
-            .and_then(|track| track.default_duration)
-            .unwrap_or(0) as i64;
+        let step = i64::try_from(
+            self.tracks
+                .iter()
+                .find(|track| track.number == number)
+                .and_then(|track| track.default_duration)
+                .unwrap_or(0),
+        )
+        .unwrap_or(i64::MAX);
         let mut alpha = alpha;
         for (i, frame) in frames.into_iter().enumerate() {
             self.queued.push_back((
@@ -683,8 +798,24 @@ impl Demuxer {
         Ok(())
     }
 
+    fn segment_limit(&self) -> u64 {
+        self.segment_end.unwrap_or(u64::MAX).min(self.file_len)
+    }
+
     fn at_segment_end(&self) -> bool {
-        self.pos >= self.segment_end.unwrap_or(u64::MAX).min(self.file_len)
+        self.pos >= self.segment_limit()
+    }
+
+    fn bounded_end(&self, size: u64, limit: u64) -> Result<u64> {
+        let limit = limit.min(self.file_len);
+        let end = self
+            .pos
+            .checked_add(size)
+            .context("an element size overflows")?;
+        if end > limit {
+            bail!("an element extends past its parent or the end of the file");
+        }
+        Ok(end)
     }
 
     fn known(&self, size: Option<u64>) -> Result<u64> {
@@ -692,15 +823,39 @@ impl Demuxer {
     }
 
     fn seek(&mut self, pos: u64) -> Result<()> {
+        if pos > self.file_len {
+            bail!(
+                "a position ({pos}) past the end of the file ({})",
+                self.file_len
+            );
+        }
         if pos != self.pos {
-            self.reader.seek_relative(pos as i64 - self.pos as i64)?;
+            // Keep `seek_relative` when the delta fits in `i64` so small
+            // peeks like `block_track` stay inside `BufReader`'s buffer.
+            let delta = if pos >= self.pos {
+                i64::try_from(pos - self.pos).ok()
+            } else {
+                i64::try_from(self.pos - pos)
+                    .ok()
+                    .and_then(i64::checked_neg)
+            };
+            match delta {
+                Some(delta) => self.reader.seek_relative(delta)?,
+                None => {
+                    self.reader.seek(SeekFrom::Start(pos))?;
+                }
+            }
             self.pos = pos;
         }
         Ok(())
     }
 
     fn skip(&mut self, size: u64) -> Result<()> {
-        self.seek(self.pos + size)
+        let end = self
+            .pos
+            .checked_add(size)
+            .context("an element size overflows")?;
+        self.seek(end)
     }
 
     fn byte(&mut self) -> Result<u8> {
@@ -744,10 +899,16 @@ impl Demuxer {
     }
 
     /// A child element's header; children inside a known-size parent
-    /// must have known sizes.
-    fn child_header(&mut self) -> Result<(u32, u64)> {
+    /// must have known sizes and stay within `parent_end` and the file.
+    fn child_header(&mut self, parent_end: u64) -> Result<(u32, u64)> {
+        let limit = parent_end.min(self.file_len);
         let (id, size) = self.element_header()?;
-        Ok((id, self.known(size)?))
+        if self.pos > limit {
+            bail!("an element header extends past its parent");
+        }
+        let size = self.known(size)?;
+        self.bounded_end(size, limit)?;
+        Ok((id, size))
     }
 
     /// A block of `size` bytes: all of it, or (scanning for times) just
@@ -764,8 +925,15 @@ impl Demuxer {
     }
 
     fn bytes(&mut self, size: u64) -> Result<Vec<u8>> {
-        if size > MAX_ELEMENT {
-            bail!("an element of {size} bytes, larger than a frame can be");
+        self.bytes_capped(size, MAX_ELEMENT, "a frame")
+    }
+
+    fn bytes_capped(&mut self, size: u64, limit: u64, what: &str) -> Result<Vec<u8>> {
+        if size > limit {
+            bail!("an element of {size} bytes, larger than {what} can be");
+        }
+        if size > self.file_len.saturating_sub(self.pos) {
+            bail!("the file ends part way through");
         }
         let mut data = vec![0; size as usize];
         self.reader
@@ -775,28 +943,48 @@ impl Demuxer {
         Ok(data)
     }
 
+    fn read_small(&mut self, buf: &mut [u8]) -> Result<()> {
+        if (buf.len() as u64) > self.file_len.saturating_sub(self.pos) {
+            bail!("the file ends part way through");
+        }
+        self.reader
+            .read_exact(buf)
+            .context("the file ends part way through")?;
+        self.pos += buf.len() as u64;
+        Ok(())
+    }
+
     fn uint(&mut self, size: u64) -> Result<u64> {
         if size > 8 {
             bail!("an integer of {size} bytes");
         }
-        Ok(self
-            .bytes(size)?
+        let mut buf = [0u8; 8];
+        let slice = &mut buf[..size as usize];
+        self.read_small(slice)?;
+        Ok(slice
             .iter()
             .fold(0, |value, &byte| (value << 8) | u64::from(byte)))
     }
 
     fn float(&mut self, size: u64) -> Result<f64> {
-        let data = self.bytes(size)?;
         Ok(match size {
             0 => 0.0,
-            4 => f64::from(f32::from_be_bytes(data[..4].try_into()?)),
-            8 => f64::from_be_bytes(data[..8].try_into()?),
+            4 => {
+                let mut buf = [0u8; 4];
+                self.read_small(&mut buf)?;
+                f64::from(f32::from_be_bytes(buf))
+            }
+            8 => {
+                let mut buf = [0u8; 8];
+                self.read_small(&mut buf)?;
+                f64::from_be_bytes(buf)
+            }
             _ => bail!("a float of {size} bytes"),
         })
     }
 
     fn string(&mut self, size: u64) -> Result<String> {
-        let data = self.bytes(size)?;
+        let data = self.bytes_capped(size, MAX_STRING, "a string")?;
         let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
         Ok(String::from_utf8_lossy(&data[..end]).into_owned())
     }
@@ -808,8 +996,8 @@ const CUES_ID: u64 = CUES as u64;
 /// Whether `path` is an EBML file (Matroska or WebM), by its first bytes.
 pub fn sniff(path: &Path) -> bool {
     let mut magic = [0; 4];
-    File::open(path)
-        .and_then(|mut file| file.read_exact(&mut magic))
+    open_regular(path)
+        .and_then(|(mut file, _)| file.read_exact(&mut magic))
         .is_ok()
         && magic == EBML_MAGIC
 }
@@ -818,7 +1006,7 @@ pub fn sniff(path: &Path) -> bool {
 fn vint_at(data: &[u8], at: &mut usize, signed: bool) -> Option<(i64, usize)> {
     let first = *data.get(*at)?;
     let len = first.leading_zeros() as usize + 1;
-    if len > 8 || data.len() < *at + len {
+    if len > 8 || data.len() - *at < len {
         return None;
     }
     let mut value = u64::from(first) & (0xff >> len);
@@ -837,19 +1025,25 @@ fn vint_at(data: &[u8], at: &mut usize, signed: bool) -> Option<(i64, usize)> {
 
 /// The frames of a laced block's payload (after its header): Xiph (1),
 /// fixed-size (2) or EBML (3) lacing.
-fn laced(data: &[u8], lacing: u8) -> Result<Vec<&[u8]>> {
+pub(crate) fn laced(data: &[u8], lacing: u8) -> Result<Vec<&[u8]>> {
     let malformed = || anyhow::anyhow!("a malformed laced block");
+    if !matches!(lacing, 1..=3) {
+        return Err(malformed());
+    }
     let count = *data.first().ok_or_else(malformed)? as usize + 1;
     let mut at = 1;
+    if count == 1 {
+        return Ok(vec![&data[at..]]);
+    }
     let mut sizes = Vec::with_capacity(count);
     match lacing {
         1 => {
             for _ in 0..count - 1 {
-                let mut size = 0;
+                let mut size = 0usize;
                 loop {
                     let byte = *data.get(at).ok_or_else(malformed)?;
                     at += 1;
-                    size += byte as usize;
+                    size = size.checked_add(usize::from(byte)).ok_or_else(malformed)?;
                     if byte != 255 {
                         break;
                     }
@@ -858,28 +1052,33 @@ fn laced(data: &[u8], lacing: u8) -> Result<Vec<&[u8]>> {
             }
         }
         2 => {
-            let each = (data.len() - at) / count;
-            sizes.resize(count - 1, each);
+            let rest = data.len() - at;
+            if !rest.is_multiple_of(count) {
+                return Err(malformed());
+            }
+            sizes.resize(count - 1, rest / count);
         }
-        _ => {
+        3 => {
             let (first, _) = vint_at(data, &mut at, false).ok_or_else(malformed)?;
             let mut size = first;
-            sizes.push(size as usize);
+            sizes.push(usize::try_from(size).map_err(|_| malformed())?);
             for _ in 1..count - 1 {
                 let (delta, _) = vint_at(data, &mut at, true).ok_or_else(malformed)?;
-                size += delta;
-                if size < 0 {
-                    return Err(malformed());
-                }
-                sizes.push(size as usize);
+                size = size.checked_add(delta).ok_or_else(malformed)?;
+                sizes.push(usize::try_from(size).map_err(|_| malformed())?);
             }
         }
+        _ => unreachable!("checked above"),
     }
-    let used: usize = sizes.iter().sum();
-    if at + used > data.len() {
-        return Err(malformed());
+    let rest = data.len() - at;
+    let mut used = 0usize;
+    for &size in &sizes {
+        if size > rest - used {
+            return Err(malformed());
+        }
+        used += size;
     }
-    sizes.push(data.len() - at - used);
+    sizes.push(rest - used);
     let mut frames = Vec::with_capacity(count);
     for size in sizes {
         frames.push(&data[at..at + size]);

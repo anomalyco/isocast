@@ -107,16 +107,32 @@ fn load_identity() -> Result<(Identity, RemoteIdentity)> {
         )
 }
 
+const CERT_REJECTION_ALERTS: &[&str] = &[
+    "received fatal alert: AccessDenied",
+    "received fatal alert: BadCertificate",
+    "received fatal alert: CertificateUnknown",
+    "received fatal alert: CertificateRevoked",
+    "received fatal alert: CertificateExpired",
+    "received fatal alert: CertificateRequired",
+    "received fatal alert: UnsupportedCertificate",
+    "received fatal alert: UnknownCA",
+];
+
+fn is_auth_rejection(message: &str) -> bool {
+    message.contains("identity is not paired (or has changed)")
+        || CERT_REJECTION_ALERTS
+            .iter()
+            .any(|alert| message.contains(alert))
+}
+
 /// Whether connecting failed because the engine presented a key other than
-/// the one paired with (a reinstalled engine, or someone else at its
-/// address): the person must forget it and pair again. The pin verifier's
-/// refusal is the one way this shows (isocast-remote's tls.rs).
+/// the one paired with, or rejected this client's key with a fatal TLS
+/// certificate/access alert (for example after revocation): retrying cannot
+/// succeed until a person pairs again.
 pub fn identity_changed(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .to_string()
-            .contains("identity is not paired (or has changed)")
-    })
+    error
+        .chain()
+        .any(|cause| is_auth_rejection(&cause.to_string()))
 }
 
 pub fn identity() -> Result<RemoteIdentity> {
@@ -175,7 +191,13 @@ fn transport(
     for address in address(target)?.into_iter().take(8) {
         match isocast_remote::connect(address, config.clone()) {
             Ok(stream) => return Ok(stream),
-            Err(error) => last = Some(error),
+            Err(error) => {
+                let rejected = is_auth_rejection(&error.to_string());
+                last = Some(error);
+                if rejected {
+                    break;
+                }
+            }
         }
     }
     Err(last

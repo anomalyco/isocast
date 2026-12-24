@@ -187,6 +187,10 @@ impl MfAacEncoder {
         if samples.iter().any(|sample| !sample.is_finite()) {
             bail!("audio.samples: NaN and infinity are not valid PCM");
         }
+        self.try_encode_validated(samples)
+    }
+
+    fn try_encode_validated(&mut self, samples: &[f32]) -> Result<bool> {
         let pcm: Vec<i16> = samples
             .iter()
             .map(|sample| {
@@ -275,14 +279,43 @@ impl MfAacEncoder {
 
 impl AudioEncoder for MfAacEncoder {
     fn encode(&mut self, samples: &[f32]) -> Result<Vec<Vec<u8>>> {
-        if !self.try_encode(samples)? {
-            bail!("audio.samples: MF AAC queue is full; input was not accepted");
+        let channels = self.channels() as usize;
+        if !samples.len().is_multiple_of(channels) {
+            bail!("audio.samples: interleaved input must contain whole channel frames");
         }
-        // Do not remove valid output before a possible native failure: packet
-        // callers can still retrieve the entire valid prefix on the error path.
-        self.drain_ready()?;
-        // Every request above already handed its ready packets back.
-        let packets: Vec<Vec<u8>> = self.received.drain(..).map(|packet| packet.data).collect();
+        if samples.iter().any(|sample| !sample.is_finite()) {
+            bail!("audio.samples: NaN and infinity are not valid PCM");
+        }
+        let mut drained: Vec<AacPacket> = Vec::new();
+        let step = MAX_BATCH * channels;
+        let run = (|| -> Result<()> {
+            let mut push = |chunk: &[f32]| -> Result<()> {
+                if !self.try_encode_validated(chunk)? {
+                    bail!("audio.samples: MF AAC queue is full; input was not accepted");
+                }
+                self.drain_ready()?;
+                // Drain per chunk so earlier chunks do not stay counted in
+                // `held` against `DEBT_LIMIT` across a >MAX_BATCH call.
+                drained.extend(self.received.drain(..));
+                Ok(())
+            };
+            if samples.is_empty() {
+                push(samples)?;
+            } else {
+                for chunk in samples.chunks(step) {
+                    push(chunk)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = run {
+            // Preserve the entire valid prefix for packet callers on error.
+            for packet in drained.into_iter().rev() {
+                self.received.push_front(packet);
+            }
+            return Err(error);
+        }
+        let packets: Vec<Vec<u8>> = drained.into_iter().map(|packet| packet.data).collect();
         let Some(padding) = &mut self.padding else {
             return Ok(packets);
         };
@@ -960,5 +993,30 @@ mod tests {
             .map(|packet| padding.pad(192, packet.data).unwrap())
             .collect();
         assert_eq!(live, padded);
+    }
+
+    #[test]
+    fn live_encode_chunks_past_max_batch_and_validates_upfront() {
+        let all = chunks(2).concat();
+        assert!(all.len() / 2 > MAX_BATCH * 4);
+        let mut encoder = MfAacEncoder::streaming(&spec(2), || {}).unwrap();
+
+        // A non-finite sample after MAX_BATCH rejects before consuming chunk 0.
+        let mut invalid = all.clone();
+        invalid[MAX_BATCH * 2 + 3] = f32::NAN;
+        assert!(AudioEncoder::encode(&mut encoder, &invalid).is_err());
+        assert_eq!(encoder.stats().unwrap().accepted_frames, 0);
+
+        let single = AudioEncoder::encode(&mut encoder, &all).unwrap();
+        assert!(single.len() > DEBT_LIMIT as usize);
+        assert_eq!(encoder.stats().unwrap().accepted_frames, 76_443);
+        assert!(AudioEncoder::encode(&mut encoder, &[]).unwrap().is_empty());
+
+        let mut chunked_encoder = MfAacEncoder::streaming(&spec(2), || {}).unwrap();
+        let chunked: Vec<Vec<u8>> = chunks(2)
+            .iter()
+            .flat_map(|chunk| AudioEncoder::encode(&mut chunked_encoder, chunk).unwrap())
+            .collect();
+        assert_eq!(single, chunked);
     }
 }

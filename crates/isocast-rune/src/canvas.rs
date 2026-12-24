@@ -18,6 +18,7 @@ use isocast_protocol::{
 };
 use rune::{ChromeInsets, Color, Cx, El, col, el, row};
 
+pub(crate) use editor::item_patch;
 pub use editor::{edit_filter, edit_mask, key, leave_mask, mask_choices, nudge, shows};
 pub use menus::actions;
 pub use transforms::transform;
@@ -162,6 +163,7 @@ fn monitors(s: &App, viewport: Viewport) -> Vec<Monitor<'_>> {
         return monitors;
     }
     let chrome = s.canvas.chrome.get();
+    let inset_top = chrome.top.max(0.);
     let mut main = w;
     let mut extra = None;
     if !s.canvas.hide_extra
@@ -175,7 +177,7 @@ fn monitors(s: &App, viewport: Viewport) -> Vec<Monitor<'_>> {
         } else {
             (0.2, 0.6)
         };
-        let top = if chrome.trailing > 0. { HEAD } else { 0. };
+        let top = inset_top + if chrome.trailing > 0. { HEAD } else { 0. };
         let avail = (h - GAP - HEAD - top).max(0.);
         let sw = (w * width).min(avail * height * aspect);
         let sh = sw / aspect;
@@ -197,11 +199,12 @@ fn monitors(s: &App, viewport: Viewport) -> Vec<Monitor<'_>> {
     let program = session.on_air().and_then(|id| model::find_scene(setup, id));
     let actual = s.canvas.actual;
     if session.studio {
-        let top = if chrome.leading > 0. || chrome.trailing > 0. {
-            HEAD
-        } else {
-            GAP
-        };
+        let top = inset_top
+            + if chrome.leading > 0. || chrome.trailing > 0. {
+                HEAD
+            } else {
+                GAP
+            };
         let room = ((main - 4. * GAP - COLUMN) / 2.).max(0.);
         let height = (h - HEAD - top - GAP).max(0.);
         let fit = (room / source[0]).min(height / source[1]);
@@ -213,7 +216,7 @@ fn monitors(s: &App, viewport: Viewport) -> Vec<Monitor<'_>> {
         } else {
             source.map(|n| n * fit)
         };
-        let y = (HEAD + (h - HEAD - ph) / 2.).max(HEAD + top);
+        let y = (HEAD + inset_top + (h - HEAD - inset_top - ph) / 2.).max(HEAD + top);
         let left = GAP + room - pw;
         let right = main - GAP - room;
         monitors.push(Monitor {
@@ -234,12 +237,8 @@ fn monitors(s: &App, viewport: Viewport) -> Vec<Monitor<'_>> {
         });
     } else {
         let pad = GAP + 1.;
-        let bounds = [
-            pad,
-            HEAD + 1.,
-            (main - 2. * pad).max(0.),
-            (h - HEAD - pad - 1.).max(0.),
-        ];
+        let top = inset_top + HEAD + 1.;
+        let bounds = [pad, top, (main - 2. * pad).max(0.), (h - top - pad).max(0.)];
         monitors.push(Monitor {
             role: Role::Editor,
             canvas,
@@ -498,14 +497,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         });
     let frames = monitors(s, viewport);
     if s.session.setup.is_none() {
+        let top = chrome.top.max(0.) + HEAD;
         let w = (viewport.w - 2. * GAP)
             .max(0.)
-            .min((viewport.h - HEAD - GAP).max(0.) * 16. / 9.);
+            .min((viewport.h - top - GAP).max(0.) * 16. / 9.);
         let h = w * 9. / 16.;
         return stage
             .child(menus::bar(
                 viewport.w,
-                chrome.leading,
+                chrome,
                 chrome.trailing,
                 kit::muted("No format").shrink().min_w(0.).truncate(),
                 kit::muted("No scene"),
@@ -514,7 +514,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             .child(
                 el().absolute(
                     (viewport.w - w) / 2.,
-                    HEAD + (viewport.h - HEAD - GAP - h) / 2.,
+                    top + (viewport.h - top - GAP - h) / 2.,
                 )
                 .size(w, h)
                 .fill(Color::BLACK),

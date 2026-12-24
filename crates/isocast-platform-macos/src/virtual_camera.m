@@ -11,6 +11,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <bsm/audit.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <string.h>
+#include <time.h>
 
 bool isocast_camera_auth_parent(int fd) {
     uid_t uid; gid_t gid;
@@ -32,11 +36,33 @@ bool isocast_camera_auth_parent(int fd) {
 }
 
 #define CAMERA_UID CFSTR("D07A1962-6A48-4BD3-9074-DA9D25FC0141")
+// Matches Camera.swift's `4cc_isvw_glob_0000` custom device property.
+#define VIEWERS_SELECTOR ((CMIOObjectPropertySelector)0x69737677U)
+#define VCAM_POOL_LIMIT 8
+#define VIEWERS_POLL_IDLE_NS 250000000ULL
+#define VIEWERS_POLL_LIVE_NS 500000000ULL
+
+@interface IsocastViewerWatch : NSObject {
+@public
+    _Atomic int32_t dirty;
+}
+@property (nonatomic, strong) dispatch_queue_t queue;
+@property (nonatomic, copy) CMIOObjectPropertyListenerBlock block;
+@end
+@implementation IsocastViewerWatch
+@end
 
 typedef struct {
     CMIODeviceID device;
     CMIOStreamID stream;
     CMSimpleQueueRef queue;
+    CMVideoFormatDescriptionRef format;
+    CVPixelBufferPoolRef pool;
+    CFDictionaryRef pool_aux;
+    CFTypeRef viewer_watch;
+    bool has_viewers_prop;
+    bool has_viewers;
+    uint64_t viewers_checked_ns;
     uint32_t width, height, fps;
     uint64_t sequence;
 } IsocastCamera;
@@ -117,23 +143,141 @@ void *isocast_camera_open(uint32_t width, uint32_t height, uint32_t fps, int32_t
     if (!*error) *stage = 4;
     if (!*error) *error = set(camera->stream, kCMIOStreamPropertyFrameRate, sizeof(rate), &rate);
     if (!*error) { *stage = 5; *error = CMIOStreamCopyBufferQueue(camera->stream, altered, NULL, &camera->queue); }
-    if (!*error) { *stage = 6; *error = CMIODeviceStartStream(camera->device, camera->stream); }
+    bool started = false;
+    if (!*error) {
+        *stage = 6;
+        *error = CMIODeviceStartStream(camera->device, camera->stream);
+        started = (*error == 0);
+    }
+    // Re-read the active sink format and rate after starting to catch a race
+    // with another caller's `setStreamProperties` before the sink locked.
+    if (!*error) {
+        CMFormatDescriptionRef active = NULL;
+        OSStatus fs = get(camera->stream, kCMIOStreamPropertyFormatDescription, sizeof(active), &active);
+        bool format_ok = false;
+        if (!fs && active) {
+            CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(active);
+            format_ok = dims.width == (int32_t)width && dims.height == (int32_t)height
+                && CMFormatDescriptionGetMediaSubType(active) == kCVPixelFormatType_32BGRA;
+            CFRelease(active);
+        }
+        Float64 active_rate = 0;
+        OSStatus rs = get(camera->stream, kCMIOStreamPropertyFrameRate, sizeof(active_rate), &active_rate);
+        bool rate_ok = !rs && fabs(active_rate - rate) < 0.01;
+        if (!format_ok) { *stage = 3; *error = fs ? fs : -4; }
+        else if (!rate_ok) { *stage = 4; *error = rs ? rs : -4; }
+    }
+    if (!*error) {
+        @autoreleasepool {
+            NSDictionary *attrs = @{
+                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                (__bridge NSString *)kCVPixelBufferWidthKey: @(width),
+                (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
+                (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            };
+            CVReturn pr = CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)attrs, &camera->pool);
+            if (pr != kCVReturnSuccess || !camera->pool) {
+                *stage = 5;
+                *error = pr ? pr : -2;
+            } else {
+                NSDictionary *aux = @{
+                    (__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @(VCAM_POOL_LIMIT),
+                };
+                camera->pool_aux = (CFDictionaryRef)CFBridgingRetain(aux);
+            }
+        }
+    }
     if (*error) {
+        if (started) CMIODeviceStopStream(camera->device, camera->stream);
+        if (camera->pool) CFRelease(camera->pool);
+        if (camera->pool_aux) CFRelease(camera->pool_aux);
         if (camera->queue) CFRelease(camera->queue);
         free(camera); return NULL;
+    }
+    camera->has_viewers = true;
+    CMIOObjectPropertyAddress va = address(VIEWERS_SELECTOR);
+    if (CMIOObjectHasProperty(camera->device, &va)) {
+        camera->has_viewers_prop = true;
+        @autoreleasepool {
+            IsocastViewerWatch *watch = [IsocastViewerWatch new];
+            atomic_store_explicit(&watch->dirty, 1, memory_order_release);
+            watch.queue = dispatch_queue_create("dev.isocast.camera.viewers", DISPATCH_QUEUE_SERIAL);
+            __weak IsocastViewerWatch *weakWatch = watch;
+            watch.block = ^(UInt32 n, const CMIOObjectPropertyAddress *addrs) {
+                (void)n; (void)addrs;
+                IsocastViewerWatch *strong = weakWatch;
+                if (strong) atomic_store_explicit(&strong->dirty, 1, memory_order_release);
+            };
+            if (CMIOObjectAddPropertyListenerBlock(camera->device, &va, watch.queue, watch.block) == 0) {
+                camera->viewer_watch = CFBridgingRetain(watch);
+            }
+        }
     }
     return camera;
 }
 
+static void refresh_viewers(IsocastCamera *camera, uint64_t now) {
+    camera->viewers_checked_ns = now;
+    if (!camera->has_viewers_prop) { camera->has_viewers = true; return; }
+    bool prev = camera->has_viewers;
+    CMIOObjectPropertyAddress a = address(VIEWERS_SELECTOR);
+    UInt32 size = 0;
+    if (CMIOObjectGetPropertyDataSize(camera->device, &a, 0, NULL, &size) != 0 || size != sizeof(CFStringRef)) {
+        camera->has_viewers = true;
+        return;
+    }
+    CFStringRef value = NULL;
+    UInt32 used = 0;
+    if (CMIOObjectGetPropertyData(camera->device, &a, 0, NULL, sizeof(value), &used, &value) != 0
+        || used != sizeof(value) || !value) {
+        camera->has_viewers = true;
+        return;
+    }
+    camera->has_viewers = (CFGetTypeID(value) != CFStringGetTypeID()) || !CFEqual(value, CFSTR("0"));
+    CFRelease(value);
+    if (prev && !camera->has_viewers && camera->pool) {
+        CVPixelBufferPoolFlush(camera->pool, kCVPixelBufferPoolFlushExcessBuffers);
+    }
+}
+
+// 0: ready for a frame; 1: sink queue full; 2: no viewers and queue empty.
+int32_t isocast_camera_ready(void *handle) {
+    IsocastCamera *camera = handle;
+    int32_t queued = CMSimpleQueueGetCount(camera->queue);
+    if (queued >= CMSimpleQueueGetCapacity(camera->queue)) return 1;
+    if (camera->has_viewers_prop) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        bool dirty = (camera->viewers_checked_ns == 0);
+        if (camera->viewer_watch) {
+            IsocastViewerWatch *watch = (__bridge IsocastViewerWatch *)camera->viewer_watch;
+            if (atomic_exchange_explicit(&watch->dirty, 0, memory_order_acq_rel) != 0) dirty = true;
+        }
+        uint64_t interval = camera->has_viewers ? VIEWERS_POLL_LIVE_NS : VIEWERS_POLL_IDLE_NS;
+        if (dirty || now - camera->viewers_checked_ns >= interval) {
+            refresh_viewers(camera, now);
+        }
+        if (!camera->has_viewers && queued == 0) return 2;
+    }
+    return 0;
+}
+
 // Shared by real transport and the non-installing IOSurface probe. Checking
 // the actual sample's tags here also catches changes to pool attachments.
-static CMSampleBufferRef sample(CVPixelBufferRef pixels, int64_t pts, uint32_t fps) {
+static CMSampleBufferRef sample(CVPixelBufferRef pixels, int64_t pts, uint32_t fps, CMVideoFormatDescriptionRef *cached) {
     if (!CVPixelBufferGetIOSurface(pixels) || CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_32BGRA) return NULL;
     CVBufferSetAttachment(pixels, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(pixels, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(pixels, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     CMVideoFormatDescriptionRef format = NULL;
-    if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &format)) return NULL;
+    if (cached && *cached && CMVideoFormatDescriptionMatchesImageBuffer(*cached, pixels)) {
+        format = (CMVideoFormatDescriptionRef)CFRetain(*cached);
+    } else {
+        if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &format)) return NULL;
+        if (cached) {
+            if (*cached) CFRelease(*cached);
+            *cached = (CMVideoFormatDescriptionRef)CFRetain(format);
+        }
+    }
     CMSampleTimingInfo timing = { CMTimeMake(1, fps), CMTimeMake(pts, 1000000000), kCMTimeInvalid };
     CMSampleBufferRef buffer = NULL;
     OSStatus result = CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, format, &timing, &buffer);
@@ -141,31 +285,93 @@ static CMSampleBufferRef sample(CVPixelBufferRef pixels, int64_t pts, uint32_t f
     return result ? NULL : buffer;
 }
 
+static int32_t copy_into_pool(IsocastCamera *camera, CVPixelBufferRef src, CVPixelBufferRef *out) {
+    CVPixelBufferRef dst = NULL;
+    CVReturn pr = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, camera->pool, camera->pool_aux, &dst);
+    if (pr == kCVReturnWouldExceedAllocationThreshold) return 1;
+    if (pr != kCVReturnSuccess || !dst) return pr ? pr : -6;
+    if (CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        CFRelease(dst); return -6;
+    }
+    if (CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) {
+        CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+        CFRelease(dst); return -6;
+    }
+    const uint8_t *src_base = CVPixelBufferGetBaseAddress(src);
+    uint8_t *dst_base = CVPixelBufferGetBaseAddress(dst);
+    size_t src_row = CVPixelBufferGetBytesPerRow(src);
+    size_t dst_row = CVPixelBufferGetBytesPerRow(dst);
+    size_t row_bytes = (size_t)camera->width * 4;
+    size_t height = (size_t)camera->height;
+    bool ok = src_base && dst_base && src_row >= row_bytes && dst_row >= row_bytes;
+    if (ok) {
+        if (src_row == row_bytes && dst_row == row_bytes) {
+            memcpy(dst_base, src_base, row_bytes * height);
+        } else {
+            for (size_t y = 0; y < height; y++) {
+                memcpy(dst_base + y * dst_row, src_base + y * src_row, row_bytes);
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(dst, 0);
+    CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+    if (!ok) { CFRelease(dst); return -6; }
+    *out = dst;
+    return 0;
+}
+
 int32_t isocast_camera_send(void *handle, CVPixelBufferRef pixels, int64_t pts) {
     IsocastCamera *camera = handle;
     if (CVPixelBufferGetWidth(pixels) != camera->width || CVPixelBufferGetHeight(pixels) != camera->height) return -5;
+    if (!CVPixelBufferGetIOSurface(pixels) || CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_32BGRA) return -6;
     if (CMSimpleQueueGetCount(camera->queue) >= CMSimpleQueueGetCapacity(camera->queue)) return 1;
-    CMSampleBufferRef buffer = sample(pixels, pts, camera->fps);
+    // CMIO acknowledges enqueue, not release: copy into our own 8-buffer
+    // bounded pool before the parent recycles its IOSurface.
+    CVPixelBufferRef owned = NULL;
+    int32_t copied = copy_into_pool(camera, pixels, &owned);
+    if (copied != 0) return copied;
+    CMSampleBufferRef buffer = sample(owned, pts, camera->fps, &camera->format);
+    CFRelease(owned);
     if (!buffer) return -6;
     CMIOSampleBufferSetSequenceNumber(NULL, buffer, ++camera->sequence);
     CMIOSampleBufferSetDiscontinuityFlags(NULL, buffer, 0);
     OSStatus status = CMSimpleQueueEnqueue(camera->queue, buffer);
     // On success ownership goes to CMIO (CMSimpleQueue itself doesn't retain).
-    if (status) CFRelease(buffer);
-    return status;
+    if (status) {
+        CFRelease(buffer);
+        return status == kCMSimpleQueueError_QueueIsFull ? 1 : status;
+    }
+    return 0;
 }
 
 void isocast_camera_close(void *handle) {
     IsocastCamera *camera = handle;
-    CMIODeviceStopStream(camera->device, camera->stream);
-    const void *buffer;
-    while ((buffer = CMSimpleQueueDequeue(camera->queue))) CFRelease(buffer);
+    if (camera->viewer_watch) {
+        @autoreleasepool {
+            IsocastViewerWatch *watch = CFBridgingRelease(camera->viewer_watch);
+            camera->viewer_watch = NULL;
+            CMIOObjectPropertyAddress va = address(VIEWERS_SELECTOR);
+            CMIOObjectRemovePropertyListenerBlock(camera->device, &va, watch.queue, watch.block);
+        }
+    }
+    // Drain only when stop succeeded; otherwise CMIO may still dequeue from
+    // this single-consumer queue concurrently.
+    if (CMIODeviceStopStream(camera->device, camera->stream) == 0) {
+        const void *buffer;
+        while ((buffer = CMSimpleQueueDequeue(camera->queue))) CFRelease(buffer);
+    }
+    if (camera->format) CFRelease(camera->format);
+    if (camera->pool) {
+        CVPixelBufferPoolFlush(camera->pool, kCVPixelBufferPoolFlushExcessBuffers);
+        CFRelease(camera->pool);
+    }
+    if (camera->pool_aux) CFRelease(camera->pool_aux);
     CFRelease(camera->queue);
     free(camera);
 }
 
 int32_t isocast_camera_validate(CVPixelBufferRef pixels, int64_t pts, uint32_t fps) {
-    CMSampleBufferRef buffer = sample(pixels, pts, fps);
+    CMSampleBufferRef buffer = sample(pixels, pts, fps, NULL);
     if (!buffer) return -1;
     CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(buffer);
     CFTypeRef primaries = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_ColorPrimaries);
@@ -342,10 +548,17 @@ static int32_t camera_request(bool activate, bool wait) {
     return delegate.result;
 }
 
+static bool in_top_level_applications(NSString *bundlePath) {
+    NSString *prefix = @"/Applications/";
+    if (![bundlePath hasPrefix:prefix]) return false;
+    NSString *first = [bundlePath substringFromIndex:prefix.length].pathComponents.firstObject;
+    return first.length > 4 && [first hasSuffix:@".app"];
+}
+
 int32_t isocast_camera_manage(bool activate, bool wait) {
     @autoreleasepool {
-        if (![[NSBundle mainBundle].bundlePath hasPrefix:@"/Applications/"]) {
-            fprintf(stderr, "Install the signed Isocast host app in /Applications first; see docs/virtual-camera.md.\n");
+        if (!in_top_level_applications([NSBundle mainBundle].bundlePath)) {
+            fprintf(stderr, "Install the signed Isocast host app directly in /Applications first; see docs/virtual-camera.md.\n");
             return 1;
         }
         if (!activate) {

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::Context;
@@ -7,6 +7,7 @@ use isocast_protocol::counted;
 use isocast_protocol::library::{LibraryChange, LibraryImportObsParams};
 use isocast_protocol::obs::{Discovery, FoundCollection, FoundProfile, Imported, Unsupported};
 use isocast_protocol::optimize::ObsDiscoverParams;
+use isocast_protocol::stream::{StreamService, key_account};
 use rune::FileDialogOptions;
 
 use super::{
@@ -19,6 +20,9 @@ pub(super) struct State {
     found: Option<Discovery>,
     selected: BTreeSet<usize>,
     completed: BTreeSet<usize>,
+    /// Credential-store account -> OBS profile path whose key was copied, kept
+    /// across retries so a later profile cannot overwrite an earlier one's key.
+    copied_keys: BTreeMap<String, String>,
     move_key: bool,
 }
 
@@ -50,11 +54,57 @@ fn profile<'a>(found: &'a Discovery, c: &FoundCollection) -> Option<&'a FoundPro
     found.profiles.iter().find(|p| &p.path == path)
 }
 
+fn stream_account<'a>(
+    found: &'a Discovery,
+    c: &FoundCollection,
+) -> Option<(String, &'a FoundProfile)> {
+    if !engine::is_local() {
+        return None;
+    }
+    let p = profile(found, c)?;
+    let stream = p.stream.as_ref().filter(|stream| stream.key_in_file)?;
+    let service = stream.service?;
+    let server = (service == StreamService::Custom)
+        .then_some(stream.server.as_deref())
+        .flatten();
+    Some((key_account(service, server), p))
+}
+
 fn has_key(found: &Discovery, c: &FoundCollection) -> bool {
-    engine::is_local()
-        && profile(found, c)
-            .and_then(|p| p.stream.as_ref())
-            .is_some_and(|stream| stream.key_in_file && stream.service.is_some())
+    stream_account(found, c).is_some()
+}
+
+fn collision_note(p: &FoundProfile, account: &str) -> String {
+    format!(
+        "Only the first profile’s stream key is copied for “{account}”; {}’s key stays in OBS.",
+        p.name
+    )
+}
+
+fn key_collisions(state: &State, found: &Discovery) -> Vec<String> {
+    let mut seen = state.copied_keys.clone();
+    let mut warnings = Vec::new();
+    for &index in &state.selected {
+        let Some(c) = found.collections.get(index) else {
+            continue;
+        };
+        let Some((account, p)) = stream_account(found, c) else {
+            continue;
+        };
+        match seen.get(&account) {
+            Some(owner) if owner != &p.path => {
+                let warning = collision_note(p, &account);
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+            Some(_) => {}
+            None => {
+                seen.insert(account, p.path.clone());
+            }
+        }
+    }
+    warnings
 }
 
 fn record_notes(s: &mut App, unsupported: Vec<Unsupported>, notes: Vec<String>) {
@@ -104,11 +154,22 @@ fn next(s: &mut App) {
         import_one(s, file, move |s| complete(s, index));
         return;
     }
+    let (stream_key, claim, skipped) = if state.move_key
+        && let Some((account, p)) = stream_account(found, c)
+    {
+        match state.copied_keys.get(&account) {
+            None => (true, Some((account, p.path.clone())), None),
+            Some(owner) if owner == &p.path => (false, None, None),
+            Some(_) => (false, None, Some(collision_note(p, &account))),
+        }
+    } else {
+        (false, None, None)
+    };
     let job = LibraryImportObsParams {
         collection: Some(file),
         profile: c.profile.clone(),
         switch: first,
-        stream_key: state.move_key && has_key(found, c),
+        stream_key,
         ..Default::default()
     };
     call(
@@ -116,6 +177,14 @@ fn next(s: &mut App) {
         "Importing OBS collections…",
         Method::LibraryImportObs(Box::new(job)),
         move |s, change: LibraryChange| {
+            if let Some((account, path)) = claim {
+                s.wizard.import.copied_keys.insert(account, path);
+            }
+            if let Some(warning) = skipped
+                && !s.wizard.notes.contains(&warning)
+            {
+                s.wizard.notes.push(warning);
+            }
             record_notes(s, change.unsupported, change.notes);
             s.wizard.notes.extend(
                 change
@@ -276,12 +345,17 @@ pub(super) fn view(s: &App) -> (El, El) {
             body = body.child(kit::toggle(
                 "wizard/move-key",
                 format!(
-                    "Move selected stream keys to the {}",
+                    "Copy selected stream keys to the {}",
                     engine::words().credential_store
                 ),
                 state.move_key,
                 |s| s.wizard.import.move_key ^= true,
             ));
+            if state.move_key {
+                for warning in key_collisions(state, found) {
+                    body = body.child(note(warning).color(crate::controls::warning()));
+                }
+            }
         }
         body = body.children(found.errors.iter().map(|e| note(&e.message)));
     }

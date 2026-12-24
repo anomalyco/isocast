@@ -121,8 +121,37 @@ pub(crate) struct Runtime {
     file: Mutex<Option<PathBuf>>,
     saves: Arc<Mutex<Saves>>,
     /// The live setup turned `cover.mute` off. Kept here so covering needs
-    /// no lock to know it.
-    keeps_mics: AtomicBool,
+    /// no slow lock to know it.
+    keeps_mics: Arc<AtomicBool>,
+    /// Strict leaf mutex holding the count of `Ask::On` calls waiting for
+    /// `changing`, serializing `pending_on` with every `gate.on`/`gate.off`
+    /// call so a concurrent `Off` cannot slip between a check and `gate.off`.
+    gate_lock: Arc<std::sync::Mutex<usize>>,
+}
+
+/// Lock-free-of-daemon-state handle to close the Cover gate at once (used by
+/// native hotkey callbacks).
+#[derive(Clone)]
+pub(crate) struct Shutter {
+    gate: Arc<isocast_engine::cover::Cover>,
+    keeps_mics: Arc<AtomicBool>,
+    gate_lock: Arc<std::sync::Mutex<usize>>,
+}
+
+impl Shutter {
+    pub(crate) fn shut(&self) {
+        let _pending = self.gate_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.gate.on(now(), !self.keeps_mics.load(Ordering::SeqCst));
+    }
+}
+
+struct PendingOn<'a>(&'a std::sync::Mutex<usize>);
+
+impl Drop for PendingOn<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *pending -= 1;
+    }
 }
 
 /// What a caller asked: `toggle` is the hotkey's.
@@ -167,8 +196,32 @@ impl Runtime {
         self.state.lock().status()
     }
 
-    fn shut(&self) {
+    pub(crate) fn shut(&self) {
+        let _pending = self.gate_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.gate.on(now(), !self.keeps_mics.load(Ordering::SeqCst));
+    }
+
+    pub(crate) fn shutter(&self) -> Shutter {
+        Shutter {
+            gate: self.gate.clone(),
+            keeps_mics: self.keeps_mics.clone(),
+            gate_lock: self.gate_lock.clone(),
+        }
+    }
+
+    fn begin_on(&self) -> PendingOn<'_> {
+        let mut pending = self.gate_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending += 1;
+        self.gate.on(now(), !self.keeps_mics.load(Ordering::SeqCst));
+        drop(pending);
+        PendingOn(&self.gate_lock)
+    }
+
+    fn open_if_no_pending_on(&self) {
+        let pending = self.gate_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *pending == 0 {
+            self.gate.off(now());
+        }
     }
 
     fn queue_save(&self, saved: Option<Saved>) -> Option<mpsc::Receiver<Result<()>>> {
@@ -239,7 +292,14 @@ impl Daemon {
         saved.reason = tidy(saved.reason);
         saved.by = saved.by.map(|by| crate::show_log::clean_label(&by));
         saved.restored = true;
-        self.cover.gate.on(now(), saved.mute);
+        {
+            let _pending = self
+                .cover
+                .gate_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.cover.gate.on(now(), saved.mute);
+        }
         isocast_diagnostics::diagnostic!("warn";
             "isocastd: the program is still covered, since {}; `isocast cover off` shows it again",
             saved.since
@@ -264,18 +324,17 @@ impl Daemon {
     pub(crate) fn set_cover(&self, ask: Ask, reason: Option<String>) -> Covered {
         let asked = Instant::now();
         let deadline = asked + SHOWN_WAIT;
-        // At once, before anything that could wait.
-        if ask == Ask::On {
-            self.cover.shut();
-        }
+        // At once, before anything that could wait; keep `pending_on` raised
+        // under `gate_lock` so an in-flight `Off` cannot reopen the gate.
+        let pending_on = (ask == Ask::On).then(|| self.cover.begin_on());
         let changing = self.cover.changing.lock();
+        let mut warnings = Vec::new();
+        let mut current = self.cover.state.lock();
         let on = match ask {
             Ask::On => true,
             Ask::Off => false,
-            Ask::Toggle => !self.cover.on(),
+            Ask::Toggle => current.saved.is_none(),
         };
-        let mut warnings = Vec::new();
-        let mut current = self.cover.state.lock();
         let switched = on != current.saved.is_some();
         let mut changed = switched;
         if on {
@@ -294,9 +353,11 @@ impl Daemon {
             changed |= saved.mute != mute;
             saved.mute = mute;
         } else {
-            self.cover.gate.off(now());
+            self.cover.open_if_no_pending_on();
             current.saved = None;
         }
+        let generation = self.cover.gate.times();
+        drop(pending_on);
         if changed {
             current.revision += 1;
         }
@@ -310,7 +371,6 @@ impl Daemon {
         }
         // Arm cancellation first. Neither the recovery write nor publishing
         // the change (including diagnostics) may hold up a stalled stream.
-        let generation = self.cover.gate.times();
         let (saving, media) = thread::scope(|scope| {
             let wait = move || self.wait_for_cover(generation, asked);
             let armed = if on && changed {
@@ -375,7 +435,9 @@ impl Daemon {
         // A later change may have ended this wait. Never confirm an old
         // picture, or publish "Cover is on" after an Uncover event.
         let _changing = self.cover.changing.lock();
-        if self.cover.state.lock().revision != cover.revision {
+        if self.cover.state.lock().revision != cover.revision
+            || (on && (!self.cover.on() || self.cover.gate.times() != generation))
+        {
             cover = self.cover.status();
             shown_after_ms = None;
             warnings.clear();
@@ -797,5 +859,23 @@ mod tests {
         std::fs::write(&partial, b"{").unwrap();
         let next = daemon(&path);
         assert!(next.cover.on() && next.cover.gate.is_muting());
+    }
+
+    #[test]
+    fn toggle_uses_committed_state_and_pending_on_keeps_gate_shut() {
+        let daemon = daemon(&file("pending-on"));
+        // A pre-shut gate (from an in-flight On) must not invert Toggle into Off.
+        let pending = daemon.cover.begin_on();
+        assert!(daemon.cover.on());
+        let toggled = daemon.set_cover(Ask::Toggle, None);
+        assert!(toggled.cover.on && toggled.changed && daemon.cover.on());
+        // While an On is still pending, Off clears committed state without
+        // reopening the live gate.
+        let off = daemon.set_cover(Ask::Off, None);
+        assert!(!off.cover.on && off.changed);
+        assert!(daemon.cover.on(), "gate must stay shut while On is pending");
+        drop(pending);
+        daemon.set_cover(Ask::Off, None);
+        assert!(!daemon.cover.on());
     }
 }

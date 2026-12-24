@@ -83,15 +83,23 @@ fn face(s: &App) -> Option<Face> {
 
 /// Something is going out, or being kept, that people will see.
 fn going_out(s: &App) -> bool {
+    use isocast_protocol::replay::ReplayState;
     crate::controls::stream_on(s)
         || s.session
             .status
             .as_ref()
             .is_some_and(|x| x.state != EngineState::Idle)
+        || s.session.vcam.as_ref().is_some_and(|x| {
+            matches!(
+                x.state,
+                VirtualCameraState::Starting | VirtualCameraState::Running
+            )
+        })
         || s.session
-            .vcam
-            .as_ref()
-            .is_some_and(|x| x.state == VirtualCameraState::Running)
+            .replay
+            .iter()
+            .chain(s.session.canvases.iter().filter_map(|c| c.replay.as_ref()))
+            .any(|r| r.state == ReplayState::Running)
 }
 
 fn install(s: &mut App, next: Option<CoverStatus>) {

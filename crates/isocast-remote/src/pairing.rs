@@ -24,8 +24,31 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) fn requested(stream: &Duplex) -> io::Result<bool> {
     // The fixed prelude starts with 'i', which cannot start a JSON-RPC
-    // object. finish() still validates the entire prelude before any PAKE.
+    // object. read_prelude() still validates the entire prelude before claim.
     Ok(stream.peek_byte(Duration::from_secs(2))? == Some(PRELUDE[0]))
+}
+
+/// Read and verify the full non-secret pairing prelude within `deadline`
+/// before calling [`Pairing::claim`], so stray or revoked clients cannot burn
+/// an open pairing code. Rejects on the first mismatched chunk.
+pub(crate) fn read_prelude(stream: &mut Duplex, deadline: Instant) -> io::Result<()> {
+    let mut prelude = [0u8; PRELUDE.len()];
+    let mut filled = 0;
+    while filled < PRELUDE.len() {
+        timeout(stream, deadline)?;
+        match stream.read(&mut prelude[filled..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => {
+                filled += count;
+                if prelude[..filled] != PRELUDE[..filled] {
+                    return Err(refused());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -163,11 +186,12 @@ fn timeout(stream: &Duplex, deadline: Instant) -> io::Result<()> {
 fn read(stream: &mut Duplex, mut bytes: &mut [u8], deadline: Instant) -> io::Result<()> {
     while !bytes.is_empty() {
         timeout(stream, deadline)?;
-        let count = stream.read(bytes)?;
-        if count == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        match stream.read(bytes) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => bytes = &mut bytes[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
-        bytes = &mut bytes[count..];
     }
     Ok(())
 }
@@ -209,16 +233,21 @@ impl Attempt {
     /// Pin persistence is the callback's responsibility. It runs only after
     /// client confirmation. A persistence failure never sends a success reply.
     pub fn finish(
+        self,
+        stream: &mut Duplex,
+        engine: &Identity,
+        persist: impl FnOnce(&[u8], &str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        read_prelude(stream, self.deadline)?;
+        self.finish_after_prelude(stream, engine, persist)
+    }
+
+    pub(crate) fn finish_after_prelude(
         mut self,
         stream: &mut Duplex,
         engine: &Identity,
         persist: impl FnOnce(&[u8], &str) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut prelude = vec![0; PRELUDE.len()];
-        read(stream, &mut prelude, self.deadline)?;
-        if prelude != PRELUDE {
-            return Err(refused());
-        }
         let mut length = [0u8; 1];
         read(stream, &mut length, self.deadline)?;
         if length[0] == 0 || length[0] > 128 {

@@ -14,6 +14,8 @@ pub(super) struct Keyboard {
     chords: Vec<Chord>,
     /// The cover's, which go ahead of everything else.
     covers: Vec<Chord>,
+    /// `cover.on` and `cover.toggle`, allowed past confirmations and text fields.
+    cover_on: Vec<Chord>,
     // Key -> original modifiers, or None for a press taken by the recorder.
     held: HashMap<String, Option<u32>>,
 }
@@ -24,10 +26,14 @@ impl Keyboard {
             self.config = config.clone();
             self.chords.clear();
             self.covers.clear();
+            self.cover_on.clear();
             for binding in config.usable().0.values() {
                 if let Ok(chord) = Chord::parse(&binding.keys) {
                     if binding.action.starts_with("cover.") {
                         self.covers.push(chord.clone());
+                        if matches!(binding.action.as_str(), "cover.on" | "cover.toggle") {
+                            self.cover_on.push(chord.clone());
+                        }
                     }
                     self.chords.push(chord);
                 }
@@ -82,10 +88,12 @@ fn release(s: &mut App, name: &str) -> bool {
 
 /// Window capture, before the desktop's Escape handler or shortcuts.
 pub fn key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.confirmation.is_some() || crate::projectors::active(s) {
+    if crate::projectors::active(s) {
         return false;
     }
-    let recording = s.hotkeys.shown && s.hotkeys.recording.is_some();
+    let blocked =
+        s.confirmation.is_some() || s.menu.is_some() || s.quit != crate::desktop::Quit::Idle;
+    let recording = !blocked && s.hotkeys.shown && s.hotkeys.recording.is_some();
     if matches!(event.key, Key::Modifier { .. }) {
         return recording;
     }
@@ -118,10 +126,7 @@ pub fn key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    // While searching, a chord that types nothing still does what it is for.
-    let types = matches!(event.key, Key::Text(_)) && chord.modifiers & 0b1001 == 0;
-    let taken = tx.text_focused() && (types || !crate::palette::is_open(s));
-    if taken || !s.connected() {
+    if !s.connected() {
         return false;
     }
     // The session supplies saved bindings even before the editor first
@@ -134,6 +139,18 @@ pub fn key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         .map(|current| &current.configured)
         .or_else(|| s.session.setup.as_ref().map(|setup| &setup.hotkeys));
     if !config.is_some_and(|config| s.hotkeys.keyboard.matches(config, &chord)) {
+        return false;
+    }
+    // While searching, a chord that types nothing still does what it is for.
+    // Non-typing cover.on and cover.toggle also bypass confirmations and
+    // focused text fields; Ctrl+Alt is AltGr off macOS and still types text.
+    let altgr = !cfg!(target_os = "macos")
+        && chord.modifiers & 0b0011 == 0b0011
+        && chord.modifiers & 0b1000 == 0;
+    let types = matches!(event.key, Key::Text(_)) && (chord.modifiers & 0b1001 == 0 || altgr);
+    let taken = tx.text_focused() && (types || !crate::palette::is_open(s));
+    let panic_cover = !types && s.hotkeys.keyboard.cover_on.contains(&chord);
+    if (blocked || taken) && !panic_cover {
         return false;
     }
     s.hotkeys
