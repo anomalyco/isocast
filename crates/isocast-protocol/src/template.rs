@@ -325,6 +325,19 @@ const CHAT_TEXT: f32 = 40.0;
 /// is 28 pixels there, about 10 points on a phone.
 const CHAT_LEAST: f32 = 392.0;
 
+const SCOPED_AUDIO_SUFFIX: &str =
+    "heard only in Live and Camera, never in Starting soon, Be right back or Ending.";
+
+fn scoped_audio_note(scoped: &[&str]) -> Option<String> {
+    let subject = match scoped {
+        [] => return None,
+        ["mic"] => "The microphone is",
+        ["desktop-audio"] => "Desktop audio is",
+        _ => "The microphone and desktop audio are",
+    };
+    Some(format!("{subject} {SCOPED_AUDIO_SUFFIX}"))
+}
+
 /// Make `stream-starter` from `devices` for `canvases`. Fails only for a
 /// choice that can't be right (a bad colour, an empty channel), naming the
 /// option; a device that isn't there is reported in `missing`.
@@ -359,15 +372,17 @@ pub fn build(
     let mut talk = Vec::new();
     talk.extend(made.microphone(devices, options.microphone.as_deref()));
     talk.extend(made.desktop_audio(devices));
-    if !talk.is_empty() {
-        made.notes.push(format!(
-            "{} heard only in Live and Camera, never in Starting soon, Be right back or Ending.",
-            match talk.as_slice() {
-                [one] if one == "mic" => "The microphone is",
-                [_] => "Desktop audio is",
-                _ => "The microphone and desktop audio are",
-            }
-        ));
+    let scoped: Vec<&str> = talk
+        .iter()
+        .map(String::as_str)
+        .filter(|id| {
+            made.sources
+                .iter()
+                .any(|s| s.id == *id && s.audio.follow_scene)
+        })
+        .collect();
+    if let Some(note) = scoped_audio_note(&scoped) {
+        made.notes.push(note);
     }
 
     // The chat is drawn at the main canvas's scale.
@@ -691,7 +706,15 @@ impl Built {
         }
         if camera.suspended {
             self.notes.push(format!(
-                "{} shows no picture until it is available (a closed laptop's camera isn't).",
+                "{} shows no picture until it is available (a closed laptop's camera isn't), so \
+                 it is left out of ISO recording; add \"camera\" to recording.iso.sources once it \
+                 is available.",
+                camera.name
+            ));
+        } else if permission == Permission::NotDetermined {
+            self.notes.push(format!(
+                "Camera access for {} isn't granted yet, so it is left out of ISO recording until \
+                 you allow it; add \"camera\" to recording.iso.sources afterwards.",
                 camera.name
             ));
         }
@@ -704,7 +727,9 @@ impl Built {
             fps: None,
         });
         self.add("camera", "Camera", kind, camera.name.clone());
-        self.iso.push("camera".into());
+        if !camera.suspended && permission != Permission::NotDetermined {
+            self.iso.push("camera".into());
+        }
         true
     }
 
@@ -1421,23 +1446,46 @@ pub struct Merged {
 pub fn merge(setup: &Setup, made: Built, devices: &Devices) -> Merged {
     let mut merged = setup.clone();
     let mut sources = made.source_list();
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = made
+        .notes
+        .into_iter()
+        .filter(|note| !note.ends_with(SCOPED_AUDIO_SUFFIX))
+        .collect();
+    let mut warnings = Vec::new();
+    let mut scoped: Vec<&'static str> = Vec::new();
     let mut renamed = Vec::new();
     // The template's source ids and what they are in the setup.
     let mut ids: Vec<(String, String)> = Vec::new();
     let reserved: Vec<String> = made.sources.iter().map(|s| s.id.clone()).collect();
     for (source, listed) in made.sources.into_iter().zip(&mut sources) {
         let from = source.id.clone();
+        let talk_role = match from.as_str() {
+            "mic" => Some("mic"),
+            "desktop-audio" => Some("desktop-audio"),
+            _ => None,
+        };
         if let Some(have) = setup
             .sources
             .iter()
             .find(|s| same_input(&s.kind, &source.kind, devices))
         {
+            if have.audio.follow_scene {
+                scoped.extend(talk_role);
+            }
             if source.audio.follow_scene && !have.audio.follow_scene {
-                notes.push(format!(
-                    "{:?} is the setup's own source and plays in every scene, the new ones \
-                     included; set its `audio.follow_scene` to have it only where a scene \
+                warnings.push(format!(
+                    "Warning: {:?} is the setup's own source with `audio.follow_scene` off, so it \
+                     stays live in every scene, including Starting soon, Be right back and \
+                     Ending; set its `audio.follow_scene` to true to hear it only where a scene \
                      lists it.",
+                    have.id
+                ));
+            }
+            if have.kind.has_audio() && !merged.recording.program.audio.contains(&have.id) {
+                warnings.push(format!(
+                    "Warning: {:?} is reused from the setup and is not in \
+                     `recording.program.audio`, so it will not be in the program mix until you \
+                     add it there.",
                     have.id
                 ));
             }
@@ -1445,6 +1493,9 @@ pub fn merge(setup: &Setup, made: Built, devices: &Devices) -> Merged {
             listed.existing = true;
             ids.push((from, have.id.clone()));
             continue;
+        }
+        if source.audio.follow_scene {
+            scoped.extend(talk_role);
         }
         let taken = |id: &str| {
             merged.source(id).is_some() || (id != from && reserved.iter().any(|other| other == id))
@@ -1476,6 +1527,10 @@ pub fn merge(setup: &Setup, made: Built, devices: &Devices) -> Merged {
             ..source
         });
     }
+    if let Some(note) = scoped_audio_note(&scoped) {
+        notes.push(note);
+    }
+    notes.extend(warnings);
 
     let first = merged.scenes.len();
     let reserved: Vec<String> = made.scenes.iter().map(|s| s.id.clone()).collect();
@@ -2041,5 +2096,110 @@ mod tests {
         ] {
             assert!(ChatSource::new(given).login().is_err(), "{given}");
         }
+    }
+
+    #[test]
+    fn unready_camera_is_kept_in_scenes_without_iso() {
+        let canvases = canvases(1920, 1080);
+        let mut suspended = devices();
+        suspended.cameras[0].suspended = true;
+        let made = build(&suspended, &TemplateOptions::default(), &canvases).unwrap();
+        assert!(made.missing.is_empty());
+        assert!(
+            made.notes
+                .iter()
+                .any(|n| n.contains("recording.iso.sources"))
+        );
+        let built = setup(&TemplateOptions::default(), &suspended, &canvases);
+        assert_eq!(built.validate(), []);
+        assert_eq!(built.recording.iso.sources, ["screen"]);
+        let live_cam = built.scenes[1]
+            .items
+            .iter()
+            .find(|i| i.source.as_deref() == Some("camera"))
+            .unwrap();
+        assert!(live_cam.visible);
+
+        let mut unasked = devices();
+        unasked.permissions.camera = Permission::NotDetermined;
+        let made = build(&unasked, &TemplateOptions::default(), &canvases).unwrap();
+        assert!(
+            made.notes
+                .iter()
+                .any(|n| n.contains("recording.iso.sources"))
+        );
+        let built = setup(&TemplateOptions::default(), &unasked, &canvases);
+        assert_eq!(built.validate(), []);
+        assert_eq!(built.recording.iso.sources, ["screen"]);
+
+        unasked.permissions.camera = Permission::Unknown;
+        let built = setup(&TemplateOptions::default(), &unasked, &canvases);
+        assert_eq!(built.recording.iso.sources, ["screen", "camera"]);
+    }
+
+    #[test]
+    fn merge_reports_only_scoped_audio_and_warns_on_global_or_unrouted_reuse() {
+        let devs = devices();
+        let initial = crate::init::init(&devs, &crate::init::InitOptions::default())
+            .unwrap()
+            .setup;
+        let c = Canvases::of(&initial);
+        let made = build(&devs, &TemplateOptions::default(), &c).unwrap();
+        assert!(made.notes.iter().any(|n| n.ends_with(SCOPED_AUDIO_SUFFIX)));
+        let merged = merge(&initial, made, &devs);
+        assert_eq!(merged.setup.validate(), []);
+        assert!(
+            merged
+                .notes
+                .iter()
+                .all(|n| !n.ends_with(SCOPED_AUDIO_SUFFIX)),
+            "{:?}",
+            merged.notes
+        );
+        assert!(
+            merged
+                .notes
+                .iter()
+                .any(|n| n.contains("\"mic\"") && n.contains("stays live in every scene"))
+        );
+        assert!(merged.notes.iter().any(|n| {
+            n.contains("\"desktop-audio\"") && n.contains("stays live in every scene")
+        }));
+
+        // Global reused mic + fresh desktop audio: only desktop audio is scoped,
+        // and an unrouted reused mic gets a program-mix warning.
+        let mut partial = bare(&c);
+        partial.sources = serde_json::from_value(serde_json::json!([
+            { "id": "voice", "kind": "microphone", "device": "default" },
+        ]))
+        .unwrap();
+        let made = build(&devs, &TemplateOptions::default(), &c).unwrap();
+        let merged = merge(&partial, made, &devs);
+        assert_eq!(merged.setup.validate(), []);
+        assert!(merged.notes.iter().any(|n| {
+            n == "Desktop audio is heard only in Live and Camera, never in Starting soon, Be \
+                  right back or Ending."
+        }));
+        assert!(
+            merged
+                .notes
+                .iter()
+                .all(|n| !n.starts_with("The microphone"))
+        );
+        assert!(
+            merged
+                .notes
+                .iter()
+                .any(|n| n.contains("\"voice\"") && n.contains("recording.program.audio"))
+        );
+        assert!(
+            !merged
+                .setup
+                .recording
+                .program
+                .audio
+                .iter()
+                .any(|id| id == "voice")
+        );
     }
 }

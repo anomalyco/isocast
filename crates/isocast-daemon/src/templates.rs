@@ -116,20 +116,22 @@ impl Daemon {
             revision: None,
             setup: None,
         };
-        if live.as_ref().is_none_or(|setup| setup.stream.is_none()) {
-            result.notes.push(
-                "Nowhere to stream to yet: add a destination with `stream_destination_add` (its \
-                 service, such as twitch or youtube), then a person sets its stream key."
-                    .into(),
-            );
-        }
+        let no_stream = live.as_ref().is_none_or(|setup| setup.stream.is_none());
+        let no_stream_note = "Nowhere to stream to yet: add a destination with \
+                              `stream_destination_add` (its service, such as twitch or youtube), \
+                              then a person sets its stream key.";
         match (target, live) {
             (TemplateTarget::Merge, Some(live)) => {
                 let merged = template::merge(&live, made, &devices);
                 result.scenes = merged.scenes;
                 result.sources = merged.sources;
                 result.renamed = merged.renamed;
-                result.notes.extend(merged.notes);
+                // `merge` carries forward `made.notes` with the scoped-audio
+                // note recomputed from each source's final `follow_scene`.
+                result.notes = merged.notes;
+                if no_stream {
+                    result.notes.push(no_stream_note.into());
+                }
                 result.problems = merged.setup.validate();
                 if dry_run {
                     result.setup = Some(merged.setup);
@@ -147,6 +149,9 @@ impl Daemon {
                 result.notes.extend(applied.notes);
             }
             (_, live) => {
+                if no_stream {
+                    result.notes.push(no_stream_note.into());
+                }
                 let name = match name {
                     Some(name) => crate::library::check_name("name", &name)?,
                     None => "Stream".into(),
