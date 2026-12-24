@@ -224,11 +224,16 @@ macro_rules! flattened_fields {
 
         impl<'de> serde::Deserialize<'de> for $type {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                static FIELDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-                let fields = FIELDS.get_or_init($crate::fields::names::<$type>);
+                #[inline(never)]
+                fn from_value(
+                    value: &serde_json::Value,
+                ) -> Result<$type, $crate::located::Located> {
+                    static FIELDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+                    let fields = FIELDS.get_or_init($crate::fields::names::<$type>);
+                    $crate::located::flattened(value, fields, |de| $type::deserialize(de), $locate)
+                }
                 let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-                $crate::located::flattened(&value, fields, |de| $type::deserialize(de), $locate)
-                    .map_err($crate::located::Located::into_error)
+                from_value(&value).map_err($crate::located::Located::into_error)
             }
         }
     };

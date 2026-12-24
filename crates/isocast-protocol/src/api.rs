@@ -2609,54 +2609,56 @@ pub struct Request {
 
 impl<'de> Deserialize<'de> for Request {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct RawRequest {
-            jsonrpc: String,
-            id: u64,
-            #[serde(default)]
-            by: Option<String>,
-            #[serde(flatten)]
-            method: Method,
-        }
+        #[inline(never)]
+        fn from_value(mut value: serde_json::Value) -> Result<Request, String> {
+            #[derive(Deserialize)]
+            struct RawRequest {
+                jsonrpc: String,
+                id: u64,
+                #[serde(default)]
+                by: Option<String>,
+                #[serde(flatten)]
+                method: Method,
+            }
 
-        let mut value = serde_json::Value::deserialize(deserializer)?;
-        // Serde would also take {"status": null}. JSON-RPC doesn't, and the
-        // logs know what to leave out (chat, pairing) by this name.
-        if value.get("method").is_some_and(|name| !name.is_string()) {
-            return Err(serde::de::Error::custom(
-                "method: give its name as a string",
-            ));
-        }
-        let into_request = |raw: RawRequest| Self {
-            jsonrpc: raw.jsonrpc,
-            id: raw.id,
-            by: raw.by,
-            method: raw.method,
-        };
-        // Missing or null `params` means `{}` for every method that accepts a
-        // params object (e.g. `doctor`, `start`, `snapshot`). Move `value`
-        // directly without cloning whenever `params` is already non-null.
-        let can_default_params = value.as_object().is_some_and(|obj| {
-            obj.get("params").is_none_or(serde_json::Value::is_null)
-                && obj.get("method").is_some_and(serde_json::Value::is_string)
-        });
-        if !can_default_params {
-            return serde_json::from_value::<RawRequest>(value)
-                .map(into_request)
-                .map_err(serde::de::Error::custom);
-        }
-        match serde_json::from_value::<RawRequest>(value.clone()) {
-            Ok(raw) => Ok(into_request(raw)),
-            Err(first_err) => {
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert("params".into(), serde_json::json!({}));
-                    if let Ok(raw) = serde_json::from_value::<RawRequest>(value) {
-                        return Ok(into_request(raw));
+            // Serde would also take {"status": null}. JSON-RPC doesn't, and the
+            // logs know what to leave out (chat, pairing) by this name.
+            if value.get("method").is_some_and(|name| !name.is_string()) {
+                return Err("method: give its name as a string".into());
+            }
+            let into_request = |raw: RawRequest| Request {
+                jsonrpc: raw.jsonrpc,
+                id: raw.id,
+                by: raw.by,
+                method: raw.method,
+            };
+            // Missing or null `params` means `{}` for every method that accepts a
+            // params object (e.g. `doctor`, `start`, `snapshot`). Move `value`
+            // directly without cloning whenever `params` is already non-null.
+            let can_default_params = value.as_object().is_some_and(|obj| {
+                obj.get("params").is_none_or(serde_json::Value::is_null)
+                    && obj.get("method").is_some_and(serde_json::Value::is_string)
+            });
+            if !can_default_params {
+                return serde_json::from_value::<RawRequest>(value)
+                    .map(into_request)
+                    .map_err(|err| err.to_string());
+            }
+            match serde_json::from_value::<RawRequest>(value.clone()) {
+                Ok(raw) => Ok(into_request(raw)),
+                Err(first_err) => {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("params".into(), serde_json::json!({}));
+                        if let Ok(raw) = serde_json::from_value::<RawRequest>(value) {
+                            return Ok(into_request(raw));
+                        }
                     }
+                    Err(first_err.to_string())
                 }
-                Err(serde::de::Error::custom(first_err))
             }
         }
+        let value = serde_json::Value::deserialize(deserializer)?;
+        from_value(value).map_err(serde::de::Error::custom)
     }
 }
 

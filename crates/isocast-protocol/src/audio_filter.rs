@@ -44,17 +44,25 @@ impl serde::Serialize for AudioFilter {
 /// keeps all its fields as its params (the setup's checks know none).
 impl<'de> serde::Deserialize<'de> for AudioFilter {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-        let mut read =
-            crate::located::read(&value, |de| AudioFilter::deserialize(de)).map_err(|err| {
-                crate::located::kinded(err, &value, AudioFilterKind::NAMES, AudioFilterKind::locate)
-                    .into_error()
-            })?;
-        match &read.kind {
-            AudioFilterKind::Plugin(_) => read.unknown.clear(),
-            kind => crate::fields::keep_unknown(&mut read.unknown, kind.fields()),
+        #[inline(never)]
+        fn from_value(value: &serde_json::Value) -> Result<AudioFilter, crate::located::Located> {
+            let mut read =
+                crate::located::read(value, |de| AudioFilter::deserialize(de)).map_err(|err| {
+                    crate::located::kinded(
+                        err,
+                        value,
+                        AudioFilterKind::NAMES,
+                        AudioFilterKind::locate,
+                    )
+                })?;
+            match &read.kind {
+                AudioFilterKind::Plugin(_) => read.unknown.clear(),
+                kind => crate::fields::keep_unknown(&mut read.unknown, kind.fields()),
+            }
+            Ok(read)
         }
-        Ok(read)
+        let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+        from_value(&value).map_err(crate::located::Located::into_error)
     }
 }
 
@@ -551,20 +559,23 @@ macro_rules! audio_filter_kinds {
 
         impl<'de> serde::Deserialize<'de> for AudioFilterKind {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                use serde::de::Error;
-                let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-                if let Some(plugin) = crate::plugin::PluginKind::from_value(&value) {
-                    return Ok(Self::Plugin(plugin));
-                }
-                AudioFilterKind::deserialize(value).map_err(|err| {
-                    let message = err.to_string();
-                    match message.starts_with("unknown variant") {
-                        true => D::Error::custom(format!(
-                            "{message}, or a plugin's audio filter, `<plugin id>/<kind id>`"
-                        )),
-                        false => D::Error::custom(message),
+                #[inline(never)]
+                fn from_value(value: serde_json::Value) -> Result<AudioFilterKind, String> {
+                    if let Some(plugin) = crate::plugin::PluginKind::from_value(&value) {
+                        return Ok(AudioFilterKind::Plugin(plugin));
                     }
-                })
+                    AudioFilterKind::deserialize(value).map_err(|err| {
+                        let message = err.to_string();
+                        match message.starts_with("unknown variant") {
+                            true => format!(
+                                "{message}, or a plugin's audio filter, `<plugin id>/<kind id>`"
+                            ),
+                            false => message,
+                        }
+                    })
+                }
+                let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+                from_value(value).map_err(serde::de::Error::custom)
             }
         }
 
