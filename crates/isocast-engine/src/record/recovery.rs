@@ -6,12 +6,11 @@ use isocast_protocol::manifest::{
     VideoFaultKind, VideoIncident, VideoRecovery, VideoRecoveryScope as Scope,
     VideoRecoveryState as State,
 };
-use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-use super::{file::file_end, pause::Cuts};
+use super::{Lock, file::file_end, pause::Cuts};
 use crate::Time;
 
 /// A writer's view of its take, including its pause mapping. The movie uses
@@ -473,8 +472,8 @@ pub enum RetryRefused {
 /// belongs to one incident in this ledger; stale callbacks cannot close a
 /// later one. All event times are uncut host times, never since a retry.
 pub struct VideoRecoveryLedger {
-    pub(super) part_commits: Mutex<Vec<PartCheckpoint>>,
-    entries: Mutex<Vec<Incident>>,
+    pub(super) part_commits: Lock<Vec<PartCheckpoint>>,
+    entries: Lock<Vec<Incident>>,
     revision: AtomicU64,
     stop: AtomicI64,
     limited_from: AtomicI64,

@@ -1,7 +1,6 @@
 //! Recording sessions: start the sources a setup needs, write one file per
 //! ISO source on the shared clock, and stop cleanly.
 
-use parking_lot::Mutex;
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -175,7 +174,7 @@ pub struct RecordOptions<'a> {
 pub(crate) struct Lock<T>(std::sync::Mutex<T>);
 
 impl<T> Lock<T> {
-    pub(crate) fn new(value: T) -> Self {
+    pub(crate) const fn new(value: T) -> Self {
         Self(std::sync::Mutex::new(value))
     }
 
@@ -1231,7 +1230,7 @@ pub type OnSplit<'a> = &'a (dyn Fn(u32, Time, &Path) + Sync);
 pub type OnTake<'a> = &'a (dyn Fn(u32, &Path, &SessionManifest) + Sync);
 
 struct FilePlan {
-    parts: Mutex<Vec<recovery::PhysicalPart>>,
+    parts: Lock<Vec<recovery::PhysicalPart>>,
     /// The recording this file belongs to (see `next_recording`).
     recording: u64,
     /// The take this file belongs to, from 1.
@@ -1274,12 +1273,12 @@ struct FilePlan {
     stalled: AtomicBool,
     /// A finalized movie can be playable even when its source failed. Keep
     /// its actual duration and tail repeats instead of inferring them later.
-    failed_report: Mutex<Option<FileReport>>,
+    failed_report: Lock<Option<FileReport>>,
     /// How the platform admitted its encoder, once it has been created.
-    encoder: Mutex<Option<ManifestEncoder>>,
+    encoder: Lock<Option<ManifestEncoder>>,
     /// How often the file was put back after someone deleted it, and where
     /// it is since (see `FileWriter::keep`).
-    back: Mutex<(u32, Option<PathBuf>)>,
+    back: Lock<(u32, Option<PathBuf>)>,
 }
 
 impl FilePlan {
@@ -1672,8 +1671,8 @@ fn plan_take(setup: &Setup, formats: &Formats, folder: &Path, number: u32) -> Re
                     commit_done: AtomicU64::new(0),
                     stopped: Default::default(),
                     stalled: AtomicBool::new(false),
-                    failed_report: Mutex::new(None),
-                    encoder: Mutex::new(None),
+                    failed_report: Lock::new(None),
+                    encoder: Lock::new(None),
                     back: Default::default(),
                     audio: audio.clone(),
                     audio_timing: audio

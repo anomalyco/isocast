@@ -5,9 +5,8 @@ use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 
 use anyhow::Result;
-use parking_lot::Mutex;
 
-use super::{Packet, ProgramTapSource};
+use super::{Lock, Packet, ProgramTapSource};
 use crate::{Platform, Time};
 
 const FRAMES: usize = 480;
@@ -33,7 +32,7 @@ struct Viewer {
 }
 
 pub(super) struct Shared {
-    viewers: Mutex<Option<Vec<Viewer>>>,
+    viewers: Lock<Option<Vec<Viewer>>>,
     next: std::sync::atomic::AtomicU64,
 }
 
@@ -59,7 +58,7 @@ impl Drop for OpusFeed {
 }
 
 pub(super) fn watch<P: Platform>(
-    stream: &Mutex<Option<Weak<Shared>>>,
+    stream: &Lock<Option<Weak<Shared>>>,
     source: ProgramTapSource<P>,
 ) -> Result<OpusFeed> {
     let mut stream = stream.lock();
@@ -89,7 +88,7 @@ pub(super) fn watch<P: Platform>(
     let lookahead = i64::from(encoder.get_lookahead()?) * 1_000_000_000 / 48_000;
     let tap = source.monitor_audio(QUEUE)?;
     let shared = Arc::new(Shared {
-        viewers: Mutex::new(Some(vec![Viewer { id: 0, tx }])),
+        viewers: Lock::new(Some(vec![Viewer { id: 0, tx }])),
         next: std::sync::atomic::AtomicU64::new(1),
     });
     let worker = shared.clone();

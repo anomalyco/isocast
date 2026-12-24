@@ -4,7 +4,6 @@
 //! it and listens for changes, so a text showing a key is drawn again when
 //! its value changes, never per frame.
 
-use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +17,8 @@ use isocast_protocol::data::{
 };
 use serde_json::Value;
 
+use crate::record::Lock;
+
 /// How many `set` timings are kept for their percentiles.
 const TIMINGS: usize = 1000;
 
@@ -29,8 +30,8 @@ pub type OnChange = dyn Fn(&[Arc<str>]) + Send + Sync;
 /// The data store. Cheap to read; every change is one short lock.
 #[derive(Default)]
 pub struct DataStore {
-    values: Mutex<Values>,
-    listeners: Mutex<Vec<(u64, Weak<OnChange>)>>,
+    values: Lock<Values>,
+    listeners: Lock<Vec<(u64, Weak<OnChange>)>>,
     next_listener: AtomicU64,
 }
 
@@ -494,7 +495,7 @@ mod tests {
     #[test]
     fn sets_gets_and_deletes_by_key() {
         let store = DataStore::new();
-        let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+        let heard = Arc::new(Lock::new(Vec::<String>::new()));
         let _listening = store.listen({
             let heard = heard.clone();
             Arc::new(move |keys: &[Arc<str>]| {

@@ -7,12 +7,11 @@
 //! sources it records (and the canvas) as they were when it started, and
 //! changes to them apply once it ends.
 
-use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -124,7 +123,7 @@ pub type OnEngineEvent = Arc<dyn Fn(EngineEvent) + Send + Sync>;
 /// Where packets from one producer (a source's audio, the program's frames,
 /// the mix) go: outputs that come and go while it runs.
 /// Like [`Critical`], backed by `std::sync::Mutex` for hot packet-routing
-/// lists that do not wait on a `parking_lot::Condvar`.
+/// lists that do not wait on a condvar.
 struct RouteLock<T> {
     broken: AtomicBool,
     lock: std::sync::Mutex<T>,
@@ -517,7 +516,7 @@ impl<F: Clone> Drop for ProgramTap<F> {
 pub(crate) struct MonitorAudio<F: Clone> {
     pub packets: mpsc::Receiver<Packet<F>>,
     stop: Arc<AtomicBool>,
-    routes: Arc<Mutex<Vec<MonitorRoute<F>>>>,
+    routes: Arc<Lock<Vec<MonitorRoute<F>>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -765,12 +764,12 @@ impl<P: Platform> ProgramTapSource<P> {
 /// A running engine. Dropping it stops everything.
 pub struct Engine<P: Platform> {
     inner: Arc<Inner<P>>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+    threads: Lock<Vec<JoinHandle<()>>>,
 }
 
 struct Inner<P: Platform> {
     emergency: AtomicBool,
-    worker_errors: Mutex<Vec<String>>,
+    worker_errors: Lock<Vec<String>>,
     platform: P,
     control: Arc<SessionControl>,
     timeline: Arc<Timeline>,
@@ -784,14 +783,14 @@ struct Inner<P: Platform> {
     wanted: Critical<bool>,
     /// Native opens cannot be cancelled while macOS presents a prompt.
     /// Keep one in flight per source (including removed/changed sources).
-    opening: Mutex<HashSet<String>>,
+    opening: Lock<HashSet<String>>,
     /// Physical camera and microphone ids claimed by running/opening sources,
     /// so USB port-change fallback never steals a device another source uses.
-    device_claims: Arc<Mutex<crate::device_match::DeviceClaims>>,
+    device_claims: Arc<Lock<crate::device_match::DeviceClaims>>,
     wake: std::sync::Condvar,
     /// Event-driven wait counters (leaf lock: never hold while locking another mutex).
-    wait_state: Mutex<WaitState>,
-    wait_cv: Condvar,
+    wait_state: std::sync::Mutex<WaitState>,
+    wait_cv: std::sync::Condvar,
     main: CanvasOutput<P>,
     /// The extra canvases' outputs (`[vertical]`, `[[canvases]]`, #84),
     /// each created when a setup first enables it. They share captured
@@ -801,25 +800,25 @@ struct Inner<P: Platform> {
     /// projectors and the multiview), off the program's thread.
     scene_feeds: Arc<SceneFeeds<P::Frame>>,
     /// A camera-only source is needed only while that output is running.
-    camera_source: Mutex<Option<String>>,
+    camera_source: Lock<Option<String>>,
     camera_cover: Arc<CameraCover>,
     program_meter: Arc<StereoMeter>,
     /// Monitors' H.264 streams, by what they show.
     frame_streams: Arc<frame_stream::Streams>,
-    opus_stream: Mutex<Option<std::sync::Weak<super::opus_stream::Shared>>>,
+    opus_stream: Lock<Option<std::sync::Weak<super::opus_stream::Shared>>>,
     monitor: Arc<MonitorSlot>,
     /// The loudest levels since a recording's status last read them.
     loudest: Critical<BTreeMap<String, (f64, f64)>>,
     recording: AtomicBool,
     /// Audio sources that stopped (and came back) while a recording runs,
     /// for its manifests and report; `None` while none runs.
-    audio_stops: Mutex<Option<Vec<AudioStopped>>>,
+    audio_stops: Lock<Option<Vec<AudioStopped>>>,
     /// Counts changes to `audio_stops`, so the recording rewrites its
     /// manifest when one comes.
     audio_stop_changes: AtomicU64,
     /// Measured write speeds by filesystem device (or folder path when the
     /// device cannot be identified), and when.
-    speeds: Mutex<HashMap<SpeedKey, (Time, f64)>>,
+    speeds: Lock<HashMap<SpeedKey, (Time, f64)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1452,7 +1451,7 @@ impl<P: Platform> Engine<P> {
         ));
         let inner = Arc::new(Inner {
             emergency: AtomicBool::new(false),
-            worker_errors: Mutex::new(Vec::new()),
+            worker_errors: Lock::new(Vec::new()),
             platform: platform.clone(),
             main: CanvasOutput::new(
                 CanvasId::Main,
@@ -1483,22 +1482,22 @@ impl<P: Platform> Engine<P> {
                 revision: 0,
             }),
             wanted: Critical::new(false),
-            opening: Mutex::new(HashSet::new()),
+            opening: Lock::new(HashSet::new()),
             device_claims: Arc::default(),
             wake: std::sync::Condvar::new(),
-            wait_state: Mutex::new(WaitState::default()),
-            wait_cv: Condvar::new(),
-            camera_source: Mutex::new(None),
+            wait_state: std::sync::Mutex::new(WaitState::default()),
+            wait_cv: std::sync::Condvar::new(),
+            camera_source: Lock::new(None),
             camera_cover: Arc::default(),
             program_meter: Arc::default(),
             frame_streams: Arc::default(),
-            opus_stream: Mutex::default(),
+            opus_stream: Lock::default(),
             monitor: Arc::new(Lock::new(monitor)),
             loudest: Critical::new(BTreeMap::new()),
             recording: AtomicBool::new(false),
-            audio_stops: Mutex::new(None),
+            audio_stops: Lock::new(None),
             audio_stop_changes: AtomicU64::new(0),
-            speeds: Mutex::new(HashMap::new()),
+            speeds: Lock::new(HashMap::new()),
         });
         reconcile(&inner);
 
@@ -1573,7 +1572,7 @@ impl<P: Platform> Engine<P> {
         ];
         Ok(Self {
             inner,
-            threads: Mutex::new(threads),
+            threads: Lock::new(threads),
         })
     }
 
@@ -1615,7 +1614,11 @@ impl<P: Platform> Engine<P> {
             {
                 let mut wanted = inner.wanted.lock();
                 *wanted = true;
-                inner.wait_state.lock().wanted_gen += 1;
+                inner
+                    .wait_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .wanted_gen += 1;
             }
             closing
         };
@@ -1649,7 +1652,10 @@ impl<P: Platform> Engine<P> {
             inner.wake.notify_all();
         }
         {
-            let mut wait = inner.wait_state.lock();
+            let mut wait = inner
+                .wait_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             wait.source_events += 1;
             wait.levels_gen += 1;
         }
@@ -1923,7 +1929,11 @@ impl<P: Platform> Engine<P> {
     /// [`Self::update`] so [`Self::wait_sources`] never observes stale source
     /// states from before the reconciler processed that update.
     pub fn reconcile_gen(&self) -> u64 {
-        self.inner.wait_state.lock().wanted_gen
+        self.inner
+            .wait_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wanted_gen
     }
 
     /// Wait event-driven (without polling) until the reconciler has processed
@@ -1937,11 +1947,21 @@ impl<P: Platform> Engine<P> {
             if self.inner.stopping.load(Ordering::SeqCst) {
                 return false;
             }
-            let seq = self.inner.wait_state.lock().source_events;
+            let seq = self
+                .inner
+                .wait_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .source_events;
             let settled = {
                 let state = self.inner.state.read();
                 let opening = self.inner.opening.lock();
-                let reconciled = self.inner.wait_state.lock().reconciled_gen;
+                let reconciled = self
+                    .inner
+                    .wait_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reconciled_gen;
                 if reconciled < min_gen {
                     false
                 } else {
@@ -1970,9 +1990,21 @@ impl<P: Platform> Engine<P> {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
-            let mut wait = self.inner.wait_state.lock();
+            let wait = self
+                .inner
+                .wait_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if wait.source_events == seq && !self.inner.stopping.load(Ordering::SeqCst) {
-                let _ = self.inner.wait_cv.wait_until(&mut wait, deadline);
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    let (wait, _) = self
+                        .inner
+                        .wait_cv
+                        .wait_timeout(wait, remaining)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    drop(wait);
+                }
             }
         }
     }
@@ -1981,15 +2013,24 @@ impl<P: Platform> Engine<P> {
     /// (so newly running audio sources report real peak/RMS readings).
     pub fn wait_levels(&self, timeout: Duration) {
         let deadline = std::time::Instant::now() + timeout;
-        let mut wait = self.inner.wait_state.lock();
+        let mut wait = self
+            .inner
+            .wait_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let start = wait.levels_gen;
         while wait.levels_gen == start && !self.inner.stopping.load(Ordering::SeqCst) {
-            if self
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, result) = self
                 .inner
                 .wait_cv
-                .wait_until(&mut wait, deadline)
-                .timed_out()
-            {
+                .wait_timeout(wait, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            wait = next;
+            if result.timed_out() {
                 break;
             }
         }
@@ -3144,14 +3185,21 @@ fn reconciler<P: Platform>(inner: &Arc<Inner<P>>) {
                     return;
                 }
                 if std::mem::take(&mut *wanted) {
-                    break inner.wait_state.lock().wanted_gen;
+                    break inner
+                        .wait_state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .wanted_gen;
                 }
                 wanted.wait(&inner.wake);
             }
         };
         reconcile(inner);
         {
-            let mut wait = inner.wait_state.lock();
+            let mut wait = inner
+                .wait_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             wait.reconciled_gen = wait.reconciled_gen.max(target_gen);
             wait.source_events += 1;
         }
@@ -3418,11 +3466,19 @@ fn reconcile<P: Platform>(inner: &Arc<Inner<P>>) {
             if !wanted && !inner.stopping.load(Ordering::SeqCst) {
                 let mut w = inner.wanted.lock();
                 *w = true;
-                inner.wait_state.lock().wanted_gen += 1;
+                inner
+                    .wait_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .wanted_gen += 1;
                 inner.wake.notify_all();
             }
             {
-                inner.wait_state.lock().source_events += 1;
+                inner
+                    .wait_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .source_events += 1;
             }
             inner.wait_cv.notify_all();
             if let Some(event) = event {
@@ -5753,7 +5809,10 @@ fn housekeeping<P: Platform>(inner: &Arc<Inner<P>>) {
             }
         }
         {
-            let mut wait = inner.wait_state.lock();
+            let mut wait = inner
+                .wait_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             wait.levels_gen += 1;
             if !events.is_empty() {
                 wait.source_events += 1;
@@ -5813,7 +5872,7 @@ struct IsoOutput<F> {
 
 /// The GPU the recording's ISO files filter and convert frames with, one
 /// for all of them, opened when the first one needs it.
-type IsoGpu = Mutex<Option<Gpu>>;
+type IsoGpu = Lock<Option<Gpu>>;
 
 impl<P: Platform> IsoRunner<P> {
     /// Whether `image` must go through the stage before the files take it.
@@ -8542,7 +8601,7 @@ mod tests {
         let monitor = MonitorAudio {
             packets,
             stop: Arc::new(AtomicBool::new(false)),
-            routes: Arc::new(Mutex::new(vec![MonitorRoute {
+            routes: Arc::new(Lock::new(vec![MonitorRoute {
                 id: "tone".into(),
                 source: source.clone(),
                 key,
@@ -8994,7 +9053,7 @@ iso = {iso}
         type CameraHook = Arc<dyn Fn(&str, VideoSink<()>) -> Result<CaptureFormat> + Send + Sync>;
         type MicHook = Arc<dyn Fn(&str, AudioSink) -> Result<u32> + Send + Sync>;
         type AwakeHook = Arc<dyn Fn(&str) -> Option<Box<dyn crate::AwakeGuard>> + Send + Sync>;
-        type DefaultMicSlot = Arc<parking_lot::Mutex<Option<(String, String)>>>;
+        type DefaultMicSlot = Arc<crate::record::Lock<Option<(String, String)>>>;
         type PermHook = Arc<dyn Fn() -> PermissionsReport + Send + Sync>;
         /// Told what a display capture leaves out: as it opens (true) and
         /// while it runs.
@@ -10078,9 +10137,21 @@ encoder = { codec = "hevc", quality = 70 }
         renamed.sources[0].name = Some("Desk".into());
         engine.update(&renamed, 3).unwrap();
         engine.release_pins();
-        let settled = engine.inner.wait_state.lock().wanted_gen;
+        let settled = engine
+            .inner
+            .wait_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wanted_gen;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while engine.inner.wait_state.lock().reconciled_gen < settled {
+        while engine
+            .inner
+            .wait_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reconciled_gen
+            < settled
+        {
             assert!(std::time::Instant::now() < deadline, "never settled");
             thread::sleep(Duration::from_millis(10));
         }
@@ -10093,7 +10164,7 @@ encoder = { codec = "hevc", quality = 70 }
     fn a_screen_that_opened_with_an_older_list_opens_again() {
         let (tx, rx) = std::sync::mpsc::channel();
         let (release, held) = std::sync::mpsc::channel::<()>();
-        let held = Mutex::new(held);
+        let held = Lock::new(held);
         let platform = inert::Inert {
             screen: Some(Arc::new(move |_, apps| {
                 tx.send(apps.len()).unwrap();
@@ -10263,7 +10334,7 @@ encoder = { codec = "hevc", quality = 70 }
         let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (retry_entered_tx, retry_entered_rx) = mpsc::channel();
         let (retry_release_tx, retry_release_rx) = mpsc::channel();
-        let retry_release_rx = Arc::new(Mutex::new(retry_release_rx));
+        let retry_release_rx = Arc::new(Lock::new(retry_release_rx));
 
         let attempt_hook = attempt.clone();
         let platform = inert::Inert::with_camera(move |_device, _sink| {
@@ -10286,7 +10357,7 @@ encoder = { codec = "hevc", quality = 70 }
             }
         });
 
-        let events = Arc::new(Mutex::new(Vec::<SourceStatus>::new()));
+        let events = Arc::new(Lock::new(Vec::<SourceStatus>::new()));
         let on_event: OnEngineEvent = {
             let events = events.clone();
             Arc::new(move |event| {
@@ -10453,8 +10524,8 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let opened_cameras = Arc::new(Mutex::new(Vec::<String>::new()));
-        let opened_mics = Arc::new(Mutex::new(Vec::<String>::new()));
+        let opened_cameras = Arc::new(Lock::new(Vec::<String>::new()));
+        let opened_mics = Arc::new(Lock::new(Vec::<String>::new()));
         let cam_log = opened_cameras.clone();
         let mic_log = opened_mics.clone();
         let platform = inert::Inert {
@@ -10482,7 +10553,7 @@ encoder = { codec = "hevc", quality = 70 }
                 }
             })),
             microphone: Some(Arc::new({
-                let sinks: Mutex<Vec<crate::AudioSink>> = Mutex::default();
+                let sinks: Lock<Vec<crate::AudioSink>> = Lock::default();
                 move |device, sink| {
                     mic_log.lock().push(device.to_string());
                     if device
@@ -10615,10 +10686,10 @@ encoder = { codec = "hevc", quality = 70 }
         .unwrap();
 
         type StopFn = Box<dyn Fn(String) + Send + Sync>;
-        let stops: Arc<Mutex<HashMap<String, StopFn>>> = Arc::default();
-        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let stops: Arc<Lock<HashMap<String, StopFn>>> = Arc::default();
+        let opened: Arc<Lock<Vec<String>>> = Arc::default();
         let cam_a_ready = Arc::new(AtomicBool::new(true));
-        let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
+        let warnings: Arc<Lock<Vec<String>>> = Arc::default();
 
         let platform = inert::Inert::with_camera({
             let stops = stops.clone();
@@ -10845,7 +10916,7 @@ encoder = { codec = "hevc", quality = 70 }
 
         struct TrackedGuard {
             reason: String,
-            log: Arc<Mutex<Vec<(String, String)>>>,
+            log: Arc<Lock<Vec<(String, String)>>>,
         }
         impl Drop for TrackedGuard {
             fn drop(&mut self) {
@@ -10855,7 +10926,7 @@ encoder = { codec = "hevc", quality = 70 }
             }
         }
 
-        let log: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let log: Arc<Lock<Vec<(String, String)>>> = Arc::default();
         let platform = inert::Inert {
             awake: Some(Arc::new({
                 let log = log.clone();
@@ -10948,12 +11019,12 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let default_mic = Arc::new(Mutex::new(Some((
+        let default_mic = Arc::new(Lock::new(Some((
             "mic-x".to_string(),
             "Built-in Mic".to_string(),
         ))));
-        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
-        let events: Arc<Mutex<Vec<SourceStatus>>> = Arc::default();
+        let opened: Arc<Lock<Vec<String>>> = Arc::default();
+        let events: Arc<Lock<Vec<SourceStatus>>> = Arc::default();
 
         let platform = inert::Inert {
             microphones: Some(vec![
@@ -10976,7 +11047,7 @@ encoder = { codec = "hevc", quality = 70 }
             default_mic: Some(default_mic.clone()),
             microphone: Some(Arc::new({
                 let opened = opened.clone();
-                let sinks: Mutex<Vec<crate::AudioSink>> = Mutex::default();
+                let sinks: Lock<Vec<crate::AudioSink>> = Lock::default();
                 move |device, sink| {
                     opened.lock().push(device.to_string());
                     sinks.lock().push(sink);
@@ -11146,7 +11217,7 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let sink_slot: Arc<Mutex<Option<crate::AudioSink>>> = Arc::default();
+        let sink_slot: Arc<Lock<Option<crate::AudioSink>>> = Arc::default();
         let captured = sink_slot.clone();
         let platform = inert::Inert {
             microphone: Some(Arc::new(move |_device, sink| {
@@ -11346,7 +11417,7 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let perm_state = Arc::new(Mutex::new(Permission::NotDetermined));
+        let perm_state = Arc::new(Lock::new(Permission::NotDetermined));
         let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let platform = inert::Inert {
             permissions: Some(Arc::new({
@@ -11546,7 +11617,7 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let sink_slot: Arc<Mutex<Option<crate::VideoSink<()>>>> = Arc::default();
+        let sink_slot: Arc<Lock<Option<crate::VideoSink<()>>>> = Arc::default();
         let offset = Arc::new(AtomicI64::new(0));
         let platform = inert::Inert {
             permissions: Some(Arc::new(|| camera_permissions_report(Permission::Granted))),
@@ -11690,8 +11761,8 @@ encoder = { codec = "hevc", quality = 70 }
         )
         .unwrap();
 
-        let seen_cam: Arc<Mutex<Vec<String>>> = Arc::default();
-        let seen_mic: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen_cam: Arc<Lock<Vec<String>>> = Arc::default();
+        let seen_mic: Arc<Lock<Vec<String>>> = Arc::default();
         let platform = inert::Inert {
             cameras: Some(vec![
                 crate::DeviceIdentity {
@@ -11845,7 +11916,7 @@ encoder = { codec = "hevc", quality = 70 }
             })),
             microphone: Some(Arc::new({
                 let mic_opens = mic_opens.clone();
-                let sinks: Mutex<Vec<crate::AudioSink>> = Mutex::default();
+                let sinks: Lock<Vec<crate::AudioSink>> = Lock::default();
                 move |_device, sink| {
                     mic_opens.fetch_add(1, Ordering::SeqCst);
                     sinks.lock().push(sink);
@@ -11984,8 +12055,8 @@ encoder = { codec = "hevc", quality = 70 }
         .unwrap();
 
         let offset = Arc::new(AtomicI64::new(0));
-        let sink_slot: Arc<Mutex<Option<crate::AudioSink>>> = Arc::default();
-        let events: Arc<Mutex<Vec<SourceStatus>>> = Arc::default();
+        let sink_slot: Arc<Lock<Option<crate::AudioSink>>> = Arc::default();
+        let events: Arc<Lock<Vec<SourceStatus>>> = Arc::default();
 
         let platform = inert::Inert {
             microphones: Some(vec![crate::DeviceIdentity {

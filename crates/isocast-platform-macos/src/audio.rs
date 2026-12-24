@@ -1204,7 +1204,7 @@ fn capture_played_audio(
     ))
 }
 
-static DEFAULT_INPUT: parking_lot::Mutex<Option<(String, String)>> = parking_lot::Mutex::new(None);
+static DEFAULT_INPUT: Mutex<Option<(String, String)>> = Mutex::new(None);
 static DEFAULT_INPUT_WATCH: OnceLock<bool> = OnceLock::new();
 
 fn read_default_input() -> Option<(String, String)> {
@@ -1228,7 +1228,7 @@ unsafe extern "C-unwind" fn default_input_changed(
 ) -> i32 {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let current = read_default_input();
-        *DEFAULT_INPUT.lock() = current;
+        *DEFAULT_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = current;
     }));
     0
 }
@@ -1258,11 +1258,14 @@ pub(crate) fn default_input() -> Option<(String, String)> {
                 "microphone: couldn't watch system default input changes (Core Audio status {status})"
             );
         }
-        *DEFAULT_INPUT.lock() = read_default_input();
+        *DEFAULT_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = read_default_input();
         listening
     });
     if listening {
-        DEFAULT_INPUT.lock().clone()
+        DEFAULT_INPUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     } else {
         read_default_input()
     }
