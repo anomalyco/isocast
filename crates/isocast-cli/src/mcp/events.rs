@@ -21,14 +21,18 @@ const MAX_LIMIT: usize = CAPACITY;
 const DEFAULT_LIMIT: usize = 50;
 /// The longest a read may wait for an event.
 const MAX_WAIT_SECONDS: f64 = 30.0;
-/// How often the watcher looks for isocastd while it isn't running.
-const RETRY: Duration = Duration::from_secs(1);
+/// Initial and maximum delay between reconnect attempts while isocastd isn't
+/// reachable.
+pub(super) const RETRY_MIN: Duration = Duration::from_secs(1);
+pub(super) const RETRY_MAX: Duration = Duration::from_secs(30);
 /// How long a tool call waits for the watcher to connect before going on.
 const CONNECT_WAIT: Duration = Duration::from_secs(2);
 /// The kind the server adds when its watch connection starts or ends.
 const CONNECTION: &str = "connection";
-/// Kinds that aren't kept: 20 a second would push everything else out.
-const NOT_KEPT: &str = "levels";
+/// Kinds that aren't kept: `levels` (20 a second) and `remote_heartbeat`
+/// (every 2 s on remote watches) would push everything else out.
+/// `remote_heartbeat` stays on the wire for the remote read timeout.
+const NOT_KEPT: [&str; 2] = ["levels", "remote_heartbeat"];
 /// Kinds of which only the newest is kept: status comes about once a
 /// second while recording, and setup_changed many times a second while
 /// the app drags a source; either would push warnings out.
@@ -113,12 +117,16 @@ struct Entry {
 }
 
 impl Events {
-    /// Start watching isocastd (whenever it runs) on a thread of its own.
-    pub fn start() -> Arc<Self> {
-        let events = Arc::new(Self {
+    pub(super) fn new() -> Self {
+        Self {
             buffer: Mutex::new(Buffer::default()),
             changed: Condvar::new(),
-        });
+        }
+    }
+
+    /// Start watching isocastd (whenever it runs) on a thread of its own.
+    pub fn start() -> Arc<Self> {
+        let events = Arc::new(Self::new());
         let watcher = events.clone();
         std::thread::Builder::new()
             .name("mcp-events".into())
@@ -136,13 +144,16 @@ impl Events {
     /// Watch isocastd until the process ends, reconnecting whenever it
     /// comes back (restarted, or launched by a tool, the CLI or the app).
     fn watch(&self) {
+        let mut retry = RETRY_MIN;
         loop {
             // Levels aren't kept, so isocastd needn't send them (20 a
-            // second): this thread then wakes only for events it keeps.
+            // second). Keep remote_heartbeat on the wire so the client's 6 s
+            // remote read timeout stays fed; push() drops it.
             let all_but_levels = WatchParams::except(&[EventKind::Levels]);
             if let Ok(Some(client)) = Client::connect()
                 && let Ok((live, stream)) = client.watch_values_some(Some(all_but_levels))
             {
+                retry = RETRY_MIN;
                 let revision = live.get("revision").cloned().unwrap_or_default();
                 self.connection(true, revision, None);
                 let mut ended = "isocastd closed the connection".to_string();
@@ -161,9 +172,14 @@ impl Events {
             let buffer = self.lock();
             let (mut buffer, _) = self
                 .changed
-                .wait_timeout_while(buffer, RETRY, |buffer| !buffer.wake)
+                .wait_timeout_while(buffer, retry, |buffer| !buffer.wake)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            buffer.wake = false;
+            if buffer.wake {
+                buffer.wake = false;
+                retry = RETRY_MIN;
+            } else {
+                retry = next_retry(retry);
+            }
         }
     }
 
@@ -196,13 +212,13 @@ impl Events {
     }
 
     /// Keep an event, dropping the oldest when full.
-    fn push(&self, event: Map<String, Value>) {
+    pub(super) fn push(&self, event: Map<String, Value>) {
         let kind = event
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if kind == NOT_KEPT {
+        if NOT_KEPT.contains(&kind.as_str()) {
             return;
         }
         let mut buffer = self.lock();
@@ -242,7 +258,16 @@ impl Events {
         if Client::connect_or_launch().is_err() {
             return;
         }
+        self.wake_and_wait();
+    }
+
+    /// Wake the watcher once a caller already connected to isocastd, avoiding
+    /// a separate probe connection, and wait briefly for it to subscribe.
+    pub fn wake_and_wait(&self) {
         let mut buffer = self.lock();
+        if buffer.connected {
+            return;
+        }
         buffer.wake = true;
         self.changed.notify_all();
         let _ = self
@@ -312,15 +337,25 @@ impl Events {
     }
 }
 
+pub(super) fn next_retry(current: Duration) -> Duration {
+    current.saturating_mul(2).min(RETRY_MAX)
+}
+
 /// Check a `kinds` filter against the kinds that are kept, naming the bad
 /// one's place and listing the valid ones.
-fn check_kinds(kinds: Vec<String>) -> Result<Vec<String>, String> {
+pub(super) fn check_kinds(kinds: Vec<String>) -> Result<Vec<String>, String> {
     let valid = kept_kinds();
     for (index, kind) in kinds.iter().enumerate() {
-        if kind == NOT_KEPT {
+        if kind == "levels" {
             return Err(format!(
-                "kinds[{index}]: {NOT_KEPT} aren't kept (about 20 a second); get_status has \
+                "kinds[{index}]: levels aren't kept (about 20 a second); get_status has \
                  each source's level"
+            ));
+        }
+        if NOT_KEPT.contains(&kind.as_str()) {
+            return Err(format!(
+                "kinds[{index}]: {kind} isn't kept (remote keepalive only); use `connection` \
+                 to watch connection state"
             ));
         }
         if !valid.contains(kind) {
@@ -334,8 +369,8 @@ fn check_kinds(kinds: Vec<String>) -> Result<Vec<String>, String> {
 }
 
 /// Every kind of event isocastd sends (read from [`Event`]'s schema, so a
-/// new kind is never forgotten) except levels, plus `connection`.
-fn kept_kinds() -> Vec<String> {
+/// new kind is never forgotten) except unkept kinds, plus `connection`.
+pub(super) fn kept_kinds() -> Vec<String> {
     let schema = schemars::schema_for!(Event);
     let mut kinds: Vec<String> = schema
         .get("oneOf")
@@ -349,7 +384,7 @@ fn kept_kinds() -> Vec<String> {
                 .as_str()
                 .map(str::to_string)
         })
-        .filter(|kind| kind != NOT_KEPT)
+        .filter(|kind| !NOT_KEPT.contains(&kind.as_str()))
         .collect();
     kinds.push(CONNECTION.into());
     kinds

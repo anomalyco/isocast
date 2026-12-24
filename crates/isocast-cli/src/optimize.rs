@@ -28,7 +28,7 @@ pub fn parse_goal(text: &str) -> Result<Goal, String> {
 
 pub fn discover(folder: Option<PathBuf>, json: bool) -> Result<ExitCode> {
     let folder = folder
-        .map(std::path::absolute)
+        .map(crate::client::engine_path)
         .transpose()?
         .map(|f| f.display().to_string());
     let found: Discovery = Client::connect_or_launch()?

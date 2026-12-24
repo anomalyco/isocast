@@ -133,10 +133,10 @@ pub fn run(command: TemplateCommand) -> Result<ExitCode> {
                 json,
             } = *args;
             let (width, height, _) = crate::parse_canvas_size(canvas.as_deref())?;
-            // isocastd may run in another folder.
+            // isocastd may run in another folder (or on another machine).
             let music = match music {
-                Some(file) if !file.starts_with("~/") => {
-                    Some(std::path::absolute(&file)?.display().to_string())
+                Some(file) if !file.trim().is_empty() => {
+                    Some(crate::client::engine_path(&file)?.display().to_string())
                 }
                 other => other,
             };
