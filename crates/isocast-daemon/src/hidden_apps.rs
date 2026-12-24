@@ -50,7 +50,7 @@ impl Unhiding {
     }
 
     fn is(app: &HiddenApp) -> bool {
-        UNHIDING.with_borrow(|id| id.as_deref().is_some_and(|id| app.is(id)))
+        may_unhide() && UNHIDING.with_borrow(|id| id.as_deref().is_some_and(|id| app.is(id)))
     }
 }
 
@@ -100,9 +100,18 @@ fn captures(source: &Source, app: &HiddenApp) -> bool {
 
 /// Whether someone asks for this change themselves, in the app or with
 /// `isocast`. Agents sign as `mcp`; one that doesn't sign isn't known.
-fn by_person() -> bool {
+/// Whether the caller is neither a plugin nor an obs-websocket client (a
+/// local client or a paired remote operator window).
+fn may_unhide() -> bool {
     PluginCaller::current().is_none()
-        && matches!(callers::request_by().as_deref(), Some("app" | "cli"))
+        && !matches!(
+            callers::current().origin,
+            isocast_protocol::caller::Origin::ObsWebsocket { .. }
+        )
+}
+
+pub(crate) fn by_person() -> bool {
+    may_unhide() && matches!(callers::request_by().as_deref(), Some("app" | "cli"))
 }
 
 fn name(source: &Source) -> &str {
@@ -111,12 +120,12 @@ fn name(source: &Source) -> &str {
 
 impl State {
     /// Whether viewers, a call or a file get what the sources show.
-    fn watched(&self) -> bool {
+    pub(crate) fn watched(&self) -> bool {
         self.on_air() || self.camera.active() || self.replay.active()
     }
 
     /// Every app hidden now, or since it is watched.
-    fn hidden(&self) -> Vec<HiddenApp> {
+    pub(crate) fn hidden(&self) -> Vec<HiddenApp> {
         let mut all = self.hidden_while_watched.clone();
         for source in self.setup.iter().flat_map(|setup| &setup.sources) {
             if let Some(display) = display(source) {
@@ -179,14 +188,21 @@ pub(crate) fn carry_hidden(
 ) -> bool {
     let mut changed = false;
     for source in &mut new.sources {
-        if hidden(old, &source.id).is_some() {
-            continue;
-        }
+        let before = old.source(&source.id).and_then(self::display);
         let title = name(source).to_owned();
         let Some(display) = display_mut(source) else {
             continue;
         };
-        let lacks = missing(apps, &display.hidden_apps);
+        // A display source retargeted onto another display while watched must
+        // carry other displays' hidden apps too, while leaving its own prior
+        // list to `uncovered` so a patch can't drop them in the same edit.
+        if before.is_some_and(|before| before.display == display.display) {
+            continue;
+        }
+        let mut lacks = missing(apps, &display.hidden_apps);
+        if let Some(before) = before {
+            lacks.retain(|app| !before.hidden_apps.iter().any(|was| was.is(&app.id)));
+        }
         if !lacks.is_empty() {
             notes.push(format!("{} is hidden in {title} too", app_names(&lacks)));
             display.hidden_apps.extend(lacks);
@@ -194,6 +210,61 @@ pub(crate) fn carry_hidden(
         }
     }
     changed
+}
+
+/// Apply the live hidden-app list to a `Setup::quick` snapshot: copy `hidden`
+/// onto quick display sources, and refuse a quick window/application source
+/// matching a hidden app while watched or from a non-local-person caller.
+pub(crate) fn guard_quick_snapshot(
+    quick: &mut Setup,
+    hidden: &[HiddenApp],
+    watched: bool,
+) -> Result<(), RpcError> {
+    guard_quick_with(quick, hidden, watched, native().hides_apps(), |app| {
+        native().find_app(&app.id).ok()
+    })
+}
+
+pub(crate) fn guard_quick_with(
+    quick: &mut Setup,
+    hidden: &[HiddenApp],
+    watched: bool,
+    hides_apps: bool,
+    really: impl Fn(&HiddenApp) -> Option<HiddenApp>,
+) -> Result<(), RpcError> {
+    if !hides_apps || hidden.is_empty() {
+        return Ok(());
+    }
+    for source in &mut quick.sources {
+        if let Some(display) = display_mut(source) {
+            let lacks = missing(hidden, &display.hidden_apps);
+            display.hidden_apps.extend(lacks);
+        }
+    }
+    let has_app_source = quick.sources.iter().any(|source| {
+        matches!(
+            source.kind,
+            SourceKind::Window(_) | SourceKind::Application(_)
+        )
+    });
+    if has_app_source && (watched || !callers::is_local_owner() || !by_person()) {
+        let mut apps = hidden.to_vec();
+        apps.extend(hidden.iter().filter_map(really));
+        for source in &quick.sources {
+            if let Some(app) = apps.iter().find(|app| captures(source, app)) {
+                return Err(RpcError {
+                    code: RpcError::NOT_PERMITTED,
+                    message: format!(
+                        "source: it would show {}, which is hidden. Show the app first in the \
+                         screen source's Properties or with `isocast app show` (method \
+                         `unhide_app`)",
+                        app.label()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Problems with what `new` hides: apps it would show again while someone
@@ -212,7 +283,7 @@ pub(crate) fn check(
     }
     if let Some(old) = old.filter(|_| state.watched()) {
         problems.extend(uncovered(old, new));
-        if !by_person() && !RESTORING.get() {
+        if !by_person() && !(RESTORING.get() && callers::is_local_owner()) {
             let names = |app: &HiddenApp| native().find_app(&app.id).ok();
             problems.extend(revealed(state.hidden(), names, old, new));
         }
@@ -320,6 +391,16 @@ pub(crate) fn check_unsupported(
 
 impl Daemon {
     pub(crate) fn hide_app(&self, params: HideAppParams) -> Result<HiddenApps, RpcError> {
+        if !callers::is_local_owner()
+            && (params.app.contains(['/', '\\']) || params.app.starts_with('~'))
+        {
+            return Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message: "params.app: give an app name or bundle id, not a file path, from a \
+                          plugin or another computer"
+                    .into(),
+            });
+        }
         let app = native().find_app(&params.app).map_err(|err| RpcError {
             code: match native().hides_apps() {
                 true => RpcError::INVALID_PARAMS,
@@ -335,13 +416,20 @@ impl Daemon {
 
     pub(crate) fn unhide_app(&self, params: UnhideAppParams) -> Result<HiddenApps, RpcError> {
         let app = params.app.trim();
-        // A plugin acts on its own, with nobody deciding this.
-        if PluginCaller::current().is_some() && self.state.read().watched() {
+        // Plugins and obs-websocket clients act without a person deciding this;
+        // paired remote operator windows may still unhide (caller.rs).
+        if !may_unhide() {
+            let who = match PluginCaller::current() {
+                Some(plugin) => format!("plugin {plugin}"),
+                None => "an obs-websocket client".into(),
+            };
             return Err(RpcError {
                 code: RpcError::NOT_PERMITTED,
-                message: "a plugin can't show a hidden app while recording, streaming or on the \
-                          virtual camera; a person can, in the source's Properties"
-                    .into(),
+                message: format!(
+                    "{who} can't show a hidden app; a person can on {}, in the source's \
+                     Properties or with `isocast app show`",
+                    callers::machine_name()
+                ),
             });
         }
         let named = |hidden: &HiddenApp| hidden.is(app) || hidden.name.eq_ignore_ascii_case(app);

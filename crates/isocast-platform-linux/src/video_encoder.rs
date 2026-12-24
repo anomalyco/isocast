@@ -2,8 +2,9 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use isocast_engine::{EncodedVideo, LiveVideoSpec, Time, VideoEncoder};
+use isocast_protocol::CanvasId;
 
 use crate::{encoder, frames::Frame, nvenc};
 
@@ -14,28 +15,44 @@ pub enum Encoder {
 
 impl Encoder {
     pub fn new(spec: &LiveVideoSpec) -> Result<Self> {
-        let available = nvenc::availability().is_ok();
+        if let Some(reason) = nvenc::permanently_unavailable() {
+            return encoder::Encoder::new(spec)
+                .map(|encoder| Self::Software(Box::new(encoder)))
+                .with_context(|| {
+                    format!("OpenH264 fallback failed (NVENC unavailable: {reason})")
+                });
+        }
         match nvenc::Encoder::new(spec) {
             Ok(encoder) => Ok(Self::Nvenc(Box::new(encoder))),
             Err(error) => {
-                if available {
+                if nvenc::permanently_unavailable().is_none() {
                     isocast_diagnostics::output::deferred(
                         "info",
                         module_path!(),
                         format!("NVENC live encoder could not open; using OpenH264: {error:#}"),
                     );
                 }
-                encoder::Encoder::new(spec).map(|encoder| Self::Software(Box::new(encoder)))
+                encoder::Encoder::new(spec)
+                    .map(|encoder| Self::Software(Box::new(encoder)))
+                    .with_context(|| {
+                        format!("OpenH264 fallback failed after NVENC error: {error:#}")
+                    })
             }
         }
     }
 
     pub(crate) fn recording(width: u32, height: u32, fps: u32, quality: u8) -> Result<Self> {
-        let available = nvenc::availability().is_ok();
+        if let Some(reason) = nvenc::permanently_unavailable() {
+            return encoder::Encoder::recording(width, height, fps, quality)
+                .map(|encoder| Self::Software(Box::new(encoder)))
+                .with_context(|| {
+                    format!("OpenH264 fallback failed (NVENC unavailable: {reason})")
+                });
+        }
         match nvenc::Encoder::recording(width, height, fps, quality) {
             Ok(encoder) => Ok(Self::Nvenc(Box::new(encoder))),
             Err(error) => {
-                if available {
+                if nvenc::permanently_unavailable().is_none() {
                     isocast_diagnostics::output::deferred(
                         "warn",
                         module_path!(),
@@ -46,6 +63,9 @@ impl Encoder {
                 }
                 encoder::Encoder::recording(width, height, fps, quality)
                     .map(|encoder| Self::Software(Box::new(encoder)))
+                    .with_context(|| {
+                        format!("OpenH264 fallback failed after NVENC error: {error:#}")
+                    })
             }
         }
     }
@@ -60,10 +80,40 @@ impl Encoder {
     pub(crate) fn hardware_accelerated(&self) -> bool {
         matches!(self, Self::Nvenc(_))
     }
+
+    pub(crate) fn has_priority(&self) -> bool {
+        matches!(self, Self::Nvenc(encoder) if encoder.has_priority())
+    }
+
+    pub(crate) fn release_stale_pressure(&mut self) {
+        if let Self::Nvenc(encoder) = self {
+            encoder.release_stale_pressure();
+        }
+    }
+
+    pub(crate) fn clear_priority(&mut self) {
+        if let Self::Nvenc(encoder) = self {
+            encoder.clear_priority();
+        }
+    }
 }
 
 impl VideoEncoder for Encoder {
     type Frame = Frame;
+
+    fn intentional_video_drops(&self) -> u64 {
+        match self {
+            Self::Nvenc(encoder) => encoder.intentional_video_drops(),
+            Self::Software(encoder) => encoder.intentional_video_drops(),
+        }
+    }
+
+    fn prioritize_video(&mut self, canvas: CanvasId) {
+        match self {
+            Self::Nvenc(encoder) => encoder.prioritize_video(canvas),
+            Self::Software(encoder) => encoder.prioritize_video(canvas),
+        }
+    }
 
     fn encode(&mut self, frame: &Frame, pts: Time, keyframe: bool) -> Result<()> {
         match self {

@@ -17,6 +17,13 @@ use wgpu::hal::api::Vulkan;
 
 /// SPA_FORMAT_VIDEO_deviceId (newer than the minimum PipeWire headers).
 pub(super) const DEVICE_ID: u32 = 0x20016;
+/// VK_MAKE_API_VERSION(0, 1, 1, 0): required for `fp_v1_1()` and
+/// `VK_EXT_queue_family_foreign`.
+const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
+const REQUIRED_EXTENSIONS: [&std::ffi::CStr; 2] = [
+    c"VK_EXT_queue_family_foreign",
+    c"VK_EXT_physical_device_drm",
+];
 const GPU_WAIT: Duration = Duration::from_secs(5);
 static FAULTED: AtomicBool = AtomicBool::new(false);
 
@@ -83,11 +90,12 @@ pub(super) fn open_device(
         // SAFETY: no ownership of the adapter is taken. Only add advertised
         // extensions; the underlying device is adopted by this same adapter.
         let hal = unsafe { adapter.as_hal::<Vulkan>() }?;
-        let extensions = [
-            c"VK_EXT_queue_family_foreign",
-            c"VK_EXT_physical_device_drm",
-        ];
-        if !extensions
+        if hal.shared_instance().instance_api_version() < VK_API_VERSION_1_1
+            || hal.physical_device_capabilities().properties().api_version < VK_API_VERSION_1_1
+        {
+            return None;
+        }
+        if !REQUIRED_EXTENSIONS
             .iter()
             .all(|ext| hal.physical_device_capabilities().supports_extension(ext))
         {
@@ -100,8 +108,8 @@ pub(super) fn open_device(
                 desc.required_features,
                 &desc.required_limits,
                 &desc.memory_hints,
-                Some(Box::new(move |args| {
-                    for ext in extensions {
+                Some(Box::new(|args| {
+                    for ext in REQUIRED_EXTENSIONS {
                         if !args.extensions.contains(&ext) {
                             args.extensions.push(ext);
                         }
@@ -181,7 +189,8 @@ pub(super) struct Importer {
 
 impl Importer {
     pub fn probe() -> Option<Self> {
-        if !enabled() {
+        // SAFETY: compile-time header check, no arguments.
+        if !enabled() || unsafe { iso_tiled_available() } == 0 {
             return None;
         }
         // A headless/test machine with no render node does not need a GPU
@@ -205,9 +214,31 @@ impl Importer {
         // SAFETY: Vulkan guard and borrowed instance outlive the queries;
         // ash dispatchable handles are repr(transparent) native pointers.
         let hal = unsafe { gpu.device.as_hal::<Vulkan>() }?;
+        let shared = hal.shared_instance();
+        if shared.instance_api_version() < VK_API_VERSION_1_1 {
+            return None;
+        }
         let handle = hal.raw_physical_device();
+        // SAFETY: `handle` belongs to `shared`'s live Vulkan 1.0+ instance;
+        // check the device version before touching any `fp_v1_1()` symbol.
+        let device_api_version = unsafe {
+            shared
+                .raw_instance()
+                .get_physical_device_properties(handle)
+                .api_version
+        };
+        if device_api_version < VK_API_VERSION_1_1 {
+            return None;
+        }
+        let enabled_exts = hal.enabled_device_extensions();
+        if !REQUIRED_EXTENSIONS
+            .iter()
+            .all(|ext| enabled_exts.contains(ext))
+        {
+            return None;
+        }
         let phys = std::ptr::from_ref(&handle).cast();
-        let fp = hal.shared_instance().raw_instance().fp_v1_1();
+        let fp = shared.raw_instance().fp_v1_1();
         let (mut major, mut minor) = (0, 0);
         if unsafe {
             iso_tiled_render_node(
@@ -273,30 +304,7 @@ impl Importer {
     }
 
     fn sole_gpu(&self) -> bool {
-        let Ok(entries) = Path::new("/sys/class/drm").read_dir() else {
-            return false;
-        };
-        let mut found = false;
-        for entry in entries {
-            let Ok(entry) = entry else { return false };
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                return false;
-            };
-            let gpu = ["card", "renderD"].iter().any(|p| {
-                name.strip_prefix(p)
-                    .is_some_and(|n| n.parse::<u32>().is_ok())
-            });
-            if gpu {
-                if !std::fs::canonicalize(entry.path().join("device"))
-                    .is_ok_and(|d| d == self.device_path)
-                {
-                    return false;
-                }
-                found = true;
-            }
-        }
-        found
+        sole_render_gpu(Path::new("/sys/class/drm"), &self.device_path)
     }
     pub fn modifiers(&self, pixels: VideoFormat) -> &[Modifier] {
         match pixels {
@@ -311,7 +319,7 @@ impl Importer {
             return self.same_device(id);
         }
         // exp_name is a driver name, NOT a physical-device identity. This
-        // branch is only reachable when all DRM nodes resolve to one GPU.
+        // branch is only reachable when all DRM render nodes resolve to one GPU.
         self.sole_gpu()
             && std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
                 .ok()
@@ -319,11 +327,7 @@ impl Importer {
                     s.lines()
                         .filter_map(|l| l.strip_prefix("exp_name:"))
                         .map(str::trim)
-                        .any(|exporter| {
-                            exporter == self.driver
-                                || (self.driver == "nvidia"
-                                    && matches!(exporter, "nvidia-drm" | "NVIDIA"))
-                        })
+                        .any(|exporter| driver_matches_exporter(&self.driver, exporter))
                 })
     }
 
@@ -345,8 +349,9 @@ impl Importer {
             plane.stride >= u64::from(w) * 4,
             "invalid tiled DMA-BUF stride"
         );
-        // SAFETY: SEEK_END is the exporter's size query. Modifier-specific
-        // plane layout validation is done by Vulkan, not by linear arithmetic.
+        // SAFETY: SEEK_END is the exporter's size query. Enforce the
+        // conservative pitched-plane lower bound against truncated buffers;
+        // Vulkan validates the modifier-specific layout on import.
         let size = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
         ensure!(
             plane.fits(h, size),
@@ -400,32 +405,40 @@ impl Importer {
         waited: &mut Option<Duration>,
         consume: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
+        ensure!(
+            !self.in_flight(),
+            "previous tiled DMA-BUF readback is still in flight"
+        );
         let size = u64::from(w) * u64::from(h) * 4;
         let device = &self.gpu.device;
-        if self.staging.as_ref().is_none_or(|b| b.size() != size) {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("tiled screen readback"),
-                size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: true,
-            });
-            buffer.unmap(); // wgpu must not insert a deferred zero-fill after our native copy.
-            // unmap() queues a staging upload on some memory types. Flush it
-            // once, before handing this allocation to the raw command stream.
-            let init = self.gpu.queue.submit([]);
-            timed(waited, || {
-                device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(init),
-                    timeout: Some(GPU_WAIT),
+        // Take the staging buffer so a failed wait, mapping or panic never
+        // leaves an uncertain buffer behind to be reused.
+        let buffer = match self.staging.take().filter(|b| b.size() == size) {
+            Some(buffer) => buffer,
+            None => {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("tiled screen readback"),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: true,
+                });
+                buffer.unmap(); // wgpu must not insert a deferred zero-fill after our native copy.
+                // unmap() queues a staging upload on some memory types. Flush it
+                // once, before handing this allocation to the raw command stream.
+                let init = self.gpu.queue.submit([]);
+                timed(waited, || {
+                    device.poll(wgpu::PollType::Wait {
+                        submission_index: Some(init),
+                        timeout: Some(GPU_WAIT),
+                    })
                 })
-            })
-            .context("waiting for tiled staging initialization")?;
-            self.staging = Some(buffer);
-        }
-        let buffer = self.staging.as_ref().unwrap();
+                .context("waiting for tiled staging initialization")?;
+                buffer
+            }
+        };
         // SAFETY: both resources are from this device. Only the specified
         // native image is transferred; wgpu owns encoding and submission.
-        let commands = raw_commands(device, buffer, |hal, dst, cmd| unsafe {
+        let commands = raw_commands(device, &buffer, |hal, dst, cmd| unsafe {
             let fp = hal.raw_device().fp_v1_0();
             let src = image.texture.as_ref().unwrap().raw_handle();
             iso_tiled_copy(
@@ -455,16 +468,14 @@ impl Importer {
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        timed(waited, || -> Result<()> {
-            device.poll(wgpu::PollType::Poll)?;
-            rx.recv_timeout(GPU_WAIT)
-                .context("mapping completed tiled copy")??;
-            Ok(())
-        })?;
-        let mapped = buffer.slice(..).get_mapped_range()?;
-        let result = consume(&mapped);
-        drop(mapped);
-        buffer.unmap();
+        timed(waited, || wait_mapped(device, &rx, GPU_WAIT))?;
+        let unmap = Unmap(&buffer);
+        let result = {
+            let mapped = buffer.slice(..).get_mapped_range()?;
+            consume(&mapped)
+        };
+        drop(unmap);
+        self.staging = Some(buffer);
         Ok(result)
     }
 
@@ -483,6 +494,94 @@ impl Importer {
                 .on_submitted_work_done(move || drop(std::mem::ManuallyDrop::into_inner(keep)));
         }
     }
+}
+
+impl Drop for Importer {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+struct Unmap<'a>(&'a wgpu::Buffer);
+
+impl Drop for Unmap<'_> {
+    fn drop(&mut self) {
+        self.0.unmap();
+    }
+}
+
+fn wait_mapped(
+    device: &wgpu::Device,
+    rx: &mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_micros(100);
+    loop {
+        device.poll(wgpu::PollType::Poll)?;
+        match rx.try_recv() {
+            Ok(result) => return result.map_err(Into::into),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                anyhow::bail!("tiled readback map callback was dropped");
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "mapping completed tiled copy timed out"
+        );
+        // Another thread's submission on the shared queue may defer the map
+        // callback past a single non-blocking poll; wait briefly and re-poll.
+        match rx.recv_timeout(backoff.min(remaining)) {
+            Ok(result) => return result.map_err(Into::into),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("tiled readback map callback was dropped");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                backoff = (backoff * 2).min(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
+fn sole_render_gpu(drm_dir: &Path, device_path: &Path) -> bool {
+    let Ok(entries) = drm_dir.read_dir() else {
+        return false;
+    };
+    let mut found = false;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        // Ignore render-less display-only cardN nodes (simpledrm, evdi, vkms,
+        // BMC) that cannot export tiled GPU DMA-BUFs.
+        let is_render = name.strip_prefix("renderD").is_some_and(|n| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
+        });
+        if is_render {
+            if !std::fs::canonicalize(entry.path().join("device")).is_ok_and(|d| d == device_path) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+fn driver_matches_exporter(driver: &str, exporter: &str) -> bool {
+    exporter == driver
+        || matches!(
+            (driver, exporter),
+            ("nvidia", "nvidia-drm" | "NVIDIA") | ("virtio-pci", "virtio_gpu")
+        )
+        || (driver.len() == exporter.len()
+            && driver
+                .bytes()
+                .zip(exporter.bytes())
+                .all(|(a, b)| a == b || (matches!(a, b'-' | b'_') && matches!(b, b'-' | b'_'))))
 }
 
 // wgpu-core forbids mixing its commands with raw Vulkan on one encoder.
@@ -541,9 +640,11 @@ impl Drop for Imported {
     fn drop(&mut self) {
         // SAFETY: in-flight raw submissions retain an Arc to the image until
         // completion, including when the capture is torn down after a timeout.
-        if let Some(hal) = unsafe { self.device.as_hal::<Vulkan>() } {
+        if let Some(texture) = self.texture.take()
+            && let Some(hal) = unsafe { self.device.as_hal::<Vulkan>() }
+        {
             unsafe {
-                hal.destroy_texture(self.texture.take().unwrap());
+                hal.destroy_texture(texture);
             }
         }
     }
@@ -567,8 +668,12 @@ pub(super) fn wait_writer(fd: BorrowedFd<'_>) -> Result<()> {
     {
         return Err(std::io::Error::last_os_error()).context("export DMA-BUF acquire fence");
     }
-    // SAFETY: the successful ioctl returned a new owned sync-file fd; the
-    // guard is its sole owner and closes it on every exit from this wait.
+    ensure!(
+        export.fd >= 0,
+        "DMA-BUF acquire fence returned an invalid fd"
+    );
+    // SAFETY: the successful ioctl returned a new non-negative owned sync-file
+    // fd; the guard is its sole owner and closes it on every exit from this wait.
     let fence = unsafe { OwnedFd::from_raw_fd(export.fd) };
     let mut p = libc::pollfd {
         fd: fence.as_raw_fd(),
@@ -623,7 +728,9 @@ mod tests {
         // SAFETY: no-argument build capability query. Minimal builds have
         // neither the import path nor its native transfer-to-host barrier.
         if unsafe { iso_tiled_available() } == 0 {
-            eprintln!("optional native Vulkan import not built");
+            eprintln!(
+                "skipping: native Vulkan import not built (install libvulkan-dev or vulkan-headers)"
+            );
             return Ok(());
         }
         let gpu = Gpu::new()?;
@@ -660,8 +767,7 @@ mod tests {
             buffer.map_async(wgpu::MapMode::Read, .., move |result| {
                 let _ = tx.send(result);
             });
-            gpu.device.poll(wgpu::PollType::Poll)?;
-            rx.recv_timeout(GPU_WAIT)??;
+            wait_mapped(&gpu.device, &rx, GPU_WAIT)?;
             assert!(
                 buffer
                     .slice(..)
@@ -687,5 +793,85 @@ mod tests {
             offer_identity(false, &[99, 12], |id| id == 12),
             Some(Identity::Matched(12))
         ));
+    }
+
+    #[test]
+    fn sole_render_gpu_ignores_display_only_cards() {
+        let root = std::env::temp_dir().join(format!("isocast-tiled-drm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let drm = root.join("drm");
+        let gpu0 = root.join("gpu0");
+        let gpu1 = root.join("gpu1");
+        let simple = root.join("simpledrm");
+        for dir in [&gpu0, &gpu1, &simple] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let add = |node: &str, target: &Path| {
+            let dir = drm.join(node);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(target, dir.join("device")).unwrap();
+        };
+        add("card0", &gpu0);
+        add("renderD128", &gpu0);
+        add("card1", &simple);
+        let gpu0_canon = std::fs::canonicalize(&gpu0).unwrap();
+        assert!(sole_render_gpu(&drm, &gpu0_canon));
+        add("renderD129", &gpu1);
+        assert!(!sole_render_gpu(&drm, &gpu0_canon));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn driver_exporter_matching_handles_aliases() {
+        assert!(driver_matches_exporter("amdgpu", "amdgpu"));
+        assert!(driver_matches_exporter("nvidia", "nvidia-drm"));
+        assert!(driver_matches_exporter("nvidia", "NVIDIA"));
+        assert!(driver_matches_exporter("virtio-pci", "virtio_gpu"));
+        assert!(driver_matches_exporter("virtio-gpu", "virtio_gpu"));
+        assert!(!driver_matches_exporter("amdgpu", "i915"));
+        assert!(!driver_matches_exporter("amdgpu", "udmabuf"));
+        assert!(!driver_matches_exporter("nvidia", "simpledrm"));
+    }
+
+    #[test]
+    fn importer_rejects_reentry_while_in_flight_and_retires_on_drop() {
+        let Ok(gpu) = Gpu::new() else {
+            return;
+        };
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 1024,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let image = Arc::new(Imported {
+            device: gpu.device.clone(),
+            texture: None,
+            plane: Plane {
+                fd: 3,
+                modifier: 1,
+                stride: 64,
+                offset: 0,
+            },
+        });
+        let mut importer = Importer {
+            gpu: gpu.clone(),
+            device_path: std::path::PathBuf::new(),
+            driver: String::new(),
+            bgra: Vec::new(),
+            rgba: Vec::new(),
+            staging: None,
+            pending: Some((Arc::clone(&image), buffer)),
+        };
+        assert!(importer.in_flight());
+        assert!(importer.read(&image, (16, 16), &mut None, |_| ()).is_err());
+        assert!(importer.in_flight());
+        drop(importer);
+        let fence = gpu.queue.submit([]);
+        let _ = gpu.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(fence),
+            timeout: Some(GPU_WAIT),
+        });
+        assert_eq!(Arc::strong_count(&image), 1);
     }
 }

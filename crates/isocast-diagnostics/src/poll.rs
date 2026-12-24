@@ -13,12 +13,32 @@ struct Count {
     ms: f64,
     max_ms: f64,
 }
-static POLLS: OnceLock<Mutex<HashMap<(u64, String), Count>>> = OnceLock::new();
+static POLLS: OnceLock<Mutex<HashMap<(String, String), Count>>> = OnceLock::new();
+
+pub(crate) fn peer_key(client: &Value) -> String {
+    if let Some(pid) = client["pid"].as_u64() {
+        return format!("pid:{pid}");
+    }
+    if let Some(id) = client["client_id"].as_str().filter(|s| !s.is_empty()) {
+        return format!("tls:{id}");
+    }
+    if let Some(peer) = client["peer"].as_str().filter(|s| !s.is_empty()) {
+        return format!("ws:{peer}");
+    }
+    if let Some(addr) = client["addr"].as_str().filter(|s| !s.is_empty()) {
+        return format!("addr:{addr}");
+    }
+    if let Some(transport) = client["transport"].as_str().filter(|s| !s.is_empty()) {
+        return format!("transport:{transport}");
+    }
+    "unknown".into()
+}
 
 pub fn is_poll(method: &str) -> bool {
     matches!(
         method,
-        "status"
+        "hello"
+            | "status"
             | "get"
             | "chat_read"
             | "data_get"
@@ -36,7 +56,7 @@ pub fn is_poll(method: &str) -> bool {
 pub fn record(method: &str, client: &Value, ms: f64, bytes: usize) {
     let map = POLLS.get_or_init(Mutex::default);
     let mut map = map.lock().unwrap_or_else(|p| p.into_inner());
-    let key = (client["pid"].as_u64().unwrap_or(0), method.to_owned());
+    let key = (peer_key(client), method.to_owned());
     if map.len() >= 512 && !map.contains_key(&key) {
         drop(map);
         flush(true);
@@ -87,15 +107,16 @@ struct Budget {
     used: u32,
     omitted: u64,
 }
-static LIMITS: OnceLock<Mutex<HashMap<u64, Budget>>> = OnceLock::new();
+static LIMITS: OnceLock<Mutex<HashMap<String, Budget>>> = OnceLock::new();
 
 /// A peer's connection ended: write its pending omission count now rather
 /// than on a later call that may never come.
 pub fn peer_closed(client: &Value) {
-    let pid = client["pid"].as_u64().unwrap_or(0);
+    let peer = peer_key(client);
+    let pid = client["pid"].as_u64();
     let omitted = LIMITS.get().and_then(|m| {
         let mut map = m.lock().unwrap_or_else(|p| p.into_inner());
-        let b = map.get_mut(&pid)?;
+        let b = map.get_mut(&peer)?;
         Some(std::mem::take(&mut b.omitted))
     });
     if let Some(omitted) = omitted.filter(|n| *n > 0) {
@@ -103,45 +124,56 @@ pub fn peer_closed(client: &Value) {
             "warn",
             "api",
             "peer log rate limited",
-            json!({"pid":pid,"omitted":omitted,"at":"disconnect"}),
+            json!({"peer":peer,"pid":pid,"omitted":omitted,"at":"disconnect"}),
         );
     }
 }
 
 /// Limit diagnostic writes, not engine operations. Errors are never limited.
 pub fn permit(client: &Value) -> bool {
-    let mut map = LIMITS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let pid = client["pid"].as_u64().unwrap_or(0);
-    if map.len() > 512 {
-        map.retain(|_, b| b.at.elapsed() < Duration::from_secs(60));
-    }
-    let key = if map.len() > 512 { 0 } else { pid };
-    let b = map.entry(key).or_insert(Budget {
-        at: Instant::now(),
-        used: 0,
-        omitted: 0,
-    });
-    if b.at.elapsed() >= Duration::from_secs(1) {
-        if b.omitted > 0 {
-            crate::emit(
-                "warn",
-                "api",
-                "peer log rate limited",
-                json!({"pid":pid,"omitted":b.omitted}),
-            );
+    let peer = peer_key(client);
+    let pid = client["pid"].as_u64();
+    let (allowed, flushed) = {
+        let mut map = LIMITS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if map.len() > 512 {
+            map.retain(|_, b| b.at.elapsed() < Duration::from_secs(60));
         }
-        b.at = Instant::now();
-        b.used = 0;
-        b.omitted = 0;
+        let key = if map.len() > 512 && !map.contains_key(&peer) {
+            String::from("overflow")
+        } else {
+            peer.clone()
+        };
+        let b = map.entry(key).or_insert(Budget {
+            at: Instant::now(),
+            used: 0,
+            omitted: 0,
+        });
+        let mut flushed = 0;
+        if b.at.elapsed() >= Duration::from_secs(1) {
+            flushed = b.omitted;
+            b.at = Instant::now();
+            b.used = 0;
+            b.omitted = 0;
+        }
+        b.used += 1;
+        let allowed = if b.used > 20 {
+            b.omitted += 1;
+            false
+        } else {
+            true
+        };
+        (allowed, flushed)
+    };
+    if flushed > 0 {
+        crate::emit(
+            "warn",
+            "api",
+            "peer log rate limited",
+            json!({"peer":peer,"pid":pid,"omitted":flushed}),
+        );
     }
-    b.used += 1;
-    if b.used > 20 {
-        b.omitted += 1;
-        false
-    } else {
-        true
-    }
+    allowed
 }

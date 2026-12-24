@@ -16,7 +16,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -27,8 +28,12 @@ use isocast_engine::{
     FramePool, OwnPage, PageLocation, SAMPLE_RATE, Time, VideoSink,
 };
 
-/// How often waits check whether the source was stopped.
+/// How often startup waits check whether the source was stopped.
 const POLL: Duration = Duration::from_millis(100);
+/// How long to let a helper exit on its own after `FAIL` or EOF before killing it.
+const FAIL_EXIT_GRACE: Duration = Duration::from_millis(500);
+/// How often the watchdog checks the helper tree's memory.
+const MEMORY_CHECK: Duration = Duration::from_secs(2);
 
 /// What the platform does for the host.
 pub trait HelperOs: Send + Sync + 'static {
@@ -210,15 +215,17 @@ impl Process {
                 return Err(err);
             }
         };
-        let mut stdin = child.stdin.take().context("helper stdin")?;
-        // The page first (a helper that died at once just won't read it).
-        let _ = stdin
-            .write_all(spec.page.as_bytes())
-            .and_then(|_| stdin.flush());
-        let stdout = child.stdout.take().context("helper stdout")?;
-        let stderr = Arc::new(Mutex::new(String::new()));
-        if let Some(err) = child.stderr.take() {
-            let keep = stderr.clone();
+        // Guard the child right away so any error below stops and reaps it.
+        let mut process = Self {
+            child,
+            tree,
+            started: Instant::now(),
+            stderr: Arc::new(Mutex::new(String::new())),
+        };
+        // Drain stderr before writing the page line (done under `wait_ready`'s
+        // timeout) so neither pipe can deadlock startup.
+        if let Some(err) = process.child.stderr.take() {
+            let keep = process.stderr.clone();
             std::thread::Builder::new()
                 .name("browser-helper-log".into())
                 .spawn(move || {
@@ -233,16 +240,9 @@ impl Process {
                 })
                 .context("starting the browser helper log thread")?;
         }
-        Ok((
-            Self {
-                child,
-                tree,
-                started: Instant::now(),
-                stderr,
-            },
-            stdin,
-            stdout,
-        ))
+        let stdin = process.child.stdin.take().context("helper stdin")?;
+        let stdout = process.child.stdout.take().context("helper stdout")?;
+        Ok((process, stdin, stdout))
     }
 
     fn stop(&mut self) {
@@ -268,6 +268,10 @@ struct Shared {
     /// start, or of the page being loaded again).
     last_frame: AtomicU64,
     restarts: AtomicU64,
+    /// Generation counter + condvar waking the watchdog and backoff waits.
+    /// Leaf lock: never acquire `stdin` while holding `wake_lock`.
+    wake_lock: Mutex<u64>,
+    wake: Condvar,
 }
 
 impl Shared {
@@ -279,12 +283,76 @@ impl Shared {
         self.last_frame.store(self.now_nanos(), Ordering::SeqCst);
     }
 
-    fn command(&self, line: &str) {
-        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+    fn notify(&self) {
+        let mut seq = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.wake.notify_all();
+    }
+
+    fn wake_seq(&self) -> u64 {
+        *self.wake_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_for_wake(&self, seen: u64, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
+        let seq = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *seq != seen {
+            return;
+        }
+        let _ = self
+            .wake
+            .wait_timeout(seq, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
+    fn write_command(stdin: &mut Option<ChildStdin>, line: &str) {
         if let Some(pipe) = stdin.as_mut()
             && writeln!(pipe, "{line}").and_then(|_| pipe.flush()).is_err()
         {
             *stdin = None;
+        }
+    }
+
+    fn command(&self, line: &str) {
+        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        Self::write_command(&mut stdin, line);
+    }
+
+    fn set_loaded(&self, loaded: bool) {
+        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        // Back on air: the hang clock starts now, before `loaded` turns the
+        // check on, so time off air (no pictures, by design) never counts.
+        if loaded {
+            self.alive();
+        }
+        self.loaded.store(loaded, Ordering::SeqCst);
+        if loaded {
+            self.notify();
+        }
+        Self::write_command(&mut stdin, if loaded { "load" } else { "unload" });
+    }
+
+    /// Install a newly started helper's stdin and send `unload` if off air,
+    /// serialized with `set_loaded`. Returns false if already stopped.
+    fn install_stdin(&self, pipe: ChildStdin) -> bool {
+        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped() {
+            return false;
+        }
+        *stdin = Some(pipe);
+        if !self.loaded.load(Ordering::SeqCst) {
+            Self::write_command(&mut stdin, "unload");
+        }
+        true
+    }
+
+    fn try_close_stdin(&self) {
+        match self.stdin.try_lock() {
+            Ok(mut stdin) => *stdin = None,
+            Err(TryLockError::Poisoned(err)) => *err.into_inner() = None,
+            Err(TryLockError::WouldBlock) => {}
         }
     }
 
@@ -296,13 +364,21 @@ impl Shared {
     /// it was.
     fn wait(&self, delay: Duration) -> bool {
         let until = Instant::now() + delay;
-        while Instant::now() < until {
+        let mut seq = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
             if self.stopped() {
                 return false;
             }
-            std::thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            seq = self
+                .wake
+                .wait_timeout(seq, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-        !self.stopped()
     }
 }
 
@@ -316,13 +392,7 @@ impl BrowserControl for Control {
     }
 
     fn set_loaded(&self, loaded: bool) {
-        // Back on air: the hang clock starts now, before `loaded` turns the
-        // check on, so time off air (no pictures, by design) never counts.
-        if loaded {
-            self.0.alive();
-        }
-        self.0.loaded.store(loaded, Ordering::SeqCst);
-        self.0.command(if loaded { "load" } else { "unload" });
+        self.0.set_loaded(loaded);
     }
 }
 
@@ -342,8 +412,10 @@ impl BrowserCapture {
 impl Drop for BrowserCapture {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        // Closing stdin ends the helper; the thread kills it if it lingers.
-        *self.shared.stdin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.shared.notify();
+        // Closing stdin ends the helper; don't block if a command is stuck on
+        // a full pipe, because the woken watchdog kills the helper.
+        self.shared.try_close_stdin();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -375,6 +447,8 @@ where
         loaded: AtomicBool::new(true),
         stop: AtomicBool::new(false),
         restarts: AtomicU64::new(0),
+        wake_lock: Mutex::new(0),
+        wake: Condvar::new(),
     });
     // The first start is checked here, so a broken install is an error the
     // caller sees, not a blank source. The source's own thread starts every
@@ -393,7 +467,9 @@ where
                         return;
                     }
                 };
-                let _ = ready.send(Ok(()));
+                if ready.send(Ok(())).is_err() || shared.stopped() {
+                    return;
+                }
                 let source = Source {
                     shared,
                     spec,
@@ -415,6 +491,7 @@ where
             // wait_ready kills a helper that doesn't start in time; this
             // only covers the spawn itself hanging.
             shared.stop.store(true, Ordering::SeqCst);
+            shared.notify();
             bail!(
                 "browser source helper didn't start the page within {} s",
                 start_timeout.as_secs()
@@ -442,28 +519,43 @@ fn start_helper(shared: &Shared, spec: &Spec, timing: &Timing) -> Result<(Proces
     if shared.stopped() {
         bail!("browser source stopped");
     }
-    let (mut process, stdin, stdout) = Process::spawn(&*shared.os, spec)?;
+    let (mut process, mut stdin, stdout) = Process::spawn(&*shared.os, spec)?;
     let mut reader = BufReader::with_capacity(1 << 20, stdout);
-    wait_ready(shared, &mut process, &mut reader, timing.start)?;
-    *shared.stdin.lock().unwrap_or_else(|e| e.into_inner()) = Some(stdin);
-    if !shared.loaded.load(Ordering::SeqCst) {
-        shared.command("unload");
+    wait_ready(
+        shared,
+        &mut process,
+        &mut stdin,
+        &spec.page,
+        &mut reader,
+        timing.start,
+    )?;
+    if !shared.install_stdin(stdin) {
+        bail!("browser source stopped");
     }
     Ok((process, reader))
 }
 
-/// Wait for the helper's `REDY` (or its failure), giving up early if the
-/// source is stopped.
+/// Write the page line and wait for the helper's `REDY` (or its failure),
+/// giving up early if the source is stopped.
 fn wait_ready(
     shared: &Shared,
     process: &mut Process,
+    stdin: &mut ChildStdin,
+    page: &str,
     reader: &mut Reader,
     timeout: Duration,
 ) -> Result<()> {
     let (send, receive) = std::sync::mpsc::channel();
-    // Read the first record on a scoped thread so the start can time out.
-    let outcome = std::thread::scope(|scope| {
-        scope.spawn(|| {
+    let (wrote_tx, wrote_rx) = std::sync::mpsc::channel();
+    // Write the page line and read the first record on scoped threads so a
+    // helper that stalls before reading stdin (e.g. large hex-encoded CSS)
+    // still times out and is stopped before the scope joins.
+    let (outcome, exit_status) = std::thread::scope(|scope| {
+        let writing = scope.spawn(move || {
+            let _ = stdin.write_all(page.as_bytes()).and_then(|_| stdin.flush());
+            let _ = wrote_tx.send(());
+        });
+        let reading = scope.spawn(move || {
             let result = (|| -> Result<Result<(), String>> {
                 match protocol::read_header(reader)? {
                     Some(protocol::Header::Ready) => Ok(Ok(())),
@@ -479,24 +571,66 @@ fn wait_ready(
             let _ = send.send(result);
         });
         let deadline = Instant::now() + timeout;
-        let result = loop {
-            match receive.recv_timeout(POLL) {
+        let mut result = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if shared.stopped() || left.is_zero() {
+                break None;
+            }
+            match receive.recv_timeout(POLL.min(left)) {
                 Ok(result) => break Some(result),
-                Err(_) if shared.stopped() || Instant::now() >= deadline => break None,
-                Err(_) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    break Some(Err(anyhow!(
+                        "reading the browser helper's startup record ended unexpectedly"
+                    )));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
             }
         };
-        if result.is_none() {
-            // A hung start or a stopped source: killing it ends the read.
+        let mut exit_status = None;
+        if matches!(result, Some(Ok(Ok(())))) {
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if shared.stopped() || left.is_zero() {
+                    process.stop();
+                    result = None;
+                    break;
+                }
+                match wrote_rx.recv_timeout(POLL.min(left)) {
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+        } else if matches!(result, Some(Ok(Err(_)))) {
+            // Give the helper a moment to exit with its own code, then stop
+            // it inside the scope so a blocked writer cannot hang the join.
+            let grace = Instant::now() + FAIL_EXIT_GRACE;
+            while !shared.stopped() && Instant::now() < grace {
+                if let Ok(Some(status)) = process.child.try_wait() {
+                    exit_status = Some(status);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if exit_status.is_none() {
+                exit_status = process.child.try_wait().ok().flatten();
+            }
+            process.stop();
+        } else {
+            // A bad record, hung start or stopped source: killing it ends
+            // both the read and the page write.
             process.stop();
         }
-        result
+        let _ = reading.join();
+        let _ = writing.join();
+        (result, exit_status)
     });
     match outcome {
         Some(Ok(Ok(()))) => Ok(()),
         Some(Ok(Err(reason))) => {
-            let status = process.child.wait().ok().and_then(|s| s.code());
-            std::thread::sleep(Duration::from_millis(50)); // let stderr arrive
+            let status = exit_status.and_then(|s| s.code());
+            if !shared.stopped() {
+                std::thread::sleep(Duration::from_millis(50)); // let stderr arrive
+            }
             let stderr = process
                 .stderr
                 .lock()
@@ -553,33 +687,59 @@ impl<P: FramePool> Source<P> {
             shared.alive();
             let reading_ended = AtomicBool::new(false);
             let (why, pool_failed) = std::thread::scope(|scope| {
+                struct EndGuard<'a> {
+                    ended: &'a AtomicBool,
+                    shared: &'a Shared,
+                }
+                impl Drop for EndGuard<'_> {
+                    fn drop(&mut self) {
+                        self.ended.store(true, Ordering::SeqCst);
+                        self.shared.notify();
+                    }
+                }
                 let reading = scope.spawn(|| {
-                    let result = self.read(input, &mut pool);
-                    reading_ended.store(true, Ordering::SeqCst);
-                    result
+                    let _guard = EndGuard {
+                        ended: &reading_ended,
+                        shared,
+                    };
+                    self.read(input, &mut pool)
                 });
                 // The watchdog: stop, hang, memory.
                 let mut checked = Instant::now();
                 let why = loop {
-                    std::thread::sleep(POLL);
+                    let seen = shared.wake_seq();
                     if reading_ended.load(Ordering::SeqCst) {
                         break None;
                     }
                     if shared.stopped() {
                         break Some("stopped".to_string());
                     }
-                    let idle = Duration::from_nanos(
-                        shared
-                            .now_nanos()
-                            .saturating_sub(shared.last_frame.load(Ordering::SeqCst)),
-                    );
-                    if shared.loaded.load(Ordering::SeqCst) && idle > self.timing.hang {
-                        break Some(format!(
-                            "no picture for {} s (the page or its browser hung)",
-                            idle.as_secs()
-                        ));
+                    let mut wait = MEMORY_CHECK;
+                    // Read `loaded` before `last_frame` (the reverse of
+                    // `set_loaded`) so returning on air after a long unload
+                    // never pairs `loaded = true` with a stale timestamp.
+                    if shared.loaded.load(Ordering::SeqCst) {
+                        let now = shared.now_nanos();
+                        let last = shared.last_frame.load(Ordering::SeqCst);
+                        let idle = Duration::from_nanos(now.saturating_sub(last));
+                        if idle > self.timing.hang {
+                            if shared.loaded.load(Ordering::SeqCst) {
+                                break Some(format!(
+                                    "no picture for {} s (the page or its browser hung)",
+                                    idle.as_secs()
+                                ));
+                            }
+                        } else {
+                            let left = self
+                                .timing
+                                .hang
+                                .saturating_sub(idle)
+                                .saturating_add(Duration::from_millis(1));
+                            wait = wait.min(left);
+                        }
                     }
-                    if checked.elapsed() > Duration::from_secs(2) {
+                    let since_mem = checked.elapsed();
+                    if since_mem >= MEMORY_CHECK {
                         checked = Instant::now();
                         let used = process.tree.memory_mb();
                         if used > self.timing.memory_cap_mb {
@@ -588,11 +748,17 @@ impl<P: FramePool> Source<P> {
                                 self.timing.memory_cap_mb
                             ));
                         }
+                    } else {
+                        wait = wait.min(MEMORY_CHECK - since_mem);
                     }
+                    shared.wait_for_wake(seen, wait);
                 };
-                // Ending the helper ends the reader.
+                // Close stdin (without blocking on a full pipe), then end the
+                // helper to unblock both the reader and any stuck writer.
+                shared.try_close_stdin();
                 let status = process.child.try_wait().ok().flatten();
                 process.stop();
+                *shared.stdin.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let read_result = reading.join();
                 let status = status
                     .or_else(|| process.child.try_wait().ok().flatten())
@@ -713,7 +879,6 @@ impl<P: FramePool> Source<P> {
                         _ => unreachable!(),
                     };
                     let arrived = shared.os.now();
-                    let len = width as usize * height as usize * 4;
                     if (width, height) != (spec.width, spec.height) {
                         return Err(helper(anyhow!(
                             "browser helper sent {width}x{height} pictures, not {}x{}",
@@ -722,6 +887,7 @@ impl<P: FramePool> Source<P> {
                         )));
                     }
                     let row = width as usize * 4;
+                    let len = row * height as usize;
                     let mut failed = None;
                     let mut drew = false;
                     let frame = pool

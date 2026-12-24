@@ -79,8 +79,16 @@ pub(crate) fn start(width: u32, height: u32, fps: u32) -> Result<Box<dyn CameraS
         width > 0 && width.is_multiple_of(2) && height > 0,
         "virtual_camera.width: YUYV needs a positive even width and a positive height"
     );
+    ensure!(
+        fps > 0,
+        "virtual_camera.fps: expected a positive frame rate"
+    );
     let path = device()?;
     let file = open(&path)?; // O_NONBLOCK; this descriptor alone owns the producer.
+    // Concurrent Isocast processes must not race QUERYCAP, the sysfs format
+    // check, or the first write on old drivers.
+    file.try_lock()
+        .context("virtual_camera: another producer has the camera open")?;
     let fd = file.as_raw_fd();
     let mut cap: Capability = zeroed();
     xioctl(fd, VIDIOC_QUERYCAP, &mut cap)?;
@@ -111,10 +119,6 @@ pub(crate) fn start(width: u32, height: u32, fps: u32) -> Result<Box<dyn CameraS
             path.display()
         );
     }
-    // Concurrent Isocast processes must not race QUERYCAP/first write on old drivers.
-    file.try_lock()
-        .context("virtual_camera: another producer has the camera open")?;
-
     let mut format: Format = zeroed();
     format.kind = OUTPUT;
     format.fmt.pix = PixFormat {
@@ -163,11 +167,13 @@ pub(crate) fn start(width: u32, height: u32, fps: u32) -> Result<Box<dyn CameraS
     // and acquire/release the stream themselves on first write/close.
     // Hide the node before STREAMON makes it appear capture-capable.
     let destination = claim_destination(path, &text(&cap.card));
-    if let Err(e) = xioctl(fd, VIDIOC_STREAMON, &mut (OUTPUT as libc::c_int))
-        && !is_einval(&e)
-    {
-        return Err(e).context("virtual_camera: starting the v4l2loopback output stream");
-    }
+    let stream_on = match xioctl(fd, VIDIOC_STREAMON, &mut (OUTPUT as libc::c_int)) {
+        Ok(()) => true,
+        Err(e) if is_einval(&e) => false,
+        Err(e) => {
+            return Err(e).context("virtual_camera: starting the v4l2loopback output stream");
+        }
+    };
     Ok(Box::new(Producer {
         file,
         destination,
@@ -178,6 +184,7 @@ pub(crate) fn start(width: u32, height: u32, fps: u32) -> Result<Box<dyn CameraS
         next: vec![0; stride * height as usize],
         last: Vec::with_capacity(stride * height as usize),
         readback: Readback::default(),
+        stream_on,
     }))
 }
 
@@ -189,6 +196,16 @@ struct Producer {
     next: Vec<u8>,
     last: Vec<u8>,
     readback: Readback,
+    stream_on: bool,
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        if self.stream_on {
+            let mut kind = OUTPUT as libc::c_int;
+            let _ = xioctl(self.file.as_raw_fd(), VIDIOC_STREAMOFF, &mut kind);
+        }
+    }
 }
 
 // BT.601 studio range, pairs of packed BGRA -> Y0 Cb Y1 Cr. Average both
@@ -348,6 +365,7 @@ mod tests {
             next: vec![0; 4],
             last: Vec::new(),
             readback: Readback::default(),
+            stream_on: false,
         };
         let mut pool = FramePool::new(2, 1).unwrap();
         let black = pool.draw(&mut |p, _| p.fill(0)).unwrap().unwrap();
@@ -368,5 +386,11 @@ mod tests {
         assert!(sink.send(&white, at).unwrap());
         assert_eq!(rx.recv(&mut pixel).unwrap(), 4);
         assert_eq!(pixel, [235, 128, 235, 128]);
+    }
+
+    #[test]
+    fn start_rejects_zero_fps() {
+        let err = start(640, 480, 0).err().unwrap().to_string();
+        assert!(err.starts_with("virtual_camera.fps:"), "{err}");
     }
 }

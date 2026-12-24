@@ -2,13 +2,16 @@
 //!
 //! The directory is resolved once (an intentional folder symlink is fine).
 //! Its lock and every child are opened relative to that same handle. Neither
-//! a raw file handle nor an unlock operation escapes this module. These are
-//! process-lifetime guarantees, not directory-entry/power-loss guarantees.
+//! a raw file handle nor an unlock operation escapes this module. Ownership
+//! locks are process-lifetime guarantees; Unix also syncs the pinned parent
+//! directory on media create, finalize, and durable metadata publication
+//! (ignoring unsupported filesystems), while Windows makes no directory-entry
+//! durability guarantee.
 
 use std::ffi::OsStr;
 #[cfg(any(windows, target_os = "linux"))]
 use std::ffi::OsString;
-use std::fs::{File, Metadata};
+use std::fs::{File, Metadata, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 #[cfg(windows)]
@@ -78,45 +81,133 @@ pub struct Directory {
     inner: Arc<DirectoryInner>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lease {
+    Recording,
+    Repair,
+    Read,
+}
+
+#[derive(Clone, Copy)]
+struct LockPolicy {
+    allow_unsupported: bool,
+    allow_read_only: bool,
+}
+
 #[derive(Debug)]
 struct DirectoryInner {
     directory: File,
-    _lock: File,
-    repairing: bool,
+    _lock: Option<File>,
+    lease: Lease,
     #[cfg(windows)]
     enumeration: Mutex<()>,
 }
 
 impl Directory {
-    /// Fail rather than wait if a repair owns the folder, or locking fails.
+    /// Fail rather than wait if a repair owns the folder. On Unix filesystems
+    /// without advisory locking (`ENOLCK`/`EOPNOTSUPP`/`ENOTSUP`), warn and
+    /// continue without a lock; repair remains strict so it cannot race a
+    /// lockless writer.
     pub fn for_recording(folder: &Path) -> Result<Self> {
-        Self::open(folder, false)
+        Self::open(
+            folder,
+            Lease::Recording,
+            false,
+            true,
+            LockPolicy {
+                allow_unsupported: true,
+                allow_read_only: false,
+            },
+        )
     }
 
-    /// Exclusively try-lock the folder for a whole repair pass.
+    /// Exclusively try-lock the folder for a whole repair pass. Fails closed
+    /// when locking is unsupported so repair cannot touch a lockless writer.
     pub fn for_repair(folder: &Path) -> Result<Self> {
-        Self::open(folder, true)
+        Self::open(
+            folder,
+            Lease::Repair,
+            true,
+            true,
+            LockPolicy {
+                allow_unsupported: false,
+                allow_read_only: false,
+            },
+        )
     }
 
-    fn open(folder: &Path, repairing: bool) -> Result<Self> {
+    /// Open a folder for read-only inspection without creating `.isocast.lock`.
+    /// Shares any existing lock with live recordings, treats a missing lock
+    /// file as unlocked, and allows read-only (and, on Unix, lockless) mounts.
+    pub fn for_read(folder: &Path) -> Result<Self> {
+        Self::open(
+            folder,
+            Lease::Read,
+            false,
+            false,
+            LockPolicy {
+                allow_unsupported: true,
+                allow_read_only: true,
+            },
+        )
+    }
+
+    /// Open a folder for read-only orphan listing without creating
+    /// `.isocast.lock`. Probes any existing lock exclusively so a live
+    /// recording is not misreported as interrupted; treats a missing lock as
+    /// unlocked and allows read-only filesystems (where no writer can run).
+    #[cfg(any(test, windows, target_os = "linux"))]
+    pub(crate) fn for_idle_read(folder: &Path) -> Result<Self> {
+        Self::open(
+            folder,
+            Lease::Read,
+            true,
+            false,
+            LockPolicy {
+                allow_unsupported: false,
+                allow_read_only: true,
+            },
+        )
+    }
+
+    fn open(
+        folder: &Path,
+        lease: Lease,
+        exclusive: bool,
+        create_lock: bool,
+        policy: LockPolicy,
+    ) -> Result<Self> {
         let directory = platform::open_directory(folder)
             .with_context(|| format!("could not open recording folder {}", folder.display()))?;
         // Unix allows unlinking a locked file. Also lock the directory inode
         // there, so replacing .isocast.lock cannot split this module's lease
         // domain. Windows denies delete sharing on the lock file instead.
         #[cfg(unix)]
-        try_lock(&directory, repairing)
+        try_lock(&directory, exclusive, policy, "recording folder")
             .with_context(|| format!("could not lock recording folder {}", folder.display()))?;
-        let lock = platform::open_child(&directory, OsStr::new(FOLDER_LOCK), OpenMode::Lock)
-            .context("could not open recording folder's .isocast.lock")?;
-        try_lock(&lock, repairing).context("recording folder is busy or cannot be locked")?;
-        platform::validate_file(&lock)
-            .context("recording folder lock is not a single regular file")?;
+        let lock_mode = if create_lock {
+            OpenMode::Lock
+        } else {
+            OpenMode::Read
+        };
+        let lock = match platform::open_child(&directory, OsStr::new(FOLDER_LOCK), lock_mode) {
+            Ok(lock) => {
+                try_lock(&lock, exclusive, policy, FOLDER_LOCK)
+                    .context("recording folder is busy or cannot be locked")?;
+                platform::validate_file(&lock)
+                    .context("recording folder lock is not a single regular file")?;
+                Some(lock)
+            }
+            Err(error) if !create_lock && error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).context("could not open recording folder's .isocast.lock");
+            }
+        };
         Ok(Self {
             inner: Arc::new(DirectoryInner {
                 directory,
                 _lock: lock,
-                repairing,
+                lease,
                 #[cfg(windows)]
                 enumeration: Mutex::new(()),
             }),
@@ -127,15 +218,15 @@ impl Directory {
     /// Failure after creation can leave an empty file; it is never unlinked
     /// through a path which might by then refer to a different file.
     pub fn create(&self, name: &OsStr) -> Result<MediaFile> {
-        if self.inner.repairing {
-            bail!("creating media requires a recording folder lease, not a repair lease");
+        if self.inner.lease != Lease::Recording {
+            bail!("creating media requires a recording folder lease");
         }
         self.open_media(name, OpenMode::Create)
     }
 
     /// Open a child for repair without releasing this exclusive folder lease.
     pub fn open_for_repair(&self, name: &OsStr) -> Result<MediaFile> {
-        if !self.inner.repairing {
+        if self.inner.lease != Lease::Repair {
             bail!("repairing media requires an exclusive repair folder lease");
         }
         self.open_media(name, OpenMode::Repair)
@@ -175,10 +266,13 @@ impl Directory {
     /// before and after its handle-relative rename, not the directory: no
     /// directory-entry durability guarantee. A post-publish flush error leaves
     /// the complete new file published and must not be treated as a rollback.
-    /// Linux flushes the temporary before rename and the pinned directory
-    /// after publication when durable mode is requested.
-    #[cfg(any(windows, target_os = "linux"))]
+    /// Unix flushes the temporary before rename and the pinned directory
+    /// after publication when durable mode is requested (tolerating
+    /// `EINVAL`/`EROFS`/`ENOTSUP`/`EOPNOTSUPP` on non-POSIX filesystems).
     pub fn replace_metadata(&self, name: &OsStr, bytes: &[u8], durable: bool) -> Result<()> {
+        if self.inner.lease == Lease::Read {
+            bail!("replacing metadata requires a recording or repair folder lease");
+        }
         validate_name(name)?;
         platform::replace_metadata(&self.inner.directory, name, bytes, durable)
             .with_context(|| format!("could not replace metadata {}", name.to_string_lossy()))
@@ -193,7 +287,11 @@ impl Directory {
         // A whole-file Windows byte lock would prevent ordinary live readers.
         #[cfg(unix)]
         if writable {
-            try_lock(&file, true)
+            let policy = LockPolicy {
+                allow_unsupported: matches!(mode, OpenMode::Create),
+                allow_read_only: false,
+            };
+            try_lock(&file, true, policy, "media file")
                 .context("media is still in use or its lifetime lock is unsupported")?;
         }
         platform::validate_file(&file).with_context(|| {
@@ -202,6 +300,11 @@ impl Directory {
                 name.to_string_lossy()
             )
         })?;
+        #[cfg(unix)]
+        if matches!(mode, OpenMode::Create) {
+            platform::sync_directory(&self.inner.directory)
+                .context("could not flush recording folder after creating media")?;
+        }
         Ok(MediaFile {
             file,
             _directory: self.clone(),
@@ -216,6 +319,9 @@ impl Directory {
 
     #[cfg(windows)]
     pub(crate) fn remove_reserved(&self, name: &OsStr, id: &str, header: &[u8]) -> Result<()> {
+        if self.inner.lease == Lease::Read {
+            bail!("removing reserved media requires a recording or repair folder lease");
+        }
         validate_name(name)?;
         platform::remove_reserved(&self.inner.directory, name, id, header)
     }
@@ -296,9 +402,31 @@ impl MediaFile {
             .as_ref()
             .and_then(|kept| kept.back.as_deref())
             .and_then(Path::parent)
-            && let Ok(folder) = Directory::for_recording(folder)
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    p
+                }
+            })
         {
-            self._directory = folder;
+            match Directory::for_recording(folder) {
+                Ok(leased) => self._directory = leased,
+                Err(error) => {
+                    let io_cause = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<io::Error>());
+                    if io_cause.is_some_and(lock_unsupported) {
+                        eprintln!(
+                            "isocast-mux: restored folder {} cannot be locked ({error:#}); keeping file without folder lock",
+                            folder.display()
+                        );
+                    } else {
+                        let kind = io_cause.map_or(io::ErrorKind::Other, io::Error::kind);
+                        return Err(io::Error::new(kind, error));
+                    }
+                }
+            }
         }
         Ok(kept)
     }
@@ -308,6 +436,29 @@ impl MediaFile {
     pub fn sync_data(&self) -> io::Result<()> {
         self.require_writable()?;
         self.file.sync_data()
+    }
+
+    /// Order prior writes ahead of later writes. Apple platforms use
+    /// `F_BARRIERFSYNC` (falling back to `sync_data` on `ENOTSUP`,
+    /// `EOPNOTSUPP`, `EINVAL`, or `ENOTTY`); Linux and Windows call `sync_data`.
+    pub(crate) fn sync_barrier(&self) -> io::Result<()> {
+        self.require_writable()?;
+        platform::sync_barrier(&self.file)
+    }
+
+    /// Flush the pinned parent directory on Unix (tolerating `EINVAL`, `EROFS`,
+    /// `ENOTSUP`, and `EOPNOTSUPP` on filesystems without directory fsync).
+    /// No-op on Windows, which does not flush read-only directory handles.
+    pub(crate) fn sync_directory(&self) -> io::Result<()> {
+        self.require_writable()?;
+        #[cfg(unix)]
+        {
+            platform::sync_directory(&self._directory.inner.directory)
+        }
+        #[cfg(windows)]
+        {
+            Ok(())
+        }
     }
 
     pub fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
@@ -423,16 +574,66 @@ pub fn open_for_repair(folder: &Path, name: &OsStr) -> Result<MediaFile> {
 /// patches and sync_data on this value fail; the OS handle is also read-only.
 pub fn open_for_read(folder: &Path, name: &OsStr) -> Result<MediaFile> {
     validate_name(name)?;
-    Directory::for_recording(folder)?.open_for_read(name)
+    Directory::for_read(folder)?.open_for_read(name)
 }
 
-fn try_lock(file: &File, exclusive: bool) -> io::Result<()> {
+fn try_lock(file: &File, exclusive: bool, policy: LockPolicy, what: &str) -> io::Result<()> {
     let result = if exclusive {
         file.try_lock()
     } else {
         file.try_lock_shared()
     };
-    result.map_err(Into::into)
+    handle_lock_result(result, policy, what)
+}
+
+fn handle_lock_result(
+    result: std::result::Result<(), TryLockError>,
+    policy: LockPolicy,
+    what: &str,
+) -> io::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock.into()),
+        Err(TryLockError::Error(error)) => {
+            if policy.allow_read_only && is_read_only_fs(&error) {
+                return Ok(());
+            }
+            if policy.allow_unsupported && lock_unsupported(&error) {
+                eprintln!(
+                    "isocast-mux: {what} cannot be locked ({error}); continuing without advisory lock"
+                );
+                return Ok(());
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock_unsupported(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
+        || error
+            .raw_os_error()
+            .is_some_and(|code| [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOTSUP].contains(&code))
+}
+
+#[cfg(windows)]
+fn lock_unsupported(_: &io::Error) -> bool {
+    false
+}
+
+fn is_read_only_fs(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::ReadOnlyFilesystem {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::EROFS)
+    }
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(platform::WRITE_PROTECT_ERROR)
+    }
 }
 
 fn check_range(offset: u64, len: usize) -> io::Result<()> {
@@ -484,4 +685,150 @@ fn validate_name(name: &OsStr) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "isocast-file-{label}-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn for_read_does_not_create_lock_and_respects_leases() {
+        let dir = temp_dir("read");
+        std::fs::write(dir.join("sample.bin"), b"hi").unwrap();
+        {
+            let mut file = open_for_read(&dir, OsStr::new("sample.bin")).unwrap();
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, b"hi");
+            assert!(file.sync_data().is_err());
+        }
+        assert!(!dir.join(FOLDER_LOCK).exists());
+        {
+            let ro = Directory::for_read(&dir).unwrap();
+            assert!(ro.create(OsStr::new("new.bin")).is_err());
+            assert!(ro.open_for_repair(OsStr::new("sample.bin")).is_err());
+            assert!(
+                ro.replace_metadata(OsStr::new("m.json"), b"{}", false)
+                    .is_err()
+            );
+        }
+        {
+            let _idle = Directory::for_idle_read(&dir).unwrap();
+            assert!(!dir.join(FOLDER_LOCK).exists());
+        }
+
+        let live = Directory::for_recording(&dir).unwrap();
+        assert!(dir.join(FOLDER_LOCK).exists());
+        {
+            let _shared = Directory::for_read(&dir).unwrap();
+        }
+        let busy = Directory::for_idle_read(&dir).unwrap_err();
+        assert!(busy.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|err| err.kind() == io::ErrorKind::WouldBlock)
+        }));
+        drop(live);
+
+        {
+            let _idle_after = Directory::for_idle_read(&dir).unwrap();
+        }
+        let repair = Directory::for_repair(&dir).unwrap();
+        assert!(Directory::for_read(&dir).is_err());
+        drop(repair);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lock_policy_handles_would_block_unsupported_and_read_only() {
+        let strict = LockPolicy {
+            allow_unsupported: false,
+            allow_read_only: false,
+        };
+        let recording = LockPolicy {
+            allow_unsupported: true,
+            allow_read_only: false,
+        };
+        let read_only = LockPolicy {
+            allow_unsupported: true,
+            allow_read_only: true,
+        };
+        let idle = LockPolicy {
+            allow_unsupported: false,
+            allow_read_only: true,
+        };
+        for policy in [strict, recording, read_only, idle] {
+            let err = handle_lock_result(Err(TryLockError::WouldBlock), policy, "t").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        }
+        let ro_err = || {
+            Err(TryLockError::Error(
+                io::ErrorKind::ReadOnlyFilesystem.into(),
+            ))
+        };
+        assert!(handle_lock_result(ro_err(), strict, "t").is_err());
+        assert!(handle_lock_result(ro_err(), recording, "t").is_err());
+        assert!(handle_lock_result(ro_err(), read_only, "t").is_ok());
+        assert!(handle_lock_result(ro_err(), idle, "t").is_ok());
+
+        #[cfg(unix)]
+        for code in [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOTSUP] {
+            let mk = || Err(TryLockError::Error(io::Error::from_raw_os_error(code)));
+            assert!(handle_lock_result(mk(), strict, "t").is_err());
+            assert!(handle_lock_result(mk(), idle, "t").is_err());
+            assert!(handle_lock_result(mk(), recording, "t").is_ok());
+            assert!(handle_lock_result(mk(), read_only, "t").is_ok());
+        }
+        #[cfg(unix)]
+        {
+            let erofs = Err(TryLockError::Error(io::Error::from_raw_os_error(
+                libc::EROFS,
+            )));
+            assert!(handle_lock_result(erofs, idle, "t").is_ok());
+        }
+        #[cfg(windows)]
+        {
+            let wp = Err(TryLockError::Error(io::Error::from_raw_os_error(
+                platform::WRITE_PROTECT_ERROR,
+            )));
+            assert!(handle_lock_result(wp, idle, "t").is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keep_propagates_would_block_on_recreated_folder() {
+        let root = temp_dir("keep");
+        let sub = root.join("take");
+        std::fs::create_dir(&sub).unwrap();
+        let path = sub.join("movie.mp4");
+        let mut media = create(&path).unwrap();
+        media.write_all(b"hello").unwrap();
+        let mut keeper = kept::Keeper::new(&path);
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        let repair = Directory::for_repair(&sub).unwrap();
+        let err = media.keep(&mut keeper, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+        drop(repair);
+        drop(media);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -35,8 +35,10 @@ pub const TIMED_AUDIO: &[u8; 4] = b"AUDT";
 pub const FAIL: &[u8; 4] = b"FAIL";
 pub const PAGE: &[u8; 4] = b"PAGE";
 
+/// Largest picture width or height accepted.
+const MAX_DIM: u32 = 8192;
 /// Largest payload accepted: an 8192×8192 picture and its header.
-pub const MAX_PAYLOAD: u32 = 8192 * 8192 * 4 + 12;
+pub const MAX_PAYLOAD: u32 = MAX_DIM * MAX_DIM * 4 + 12;
 /// Audio sample rates accepted. The page's script chooses the rate, so it
 /// is untrusted: resampling a rate of 1 to 48 kHz would size its output at
 /// 48,000 times the input.
@@ -85,18 +87,64 @@ pub enum Header {
     },
 }
 
+fn check_frame_size(width: u32, height: u32, header: u64, len: u32) -> Result<()> {
+    if !(1..=MAX_DIM).contains(&width) || !(1..=MAX_DIM).contains(&height) {
+        bail!(
+            "browser helper sent a picture with invalid dimensions ({width}x{height}, accepted 1..={MAX_DIM})"
+        );
+    }
+    let expected = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .and_then(|bytes| bytes.checked_add(header));
+    if expected != Some(u64::from(len)) {
+        bail!(
+            "browser helper sent a picture whose size doesn't match ({width}x{height}, {len} bytes)"
+        );
+    }
+    Ok(())
+}
+
 /// Read the next record's header (and, for a frame or audio, its first
 /// fields); `None` at the end of the stream.
 pub fn read_header(input: &mut impl Read) -> Result<Option<Header>> {
     let mut head = [0u8; 8];
-    match input.read_exact(&mut head) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(err).context("reading the browser helper"),
+    let mut read = 0;
+    while read < head.len() {
+        match input.read(&mut head[read..]) {
+            Ok(0) if read == 0 => return Ok(None),
+            Ok(0) => bail!("browser helper closed its output mid-header ({read} of 8 bytes)"),
+            Ok(n) => read += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).context("reading the browser helper"),
+        }
     }
     let len = u32::from_le_bytes(head[4..8].try_into().expect("4 bytes"));
-    if len > MAX_PAYLOAD {
-        bail!("browser helper sent an oversized record ({len} bytes)");
+    let tag: &[u8; 4] = head[..4].try_into().expect("4 bytes");
+    let (min, limit) = match tag {
+        READY => (0, 0),
+        FRAME => (8, MAX_DIM * MAX_DIM * 4 + 8),
+        TIMED_FRAME => (12, MAX_PAYLOAD),
+        AUDIO => (4, 4 + MAX_AUDIO),
+        TIMED_AUDIO => (13, 13 + MAX_AUDIO),
+        FAIL => (0, MAX_FAIL),
+        PAGE => (0, MAX_PAGE),
+        tag => bail!(
+            "browser helper sent an unknown record {:?}",
+            String::from_utf8_lossy(tag)
+        ),
+    };
+    if len < min {
+        bail!(
+            "browser helper sent a short {} record ({len} bytes, at least {min})",
+            String::from_utf8_lossy(tag)
+        );
+    }
+    if len > limit {
+        bail!(
+            "browser helper sent an oversized {} record ({len} bytes, at most {limit})",
+            String::from_utf8_lossy(tag)
+        );
     }
     let mut u32_field = || -> Result<u32> {
         let mut field = [0u8; 4];
@@ -105,39 +153,16 @@ pub fn read_header(input: &mut impl Read) -> Result<Option<Header>> {
             .context("reading the browser helper")?;
         Ok(u32::from_le_bytes(field))
     };
-    let tag: &[u8; 4] = head[..4].try_into().expect("4 bytes");
-    let limit = match tag {
-        READY => 0,
-        AUDIO => 4 + MAX_AUDIO,
-        TIMED_AUDIO => 13 + MAX_AUDIO,
-        FAIL => MAX_FAIL,
-        PAGE => MAX_PAGE,
-        _ => MAX_PAYLOAD,
-    };
-    if len > limit {
-        bail!(
-            "browser helper sent an oversized {} record ({len} bytes, at most {limit})",
-            String::from_utf8_lossy(tag)
-        );
-    }
     Ok(Some(match tag {
         READY => Header::Ready,
         FRAME => {
             let (width, height) = (u32_field()?, u32_field()?);
-            if len as u64 != 8 + u64::from(width) * u64::from(height) * 4 {
-                bail!(
-                    "browser helper sent a picture whose size doesn't match ({width}x{height}, {len} bytes)"
-                );
-            }
+            check_frame_size(width, height, 8, len)?;
             Header::Frame { width, height }
         }
         TIMED_FRAME => {
             let (width, height, age_us) = (u32_field()?, u32_field()?, u32_field()?);
-            if len as u64 != 12 + u64::from(width) * u64::from(height) * 4 {
-                bail!(
-                    "browser helper sent a picture whose size doesn't match ({width}x{height}, {len} bytes)"
-                );
-            }
+            check_frame_size(width, height, 12, len)?;
             Header::TimedFrame {
                 width,
                 height,
@@ -146,9 +171,7 @@ pub fn read_header(input: &mut impl Read) -> Result<Option<Header>> {
         }
         AUDIO => {
             let rate = u32_field()?;
-            let len =
-                len.checked_sub(4)
-                    .context("browser helper sent a short audio record")? as usize;
+            let len = (len - 4) as usize;
             if !len.is_multiple_of(8) {
                 bail!("browser helper sent audio that isn't whole stereo f32 frames");
             }
@@ -173,10 +196,7 @@ pub fn read_header(input: &mut impl Read) -> Result<Option<Header>> {
                 other => bail!("browser helper sent an unknown audio timing kind {other}"),
             };
             let end_us = u64::from_le_bytes(meta[1..9].try_into().expect("8 bytes"));
-            let len = len
-                .checked_sub(13)
-                .context("browser helper sent a short timed audio record")?
-                as usize;
+            let len = (len - 13) as usize;
             if !len.is_multiple_of(8) {
                 bail!("browser helper sent audio that isn't whole stereo f32 frames");
             }
@@ -196,10 +216,7 @@ pub fn read_header(input: &mut impl Read) -> Result<Option<Header>> {
         }
         FAIL => Header::Fail { len: len as usize },
         PAGE => Header::Page { len: len as usize },
-        tag => bail!(
-            "browser helper sent an unknown record {:?}",
-            String::from_utf8_lossy(tag)
-        ),
+        _ => unreachable!("unknown tags are rejected above"),
     }))
 }
 
@@ -257,19 +274,36 @@ pub fn parse_page_line(line: &str) -> Result<(Location, String), String> {
 
 /// A record's tag and length, with room for its payload.
 pub fn record(tag: &[u8; 4], payload_len: usize) -> Vec<u8> {
+    let len = u32::try_from(payload_len).expect("browser record payload exceeds u32::MAX");
     let mut record = Vec::with_capacity(8 + payload_len);
     record.extend_from_slice(tag);
-    record.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    record.extend_from_slice(&len.to_le_bytes());
     record
+}
+
+fn pixel_bytes(width: u32, height: u32, header: usize) -> (usize, u32) {
+    assert!(
+        (1..=MAX_DIM).contains(&width) && (1..=MAX_DIM).contains(&height),
+        "browser frame dimensions out of range: {width}x{height}"
+    );
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .expect("browser frame byte length overflow");
+    let payload = len
+        .checked_add(header)
+        .and_then(|n| u32::try_from(n).ok())
+        .expect("browser frame payload exceeds u32::MAX");
+    (len, payload)
 }
 
 /// Make `record` (a reused buffer) a `FRAM` record of a `width` × `height`
 /// picture and return its pixels, zeroed, to fill with straight-alpha BGRA.
 pub fn frame(record: &mut Vec<u8>, width: u32, height: u32) -> &mut [u8] {
-    let len = width as usize * height as usize * 4;
+    let (len, payload) = pixel_bytes(width, height, 8);
     record.clear();
     record.extend_from_slice(FRAME);
-    record.extend_from_slice(&((8 + len) as u32).to_le_bytes());
+    record.extend_from_slice(&payload.to_le_bytes());
     record.extend_from_slice(&width.to_le_bytes());
     record.extend_from_slice(&height.to_le_bytes());
     record.resize(16 + len, 0);
@@ -277,17 +311,18 @@ pub fn frame(record: &mut Vec<u8>, width: u32, height: u32) -> &mut [u8] {
 }
 
 /// Make `record` (a reused buffer) a `FRMT` record of a `width` × `height`
-/// picture and return its pixels, zeroed; set the capture age with
-/// [`set_frame_age`] once readback finishes.
+/// picture and return its pixel slice; set the capture age with
+/// [`set_frame_age`] once readback finishes. Existing bytes in a reused buffer
+/// are kept without zeroing, so callers must overwrite every pixel (or zero
+/// any uncovered padding).
 pub fn timed_frame(record: &mut Vec<u8>, width: u32, height: u32) -> &mut [u8] {
-    let len = width as usize * height as usize * 4;
-    record.clear();
-    record.extend_from_slice(TIMED_FRAME);
-    record.extend_from_slice(&((12 + len) as u32).to_le_bytes());
-    record.extend_from_slice(&width.to_le_bytes());
-    record.extend_from_slice(&height.to_le_bytes());
-    record.extend_from_slice(&0u32.to_le_bytes());
+    let (len, payload) = pixel_bytes(width, height, 12);
     record.resize(20 + len, 0);
+    record[0..4].copy_from_slice(TIMED_FRAME);
+    record[4..8].copy_from_slice(&payload.to_le_bytes());
+    record[8..12].copy_from_slice(&width.to_le_bytes());
+    record[12..16].copy_from_slice(&height.to_le_bytes());
+    record[16..20].copy_from_slice(&0u32.to_le_bytes());
     &mut record[20..]
 }
 
@@ -336,13 +371,30 @@ pub fn page(text: &str) -> Option<Vec<u8>> {
     Some(record)
 }
 
+/// Fixed-point reciprocals `ceil((255 << 16) / a)` for `1..=254`: exact match
+/// for `((c * 255 + a / 2) / a).min(255)` across every `(a, c)` when `c < a`.
+const INV_ALPHA: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut a = 1usize;
+    while a < 255 {
+        table[a] = (255u32 << 16).div_ceil(a as u32);
+        a += 1;
+    }
+    table
+};
+
 /// Premultiplied BGRA (what renderers make) to straight alpha, in place.
 pub fn unpremultiply(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
-        let a = u32::from(pixel[3]);
+        let a = pixel[3];
         if a != 0 && a != 255 {
+            let inv = INV_ALPHA[usize::from(a)];
             for c in &mut pixel[..3] {
-                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+                *c = if *c >= a {
+                    255
+                } else {
+                    ((u32::from(*c) * inv + 0x8000) >> 16) as u8
+                };
             }
         }
     }
@@ -463,9 +515,98 @@ mod tests {
     }
 
     #[test]
+    fn rejects_truncated_short_and_overflowing_headers() {
+        let ready = record(READY, 0);
+        assert_eq!(read_header(&mut &ready[..0]).unwrap(), None);
+        for n in 1..8 {
+            assert!(
+                read_header(&mut &ready[..n]).is_err(),
+                "{n}-byte header must fail"
+            );
+        }
+        // Short payloads fail on the 8-byte header without reading sub-fields.
+        for (tag, len) in [
+            (FRAME, 7u32),
+            (TIMED_FRAME, 11),
+            (AUDIO, 3),
+            (TIMED_AUDIO, 12),
+        ] {
+            let mut wire = Vec::new();
+            wire.extend_from_slice(tag);
+            wire.extend_from_slice(&len.to_le_bytes());
+            wire.extend_from_slice(b"sentinel");
+            let mut input = &wire[..];
+            assert!(read_header(&mut input).is_err(), "{tag:?} len {len}");
+            assert_eq!(input, b"sentinel", "{tag:?} read past short header");
+        }
+        // Overflowing (0x8000_0000^2 * 4 wraps u64 to 0), zero and > 8192 dims.
+        for (w, h) in [
+            (0x8000_0000u32, 0x8000_0000u32),
+            (0, 1),
+            (1, 0),
+            (8193, 1),
+            (1, 8193),
+        ] {
+            let px = if w == 8193 || h == 8193 { 8193 * 4 } else { 0 };
+            let mut fram = Vec::new();
+            fram.extend_from_slice(FRAME);
+            fram.extend_from_slice(&(8u32 + px).to_le_bytes());
+            fram.extend_from_slice(&w.to_le_bytes());
+            fram.extend_from_slice(&h.to_le_bytes());
+            assert!(read_header(&mut &fram[..]).is_err(), "FRAM {w}x{h}");
+            let mut frmt = Vec::new();
+            frmt.extend_from_slice(TIMED_FRAME);
+            frmt.extend_from_slice(&(12u32 + px).to_le_bytes());
+            frmt.extend_from_slice(&w.to_le_bytes());
+            frmt.extend_from_slice(&h.to_le_bytes());
+            frmt.extend_from_slice(&0u32.to_le_bytes());
+            assert!(read_header(&mut &frmt[..]).is_err(), "FRMT {w}x{h}");
+        }
+        // Empty AUDI document-reset marker stays valid.
+        let reset = audio(48_000, &[]);
+        assert_eq!(
+            read_header(&mut &reset[..]).unwrap(),
+            Some(Header::Audio {
+                rate: 48_000,
+                len: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn frame_zeroes_reused_buffer_while_timed_frame_reuses_in_place() {
+        let mut buf = Vec::new();
+        timed_frame(&mut buf, 2, 1).fill(0xAB);
+        set_frame_age(&mut buf, 999);
+        let ptr = buf.as_ptr();
+        let pixels = timed_frame(&mut buf, 2, 1);
+        assert_eq!(pixels, &[0xAB; 8]);
+        assert_eq!(buf.as_ptr(), ptr);
+        assert_eq!(
+            read_header(&mut &buf[..]).unwrap(),
+            Some(Header::TimedFrame {
+                width: 2,
+                height: 1,
+                age_us: 0,
+            })
+        );
+        let blank = frame(&mut buf, 2, 1);
+        assert_eq!(blank, &[0; 8]);
+        assert_eq!(buf.as_ptr(), ptr);
+    }
+
+    #[test]
     fn unpremultiplies_partly_transparent_pixels_only() {
         let mut pixels = [64, 32, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0];
         unpremultiply(&mut pixels);
         assert_eq!(pixels, [128, 64, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
+        for a in 1u8..=254 {
+            for c in 0u8..=255 {
+                let mut px = [c, 0, 0, a];
+                unpremultiply(&mut px);
+                let expected = ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255);
+                assert_eq!(u32::from(px[0]), expected, "a={a}, c={c}");
+            }
+        }
     }
 }

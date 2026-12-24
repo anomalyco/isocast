@@ -17,6 +17,16 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{delete_secret, has_secret, secret, set_secret};
 
+/// Overwrite a secret buffer in place without letting the compiler elide it.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(crate) fn wipe(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: `byte` is a valid, uniquely borrowed `u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn secret(_service: &str, _account: &str) -> anyhow::Result<Option<String>> {
     anyhow::bail!("the OS credential store is not implemented on this platform")

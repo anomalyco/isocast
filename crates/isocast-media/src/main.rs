@@ -90,6 +90,9 @@ fn main() -> anyhow::Result<()> {
     if let Err(e) = operation.and_then(|op| server::serve(&mut out, &op)) {
         let mut reason = format!("{e:#}");
         reason.truncate(reason.floor_char_boundary(isocast_media_protocol::MAX_TEXT));
+        if reason.is_empty() {
+            reason.push_str("unknown error");
+        }
         let _ = isocast_media_protocol::write_record(&mut out, b"FAIL", &[reason.as_bytes()]);
         std::process::exit(1);
     }

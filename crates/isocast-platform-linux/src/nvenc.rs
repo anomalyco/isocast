@@ -5,27 +5,147 @@
 //! detached worker or timeout pretends to cancel a driver call. BGRA readback
 //! and Rec.709 conversion remain on the CPU in this first hardware path.
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use isocast_engine::record::pressure::EncoderPressure;
 use isocast_engine::{EncodedVideo, LiveVideoSpec, ParameterSets, Time, VideoEncoder};
+use isocast_protocol::CanvasId;
 use isocast_protocol::api::H264Profile;
 
 use crate::encoder::avcc;
 use crate::frames::{EncoderInput, Frame};
 
-const MAX_PACKET: usize = 16 * 1024 * 1024;
+/// Upper sanity bound on a single locked Annex-B access unit (no fixed buffer
+/// is retained; NALs are copied once straight from the locked driver buffer).
+const MAX_PACKET: usize = 64 * 1024 * 1024;
+const MAX_KBPS: u32 = 100_000;
 const ERROR_CAPACITY: usize = 512;
+/// Slots kept free for recording/stream outputs once the driver's session cap
+/// has been observed, when software fallback is available for previews.
+const RESERVED_FOR_PRIMARY: usize = 2;
+/// Conservative preview cap before any driver session limit is observed (so
+/// previews cannot fill an 8-session GeForce card before recording starts).
+const MAX_UNPROBED_PREVIEWS: usize = 4;
+
+const ERR_PERMANENT: c_int = 2;
+const ERR_SESSION_LIMIT: c_int = 3;
+const SET_RATE_REFUSED: c_int = -2;
+
+type PacketFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int;
+
 // A failed initial session probe can be transient (for example another app
 // holds every session). A later successful open supersedes that verdict,
 // without probing again while our own encoders may hold the session budget.
 static SESSION_OPENED: AtomicBool = AtomicBool::new(false);
+static PERMANENT_ERROR: OnceLock<String> = OnceLock::new();
+static LEDGER: Mutex<SessionLedger> = Mutex::new(SessionLedger::new());
+
+#[derive(Debug, Default)]
+struct SessionLedger {
+    primary: usize,
+    preview: usize,
+    observed_cap: Option<usize>,
+}
+
+impl SessionLedger {
+    const fn new() -> Self {
+        Self {
+            primary: 0,
+            preview: 0,
+            observed_cap: None,
+        }
+    }
+
+    fn active(&self) -> usize {
+        self.primary + self.preview
+    }
+
+    fn try_reserve(&mut self, preview: bool, allow_preview_cap: bool) -> Result<(), String> {
+        if preview && allow_preview_cap {
+            let active = self.active();
+            if let Some(cap) = self.observed_cap {
+                if active + 1 + RESERVED_FOR_PRIMARY > cap {
+                    return Err(format!(
+                        "NVENC: reserving {RESERVED_FOR_PRIMARY} of {cap} observed sessions for recording/streaming"
+                    ));
+                }
+            } else if self.preview >= MAX_UNPROBED_PREVIEWS {
+                return Err(format!(
+                    "NVENC: limiting low-latency previews to {MAX_UNPROBED_PREVIEWS} sessions to keep headroom for recording/streaming"
+                ));
+            }
+        }
+        if preview {
+            self.preview += 1;
+        } else {
+            self.primary += 1;
+        }
+        Ok(())
+    }
+
+    fn note_opened(&mut self) {
+        let active = self.active();
+        if self.observed_cap.is_some_and(|cap| active > cap) {
+            self.observed_cap = Some(active);
+        }
+    }
+
+    fn note_session_limit(&mut self) {
+        // The failing caller still holds its tentative lease until Drop.
+        let others = self.active().saturating_sub(1);
+        if others > 0 {
+            self.observed_cap = Some(others);
+        }
+    }
+
+    fn release(&mut self, preview: bool) {
+        if preview {
+            self.preview = self.preview.saturating_sub(1);
+        } else {
+            self.primary = self.primary.saturating_sub(1);
+        }
+    }
+}
+
+struct SessionLease {
+    preview: bool,
+}
+
+impl SessionLease {
+    fn acquire(preview: bool) -> Result<Self> {
+        {
+            let mut ledger = LEDGER.lock().unwrap_or_else(|p| p.into_inner());
+            if ledger.try_reserve(preview, true).is_ok() {
+                return Ok(Self { preview });
+            }
+        }
+        // Only hold back a preview session when software fallback is installed.
+        let has_software = isocast_openh264::check().is_ok();
+        let mut ledger = LEDGER.lock().unwrap_or_else(|p| p.into_inner());
+        ledger
+            .try_reserve(preview, has_software)
+            .map_err(anyhow::Error::msg)?;
+        Ok(Self { preview })
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        LEDGER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .release(self.preview);
+    }
+}
 
 unsafe extern "C" {
+    fn ic_nvenc_probe(err_kind: *mut c_int, error: *mut c_char, error_cap: usize) -> c_int;
     fn ic_nvenc_open(
         width: u32,
         height: u32,
@@ -35,6 +155,7 @@ unsafe extern "C" {
         qp: u32,
         cbr: u32,
         profile: u32,
+        err_kind: *mut c_int,
         error: *mut c_char,
         error_cap: usize,
     ) -> *mut c_void;
@@ -51,9 +172,8 @@ unsafe extern "C" {
         encoder: *mut c_void,
         pts: i64,
         force_idr: u32,
-        out: *mut u8,
-        capacity: usize,
-        written: *mut usize,
+        on_packet: PacketFn,
+        user: *mut c_void,
         output_pts: *mut i64,
         keyframe: *mut u32,
         error: *mut c_char,
@@ -106,18 +226,139 @@ fn error_message(error: &[c_char; ERROR_CAPACITY]) -> String {
         .into_owned()
 }
 
+struct ParsedPacket {
+    data: Vec<u8>,
+    parameters: ParameterSets,
+    picture: bool,
+    keyframe: bool,
+}
+
+fn parse_packet(bytes: &[u8]) -> Result<ParsedPacket> {
+    let list = nals(bytes)?;
+    let params = parameters(&list);
+    let mut data = Vec::with_capacity(bytes.len() + list.len());
+    let mut picture = false;
+    let mut keyframe = false;
+    for nal in list {
+        let kind = nal[0] & 31;
+        if matches!(kind, 7 | 8) {
+            continue;
+        }
+        picture |= matches!(kind, 1..=5);
+        keyframe |= kind == 5;
+        data.extend_from_slice(&u32::try_from(nal.len())?.to_be_bytes());
+        data.extend_from_slice(nal);
+    }
+    Ok(ParsedPacket {
+        data,
+        parameters: params,
+        picture,
+        keyframe,
+    })
+}
+
+unsafe extern "C" fn collect_packet(user: *mut c_void, ptr: *const u8, len: usize) -> c_int {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if ptr.is_null() || len == 0 || len > MAX_PACKET {
+            bail!("NVENC: invalid Annex B packet size {len}");
+        }
+        // SAFETY: `ic_nvenc_encode` holds the bitstream locked for the duration
+        // of this synchronous callback and guarantees `len` readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        parse_packet(bytes)
+    }));
+    let result = match outcome {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!("NVENC: panic while parsing encoded packet")),
+    };
+    let ok = result.is_ok();
+    // SAFETY: `user` points to the caller's stack `Option<Result<ParsedPacket>>`,
+    // exclusively borrowed for the synchronous `ic_nvenc_encode` call.
+    unsafe {
+        *user.cast::<Option<Result<ParsedPacket>>>() = Some(result);
+    }
+    if ok { 0 } else { -1 }
+}
+
+fn read_headers(native: &Native, profile: H264Profile) -> Result<ParameterSets> {
+    let mut headers = vec![0u8; 4096];
+    let mut length = 0;
+    let mut error = [0; ERROR_CAPACITY];
+    // SAFETY: native is live and output/length/error have the given capacity.
+    let mut result = unsafe {
+        ic_nvenc_headers(
+            native.0.as_ptr(),
+            headers.as_mut_ptr(),
+            headers.len(),
+            &mut length,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    };
+    if result != 0 && length > headers.len() && length <= 64 * 1024 {
+        headers.resize(length, 0);
+        // SAFETY: resized to the required length reported by the bridge.
+        result = unsafe {
+            ic_nvenc_headers(
+                native.0.as_ptr(),
+                headers.as_mut_ptr(),
+                headers.len(),
+                &mut length,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+    }
+    ensure!(result == 0, "{}", error_message(&error));
+    let slice = headers
+        .get(..length)
+        .context("NVENC: invalid header length")?;
+    let params = parameters(&nals(slice)?);
+    avcc(&params)?;
+    ensure!(
+        params.sps.iter().all(|sps| match profile {
+            H264Profile::High => sps.get(1) == Some(&100),
+            H264Profile::ConstrainedBaseline => {
+                sps.get(1) == Some(&66) && sps.get(2).is_some_and(|f| f & 0x40 != 0)
+            }
+        }),
+        "video.profile: NVENC did not make the requested {profile:?} profile in its SPS"
+    );
+    Ok(params)
+}
+
+fn record_open_failure(kind: c_int, reason: &str) {
+    if kind == ERR_PERMANENT && !SESSION_OPENED.load(Ordering::Acquire) {
+        if PERMANENT_ERROR.set(reason.to_owned()).is_ok() {
+            isocast_diagnostics::output::deferred(
+                "info",
+                module_path!(),
+                format!("NVENC unavailable; using OpenH264: {reason}"),
+            );
+        }
+    } else if kind == ERR_SESSION_LIMIT {
+        LEDGER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .note_session_limit();
+    }
+}
+
 pub struct Encoder {
+    // Drop `native` before `_lease` so the driver session closes before the
+    // ledger slot is returned to another caller.
     native: Native,
+    _lease: SessionLease,
     spec: LiveVideoSpec,
     input: EncoderInput,
-    bitstream: Vec<u8>,
     parameters: ParameterSets,
     ready: Option<EncodedVideo>,
     last: Option<Time>,
     dropped: u64,
-    created_kbps: u32,
+    pending_keyframe: bool,
     recording: bool,
     rate_uncertain: bool,
+    priority: Option<EncoderPressure>,
 }
 
 impl Encoder {
@@ -161,9 +402,15 @@ impl Encoder {
                 && spec.keyframe_interval > 0,
             "video: fps must be 1..=60, bitrate_kbps 1..=100000 and keyframe_interval positive"
         );
+        if let Some(reason) = permanently_unavailable() {
+            bail!("{reason}");
+        }
+        let preview = qp.is_none() && spec.low_latency;
+        let lease = SessionLease::acquire(preview)?;
+        let mut err_kind = 0;
         let mut error = [0; ERROR_CAPACITY];
-        // SAFETY: scalar settings were bounded above; error is writable and
-        // the bridge returns either a uniquely owned session or null.
+        // SAFETY: scalar settings were bounded above; err_kind and error are
+        // writable and the bridge returns either a uniquely owned session or null.
         let raw = unsafe {
             ic_nvenc_open(
                 spec.width,
@@ -177,69 +424,86 @@ impl Encoder {
                     H264Profile::High => 0,
                     H264Profile::ConstrainedBaseline => 1,
                 },
+                &mut err_kind,
                 error.as_mut_ptr(),
                 error.len(),
             )
         };
-        let native = Native(NonNull::new(raw).with_context(|| error_message(&error))?);
-        let mut headers = vec![0; 64 * 1024];
-        let mut length = 0;
-        // SAFETY: native is live and output/length/error have the given capacity.
-        let result = unsafe {
-            ic_nvenc_headers(
-                native.0.as_ptr(),
-                headers.as_mut_ptr(),
-                headers.len(),
-                &mut length,
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let Some(raw) = NonNull::new(raw) else {
+            let reason = error_message(&error);
+            record_open_failure(err_kind, &reason);
+            bail!("{reason}");
         };
-        ensure!(result == 0, "{}", error_message(&error));
-        let headers = headers
-            .get(..length)
-            .context("NVENC: invalid header length")?;
-        let parameters = parameters(&nals(headers)?);
-        avcc(&parameters)?;
-        ensure!(
-            parameters.sps.iter().all(|sps| match spec.profile {
-                H264Profile::High => sps.get(1) == Some(&100),
-                H264Profile::ConstrainedBaseline => {
-                    sps.get(1) == Some(&66) && sps.get(2).is_some_and(|f| f & 0x40 != 0)
-                }
-            }),
-            "video.profile: NVENC did not make the requested {:?} profile in its SPS",
-            spec.profile
-        );
-        SESSION_OPENED.store(true, Ordering::Relaxed);
+        let native = Native(raw);
+        let parameters = read_headers(&native, spec.profile)?;
+        LEDGER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .note_opened();
+        SESSION_OPENED.store(true, Ordering::Release);
         Ok(Self {
             native,
+            _lease: lease,
             spec: *spec,
             input: EncoderInput::new(spec.width, spec.height),
-            bitstream: vec![0; MAX_PACKET],
             parameters,
             ready: None,
             last: None,
             dropped: 0,
-            created_kbps: spec.bitrate_kbps,
+            pending_keyframe: false,
             recording: qp.is_some(),
             rate_uncertain: false,
+            priority: None,
         })
     }
 
     pub(crate) fn decoder_config(&self) -> Result<Vec<u8>> {
         avcc(&self.parameters)
     }
+
+    pub(crate) fn has_priority(&self) -> bool {
+        self.priority.is_some()
+    }
+
+    pub(crate) fn release_stale_pressure(&mut self) {
+        if let Some(priority) = &mut self.priority {
+            priority.release_if_stale(self.spec.fps, self.ready.is_none());
+        }
+    }
+
+    pub(crate) fn clear_priority(&mut self) {
+        self.priority = None;
+    }
 }
 
 impl VideoEncoder for Encoder {
     type Frame = Frame;
+
+    fn intentional_video_drops(&self) -> u64 {
+        self.priority.as_ref().map_or(0, EncoderPressure::refused)
+    }
+
+    fn prioritize_video(&mut self, canvas: CanvasId) {
+        if self.priority.as_ref().is_some_and(|p| p.canvas == canvas) {
+            return;
+        }
+        self.priority = Some(EncoderPressure::new(canvas));
+    }
 
     fn encode(&mut self, frame: &Frame, pts: Time, keyframe: bool) -> Result<()> {
         ensure!(
             pts.as_nanos() >= 0 && self.last.is_none_or(|last| pts > last),
             "video.pts: timestamps must be nonnegative and strictly increasing"
         );
+        self.pending_keyframe |= keyframe;
+        if let Some(priority) = &mut self.priority
+            && !priority.admit()
+        {
+            priority.clear();
+            self.dropped += 1;
+            return Ok(());
+        }
+        let first = self.last.is_none();
         if self.ready.is_some()
             || !self.input.convert(frame, pts, |bgra, stride| {
                 let (staging, pitch) = self.native.staging()?;
@@ -253,78 +517,86 @@ impl VideoEncoder for Encoder {
                 )
             })?
         {
+            if !first && let Some(priority) = &mut self.priority {
+                priority.set(true);
+            }
             self.dropped += 1;
             return Ok(());
         }
-        let mut length = 0;
+        let force_idr = self.pending_keyframe || first;
+        let mut parsed: Option<Result<ParsedPacket>> = None;
         let mut output_pts = 0;
         let mut idr = 0;
         let mut error = [0; ERROR_CAPACITY];
-        // SAFETY: the staging borrow has ended; the output buffer and all
-        // scalar outputs remain alive for this synchronous call.
+        let started = Instant::now();
+        // SAFETY: the staging borrow has ended; `parsed` and all scalar
+        // outputs remain alive and exclusively used for this synchronous call.
         let result = unsafe {
             ic_nvenc_encode(
                 self.native.0.as_ptr(),
                 pts.as_nanos(),
-                u32::from(keyframe || self.last.is_none()),
-                self.bitstream.as_mut_ptr(),
-                self.bitstream.len(),
-                &mut length,
+                u32::from(force_idr),
+                collect_packet,
+                (&raw mut parsed).cast(),
                 &mut output_pts,
                 &mut idr,
                 error.as_mut_ptr(),
                 error.len(),
             )
         };
-        ensure!(result == 0, "{}", error_message(&error));
+        let elapsed = started.elapsed();
+        if result != 0 {
+            if let Some(priority) = &mut self.priority {
+                priority.clear();
+            }
+            if let Some(Err(err)) = parsed {
+                return Err(err);
+            }
+            bail!("{}", error_message(&error));
+        }
+        if let Some(priority) = &mut self.priority {
+            // Never mark a cold-start frame stalled: a warm reservation may
+            // park after its first picture.
+            let period = Duration::from_secs(1) / self.spec.fps.max(1);
+            priority.set(!first && elapsed >= period);
+        }
         ensure!(
             output_pts == pts.as_nanos(),
             "NVENC: reordered or mismatched output timestamp"
         );
-        let bytes = self
-            .bitstream
-            .get(..length)
-            .context("NVENC: invalid packet length")?;
-        let nals = nals(bytes)?;
-        let new_parameters = parameters(&nals);
-        if !new_parameters.sps.is_empty() || !new_parameters.pps.is_empty() {
-            avcc(&new_parameters)?;
+        let packet = parsed.context("NVENC: missing encoded packet")??;
+        if !packet.parameters.sps.is_empty() || !packet.parameters.pps.is_empty() {
+            avcc(&packet.parameters)?;
             ensure!(
-                !self.recording || new_parameters == self.parameters,
+                !self.recording || packet.parameters == self.parameters,
                 "NVENC: SPS/PPS changed during a recording; a new file is required"
             );
-            self.parameters = new_parameters;
-        }
-        let mut data = Vec::with_capacity(length);
-        let mut picture = false;
-        let mut keyframe = false;
-        for nal in nals {
-            let kind = nal[0] & 31;
-            if matches!(kind, 7 | 8) {
-                continue;
-            }
-            picture |= matches!(kind, 1..=5);
-            keyframe |= kind == 5;
-            data.extend_from_slice(&u32::try_from(nal.len())?.to_be_bytes());
-            data.extend_from_slice(nal);
+            self.parameters = packet.parameters;
         }
         ensure!(
-            picture && keyframe == (idr != 0),
+            packet.picture && packet.keyframe == (idr != 0),
             "NVENC: missing or inconsistent coded picture"
         );
+        if packet.keyframe {
+            self.pending_keyframe = false;
+        }
         self.last = Some(pts);
         self.ready = Some(EncodedVideo {
-            data,
+            data: packet.data,
             pts,
             dts: pts,
-            keyframe,
-            parameter_sets: keyframe.then(|| self.parameters.clone()),
+            keyframe: packet.keyframe,
+            parameter_sets: packet.keyframe.then(|| self.parameters.clone()),
         });
         Ok(())
     }
 
     fn receive(&mut self) -> Result<Option<EncodedVideo>> {
-        Ok(self.ready.take())
+        let packet = self.ready.take();
+        if packet.is_none() {
+            self.release_stale_pressure();
+        }
+        Ok(packet)
     }
 
     fn receive_timeout(&mut self, _timeout: Duration) -> Result<Option<EncodedVideo>> {
@@ -345,10 +617,12 @@ impl VideoEncoder for Encoder {
             "video.rate: cannot change a fixed-quality recording encoder"
         );
         ensure!(
-            (1..=60).contains(&fps) && (1..=self.created_kbps).contains(&bitrate_kbps),
-            "video.rate: fps must be 1..=60 and bitrate_kbps 1..={}",
-            self.created_kbps
+            (1..=60).contains(&fps) && (1..=MAX_KBPS).contains(&bitrate_kbps),
+            "video.rate: fps must be 1..=60 and bitrate_kbps 1..={MAX_KBPS}"
         );
+        if fps == self.spec.fps && bitrate_kbps == self.spec.bitrate_kbps && !self.rate_uncertain {
+            return Ok(());
+        }
         let mut error = [0; ERROR_CAPACITY];
         // SAFETY: exclusive live session and bounded scalar settings/error buffer.
         let result = unsafe {
@@ -360,33 +634,61 @@ impl VideoEncoder for Encoder {
                 error.len(),
             )
         };
-        self.rate_uncertain = result != 0;
-        ensure!(result == 0, "{}", error_message(&error));
+        if result == SET_RATE_REFUSED {
+            // Refused before touching the live session; keep rate_uncertain as-is.
+            bail!("{}", error_message(&error));
+        }
+        if result != 0 {
+            self.rate_uncertain = true;
+            bail!("{}", error_message(&error));
+        }
+        self.rate_uncertain = false;
         self.spec.fps = fps;
         self.spec.bitrate_kbps = bitrate_kbps;
+        self.parameters = read_headers(&self.native, self.spec.profile)?;
         Ok(())
     }
+}
+
+pub(crate) fn permanently_unavailable() -> Option<&'static str> {
+    if SESSION_OPENED.load(Ordering::Acquire) {
+        return None;
+    }
+    PERMANENT_ERROR.get().map(String::as_str)
 }
 
 pub(crate) fn availability() -> &'static Result<(), String> {
     static AVAILABLE: OnceLock<Result<(), String>> = OnceLock::new();
     static OPENED: Result<(), String> = Ok(());
+    if SESSION_OPENED.load(Ordering::Acquire) {
+        return &OPENED;
+    }
     let probe = AVAILABLE.get_or_init(|| {
-        let result = Encoder::recording(1280, 720, 30, 80)
-            .map(|_| ())
-            .map_err(|error| format!("{error:#}"));
-        if let Err(reason) = &result {
-            isocast_diagnostics::output::deferred(
-                "info",
-                module_path!(),
-                format!("NVENC unavailable; using OpenH264: {reason}"),
-            );
+        if let Some(reason) = PERMANENT_ERROR.get() {
+            return Err(reason.clone());
         }
-        result
+        let mut err_kind = 0;
+        let mut error = [0; ERROR_CAPACITY];
+        // SAFETY: writable scalar and bounded error buffer; probe allocates no
+        // encoder staging or bitstream buffers.
+        let rc = unsafe { ic_nvenc_probe(&mut err_kind, error.as_mut_ptr(), error.len()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let reason = error_message(&error);
+            if err_kind == ERR_PERMANENT {
+                record_open_failure(err_kind, &reason);
+            } else {
+                isocast_diagnostics::output::deferred(
+                    "info",
+                    module_path!(),
+                    format!("NVENC unavailable; using OpenH264: {reason}"),
+                );
+            }
+            Err(reason)
+        }
     });
-    // Always finish the initial probe (including its drop) before admitting
-    // the first real encoder, even if its native open already set the flag.
-    if SESSION_OPENED.load(Ordering::Relaxed) {
+    if SESSION_OPENED.load(Ordering::Acquire) {
         &OPENED
     } else {
         probe
@@ -460,7 +762,7 @@ fn bgra_to_nv12(
             };
             let (b, g, r) = (sum(0), sum(1), sum(2));
             *uv = [
-                (128 + ((113 * b - 87 * g - 26 * r + 512) >> 10)) as u8,
+                (128 + ((112 * b - 86 * g - 26 * r + 512) >> 10)) as u8,
                 (128 + ((112 * r - 102 * g - 10 * b + 512) >> 10)) as u8,
             ];
         }
@@ -479,7 +781,7 @@ fn row_avx2(a: &[u8], b: &[u8], ya: &mut [u8], yb: &mut [u8], uv: &mut [u8]) {
     ));
     let y_weights = _mm256_set1_epi32(i32::from_le_bytes([16, 157, 47, 0]));
     let u_weights = _mm256_setr_epi16(
-        113, -87, -26, 0, 113, -87, -26, 0, 113, -87, -26, 0, 113, -87, -26, 0,
+        112, -86, -26, 0, 112, -86, -26, 0, 112, -86, -26, 0, 112, -86, -26, 0,
     );
     let v_weights = _mm256_setr_epi16(
         -10, -102, 112, 0, -10, -102, 112, 0, -10, -102, 112, 0, -10, -102, 112, 0,
@@ -558,15 +860,21 @@ fn parameters(nals: &[&[u8]]) -> ParameterSets {
 
 fn nals(bytes: &[u8]) -> Result<Vec<&[u8]>> {
     fn start(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
-        (from..bytes.len().saturating_sub(2)).find_map(|at| {
-            if bytes[at..].starts_with(&[0, 0, 0, 1]) {
-                Some((at, 4))
-            } else if bytes[at..].starts_with(&[0, 0, 1]) {
-                Some((at, 3))
-            } else {
-                None
+        let mut i = from;
+        while i + 2 < bytes.len() {
+            match bytes[i + 2] {
+                0 => i += 1,
+                1 if bytes[i] == 0 && bytes[i + 1] == 0 => {
+                    return if i > from && bytes[i - 1] == 0 {
+                        Some((i - 1, 4))
+                    } else {
+                        Some((i, 3))
+                    };
+                }
+                _ => i += 3,
             }
-        })
+        }
+        None
     }
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_PACKET,
@@ -639,7 +947,62 @@ mod tests {
         .collect();
         let mut nv12 = [0; 12];
         bgra_to_nv12(&bgra, 16, &mut nv12, 4, 4, 2).unwrap();
-        assert_eq!(nv12, [63, 63, 32, 32, 63, 63, 32, 32, 102, 240, 241, 118]);
+        assert_eq!(nv12, [63, 63, 32, 32, 63, 63, 32, 32, 102, 240, 240, 118]);
+        // Pure yellow stays inside limited-range Cb [16, 240].
+        let yellow: Vec<u8> = [0, 255, 255, 255].repeat(4);
+        let mut yuv = [0u8; 6];
+        bgra_to_nv12(&yellow, 8, &mut yuv, 2, 2, 2).unwrap();
+        assert_eq!(yuv[4], 16);
+    }
+
+    #[test]
+    fn session_ledger_reserves_slots_for_primary_outputs() {
+        let mut ledger = SessionLedger::new();
+        for _ in 0..MAX_UNPROBED_PREVIEWS {
+            ledger.try_reserve(true, true).unwrap();
+            ledger.note_opened();
+        }
+        assert!(ledger.try_reserve(true, true).is_err());
+        // Without software fallback, previews are not artificially blocked.
+        ledger.try_reserve(true, false).unwrap();
+        ledger.release(true);
+        // Primary outputs (recording/stream) are never blocked by the preview cap.
+        ledger.try_reserve(false, true).unwrap();
+        ledger.note_opened();
+        // Observing a driver cap of 5 keeps 2 slots reserved for primary.
+        ledger.try_reserve(false, true).unwrap();
+        ledger.note_session_limit();
+        ledger.release(false);
+        assert_eq!(ledger.observed_cap, Some(5));
+        ledger.release(true);
+        ledger.release(true);
+        // active = 3 (1 primary + 2 preview); 3 + 1 + 2 > 5 -> refused.
+        assert!(ledger.try_reserve(true, true).is_err());
+        ledger.release(true);
+        // active = 2; 2 + 1 + 2 <= 5 -> allowed.
+        ledger.try_reserve(true, true).unwrap();
+        // Higher-cap GPUs grow observed_cap when more sessions succeed.
+        for _ in 0..4 {
+            ledger.try_reserve(false, true).unwrap();
+            ledger.note_opened();
+        }
+        assert_eq!(ledger.observed_cap, Some(7));
+    }
+
+    #[test]
+    fn parse_packet_converts_annex_b_once_to_avcc() {
+        let raw = [
+            0, 0, 0, 1, 0x67, 100, 0, 31, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 0xaa, 0xbb,
+        ];
+        let mut out: Option<Result<ParsedPacket>> = None;
+        // SAFETY: `out` and `raw` are valid for the synchronous callback.
+        let rc = unsafe { collect_packet((&raw mut out).cast(), raw.as_ptr(), raw.len()) };
+        assert_eq!(rc, 0);
+        let parsed = out.unwrap().unwrap();
+        assert!(parsed.picture && parsed.keyframe);
+        assert_eq!(parsed.parameters.sps, vec![vec![0x67, 100, 0, 31]]);
+        assert_eq!(parsed.parameters.pps, vec![vec![0x68, 1]]);
+        assert_eq!(parsed.data, [0, 0, 0, 3, 0x65, 0xaa, 0xbb]);
     }
 
     #[test]
@@ -829,7 +1192,9 @@ mod tests {
                     encoder.set_rate(15, 500).unwrap();
                     assert!(!encoder.rate_uncertain());
                     assert!(encoder.set_rate(0, 500).is_err());
-                    assert!(encoder.set_rate(15, 1001).is_err());
+                    encoder.set_rate(15, 1500).unwrap();
+                    assert!(encoder.set_rate(15, MAX_KBPS + 1).is_err());
+                    encoder.set_rate(15, 500).unwrap();
                     encoder
                         .encode(&frame, first.add_ticks(2, 30), false)
                         .unwrap();

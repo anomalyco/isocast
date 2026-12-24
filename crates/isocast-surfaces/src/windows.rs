@@ -489,7 +489,15 @@ impl Exporter {
         std::thread::Builder::new()
             .name("surface handoff".into())
             .spawn(move || {
-                for stream in listener.incoming().flatten() {
+                for stream in listener.incoming() {
+                    let stream = match stream {
+                        Ok(stream) => stream,
+                        // Back off on transient/permanent accept failures instead of spinning.
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                    };
                     if active.fetch_add(1, Ordering::AcqRel) >= 32 {
                         active.fetch_sub(1, Ordering::AcqRel);
                         continue;

@@ -14,6 +14,7 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 
 mod webkit;
+use crate::out::{FrameOutcome, FrameTiming, Out};
 use webkit::WebView;
 
 /// The script that routes a page's sound to `isocastAudio` (shared with
@@ -30,16 +31,34 @@ const AUDIO_HANDLER: &str = "isocastAudio";
 const PAGE_HANDLER: &str = "isocastPage";
 /// How long the private display may take to start.
 const DISPLAY_START: Duration = Duration::from_secs(10);
-/// Pictures waiting for isocastd; more are dropped, so memory stays bounded.
-const QUEUE: usize = 2;
 /// While a page loads (no pictures yet), how often isocastd hears it's
 /// still alive, so a slow page isn't taken for a hung one.
 const LOADING_BEAT: Duration = Duration::from_secs(1);
 /// A page still loading after this fails, and isocastd restarts it.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Consecutive snapshot failures before the helper exits with `FAIL`.
+const MAX_SNAPSHOT_ERRORS: u32 = 30;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Location {
+    Url(String),
+    File(PathBuf),
+}
+
+impl Location {
+    /// Convert to a URI for WebKit. Call only after all `set_var` calls and
+    /// `gtk4::init()`: `gio::File::for_path` initializes GVfs, which can
+    /// spawn threads and cache `XDG_RUNTIME_DIR`.
+    fn into_uri(self) -> String {
+        match self {
+            Self::Url(url) => url,
+            Self::File(path) => gio::File::for_path(&path).uri().to_string(),
+        }
+    }
+}
 
 struct Args {
-    url: String,
+    location: Location,
     width: u32,
     height: u32,
     fps: u32,
@@ -50,7 +69,7 @@ struct Args {
 
 /// The page and its CSS: `page url|file <hex> <hex css>`, the first line
 /// isocastd writes to stdin (never arguments, which anyone can read).
-fn parse_page(line: &str) -> Result<(String, String), String> {
+fn parse_page(line: &str) -> Result<(Location, String), String> {
     let bad = || {
         format!(
             "expected \"page url|file <hex> <hex>\" on stdin, got {:.40?}",
@@ -75,17 +94,14 @@ fn parse_page(line: &str) -> Result<(String, String), String> {
     }
     let location = unhex(location)?;
     let css = String::from_utf8(unhex(css)?).map_err(|_| bad())?;
-    let url = match kind {
-        "url" => String::from_utf8(location).map_err(|_| bad())?,
-        "file" => {
-            let path = PathBuf::from(
-                <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(location),
-            );
-            gio::File::for_path(&path).uri().to_string()
-        }
+    let location = match kind {
+        "url" => Location::Url(String::from_utf8(location).map_err(|_| bad())?),
+        "file" => Location::File(PathBuf::from(
+            <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(location),
+        )),
         _ => return Err(bad()),
     };
-    Ok((url, css))
+    Ok((location, css))
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -93,7 +109,7 @@ fn parse_args() -> Result<Args, String> {
     std::io::stdin()
         .read_line(&mut first)
         .map_err(|e| format!("reading the page from stdin: {e}"))?;
-    let (url, css) = parse_page(&first)?;
+    let (location, css) = parse_page(&first)?;
     let mut args = std::env::args().skip(1);
     let (mut width, mut height, mut fps, mut audio, mut own) = (0, 0, 0, false, false);
     while let Some(arg) = args.next() {
@@ -115,7 +131,7 @@ fn parse_args() -> Result<Args, String> {
         return Err(format!("bad size or rate: {width}x{height} at {fps} fps"));
     }
     Ok(Args {
-        url,
+        location,
         width,
         height,
         fps,
@@ -125,97 +141,46 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-/// Writes records to stdout from its own thread; the main loop never blocks
-/// on isocastd.
-struct Out {
-    send: mpsc::SyncSender<Vec<u8>>,
-    /// Picture buffers back from the writer, reused (no 4-byte-per-pixel
-    /// allocation per frame).
-    spare: mpsc::Receiver<Vec<u8>>,
-    /// A `FAIL` record has been written out.
-    failed: mpsc::Receiver<()>,
+/// Take over stdout for records: they go to a private close-on-exec copy of
+/// it, and fd 1 becomes /dev/null, so the processes WebKit and GTK start
+/// never hold isocastd's pipe open (it would outlive this helper) and
+/// nothing else can write into the record stream.
+fn take_stdout() -> std::fs::File {
+    use std::os::fd::FromRawFd;
+    let copy = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
+    let records = if copy >= 0 {
+        if let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") {
+            unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), libc::STDOUT_FILENO) };
+        }
+        copy
+    } else {
+        // Can't copy it: records stay on fd 1.
+        libc::STDOUT_FILENO
+    };
+    // SAFETY: `records` is either a fresh CLOEXEC duplicate or fd 1 owned for
+    // the rest of this process.
+    unsafe { std::fs::File::from_raw_fd(records) }
 }
 
-impl Out {
-    /// Take over stdout for records: they go to a private close-on-exec
-    /// copy of it, and fd 1 becomes /dev/null, so the processes WebKit and
-    /// GTK start never hold isocastd's pipe open (it would outlive this
-    /// helper) and nothing else can write into the record stream.
-    fn start() -> Self {
-        use std::os::fd::FromRawFd;
-        let copy = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
-        let records = if copy >= 0 {
-            if let Ok(null) = std::fs::OpenOptions::new().write(true).open("/dev/null") {
-                unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), libc::STDOUT_FILENO) };
-            }
-            copy
-        } else {
-            // Can't copy it: records stay on fd 1.
-            libc::STDOUT_FILENO
-        };
-        // Owned by the writer thread, which lives as long as the process.
-        let mut stdout = unsafe { std::fs::File::from_raw_fd(records) };
-        let (send, receive) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
-        let (give_back, spare) = mpsc::sync_channel::<Vec<u8>>(QUEUE + 1);
-        let (wrote_fail, failed) = mpsc::sync_channel::<()>(1);
-        std::thread::Builder::new()
-            .name("isocast-browser-out".into())
-            .spawn(move || {
-                for record in receive {
-                    if stdout
-                        .write_all(&record)
-                        .and_then(|_| stdout.flush())
-                        .is_err()
-                    {
-                        // isocastd is gone.
-                        std::process::exit(0);
-                    }
-                    if record.starts_with(b"FRAM") || record.starts_with(b"FRMT") {
-                        let _ = give_back.try_send(record);
-                    } else if record.starts_with(b"FAIL") {
-                        let _ = wrote_fail.try_send(());
-                    }
-                }
-            })
-            .expect("the output thread starts");
-        Self {
-            send,
-            spare,
-            failed,
-        }
-    }
+fn make_record(tag: &[u8; 4], payload_len: usize) -> Vec<u8> {
+    let len = u32::try_from(payload_len).expect("browser record payload exceeds u32::MAX");
+    let mut record = Vec::with_capacity(8 + payload_len);
+    record.extend_from_slice(tag);
+    record.extend_from_slice(&len.to_le_bytes());
+    record
+}
 
-    /// A buffer for a picture record, reused when one is free.
-    fn buffer(&self) -> Vec<u8> {
-        self.spare.try_recv().unwrap_or_default()
-    }
+fn fail_record(reason: &str) -> Vec<u8> {
+    let end = reason.floor_char_boundary(4000);
+    let mut record = make_record(b"FAIL", end);
+    record.extend_from_slice(&reason.as_bytes()[..end]);
+    record
+}
 
-    fn record(tag: &[u8; 4], payload_len: usize) -> Vec<u8> {
-        let mut record = Vec::with_capacity(8 + payload_len);
-        record.extend_from_slice(tag);
-        record.extend_from_slice(&(payload_len as u32).to_le_bytes());
-        record
-    }
-
-    /// Queue a record; false if the queue is full (it is dropped).
-    fn send(&self, record: Vec<u8>) -> bool {
-        self.send.try_send(record).is_ok()
-    }
-
-    /// Queue a record, waiting for room (rare, small records).
-    fn send_wait(&self, record: Vec<u8>) {
-        let _ = self.send.send(record);
-    }
-
-    /// Send why the helper is about to exit, and wait (up to a second)
-    /// until isocastd has it.
-    fn fail(&self, reason: &str) {
-        let reason = &reason.as_bytes()[..reason.len().min(4000)];
-        let mut record = Self::record(b"FAIL", reason.len());
-        record.extend_from_slice(reason);
-        self.send_wait(record);
-        let _ = self.failed.recv_timeout(Duration::from_secs(1));
-    }
+fn write_fail(records: &mut std::fs::File, reason: &str) {
+    let _ = records
+        .write_all(&fail_record(reason))
+        .and_then(|_| records.flush());
 }
 
 /// Ends the main loop with an exit status.
@@ -228,7 +193,7 @@ impl Exit {
     /// Tell isocastd why, then end with `code`.
     fn fail(&self, out: &Out, reason: &str, code: i32) {
         if self.code.get() == 0 {
-            out.fail(reason);
+            out.fail(fail_record(reason));
             self.code.set(code);
         }
         self.main.quit();
@@ -541,21 +506,28 @@ pub fn main() -> i32 {
         }
         return 0;
     }
-    let out = Out::start();
+    // Isolate fd 1 first and keep all `set_var` calls (including those in
+    // `start_display`) strictly single-threaded, before GIO/GTK init and
+    // before spawning `Out`'s writer thread.
+    let mut records = take_stdout();
     let args = match parse_args() {
         Ok(args) => args,
         Err(err) => {
-            out.fail(&err);
+            write_fail(&mut records, &err);
             return 2;
         }
     };
     if let Some(note) = sandbox_note() {
-        out.fail(&format!(
-            "WebKit's sandbox is required: {note}; install Isocast's Ubuntu .deb with its AppArmor profile"
-        ));
+        write_fail(
+            &mut records,
+            &format!(
+                "WebKit's sandbox is required: {note}; install Isocast's Ubuntu .deb with its AppArmor profile"
+            ),
+        );
         return 3;
     }
     // Software rendering throughout: no GPU is assumed or touched.
+    // SAFETY: no other threads or GIO/GTK calls have run yet.
     unsafe {
         std::env::set_var("GDK_BACKEND", "broadway");
         std::env::set_var("GSK_RENDERER", "cairo");
@@ -563,21 +535,36 @@ pub fn main() -> i32 {
     let _display = match start_display() {
         Ok(display) => display,
         Err(err) => {
-            out.fail(&err);
+            write_fail(&mut records, &err);
             return 3;
         }
     };
     if let Err(err) = gtk4::init() {
-        out.fail(&format!(
-            "GTK could not start on its private display: {err}"
-        ));
+        write_fail(
+            &mut records,
+            &format!("GTK could not start on its private display: {err}"),
+        );
         return 3;
     }
-    run(args, out)
+    run(args, records)
 }
 
-fn run(args: Args, out: Out) -> i32 {
-    let out = Rc::new(out);
+fn run(args: Args, records: std::fs::File) -> i32 {
+    let url = args.location.into_uri();
+    let main = glib::MainLoop::new(None, false);
+    let out = {
+        let quit_loop = main.clone();
+        Rc::new(Out::start(records, move || {
+            // isocastd closed stdout: wake the GLib loop so `Display::drop`
+            // runs cleanly, falling back to `_exit` (never `process::exit`)
+            // if the main thread is wedged.
+            let ctx = quit_loop.context();
+            ctx.invoke(move || quit_loop.quit());
+            std::thread::sleep(Duration::from_secs(2));
+            // SAFETY: immediate process termination without running `atexit`.
+            unsafe { libc::_exit(0) };
+        }))
+    };
     let view = WebView::new(&args.css);
     view.set_size_request(args.width as i32, args.height as i32);
     if args.audio {
@@ -586,7 +573,7 @@ fn run(args: Args, out: Out) -> i32 {
             if let Some(decoded) = decode_audio(message) {
                 let record = match decoded.timing {
                     Some((resumed, end_us)) if !decoded.bytes.is_empty() => {
-                        let mut record = Out::record(b"AUDT", 13 + decoded.bytes.len());
+                        let mut record = make_record(b"AUDT", 13 + decoded.bytes.len());
                         record.extend_from_slice(&decoded.rate.to_le_bytes());
                         record.push(u8::from(resumed));
                         record.extend_from_slice(&end_us.to_le_bytes());
@@ -594,17 +581,19 @@ fn run(args: Args, out: Out) -> i32 {
                         record
                     }
                     _ => {
-                        let mut record = Out::record(b"AUDI", 4 + decoded.bytes.len());
+                        let mut record = make_record(b"AUDI", 4 + decoded.bytes.len());
                         record.extend_from_slice(&decoded.rate.to_le_bytes());
                         record.extend_from_slice(&decoded.bytes);
                         record
                     }
                 };
-                audio_out.send_wait(record);
+                audio_out.send_audio(record);
             }
         });
         if !registered {
-            out.fail("WebKit could not register the page audio handler");
+            out.fail(fail_record(
+                "WebKit could not register the page audio handler",
+            ));
             return 3;
         }
     }
@@ -625,13 +614,15 @@ fn run(args: Args, out: Out) -> i32 {
                 painting.until.set(painting.until.get().max(until));
                 painting.changed.set(true);
             } else if message.len() <= 4096 {
-                let mut record = Out::record(b"PAGE", message.len());
+                let mut record = make_record(b"PAGE", message.len());
                 record.extend_from_slice(message.as_bytes());
-                page_out.send_wait(record);
+                page_out.send_page(record);
             }
         });
         if !registered {
-            out.fail("WebKit could not register the page's message handler");
+            out.fail(fail_record(
+                "WebKit could not register the page's message handler",
+            ));
             return 3;
         }
     }
@@ -640,8 +631,6 @@ fn run(args: Args, out: Out) -> i32 {
     window.set_decorated(false);
     window.set_child(Some(&view));
     window.present();
-
-    let main = glib::MainLoop::new(None, false);
     let exit = Rc::new(Exit {
         main: main.clone(),
         code: Cell::new(0),
@@ -656,6 +645,7 @@ fn run(args: Args, out: Out) -> i32 {
         cleared: Cell::new(false),
         frame: RefCell::new(Vec::new()),
         warned: Cell::new(false),
+        errors: Cell::new(0),
         load_started: Cell::new(now),
         last_beat: Cell::new(now),
         painting,
@@ -674,14 +664,20 @@ fn run(args: Args, out: Out) -> i32 {
     // link), which are "loading" too.
     {
         let pacer = pacer.clone();
-        view.on_load_started(move || pacer.load_started.set(Instant::now()));
+        view.on_load_started(move || {
+            pacer.load_started.set(Instant::now());
+            pacer.errors.set(0);
+            if let Some(painting) = &pacer.painting {
+                painting.changed.set(true);
+            }
+        });
     }
     let load = {
-        let (view, url) = (view.clone(), args.url.clone());
+        let view = view.clone();
         move || view.load_uri(&url)
     };
     load();
-    out.send_wait(Out::record(b"REDY", 0));
+    out.send_beat();
 
     // Commands from isocastd, polled on the main loop.
     let (send, commands) = mpsc::channel::<String>();
@@ -708,17 +704,20 @@ fn run(args: Args, out: Out) -> i32 {
         );
         let (w, h) = (args.width, args.height);
         glib::timeout_add_local(Duration::from_millis(20), move || {
+            if out.is_closed() {
+                main.quit();
+                return glib::ControlFlow::Break;
+            }
             while let Ok(command) = commands.try_recv() {
                 match command.trim() {
                     "reload" if loaded.get() => view.reload_bypass_cache(),
                     "unload" => {
                         if loaded.replace(false) {
                             pacer.cleared.set(false);
+                            pacer.errors.set(0);
                             view.clear();
                         }
-                        clear_once(&pacer.cleared, || {
-                            out.send(frame_record(w, h, &vec![0; (w * h * 4) as usize]))
-                        });
+                        clear_once(&pacer.cleared, || send_blank(&out, w, h));
                         if !pacer.cleared.get() {
                             schedule(
                                 pacer.clone(),
@@ -759,6 +758,9 @@ fn run(args: Args, out: Out) -> i32 {
 
     // Snapshots at the frame rate, on a schedule that doesn't drift; a tick
     // is skipped while one is in flight.
+    if out.is_closed() {
+        return exit.code.get();
+    }
     schedule(
         pacer,
         view.clone(),
@@ -784,6 +786,8 @@ struct Pacer {
     /// The picture being sent's bytes (reused).
     frame: RefCell<Vec<u8>>,
     warned: Cell<bool>,
+    /// Consecutive failed snapshots; suppresses `REDY` beats while non-zero.
+    errors: Cell<u32>,
     /// When the page (re)started loading.
     load_started: Cell<Instant>,
     /// When isocastd last heard the page is still loading, or still.
@@ -804,15 +808,42 @@ impl Pacer {
     fn reset(&self, now: Instant) {
         self.start.set(now);
         self.tick.set(0);
+        self.errors.set(0);
         self.load_started.set(now);
         self.last_beat.set(now);
+        if let Some(painting) = &self.painting {
+            painting.changed.set(true);
+        }
     }
 
     fn next_delay(&self) -> Duration {
-        let n = self.tick.get() + 1;
+        self.next_delay_at(Instant::now())
+    }
+
+    fn next_delay_at(&self, now: Instant) -> Duration {
+        let start = self.start.get();
+        let fps = u128::from(self.fps);
+        let due_for = |tick: u64| {
+            let ns = u128::from(tick) * 1_000_000_000 / fps;
+            start + Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+        };
+        let mut n = self.tick.get().saturating_add(1);
+        let mut due = due_for(n);
+        if now >= due {
+            // Skip missed ticks after a stall instead of firing a burst of
+            // zero-delay callbacks.
+            let elapsed = now.saturating_duration_since(start).as_nanos();
+            n = u64::try_from(elapsed * fps / 1_000_000_000)
+                .unwrap_or(u64::MAX - 1)
+                .saturating_add(1);
+            due = due_for(n);
+            while now >= due && n < u64::MAX {
+                n += 1;
+                due = due_for(n);
+            }
+        }
         self.tick.set(n);
-        let due = self.start.get() + Duration::from_nanos(n * 1_000_000_000 / u64::from(self.fps));
-        due.saturating_duration_since(Instant::now())
+        due.saturating_duration_since(now)
     }
 }
 
@@ -842,16 +873,17 @@ fn tick(
     view: &WebView,
     loaded: &Rc<Cell<bool>>,
     out: &Rc<Out>,
-    exit: &Exit,
+    exit: &Rc<Exit>,
     w: u32,
     h: u32,
 ) -> bool {
+    if out.is_closed() {
+        return false;
+    }
     if !loaded.get() {
-        clear_once(&pacer.cleared, || {
-            out.send(frame_record(w, h, &vec![0; (w * h * 4) as usize]))
-        });
+        clear_once(&pacer.cleared, || send_blank(out, w, h));
         // Pause the snapshot timer once the empty frame has been queued.
-        return !pacer.cleared.get();
+        return !pacer.cleared.get() && !out.is_closed();
     }
     pacer.cleared.set(false);
     // Nothing until the page has loaded (as on macOS): the first picture a
@@ -869,31 +901,40 @@ fn tick(
             );
         } else if pacer.last_beat.get().elapsed() >= LOADING_BEAT {
             pacer.last_beat.set(Instant::now());
-            out.send(Out::record(b"REDY", 0));
+            out.send_beat();
         }
         return true;
     }
     if pacer.busy.get() {
         return true;
     }
-    if let Some(painting) = &pacer.painting
-        && !painting.changed.replace(false)
-        && Instant::now() > painting.until.get()
-    {
-        // Nothing new to draw; isocastd hears that the page is alive.
-        if pacer.last_beat.get().elapsed() >= LOADING_BEAT {
-            pacer.last_beat.set(Instant::now());
-            out.send(Out::record(b"REDY", 0));
+    if let Some(painting) = &pacer.painting {
+        let now = Instant::now();
+        let changed = painting.changed.replace(false);
+        let until = painting.until.get();
+        if !changed && now > until {
+            // Nothing new to draw; isocastd hears that the page is alive
+            // unless snapshots are currently failing.
+            if pacer.errors.get() == 0 && pacer.last_beat.get().elapsed() >= LOADING_BEAT {
+                pacer.last_beat.set(now);
+                out.send_beat();
+            }
+            return true;
         }
-        return true;
+        // Keep one final settled snapshot armed after the paint window ends.
+        if now <= until {
+            painting.changed.set(true);
+        }
     }
     pacer.busy.set(true);
     // Video reference point: `Instant::now()` when `view.snapshot` is requested
-    // minus half of WebKit's 60 Hz display paint interval, carried to `isocastd`
-    // in `FRMT`'s `age_us` along with snapshot + texture download time.
-    let captured = Instant::now();
-    let half_interval_us = 500_000 / u64::from(pacer.fps.max(60));
-    let (pacer, loaded, out) = (pacer.clone(), loaded.clone(), out.clone());
+    // minus half of WebKit's 60 Hz display paint interval; `Out` patches
+    // `FRMT`'s `age_us` right before writing so queue wait is included.
+    let timing = FrameTiming {
+        captured: Instant::now(),
+        base_age_us: 500_000 / u64::from(pacer.fps.max(60)),
+    };
+    let (pacer, loaded, out, exit) = (pacer.clone(), loaded.clone(), out.clone(), exit.clone());
     view.snapshot(move |result| {
         pacer.busy.set(false);
         if !loaded.get() {
@@ -902,21 +943,32 @@ fn tick(
         match result {
             Ok(texture) => {
                 let mut scratch = pacer.frame.borrow_mut();
-                let record = picture(
-                    &texture,
-                    w,
-                    h,
-                    captured,
-                    half_interval_us,
-                    out.buffer(),
-                    &mut scratch,
-                );
-                // A full queue drops the picture: isocastd is behind.
-                out.send(record);
+                let record = picture(&texture, w, h, out.buffer(), &mut scratch);
+                // Drop-oldest: the newest picture always replaces an older
+                // unsent one; only a closed writer rejects it.
+                match out.send_frame(record, Some(timing)) {
+                    FrameOutcome::Queued | FrameOutcome::Replaced => {
+                        pacer.errors.set(0);
+                        pacer.last_beat.set(Instant::now());
+                    }
+                    FrameOutcome::Closed => {
+                        if let Some(painting) = &pacer.painting {
+                            painting.changed.set(true);
+                        }
+                    }
+                }
             }
             Err(err) => {
+                if let Some(painting) = &pacer.painting {
+                    painting.changed.set(true);
+                }
+                let errors = pacer.errors.get().saturating_add(1);
+                pacer.errors.set(errors);
                 if !pacer.warned.replace(true) {
                     eprintln!("snapshot failed: {err}");
+                }
+                if errors >= MAX_SNAPSHOT_ERRORS {
+                    exit.fail(&out, &format!("snapshot failed: {err}"), 4);
                 }
             }
         }
@@ -936,13 +988,12 @@ fn clear_once(cleared: &Cell<bool>, send: impl FnOnce() -> bool) {
 
 /// A `FRMT` record of `texture`, straight-alpha BGRA at exactly w × h (a
 /// smaller or larger snapshot is cropped or padded with transparency), in
-/// `record` (a reused buffer), carrying how long the snapshot + readback took.
+/// `record` (a reused buffer, not re-zeroed when already large enough).
+/// `Out` patches `age_us` right before writing.
 fn picture(
     texture: &gdk::Texture,
     w: u32,
     h: u32,
-    captured: Instant,
-    half_interval_us: u64,
     mut record: Vec<u8>,
     scratch: &mut Vec<u8>,
 ) -> Vec<u8> {
@@ -950,50 +1001,80 @@ fn picture(
         texture.width().max(0) as u32,
         texture.height().max(0) as u32,
     );
-    let len = (w * h * 4) as usize;
-    record.clear();
-    record.extend_from_slice(b"FRMT");
-    record.extend_from_slice(&(12 + len as u32).to_le_bytes());
-    record.extend_from_slice(&w.to_le_bytes());
-    record.extend_from_slice(&h.to_le_bytes());
-    record.extend_from_slice(&0u32.to_le_bytes());
+    let len = w as usize * h as usize * 4;
+    let payload = u32::try_from(12 + len).expect("browser frame payload exceeds u32::MAX");
     record.resize(20 + len, 0);
+    record[0..4].copy_from_slice(b"FRMT");
+    record[4..8].copy_from_slice(&payload.to_le_bytes());
+    record[8..12].copy_from_slice(&w.to_le_bytes());
+    record[12..16].copy_from_slice(&h.to_le_bytes());
+    record[16..20].copy_from_slice(&0u32.to_le_bytes());
     let pixels = &mut record[20..];
     // Cairo's ARGB32: premultiplied, BGRA in memory on little-endian.
     if (tw, th) == (w, h) {
         texture.download(pixels, w as usize * 4);
     } else {
-        let stride = tw as usize * 4;
-        scratch.resize(stride * th as usize, 0);
-        texture.download(scratch, stride);
-        pixels.fill(0);
-        for y in 0..h.min(th) as usize {
-            let row = &scratch[y * stride..y * stride + w.min(tw) as usize * 4];
-            pixels[y * w as usize * 4..y * w as usize * 4 + row.len()].copy_from_slice(row);
+        if tw < w || th < h {
+            pixels.fill(0);
+        }
+        if tw > 0 && th > 0 {
+            let stride = tw as usize * 4;
+            scratch.resize(stride * th as usize, 0);
+            texture.download(scratch, stride);
+            let copy = w.min(tw) as usize * 4;
+            let dst_row = w as usize * 4;
+            for y in 0..h.min(th) as usize {
+                let row = &scratch[y * stride..y * stride + copy];
+                pixels[y * dst_row..y * dst_row + copy].copy_from_slice(row);
+            }
         }
     }
     unpremultiply(pixels);
-    let elapsed_us = u64::try_from(captured.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let age_us = half_interval_us.saturating_add(elapsed_us).min(500_000) as u32;
-    record[16..20].copy_from_slice(&age_us.to_le_bytes());
     record
 }
 
-fn frame_record(w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {
-    let mut record = Out::record(b"FRAM", 8 + pixels.len());
+/// Fill a reused buffer with a transparent (zeroed) `FRAM` record.
+fn blank_frame(record: &mut Vec<u8>, w: u32, h: u32) {
+    let len = w as usize * h as usize * 4;
+    let payload = u32::try_from(8 + len).expect("browser frame payload exceeds u32::MAX");
+    record.clear();
+    record.extend_from_slice(b"FRAM");
+    record.extend_from_slice(&payload.to_le_bytes());
     record.extend_from_slice(&w.to_le_bytes());
     record.extend_from_slice(&h.to_le_bytes());
-    record.extend_from_slice(pixels);
-    record
+    record.resize(16 + len, 0);
 }
+
+fn send_blank(out: &Out, w: u32, h: u32) -> bool {
+    let mut record = out.buffer();
+    blank_frame(&mut record, w, h);
+    out.send_frame(record, None) != FrameOutcome::Closed
+}
+
+/// Fixed-point reciprocals `ceil((255 << 16) / a)` for `1..=254`: exact match
+/// for `((c * 255 + a / 2) / a).min(255)` across every `(a, c)` when `c < a`.
+const INV_ALPHA: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut a = 1usize;
+    while a < 255 {
+        table[a] = (255u32 << 16).div_ceil(a as u32);
+        a += 1;
+    }
+    table
+};
 
 /// Premultiplied BGRA to straight alpha, in place.
 fn unpremultiply(pixels: &mut [u8]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
-        let a = u32::from(pixel[3]);
+        let a = pixel[3];
         if a != 0 && a != 255 {
+            let inv = INV_ALPHA[usize::from(a)];
             for c in &mut pixel[..3] {
-                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+                *c = if *c >= a {
+                    255
+                } else {
+                    ((u32::from(*c) * inv + 0x8000) >> 16) as u8
+                };
             }
         }
     }
@@ -1024,8 +1105,11 @@ fn decode_audio(message: &str) -> Option<DecodedAudio> {
     } else {
         (head.parse().ok()?, None)
     };
+    if !AUDIO_RATES.contains(&rate) {
+        return None;
+    }
     let second = rate as usize * 8;
-    if !AUDIO_RATES.contains(&rate) || data.len() > second.div_ceil(3) * 4 {
+    if data.len() > second.div_ceil(3) * 4 {
         return None;
     }
     let bytes = base64::engine::general_purpose::STANDARD
@@ -1047,6 +1131,14 @@ mod tests {
         let mut pixels = [64, 32, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0];
         unpremultiply(&mut pixels);
         assert_eq!(pixels, [128, 64, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
+        for a in 1u8..=254 {
+            for c in 0u8..=255 {
+                let mut px = [c, 0, 0, a];
+                unpremultiply(&mut px);
+                let expected = ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255);
+                assert_eq!(u32::from(px[0]), expected, "a={a}, c={c}");
+            }
+        }
     }
 
     #[test]
@@ -1158,10 +1250,18 @@ mod tests {
         );
         assert_eq!(
             parse_page(&line).unwrap(),
-            ("https://x.test/?t=1 2".into(), "body{}".into())
+            (
+                Location::Url("https://x.test/?t=1 2".into()),
+                "body{}".into()
+            )
         );
-        let (url, css) = parse_page(&format!("page file {} \n", hexed("/tmp/a b.html"))).unwrap();
-        assert_eq!((url.as_str(), css.as_str()), ("file:///tmp/a%20b.html", ""));
+        let (location, css) =
+            parse_page(&format!("page file {} \n", hexed("/tmp/a b.html"))).unwrap();
+        assert_eq!(location, Location::File(PathBuf::from("/tmp/a b.html")));
+        assert_eq!(
+            (location.into_uri().as_str(), css.as_str()),
+            ("file:///tmp/a%20b.html", "")
+        );
         for bad in [
             "",
             "page url zz \n",
@@ -1229,12 +1329,131 @@ mod tests {
     }
 
     #[test]
-    fn frame_records_carry_size_and_pixels() {
-        let record = frame_record(2, 1, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    fn frame_records_carry_size_and_zero_reused_pixels() {
+        let mut record = vec![0xEE; 24];
+        let ptr = record.as_ptr();
+        blank_frame(&mut record, 2, 1);
+        assert_eq!(record.as_ptr(), ptr);
         assert_eq!(&record[..4], b"FRAM");
         assert_eq!(u32::from_le_bytes(record[4..8].try_into().unwrap()), 16);
         assert_eq!(u32::from_le_bytes(record[8..12].try_into().unwrap()), 2);
         assert_eq!(u32::from_le_bytes(record[12..16].try_into().unwrap()), 1);
-        assert_eq!(&record[16..], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&record[16..], &[0; 8]);
+    }
+
+    #[test]
+    fn pacer_skips_missed_ticks_after_a_stall() {
+        let start = Instant::now();
+        let pacer = Pacer {
+            start: Cell::new(start),
+            fps: 60,
+            tick: Cell::new(0),
+            scheduled: Cell::new(false),
+            busy: Cell::new(false),
+            cleared: Cell::new(false),
+            frame: RefCell::new(Vec::new()),
+            warned: Cell::new(false),
+            errors: Cell::new(0),
+            load_started: Cell::new(start),
+            last_beat: Cell::new(start),
+            painting: None,
+        };
+        let delay = pacer.next_delay_at(start + Duration::from_secs(10));
+        assert!(delay > Duration::ZERO && delay <= Duration::from_millis(17));
+        assert_eq!(pacer.tick.get(), 601);
+    }
+
+    #[test]
+    fn out_prioritizes_control_keeps_latest_frame_and_patches_age() {
+        use std::sync::{Arc, Condvar, Mutex};
+        struct Gate {
+            open: bool,
+            entered: bool,
+            records: Vec<Vec<u8>>,
+        }
+        struct Sink(Arc<(Mutex<Gate>, Condvar)>);
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let (lock, cv) = &*self.0;
+                let mut gate = lock.lock().unwrap();
+                gate.entered = true;
+                cv.notify_all();
+                while !gate.open {
+                    gate = cv.wait(gate).unwrap();
+                }
+                gate.records.push(buf.to_vec());
+                cv.notify_all();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let shared = Arc::new((
+            Mutex::new(Gate {
+                open: false,
+                entered: false,
+                records: Vec::new(),
+            }),
+            Condvar::new(),
+        ));
+        let out = Out::start(Sink(shared.clone()), || {});
+        // Park the writer inside the first beat.
+        out.send_beat();
+        {
+            let (lock, cv) = &*shared;
+            let mut gate = lock.lock().unwrap();
+            while !gate.entered {
+                gate = cv.wait(gate).unwrap();
+            }
+        }
+        let make_frmt = |fill: u8| {
+            let mut r = make_record(b"FRMT", 16);
+            r.extend_from_slice(&1u32.to_le_bytes());
+            r.extend_from_slice(&1u32.to_le_bytes());
+            r.extend_from_slice(&0u32.to_le_bytes());
+            r.extend_from_slice(&[fill; 4]);
+            r
+        };
+        let timing = FrameTiming {
+            captured: Instant::now(),
+            base_age_us: 1_000,
+        };
+        let old = make_frmt(1);
+        let old_ptr = old.as_ptr();
+        assert_eq!(out.send_frame(old, Some(timing)), FrameOutcome::Queued);
+        assert_eq!(
+            out.send_frame(make_frmt(2), Some(timing)),
+            FrameOutcome::Replaced
+        );
+        // Evicted buffer is immediately recycled.
+        assert_eq!(out.buffer().as_ptr(), old_ptr);
+        let mut reset = make_record(b"AUDI", 4);
+        reset.extend_from_slice(&48_000u32.to_le_bytes());
+        let mut sample = make_record(b"AUDT", 21);
+        sample.extend_from_slice(&[0; 21]);
+        out.send_audio(reset);
+        out.send_audio(sample);
+        let mut page = make_record(b"PAGE", 2);
+        page.extend_from_slice(b"ok");
+        out.send_page(page);
+        std::thread::sleep(Duration::from_millis(15));
+        {
+            let (lock, cv) = &*shared;
+            let mut gate = lock.lock().unwrap();
+            gate.open = true;
+            cv.notify_all();
+            while gate.records.len() < 5 {
+                gate = cv.wait(gate).unwrap();
+            }
+            let tags: Vec<&[u8]> = gate.records.iter().map(|r| &r[..4]).collect();
+            assert_eq!(tags, [&b"REDY"[..], b"AUDI", b"AUDT", b"PAGE", b"FRMT"]);
+            assert_eq!(&gate.records[4][20..], &[2; 4]);
+            let age = u32::from_le_bytes(gate.records[4][16..20].try_into().unwrap());
+            assert!(age >= 10_000, "age_us did not include queue wait: {age}");
+        }
+        out.fail(fail_record("boom"));
+        assert!(out.is_closed());
+        assert_eq!(&shared.0.lock().unwrap().records[5][..4], b"FAIL");
     }
 }

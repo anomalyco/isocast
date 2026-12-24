@@ -18,24 +18,40 @@ pub fn c_string(ptr: *mut i8) -> String {
 }
 
 unsafe extern "C" fn xaac_alloc(size: u32, alignment: u32) -> *mut std::ffi::c_void {
-    let requested_align = alignment
+    let Some(align_u32) = alignment
         .max(libxaac_sys::DEFAULT_MEM_ALIGN_8)
-        .next_power_of_two() as usize;
-    let header_words = 2 * std::mem::size_of::<usize>();
-    let total_size = size as usize + requested_align + header_words;
-    let layout =
-        Layout::from_size_align(total_size, std::mem::align_of::<usize>()).expect("valid layout");
+        .checked_next_power_of_two()
+    else {
+        return std::ptr::null_mut();
+    };
+    let requested_align = (align_u32 as usize).max(std::mem::align_of::<usize>());
+    let header_bytes = 2 * std::mem::size_of::<usize>();
+    let Some(total_size) = (size as usize)
+        .checked_add(requested_align - 1)
+        .and_then(|n| n.checked_add(header_bytes))
+    else {
+        return std::ptr::null_mut();
+    };
+    let Ok(layout) = Layout::from_size_align(total_size, std::mem::align_of::<usize>()) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `total_size >= header_bytes > 0` and `layout` is validated.
     let base = unsafe { alloc_zeroed(layout) };
     if base.is_null() {
         return std::ptr::null_mut();
     }
 
-    let aligned_addr =
-        (base as usize + header_words + requested_align - 1) & !(requested_align - 1);
-    let aligned = aligned_addr as *mut u8;
+    // Store the byte offset from `base` so both alloc and free preserve
+    // pointer provenance without integer-to-pointer casts.
+    let rem = base.addr().wrapping_add(header_bytes) & (requested_align - 1);
+    let pad = if rem == 0 { 0 } else { requested_align - rem };
+    let offset = header_bytes + pad;
+    // SAFETY: `offset + size <= header_bytes + (requested_align - 1) + size == total_size`,
+    // and `aligned` is aligned to `requested_align >= align_of::<usize>()`.
+    let aligned = unsafe { base.add(offset) };
     let meta = unsafe { aligned.cast::<usize>().sub(2) };
     unsafe {
-        meta.write(base as usize);
+        meta.write(offset);
         meta.add(1).write(total_size);
     }
     aligned.cast()
@@ -46,11 +62,17 @@ unsafe extern "C" fn xaac_free(ptr: *mut std::ffi::c_void) {
         return;
     }
 
-    let meta = unsafe { (ptr as *mut usize).sub(2) };
-    let base = unsafe { meta.read() } as *mut u8;
+    let aligned = ptr.cast::<u8>();
+    // SAFETY: `ptr` came from `xaac_alloc`, which wrote `(offset, total_size)`
+    // immediately before `aligned` inside the same allocation.
+    let meta = unsafe { aligned.cast::<usize>().sub(2) };
+    let offset = unsafe { meta.read() };
     let total_size = unsafe { meta.add(1).read() };
-    let layout =
-        Layout::from_size_align(total_size, std::mem::align_of::<usize>()).expect("valid layout");
+    let Ok(layout) = Layout::from_size_align(total_size, std::mem::align_of::<usize>()) else {
+        return;
+    };
+    // SAFETY: subtracting `offset` recovers `base` with its original provenance.
+    let base = unsafe { aligned.sub(offset) };
     unsafe {
         dealloc(base, layout);
     }

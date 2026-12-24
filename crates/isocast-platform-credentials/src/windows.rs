@@ -156,7 +156,15 @@ impl Credential {
 impl Drop for Credential {
     fn drop(&mut self) {
         // SAFETY: the pointer came from a successful CredReadW and is freed once.
-        unsafe { CredFree(self.0.cast_const().cast()) };
+        // Wipe the secret blob before returning the buffer to Windows.
+        unsafe {
+            let ptr = (*self.0).CredentialBlob;
+            let len = (*self.0).CredentialBlobSize as usize;
+            if !ptr.is_null() && len > 0 {
+                crate::wipe(std::slice::from_raw_parts_mut(ptr, len));
+            }
+            CredFree(self.0.cast_const().cast());
+        }
     }
 }
 

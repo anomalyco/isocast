@@ -88,6 +88,10 @@ const WATCH_HANGUP_CHECK: Duration = Duration::from_secs(1);
 /// The longest request line read, so one client can't make the daemon hold
 /// any amount of memory. A setup is far smaller.
 const MAX_REQUEST: usize = 16 << 20;
+/// Maximum concurrent local-socket connections (with half reserved for
+/// non-plugin local clients so plugins cannot starve the app or CLI).
+const MAX_LOCAL_CONNECTIONS: usize = 256;
+const MAX_PLUGIN_TOTAL_CONNECTIONS: usize = 128;
 
 use platform::{NativePlatform, native};
 
@@ -267,8 +271,6 @@ fn run_option(mode: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    #[cfg(target_os = "macos")]
-    redirect_bootstrap_log();
     // Only the two launcher forms reach initialization; queries and mistakes
     // must never bind a socket, initialize logging or write a setup file.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -277,6 +279,8 @@ fn main() -> ExitCode {
         [flag] if flag == "--exit-on-stdin-close" => true,
         [mode, rest @ ..] => return run_option(mode, rest),
     };
+    #[cfg(target_os = "macos")]
+    redirect_bootstrap_log();
     // Before anything opens files or starts helpers (they inherit it): the
     // 256 macOS starts with runs out under many clients and plugins (#92).
     let (files_before, files_now) = isocast_diagnostics::fds::raise();
@@ -338,6 +342,8 @@ fn main() -> ExitCode {
                 }
                 PARENT_OWNED.store(true, Ordering::SeqCst);
             }
+            // Warm once before serving so `scutil` never runs under `state`.
+            let _ = callers::machine_name();
             // First: whatever an engine starts for after this is covered.
             daemon.load_cover(cover::path());
             daemon.load_setup();
@@ -378,12 +384,21 @@ fn main() -> ExitCode {
             isocast_platform_macos::will_run_main_queue();
             daemon.start_hotkeys();
             let on_quit = daemon.clone();
-            thread::spawn(move || {
-                // The first client's focused edge must not race initial native
-                // registration. Main continues pumping while this waits.
-                daemon.refresh_hotkeys();
-                serve(listener, daemon)
-            });
+            if let Err(error) =
+                thread::Builder::new()
+                    .name("api listener".into())
+                    .spawn(move || {
+                        daemon.contain("API listener", || {
+                            // The first client's focused edge must not race initial
+                            // native registration. Main continues pumping while this waits.
+                            daemon.refresh_hotkeys();
+                            serve(listener, &daemon);
+                        });
+                    })
+            {
+                isocast_diagnostics::diagnostic!("error"; "isocastd: could not start API listener: {error}");
+                return ExitCode::FAILURE;
+            }
             run_main_queue(on_quit)
         }
         Err(err) => {
@@ -412,6 +427,7 @@ fn redirect_bootstrap_log() {
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
     else {
         return;
@@ -424,6 +440,12 @@ fn redirect_bootstrap_log() {
         }
         if fd != libc::STDERR_FILENO {
             let _ = libc::dup2(fd, libc::STDERR_FILENO);
+        }
+        if fd == libc::STDOUT_FILENO || fd == libc::STDERR_FILENO {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags != -1 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            }
         }
     }
     if fd == libc::STDOUT_FILENO || fd == libc::STDERR_FILENO {
@@ -521,32 +543,141 @@ fn run_main_queue(_daemon: Arc<Daemon>) -> ExitCode {
     }
 }
 
-fn serve(listener: UnixListener, daemon: Arc<Daemon>) {
-    for connection in listener.incoming().flatten() {
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::fd::AsRawFd;
-            let mut uid = 0;
-            let mut gid = 0;
-            // Darwin does not provide a security boundary from socket mode
-            // alone. Check the kernel peer uid before any RPC/plugin dispatch.
-            if unsafe {
-                libc::getpeereid(connection.local().unwrap().as_raw_fd(), &mut uid, &mut gid)
-            } != 0
-                || uid != unsafe { libc::geteuid() }
-            {
-                continue;
+static ACTIVE_CONNECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct ConnectionSlot;
+
+impl ConnectionSlot {
+    fn try_acquire(limit: usize) -> Option<Self> {
+        let mut count = ACTIVE_CONNECTIONS.load(Ordering::Relaxed);
+        loop {
+            if count >= limit {
+                return None;
+            }
+            match ACTIVE_CONNECTIONS.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => count = actual,
             }
         }
-        let daemon = daemon.clone();
-        // A plugin's process (unsandboxed, so it could reach this socket)
-        // is held to its grant here too.
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_peer_cred(connection: &UnixStream) -> Option<libc::ucred> {
+    use std::os::fd::AsRawFd;
+    let local = connection.local()?;
+    let mut cred = std::mem::MaybeUninit::<libc::ucred>::zeroed();
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `local` is an open Unix socket and `cred` is writable for `len` bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            local.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            cred.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return None;
+    }
+    // SAFETY: `getsockopt` succeeded and wrote a full `ucred`.
+    Some(unsafe { cred.assume_init() })
+}
+
+/// Verify a local-socket peer runs as the same effective user id.
+pub(crate) fn same_user_peer(connection: &UnixStream) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let Some(local) = connection.local() else {
+            return false;
+        };
+        let mut uid = 0;
+        let mut gid = 0;
+        // Darwin does not provide a security boundary from socket mode alone.
+        // Check the kernel peer uid before any RPC/plugin dispatch.
+        let ok = unsafe { libc::getpeereid(local.as_raw_fd(), &mut uid, &mut gid) == 0 };
+        ok && uid == unsafe { libc::geteuid() }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_peer_cred(connection).is_some_and(|cred| cred.uid == unsafe { libc::geteuid() })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = connection;
+        true
+    }
+}
+
+fn serve(listener: UnixListener, daemon: &Arc<Daemon>) {
+    let mut backoff = Duration::from_millis(10);
+    for connection in listener.incoming() {
+        let connection = match connection {
+            Ok(connection) => {
+                backoff = Duration::from_millis(10);
+                connection
+            }
+            Err(err) => {
+                isocast_diagnostics::diagnostic!("warn"; "isocastd: accept failed: {err}");
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(1));
+                continue;
+            }
+        };
+        if !same_user_peer(&connection) {
+            continue;
+        }
+        // A plugin's process (if it could reach this socket) is held to its
+        // grant and per-scope connection cap here too.
         let scope = daemon.plugins.scope_of_peer(&connection);
-        thread::spawn(move || {
-            daemon.contain("API connection", || {
-                let _ = handle(connection, &daemon, scope, Caller::local());
-            });
-        });
+        let limit = if scope.is_some() {
+            MAX_PLUGIN_TOTAL_CONNECTIONS
+        } else {
+            MAX_LOCAL_CONNECTIONS
+        };
+        let Some(slot) = ConnectionSlot::try_acquire(limit) else {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "isocastd: refusing connection (at limit {limit})"
+            );
+            continue;
+        };
+        let tracked = match &scope {
+            Some(scope) => match scope.track(&connection) {
+                Some(tracked) => Some(tracked),
+                None => continue,
+            },
+            None => None,
+        };
+        let daemon = daemon.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("api connection".into())
+            .spawn(move || {
+                let _slot = slot;
+                daemon.contain("API connection", || {
+                    let _ = handle_tracked(connection, &daemon, scope, tracked, Caller::local());
+                });
+            })
+        {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "isocastd: could not spawn API connection thread: {err}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -574,12 +705,39 @@ fn start_plugins(daemon: &Arc<Daemon>) {
                 .unwrap_or_default()
         }),
         serve: Box::new(move |connection, scope| {
-            if let Some(daemon) = serve.upgrade() {
-                thread::spawn(move || {
+            let Some(daemon) = serve.upgrade() else {
+                return;
+            };
+            let Some(slot) = ConnectionSlot::try_acquire(MAX_PLUGIN_TOTAL_CONNECTIONS) else {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "isocastd: refusing plugin {} connection (at limit {MAX_PLUGIN_TOTAL_CONNECTIONS})",
+                    scope.id
+                );
+                return;
+            };
+            let Some(tracked) = scope.track(&connection) else {
+                return;
+            };
+            if let Err(err) = thread::Builder::new()
+                .name("plugin connection".into())
+                .spawn(move || {
+                    let _slot = slot;
                     daemon.contain("plugin connection", || {
-                        let _ = handle(connection, &daemon, Some(scope), Caller::local());
+                        let _ = handle_tracked(
+                            connection,
+                            &daemon,
+                            Some(scope),
+                            Some(tracked),
+                            Caller::local(),
+                        );
                     });
-                });
+                })
+            {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "isocastd: could not spawn plugin connection thread: {err}"
+                );
             }
         }),
     });
@@ -595,13 +753,29 @@ fn handle(
     scope: Option<Arc<plugins::Scope>>,
     caller: Caller,
 ) -> std::io::Result<()> {
+    let tracked = match &scope {
+        Some(scope) => match scope.track(&connection) {
+            Some(tracked) => Some(tracked),
+            None => return Ok(()),
+        },
+        None => None,
+    };
+    handle_tracked(connection, daemon, scope, tracked, caller)
+}
+
+fn handle_tracked(
+    connection: UnixStream,
+    daemon: &Arc<Daemon>,
+    scope: Option<Arc<plugins::Scope>>,
+    _tracked: Option<plugins::Tracked>,
+    caller: Caller,
+) -> std::io::Result<()> {
     if diagnostics::CONNECTION_PANIC.swap(false, Ordering::SeqCst) {
         panic!("requested API connection panic");
     }
     if daemon.emergency.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let _tracked = scope.as_ref().and_then(|scope| scope.track(&connection));
     #[cfg(target_os = "macos")]
     let peer = match connection.local() {
         Some(local) => isocast_platform_macos::diagnostics::peer(local),
@@ -610,7 +784,12 @@ fn handle(
     #[cfg(windows)]
     let peer =
         serde_json::json!({"transport":"named_pipe","pid":isocast_ipc::peer_pid(&connection).ok()});
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    #[cfg(target_os = "linux")]
+    let peer = serde_json::json!({
+        "transport": "unix",
+        "pid": linux_peer_cred(&connection).map(|cred| cred.pid),
+    });
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let peer = serde_json::json!({"transport":"unix"});
     // A remote client's audit peer names it (decision 15).
     let peer = caller.peer().unwrap_or(peer);
@@ -623,6 +802,11 @@ fn handle(
     };
     let mut focused = None;
     let mut writer = connection.try_clone()?;
+    if scope.is_none() && !remote {
+        // Bound stalled local writes without setting an idle read timeout on
+        // persistent RPC connections.
+        let _ = writer.set_write_timeout(Some(Duration::from_secs(30)));
+    }
     let mut reader = BufReader::new(connection);
     let mut line = String::new();
     loop {
@@ -631,6 +815,9 @@ fn handle(
             return Ok(());
         }
         line.clear();
+        if line.capacity() > 64 * 1024 {
+            line.shrink_to(64 * 1024);
+        }
         let read = (&mut reader)
             .take(max_request as u64 + 1)
             .read_line(&mut line)?;
@@ -698,9 +885,26 @@ fn handle(
         }
         // A snapshot can spend a long time in GPU readback and compression.
         // Sample before choosing the scene; validate again at the wire.
+        if daemon.emergency.load(Ordering::SeqCst)
+            && let Ok(request) = &request
+            && !matches!(&request.method, Method::Cover(params) if params.on)
+        {
+            let refused = Response::err(
+                Some(request.id),
+                RpcError {
+                    code: RpcError::WRONG_STATE,
+                    message: "the daemon is performing an emergency stop; wait for it to exit"
+                        .into(),
+                },
+            );
+            writeln!(writer, "{}", serde_json::to_string(&refused)?)?;
+            audit.response(&refused);
+            continue;
+        }
+        let restricted = !caller.is_local() || scope.is_some();
         let program = request.as_ref().is_ok_and(|request| match &request.method {
             Method::Snapshot(params) => {
-                params.source.is_none() && params.scene.is_none() && !params.preview
+                restricted || (params.source.is_none() && params.scene.is_none() && !params.preview)
             }
             Method::Frame(params) => {
                 matches!(CanvasId::from_target(&params.target), Some((_, false)))
@@ -749,6 +953,8 @@ fn handle(
                             ));
                         }
                         audit.value(serde_json::json!({"subscribed":"events"}));
+                        drop(line);
+                        drop(reader);
                         return watch(writer, daemon, id, &params);
                     }
                     Some(problem) => Response::err(
@@ -764,43 +970,91 @@ fn handle(
                 id,
                 method: Method::WhepOffer(params),
                 ..
-            }) => match whep::prepare(daemon, &params, &caller) {
-                Ok(viewer) => {
-                    audit.value(serde_json::json!({"subscribed":"webrtc"}));
-                    return viewer.run(reader, writer, daemon, id);
+            }) => {
+                if daemon.shutting_down.load(Ordering::SeqCst) {
+                    Response::err(Some(id), shutting_down_error())
+                } else {
+                    match whep::prepare(daemon, &params, &caller) {
+                        Ok(viewer) => {
+                            audit.value(serde_json::json!({"subscribed":"webrtc"}));
+                            drop(line);
+                            return viewer.run(reader, writer, daemon, id);
+                        }
+                        Err(error) => Response::err(Some(id), error),
+                    }
                 }
-                Err(error) => Response::err(Some(id), error),
-            },
+            }
             Ok(Request {
                 id,
                 method: Method::Frames(params),
                 ..
-            }) => match daemon.frames(&params) {
-                Ok((reply, feed)) => {
-                    audit.value(serde_json::to_value(&reply).unwrap_or_default());
-                    return stream_frames(reader, writer, daemon, id, reply, feed);
+            }) => {
+                if daemon.shutting_down.load(Ordering::SeqCst) {
+                    Response::err(Some(id), shutting_down_error())
+                } else {
+                    match daemon.frames(&params) {
+                        Ok((reply, feed)) => {
+                            audit.value(serde_json::to_value(&reply).unwrap_or_default());
+                            drop(line);
+                            return stream_frames(reader, writer, daemon, id, reply, feed);
+                        }
+                        Err(error) => Response::err(Some(id), error),
+                    }
                 }
-                Err(error) => Response::err(Some(id), error),
-            },
+            }
             Ok(Request {
                 id,
                 method: Method::SharedFrames(params),
                 ..
-            }) => match daemon.shared_frames(&params) {
-                Ok((reply, feed, exporter)) => {
-                    audit.value(serde_json::to_value(&reply).unwrap_or_default());
-                    return stream_shared_frames(reader, writer, daemon, id, reply, feed, exporter);
+            }) => {
+                if daemon.shutting_down.load(Ordering::SeqCst) {
+                    Response::err(Some(id), shutting_down_error())
+                } else {
+                    match daemon.shared_frames(&params) {
+                        Ok((reply, feed, exporter)) => {
+                            audit.value(serde_json::to_value(&reply).unwrap_or_default());
+                            drop(line);
+                            return stream_shared_frames(
+                                reader, writer, daemon, id, reply, feed, exporter,
+                            );
+                        }
+                        Err(error) => Response::err(Some(id), error),
+                    }
                 }
-                Err(error) => Response::err(Some(id), error),
-            },
+            }
             Ok(request) => {
-                let shutdown = request.method == Method::Shutdown;
+                let req_id = request.id;
+                let shutdown = request.method == Method::Shutdown
+                    && history::check_labels(request.by.as_deref(), None).is_ok()
+                    && !daemon.emergency.load(Ordering::SeqCst);
                 let if_idle = request.method == Method::ShutdownIfIdle;
-                let response = daemon.call_connected(request, Some(&writer));
+                let mut response = daemon.call_connected(request, Some(&writer));
                 if shutdown || (if_idle && response.error.is_none()) {
-                    daemon.graceful_shutdown();
-                    writeln!(writer, "{}", serde_json::to_string(&response)?)?;
-                    audit.response(&response);
+                    // Always exit once shutdown starts, even if the client
+                    // disconnected during finalization (never strand a
+                    // socketless daemon holding the instance lock).
+                    struct ExitOnDrop;
+                    impl Drop for ExitOnDrop {
+                        fn drop(&mut self) {
+                            std::process::exit(0);
+                        }
+                    }
+                    let _exit = ExitOnDrop;
+                    daemon.graceful_shutdown_with(|final_report| {
+                        if shutdown
+                            && response.error.is_some()
+                            && let Some(report) = final_report
+                            && let Ok(value) = to_json(report)
+                        {
+                            response = Response::ok(req_id, value);
+                        }
+                        audit.response(&response);
+                    });
+                    let _ = writer.set_write_timeout(Some(Duration::from_secs(2)));
+                    if let Ok(text) = serde_json::to_string(&response) {
+                        let _ = writeln!(writer, "{text}");
+                        let _ = writer.flush();
+                    }
                     std::process::exit(0);
                 }
                 response
@@ -852,12 +1106,11 @@ fn handle(
         } else {
             audit.response_bytes(&response, bytes.len());
         }
+        bytes.push(b'\n');
         if output.is_some() {
-            bytes.push(b'\n');
             write_program(&mut writer, &bytes)?;
         } else {
             writer.write_all(&bytes)?;
-            writer.write_all(b"\n")?;
         }
     }
 }
@@ -920,43 +1173,34 @@ fn stream_frames(
     // The client may send `{"fps": N}` lines to change its rate (the app
     // does while the user drags on the canvas); hanging up ends the stream
     // even when no frames come (a still screen).
-    let rate = feed.rate();
-    let left = Arc::new(AtomicBool::new(false));
-    thread::spawn({
-        let left = left.clone();
-        move || {
-            if reader.get_ref().peer().is_some() {
-                let mut reader = reader;
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let read = (&mut reader)
-                        .take(isocast_ipc::MAX_REMOTE_REQUEST as u64 + 1)
-                        .read_line(&mut line);
-                    if !matches!(read, Ok(n) if n > 0 && n <= isocast_ipc::MAX_REMOTE_REQUEST) {
-                        break;
-                    }
-                    if let Ok(change) = serde_json::from_str::<FrameRate>(&line) {
-                        rate.set(change.fps);
-                    }
-                }
-            } else {
-                for line in reader.lines() {
-                    let Ok(line) = line else { break };
-                    if let Ok(change) = serde_json::from_str::<FrameRate>(&line) {
-                        rate.set(change.fps);
-                    }
-                }
-            }
-            left.store(true, Ordering::SeqCst);
-        }
-    });
     // A client that stops reading without leaving is let go.
     writer.set_write_timeout(Some(Duration::from_secs(5)))?;
     let output = feed
         .is_program()
         .then(|| program_writer(daemon, &writer, "a program preview"))
         .transpose()?;
+    let rate = feed.rate();
+    let left = Arc::new(AtomicBool::new(false));
+    thread::Builder::new()
+        .name("frames control".into())
+        .spawn({
+            let left = left.clone();
+            move || {
+                let mut reader = reader;
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    let read = std::io::Read::take(&mut reader, 4097).read_until(b'\n', &mut line);
+                    if !matches!(read, Ok(n) if n > 0) || line.len() > 4096 {
+                        break;
+                    }
+                    if let Ok(change) = serde_json::from_slice::<FrameRate>(&line) {
+                        rate.set(change.fps);
+                    }
+                }
+                left.store(true, Ordering::SeqCst);
+            }
+        })?;
     let mut kept = std::time::Instant::now();
     let result = loop {
         match feed.records.recv_timeout(Duration::from_millis(250)) {
@@ -985,10 +1229,12 @@ fn stream_frames(
         if left.load(Ordering::SeqCst) {
             break Ok(());
         }
-        // Watching keeps the engine running.
-        if kept.elapsed() >= Duration::from_secs(1) {
+        // Watching keeps the engine running without stalling frames on `state`.
+        if kept.elapsed() >= Duration::from_secs(1)
+            && let Some(mut state) = daemon.state.try_lock()
+        {
             kept = std::time::Instant::now();
-            daemon.state.lock().wanted_at = Some(kept);
+            state.wanted_at = Some(kept);
         }
     };
     // The reader stops once the client sees the end.
@@ -1013,43 +1259,45 @@ fn stream_shared_frames(
         "{}",
         serde_json::to_string(&Response::ok(id, to_json(reply).unwrap_or_default()))?
     )?;
-    let control = feed.control();
-    let left = Arc::new(AtomicBool::new(false));
-    thread::spawn({
-        let left = left.clone();
-        move || {
-            let mut reader = reader;
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                let read = std::io::Read::take(&mut reader, 4097).read_until(b'\n', &mut line);
-                if !matches!(read, Ok(n) if n > 0)
-                    || line.len() > 4096
-                    || line.last() != Some(&b'\n')
-                {
-                    break;
-                }
-                match serde_json::from_slice::<shared::Control>(&line) {
-                    Ok(shared::Control::Release { generation, slot }) => {
-                        control.release(generation, slot);
-                    }
-                    Ok(shared::Control::Fps(fps)) => control.set_fps(fps),
-                    Ok(shared::Control::Size {
-                        max_width,
-                        max_height,
-                    }) => control.set_size(max_width, max_height),
-                    // Lines it doesn't know are ignored.
-                    Err(_) => {}
-                }
-            }
-            left.store(true, Ordering::SeqCst);
-        }
-    });
     writer.set_write_timeout(Some(Duration::from_secs(5)))?;
     let output = feed
         .program
         .then(|| program_writer(daemon, &writer, "a program projector"))
         .transpose()?;
+    let control = feed.control();
+    let left = Arc::new(AtomicBool::new(false));
+    thread::Builder::new()
+        .name("shared frames control".into())
+        .spawn({
+            let left = left.clone();
+            move || {
+                let mut reader = reader;
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    let read = std::io::Read::take(&mut reader, 4097).read_until(b'\n', &mut line);
+                    if !matches!(read, Ok(n) if n > 0)
+                        || line.len() > 4096
+                        || line.last() != Some(&b'\n')
+                    {
+                        break;
+                    }
+                    match serde_json::from_slice::<shared::Control>(&line) {
+                        Ok(shared::Control::Release { generation, slot }) => {
+                            control.release(generation, slot);
+                        }
+                        Ok(shared::Control::Fps(fps)) => control.set_fps(fps),
+                        Ok(shared::Control::Size {
+                            max_width,
+                            max_height,
+                        }) => control.set_size(max_width, max_height),
+                        // Lines it doesn't know are ignored.
+                        Err(_) => {}
+                    }
+                }
+                left.store(true, Ordering::SeqCst);
+            }
+        })?;
     // The ring offered and not yet fetched.
     let mut offered: Option<Token> = None;
     let mut kept = std::time::Instant::now();
@@ -1133,10 +1381,12 @@ fn stream_shared_frames(
         if left.load(Ordering::SeqCst) {
             break Ok(());
         }
-        // Watching keeps the engine running.
-        if kept.elapsed() >= Duration::from_secs(1) {
+        // Watching keeps the engine running without stalling frames on `state`.
+        if kept.elapsed() >= Duration::from_secs(1)
+            && let Some(mut state) = daemon.state.try_lock()
+        {
             kept = std::time::Instant::now();
-            daemon.state.lock().wanted_at = Some(kept);
+            state.wanted_at = Some(kept);
         }
     };
     if let Some(token) = offered {
@@ -1180,13 +1430,12 @@ fn watch(
         serde_json::to_string(&Response::ok(id, live))?
     )?;
     // A setup file that didn't load stays a warning until a change fixes it.
-    if wanted.contains(EventKind::Warning)
-        && let Some(message) = daemon.state.lock().file.load_warning()
-    {
-        let warning = Notification::event(Event::Warning { message });
-        writeln!(writer, "{}", serde_json::to_string(&warning)?)?;
-    }
     if wanted.contains(EventKind::Warning) {
+        let load_warning = daemon.state.read().file.load_warning();
+        if let Some(message) = load_warning {
+            let warning = Notification::event(Event::Warning { message });
+            writeln!(writer, "{}", serde_json::to_string(&warning)?)?;
+        }
         for previous in isocast_diagnostics::previous_abnormal() {
             let warning = Notification::event(Event::Warning {
                 message: format!(
@@ -1196,10 +1445,14 @@ fn watch(
             });
             writeln!(writer, "{}", serde_json::to_string(&warning)?)?;
         }
-        for cut in daemon.interrupted_streams.lock().iter() {
-            let warning = Notification::event(Event::Warning {
-                message: cut.message.clone(),
-            });
+        let cuts: Vec<String> = daemon
+            .interrupted_streams
+            .lock()
+            .iter()
+            .map(|cut| cut.message.clone())
+            .collect();
+        for message in cuts {
+            let warning = Notification::event(Event::Warning { message });
             writeln!(writer, "{}", serde_json::to_string(&warning)?)?;
         }
     }
@@ -1281,6 +1534,28 @@ fn id_of(line: &str) -> Option<u64> {
 }
 
 #[derive(Default)]
+struct LiveSave {
+    pending: Option<(u64, Arc<Setup>, store::Target)>,
+    in_flight: bool,
+}
+
+struct LiveSaveGuard<'a>(&'a Daemon);
+
+impl Drop for LiveSaveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.live_save.lock().in_flight = false;
+        self.0.live_saved.notify_all();
+    }
+}
+
+fn shutting_down_error() -> RpcError {
+    RpcError {
+        code: RpcError::WRONG_STATE,
+        message: "the daemon is shutting down; wait for it to finish".into(),
+    }
+}
+
+#[derive(Default)]
 struct Daemon {
     machine: Mutex<machine::Calibration>,
     emergency: AtomicBool,
@@ -1294,17 +1569,15 @@ struct Daemon {
     /// Critical (`isocast_engine::critical`): a panic that cuts a change
     /// short finalizes recordings through the emergency stop.
     state: Critical<State>,
-    /// Signalled when a session ends.
-    ended: Condvar,
-    /// Signalled when the engine has started (or failed to).
+    /// Signalled when the engine has started, failed to start, or stopped.
     engine_ready: Condvar,
     /// The revision of the live setup last written to each collection and
     /// profile file. Held while writing them, so library changes and saves
     /// don't overlap.
     saved: Mutex<HashMap<PathBuf, u64>>,
-    /// The newest live change not yet saved (revision, setup, files), for
-    /// the saver thread; signalled when it changes.
-    live_save: Mutex<Option<(u64, Arc<Setup>, store::Target)>>,
+    /// The newest live change not yet saved (and whether a write is in
+    /// flight), for the saver thread; signalled when it changes.
+    live_save: Mutex<LiveSave>,
     live_saved: Condvar,
     history: history::History,
     show_log: show_log::ShowLog,
@@ -1422,6 +1695,12 @@ struct State {
     hold: bool,
     /// The engine is starting (outside the lock).
     starting: bool,
+    /// The engine was removed from `engine` and is stopping (outside the lock).
+    stopping: bool,
+    /// Incremented for each `ensure_engine` start attempt, with its error if
+    /// that attempt failed so concurrent waiters share one result.
+    engine_start_gen: u64,
+    engine_start_error: Option<(u64, i64, String)>,
     /// When a client last asked for frames.
     wanted_at: Option<std::time::Instant>,
     /// The report of the most recent session that finished with one.
@@ -2111,6 +2390,10 @@ impl Daemon {
     /// timeout is diagnostic, never permission to exit during an active take.
     /// Finished media can leave blocked metadata in its durable final sidecar.
     fn graceful_shutdown(&self) {
+        self.graceful_shutdown_with(|_| {});
+    }
+
+    fn graceful_shutdown_with(&self, before_clean_exit: impl FnOnce(Option<Report>)) {
         let _shutdown = self.begin_shutdown();
         self.stop_cues();
         #[cfg(windows)]
@@ -2118,18 +2401,77 @@ impl Daemon {
             control.shutdown_metadata();
         }
         let _ = self.cancel_calibration("Calibration cancelled by shutdown");
-        loop {
-            let result = self.stop(None);
-            if self.state.lock().session.is_none() {
+        // Signal the recording to begin finalizing right away, then stop live
+        // streams and the virtual camera promptly instead of leaving viewers
+        // live while a long take finishes.
+        let active_done = self
+            .state
+            .read()
+            .session
+            .as_ref()
+            .map(|session| session.done.clone());
+        let _ = self.request_stop(None);
+        self.stop_active_streams();
+        if self.state.read().camera.active() {
+            self.virtual_camera_stop();
+        }
+        // Never exit during a healthy active take: `stop(None)` blocks up to
+        // `STOP_TIMEOUT`, and capped backoff prevents spinning on instant
+        // errors. Only break early if control state is broken (emergency).
+        let mut backoff = Duration::from_millis(50);
+        let mut final_report = None;
+        let mut recording_stuck = false;
+        while self.state.read().session.is_some() {
+            match self.stop(None) {
+                Ok(report) => final_report = Some(report),
+                Err(error) if self.state.read().session.is_some() => {
+                    eprintln!(
+                        "isocastd: shutdown waiting for recording: {}",
+                        error.message
+                    );
+                }
+                Err(_) => {}
+            }
+            if self.state.read().session.is_none() {
                 break;
             }
-            if let Err(error) = result {
+            if self.state.is_broken() || self.emergency.load(Ordering::SeqCst) {
                 eprintln!(
-                    "isocastd: shutdown waiting for recording: {}",
-                    error.message
+                    "isocastd: shutdown stopping wait for recording after broken state; durable \
+                     fragments retained"
                 );
+                recording_stuck = true;
+                break;
             }
+            thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(1));
         }
+        if final_report.is_none()
+            && let Some(done) = active_done
+        {
+            final_report = done.0.lock().clone().and_then(Result::ok);
+        }
+        self.stop_active_streams();
+        self.clear_all_live_streams();
+        self.stop_engine();
+        self.on_air.stop();
+        self.flush_live_save();
+        self.show_log.stop();
+        self.history.stop();
+        self.data.flush();
+        // After the recording's end went out: OBS clients hear ExitStarted
+        // and a close, not a dropped socket.
+        self.websocket.stop();
+        self.plugins.stop_all();
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(socket_path());
+        before_clean_exit(final_report);
+        if !recording_stuck && !self.emergency.load(Ordering::SeqCst) {
+            isocast_diagnostics::clean_exit();
+        }
+    }
+
+    fn stop_active_streams(&self) {
         let canvases: Vec<CanvasId> = {
             let state = self.state.read();
             let mut canvases = Vec::new();
@@ -2147,26 +2489,13 @@ impl Daemon {
                 canvas,
             });
         }
-        self.clear_all_live_streams();
-        self.stop_engine();
-        self.on_air.stop();
-        self.flush_live_save();
-        self.show_log.stop();
-        self.history.stop();
-        self.data.flush();
-        // After the recording's end went out: OBS clients hear ExitStarted
-        // and a close, not a dropped socket.
-        self.websocket.stop();
-        self.plugins.stop_all();
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(socket_path());
-        isocast_diagnostics::clean_exit();
     }
 
     /// The start of `graceful_shutdown`: refuse new work, then wait for an
     /// idle engine teardown already under way. Hold the guard to the end.
     fn begin_shutdown(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.engine_ready.notify_all();
         self.chat.stop();
         self.shutdown_lock.lock()
     }
@@ -2174,7 +2503,12 @@ impl Daemon {
     /// Agree to shut down only while nothing runs. Leaves `shutting_down`
     /// set on success (the connection then runs `graceful_shutdown`).
     fn shutdown_if_idle(&self) -> Result<(), RpcError> {
-        let _gate = self.starting.write();
+        let Some(_gate) = self.starting.try_write() else {
+            return Err(RpcError {
+                code: RpcError::WRONG_STATE,
+                message: "isocastd keeps running while an output or operation is starting".into(),
+            });
+        };
         if let Some(busy) = self.busy() {
             return Err(RpcError {
                 code: RpcError::WRONG_STATE,
@@ -2256,7 +2590,19 @@ impl Daemon {
         if let Err(error) = self.check_params(&mut request.method) {
             return Response::err(Some(id), error);
         }
-        let _starting = matches!(
+        if self.emergency.load(Ordering::SeqCst)
+            && !matches!(&request.method, Method::Cover(params) if params.on)
+        {
+            return Response::err(
+                Some(id),
+                RpcError {
+                    code: RpcError::WRONG_STATE,
+                    message: "the daemon is performing an emergency stop; wait for it to exit"
+                        .into(),
+                },
+            );
+        }
+        let cancels_calibration = matches!(
             request.method,
             Method::Start(_)
                 | Method::StreamStart(_)
@@ -2264,32 +2610,36 @@ impl Daemon {
                 | Method::ReplayStart(_)
                 | Method::Resume
                 | Method::Optimize(_)
-        )
+        );
+        // Gate CueSet/SpeedTest/ReplaySave against `shutdown_if_idle` without
+        // cancelling an active calibration.
+        let _starting = (cancels_calibration
+            || matches!(
+                request.method,
+                Method::CueSet(_) | Method::SpeedTest(_) | Method::ReplaySave(_)
+            ))
         .then(|| self.starting.read());
-        if _starting.is_some()
+        if cancels_calibration
             && let Err(error) =
                 self.cancel_calibration("Calibration deferred for an output or tune")
         {
             return Response::err(Some(id), error);
         }
-        if self.shutting_down.load(Ordering::SeqCst)
-            && !matches!(
-                request.method,
-                Method::Status
-                    | Method::Get(_)
-                    | Method::Stop(_)
-                    | Method::RequestStop(_)
-                    | Method::Shutdown
-                    | Method::Hello
-            )
-        {
-            return Response::err(
-                Some(id),
-                RpcError {
-                    code: RpcError::WRONG_STATE,
-                    message: "the daemon is shutting down; wait for it to finish".into(),
-                },
-            );
+        let allowed_during_shutdown = match &request.method {
+            Method::Status
+            | Method::Get(_)
+            | Method::Stop(_)
+            | Method::RequestStop(_)
+            | Method::StreamStop(_)
+            | Method::ReplayStop(_)
+            | Method::VirtualCameraStop
+            | Method::Shutdown
+            | Method::Hello => true,
+            Method::Cover(params) => params.on,
+            _ => false,
+        };
+        if self.shutting_down.load(Ordering::SeqCst) && !allowed_during_shutdown {
+            return Response::err(Some(id), shutting_down_error());
         }
         let shutdown = request.method == Method::Shutdown;
         let result = match request.method {
@@ -2330,7 +2680,7 @@ impl Daemon {
             Method::Get(params) => self.get(params.unwrap_or_default()).and_then(to_json),
             Method::Plan(change) => {
                 let is_patch = matches!(&*change, Change::Patch(_));
-                let (need_cams, need_mics) = {
+                let (pre_old, pre_new, need_cams, need_mics) = {
                     let state = self.state.read();
                     let planned = plan_with_identities(
                         &state,
@@ -2339,16 +2689,20 @@ impl Daemon {
                         None,
                         None,
                     );
-                    match planned {
-                        Ok(planned) => planned
-                            .setup
-                            .as_ref()
-                            .map_or((false, false), |new| {
-                                needs_device_identities(state.setup.as_ref(), new, is_patch)
-                            }),
-                        Err(_) => (false, false),
-                    }
+                    let pre_new = planned.ok().and_then(|p| p.setup);
+                    let (cams, mics) = pre_new.as_ref().map_or((false, false), |new| {
+                        needs_device_identities(state.setup.as_ref(), new, is_patch)
+                    });
+                    (state.setup.clone(), pre_new, cams, mics)
                 };
+                if let Some(new) = &pre_new {
+                    // Pre-warm WGSL validation outside `state.read()`.
+                    let mut check_shader = |field: &str, path: &str| {
+                        self.check_shader_file(field, path, pre_old.as_ref())
+                    };
+                    let _ =
+                        isocast_engine::shader::validate_setup_shaders_with(new, &mut check_shader);
+                }
                 let identities = if need_cams || need_mics {
                     fetch_device_identities(need_cams, need_mics)
                 } else {
@@ -2669,27 +3023,15 @@ impl Daemon {
             Method::DataSet(params) => {
                 let params = *params;
                 self.data
-                    .store
                     .set(params.values, params.persist)
                     .map_err(refused)
-                    .and_then(|changed| {
-                        if changed.persisted {
-                            self.data.changed_kept();
-                        }
-                        to_json(changed.reply())
-                    })
+                    .and_then(|changed| to_json(changed.reply()))
             }
             Method::DataDelete(params) => self
                 .data
-                .store
                 .delete(&params.keys)
                 .map_err(refused)
-                .and_then(|changed| {
-                    if changed.persisted {
-                        self.data.changed_kept();
-                    }
-                    to_json(changed.reply())
-                }),
+                .and_then(|changed| to_json(changed.reply())),
             Method::HotkeysGet => to_json(self.hotkeys_get()),
             Method::HotkeysSet(params) => self.hotkeys_set(*params).and_then(to_json),
             Method::HotkeysActions => to_json(isocast_protocol::hotkeys::catalogue()),
@@ -2990,26 +3332,33 @@ impl Daemon {
         // newly needed camera/microphone identities outside the state lock so
         // slow device discovery (e.g. a stalled PipeWire) never blocks scene
         // switches. The change is then made only if the revision didn't move.
-        let is_local = callers::current().is_local();
+        let is_local = callers::is_local_owner();
         let is_patch = matches!(&params.change, Change::Patch(_));
         let (pre_revision, old, planned) = {
             let state = self.state.read();
-            let planned = if !is_local || params.revision == state.revision {
-                // Skip shader disk reads and device listing while holding the lock.
-                Some(plan_with_identities(
-                    &state,
-                    params.change.clone(),
-                    &self.plugins,
-                    None,
-                    None,
-                )?)
-            } else {
-                None
-            };
+            if params.revision != state.revision {
+                return Err(RpcError {
+                    code: RpcError::WRONG_STATE,
+                    message: format!(
+                        "the live setup is at revision {}, not {}; plan the change again",
+                        state.revision, params.revision
+                    ),
+                });
+            }
+            // Skip shader disk reads and device listing while holding the lock.
+            let planned = Some(plan_with_identities(
+                &state,
+                params.change.clone(),
+                &self.plugins,
+                None,
+                None,
+            )?);
             (state.revision, state.setup.clone(), planned)
         };
-        if !is_local && let Some(new) = planned.as_ref().and_then(|p| p.setup.as_ref()) {
-            self.check_setup(new, old.as_ref())?;
+        if let Some(new) = planned.as_ref().and_then(|p| p.setup.as_ref()) {
+            if !is_local {
+                self.check_setup(new, old.as_ref())?;
+            }
             // Pre-warm the bounded WGSL validation cache outside `state.lock()`
             // so the locked `plan` below hits the cache instead of running
             // `naga` synchronously while holding the state lock.
@@ -3040,6 +3389,15 @@ impl Daemon {
                 ),
             });
         }
+        if params.revision != state.revision {
+            return Err(RpcError {
+                code: RpcError::WRONG_STATE,
+                message: format!(
+                    "the live setup is at revision {}, not {}; plan the change again",
+                    state.revision, params.revision
+                ),
+            });
+        }
         if let Some(restore) = &mut restore {
             restore.protect_mutes(&state, &mut params.change);
             restore.keep_hidden(&state, &mut params.change);
@@ -3054,15 +3412,6 @@ impl Daemon {
             Some(&mut check_shader),
             Some(&identities),
         )?;
-        if params.revision != state.revision {
-            return Err(RpcError {
-                code: RpcError::WRONG_STATE,
-                message: format!(
-                    "the live setup is at revision {}, not {}; plan the change again",
-                    state.revision, params.revision
-                ),
-            });
-        }
         if !plan.problems.is_empty() {
             let problems: Vec<String> = plan
                 .problems
@@ -3139,14 +3488,13 @@ impl Daemon {
                 state.setup.as_ref().map(|s| &s.hotkeys),
                 &roots,
             )?;
+            callers::plugin_stream_refusal(state.setup.as_ref(), Some(setup))?;
         }
         // Whether the vertical canvas was there, and linked, before.
         let vertical_before = canvas_links(&state);
-        // A network caller's browser sources load the URL as checked
-        // (WHATWG-normalized; decision 26).
-        if !callers::current().is_local()
-            && let Some(setup) = plan.setup.as_mut()
-        {
+        // A network caller's or plugin's browser sources load the URL as
+        // checked (WHATWG-normalized; decision 26).
+        if !is_local && let Some(setup) = plan.setup.as_mut() {
             roots::normalize_browser_urls(setup);
         }
         if dry_run {
@@ -3179,12 +3527,16 @@ impl Daemon {
                 })?;
         }
         let removes_window = removes_a_window(state.setup.as_ref(), plan.setup.as_ref());
+        let note_folder = is_local
+            .then(|| {
+                let next = plan.setup.as_ref()?.recording.folder.as_str();
+                let prev = state.setup.as_ref().map(|s| s.recording.folder.as_str());
+                (prev != Some(next)).then(|| next.to_string())
+            })
+            .flatten();
         state.remember_hidden();
         state.setup = plan.setup;
-        // A local caller's recordings folder is one set on this machine: a
-        // folder root for network callers (decision 26). Nobody else's is.
         if let Some(setup) = &state.setup {
-            self.note_local_recording_folder(&setup.recording.folder);
             self.cover.follow(setup);
         }
         state.prune_hotkey_holds();
@@ -3205,7 +3557,7 @@ impl Daemon {
         let mut to_save = setup.clone().zip(target);
         let deferred = params.live && to_save.is_some();
         if deferred && let Some((setup, target)) = to_save.take() {
-            *self.live_save.lock() = Some((state.revision, setup, target));
+            self.live_save.lock().pending = Some((state.revision, setup, target));
             self.live_saved.notify_all();
         }
         let mut on_air = None;
@@ -3244,6 +3596,11 @@ impl Daemon {
         let problems = self.cue_problems(&state, state.setup.as_ref());
         let revision = state.revision;
         drop(state);
+        // A local non-plugin caller's recordings folder becomes a folder root
+        // for network callers (decision 26); written outside `state`.
+        if let Some(folder) = note_folder {
+            self.note_local_recording_folder(&folder);
+        }
         if removes_window {
             self.forget_unused_windows();
         }
@@ -3271,11 +3628,12 @@ impl Daemon {
             self.publish(event);
         }
         if !deferred {
-            if let Some(message) = self.state.lock().file.info().save_error {
+            let save_error = self.state.read().file.info().save_error;
+            if let Some(message) = save_error {
                 self.publish(Event::Warning { message });
             }
-            self.follow_collection();
         }
+        self.follow_collection();
         Ok((
             Applied {
                 problems,
@@ -3301,48 +3659,100 @@ impl Daemon {
         if !parts.collection && !parts.profile {
             return Vec::new();
         }
-        let result = store::write(target, setup, parts);
-        for (path, written) in [
-            (&target.collection, parts.collection),
-            (&target.profile, parts.profile),
-        ] {
-            if written {
-                saved.insert(path.clone(), revision);
+        // Record `saved` only for parts that actually succeeded, so a failed
+        // profile write neither suppresses retries nor lets an older revision
+        // roll back a succeeded collection write.
+        let result = if parts.collection
+            && parts.profile
+            && target.collection.exists()
+            && target.profile.exists()
+        {
+            let col = store::write(
+                target,
+                setup,
+                store::Parts {
+                    collection: true,
+                    profile: false,
+                },
+            );
+            if col.is_ok() {
+                saved.insert(target.collection.clone(), revision);
             }
-        }
+            let prof = store::write(
+                target,
+                setup,
+                store::Parts {
+                    collection: false,
+                    profile: true,
+                },
+            );
+            if prof.is_ok() {
+                saved.insert(target.profile.clone(), revision);
+            }
+            col.and(prof)
+        } else {
+            let result = store::write(target, setup, parts);
+            if result.is_ok() {
+                if parts.collection {
+                    saved.insert(target.collection.clone(), revision);
+                }
+                if parts.profile {
+                    saved.insert(target.profile.clone(), revision);
+                }
+            }
+            result
+        };
         self.state.lock().file.saved(result)
     }
 
     /// The saver thread: writes the newest live change once changes pause.
     fn save_live_changes(&self) {
         loop {
-            let mut pending = self.live_save.lock();
-            while pending.is_none() {
-                self.live_saved.wait(&mut pending);
+            let mut live = self.live_save.lock();
+            while live.pending.is_none() || live.in_flight {
+                self.live_saved.wait(&mut live);
             }
             let first = std::time::Instant::now();
             loop {
-                let wait = self.live_saved.wait_for(&mut pending, SAVE_QUIET);
+                let wait = self.live_saved.wait_for(&mut live, SAVE_QUIET);
                 if wait.timed_out() || first.elapsed() >= SAVE_AT_MOST {
                     break;
                 }
             }
-            let Some((revision, setup, target)) = pending.take() else {
+            if live.in_flight {
+                continue;
+            }
+            let Some((revision, setup, target)) = live.pending.take() else {
                 continue;
             };
-            drop(pending);
-            if !self.save(revision, &setup, &target).is_empty()
-                && let Some(message) = self.state.lock().file.info().save_error
-            {
-                self.publish(Event::Warning { message });
+            live.in_flight = true;
+            drop(live);
+            let guard = LiveSaveGuard(self);
+            let notes = self.save(revision, &setup, &target);
+            drop(guard);
+            if !notes.is_empty() {
+                let save_error = self.state.read().file.info().save_error;
+                if let Some(message) = save_error {
+                    self.publish(Event::Warning { message });
+                }
             }
         }
     }
 
-    /// Save a live change still waiting for the saver (before exiting).
+    /// Save a live change still waiting for the saver and wait for any
+    /// in-flight live save to finish (before exiting or mutating the library).
     fn flush_live_save(&self) {
-        let pending = self.live_save.lock().take();
-        if let Some((revision, setup, target)) = pending {
+        loop {
+            let mut live = self.live_save.lock();
+            while live.in_flight {
+                self.live_saved.wait(&mut live);
+            }
+            let Some((revision, setup, target)) = live.pending.take() else {
+                return;
+            };
+            live.in_flight = true;
+            drop(live);
+            let _guard = LiveSaveGuard(self);
             let _ = self.save(revision, &setup, &target);
         }
     }
@@ -3415,7 +3825,7 @@ impl Daemon {
         folder: Option<&Path>,
         setup: &Setup,
     ) -> Result<Option<PathBuf>, RpcError> {
-        if callers::current().is_local() {
+        if callers::is_local_owner() {
             return Ok(folder.map(Path::to_path_buf));
         }
         let folder = folder
@@ -3465,10 +3875,16 @@ impl Daemon {
         // Where the benchmark writes, however chosen (given, or the setup's
         // recordings folder): for a network caller inside the folder roots,
         // checked right before and used as checked (decision 26).
-        let folder = self.tune_folder(params.folder.as_deref(), &setup)?;
         state.tuning = true;
         drop(state);
         drop(gate);
+        let folder = match self.tune_folder(params.folder.as_deref(), &setup) {
+            Ok(folder) => folder,
+            Err(err) => {
+                self.state.lock().tuning = false;
+                return Err(err);
+            }
+        };
         // Recording stays blocked until `tuning` clears, so clear it even if
         // the benchmark panics.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3490,7 +3906,10 @@ impl Daemon {
         // While the live engine runs, frames come from it.
         let setup = state.setup.clone();
         let control = state.control();
+        let hidden = state.hidden();
+        let watched = state.watched();
         // The program as viewers see it.
+        let cover_gen = self.cover.gate.times();
         let covered = self.cover.on();
         let on_air = if covered {
             setup
@@ -3501,31 +3920,95 @@ impl Daemon {
         };
         let preview = state.preview.clone();
         drop(state);
+        let local_owner = callers::is_local_owner();
+        let is_program = params.source.is_none() && params.scene.is_none() && !params.preview;
+        if covered && !local_owner && !is_program {
+            return Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message: "Cover is on; snapshots of sources, scenes and preview are refused from \
+                          plugins and other computers while covered (turn Cover off, or request \
+                          the program snapshot with no source or scene)"
+                    .into(),
+            });
+        }
+        let check_cover_after = || -> Result<(), RpcError> {
+            if !local_owner
+                && !is_program
+                && (self.cover.on() || self.cover.gate.times() != cover_gen)
+            {
+                return Err(RpcError {
+                    code: RpcError::NOT_PERMITTED,
+                    message: "Cover changed during capture; snapshot withheld".into(),
+                });
+            }
+            Ok(())
+        };
         let whose = "the live";
         match (params.source, params.scene) {
             (Some(_), Some(_)) => Err(failed(anyhow::anyhow!(
                 "give a source or a scene, not both"
             ))),
             (Some(source), None) => {
-                let (setup, id) = match setup {
-                    Some(setup) if setup.source(&source).is_some() => (setup, source),
+                let (setup, id, is_quick) = match setup {
+                    Some(setup) if setup.source(&source).is_some() => (setup, source, false),
                     setup => {
-                        let quick = Setup::quick(std::slice::from_ref(&source)).map_err(|err| {
-                            failed(anyhow::anyhow!(
-                                "{source:?} is neither a source of {whose} setup ({}) nor a \
-                                 quick source: {err}",
-                                ids_or_none(setup.iter().flat_map(|s| &s.sources).map(|s| &s.id))
-                            ))
-                        })?;
+                        let mut quick =
+                            Setup::quick(std::slice::from_ref(&source)).map_err(|err| {
+                                failed(anyhow::anyhow!(
+                                    "{source:?} is neither a source of {whose} setup ({}) nor a \
+                                     quick source: {err}",
+                                    ids_or_none(
+                                        setup.iter().flat_map(|s| &s.sources).map(|s| &s.id)
+                                    )
+                                ))
+                            })?;
+                        let issues = quick.validate();
+                        if !issues.is_empty() {
+                            let detail: Vec<String> = issues
+                                .iter()
+                                .map(|issue| format!("{}: {}", issue.path, issue.message))
+                                .collect();
+                            return Err(RpcError {
+                                code: RpcError::INVALID_PARAMS,
+                                message: format!(
+                                    "source: invalid quick source {source:?}: {}",
+                                    detail.join("; ")
+                                ),
+                            });
+                        }
+                        hidden_apps::guard_quick_snapshot(&mut quick, &hidden, watched)?;
                         let id = quick.sources[0].id.clone();
-                        (quick, id)
+                        (quick, id, true)
                     }
                 };
-                check_cameras(&setup, std::slice::from_ref(&id), control.as_deref())?;
+                // Quick sources get bare prefix ids (e.g. "display", "camera"),
+                // so never let them alias a live source's `newest_frame` or
+                // reopen a camera while the live engine runs.
+                let live_control = if is_quick {
+                    if let Some(control) = &control
+                        && setup
+                            .source(&id)
+                            .is_some_and(|s| matches!(s.kind, SourceKind::Camera(_)))
+                    {
+                        return Err(RpcError {
+                            code: RpcError::WRONG_STATE,
+                            message: format!(
+                                "while the live engine runs (for a recording, a stream or frames), \
+                                 cameras can only be seen through it, not as a quick source; give \
+                                 one of its sources: {}",
+                                control.captured().join(", ")
+                            ),
+                        });
+                    }
+                    None
+                } else {
+                    check_cameras(&setup, std::slice::from_ref(&id), control.as_deref())?;
+                    control.as_deref()
+                };
                 let data = &self.data.store;
                 let (png, width, height) =
-                    source_png(&setup, &id, control.as_deref(), params.width, data)
-                        .map_err(failed)?;
+                    source_png(&setup, &id, live_control, params.width, data).map_err(failed)?;
+                check_cover_after()?;
                 Ok(Snapshot {
                     source: Some(id),
                     scene: None,
@@ -3625,6 +4108,7 @@ impl Daemon {
                     graphics.scene_png(&setup, found, &gathered, params.width, &self.data.store)
                 })
                 .map_err(failed)?;
+                check_cover_after()?;
                 Ok(Snapshot {
                     source: None,
                     scene: Some(id),
@@ -4029,9 +4513,9 @@ impl Daemon {
     /// Put `scene` on air on the vertical canvas, which must not follow
     /// the main one; with `swap` (a take), the scene that was on air moves
     /// to its preview. Nothing changes if the engine refuses it.
-    fn canvas_on_air(
-        &self,
-        mut state: Transaction<'_, State>,
+    fn canvas_on_air<'a>(
+        &'a self,
+        mut state: Transaction<'a, State>,
         canvas: CanvasId,
         scene: String,
         transition: Option<Transition>,
@@ -4039,7 +4523,7 @@ impl Daemon {
     ) -> Result<Switched, RpcError> {
         let setup = independent_canvas(&state, canvas, "switch scenes on")?;
         // What was on air, for `transition_from` and a take's swap.
-        let was = canvas_scene(&state, canvas);
+        let mut was = canvas_scene(&state, canvas);
         let transition = setup.resolve_transition(was.as_deref(), &scene, transition.as_ref());
         let keyframes: Vec<&str> = setup.keyframes.iter().map(|k| k.id.as_str()).collect();
         let issues = transition.issues_with_keyframes("transition", &keyframes);
@@ -4051,16 +4535,40 @@ impl Daemon {
             return Err(failed(anyhow::anyhow!("{}", issues.join("; "))));
         }
         // Covered, a switch only chooses what comes back: at once.
-        let covered = self.cover.on();
+        let mut covered = self.cover.on();
         let mut transition = if covered {
             Transition::default()
         } else {
             transition
         };
-        if let Some(control) = state.control() {
+        if matches!(
+            transition.kind,
+            isocast_protocol::TransitionKind::Stinger(_)
+        ) && let Some(control) = state.control()
+        {
+            let revision = state.revision;
+            drop(state);
             control
                 .prepare(&mut transition)
                 .map_err(|err| failed(anyhow::anyhow!("{err}")))?;
+            state = self.state.lock();
+            if state.revision != revision {
+                check_scene(state.setup.as_ref(), &scene)?;
+                independent_canvas(&state, canvas, "switch scenes on")?;
+            }
+            was = canvas_scene(&state, canvas);
+            if self.cover.on() {
+                covered = true;
+                transition = Transition::default();
+            } else if let Some(current) = state.control()
+                && !Arc::ptr_eq(&current, &control)
+            {
+                return Err(RpcError {
+                    code: RpcError::WRONG_STATE,
+                    message: "the live engine restarted while preparing the stinger; switch again"
+                        .into(),
+                });
+            }
         }
         let placed = match &state.engine {
             Some(engine) => engine
@@ -4244,9 +4752,9 @@ impl Daemon {
 
     /// Put `scene` on air; with `swap` (a take), the scene that was on air
     /// moves to preview. Nothing changes if the transition is refused.
-    fn go_on_air(
-        &self,
-        mut state: Transaction<'_, State>,
+    fn go_on_air<'a>(
+        &'a self,
+        mut state: Transaction<'a, State>,
         scene: String,
         transition: Option<Transition>,
         swap: bool,
@@ -4269,17 +4777,40 @@ impl Daemon {
             return Err(failed(anyhow::anyhow!("{}", issues.join("; "))));
         }
         // Covered, a switch only chooses what comes back: at once.
-        let covered = self.cover.on();
+        let mut covered = self.cover.on();
         let mut transition = if covered {
             Transition::default()
         } else {
             transition
         };
-        let control = state.control();
-        if let Some(control) = &control {
-            control
+        let mut control = state.control();
+        if matches!(
+            transition.kind,
+            isocast_protocol::TransitionKind::Stinger(_)
+        ) && let Some(prepared_on) = control.clone()
+        {
+            let revision = state.revision;
+            drop(state);
+            prepared_on
                 .prepare(&mut transition)
                 .map_err(|err| failed(anyhow::anyhow!("{err}")))?;
+            state = self.state.lock();
+            if state.revision != revision {
+                check_scene(state.setup.as_ref(), &scene)?;
+            }
+            control = state.control();
+            if self.cover.on() {
+                covered = true;
+                transition = Transition::default();
+            } else if let Some(current) = &control
+                && !Arc::ptr_eq(current, &prepared_on)
+            {
+                return Err(RpcError {
+                    code: RpcError::WRONG_STATE,
+                    message: "the live engine restarted while preparing the stinger; switch again"
+                        .into(),
+                });
+            }
         }
         if swap {
             state.preview = state.scene.clone();
@@ -4623,11 +5154,8 @@ impl Daemon {
         let admission = self.start_admission.lock();
         check_folder(params.folder.as_deref())?;
         if let Some(folder) = &params.folder {
-            plugin_folder_refusal(
-                "params.folder",
-                &projects::root_of(folder),
-                &self.recording_roots(),
-            )?;
+            let root = plugin_root_of("params.folder", folder)?;
+            plugin_folder_refusal("params.folder", &root, &self.recording_roots())?;
         }
         let duration = match params.seconds {
             None => None,
@@ -4684,9 +5212,27 @@ impl Daemon {
         if let Some(setup) = params.setup {
             let (revision, replaced) = {
                 let state = self.state.read();
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return Err(RpcError {
+                        code: RpcError::WRONG_STATE,
+                        message: "the daemon is shutting down; recording cannot start".into(),
+                    });
+                }
+                if state.tuning {
+                    return Err(RpcError {
+                        code: RpcError::WRONG_STATE,
+                        message: "`tune` is benchmarking the encoders; start once it has finished"
+                            .into(),
+                    });
+                }
                 let replaced = state.setup.as_ref().filter(|live| **live != setup);
                 (state.revision, replaced.map(|live| live.name.clone()))
             };
+            let effective = params
+                .folder
+                .clone()
+                .unwrap_or_else(|| expand_home(&setup.recording.folder));
+            self.checked_recording_path("folder", &effective.to_string_lossy())?;
             let applied = self.apply(ApplyParams {
                 message: None,
                 by: None,
@@ -4696,7 +5242,7 @@ impl Daemon {
             })?;
             notes.extend(applied.notes);
             if let Some(name) = replaced {
-                let file = self.state.lock().file.info();
+                let file = self.state.read().file.info();
                 notes.push(format!(
                     "the setup given became the live setup, replacing {name:?} (revision \
                      {revision}) in the current scene collection and profile; the previous \
@@ -4721,29 +5267,58 @@ impl Daemon {
         // For a network caller, where it records is inside the folder roots
         // however it was chosen: given or the setup's (decision 26), and
         // used as checked.
-        let folder =
-            self.checked_path("folder", &folder.to_string_lossy(), roots::Access::Write)?;
+        let folder = self.checked_recording_path("folder", &folder.to_string_lossy())?;
         // It records into a project folder in the recordings folder
         // (`folder` itself, if it is a project's).
-        let root = projects::root_of(&folder);
+        let root = if params.folder.is_some() {
+            plugin_root_of("params.folder", &folder)?
+        } else {
+            projects::root_of(&folder)
+        };
         // Checked again as it is remembered (the folder's project file is
         // read again): a plugin's folder must be a recordings folder (#103).
         if params.folder.is_some() {
             plugin_folder_refusal("params.folder", &root, &self.recording_roots())?;
         }
+        // When a non-local caller's root is itself a project folder, `root_of`
+        // steps up to its parent; never remember or scan a parent outside the
+        // caller's allowed roots (nor widen a plugin's remembered roots).
+        let root_allowed = if callers::is_local_owner() {
+            true
+        } else if self
+            .checked_recording_path("folder", &root.to_string_lossy())
+            .is_err()
+        {
+            false
+        } else if PluginCaller::current().is_some() {
+            plugin_folder_refusal("folder", &root, &self.recording_roots()).is_ok()
+        } else {
+            true
+        };
         // Recordings there that never finished (isocastd was killed or
         // crashed): the engine marks them as failed; say so now.
-        self.remember_recording_folder(&root);
+        if root_allowed {
+            self.remember_recording_folder(&root);
+        }
         // Startup recovery may already have marked them (status.interrupted);
         // the first start into their folder still says so, once.
-        let mut interrupted: Vec<PathBuf> =
+        let scan_folders = if root_allowed {
             isocast_protocol::project::recording_folders(&root, START_SCAN_PROJECTS)
-                .iter()
-                .flat_map(|folder| interrupted_sessions(folder, true))
-                .collect();
+        } else {
+            vec![folder.clone()]
+        };
+        let mut interrupted: Vec<PathBuf> = scan_folders
+            .iter()
+            .flat_map(|folder| interrupted_sessions(folder, true))
+            .collect();
         for take in self.interrupted_unnoted.lock().extract_if(.., |m| {
-            m.parent()
-                .is_some_and(|p| p == root || p.parent() == Some(&root))
+            m.parent().is_some_and(|p| {
+                if root_allowed {
+                    p == root || p.parent() == Some(&root)
+                } else {
+                    p == folder
+                }
+            })
         }) {
             if !interrupted.contains(&take) {
                 interrupted.push(take);
@@ -4797,6 +5372,58 @@ impl Daemon {
         drop(state);
         drop(admission);
 
+        // Release the reserved session even if project creation, engine start,
+        // capacity estimation or thread spawn panics before the worker owns it.
+        struct PendingSession<'a> {
+            daemon: &'a Daemon,
+            id: u64,
+            token: String,
+            stopped_by: Arc<Mutex<Option<Option<String>>>>,
+            project: Option<projects::ProjectRef>,
+            armed: bool,
+        }
+        impl PendingSession<'_> {
+            fn fail(mut self, message: String) {
+                self.armed = false;
+                self.finish(message);
+            }
+            fn finish(&self, message: String) {
+                if let Some(project) = &self.project
+                    && project.created
+                {
+                    isocast_protocol::project::discard_if_empty(&project.folder);
+                }
+                self.daemon.ended(
+                    self.id,
+                    Err(message.clone()),
+                    Event::Stopped {
+                        report: None,
+                        error: Some(message),
+                        project: None,
+                        folder: None,
+                        session: Some(self.token.clone()),
+                        by: self.stopped_by.lock().clone().flatten(),
+                        by_itself: false,
+                    },
+                );
+            }
+        }
+        impl Drop for PendingSession<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.finish("recording start aborted unexpectedly".into());
+                }
+            }
+        }
+        let mut pending = PendingSession {
+            daemon: self,
+            id,
+            token: token.clone(),
+            stopped_by: stopped_by.clone(),
+            project: None,
+            armed: true,
+        };
+
         // Its project folder, picked holding the projects lock so a rename
         // can't move it meanwhile, and kept with the session (renames are
         // refused while it records there).
@@ -4812,21 +5439,12 @@ impl Daemon {
             picked
         };
         let project = match picked {
-            Ok(project) => project,
+            Ok(project) => {
+                pending.project = Some(project.clone());
+                project
+            }
             Err(err) => {
-                self.ended(
-                    id,
-                    Err(err.message.clone()),
-                    Event::Stopped {
-                        report: None,
-                        error: Some(err.message.clone()),
-                        project: None,
-                        folder: None,
-                        session: Some(token.clone()),
-                        by: stopped_by.lock().clone().flatten(),
-                        by_itself: false,
-                    },
-                );
+                pending.fail(err.message.clone());
                 return Err(err);
             }
         };
@@ -4852,20 +5470,7 @@ impl Daemon {
         let engine = match engine {
             Ok(engine) => engine,
             Err(err) => {
-                discard(&project);
-                self.ended(
-                    id,
-                    Err(err.message.clone()),
-                    Event::Stopped {
-                        report: None,
-                        error: Some(err.message.clone()),
-                        project: None,
-                        folder: None,
-                        session: Some(token.clone()),
-                        by: stopped_by.lock().clone().flatten(),
-                        by_itself: false,
-                    },
-                );
+                pending.fail(err.message.clone());
                 return Err(err);
             }
         };
@@ -4884,125 +5489,145 @@ impl Daemon {
         let daemon = self.clone();
         let recording = engine.clone();
         let session = token.clone();
-        thread::spawn(move || {
-            let (stop, files, live, take) = options;
-            let on_split = |number: u32, at: Time, manifest: &Path| {
-                daemon.show_log.record_take_start(
-                    at,
-                    number,
-                    token.clone(),
-                    project.id.clone(),
-                    manifest,
-                );
-            };
-            let on_start = |paths: &[PathBuf], manifest: &Path, opened: &[String]| {
-                on_split(
-                    1,
-                    engine.control().take_start(1).unwrap_or_else(now),
-                    manifest,
-                );
-                take.store(1, Ordering::SeqCst);
-                *files.lock() = Some(paths.to_vec());
-                let _ = started_tx.send(Ok((paths.to_vec(), opened.to_vec())));
-                if project.created
-                    && let Some(file) = isocast_protocol::project::read(&project.folder)
-                {
-                    daemon.publish(Event::ProjectCreated {
-                        project: isocast_protocol::project::describe(&project.folder, &file, true),
+        let spawned = thread::Builder::new()
+            .name("recording coordinator".into())
+            .spawn(move || {
+                let (stop, files, live, take) = options;
+                let on_split = |number: u32, at: Time, manifest: &Path| {
+                    daemon.show_log.record_take_start(
+                        at,
+                        number,
+                        token.clone(),
+                        project.id.clone(),
+                        manifest,
+                    );
+                };
+                let on_start = |paths: &[PathBuf], manifest: &Path, opened: &[String]| {
+                    on_split(
+                        1,
+                        engine.control().take_start(1).unwrap_or_else(now),
+                        manifest,
+                    );
+                    take.store(1, Ordering::SeqCst);
+                    *files.lock() = Some(paths.to_vec());
+                    let _ = started_tx.send(Ok((paths.to_vec(), opened.to_vec())));
+                    if project.created
+                        && let Some(file) = isocast_protocol::project::read(&project.folder)
+                    {
+                        daemon.publish(Event::ProjectCreated {
+                            project: isocast_protocol::project::describe(
+                                &project.folder,
+                                &file,
+                                true,
+                            ),
+                        });
+                    }
+                    daemon.publish(Event::Started {
+                        files: paths.to_vec(),
+                        begins_at: None,
+                        take: Some(1),
+                        manifest: Some(manifest.to_path_buf()),
+                        folder: Some(project.folder.clone()),
+                        project: Some(project.id.clone()),
+                        cause: Some(TakeCause::Start),
+                        session: Some(token.clone()),
+                        by: by.clone(),
                     });
-                }
-                daemon.publish(Event::Started {
-                    files: paths.to_vec(),
-                    begins_at: None,
-                    take: Some(1),
-                    manifest: Some(manifest.to_path_buf()),
+                };
+                let reported = Mutex::new(Vec::<(u64, u64)>::new());
+                let overload = Mutex::new(OverloadWatch::default());
+                let on_status = |status: &LiveStatus| {
+                    *live.lock() = Some(status.clone());
+                    for message in status.new_drops(&mut reported.lock()) {
+                        daemon.publish(Event::Warning { message });
+                    }
+                    daemon.note_overload(&overload, take.load(Ordering::SeqCst), status);
+                    daemon.publish(Event::Status {
+                        live: status.clone(),
+                    });
+                };
+                let on_take = |number: u32, path: &Path, manifest: &SessionManifest| {
+                    let control = engine.control();
+                    let end = control
+                        .take_start(number + 1)
+                        .or_else(|| control.recording_end());
+                    daemon
+                        .show_log
+                        .record_take_end(end.unwrap_or_else(now), number, manifest);
+                    let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
+                    daemon.publish(Event::TakeFinished {
+                        take: number,
+                        manifest: path.to_path_buf(),
+                        files: manifest
+                            .files
+                            .iter()
+                            .map(|file| folder.join(&file.path))
+                            .collect(),
+                        folder,
+                        project: Some(project.id.clone()),
+                        status: manifest.status,
+                        duration_seconds: manifest.duration_seconds,
+                        errors: manifest.errors.clone(),
+                    });
+                };
+                let asked_to_stop = stop.clone();
+                let options = RecordOptions {
+                    check_recording_only: daemon.clone(),
                     folder: Some(project.folder.clone()),
-                    project: Some(project.id.clone()),
-                    cause: Some(TakeCause::Start),
-                    session: Some(token.clone()),
-                    by: by.clone(),
+                    duration,
+                    stop,
+                    on_start: Some(&on_start),
+                    on_split: Some(&on_split),
+                    on_status: Some(&on_status),
+                    on_take: Some(&on_take),
+                    control: None,
+                };
+                let contained = isocast_diagnostics::contain("recording coordinator", || {
+                    engine.record(&options)
                 });
-            };
-            let reported = Mutex::new(Vec::<(u64, u64)>::new());
-            let overload = Mutex::new(OverloadWatch::default());
-            let on_status = |status: &LiveStatus| {
-                *live.lock() = Some(status.clone());
-                for message in status.new_drops(&mut reported.lock()) {
-                    daemon.publish(Event::Warning { message });
+                let panic_message = contained.as_ref().err().cloned();
+                let ended = contained.and_then(|r| r.map_err(|err| format!("{err:#}")));
+                if ended.is_err() {
+                    discard(&project);
                 }
-                daemon.note_overload(&overload, take.load(Ordering::SeqCst), status);
-                daemon.publish(Event::Status {
-                    live: status.clone(),
-                });
-            };
-            let on_take = |number: u32, path: &Path, manifest: &SessionManifest| {
-                let control = engine.control();
-                let end = control
-                    .take_start(number + 1)
-                    .or_else(|| control.recording_end());
-                daemon
-                    .show_log
-                    .record_take_end(end.unwrap_or_else(now), number, manifest);
-                let folder = path.parent().unwrap_or(Path::new("")).to_path_buf();
-                daemon.publish(Event::TakeFinished {
-                    take: number,
-                    manifest: path.to_path_buf(),
-                    files: manifest
-                        .files
-                        .iter()
-                        .map(|file| folder.join(&file.path))
-                        .collect(),
-                    folder,
-                    project: Some(project.id.clone()),
-                    status: manifest.status,
-                    duration_seconds: manifest.duration_seconds,
-                    errors: manifest.errors.clone(),
-                });
-            };
-            let asked_to_stop = stop.clone();
-            let options = RecordOptions {
-                check_recording_only: daemon.clone(),
-                folder: Some(project.folder.clone()),
-                duration,
-                stop,
-                on_start: Some(&on_start),
-                on_split: Some(&on_split),
-                on_status: Some(&on_status),
-                on_take: Some(&on_take),
-                control: None,
-            };
-            let ended =
-                isocast_diagnostics::contain("recording coordinator", || engine.record(&options))
-                    .and_then(|r| r.map_err(|err| format!("{err:#}")));
-            if ended.is_err() {
-                discard(&project);
-            }
-            let stopped = Event::Stopped {
-                report: ended.clone().ok().map(Box::new),
-                error: ended.clone().err(),
-                // Unless the folder went again (it held nothing).
-                project: project.folder.exists().then(|| project.id.clone()),
-                folder: project.folder.exists().then(|| project.folder.clone()),
-                session: Some(token.clone()),
-                by: stopped_by.lock().clone().flatten(),
-                by_itself: !asked_to_stop.load(Ordering::SeqCst)
-                    && match (&ended, duration) {
-                        (Ok(report), Some(planned)) => {
-                            report.duration_seconds + 1. < planned.as_secs_f64()
-                        }
-                        // One that failed to start is the caller's to tell.
-                        (Err(_), _) => files.lock().is_some(),
-                        (Ok(_), None) => true,
-                    },
-            };
-            let error = ended.as_ref().err().cloned();
-            daemon.ended(id, ended, stopped);
-            // A refused Start is final: a client may retry as soon as it
-            // receives the error, so release the session before answering.
-            if let Some(message) = error {
-                let _ = started_tx.send(Err(message));
-            }
-        });
+                let stopped = Event::Stopped {
+                    report: ended.clone().ok().map(Box::new),
+                    error: ended.clone().err(),
+                    // Unless the folder went again (it held nothing).
+                    project: project.folder.exists().then(|| project.id.clone()),
+                    folder: project.folder.exists().then(|| project.folder.clone()),
+                    session: Some(token.clone()),
+                    by: stopped_by.lock().clone().flatten(),
+                    by_itself: !asked_to_stop.load(Ordering::SeqCst)
+                        && match (&ended, duration) {
+                            (Ok(report), Some(planned)) => {
+                                report.duration_seconds + 1. < planned.as_secs_f64()
+                            }
+                            // One that failed to start is the caller's to tell.
+                            (Err(_), _) => files.lock().is_some(),
+                            (Ok(_), None) => true,
+                        },
+                };
+                let error = ended.as_ref().err().cloned();
+                daemon.ended(id, ended, stopped);
+                if let Some(message) = panic_message {
+                    daemon.worker_failed(message);
+                }
+                // A refused Start is final: a client may retry as soon as it
+                // receives the error, so release the session before answering.
+                if let Some(message) = error {
+                    let _ = started_tx.send(Err(message));
+                }
+            });
+        if let Err(err) = spawned {
+            let message = format!("could not start the recording thread: {err}");
+            pending.fail(message.clone());
+            return Err(RpcError {
+                code: RpcError::FAILED,
+                message,
+            });
+        }
+        pending.armed = false;
 
         match started_rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok((files, opened))) => {
@@ -5064,7 +5689,7 @@ impl Daemon {
                 message,
             }),
             // It may still start: say so rather than calling it a failure.
-            Err(_) => Err(RpcError {
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(RpcError {
                 code: RpcError::FAILED,
                 message: format!(
                     "the recording is still starting after {} s (a device or the recording \
@@ -5072,6 +5697,12 @@ impl Daemon {
                      cancels it",
                     START_TIMEOUT.as_secs()
                 ),
+            }),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RpcError {
+                code: RpcError::FAILED,
+                message: "the recording ended before it reported starting; check `status` or \
+                          `isocast logs --level error`"
+                    .into(),
             }),
         }
     }
@@ -5362,14 +5993,37 @@ impl Daemon {
         // calibration remains available from Settings while previewing.
         let _gate = self.starting.read_recursive();
         let mut state = self.state.lock();
+        let mut waited_gen: Option<u64> = None;
         loop {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err(RpcError {
+                    code: RpcError::WRONG_STATE,
+                    message: "the daemon is shutting down; the live engine cannot start".into(),
+                });
+            }
             if let Some(engine) = &state.engine {
                 return Ok(engine.clone());
             }
-            if !state.starting {
-                break;
+            if let Some(gen_id) = waited_gen
+                && !state.starting
+                && let Some((err_gen, code, message)) = &state.engine_start_error
+                && *err_gen == gen_id
+            {
+                return Err(RpcError {
+                    code: *code,
+                    message: message.clone(),
+                });
             }
-            state.wait(&self.engine_ready);
+            if state.starting {
+                waited_gen = Some(state.engine_start_gen);
+                state.wait(&self.engine_ready);
+                continue;
+            }
+            if state.stopping {
+                state.wait(&self.engine_ready);
+                continue;
+            }
+            break;
         }
         let Some(setup) = state
             .setup
@@ -5446,6 +6100,9 @@ impl Daemon {
             });
         });
         state.starting = true;
+        state.engine_start_gen += 1;
+        let start_gen = state.engine_start_gen;
+        state.engine_start_error = None;
         drop(state);
         // Callers wait until `starting` clears, so clear it even if
         // starting panics (a GPU error, say) rather than hang them all.
@@ -5461,8 +6118,28 @@ impl Daemon {
         });
         let mut state = self.state.lock();
         state.starting = false;
-        self.engine_ready.notify_all();
-        let engine = started.map_err(failed)?;
+        let engine = match started {
+            Ok(engine) => engine,
+            Err(err) => {
+                let err = failed(err);
+                state.engine_start_error = Some((start_gen, err.code, err.message.clone()));
+                self.engine_ready.notify_all();
+                return Err(err);
+            }
+        };
+        if self.shutting_down.load(Ordering::SeqCst) {
+            let err = RpcError {
+                code: RpcError::WRONG_STATE,
+                message: "the daemon is shutting down; the live engine cannot start".into(),
+            };
+            state.engine_start_error = Some((start_gen, err.code, err.message.clone()));
+            state.stopping = true;
+            drop(state);
+            let _ = isocast_diagnostics::contain("engine stop on shutdown", || engine.stop());
+            self.state.lock().stopping = false;
+            self.engine_ready.notify_all();
+            return Err(err);
+        }
         // Its frames say which revision they show; and changes made while
         // it started.
         if let Some(setup) = &state.setup
@@ -5493,6 +6170,7 @@ impl Daemon {
             }
         }
         state.engine = Some(engine.clone());
+        self.engine_ready.notify_all();
         drop(state);
         self.publish(Event::EngineChanged { running: true });
         Ok(engine)
@@ -5502,6 +6180,7 @@ impl Daemon {
     fn frame(self: &Arc<Self>, params: FrameParams) -> Result<Frame, RpcError> {
         self.state.lock().wanted_at = Some(std::time::Instant::now());
         let engine = self.ensure_engine()?;
+        self.state.lock().wanted_at = Some(std::time::Instant::now());
         let timeout =
             Duration::from_millis(params.timeout_ms.unwrap_or(1000).into()).min(MAX_FRAME_WAIT);
         let quality = params.quality.unwrap_or(0.75).clamp(0.0, 1.0);
@@ -5549,6 +6228,7 @@ impl Daemon {
     ) -> Result<(FrameStream, FrameFeed), RpcError> {
         self.state.lock().wanted_at = Some(std::time::Instant::now());
         let engine = self.ensure_engine()?;
+        self.state.lock().wanted_at = Some(std::time::Instant::now());
         let fps = params.fps.unwrap_or(30).clamp(1, 60);
         let feed = engine
             .frames(
@@ -5611,6 +6291,7 @@ impl Daemon {
         })?;
         self.state.lock().wanted_at = Some(std::time::Instant::now());
         let engine = self.ensure_engine()?;
+        self.state.lock().wanted_at = Some(std::time::Instant::now());
         let feed = engine
             .shared_frames(
                 &params.target,
@@ -5637,23 +6318,50 @@ impl Daemon {
 
     /// Keep the live engine running, or let it stop once nothing needs it.
     fn hold_engine(self: &Arc<Self>, running: bool) -> Result<Option<EngineInfo>, RpcError> {
-        self.state.lock().hold = running;
+        let previous = std::mem::replace(&mut self.state.lock().hold, running);
         if running {
-            self.ensure_engine()?;
+            if let Err(err) = self.ensure_engine() {
+                self.state.lock().hold = previous;
+                return Err(err);
+            }
         } else {
             self.stop_idle_engine_now();
         }
-        Ok(engine_info(&self.state.lock()))
+        Ok(engine_info(&self.state.read()))
+    }
+
+    /// Stop `engine` while `state.stopping` is set, emitting
+    /// `EngineChanged { running: false }` before letting a new start proceed.
+    fn finish_engine_stop(&self, engine: Arc<dyn LiveEngine>) {
+        struct ClearStopping<'a>(&'a Daemon);
+        impl Drop for ClearStopping<'_> {
+            fn drop(&mut self) {
+                self.0.state.lock().stopping = false;
+                self.0.engine_ready.notify_all();
+            }
+        }
+        let _clear = ClearStopping(self);
+        engine.stop();
+        self.publish(Event::EngineChanged { running: false });
     }
 
     /// Stop the live engine (after the recording, if one runs).
     fn stop_engine(&self) {
         self.virtual_camera_stop();
         self.replay_stop_all();
-        let engine = self.state.lock().engine.take();
+        let engine = {
+            let mut state = self.state.lock();
+            while state.starting || state.stopping {
+                state.wait(&self.engine_ready);
+            }
+            let engine = state.engine.take();
+            if engine.is_some() {
+                state.stopping = true;
+            }
+            engine
+        };
         if let Some(engine) = engine {
-            engine.stop();
-            self.publish(Event::EngineChanged { running: false });
+            self.finish_engine_stop(engine);
         }
     }
 
@@ -5666,15 +6374,21 @@ impl Daemon {
         let _shutdown = self.shutdown_lock.lock();
         let engine = {
             let mut state = self.state.lock();
-            let idle = state.session.is_none() && state.live_gpu_client().is_none();
+            let idle = !state.starting
+                && !state.stopping
+                && state.session.is_none()
+                && state.live_gpu_client().is_none();
             if !idle {
                 return;
             }
-            state.engine.take()
+            let engine = state.engine.take();
+            if engine.is_some() {
+                state.stopping = true;
+            }
+            engine
         };
         if let Some(engine) = engine {
-            engine.stop();
-            self.publish(Event::EngineChanged { running: false });
+            self.finish_engine_stop(engine);
         }
     }
 
@@ -5723,7 +6437,7 @@ impl Daemon {
     /// for its files to be finished; with `only`, only if that is the
     /// session running.
     fn stop(&self, only: Option<&str>) -> Result<Report, RpcError> {
-        let state = self.state.lock();
+        let state = self.state.read();
         let session = running_session(&state, only)?;
         session.stop.store(true, Ordering::SeqCst);
         note_stopped_by(session);
@@ -5764,19 +6478,22 @@ impl Daemon {
         let mut state = self.state.lock();
         // Whoever waits for this session (a blocking `stop`) gets its own
         // outcome.
-        if let Some(session) = state.session.as_ref().filter(|s| s.id == id) {
-            if session.files.lock().is_some() {
-                let end = state
-                    .control()
-                    .and_then(|c| c.recording_end())
-                    .unwrap_or_else(now);
-                self.show_log
-                    .record_recording_stopped(end, session.token.clone());
-            }
-            let (outcome, finished) = &*session.done;
-            *outcome.lock() = Some(ended.clone());
-            finished.notify_all();
-        }
+        let done = state
+            .session
+            .as_ref()
+            .filter(|s| s.id == id)
+            .map(|session| {
+                if session.files.lock().is_some() {
+                    let end = state
+                        .control()
+                        .and_then(|c| c.recording_end())
+                        .unwrap_or_else(now);
+                    self.show_log
+                        .record_recording_stopped(end, session.token.clone());
+                }
+                session.done.clone()
+            });
+        let outcome_value = done.is_some().then(|| ended.clone());
         let finished_token = state
             .session
             .as_ref()
@@ -5803,8 +6520,12 @@ impl Daemon {
         // status see the new state; shutdown cannot exit before it was announced.
         // Unlike publish, send_event only queues bytes, with no state callbacks.
         self.send_event(stopped);
+        if let (Some(done), Some(value)) = (done, outcome_value) {
+            let (outcome, finished) = &*done;
+            *outcome.lock() = Some(value);
+            finished.notify_all();
+        }
         let alerts = self.mic_watch.sync_with_state(&state, &self.cover.gate);
-        self.ended.notify_all();
         drop(state);
         self.emit_audio_alerts(alerts);
     }
@@ -6032,12 +6753,13 @@ thread_local! {
 /// Marks the thread as answering a plugin's request until dropped. Each
 /// connection is answered on its own thread, and the calls that take a
 /// folder from the request run on it.
-struct PluginCaller;
+struct PluginCaller(Option<Option<Arc<plugins::Scope>>>);
 
 impl PluginCaller {
     fn set(scope: &Arc<plugins::Scope>) -> Self {
-        PLUGIN_CALLER.set(Some(scope.clone()));
-        Self
+        Self(Some(
+            PLUGIN_CALLER.with(|caller| caller.replace(Some(scope.clone()))),
+        ))
     }
 
     fn scope() -> Option<Arc<plugins::Scope>> {
@@ -6052,8 +6774,42 @@ impl PluginCaller {
 
 impl Drop for PluginCaller {
     fn drop(&mut self) {
-        PLUGIN_CALLER.with(|caller| *caller.borrow_mut() = None);
+        if let Some(before) = self.0.take() {
+            PLUGIN_CALLER.with(|caller| *caller.borrow_mut() = before);
+        }
     }
+}
+
+/// Reject `..`/`.` components and a symlinked `folder` for a plugin before
+/// calling [`projects::root_of`], which otherwise follows a symlinked project
+/// folder to its parent.
+fn plugin_root_of(field: &str, folder: &Path) -> Result<PathBuf, RpcError> {
+    if let Some(plugin) = PluginCaller::current() {
+        if folder.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        }) {
+            return Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message: format!(
+                    "{field}: plugin {plugin} must give a folder path without `.` or `..`"
+                ),
+            });
+        }
+        if std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message: format!(
+                    "{field}: {:?} is a symlink; plugin {plugin} may not pass a symlinked \
+                     recordings folder",
+                    folder.display().to_string()
+                ),
+            });
+        }
+    }
+    Ok(projects::root_of(folder))
 }
 
 /// Refuse a recordings folder a plugin gives (`field`) unless it is one
@@ -6070,7 +6826,19 @@ fn plugin_folder_refusal(field: &str, root: &Path, roots: &[PathBuf]) -> Result<
     allowed.push(&default);
     allowed.sort();
     allowed.dedup();
-    if allowed.contains(&root) {
+    let has_dot = root.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    });
+    let is_link = std::fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_symlink());
+    if !has_dot
+        && !is_link
+        && allowed.iter().any(|known| {
+            *known == root || std::fs::canonicalize(known).ok().as_deref() == Some(root)
+        })
+    {
         return Ok(());
     }
     Err(RpcError {
@@ -6106,41 +6874,91 @@ fn plugin_hotkeys_refusal(
     old: Option<&isocast_protocol::hotkeys::Config>,
     roots: &[PathBuf],
 ) -> Result<(), RpcError> {
-    if PluginCaller::current().is_none() {
+    let Some(scope) = PluginCaller::scope() else {
         return Ok(());
-    }
+    };
+    let canonical_binding = |value: &serde_json::Value| {
+        let mut normalized = value.clone();
+        if let Some(keys) = normalized
+            .get("keys")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|k| isocast_protocol::hotkeys::Chord::parse(k).ok())
+        {
+            normalized["keys"] = serde_json::Value::String(keys.canonical());
+        }
+        if let Some(obj) = normalized.as_object_mut()
+            && obj.get("args").is_none_or(serde_json::Value::is_null)
+        {
+            obj.insert("args".into(), serde_json::json!({}));
+        }
+        normalized
+    };
     let path_of = |binding: &serde_json::Value| {
         let action = binding.get("action").and_then(serde_json::Value::as_str)?;
         let &(_, arg, file) = PATH_ACTIONS.iter().find(|(id, ..)| *id == action)?;
         let value = binding.get("args")?.get(arg)?;
-        (!value.is_null()).then(|| (action.to_string(), arg, file, value.clone()))
+        (!value.is_null()).then(|| (arg, file, value.clone()))
     };
-    let Some(new) = new.value.as_ref().and_then(serde_json::Value::as_object) else {
-        return Ok(());
-    };
-    let old = old
+    let new_map = new.value.as_ref().and_then(serde_json::Value::as_object);
+    let old_map = old
         .and_then(|old| old.value.as_ref())
         .and_then(serde_json::Value::as_object);
-    for (id, binding) in new {
-        let Some((action, arg, file, path)) = path_of(binding) else {
-            continue;
-        };
+    // Removing or rebinding a `cover.on` panic key requires the `cover` grant.
+    if let Some(old_map) = old_map {
+        for (id, old_binding) in old_map {
+            if old_binding
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                != Some("cover.on")
+            {
+                continue;
+            }
+            let unchanged = new_map
+                .and_then(|m| m.get(id))
+                .is_some_and(|cur| canonical_binding(cur) == canonical_binding(old_binding));
+            if !unchanged && let Some(message) = scope.method_refusal("cover") {
+                return Err(RpcError {
+                    code: RpcError::NOT_PERMITTED,
+                    message: format!(
+                        "{field}.{}: removing or rebinding `cover.on` requires `cover` ({message})",
+                        isocast_protocol::hotkeys::bounded(id, 64)
+                    ),
+                });
+            }
+        }
+    }
+    let Some(new_map) = new_map else {
+        return Ok(());
+    };
+    for (id, binding) in new_map {
         // Kept as it was (the user's, or checked when planted).
-        if old
+        if old_map
             .and_then(|old| old.get(id))
-            .and_then(path_of)
-            .is_some_and(|(a, _, _, p)| a == action && p == path)
+            .is_some_and(|prev| canonical_binding(prev) == canonical_binding(binding))
         {
             continue;
         }
-        let field = format!(
-            "{field}.{}.args.{arg}",
-            isocast_protocol::hotkeys::bounded(id, 64)
-        );
+        let binding_field = format!("{field}.{}", isocast_protocol::hotkeys::bounded(id, 64));
+        let Some(action) = binding.get("action").and_then(serde_json::Value::as_str) else {
+            return Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message: format!("{binding_field}.action: give a hotkey action name"),
+            });
+        };
+        if let Some(message) = hotkeys::plugin_action_refusal(&scope, action) {
+            return Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message: format!("{binding_field}.action: {message}"),
+            });
+        }
+        let Some((arg, file, path)) = path_of(binding) else {
+            continue;
+        };
+        let arg_field = format!("{binding_field}.args.{arg}");
         let Some(path) = path.as_str().map(Path::new) else {
             return Err(RpcError {
                 code: RpcError::NOT_PERMITTED,
-                message: format!("{field}: give a path in a recordings folder (a string)"),
+                message: format!("{arg_field}: give a path in a recordings folder (a string)"),
             });
         };
         let folder = if file {
@@ -6148,7 +6966,8 @@ fn plugin_hotkeys_refusal(
         } else {
             path
         };
-        plugin_folder_refusal(&field, &projects::root_of(folder), roots)?;
+        let root = plugin_root_of(&arg_field, folder)?;
+        plugin_folder_refusal(&arg_field, &root, roots)?;
     }
     Ok(())
 }
@@ -6661,6 +7480,21 @@ fn plan_with_identities(
                 changes = diff(&current, &to_json(&setup)?);
             }
             let mut problems = setup.validate_apply(state.setup.as_ref());
+            let max_hours = isocast_protocol::developer::MAX_AUTO_OFF_HOURS;
+            if setup.developer.auto_off_hours > max_hours
+                && state.setup.as_ref().is_none_or(|old| {
+                    old.developer.auto_off_hours != setup.developer.auto_off_hours
+                })
+            {
+                problems.push(Issue {
+                    path: "developer.auto_off_hours".into(),
+                    message: format!(
+                        "{} is over the maximum {max_hours} (use 0 to keep developer mode on \
+                         until turned off)",
+                        setup.developer.auto_off_hours
+                    ),
+                });
+            }
             hidden_apps::check(state, &setup, new_items, &mut problems, &mut notes);
             canvases::check_scene_removal(state, &setup, &mut problems, &mut notes);
             if let Some(message) = relative_folder(&setup.recording.folder) {
@@ -8455,5 +9289,287 @@ encoder = { codec = "hevc", quality = 70 }
         };
         assert_eq!(mic.device_name, None);
         assert_eq!(mic.device_model, None);
+    }
+
+    #[test]
+    fn plugin_caller_restores_scope_and_blocks_stream_and_hotkey_escalation() {
+        use isocast_protocol::hotkeys::Config;
+        use isocast_protocol::plugin::Permissions;
+        let mk = |id: &str, methods: &[&str]| {
+            Arc::new(plugins::Scope::new(
+                id,
+                &Permissions {
+                    methods: methods.iter().map(|m| (*m).to_string()).collect(),
+                    ..Default::default()
+                },
+            ))
+        };
+        let outer = mk("outer", &["apply"]);
+        let inner = mk("inner", &["get"]);
+        {
+            let _o = PluginCaller::set(&outer);
+            assert_eq!(PluginCaller::current().as_deref(), Some("outer"));
+            {
+                let _i = PluginCaller::set(&inner);
+                assert_eq!(PluginCaller::current().as_deref(), Some("inner"));
+            }
+            assert_eq!(PluginCaller::current().as_deref(), Some("outer"));
+
+            let daemon = Daemon::default();
+            let mut before = Setup::quick(&["test-pattern".into()]).unwrap();
+            before.stream =
+                Some(serde_json::from_value(serde_json::json!({"service": "twitch"})).unwrap());
+            let mut after = before.clone();
+            after.stream.as_mut().unwrap().server = Some("rtmps://example.invalid/app".into());
+            let err = daemon
+                .clear_moved_keys(Some(&before), Some(&after))
+                .unwrap_err();
+            assert_eq!(err.code, RpcError::NOT_PERMITTED);
+            assert!(err.message.contains("plugin outer"), "{err:?}");
+
+            let cfg = |v| Config {
+                value: Some(v),
+                load_warning: None,
+            };
+            let old_hk = cfg(serde_json::json!({
+                "panic": {"keys": "F13", "action": "cover.on"}
+            }));
+            // Unchanged binding (even after chord canonicalization and empty args) passes.
+            let same_hk = cfg(serde_json::json!({
+                "panic": {"keys": "f13", "action": "cover.on", "args": {}}
+            }));
+            assert!(plugin_hotkeys_refusal("hotkeys", &same_hk, Some(&old_hk), &[]).is_ok());
+            // Removing or rebinding cover.on without `cover` is refused.
+            let empty_hk = cfg(serde_json::json!({}));
+            assert_eq!(
+                plugin_hotkeys_refusal("hotkeys", &empty_hk, Some(&old_hk), &[])
+                    .unwrap_err()
+                    .code,
+                RpcError::NOT_PERMITTED
+            );
+            // Adding an ungranted action is refused.
+            let bad_hk = cfg(serde_json::json!({
+                "panic": {"keys": "f13", "action": "cover.on"},
+                "go": {"keys": "f14", "action": "streaming.start"}
+            }));
+            assert_eq!(
+                plugin_hotkeys_refusal("hotkeys", &bad_hk, Some(&old_hk), &[])
+                    .unwrap_err()
+                    .code,
+                RpcError::NOT_PERMITTED
+            );
+            // `..` is rejected before root_of.
+            assert_eq!(
+                plugin_root_of("folder", Path::new("/tmp/rec/../other"))
+                    .unwrap_err()
+                    .code,
+                RpcError::NOT_PERMITTED
+            );
+        }
+        assert_eq!(PluginCaller::current(), None);
+    }
+
+    #[test]
+    fn quick_snapshot_guards_validation_hidden_apps_and_cover() {
+        use isocast_protocol::HiddenApp;
+        use isocast_protocol::caller::Origin;
+        use isocast_protocol::plugin::Permissions;
+        let daemon = Daemon::default();
+        let err = daemon
+            .snapshot(SnapshotParams {
+                source: Some("test-pattern:100000x100@0".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.code, RpcError::INVALID_PARAMS);
+
+        let secret = HiddenApp {
+            id: "com.example.secret".into(),
+            name: "Secret".into(),
+        };
+        let mut quick_disp = Setup::quick(&["display:main".into()]).unwrap();
+        hidden_apps::guard_quick_with(
+            &mut quick_disp,
+            std::slice::from_ref(&secret),
+            false,
+            true,
+            |_| None,
+        )
+        .unwrap();
+        let SourceKind::Display(d) = &quick_disp.sources[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(d.hidden_apps, vec![secret.clone()]);
+
+        let mut quick_win = Setup::quick(&["window:Secret".into()]).unwrap();
+        assert_eq!(
+            hidden_apps::guard_quick_with(
+                &mut quick_win,
+                std::slice::from_ref(&secret),
+                false,
+                true,
+                |_| None,
+            )
+            .unwrap_err()
+            .code,
+            RpcError::NOT_PERMITTED
+        );
+        // Paired remote operator window counts as a person; obs-websocket and plugins do not.
+        let addr: std::net::SocketAddr = "127.0.0.1:4455".parse().unwrap();
+        {
+            let _by = callers::enter_request_by(Some("app".into()));
+            let _remote = callers::enter(Caller {
+                origin: Origin::Remote {
+                    client_id: "c".into(),
+                    name: "laptop".into(),
+                    addr,
+                },
+            });
+            assert!(hidden_apps::by_person());
+            let _ws = callers::enter(Caller {
+                origin: Origin::ObsWebsocket { addr },
+            });
+            assert!(!hidden_apps::by_person());
+        }
+        // Retargeting a display source carries other displays' hidden apps only.
+        let other = HiddenApp {
+            id: "com.example.other".into(),
+            name: "Other".into(),
+        };
+        let mut old = Setup::quick(&["display:1".into(), "display:2".into()]).unwrap();
+        if let SourceKind::Display(d) = &mut old.sources[0].kind {
+            d.hidden_apps = vec![secret.clone()];
+        }
+        if let SourceKind::Display(d) = &mut old.sources[1].kind {
+            d.hidden_apps = vec![other.clone()];
+        }
+        let mut new = old.clone();
+        if let SourceKind::Display(d) = &mut new.sources[1].kind {
+            d.display = "1".into();
+            d.hidden_apps.clear();
+        }
+        let mut notes = Vec::new();
+        assert!(hidden_apps::carry_hidden(
+            &[secret.clone(), other],
+            &old,
+            &mut new,
+            &mut notes,
+        ));
+        let SourceKind::Display(d2) = &new.sources[1].kind else {
+            unreachable!()
+        };
+        assert_eq!(d2.hidden_apps, vec![secret]);
+        assert_eq!(hidden_apps::uncovered(&old, &new).len(), 1);
+
+        // Named snapshots are refused for plugins and obs-websocket while covered.
+        daemon.set_cover(cover::Ask::On, None);
+        let scope = Arc::new(plugins::Scope::new(
+            "snap",
+            &Permissions {
+                methods: vec!["snapshot".into()],
+                ..Default::default()
+            },
+        ));
+        {
+            let _p = PluginCaller::set(&scope);
+            let err = daemon
+                .snapshot(SnapshotParams {
+                    source: Some("test-pattern".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(err.code, RpcError::NOT_PERMITTED);
+        }
+        {
+            let _ws = callers::enter(Caller {
+                origin: Origin::ObsWebsocket { addr },
+            });
+            let err = daemon
+                .snapshot(SnapshotParams {
+                    source: Some("test-pattern".into()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(err.code, RpcError::NOT_PERMITTED);
+        }
+    }
+
+    #[test]
+    fn shutdown_and_emergency_allow_cover_on_and_lifecycle_guards_hold() {
+        use isocast_protocol::cover::CoverParams;
+        use isocast_protocol::developer::DebugSetParams;
+        let daemon = Arc::new(Daemon::default());
+        // Failed hold_engine(true) restores the prior hold flag.
+        assert!(daemon.hold_engine(true).is_err());
+        assert!(!daemon.state.read().hold);
+        // Oversized auto_off_hours is rejected and never panics debug::status.
+        let err = debug::set(
+            &daemon,
+            DebugSetParams {
+                enabled: None,
+                auto_off_hours: Some(u32::MAX),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RpcError::INVALID_PARAMS);
+        let mut setup = Setup::quick(&["test-pattern".into()]).unwrap();
+        setup.developer.auto_off_hours = u32::MAX;
+        daemon.state.lock().setup = Some(setup);
+        assert_eq!(debug::status(&daemon).auto_off_at, None);
+        assert_eq!(debug::auto_off_at(Some(chrono::Utc::now()), u32::MAX), None);
+        assert!(debug::auto_off_at(Some(chrono::Utc::now()), 24).is_some());
+
+        // During shutdown, Cover(on: true) and *Stop work; Cover(on: false) is refused.
+        daemon.shutting_down.store(true, Ordering::SeqCst);
+        let on = daemon.call(Request::new(
+            1,
+            Method::Cover(CoverParams {
+                on: true,
+                reason: None,
+            }),
+        ));
+        assert!(on.error.is_none() && daemon.cover.on());
+        let off = daemon.call(Request::new(
+            2,
+            Method::Cover(CoverParams {
+                on: false,
+                reason: None,
+            }),
+        ));
+        assert_eq!(off.error.unwrap().code, RpcError::WRONG_STATE);
+        let stop_vcam = daemon.call(Request::new(3, Method::VirtualCameraStop));
+        assert!(stop_vcam.error.is_none());
+
+        // During emergency stop, only Cover(on: true) is allowed.
+        daemon.emergency.store(true, Ordering::SeqCst);
+        let status = daemon.call(Request::new(4, Method::Status));
+        assert_eq!(status.error.unwrap().code, RpcError::WRONG_STATE);
+        let on_em = daemon.call(Request::new(
+            5,
+            Method::Cover(CoverParams {
+                on: true,
+                reason: None,
+            }),
+        ));
+        assert!(on_em.error.is_none());
+
+        // flush_live_save waits for an in-flight save.
+        daemon.live_save.lock().in_flight = true;
+        let (tx, rx) = mpsc::channel();
+        let flusher = {
+            let daemon = daemon.clone();
+            thread::spawn(move || {
+                daemon.flush_live_save();
+                let _ = tx.send(());
+            })
+        };
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        daemon.live_save.lock().in_flight = false;
+        daemon.live_saved.notify_all();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        flusher.join().unwrap();
     }
 }

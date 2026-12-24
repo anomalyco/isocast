@@ -48,10 +48,22 @@ impl IsolatedDaemon {
             use std::os::unix::fs::PermissionsExt;
             directory.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        // macOS's per-user TMPDIR is too long for a Unix-domain socket.
+        // macOS's per-user TMPDIR (and long custom Unix TMPDIRs) can exceed
+        // `sun_path` once `/isocast-XXXXXX/daemon.sock` (27 B) is appended.
         #[cfg(target_os = "macos")]
         let directory = directory.tempdir_in("/tmp")?;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let directory = {
+            use std::os::unix::ffi::OsStrExt;
+            const MAX_PARENT: usize = 70;
+            let base = std::env::temp_dir();
+            if base.as_os_str().as_bytes().len() <= MAX_PARENT {
+                directory.tempdir_in(base)?
+            } else {
+                directory.tempdir_in("/tmp")?
+            }
+        };
+        #[cfg(not(unix))]
         let directory = directory.tempdir()?;
         // No TempDir destructor may remove a workspace while the child uses it.
         // Only a successful close, after the reaper confirms exit, removes it.
@@ -125,13 +137,29 @@ impl IsolatedDaemon {
                     .as_ref()
                     .is_some_and(|daemon| daemon.parent_owned) => {}
             status => {
-                let reason = match status {
-                    Ok(_) => "daemon is too old or has no stdin guardian".to_owned(),
-                    Err(error) => format!("status failed: {error:#}"),
+                let (reason, reuse) = match status {
+                    Ok(_) => (
+                        "daemon is too old or has no stdin guardian".to_owned(),
+                        true,
+                    ),
+                    Err(error) => (format!("status failed: {error:#}"), false),
                 };
                 // This is always our private socket, never the default engine.
-                // Also try this after a malformed/failed status from an old app.
-                let shutdown = client.call::<serde_json::Value>(Method::ShutdownIfIdle);
+                // After a failed or timed-out status the client is shut down to
+                // avoid reading a stale reply, so open a fresh connection.
+                let shutdown = if reuse {
+                    client.call::<serde_json::Value>(Method::ShutdownIfIdle)
+                } else {
+                    drop(client);
+                    isolated.connect().and_then(|mut fresh| {
+                        fresh.writer.set_write_timeout(Some(SPAWN_TIMEOUT))?;
+                        fresh
+                            .reader
+                            .get_ref()
+                            .set_read_timeout(Some(SPAWN_TIMEOUT))?;
+                        fresh.call::<serde_json::Value>(Method::ShutdownIfIdle)
+                    })
+                };
                 drop(isolated);
                 bail!(
                     "{} did not confirm parent-owned shutdown ({reason}); rebuild/sign the daemon before recording (idle shutdown: {shutdown:?}); log {}",
@@ -318,12 +346,13 @@ fn spawn(daemon: &Path, log: &Path, options: SpawnOptions) -> io::Result<Child> 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn spawn(daemon: &Path, log: &Path, options: SpawnOptions) -> io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log)?;
+    let mut log_options = std::fs::OpenOptions::new();
+    log_options.create(true).append(true);
+    crate::private_file_options(&mut log_options);
+    let log = log_options.open(log)?;
     std::process::Command::new(daemon)
         .arg("--exit-on-stdin-close")
+        .env_remove("ISOCAST_BOOTSTRAP_LOG")
         .envs(options.env)
         .stdin(options.input)
         .stdout(log.try_clone()?)

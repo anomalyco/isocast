@@ -36,9 +36,20 @@ pub const UNGRANTABLE: &[&str] = &[
     "remote_pair_begin",
     "remote_pair_finish",
     "remote_revoke",
+    "folder_roots_set",
     "plugin_add",
+    "plugin_remove",
     "plugin_set_enabled",
     "virtual_camera_install",
+    "virtual_camera_remove",
+    "debug_set",
+    "stream_key_set",
+    "stream_key_clear",
+    "request_permissions",
+    "open_permission_settings",
+    "screen_pick",
+    "machine_calibrate",
+    "machine_cancel",
     "websocket_enable",
     "websocket_disable",
 ];
@@ -48,11 +59,29 @@ pub fn ungrantable_reason(method: &str) -> Option<&'static str> {
     match method {
         "remote_enable" | "remote_disable" | "remote_pair_begin" | "remote_pair_finish"
         | "remote_revoke" => Some("remote trust and listener settings belong to the local user"),
+        "folder_roots_set" => {
+            Some("which folders other computers and plugins can use belongs to the local user")
+        }
         "plugin_add" | "plugin_set_enabled" => {
             Some("it could install or enable plugins with more than it was granted itself")
         }
+        "plugin_remove" => Some("removing installed plugins belongs to the local user"),
         "virtual_camera_install" => {
             Some("registering a camera in other apps is a local user action")
+        }
+        "virtual_camera_remove" => {
+            Some("unregistering a camera from other apps is a local user action")
+        }
+        "debug_set" => Some("developer mode writes verbose logs and traces on the local machine"),
+        "stream_key_set" | "stream_key_clear" => {
+            Some("stream keys in the credential store belong to the local user")
+        }
+        "request_permissions" | "open_permission_settings" => {
+            Some("operating system permission prompts and settings belong to the local user")
+        }
+        "screen_pick" => Some("the desktop's sharing dialog is for the local user to answer"),
+        "machine_calibrate" | "machine_cancel" => {
+            Some("encoder calibration is started and stopped by the local user")
         }
         // The obs-websocket server answers its clients with every method,
         // outside any plugin's grant (#103).
@@ -674,7 +703,7 @@ impl Manifest {
     /// Read `<folder>/isocast-plugin.toml` and check it.
     pub fn read(folder: &Path) -> Result<Self, ManifestError> {
         let path = folder.join(MANIFEST);
-        let text = std::fs::read_to_string(&path).map_err(|err| ManifestError {
+        let text = read_manifest_file(&path).map_err(|err| ManifestError {
             issues: vec![Issue {
                 path: String::new(),
                 message: format!(
@@ -854,8 +883,9 @@ impl Manifest {
                     add("process.command[0]".into(), "the program is empty".into());
                 }
                 Some(program)
-                    if program.contains('/')
-                        || (cfg!(windows) && program.contains(['\\', ':'])) =>
+                    if program.contains(['/', '\\', '\0'])
+                        || matches!(program.as_str(), "." | "..")
+                        || (cfg!(windows) && program.contains(':')) =>
                 {
                     if let Some(message) = file_problem(program, folder) {
                         add("process.command[0]".into(), message);
@@ -908,13 +938,92 @@ impl Manifest {
     }
 }
 
+/// Largest `isocast-plugin.toml` read from disk.
+const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+
+/// Read a manifest as a bounded regular file without following a symlink or
+/// blocking on a FIFO.
+fn read_manifest_file(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "must be a regular file, not a symlink",
+        ));
+    }
+    if !link_meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "must be a regular file",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // `O_NONBLOCK | O_NOFOLLOW` without adding a `libc` dependency here.
+        #[cfg(target_os = "macos")]
+        const FLAGS: i32 = 0x0004 | 0x0100;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        const FLAGS: i32 = 0x0800 | 0x8000;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "riscv64")
+        ))]
+        const FLAGS: i32 = 0x0800 | 0x20000;
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "aarch64",
+                    target_arch = "x86_64",
+                    target_arch = "riscv64"
+                )
+            )
+        )))]
+        const FLAGS: i32 = 0;
+        options.custom_flags(FLAGS);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "must be a regular file",
+        ));
+    }
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("manifest is larger than {MAX_MANIFEST_BYTES} bytes"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("manifest is larger than {MAX_MANIFEST_BYTES} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| Error::new(ErrorKind::InvalidData, err))
+}
+
 /// What is wrong with a file a manifest names, if anything: it must be a
-/// relative path inside the plugin's folder, and exist there.
+/// relative path to a regular file inside the plugin's folder.
 fn file_problem(file: &str, folder: Option<&Path>) -> Option<String> {
-    let path = Path::new(file);
     if file.is_empty() {
         return Some("give a file inside the plugin's folder".into());
     }
+    if file.contains('\0') || file.contains('\\') {
+        return Some(format!(
+            "{file:?} must be a relative path using `/` without backslashes or NUL bytes"
+        ));
+    }
+    let path = Path::new(file);
     if path.is_absolute()
         || path.components().any(|part| {
             matches!(
@@ -922,13 +1031,31 @@ fn file_problem(file: &str, folder: Option<&Path>) -> Option<String> {
                 Component::ParentDir | Component::Prefix(_) | Component::RootDir
             )
         })
+        || !path
+            .components()
+            .any(|part| matches!(part, Component::Normal(_)))
     {
         return Some(format!(
             "{file:?} must be a path inside the plugin's folder (relative, without `..`)"
         ));
     }
     let folder = folder?;
-    (!folder.join(path).exists()).then(|| format!("{file:?} isn't in {}", folder.display()))
+    let Ok(root) = std::fs::canonicalize(folder) else {
+        return Some(format!("{file:?} isn't in {}", folder.display()));
+    };
+    let Ok(resolved) = std::fs::canonicalize(folder.join(path)) else {
+        return Some(format!("{file:?} isn't in {}", folder.display()));
+    };
+    if !resolved.starts_with(&root) {
+        return Some(format!(
+            "{file:?} links outside the plugin's folder ({})",
+            folder.display()
+        ));
+    }
+    let Ok(meta) = std::fs::metadata(&resolved) else {
+        return Some(format!("{file:?} isn't in {}", folder.display()));
+    };
+    (!meta.is_file()).then(|| format!("{file:?} must be a regular file inside the plugin's folder"))
 }
 
 fn check_permissions(permissions: &Permissions, add: &mut dyn FnMut(String, String)) {
@@ -1706,5 +1833,66 @@ params.ratio = { type = "f32", default = 10.0, min = 1.0, max = 32.0 }
         let (_, notes) = check_kinds(&setup, &installed(Some("is turned off")));
         assert_eq!(notes.len(), 4, "{notes:#?}");
         assert!(notes[0].contains("is turned off"));
+    }
+
+    #[test]
+    fn ungrantable_list_matches_reasons_and_blocks_machine_control() {
+        let methods = crate::api::method_names();
+        for &name in UNGRANTABLE {
+            assert!(methods.iter().any(|m| m == name), "unknown method {name}");
+            assert!(ungrantable_reason(name).is_some(), "missing reason {name}");
+        }
+        for name in methods {
+            assert_eq!(
+                UNGRANTABLE.contains(&name.as_str()),
+                ungrantable_reason(name).is_some(),
+                "UNGRANTABLE drift for {name}"
+            );
+        }
+        for required in [
+            "folder_roots_set",
+            "plugin_remove",
+            "virtual_camera_remove",
+            "debug_set",
+            "stream_key_set",
+            "stream_key_clear",
+        ] {
+            assert!(UNGRANTABLE.contains(&required), "{required}");
+        }
+    }
+
+    #[test]
+    fn file_problem_and_manifest_read_reject_unsafe_paths() {
+        for bad in ["", ".", "./.", "a\0b", "a\\b.wgsl", "../x.wgsl", "/x.wgsl"] {
+            assert!(file_problem(bad, None).is_some(), "{bad:?}");
+        }
+        let dir = std::env::temp_dir().join(format!("isocast-proto-plugin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inside = dir.join("plug");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(inside.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(inside.join("ok.wgsl"), "fn main() {}").unwrap();
+        std::fs::write(outside.join("secret.wgsl"), "secret").unwrap();
+        assert_eq!(file_problem("ok.wgsl", Some(&inside)), None);
+        assert!(file_problem("sub", Some(&inside)).is_some());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.wgsl"), inside.join("escape.wgsl"))
+                .unwrap();
+            assert!(file_problem("escape.wgsl", Some(&inside)).is_some());
+            std::os::unix::fs::symlink("ok.wgsl", inside.join("local.wgsl")).unwrap();
+            assert_eq!(file_problem("local.wgsl", Some(&inside)), None);
+            std::os::unix::fs::symlink(outside.join("secret.wgsl"), inside.join(MANIFEST)).unwrap();
+            assert!(Manifest::read(&inside).is_err());
+            std::fs::remove_file(inside.join(MANIFEST)).unwrap();
+        }
+        std::fs::write(
+            inside.join(MANIFEST),
+            vec![b'#'; (MAX_MANIFEST_BYTES + 1) as usize],
+        )
+        .unwrap();
+        assert!(Manifest::read(&inside).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

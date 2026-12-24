@@ -86,9 +86,12 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_LOG: u64 = 10 << 20;
 /// A plugin connection that stops reading is let go after this.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum concurrent RPC connections kept open by one plugin scope.
+const MAX_PLUGIN_CONNECTIONS: usize = 16;
 /// A folder bigger than this isn't copied (use `--link`).
 const MAX_COPY_FILES: usize = 20_000;
 const MAX_COPY_BYTES: u64 = 1 << 30;
+const MAX_COPY_DEPTH: usize = 64;
 /// How often the recordings folders are looked at again for the sandboxes
 /// of running plugins, for changes no request makes: a standalone
 /// `isocast record` into a new folder, or a folder named like a project
@@ -181,6 +184,15 @@ pub struct Scope {
     /// Data key prefixes it may read and write.
     data_read: Vec<String>,
     data_write: Vec<String>,
+    /// Files and folders granted in `permissions.files` (read-only).
+    files: Vec<String>,
+    /// Recordings folder access granted in `permissions.recordings`.
+    recordings: Option<RecordingsAccess>,
+    /// Whether `permissions.network` grants outbound network access.
+    has_network: bool,
+    /// The plugin's own install/source folder (read-only) and `data` folder.
+    own_plugin: Option<PathBuf>,
+    own_data: Option<PathBuf>,
     revoked: AtomicBool,
     /// Its open connections, to cut them when it is removed or turned off.
     connections: Mutex<HashMap<u64, UnixStream>>,
@@ -194,10 +206,45 @@ impl Scope {
             methods: RwLock::new(granted.methods.clone()),
             data_read: granted.data_read.clone(),
             data_write: granted.data_write.clone(),
+            files: granted.files.clone(),
+            recordings: granted.recordings,
+            has_network: !granted.network.is_empty(),
+            own_plugin: None,
+            own_data: None,
             revoked: AtomicBool::new(false),
             connections: Mutex::default(),
             next: AtomicU64::new(0),
         }
+    }
+
+    fn with_folders(mut self, plugin: PathBuf, data: PathBuf) -> Self {
+        self.own_plugin = Some(plugin);
+        self.own_data = Some(data);
+        self
+    }
+
+    pub(super) fn files(&self) -> &[String] {
+        &self.files
+    }
+
+    pub(super) fn recordings(&self) -> Option<RecordingsAccess> {
+        self.recordings
+    }
+
+    pub(super) fn has_network(&self) -> bool {
+        self.has_network
+    }
+
+    pub(super) fn own_plugin(&self) -> Option<&Path> {
+        self.own_plugin.as_deref()
+    }
+
+    pub(super) fn own_data(&self) -> Option<&Path> {
+        self.own_data.as_deref()
+    }
+
+    fn at_capacity(&self) -> bool {
+        self.revoked() || self.connections.lock().len() >= MAX_PLUGIN_CONNECTIONS
     }
 
     /// Why a data call is refused: a key outside the prefixes the plugin
@@ -282,6 +329,19 @@ impl Scope {
             .unwrap_or("?");
         self.method_refusal(name)
             .or_else(|| self.data_refusal(method))
+            .or_else(|| match method {
+                Method::BugReport(params) if params.submit => Some(format!(
+                    "methods.bug_report: {} can't submit a bug report directly (params.submit); \
+                     create it and send it from the engine's computer",
+                    self.id
+                )),
+                Method::TakeExportNle(params) if params.replace => Some(format!(
+                    "methods.take_export_nle: {} can't pass params.replace to overwrite an \
+                     existing file",
+                    self.id
+                )),
+                _ => None,
+            })
     }
 
     pub(super) fn revoked(&self) -> bool {
@@ -325,7 +385,11 @@ impl Scope {
         let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
         let clone = stream.try_clone().ok()?;
         let key = self.next.fetch_add(1, Ordering::SeqCst);
-        self.connections.lock().insert(key, clone);
+        let mut connections = self.connections.lock();
+        if self.revoked() || connections.len() >= MAX_PLUGIN_CONNECTIONS {
+            return None;
+        }
+        connections.insert(key, clone);
         Some(Tracked {
             scope: self.clone(),
             key,
@@ -367,37 +431,74 @@ impl Listener {
                 "another isocastd is serving it (they share this plugins folder)",
             ));
         }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
         let stop = Arc::new(AtomicBool::new(false));
         let weak = Arc::downgrade(shared);
-        thread::spawn({
+        let thread_name = format!("plugin socket {}", scope.id);
+        thread::Builder::new().name(thread_name).spawn({
             let stop = stop.clone();
             move || {
+                let mut backoff = Duration::from_millis(10);
                 for connection in listener.incoming() {
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    let (Ok(connection), Some(shared)) = (connection, weak.upgrade()) else {
-                        continue;
+                    let Some(shared) = weak.upgrade() else {
+                        break;
                     };
+                    let connection = match connection {
+                        Ok(connection) => {
+                            backoff = Duration::from_millis(10);
+                            connection
+                        }
+                        Err(err) => {
+                            isocast_diagnostics::diagnostic!(
+                                "warn";
+                                "isocastd: plugin {} accept failed: {err}",
+                                scope.id
+                            );
+                            thread::sleep(backoff);
+                            backoff = (backoff * 2).min(Duration::from_secs(1));
+                            continue;
+                        }
+                    };
+                    if !crate::same_user_peer(&connection) || scope.at_capacity() {
+                        continue;
+                    }
                     if let Some(hooks) = shared.hooks.get() {
                         (hooks.serve)(connection, scope.clone());
                     }
                 }
             }
-        });
+        })?;
         Ok(Self {
             path: path.to_path_buf(),
             stop,
         })
     }
 
+    fn close(&self) {
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            // Wake the accept so the thread sees it should stop.
+            let _ = UnixStream::connect(&self.path);
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
     fn stop(self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // Wake the accept so the thread sees it should stop.
-        let _ = UnixStream::connect(&self.path);
-        let _ = std::fs::remove_file(&self.path);
+        self.close();
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -619,7 +720,14 @@ impl Registry {
                 }
             };
             let manifest = load_manifest(&id, &dir, &record);
-            let scope = Arc::new(Scope::new(&id, &record.granted));
+            let plugin_dir = if record.linked {
+                record.source.clone()
+            } else {
+                dir.join("plugin")
+            };
+            let scope = Arc::new(
+                Scope::new(&id, &record.granted).with_folders(plugin_dir, dir.join("data")),
+            );
             let entry = Entry {
                 id: id.clone(),
                 dir,
@@ -682,6 +790,14 @@ impl Registry {
     /// grant, a folder named like a project that isn't one) that exists
     /// now: Seatbelt rules can't change in a running process (#56).
     pub fn refresh_sandboxes(&self) {
+        if self
+            .0
+            .entries
+            .try_lock()
+            .is_some_and(|entries| !entries.values().any(|e| e.process.is_some()))
+        {
+            return;
+        }
         let shared = self.0.clone();
         let _ = thread::Builder::new()
             .name("plugin sandboxes".into())
@@ -744,12 +860,13 @@ impl Registry {
                 name: "plugins: sandbox".into(),
                 status: CheckStatus::Warning,
                 detail: format!(
-                    "sandbox-exec isn't on this Mac, so {processes} plugin process(es) run \
-                     unsandboxed: they can read your files and use the network (their calls to \
-                     isocastd are still limited to their grants)"
+                    "no plugin process sandbox is available on this system, so {processes} plugin \
+                     process(es) are refused and will not start"
                 ),
                 fix: Some(
-                    "remove plugins you don't trust (`isocast plugin remove ID`)".to_string(),
+                    "remove unused process plugins (`isocast plugin remove ID`), or use plugins \
+                     without a process"
+                        .to_string(),
                 ),
             }
         })
@@ -821,6 +938,12 @@ impl Registry {
         let mut notes = Vec::new();
         std::fs::create_dir_all(dir.join("data"))
             .map_err(|err| failed(format!("couldn't make {}: {err}", dir.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|err| failed(format!("couldn't protect {}: {err}", dir.display())))?;
+        }
         // Copied first, so a copy that fails leaves the installed version
         // running.
         let staged = if params.link {
@@ -944,9 +1067,7 @@ impl Registry {
         }
         if manifest.process.is_some() && manifest.compatible() {
             if !sandbox_available() {
-                notes.push(
-                    "sandbox-exec isn't on this Mac, so its process runs unsandboxed".to_string(),
-                );
+                notes.push(process_unsupported().to_string());
             }
             notes.push(format!(
                 "its process may call: {}; its output goes to {}",
@@ -954,10 +1075,17 @@ impl Registry {
                 dir.join("log").display()
             ));
         }
+        let plugin_dir = if record.linked {
+            record.source.clone()
+        } else {
+            dir.join("plugin")
+        };
         let entry = Entry {
             id: id.clone(),
             dir: dir.clone(),
-            scope: Arc::new(Scope::new(&id, &record.granted)),
+            scope: Arc::new(
+                Scope::new(&id, &record.granted).with_folders(plugin_dir, dir.join("data")),
+            ),
             record,
             manifest: Ok(manifest),
             process: None,
@@ -1092,7 +1220,11 @@ impl Registry {
                     // Even re-enabling a stopped process of an enabled
                     // plugin must retire its outstanding requests.
                     entry.scope.revoke();
-                    entry.scope = Arc::new(Scope::new(id, &entry.record.granted));
+                    let plugin_dir = entry.plugin_folder();
+                    let data_dir = entry.dir.join("data");
+                    entry.scope = Arc::new(
+                        Scope::new(id, &entry.record.granted).with_folders(plugin_dir, data_dir),
+                    );
                     let old = (entry.listener.take(), entry.process.take());
                     drop(entries);
                     if let Some(listener) = old.0 {
@@ -1202,6 +1334,12 @@ impl Shared {
         };
         if !spec.autostart || !entry.record.enabled || !manifest.compatible() {
             return Ok(());
+        }
+        if !sandbox_available() {
+            return Err(failed(format!(
+                "{id}'s process couldn't start: {}",
+                process_unsupported()
+            )));
         }
         let socket = entry.dir.join("socket");
         let listener = Listener::start(&socket, entry.scope.clone(), self).map_err(|err| {
@@ -1752,34 +1890,55 @@ fn search_path() -> String {
     dirs.join(":")
 }
 
-/// Plugin processes on Windows: refused until they can run sandboxed with
-/// their output passed through the redacting log.
-#[cfg(windows)]
-const WINDOWS_PROCESS_UNSUPPORTED: &str = "plugin processes aren't supported on Windows yet \
-     (they need a sandbox and a redacted log, which aren't built); use a plugin without a process";
+/// Why plugin processes are refused when no OS sandbox is available.
+fn process_unsupported() -> &'static str {
+    #[cfg(windows)]
+    {
+        "plugin processes aren't supported on Windows yet (they need a sandbox and a redacted \
+         log, which aren't built); use a plugin without a process"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "plugin processes can't run because sandbox-exec isn't available on this Mac; use a \
+         plugin without a process"
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        "plugin processes aren't supported on this operating system yet (no process sandbox is \
+         available); use a plugin without a process (WebAssembly or an approved VST2 audio filter)"
+    }
+}
 
-/// On Windows: refused (see [`WINDOWS_PROCESS_UNSUPPORTED`]), so no plugin
-/// with a process installs or starts.
-#[cfg(windows)]
+/// Refused outside macOS until a process sandbox is available, so no plugin
+/// with a process installs or starts unsandboxed.
+#[cfg(not(target_os = "macos"))]
 fn find_program(_name: &str, _folder: &Path) -> Result<PathBuf, String> {
-    Err(WINDOWS_PROCESS_UNSUPPORTED.into())
+    Err(process_unsupported().into())
 }
 
 /// The program a command names: a path inside the plugin's folder, or a
 /// program on the plugins' PATH.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn find_program(name: &str, folder: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
+    if !sandbox_available() {
+        return Err(process_unsupported().into());
+    }
     let runnable = |path: &Path| {
         std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     };
     if name.contains('/') {
         let path = folder.join(name);
-        return if runnable(&path) {
+        let inside = match (std::fs::canonicalize(folder), std::fs::canonicalize(&path)) {
+            (Ok(root), Ok(resolved)) => resolved.starts_with(&root),
+            _ => false,
+        };
+        return if inside && runnable(&path) {
             Ok(path)
         } else {
             Err(format!(
-                "{name:?} isn't a program in {} (it must exist and be executable)",
+                "{name:?} isn't a program in {} (it must stay inside the folder, exist and be \
+                 executable)",
                 folder.display()
             ))
         };
@@ -1944,9 +2103,22 @@ fn write_record(dir: &Path, record: &Record) -> io::Result<()> {
 /// only once the copy is complete.
 /// Copy a plugin's folder into `dir/.staging-<time>`; its name.
 fn stage_copy(source: &Path, dir: &Path) -> io::Result<String> {
+    let root = std::fs::canonicalize(source)?;
+    if let Ok(dest) = std::fs::canonicalize(dir)
+        && dest.starts_with(&root)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} contains the plugin install folder {}",
+                source.display(),
+                dir.display()
+            ),
+        ));
+    }
     let name = format!(".staging-{}", unix_nanos());
     let mut budget = (MAX_COPY_FILES, MAX_COPY_BYTES);
-    if let Err(err) = copy_tree(source, &dir.join(&name), &mut budget) {
+    if let Err(err) = copy_tree(&root, source, &dir.join(&name), &mut budget, 0) {
         remove_tree(dir, &name);
         return Err(err);
     }
@@ -1965,7 +2137,76 @@ fn put_in_place(dir: &Path, staged: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path, budget: &mut (usize, u64)) -> io::Result<()> {
+#[cfg(unix)]
+fn symlink_stays_inside(link: &Path, depth: usize) -> bool {
+    use std::path::Component;
+    if link.is_absolute() {
+        return false;
+    }
+    let mut level = depth;
+    for part in link.components() {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(_) => level += 1,
+            Component::ParentDir => match level.checked_sub(1) {
+                Some(next) => level = next,
+                None => return false,
+            },
+            Component::Prefix(_) | Component::RootDir => return false,
+        }
+    }
+    true
+}
+
+fn copy_regular_file(source: &Path, target: &Path, remaining: &mut u64) -> io::Result<()> {
+    let too_large = || {
+        io::Error::other(format!(
+            "it is more than {} MB; add it with --link instead",
+            MAX_COPY_BYTES >> 20
+        ))
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(source)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", source.display()),
+        ));
+    }
+    if meta.len() > *remaining {
+        return Err(too_large());
+    }
+    let mut out = std::fs::File::create(target)?;
+    let mut limited = io::Read::take(file, remaining.saturating_add(1));
+    let copied = io::copy(&mut limited, &mut out)?;
+    if copied > *remaining {
+        return Err(too_large());
+    }
+    #[cfg(unix)]
+    out.set_permissions(meta.permissions())?;
+    *remaining -= copied;
+    Ok(())
+}
+
+fn copy_tree(
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    budget: &mut (usize, u64),
+    depth: usize,
+) -> io::Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(io::Error::other(format!(
+            "plugin folder is nested deeper than {MAX_COPY_DEPTH} levels"
+        )));
+    }
     std::fs::create_dir_all(to)?;
     for item in std::fs::read_dir(from)? {
         let item = item?;
@@ -2001,7 +2242,31 @@ fn copy_tree(from: &Path, to: &Path, budget: &mut (usize, u64)) -> io::Result<()
         }
         if kind.is_symlink() {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(std::fs::read_link(&source)?, &target)?;
+            {
+                let link = std::fs::read_link(&source)?;
+                if !symlink_stays_inside(&link, depth) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} links outside the plugin folder", source.display()),
+                    ));
+                }
+                let resolved = std::fs::canonicalize(&source).map_err(|err| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "{} is a broken or unreadable link ({err})",
+                            source.display()
+                        ),
+                    )
+                })?;
+                if !resolved.starts_with(root) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} links outside the plugin folder", source.display()),
+                    ));
+                }
+                std::os::unix::fs::symlink(&link, &target)?;
+            }
             // Windows links (and junctions) aren't recreated or followed: a
             // copy must not pull in what they point at.
             #[cfg(windows)]
@@ -2013,17 +2278,14 @@ fn copy_tree(from: &Path, to: &Path, budget: &mut (usize, u64)) -> io::Result<()
                 ),
             ));
         } else if kind.is_dir() {
-            copy_tree(&source, &target, budget)?;
+            copy_tree(root, &source, &target, budget, depth + 1)?;
+        } else if kind.is_file() {
+            copy_regular_file(&source, &target, &mut budget.1)?;
         } else {
-            let size = item.metadata()?.len();
-            if size > budget.1 {
-                return Err(io::Error::other(format!(
-                    "it is more than {} MB; add it with --link instead",
-                    MAX_COPY_BYTES >> 20
-                )));
-            }
-            budget.1 -= size;
-            std::fs::copy(&source, &target)?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file, folder or link", source.display()),
+            ));
         }
     }
     Ok(())
@@ -2168,6 +2430,12 @@ fn spawn(
     log: &Path,
     profile: Option<&str>,
 ) -> io::Result<u32> {
+    if !sandbox_available() || profile.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            process_unsupported(),
+        ));
+    }
     isocast_platform_macos::plugin::spawn(&isocast_platform_macos::plugin::Spawn {
         program,
         args,
@@ -2178,34 +2446,9 @@ fn spawn(
     })
 }
 
-/// Other Unix systems: unsandboxed, in its own process group.
-#[cfg(all(unix, not(target_os = "macos")))]
-fn spawn(
-    program: &Path,
-    args: &[String],
-    env: &[(String, String)],
-    cwd: &Path,
-    log: &Path,
-    _profile: Option<&str>,
-) -> io::Result<u32> {
-    use std::os::unix::process::CommandExt;
-    let log = isocast_diagnostics::output::plugin_pipe(log)?;
-    let child = std::process::Command::new(program)
-        .args(args)
-        .env_clear()
-        .envs(env.iter().map(|(k, v)| (k, v)))
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .process_group(0)
-        .spawn()?;
-    Ok(child.id())
-}
-
-/// On Windows: refused before any child exists (see
-/// [`WINDOWS_PROCESS_UNSUPPORTED`]); there's no sandbox or redacted log.
-#[cfg(windows)]
+/// Outside macOS: refused before any child exists until a process sandbox is
+/// available (see [`process_unsupported`]).
+#[cfg(not(target_os = "macos"))]
 fn spawn(
     _program: &Path,
     _args: &[String],
@@ -2216,7 +2459,7 @@ fn spawn(
 ) -> io::Result<u32> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        WINDOWS_PROCESS_UNSUPPORTED,
+        process_unsupported(),
     ))
 }
 
@@ -2232,7 +2475,14 @@ fn peer_pid(stream: &UnixStream) -> Option<u32> {
     isocast_ipc::peer_pid(stream).ok()
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    crate::linux_peer_cred(stream)
+        .and_then(|cred| u32::try_from(cred.pid).ok())
+        .filter(|&pid| pid > 0)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn peer_pid(_stream: &UnixStream) -> Option<u32> {
     None
 }
@@ -2369,5 +2619,90 @@ mod tests {
         assert_eq!(scope.refusal(&get(&[], Some("twitch."))), None);
         assert!(scope.refusal(&get(&[], Some("score"))).is_some());
         assert!(scope.refusal(&Method::DataGet(None)).is_some());
+    }
+
+    #[test]
+    fn scope_refuses_ungrantable_and_tracks_nothing_after_revoke() {
+        let scope = Arc::new(Scope::new(
+            "deck",
+            &Permissions {
+                methods: vec![
+                    "folder_roots_set".into(),
+                    "plugin_remove".into(),
+                    "virtual_camera_remove".into(),
+                    "debug_set".into(),
+                    "bug_report".into(),
+                ],
+                ..Default::default()
+            },
+        ));
+        for method in [
+            "folder_roots_set",
+            "plugin_remove",
+            "virtual_camera_remove",
+            "debug_set",
+            "stream_key_set",
+            "stream_key_clear",
+        ] {
+            assert!(scope.method_refusal(method).is_some(), "{method}");
+        }
+        let submit: Method = serde_json::from_value(
+            serde_json::json!({"method": "bug_report", "params": {"submit": true}}),
+        )
+        .unwrap();
+        assert!(scope.refusal(&submit).is_some());
+        #[cfg(unix)]
+        {
+            let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+            let stream = UnixStream::Local(a);
+            let mut held = Vec::new();
+            for _ in 0..MAX_PLUGIN_CONNECTIONS {
+                held.push(scope.track(&stream).expect("within cap"));
+            }
+            assert!(scope.track(&stream).is_none(), "over per-scope cap");
+            held.clear();
+            scope.revoke();
+            assert!(scope.track(&stream).is_none(), "revoked scope");
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert!(find_program("python3", Path::new(".")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_copy_rejects_escaping_symlinks_and_fifos() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::env::temp_dir().join(format!("isocast-copy-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("plug");
+        let out = base.join("outside");
+        let dst = base.join("installed");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("ok.txt"), "hi").unwrap();
+        std::fs::write(out.join("secret.txt"), "no").unwrap();
+        std::os::unix::fs::symlink("ok.txt", src.join("in.txt")).unwrap();
+        let staged = stage_copy(&src, &dst).unwrap();
+        remove_tree(&dst, &staged);
+
+        // Escaping relative, self-reentering `../plug/ok.txt`, and absolute links.
+        for target in [
+            PathBuf::from("../outside/secret.txt"),
+            PathBuf::from("../plug/ok.txt"),
+            out.join("secret.txt"),
+        ] {
+            let link = src.join("bad.txt");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(stage_copy(&src, &dst).is_err(), "{target:?}");
+            std::fs::remove_file(&link).unwrap();
+        }
+        // FIFO must fail immediately instead of blocking open().
+        let fifo = src.join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(stage_copy(&src, &dst).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -3,7 +3,7 @@
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 const CLEANUP: &str = "idle cache retirement";
@@ -62,8 +62,11 @@ impl Replacement {
         self.owner.child(kind)
     }
     pub fn publish(self, install: impl FnOnce()) -> Published {
-        self.owner.0.epoch.accepting.store(true, Ordering::Release);
+        // Install both caches (while the caller holds their locks) before
+        // opening admission, so a panic or lock-free `register` cannot see an
+        // accepting epoch with an uninstalled cache.
         install();
+        self.owner.0.epoch.accepting.store(true, Ordering::Release);
         Published(())
     }
 }
@@ -228,10 +231,13 @@ impl Registry {
         open: impl FnOnce(Replacement) -> Result<Published>,
     ) -> Result<u64> {
         let recording = take.is_some();
-        let _one = self
-            .replacing
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("GPU replacement is already in progress"))?;
+        let _one = match self.replacing.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => bail!("GPU replacement is already in progress"),
+            Err(TryLockError::Poisoned(_)) => {
+                bail!("a previous GPU replacement panicked; restart Isocast")
+            }
+        };
         let old = {
             // Keep the daemon's live-output state locked through the freeze,
             // but never wait for teardown while holding that state lock.
@@ -261,50 +267,63 @@ impl Registry {
             current.accepting.store(false, Ordering::Release);
             current.clone()
         };
-        let until = Instant::now() + timeout;
-        // The receipt follows cache teardown through its final native Release.
-        // Don't start another teardown thread if the first one is still stuck.
-        if !old.counts.lock().unwrap().contains_key(CLEANUP) {
-            release(old.track(CLEANUP))?;
-        }
-        let counts = old.counts.lock().unwrap();
-        let (counts, _) = old
-            .released
-            .wait_timeout_while(
-                counts,
-                until.saturating_duration_since(Instant::now()),
-                |c| !c.is_empty() && !c.values().any(|v| v.quarantined),
-            )
-            .unwrap();
-        if !counts.is_empty() {
-            let owners = counts
-                .iter()
-                .map(|(k, v)| {
-                    format!(
-                        "{k} ({}){}",
-                        v.live,
-                        if v.quarantined { " [quarantined]" } else { "" }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let remedy = if counts.values().any(|v| v.quarantined) {
-                "restart Isocast"
-            } else {
-                "release these owners and retry"
-            };
-            bail!(
-                "GPU generation {} did not retire: {owners}; {remedy}",
+        let retired = (|| -> Result<Arc<Epoch>> {
+            let until = Instant::now() + timeout;
+            // The receipt follows cache teardown through its final native Release.
+            // Don't start another teardown thread if the first one is still stuck.
+            if !old.counts.lock().unwrap().contains_key(CLEANUP) {
+                release(old.track(CLEANUP))?;
+            }
+            let counts = old.counts.lock().unwrap();
+            let (counts, _) = old
+                .released
+                .wait_timeout_while(
+                    counts,
+                    until.saturating_duration_since(Instant::now()),
+                    |c| !c.is_empty() && !c.values().any(|v| v.quarantined),
+                )
+                .unwrap();
+            if !counts.is_empty() {
+                let owners = counts
+                    .iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "{k} ({}){}",
+                            v.live,
+                            if v.quarantined { " [quarantined]" } else { "" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let remedy = if counts.values().any(|v| v.quarantined) {
+                    "restart Isocast"
+                } else {
+                    "release these owners and retry"
+                };
+                bail!(
+                    "GPU generation {} did not retire: {owners}; {remedy}",
+                    old.number
+                );
+            }
+            drop(counts);
+            Ok(Epoch::new(
                 old.number
-            );
-        }
-        drop(counts);
-        let next = Epoch::new(
-            old.number
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("GPU generation overflow"))?,
-            false,
-        );
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("GPU generation overflow"))?,
+                false,
+            ))
+        })();
+        let next = match retired {
+            Ok(next) => next,
+            Err(error) => {
+                // Keep active-take exclusion on `old` while the caller
+                // finalizes after a failed or timed-out retirement.
+                if recording {
+                    *take = Some(old.track(TAKE));
+                }
+                return Err(error);
+            }
+        };
         *self.current.lock().unwrap() = next.clone();
         if recording {
             *take = Some(next.track(TAKE));
@@ -570,10 +589,13 @@ mod tests {
                 |candidate| {
                     assert!(candidate.owner.check().is_err());
                     let cached = candidate.owner("test device");
-                    Ok(candidate.publish(|| {
-                        cached.check().unwrap();
-                        r.register("cache reader").unwrap();
-                    }))
+                    let published = candidate.publish(|| {
+                        assert!(cached.check().is_err());
+                        assert!(r.register("cache reader").is_err());
+                    });
+                    cached.check().unwrap();
+                    r.register("cache reader").unwrap();
+                    Ok(published)
                 }
             )
             .unwrap(),
@@ -586,5 +608,56 @@ mod tests {
             next.check_peer(&Registry::default().register("foreign").unwrap())
                 .is_err()
         );
+    }
+    #[test]
+    fn failed_retirement_restores_take_and_poison_is_reported() {
+        let r = Registry::default();
+        let mut take = Some(r.take().unwrap());
+        let held = r.register("texture").unwrap();
+        assert!(
+            r.replace_generation(
+                Duration::ZERO,
+                || Ok(()),
+                &mut take,
+                |_| bail!("spawn failed"),
+                |_| unreachable!(),
+            )
+            .is_err()
+        );
+        assert_eq!(take.as_ref().unwrap().number(), 1);
+        assert!(
+            r.replace_generation(
+                Duration::ZERO,
+                || Ok(()),
+                &mut take,
+                |_| Ok(()),
+                |_| unreachable!(),
+            )
+            .is_err()
+        );
+        assert_eq!(take.as_ref().unwrap().number(), 1);
+        assert!(
+            r.replace(
+                Duration::ZERO,
+                || Ok(()),
+                |_| unreachable!(),
+                |_| unreachable!()
+            )
+            .is_err()
+        );
+        drop((held, take));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = r.replace::<()>(
+                Duration::ZERO,
+                || panic!("boom"),
+                |_| Ok(()),
+                |_| unreachable!(),
+            );
+        }));
+        assert!(panicked.is_err());
+        let err = r
+            .replace(Duration::ZERO, || Ok(()), |_| Ok(()), |_| unreachable!())
+            .unwrap_err();
+        assert!(err.to_string().contains("panicked"), "{err}");
     }
 }

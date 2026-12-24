@@ -162,6 +162,19 @@ pub fn save_final_in(
     write_manifest_in(directory, &final_name(name), manifest, true)
 }
 
+#[derive(Debug)]
+struct SidecarMismatch;
+
+impl std::fmt::Display for SidecarMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "final manifest sidecar does not describe the same finished take; left untouched",
+        )
+    }
+}
+
+impl std::error::Error for SidecarMismatch {}
+
 fn final_name(name: &OsStr) -> OsString {
     let mut name = name.to_os_string();
     name.push(".final");
@@ -203,7 +216,7 @@ fn read_final(
                 .any(|b| a.path == b.path && a.source == b.source)
         })
     {
-        bail!("final manifest sidecar does not describe the same finished take; left untouched");
+        return Err(SidecarMismatch.into());
     }
     Ok(Some(saved))
 }
@@ -257,7 +270,7 @@ pub fn interrupted_sessions(folder: &Path, mark: bool) -> Result<Vec<PathBuf>> {
             .map(|s| s.manifest)
             .collect());
     }
-    let directory = Directory::for_repair(folder)?;
+    let directory = Directory::for_idle_read(folder)?;
     Ok(names(&directory)?
         .into_iter()
         .filter_map(|name| {
@@ -297,15 +310,12 @@ fn recover_with(folder: &Path, recording_only: bool) -> Result<Recovery> {
                 continue;
             }
         };
-        #[cfg(windows)]
         let mut public_final = true;
         match read_final(&directory, &name, &manifest) {
             Ok(Some((saved, finished))) => {
                 if let Err(error) = publish_document(&directory, &name, &saved) {
-                    #[cfg(windows)]
-                    {
-                        public_final = false;
-                    }
+                    public_final = false;
+                    result.incomplete = true;
                     result.warnings.push(format!(
                         "{}: final outcome is safe in {} but publication is still pending: {error:#}",
                         name.to_string_lossy(), final_name(&name).to_string_lossy()
@@ -328,9 +338,19 @@ fn recover_with(folder: &Path, recording_only: bool) -> Result<Recovery> {
                 manifest = finished;
             }
             Ok(None) => {}
-            Err(error) => result
+            Err(error) if error.is::<SidecarMismatch>() => result
                 .warnings
                 .push(format!("{}: {error:#}", name.to_string_lossy())),
+            Err(error) => {
+                // Leave the manifest as `recording` so a later pass can still
+                // adopt `.final` once a transient lock or read error clears,
+                // instead of rewriting it as `interrupted` and losing counts.
+                result.incomplete = true;
+                result
+                    .warnings
+                    .push(format!("{}: {error:#}", name.to_string_lossy()));
+                continue;
+            }
         }
         if recording_only && manifest.status != SessionStatus::Recording {
             continue;
@@ -379,23 +399,25 @@ fn recover_with(folder: &Path, recording_only: bool) -> Result<Recovery> {
                 file.duration_seconds = None;
             }
             let outcome = (|| -> Result<(mp4::Recovered, bool)> {
-                let media = directory.open_for_read(OsStr::new(&file.path))?;
-                let inspected = mp4::inspect(&media)?
-                    .context("file is not an isw2 encoded recording; media left untouched")?;
-                if inspected.complete {
-                    return Ok((inspected.media, false));
+                let leaf = OsStr::new(&file.path);
+                // Open directly under writable ownership so validation and any
+                // repair share one handle and one fragment scan.
+                match directory.open_for_repair(leaf) {
+                    Ok(mut media) => mp4::recover_or_inspect(&mut media)?
+                        .context("file is not an isw2 encoded recording; media left untouched"),
+                    Err(repair_error) if can_inspect_read_only(&repair_error) => {
+                        let media = directory.open_for_read(leaf)?;
+                        let inspected = mp4::inspect(&media)?.context(
+                            "file is not an isw2 encoded recording; media left untouched",
+                        )?;
+                        if inspected.complete {
+                            Ok((inspected.media, false))
+                        } else {
+                            Err(repair_error)
+                        }
+                    }
+                    Err(repair_error) => Err(repair_error),
                 }
-                drop(media);
-                // Revalidate from the same pinned directory under writable
-                // ownership; an external rename cannot make inspection authorize
-                // mutation of a different/foreign file.
-                let mut media = directory.open_for_repair(OsStr::new(&file.path))?;
-                if let Some(saved) = mp4::recover(&mut media)? {
-                    return Ok((saved, true));
-                }
-                let inspected = mp4::inspect(&media)?
-                    .context("file is not an isw2 encoded recording; left untouched")?;
-                Ok((inspected.media, false))
             })();
             let intent = manifest
                 .video_recovery
@@ -606,7 +628,7 @@ fn recover_with(folder: &Path, recording_only: bool) -> Result<Recovery> {
                 recording: manifest,
             });
         }
-        result.incomplete |= !all_verified || !persisted;
+        result.incomplete |= !all_verified || !persisted || (!changed && !public_final);
     }
     Ok(result)
 }
@@ -631,7 +653,45 @@ fn names(directory: &Directory) -> Result<Vec<OsString>> {
     directory.manifest_names(MAX_SESSIONS)
 }
 
+fn is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(isocast_protocol::fs::is_replace_busy)
+    })
+}
+
+fn can_inspect_read_only(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+                    | std::io::ErrorKind::WouldBlock
+            ) || isocast_protocol::fs::is_replace_busy(io)
+        })
+    })
+}
+
+fn retry_busy<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut waits = isocast_protocol::fs::REPLACE_BACKOFF.iter();
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) => match waits.next() {
+                Some(wait) if is_busy(&error) => std::thread::sleep(*wait),
+                _ => return Err(error),
+            },
+        }
+    }
+}
+
 fn read_manifest(directory: &Directory, name: &OsStr) -> Result<(Value, SessionManifest)> {
+    retry_busy(|| read_manifest_once(directory, name))
+}
+
+fn read_manifest_once(directory: &Directory, name: &OsStr) -> Result<(Value, SessionManifest)> {
     let file = directory.open_for_read(name)?;
     if file.metadata()?.len() > MAX_MANIFEST as u64 {
         bail!("manifest exceeds 4 MiB");
@@ -985,6 +1045,182 @@ mod tests {
         );
         assert_eq!(recovered.sessions[0].recording.files[0].frames, Some(540));
         assert!(!recovered.sessions[0].recording.errors.is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn unreadable_sidecar_and_blocked_publish_mark_incomplete_without_downgrade() {
+        let folder = std::env::temp_dir().join(format!(
+            "isocast-sidecar-io-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("take.session.json");
+        let sidecar = folder.join("take.session.json.final");
+        let initial: SessionManifest = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "setup": "sidecar-io",
+            "status": "recording",
+            "started_at": "2026-12-23T00:00:00Z",
+            "host_time_ns": 7,
+            "files": [],
+            "errors": []
+        }))
+        .unwrap();
+        let before = serde_json::to_vec_pretty(&initial).unwrap();
+        std::fs::write(&path, &before).unwrap();
+
+        // Read-only orphan listing must not create .isocast.lock.
+        assert_eq!(
+            interrupted_sessions(&folder, false).unwrap(),
+            [path.clone()]
+        );
+        assert!(!folder.join(".isocast.lock").exists());
+
+        let wrapped = anyhow::Error::from(std::io::Error::from_raw_os_error(32)).context("outer");
+        assert_eq!(is_busy(&wrapped), cfg!(windows));
+
+        // Non-mismatch sidecar errors defer recovery instead of rewriting the
+        // manifest to interrupted and permanently ignoring .final.
+        std::fs::write(&sidecar, b"not-json").unwrap();
+        let deferred = recover_directory(&folder).unwrap();
+        assert!(deferred.incomplete);
+        assert!(deferred.sessions.is_empty());
+        assert_eq!(deferred.warnings.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"not-json");
+
+        let mut finished = initial;
+        finished.status = SessionStatus::Complete;
+        finished.duration_seconds = Some(5.0);
+        std::fs::write(&sidecar, serde_json::to_vec_pretty(&finished).unwrap()).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&sidecar)
+                .unwrap();
+            let locked = recover_directory(&folder).unwrap();
+            assert!(locked.incomplete && locked.sessions.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            drop(lock);
+
+            let reader = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 2)
+                .open(&path)
+                .unwrap();
+            let held = recover_directory(&folder).unwrap();
+            assert!(held.incomplete && held.sessions.is_empty());
+            assert_eq!(held.warnings.len(), 1);
+            drop(reader);
+        }
+
+        let done = recover_directory(&folder).unwrap();
+        assert!(!done.incomplete && done.sessions.is_empty() && done.warnings.is_empty());
+        let saved: SessionManifest =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, finished);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
+    fn single_scan_recovery_repairs_and_verifies_read_only_complete_file() {
+        let folder = std::env::temp_dir().join(format!(
+            "isocast-single-scan-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let movie = folder.join("program.mp4");
+        let avcc = vec![
+            1, 0x64, 0, 0x1f, 0xff, 0xe1, 0, 2, 0x67, 0x64, 1, 0, 2, 0x68, 0xeb,
+        ];
+        let mut writer =
+            mp4::Writer::create(&movie, isocast_protocol::Container::Mp4, UNIX_EPOCH).unwrap();
+        writer
+            .set_tracks(vec![mp4::Track {
+                kind: mp4::TrackKind::Video {
+                    width: 160,
+                    height: 90,
+                },
+                timescale: 30_000,
+                sample_entry: mp4::video_sample_entry(
+                    *b"avc1",
+                    160,
+                    90,
+                    24,
+                    "H.264",
+                    &[(*b"avcC", avcc)],
+                )
+                .unwrap(),
+                skip: 0,
+                fragment_shift: 0,
+            }])
+            .unwrap();
+        writer
+            .write_fragment(&[mp4::FragmentTrack {
+                samples: &[(4, 0, 1000, true)],
+                data: &[1, 2, 3, 4],
+            }])
+            .unwrap();
+        writer.abandon();
+
+        let manifest = serde_json::json!({
+            "version": 1,
+            "setup": "single-scan",
+            "status": "recording",
+            "started_at": "2026-12-23T00:00:00Z",
+            "host_time_ns": 1,
+            "errors": [],
+            "files": [{
+                "path": "program.mp4",
+                "source": "program",
+                "kind": "program",
+                "width": 160,
+                "height": 90,
+                "fps": 30,
+                "audio": [],
+                "start_offset_seconds": 0.0
+            }]
+        });
+        std::fs::write(
+            folder.join("take.session.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let first = recover_directory(&folder).unwrap();
+        assert!(!first.incomplete && first.warnings.is_empty());
+        assert_eq!(first.sessions.len(), 1);
+        assert!(first.sessions[0].newly_detected);
+        assert_eq!(first.sessions[0].recording.files[0].frames, Some(1));
+
+        let mut perms = std::fs::metadata(&movie).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&movie, perms).unwrap();
+        let again = recover_directory(&folder).unwrap();
+        assert!(!again.incomplete && again.warnings.is_empty());
+        assert_eq!(again.sessions.len(), 1);
+        assert!(!again.sessions[0].newly_detected);
+        assert_eq!(again.sessions[0].recording.files[0].frames, Some(1));
+        #[cfg(windows)]
+        {
+            let mut perms = std::fs::metadata(&movie).unwrap().permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(&movie, perms).unwrap();
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

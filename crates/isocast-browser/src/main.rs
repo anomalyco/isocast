@@ -30,6 +30,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "linux", windows))]
+mod out;
 #[cfg(windows)]
 mod win;
 

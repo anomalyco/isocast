@@ -1,8 +1,13 @@
 //! Bounded CPU frame pools, uploaded to Vulkan for compositing. Rendered
 //! outputs keep their texture until the encoder reads them back.
 
+use std::future::Future;
+use std::pin::pin;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::task::{Context as TaskContext, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use isocast_engine::Time;
@@ -12,18 +17,90 @@ use isocast_engine::record::ProgramScaler;
 use crate::LinuxPlatform;
 
 const MAX_POOL_FRAMES: usize = 32;
+/// Spare idle buffers kept in a pool after a burst; excess slots are trimmed
+/// one per acquisition so normal jitter does not thrash allocations.
+const IDLE_POOL_FRAMES: usize = 4;
+const READBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The second field marks an estimated capture time on this delivery,
 /// independent of any later reuse of the same storage by the pool.
 #[derive(Clone)]
 pub struct Frame(Arc<Storage>, bool);
 
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // When only the pool and this last handle remain, release any cached
+        // CPU readback right away instead of keeping it while the slot is idle.
+        if self.0.rendered && Arc::strong_count(&self.0) <= 2 {
+            *self.0.readback.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+}
+
+struct CachedTexture {
+    gpu: Gpu,
+    texture: wgpu::Texture,
+    uploaded: bool,
+}
+
 struct Storage {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
     rendered: bool,
-    gpu: Mutex<Option<(Gpu, wgpu::Texture)>>,
+    /// Lock order: `readback` before `gpu`.
+    readback: Mutex<Option<Arc<Vec<u8>>>>,
+    gpu: Mutex<Option<CachedTexture>>,
+    #[cfg(test)]
+    uploads: AtomicU64,
+    #[cfg(test)]
+    readbacks: AtomicU64,
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut context = TaskContext::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn create_buffer_checked(gpu: &Gpu, desc: &wgpu::BufferDescriptor<'_>) -> Result<wgpu::Buffer> {
+    let max = gpu.device.limits().max_buffer_size;
+    ensure!(
+        desc.size <= max,
+        "GPU readback buffer size {} exceeds the GPU's limit of {max}",
+        desc.size
+    );
+    let val_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let oom_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let buffer = gpu.device.create_buffer(desc);
+    let oom = block_on(oom_scope.pop());
+    let val = block_on(val_scope.pop());
+    if let Some(err) = oom.or(val) {
+        bail!(
+            "GPU could not create {}-byte readback buffer: {err}",
+            desc.size
+        );
+    }
+    Ok(buffer)
+}
+
+fn pack_bgra(bytes: &[u8], stride: usize, row: usize, height: usize) -> Option<Arc<Vec<u8>>> {
+    let len = row.checked_mul(height)?;
+    let mut packed = Vec::new();
+    packed.try_reserve_exact(len).ok()?;
+    if stride == row {
+        packed.extend_from_slice(&bytes[..len]);
+    } else {
+        for line in bytes.chunks_exact(stride).take(height) {
+            packed.extend_from_slice(&line[..row]);
+        }
+    }
+    Some(Arc::new(packed))
 }
 
 /// Owned by one synchronous reader. A failed mapping is never reused.
@@ -86,6 +163,10 @@ impl Frame {
     }
 
     fn texture(&self, gpu: &Gpu, target: bool) -> Result<wgpu::Texture> {
+        if target {
+            // Re-rendering invalidates any cached CPU readback (lock order: readback before gpu).
+            *self.0.readback.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
         let mut cached = self
             .0
             .gpu
@@ -95,13 +176,13 @@ impl Frame {
             ensure!(
                 cached
                     .as_ref()
-                    .is_some_and(|(owner, _)| owner.device == gpu.device),
+                    .is_some_and(|entry| entry.gpu.device == gpu.device),
                 "rendered Linux frame belongs to an unavailable GPU; wait for a new picture"
             );
         }
         if cached
             .as_ref()
-            .is_none_or(|(owner, _)| owner.device != gpu.device)
+            .is_none_or(|entry| entry.gpu.device != gpu.device)
         {
             // Synthetic source pools outlive a lost device. Recreate their
             // textures for the replacement compositor, never submit a texture
@@ -123,9 +204,31 @@ impl Frame {
                     | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })?;
-            *cached = Some((gpu.clone(), texture));
+            *cached = Some(CachedTexture {
+                gpu: gpu.clone(),
+                texture,
+                uploaded: false,
+            });
         }
-        Ok(cached.as_ref().expect("created texture").1.clone())
+        let entry = cached.as_mut().expect("created texture");
+        if !self.0.rendered && !target && !entry.uploaded {
+            // Storage::pixels is immutable while shared; upload once per draw
+            // and device, under the lock so concurrent importers share it.
+            gpu.queue.write_texture(
+                entry.texture.as_image_copy(),
+                &self.0.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.width() * 4),
+                    rows_per_image: Some(self.height()),
+                },
+                entry.texture.size(),
+            );
+            entry.uploaded = true;
+            #[cfg(test)]
+            self.0.uploads.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(entry.texture.clone())
     }
 
     /// Packed BGRA. A CPU source needs no GPU round trip. Render targets
@@ -149,38 +252,54 @@ impl Frame {
         readback: &mut Readback,
         consume: impl FnOnce(&[u8], usize) -> T,
     ) -> Result<T> {
+        let row = self.width() * 4;
+        let row_usize = row as usize;
         if !self.0.rendered {
-            return Ok(consume(&self.0.pixels, self.width() as usize * 4));
+            return Ok(consume(&self.0.pixels, row_usize));
+        }
+        // Serialize readbacks of one rendered frame so concurrent outputs
+        // (recording, stream, virtual camera, preview) share a single GPU copy.
+        let mut cached_readback = self.0.readback.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(bytes) = cached_readback.clone() {
+            drop(cached_readback);
+            return Ok(consume(&bytes, row_usize));
         }
         let (gpu, texture) = self
             .0
             .gpu
             .lock()
             .map_err(|_| anyhow::anyhow!("Linux frame GPU lock poisoned"))?
-            .clone()
+            .as_ref()
+            .map(|entry| (entry.gpu.clone(), entry.texture.clone()))
             .context("frame was never rendered")?;
-        let row = self.width() * 4;
         let padded =
             row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let size = u64::from(padded) * u64::from(self.height());
-        let staging = readback
+        let staging = match readback
             .0
             .take()
             .filter(|s| s.device == gpu.device && s.buffer.size() == size)
-            .unwrap_or_else(|| {
-                let (send, receive) = mpsc::sync_channel(1);
-                Staging {
-                    device: gpu.device.clone(),
-                    buffer: gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        {
+            Some(staging) => staging,
+            None => {
+                let buffer = create_buffer_checked(
+                    &gpu,
+                    &wgpu::BufferDescriptor {
                         label: Some("Linux BGRA readback"),
                         size,
                         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                         mapped_at_creation: false,
-                    }),
+                    },
+                )?;
+                let (send, receive) = mpsc::sync_channel(1);
+                Staging {
+                    device: gpu.device.clone(),
+                    buffer,
                     send,
                     receive,
                 }
-            });
+            }
+        };
         let buffer = &staging.buffer;
         let mut commands = gpu.device.create_command_encoder(&Default::default());
         commands.copy_texture_to_buffer(
@@ -202,25 +321,79 @@ impl Frame {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = send.send(result);
             });
-        gpu.device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(Duration::from_secs(2)),
-            })
-            .context("Linux frame readback GPU wait")?;
-        staging
-            .receive
-            .recv_timeout(Duration::from_secs(2))
-            .context("Linux frame readback callback timed out")??;
+        wait_for_map(&gpu.device, submission, &staging.receive)?;
+        #[cfg(test)]
+        self.0.readbacks.fetch_add(1, Ordering::Relaxed);
         let mapped = buffer
             .slice(..)
             .get_mapped_range()
             .context("mapping Linux frame readback")?;
+        // Only pay for a cached CPU copy when another holder (beyond the pool
+        // and this caller) may also read the same rendered frame back.
+        if Arc::strong_count(&self.0) > 2
+            && let Some(packed) =
+                pack_bgra(&mapped, padded as usize, row_usize, self.height() as usize)
+        {
+            *cached_readback = Some(packed.clone());
+            drop(mapped);
+            buffer.unmap();
+            readback.0 = Some(staging);
+            drop(cached_readback);
+            return Ok(consume(&packed, row_usize));
+        }
         let result = consume(&mapped, padded as usize);
         drop(mapped);
         buffer.unmap();
         readback.0 = Some(staging);
         Ok(result)
+    }
+}
+
+fn wait_for_map(
+    device: &wgpu::Device,
+    submission: wgpu::SubmissionIndex,
+    receive: &mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+) -> Result<()> {
+    let deadline = Instant::now() + READBACK_TIMEOUT;
+    let mut wait_for = Some(submission);
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .context("Linux frame readback callback timed out")?;
+        let polled = if let Some(index) = wait_for.take() {
+            device.poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: Some(remaining),
+            })
+        } else {
+            device.poll(wgpu::PollType::Poll)
+        };
+        match polled {
+            Ok(_) => {}
+            Err(wgpu::PollError::Timeout) => bail!("Linux frame readback GPU wait timed out"),
+            Err(err) => return Err(err).context("Linux frame readback GPU wait"),
+        }
+        match receive.try_recv() {
+            Ok(mapped) => return Ok(mapped?),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                bail!("Linux frame readback callback disconnected");
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let pause = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(1));
+        if pause.is_zero() {
+            bail!("Linux frame readback callback timed out");
+        }
+        match receive.recv_timeout(pause) {
+            Ok(mapped) => return Ok(mapped?),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("Linux frame readback callback disconnected");
+            }
+        }
     }
 }
 
@@ -261,6 +434,20 @@ impl FramePool {
             .iter()
             .position(|frame| Arc::strong_count(frame) == 1)
         {
+            let idle = self
+                .buffers
+                .iter()
+                .filter(|frame| Arc::strong_count(frame) == 1)
+                .count();
+            if idle > IDLE_POOL_FRAMES + 1
+                && let Some(extra) = self
+                    .buffers
+                    .iter()
+                    .rposition(|frame| Arc::strong_count(frame) == 1)
+                && extra != index
+            {
+                self.buffers.swap_remove(extra);
+            }
             return Ok(Some(&mut self.buffers[index]));
         }
         if self.buffers.len() == MAX_POOL_FRAMES {
@@ -271,7 +458,12 @@ impl FramePool {
             height: self.height,
             pixels: Vec::new(),
             rendered: false,
+            readback: Mutex::new(None),
             gpu: Mutex::new(None),
+            #[cfg(test)]
+            uploads: AtomicU64::new(0),
+            #[cfg(test)]
+            readbacks: AtomicU64::new(0),
         }));
         Ok(self.buffers.last_mut())
     }
@@ -294,6 +486,13 @@ impl isocast_engine::FramePool for FramePool {
             storage.pixels.resize(len, 0);
         }
         storage.rendered = false;
+        *storage
+            .readback
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(cached) = storage.gpu.get_mut().unwrap_or_else(|p| p.into_inner()) {
+            cached.uploaded = false;
+        }
         draw(&mut storage.pixels, storage.width as usize * 4);
         Ok(Some(Frame(buffer.clone(), false)))
     }
@@ -305,6 +504,13 @@ impl isocast_engine::FramePool for FramePool {
         let storage = Arc::get_mut(buffer).context("Linux frame pool: buffer is still shared")?;
         storage.pixels = Vec::new();
         storage.rendered = true;
+        *storage
+            .readback
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(cached) = storage.gpu.get_mut().unwrap_or_else(|p| p.into_inner()) {
+            cached.uploaded = false;
+        }
         Ok(Some(Frame(buffer.clone(), false)))
     }
 }
@@ -316,25 +522,13 @@ impl FrameImporter for Importer {
 
     fn import(&mut self, frame: &Frame) -> Result<GpuFrame> {
         let texture = frame.texture(&self.0, false)?;
-        if !frame.0.rendered {
-            self.0.queue.write_texture(
-                texture.as_image_copy(),
-                &frame.0.pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(frame.width() * 4),
-                    rows_per_image: Some(frame.height()),
-                },
-                texture.size(),
-            );
-        }
         Ok(GpuFrame {
             width: frame.width(),
             height: frame.height(),
             pixels: if frame.0.rendered {
-                GpuPixels::Premultiplied(texture.clone())
+                GpuPixels::Premultiplied(texture)
             } else {
-                GpuPixels::Rgb(texture.clone())
+                GpuPixels::Rgb(texture)
             },
         })
     }
@@ -450,5 +644,78 @@ mod tests {
             })
             .unwrap();
         assert!(converted);
+    }
+
+    #[test]
+    fn pool_shrinks_idle_buffers_after_burst() {
+        let mut pool = FramePool::new(16, 16).unwrap();
+        let frames: Vec<_> = (0..MAX_POOL_FRAMES)
+            .map(|_| pool.take().unwrap().unwrap())
+            .collect();
+        assert_eq!(pool.buffers.len(), MAX_POOL_FRAMES);
+        drop(frames);
+        for _ in 0..MAX_POOL_FRAMES {
+            let _frame = pool.take().unwrap().unwrap();
+        }
+        assert_eq!(pool.buffers.len(), IDLE_POOL_FRAMES + 1);
+    }
+
+    #[test]
+    fn cpu_frame_uploads_once_and_shared_render_readback_is_cached() {
+        let gpu = Gpu::new().unwrap();
+        let mut a = Importer(gpu.clone());
+        let mut b = Importer(gpu.clone());
+        let mut pool = FramePool::new(18, 10).unwrap();
+        let frame = pool.draw(&mut |pixels, _| pixels.fill(7)).unwrap().unwrap();
+        a.import(&frame).unwrap();
+        b.import(&frame).unwrap();
+        b.import_cached(&frame).unwrap();
+        assert_eq!(frame.0.uploads.load(Ordering::Relaxed), 1);
+        drop(frame);
+        let recycled = pool.draw(&mut |pixels, _| pixels.fill(9)).unwrap().unwrap();
+        a.import(&recycled).unwrap();
+        assert_eq!(recycled.0.uploads.load(Ordering::Relaxed), 2);
+        drop(recycled);
+
+        let rendered = pool.take().unwrap().unwrap();
+        let shared = rendered.clone();
+        let texture = a.target(&rendered).unwrap();
+        let view = texture.create_view(&Default::default());
+        let mut commands = gpu.device.create_command_encoder(&Default::default());
+        {
+            let _pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Linux shared readback test"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::GREEN),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        gpu.queue.submit([commands.finish()]);
+        let first = rendered.read_bgra().unwrap();
+        let second = shared.read_bgra().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(rendered.0.readbacks.load(Ordering::Relaxed), 1);
+        drop((rendered, shared));
+        let next = pool.take().unwrap().unwrap();
+        assert!(next.0.readback.lock().unwrap().is_none());
+        assert!(
+            create_buffer_checked(
+                &gpu,
+                &wgpu::BufferDescriptor {
+                    label: Some("oversized"),
+                    size: gpu.device.limits().max_buffer_size.saturating_add(1),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                },
+            )
+            .is_err()
+        );
     }
 }
