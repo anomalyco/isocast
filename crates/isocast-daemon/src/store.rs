@@ -753,7 +753,10 @@ impl Versioned for Profile {
 /// only if its text changed. The profile keeps the name its file has (a
 /// rename may have come after the change).
 pub fn write(target: &Target, setup: &Setup, parts: Parts) -> Result<()> {
-    let existing = read_profile(&target.profile).ok();
+    let existing = parts
+        .profile
+        .then(|| read_profile(&target.profile).ok())
+        .flatten();
     let profile_name = existing
         .as_ref()
         .map(|profile| profile.name.clone())

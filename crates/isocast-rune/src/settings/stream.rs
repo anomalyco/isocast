@@ -6,7 +6,7 @@ use isocast_protocol::api::{Method, StreamKeyParams, StreamKeyTarget};
 use isocast_protocol::stream::{
     AUDIO_BITRATES, Destination, MAIN_DESTINATION, MAX_DESTINATIONS, RateControl,
     StreamDestination, StreamService, StreamSettings, StreamState, StreamStatus,
-    canvas_key_account,
+    canvas_key_account, key_account,
 };
 use isocast_protocol::{CanvasId, Setup};
 use serde_json::json;
@@ -223,15 +223,25 @@ fn key_action(s: &mut App, remove: bool) {
         s.settings.error = "Enter a valid server without the stream key first.".into();
         return;
     }
+    // Keep `None` for standard and official preset ingests (including Kick's
+    // bare account); forward `server` only for `custom` or an explicit
+    // override that scopes to a distinct credential account.
+    let server = settings
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|&url| {
+            !url.is_empty()
+                && (settings.service == StreamService::Custom
+                    || key_account(settings.service, Some(url))
+                        != key_account(settings.service, None))
+        })
+        .map(str::to_owned);
     let target = StreamKeyTarget {
         canvas: editor.canvas,
         destination: (dest.id != MAIN_DESTINATION).then_some(dest.id),
         service: Some(settings.service),
-        server: if settings.service == StreamService::Custom {
-            settings.server
-        } else {
-            None
-        },
+        server,
         revision: Some(s.session.revision),
     };
     let method = if remove {
@@ -251,18 +261,34 @@ fn key_action(s: &mut App, remove: bool) {
     editor.busy = true;
     s.settings.error.clear();
     s.call(method, move |s, result| {
-        if result.is_ok() {
+        let error = result.as_ref().err().map(|err| {
+            if err.is_stale() {
+                "The setup changed. Reopen Settings and check the destination.".to_owned()
+            } else {
+                format!(
+                    "Couldn’t update the stream key in the engine’s {}.",
+                    engine::words().credential_store
+                )
+            }
+        });
+        if error.is_none() {
             s.refresh_status();
         }
         if !current(s, generation) {
+            if let Some(message) = error {
+                s.error(message);
+            }
             return;
         }
         let Some(d) = &mut s.settings.draft else {
+            if let Some(message) = error {
+                s.error(message);
+            }
             return;
         };
         d.broadcast.busy = false;
-        match result {
-            Ok(_) => {
+        match error {
+            None => {
                 d.broadcast.saved.insert(dest.key_account, !remove);
                 s.toast(if remove {
                     "Stream key removed"
@@ -270,16 +296,7 @@ fn key_action(s: &mut App, remove: bool) {
                     "Stream key saved"
                 });
             }
-            Err(err) => {
-                s.settings.error = if err.is_stale() {
-                    "The setup changed. Reopen Settings and check the destination.".into()
-                } else {
-                    format!(
-                        "Couldn’t update the stream key in the engine’s {}.",
-                        engine::words().credential_store
-                    )
-                };
-            }
+            Some(message) => s.settings.error = message,
         }
     });
 }

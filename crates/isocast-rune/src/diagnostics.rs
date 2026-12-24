@@ -35,6 +35,12 @@ pub fn open(s: &mut App) {
     checks::refresh(s);
 }
 
+fn ensure_devices(s: &mut App) {
+    if s.connected() && s.session.devices.is_none() {
+        s.load_devices();
+    }
+}
+
 fn switch(s: &mut App, page: &str) {
     if s.dialog == page {
         return;
@@ -43,11 +49,15 @@ fn switch(s: &mut App, page: &str) {
     match page {
         CHECKS if s.diagnostics.checks.needs_check() => checks::refresh(s),
         RECOVERY => {
+            ensure_devices(s);
             status_changed(s);
             s.refresh_status();
         }
-        ERRORS => s.refresh_status(),
-        _ => {}
+        ERRORS => {
+            ensure_devices(s);
+            s.refresh_status();
+        }
+        _ => ensure_devices(s),
     }
 }
 

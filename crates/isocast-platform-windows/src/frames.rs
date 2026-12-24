@@ -1,23 +1,57 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
-use windows::Win32::Foundation::{GENERIC_ALL, HANDLE, HMODULE, LUID};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, GENERIC_ALL, HANDLE, HMODULE, LUID};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter1,
-    IDXGIFactory4, IDXGIResource1,
+    CreateDXGIFactory1, DXGI_ERROR_UNSUPPORTED, DXGI_SHARED_RESOURCE_READ,
+    DXGI_SHARED_RESOURCE_WRITE, IDXGIAdapter1, IDXGIFactory4, IDXGIResource1,
 };
-use windows::core::{Interface, PCWSTR};
+use windows::core::{HRESULT, Interface, PCWSTR};
 
 use crate::native::{Event, SharedHandle};
 use isocast_surfaces::generation::{Owner, RECEIPT_ID, registry};
 
 pub const MAX_POOL_FRAMES: usize = 32;
+pub(crate) const WARM_POOL_FRAMES: usize = 4;
+pub(crate) const IDLE_POOL_TTL: Duration = Duration::from_secs(3);
+
+/// Drop idle pool entries unused for at least `IDLE_POOL_TTL` (oldest first),
+/// keeping at least `WARM_POOL_FRAMES` total entries and never dropping busy
+/// entries. Preserves order so lower-index slots stay warm.
+pub(crate) fn trim_idle_pool<T>(
+    entries: &mut Vec<T>,
+    now: Instant,
+    is_idle: impl Fn(&T) -> bool,
+    last_used: impl Fn(&T) -> Instant,
+) {
+    while entries.len() > WARM_POOL_FRAMES {
+        let Some((index, _)) = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                is_idle(entry) && now.saturating_duration_since(last_used(entry)) >= IDLE_POOL_TTL
+            })
+            .min_by_key(|(_, entry)| last_used(entry))
+        else {
+            break;
+        };
+        entries.remove(index);
+    }
+}
+
+/// Adapters without a WDDM 1.2 video DDI reject `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`
+/// with one of these codes; never mask device removal or out-of-memory errors.
+pub(crate) fn retry_without_video_support(code: HRESULT) -> bool {
+    matches!(code, E_INVALIDARG | DXGI_ERROR_UNSUPPORTED | E_FAIL)
+}
 
 /// Check that a 2D texture's dimensions are within the D3D11 device's real
 /// feature-level limit before calling `CreateTexture2D`.
@@ -108,20 +142,39 @@ impl GraphicsDevice {
                     .position(|c| *c == 0)
                     .unwrap_or(desc.Description.len())],
             );
-            let mut device = None;
-            let mut context = None;
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .context("could not open the D3D11 capture device")?;
+            let create = |flags, levels: &[D3D_FEATURE_LEVEL]| {
+                let mut device = None;
+                let mut context = None;
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    flags,
+                    Some(levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .map(|()| (device, context))
+            };
+            let (device, context) = match create(
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                &[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0],
+            ) {
+                Ok(opened) => opened,
+                Err(error) if retry_without_video_support(error.code()) => {
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "D3D11 adapter {name} rejected VIDEO_SUPPORT ({error}); retrying with BGRA_SUPPORT only"
+                    );
+                    create(D3D11_CREATE_DEVICE_BGRA_SUPPORT, &[D3D_FEATURE_LEVEL_11_0])
+                        .context("could not open the D3D11 capture device")?
+                }
+                Err(error) => {
+                    return Err(error).context("could not open the D3D11 capture device");
+                }
+            };
             let raw: ID3D11Device5 = device.context("D3D11 returned no device")?.cast()?;
             raw.SetPrivateDataInterface(
                 &RECEIPT_ID,
@@ -407,6 +460,13 @@ impl Frame {
         self.slot.shared.handle()
     }
 
+    /// Weak reference to the underlying NT handle, not to `Slot`, so
+    /// `Arc::get_mut(&mut self.slot)` in `render` keeps succeeding and
+    /// broker-cached textures stay alive across per-frame `Slot`s.
+    pub(crate) fn shared_handle_weak(&self) -> Weak<SharedHandle> {
+        Arc::downgrade(&self.slot.shared)
+    }
+
     pub(crate) fn shared_fence(&self) -> HANDLE {
         self.device.0.shared_fence.handle()
     }
@@ -514,10 +574,15 @@ impl Frame {
     }
 }
 
+struct PooledSlot {
+    slot: Arc<Slot>,
+    last_used: Instant,
+}
+
 /// Bounded owned GPU frames, shared across sizes and pixel formats.
 pub struct TexturePool {
     device: GraphicsDevice,
-    slots: Vec<Arc<Slot>>,
+    slots: Vec<PooledSlot>,
     _owner: Owner,
 }
 
@@ -615,6 +680,48 @@ impl TexturePool {
         self.upload(PixelFormat::Bgra8, width, height, bytes, pitch)
     }
 
+    fn acquire_slot(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+    ) -> Result<Option<Arc<Slot>>> {
+        let completed = self.device.completed()?;
+        let now = Instant::now();
+        let is_idle = |entry: &PooledSlot| {
+            Arc::strong_count(&entry.slot) == 1
+                && entry.slot.ready.load(Ordering::Acquire) <= completed
+        };
+        // Discard only idle old-size/format textures; retained pictures keep
+        // their layout and still count toward the same 32-frame bound.
+        self.slots.retain(|entry| {
+            (entry.slot.width == width
+                && entry.slot.height == height
+                && entry.slot.format == format)
+                || !is_idle(entry)
+        });
+        if let Some(entry) = self.slots.iter_mut().find(|entry| {
+            entry.slot.width == width
+                && entry.slot.height == height
+                && entry.slot.format == format
+                && is_idle(entry)
+        }) {
+            entry.last_used = now;
+            let slot = entry.slot.clone();
+            trim_idle_pool(&mut self.slots, now, is_idle, |entry| entry.last_used);
+            return Ok(Some(slot));
+        }
+        if self.slots.len() == MAX_POOL_FRAMES {
+            return Ok(None);
+        }
+        let slot = Slot::new(&self.device, width, height, format, false)?;
+        self.slots.push(PooledSlot {
+            slot: slot.clone(),
+            last_used: now,
+        });
+        Ok(Some(slot))
+    }
+
     fn upload(
         &mut self,
         format: PixelFormat,
@@ -623,27 +730,8 @@ impl TexturePool {
         bytes: &[u8],
         pitch: u32,
     ) -> Result<Option<Frame>> {
-        let completed = self.device.completed()?;
-        self.slots.retain(|slot| {
-            (slot.width == width && slot.height == height && slot.format == format)
-                || Arc::strong_count(slot) > 1
-                || slot.ready.load(Ordering::Acquire) > completed
-        });
-        let slot = self.slots.iter().find(|slot| {
-            slot.width == width
-                && slot.height == height
-                && slot.format == format
-                && Arc::strong_count(slot) == 1
-                && slot.ready.load(Ordering::Acquire) <= completed
-        });
-        let slot = match slot {
-            Some(slot) => slot.clone(),
-            None if self.slots.len() == MAX_POOL_FRAMES => return Ok(None),
-            None => {
-                let slot = Slot::new(&self.device, width, height, format, false)?;
-                self.slots.push(slot.clone());
-                slot
-            }
+        let Some(slot) = self.acquire_slot(width, height, format)? else {
+            return Ok(None);
         };
         let mut submit = self.device.0.submit.lock();
         let value = submit.next;
@@ -753,29 +841,8 @@ impl TexturePool {
         {
             bail!("NV12 copy source and visible dimensions must be even");
         }
-        let completed = self.device.completed()?;
-        // Discard only idle old-size/format textures; retained pictures keep
-        // their layout and still count toward the same 32-frame bound.
-        self.slots.retain(|slot| {
-            (slot.width == width && slot.height == height && slot.format == format)
-                || Arc::strong_count(slot) > 1
-                || slot.ready.load(Ordering::Acquire) > completed
-        });
-        let slot = self.slots.iter().find(|slot| {
-            slot.width == width
-                && slot.height == height
-                && slot.format == format
-                && Arc::strong_count(slot) == 1
-                && slot.ready.load(Ordering::Acquire) <= completed
-        });
-        let slot = match slot {
-            Some(slot) => slot.clone(),
-            None if self.slots.len() == MAX_POOL_FRAMES => return Ok(None),
-            None => {
-                let slot = Slot::new(&self.device, width, height, format, false)?;
-                self.slots.push(slot.clone());
-                slot
-            }
+        let Some(slot) = self.acquire_slot(width, height, format)? else {
+            return Ok(None);
         };
         let mut submit = self.device.0.submit.lock();
         let value = submit.next;

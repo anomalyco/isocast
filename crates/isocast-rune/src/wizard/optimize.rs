@@ -223,7 +223,15 @@ fn apply(s: &mut App) {
         Method::Apply(Box::new(params)),
         move |s, applied: Applied| {
             s.history.made(applied.version.as_deref(), applied.revision);
-            if s.session.revision == revision && !s.session.editing() {
+            // `wizard::call` skips this closure on error or when the wizard is
+            // closed; also skip no-op or gapped applies so `remember(None)`
+            // never leaves a dangling step to capture a later external edit.
+            if revision.checked_add(1) == Some(applied.revision)
+                && !applied.changes.is_empty()
+                && s.session.revision == revision
+                && !s.session.editing()
+                && !s.session.confirmed_gap
+            {
                 s.session.remember(None);
             }
             s.reload();

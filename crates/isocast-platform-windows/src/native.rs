@@ -219,50 +219,76 @@ pub struct RecordingPowerGuard {
     applied: u32,
 }
 
+fn apply_power_policy(
+    query: impl FnOnce(&mut PROCESS_POWER_THROTTLING_STATE) -> windows::core::Result<()>,
+    mut set: impl FnMut(&PROCESS_POWER_THROTTLING_STATE) -> windows::core::Result<()>,
+) -> Result<Option<(PROCESS_POWER_THROTTLING_STATE, u32)>> {
+    let mut previous = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ..Default::default()
+    };
+    if let Err(error) = query(&mut previous) {
+        if error.code() != E_INVALIDARG {
+            return Err(error).context("read recording power policy");
+        }
+        // Windows 10 rejects GetProcessInformation(ProcessPowerThrottling) with
+        // E_INVALIDARG even though SetProcessInformation works since 1709.
+        // Restore zero masks (system-managed default) when the last lease drops.
+        previous = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+    }
+    let mut applied =
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    let policy = |flags: u32| PROCESS_POWER_THROTTLING_STATE {
+        Version: previous.Version,
+        ControlMask: previous.ControlMask | flags,
+        StateMask: previous.StateMask & !flags,
+    };
+    if let Err(error) = set(&policy(applied)) {
+        if error.code() != E_INVALIDARG {
+            return Err(error).context("set recording power policy");
+        }
+        // IGNORE_TIMER_RESOLUTION is not available on every Windows 10 build.
+        // Retry EXECUTION_SPEED alone; if that is also rejected with
+        // E_INVALIDARG, leave the policy untouched.
+        applied = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        if let Err(error) = set(&policy(applied)) {
+            if error.code() == E_INVALIDARG {
+                return Ok(None);
+            }
+            return Err(error).context("set recording execution-speed policy");
+        }
+    }
+    Ok(Some((previous, applied)))
+}
+
 impl RecordingPowerGuard {
-    /// `None` when the OS cannot query the policy to restore (notably Windows
-    /// 10). Leave it untouched rather than guessing a prior/default policy.
+    /// `None` when the OS rejects power-throttling control with `E_INVALIDARG`.
+    /// When `GetProcessInformation` returns `E_INVALIDARG` (Windows 10), still
+    /// opts out of throttling and restores zero masks on the last drop.
     pub fn new() -> Result<Option<Self>> {
         let mut state = power_state().lock();
         if state.users == 0 {
             // If a prior restore failed, retain/retry its original snapshot,
             // never overwrite it with our own still-active policy.
             state.restore()?;
-            let mut previous = PROCESS_POWER_THROTTLING_STATE {
-                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                ..Default::default()
+            let Some((previous, applied)) = apply_power_policy(
+                |previous| unsafe {
+                    GetProcessInformation(
+                        GetCurrentProcess(),
+                        ProcessPowerThrottling,
+                        (previous as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
+                        std::mem::size_of_val(previous) as u32,
+                    )
+                },
+                set_power,
+            )?
+            else {
+                return Ok(None);
             };
-            let queried = unsafe {
-                GetProcessInformation(
-                    GetCurrentProcess(),
-                    ProcessPowerThrottling,
-                    (&mut previous as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
-                    std::mem::size_of_val(&previous) as u32,
-                )
-            };
-            if let Err(error) = queried {
-                if error.code() == E_INVALIDARG {
-                    return Ok(None);
-                }
-                return Err(error).context("read recording power policy");
-            }
-            let mut applied = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-            let policy = |flags: u32| PROCESS_POWER_THROTTLING_STATE {
-                Version: previous.Version,
-                ControlMask: previous.ControlMask | flags,
-                StateMask: previous.StateMask & !flags,
-            };
-            if let Err(error) = set_power(&policy(applied)) {
-                if error.code() != E_INVALIDARG {
-                    return Err(error).context("set recording power policy");
-                }
-                // IGNORE_TIMER_RESOLUTION is not available on every Windows
-                // 10 build. Report the applied mask; do not claim that flag
-                // worked, or disable unrelated controls to make a call pass.
-                applied = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-                set_power(&policy(applied)).context("set recording execution-speed policy")?;
-            }
             state.previous = Some(previous);
             state.applied = applied;
         }
@@ -312,5 +338,43 @@ mod tests {
         assert_eq!(low_priority_class(HIGH_PRIORITY_CLASS.0), None);
         assert_eq!(low_priority_class(REALTIME_PRIORITY_CLASS.0), None);
         assert_eq!(low_priority_class(0), None);
+    }
+
+    #[test]
+    fn power_policy_falls_back_to_execution_speed_and_zero_restore_on_invalid_arg() {
+        let invalid = || Err(windows::core::Error::from_hresult(E_INVALIDARG));
+        let mut seen = Vec::new();
+        let (previous, applied) = apply_power_policy(
+            |_| invalid(),
+            |state| {
+                seen.push((state.ControlMask, state.StateMask));
+                if state.ControlMask & PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION != 0 {
+                    invalid()
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap()
+        .expect("execution speed accepted");
+        assert_eq!(previous.Version, PROCESS_POWER_THROTTLING_CURRENT_VERSION);
+        assert_eq!((previous.ControlMask, previous.StateMask), (0, 0));
+        assert_eq!(applied, PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1], (PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0));
+
+        assert!(
+            apply_power_policy(|_| invalid(), |_| invalid())
+                .unwrap()
+                .is_none()
+        );
+        let other_err = windows::Win32::Foundation::E_FAIL;
+        assert!(
+            apply_power_policy(
+                |_| Err(windows::core::Error::from_hresult(other_err)),
+                |_| Ok(()),
+            )
+            .is_err()
+        );
     }
 }

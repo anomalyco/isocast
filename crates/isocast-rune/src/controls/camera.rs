@@ -71,10 +71,18 @@ pub(crate) fn open(s: &mut App) {
 }
 
 fn toggle(s: &mut App) {
-    if s.pressed_twice("camera") || !can_toggle(s) {
+    if !can_toggle(s) {
         return;
     }
     let start = !on(s);
+    if start {
+        if s.pressed_twice("camera") {
+            return;
+        }
+    } else {
+        // Never suppress stopping the virtual camera.
+        s.note_pressed("camera");
+    }
     let before = s.session.vcam.clone();
     s.controls.starting_camera = start;
     s.session.busy_vcam = true;

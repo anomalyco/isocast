@@ -75,8 +75,65 @@ impl Child {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Prefer the optional standalone `isocast-projector` helper on macOS for a
+/// local engine (it presents `shared_frames` IOSurfaces without a Metal
+/// device). `ISOCAST_PROJECTOR_BIN=rune` forces the built-in viewer; any other
+/// non-empty value selects an explicit executable path.
+#[cfg(target_os = "macos")]
+fn projector_exe(
+    current: std::path::PathBuf,
+    local: bool,
+    override_bin: Option<&std::ffi::OsStr>,
+) -> std::path::PathBuf {
+    if !local {
+        return current;
+    }
+    if let Some(bin) = override_bin.filter(|b| !b.is_empty()) {
+        if bin == std::ffi::OsStr::new("rune") {
+            return current;
+        }
+        let path = std::path::PathBuf::from(bin);
+        if is_executable(&path) {
+            return path;
+        }
+        isocast_diagnostics::diagnostic!(
+            "warn";
+            "ISOCAST_PROJECTOR_BIN is not an executable file; using built-in projector"
+        );
+        return current;
+    }
+    let Some(dir) = current.parent() else {
+        return current;
+    };
+    let bundled = dir
+        .parent()
+        .map(|contents| contents.join("Helpers/isocast-projector"));
+    let sibling = dir.join("isocast-projector");
+    bundled
+        .into_iter()
+        .chain(std::iter::once(sibling))
+        .find(|path| is_executable(path))
+        .unwrap_or(current)
+}
+
 fn run(engine: &str, id: &str, target: &str, rx: Receiver<Projectors>) -> Result<()> {
-    let mut child = Command::new(std::env::current_exe()?)
+    let current = std::env::current_exe()?;
+    #[cfg(target_os = "macos")]
+    let exe = projector_exe(
+        current,
+        crate::engine::is_local() && engine == "local",
+        std::env::var_os("ISOCAST_PROJECTOR_BIN").as_deref(),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let exe = current;
+    let mut child = Command::new(exe)
         .env_remove("ISOCAST_ENGINE")
         .env(OWNER, id)
         .args(["--engine", engine, "--projector", target])

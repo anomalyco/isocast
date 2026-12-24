@@ -65,12 +65,18 @@ const NOMINAL_TICK: Duration = MicFrame::DURATION;
 ///
 /// Lock order: daemon state, then engine snapshots, then Mic watch.
 /// Both Mic watch locks are leaf locks: no engine calls or event publication
-/// while holding either, even when Cover has just cleared source health.
+/// while holding either, even when the engine stops and clears source health.
 #[derive(Default)]
 pub(crate) struct MicWatch {
     /// True whenever an alert is active or live rolling state has been
     /// accumulated; keeps idle / preview-only `Levels` ticks lock-free.
     has_state: AtomicBool,
+    /// Conservative hint that alerts are enabled and a recording session or
+    /// running/starting stream may exist. Refreshed under `state` and set
+    /// optimistically from lifecycle events so idle preview skips `state.read()`.
+    may_be_active: AtomicBool,
+    /// Mirrors `Detector::health_seeded` so live ticks lock `inner` once.
+    health_seeded: AtomicBool,
     ptt_cache: Mutex<PttCache>,
     inner: Mutex<Detector>,
 }
@@ -92,7 +98,9 @@ impl MicWatch {
         mic_frames: &[(String, MicFrame)],
         gate: &Cover,
     ) -> Vec<Event> {
-        let active = is_output_active(state);
+        self.may_be_active
+            .store(may_watch(state), Ordering::Release);
+        let (recording, active) = output_flags(state);
         if !active {
             if !self.has_state.load(Ordering::Acquire) {
                 return Vec::new();
@@ -121,14 +129,19 @@ impl MicWatch {
             return events;
         }
 
-        let needs_health = self.inner.lock().source_health.is_empty();
+        let seed_gen = if self.health_seeded.load(Ordering::Acquire) {
+            None
+        } else {
+            let detector = self.inner.lock();
+            (!detector.health_seeded).then_some(detector.engine_gen)
+        };
         let health = state
             .engine
             .as_ref()
-            .filter(|_| needs_health)
+            .filter(|_| seed_gen.is_some())
             .map(|engine| engine.info().sources);
         let edge = (gate.times(), gate.is_on());
-        let mut ctx = Context::from_state(state, setup, &self.ptt_cache, edge.1);
+        let mut ctx = Context::from_state_with(state, setup, &self.ptt_cache, edge.1, recording);
         if ctx.settings.silent_program_seconds > 0
             && ctx.programs.iter().any(|canvas| !canvas.is_main())
             && let Some(engine) = &state.engine
@@ -136,13 +149,18 @@ impl MicWatch {
             ctx.extra_peaks = engine.take_extra_program_peaks();
         }
         let mut detector = self.inner.lock();
-        if let Some(health) = health {
+        if let (Some(expected_gen), Some(health)) = (seed_gen, health)
+            && detector.engine_gen == expected_gen
+            && !detector.health_seeded
+        {
             for status in health {
                 // A SourceChanged callback may have arrived during info().
                 if !detector.source_health.contains_key(&status.source) {
                     detector.record_source_status(&status);
                 }
             }
+            detector.health_seeded = true;
+            self.health_seeded.store(true, Ordering::Release);
         }
         // A Cover change can cross the engine snapshots above. Discard that
         // tick rather than applying the old scene's levels to the new one.
@@ -164,6 +182,8 @@ impl MicWatch {
     /// Reconcile active alerts immediately after a setup, scene, pause, stop,
     /// stream, or hotkey-hold change (without waiting for the next `Levels` tick).
     pub(crate) fn sync_with_state(&self, state: &State, gate: &Cover) -> Vec<Event> {
+        self.may_be_active
+            .store(may_watch(state), Ordering::Release);
         if !self.has_state.load(Ordering::Acquire) {
             return Vec::new();
         }
@@ -204,11 +224,27 @@ impl MicWatch {
         events
     }
 
+    /// Cover is muting the microphones: drop rolling observations and active
+    /// alerts without wiping cached source health or `health_seeded`.
+    fn on_cover_muted(&self, gate: &Cover) -> Vec<Event> {
+        if !self.has_state.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut detector = self.inner.lock();
+        let mut events = detector.follow_cover(gate);
+        events.extend(detector.deactivate());
+        self.has_state.store(false, Ordering::Release);
+        events
+    }
+
     /// Clear all alerts and cached source health when the live engine stops.
     pub(crate) fn on_engine_stopped(&self) -> Vec<Event> {
         let mut detector = self.inner.lock();
         let events = detector.deactivate();
         detector.source_health.clear();
+        detector.health_seeded = false;
+        detector.engine_gen = detector.engine_gen.wrapping_add(1);
+        self.health_seeded.store(false, Ordering::Release);
         self.has_state.store(false, Ordering::Release);
         events
     }
@@ -235,9 +271,17 @@ impl Daemon {
         levels: &[AudioLevel],
         mic_frames: &[(String, MicFrame)],
     ) {
-        let alerts = if self.muted_by_cover() {
-            self.mic_watch.on_engine_stopped()
-        } else {
+        if self.muted_by_cover() {
+            let alerts = self.mic_watch.on_cover_muted(&self.cover.gate);
+            self.emit_audio_alerts(alerts);
+            return;
+        }
+        if !self.mic_watch.has_state.load(Ordering::Acquire)
+            && !self.mic_watch.may_be_active.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let alerts = {
             let state = self.state.read();
             self.mic_watch
                 .on_levels(&state, levels, mic_frames, &self.cover.gate)
@@ -249,7 +293,7 @@ impl Daemon {
     /// and publish any cleared `audio_alert` events.
     pub(crate) fn mic_watch_sync(&self) {
         let alerts = if self.muted_by_cover() {
-            self.mic_watch.on_engine_stopped()
+            self.mic_watch.on_cover_muted(&self.cover.gate)
         } else {
             let state = self.state.read();
             self.mic_watch.sync_with_state(&state, &self.cover.gate)
@@ -270,16 +314,35 @@ impl Daemon {
             }
             Event::SourceChanged { status } => self.mic_watch.on_source_changed(status),
             Event::EngineChanged { running: false } => self.mic_watch.on_engine_stopped(),
+            Event::Started { .. } | Event::EngineChanged { running: true } => {
+                self.mic_watch.may_be_active.store(true, Ordering::Release);
+                if let Some(state) = self.state.try_read() {
+                    self.mic_watch
+                        .may_be_active
+                        .store(may_watch(&state), Ordering::Release);
+                }
+                return;
+            }
             Event::SetupChanged { .. }
             | Event::SceneChanged { .. }
             | Event::CanvasSceneChanged { .. }
             | Event::RecordingPaused { .. }
             | Event::Stopped { .. }
             | Event::HotkeyFired { .. }
-            | Event::Stream { .. } => match self.state.try_read() {
-                Some(state) => self.mic_watch.sync_with_state(&state, &self.cover.gate),
-                None => Vec::new(),
-            },
+            | Event::Stream { .. } => {
+                if matches!(
+                    event,
+                    Event::SetupChanged { .. }
+                        | Event::RecordingPaused { .. }
+                        | Event::Stream { .. }
+                ) {
+                    self.mic_watch.may_be_active.store(true, Ordering::Release);
+                }
+                match self.state.try_read() {
+                    Some(state) => self.mic_watch.sync_with_state(&state, &self.cover.gate),
+                    None => Vec::new(),
+                }
+            }
             _ => return,
         };
         self.emit_audio_alerts(alerts);
@@ -297,9 +360,32 @@ impl Daemon {
 /// True while at least one stream is live or a recording is running and not
 /// paused (and not finalizing).
 pub(crate) fn is_output_active(state: &State) -> bool {
-    recording_active(state) || state.streams.iter().any(|(_, output)| {
+    output_flags(state).1
+}
+
+fn output_flags(state: &State) -> (bool, bool) {
+    let recording = recording_active(state);
+    let streaming = state.streams.iter().any(|(_, output)| {
         matches!(output, Output::Running(stream) if stream.governor_state() == StreamState::Live)
-    })
+    });
+    (recording, recording || streaming)
+}
+
+/// Conservative check for whether `mic_watch_on_levels` needs to inspect
+/// `State` (includes `Connecting` streams so async `Connecting -> Live` is
+/// never missed).
+fn may_watch(state: &State) -> bool {
+    let alerts_on = state
+        .setup
+        .as_ref()
+        .is_some_and(|setup| !setup.audio.alerts.is_all_off());
+    alerts_on
+        && (state.session.is_some()
+            || state.streams_starting > 0
+            || state
+                .streams
+                .iter()
+                .any(|(_, output)| matches!(output, Output::Running(_))))
 }
 
 fn recording_active(state: &State) -> bool {
@@ -393,7 +479,9 @@ struct SourceSnapshot {
     id: String,
     is_mic: bool,
     muted: bool,
+    held_muted: bool,
     in_program_audio: bool,
+    routed: bool,
     on_air: bool,
     on_break_scene: bool,
     has_ptt: bool,
@@ -416,7 +504,16 @@ impl Context {
         ptt_cache: &Mutex<PttCache>,
         covered: bool,
     ) -> Self {
-        let recording = recording_active(state);
+        Self::from_state_with(state, setup, ptt_cache, covered, recording_active(state))
+    }
+
+    fn from_state_with(
+        state: &State,
+        setup: &Setup,
+        ptt_cache: &Mutex<PttCache>,
+        covered: bool,
+        recording: bool,
+    ) -> Self {
         let recorded = |canvas: CanvasId| {
             if canvas.is_main() {
                 setup.recording.program.enabled
@@ -438,15 +535,34 @@ impl Context {
             .into_iter()
             .filter(|&canvas| (recording && recorded(canvas)) || streaming(canvas))
             .collect();
-        Self::for_programs(state, setup, ptt_cache, programs, covered)
+        Self::for_programs_with(state, setup, ptt_cache, programs, covered, recording)
     }
 
+    #[cfg(test)]
     fn for_programs(
         state: &State,
         setup: &Setup,
         ptt_cache: &Mutex<PttCache>,
         programs: Vec<CanvasId>,
         covered: bool,
+    ) -> Self {
+        Self::for_programs_with(
+            state,
+            setup,
+            ptt_cache,
+            programs,
+            covered,
+            recording_active(state),
+        )
+    }
+
+    fn for_programs_with(
+        state: &State,
+        setup: &Setup,
+        ptt_cache: &Mutex<PttCache>,
+        programs: Vec<CanvasId>,
+        covered: bool,
+        recording: bool,
     ) -> Self {
         // A follow-scene mic can be on a break on one canvas and absent
         // from the live scene on another. Only its own placements count.
@@ -489,15 +605,32 @@ impl Context {
             .iter()
             .filter(|source| source.kind.has_audio())
             .map(|source| {
-                let muted = held.get(&source.id).copied().unwrap_or(source.audio.muted);
+                let held_state = held.get(&source.id).copied();
+                let muted = held_state.unwrap_or(source.audio.muted);
+                let held_muted = held_state == Some(true);
+                let sends_out = source.audio.in_program();
+                let in_program_audio =
+                    sends_out && setup.recording.program.audio.contains(&source.id);
+                let in_iso_audio = recording
+                    && setup.recording.iso.enabled
+                    && setup.recording.iso.sources.iter().any(|video| {
+                        setup
+                            .recording
+                            .iso
+                            .source_audio
+                            .get(video)
+                            .or(setup.recording.iso.audio.as_ref())
+                            .is_some_and(|list| list.contains(&source.id))
+                    });
                 let global = !source.audio.follow_scene || (!covered && setup.scenes.is_empty());
                 let shown = shown_on_break.get(source.id.as_str());
                 SourceSnapshot {
                     id: source.id.clone(),
                     is_mic: matches!(source.kind, SourceKind::Microphone(_)),
                     muted,
-                    in_program_audio: source.audio.in_program()
-                        && setup.recording.program.audio.contains(&source.id),
+                    held_muted,
+                    in_program_audio,
+                    routed: sends_out && (in_program_audio || in_iso_audio),
                     on_air: global || shown.is_some(),
                     on_break_scene: if global {
                         all_on_break
@@ -542,6 +675,8 @@ impl Context {
     fn watch_speech(&self, mic: &SourceSnapshot) -> bool {
         self.settings.talking_while_muted
             && mic.muted
+            && !mic.held_muted
+            && mic.routed
             && mic.on_air
             && !mic.has_ptt
             && !mic.on_break_scene
@@ -620,12 +755,16 @@ impl MicTracker {
         if let Some(oldest) = self.samples.front()
             && now.saturating_since(oldest.at) >= NOISE_FLOOR_MIN_SPAN
         {
-            // Digital zero does not describe the room's noise floor.
-            let mut rms_values: Vec<f64> = self
-                .samples
-                .iter()
-                .filter(|s| s.peak_db > DIGITAL_SILENCE_DB)
-                .map(|s| s.rms_db)
+            // Skip only isolated single-frame zero dropouts; keep multi-frame
+            // zero runs so hard-gated pauses still define the floor instead of
+            // letting speech lift the threshold above itself.
+            let is_zero = |i: usize| self.samples[i].peak_db <= DIGITAL_SILENCE_DB;
+            let len = self.samples.len();
+            let mut rms_values: Vec<f64> = (0..len)
+                .filter(|&i| {
+                    !is_zero(i) || (i > 0 && is_zero(i - 1)) || (i + 1 < len && is_zero(i + 1))
+                })
+                .map(|i| self.samples[i].rms_db)
                 .collect();
             if rms_values.len() >= 20 {
                 let floor = percentile(&mut rms_values, 15);
@@ -697,8 +836,9 @@ impl MicTracker {
         if active_duration < TALKING_ACTIVE_REQUIRED {
             return false;
         }
-        let p90 = percentile(&mut active_rms, 90);
-        let p10 = percentile(&mut active_rms, 10);
+        active_rms.sort_by(f64::total_cmp);
+        let p90 = sorted_percentile(&active_rms, 90);
+        let p10 = sorted_percentile(&active_rms, 10);
         if (p90 - p10) >= MIN_ACTIVE_MODULATION_DB {
             return true;
         }
@@ -711,10 +851,14 @@ impl MicTracker {
 }
 
 fn percentile(values: &mut [f64], pct: usize) -> f64 {
+    values.sort_by(f64::total_cmp);
+    sorted_percentile(values, pct)
+}
+
+fn sorted_percentile(values: &[f64], pct: usize) -> f64 {
     if values.is_empty() {
         return -120.0;
     }
-    values.sort_by(f64::total_cmp);
     let idx = (values.len().saturating_sub(1) * pct) / 100;
     values[idx]
 }
@@ -733,6 +877,8 @@ struct Detector {
     /// The engagement count also catches a whole break between meter ticks.
     cover: (u64, bool),
     source_health: HashMap<String, SourceHealth>,
+    health_seeded: bool,
+    engine_gen: u64,
     mics: HashMap<String, MicTracker>,
     program_silent_since: Option<Silence>,
     active: BTreeMap<AlertKey, ActiveAlert>,
@@ -865,6 +1011,8 @@ impl Detector {
     /// without waiting for a new `Levels` tick.
     fn reconcile(&mut self, now: Instant, ctx: &Context) -> Vec<Event> {
         let mut events = Vec::new();
+        self.source_health
+            .retain(|id, _| ctx.sources.iter().any(|s| s.id == *id));
         let known_mics: HashMap<&str, &SourceSnapshot> = ctx
             .sources
             .iter()
@@ -991,7 +1139,13 @@ impl Detector {
             }
             // 1a. Record eligibility even on empty ticks. The first PCM
             // after a stall might contain several seconds of speech.
-            let tracker = self.mics.entry(src.id.clone()).or_default();
+            let can_raise_speech =
+                !self.is_active_or_cooling(AudioAlertKind::TalkingWhileMuted, &src.id, now);
+            let tracker = if self.mics.contains_key(src.id.as_str()) {
+                self.mics.get_mut(src.id.as_str()).expect("present")
+            } else {
+                self.mics.entry(src.id.clone()).or_default()
+            };
             if ctx.watch_speech(src) {
                 // Evaluate each window in capture order: a late delivery can
                 // contain both the end of a syllable and a long pause.
@@ -1003,7 +1157,9 @@ impl Detector {
                         continue;
                     }
                     tracker.push(*frame);
-                    talking = talking || tracker.is_talking_while_muted();
+                    if can_raise_speech && !talking {
+                        talking = tracker.is_talking_while_muted();
+                    }
                 }
                 if talking {
                     self.raise_alert(
@@ -1149,6 +1305,14 @@ impl Detector {
         });
     }
 
+    fn is_active_or_cooling(&self, kind: AudioAlertKind, source: &str, now: Instant) -> bool {
+        self.active.keys().any(|(k, s)| *k == kind && s == source)
+            || self
+                .cooldown_until
+                .iter()
+                .any(|((k, s), until)| *k == kind && s == source && now < *until)
+    }
+
     fn clear_alert(
         &mut self,
         kind: AudioAlertKind,
@@ -1156,6 +1320,9 @@ impl Detector {
         cooldown_from: Option<Instant>,
         events: &mut Vec<Event>,
     ) {
+        if self.active.is_empty() && (cooldown_from.is_some() || self.cooldown_until.is_empty()) {
+            return;
+        }
         let key = (kind, source.to_string());
         if let Some(entry) = self.active.remove(&key) {
             if let Some(at) = cooldown_from {
@@ -1320,7 +1487,9 @@ mod tests {
                 id: "mic".into(),
                 is_mic: true,
                 muted,
+                held_muted: false,
                 in_program_audio: true,
+                routed: true,
                 on_air: true,
                 on_break_scene: false,
                 has_ptt: false,
@@ -1606,7 +1775,9 @@ mod tests {
                     id: "desktop".into(),
                     is_mic: false,
                     muted: true,
+                    held_muted: false,
                     in_program_audio: true,
+                    routed: true,
                     on_air: true,
                     on_break_scene: false,
                     has_ptt: false,
@@ -1615,7 +1786,9 @@ mod tests {
                     id: "music".into(),
                     is_mic: false,
                     muted: false,
+                    held_muted: false,
                     in_program_audio: true,
+                    routed: true,
                     on_air: true,
                     on_break_scene: false,
                     has_ptt: false,
@@ -2811,5 +2984,139 @@ mod tests {
         // Verify Daemon::audio_alert_problems returns empty when idle.
         let daemon = Daemon::default();
         assert!(daemon.audio_alert_problems().is_empty());
+    }
+
+    #[test]
+    fn gated_mic_routing_holds_cover_health_and_idle_gate() {
+        // D05-12(1): 1 s speech, 3 s hard-gated digital zero, then 2 s speech
+        // must not lift the noise floor above the speech itself.
+        let mut tracker = MicTracker::default();
+        let mut triggered = false;
+        for tick in 0..120usize {
+            let at = Time::from_nanos(0).add_ticks(tick as u64 + 1, 20);
+            let frame = if (20..80).contains(&tick) {
+                MicFrame {
+                    at,
+                    peak_db: -120.0,
+                    rms_db: -120.0,
+                }
+            } else {
+                // Modulate between -22 and -16 dBFS (6 dB spread, 4 dB crest).
+                let rms_db = if tick.is_multiple_of(2) { -22.0 } else { -16.0 };
+                MicFrame {
+                    at,
+                    peak_db: rms_db + 4.0,
+                    rms_db,
+                }
+            };
+            tracker.push(frame);
+            if tick >= 80 && tracker.is_talking_while_muted() {
+                triggered = true;
+            }
+        }
+        assert!(triggered, "hard-gated speech should still trigger");
+
+        // D05-12(2,3): held push-to-mute, MonitorOnly, and unrouted mics are
+        // suppressed; an ISO-only routed mic stays watched while recording.
+        let mut setup = Setup::from_value(serde_json::json!({
+            "version": 1, "name": "route",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "sources": [
+                {"id": "cam", "kind": "test_pattern"},
+                {"id": "mic", "kind": "microphone", "device": "default", "audio": {"muted": true}},
+                {"id": "spare", "kind": "microphone", "device": "default", "audio": {"muted": true}}
+            ],
+            "scenes": [{"id": "live", "items": []}],
+            "recording": {
+                "folder": "/tmp/isocast-test",
+                "program": {"encoder": {"codec": "h264"}, "audio": ["mic"]},
+                "iso": {"enabled": true, "sources": ["cam"], "audio": ["spare"]}
+            }
+        }))
+        .unwrap();
+        let mut state = State {
+            setup: Some(setup.clone()),
+            scene: Some("live".into()),
+            ..State::default()
+        };
+        let cache = Mutex::default();
+        let stream_only =
+            Context::for_programs_with(&state, &setup, &cache, vec![CanvasId::Main], false, false);
+        assert!(stream_only.watch_speech(&stream_only.sources[0]));
+        assert!(!stream_only.watch_speech(&stream_only.sources[1]));
+        let iso_rec = Context::for_programs_with(&state, &setup, &cache, vec![], false, true);
+        assert!(iso_rec.watch_speech(&iso_rec.sources[1]));
+
+        state
+            .hotkey_holds
+            .insert("ptm".into(), ("mic".into(), true));
+        let held =
+            Context::for_programs_with(&state, &setup, &cache, vec![CanvasId::Main], false, false);
+        assert!(!held.watch_speech(&held.sources[0]));
+        state.hotkey_holds.clear();
+
+        setup.sources[1].audio.monitor = isocast_protocol::Monitoring::MonitorOnly;
+        let mon =
+            Context::for_programs_with(&state, &setup, &cache, vec![CanvasId::Main], false, false);
+        assert!(!mon.watch_speech(&mon.sources[0]));
+
+        // D05-11: Cover preserves source_health and health_seeded; reconcile
+        // prunes non-audio/removed sources; engine stop resets both.
+        let daemon = Daemon::default();
+        let status = |id: &str, run: SourceRun| SourceStatus {
+            source: id.into(),
+            state: run,
+            detail: None,
+            capture_mode: None,
+            warning: None,
+            error: None,
+            needs_pick: false,
+            width: None,
+            height: None,
+            fps: None,
+            received_fps: None,
+            channels: None,
+        };
+        daemon
+            .mic_watch
+            .on_source_changed(&status("mic", SourceRun::Failed));
+        daemon
+            .mic_watch
+            .on_source_changed(&status("cam", SourceRun::Running));
+        {
+            let mut det = daemon.mic_watch.inner.lock();
+            det.health_seeded = true;
+            det.ever_active = true;
+        }
+        daemon
+            .mic_watch
+            .health_seeded
+            .store(true, Ordering::Release);
+        daemon.mic_watch.has_state.store(true, Ordering::Release);
+        daemon.cover.gate.on(Time::from_nanos(1), true);
+        daemon.mic_watch_on_levels(&[], &[]);
+        {
+            let mut det = daemon.mic_watch.inner.lock();
+            assert!(det.health_seeded);
+            assert!(!det.mic_is_running("mic"));
+            det.reconcile(Instant::now(), &base_ctx(false));
+            assert!(det.source_health.contains_key("mic"));
+            assert!(!det.source_health.contains_key("cam"));
+        }
+        daemon.mic_watch.on_engine_stopped();
+        assert!(!daemon.mic_watch.health_seeded.load(Ordering::Acquire));
+        assert!(daemon.mic_watch.inner.lock().source_health.is_empty());
+
+        // D05-14: idle gate stays false when idle, and sets conservatively when
+        // state is locked during a lifecycle event.
+        assert!(!daemon.mic_watch.may_be_active.load(Ordering::Acquire));
+        {
+            let _held = daemon.state.lock();
+            daemon.mic_watch_on_event(&Event::EngineChanged { running: true });
+            assert!(daemon.mic_watch.may_be_active.load(Ordering::Acquire));
+        }
+        daemon.cover.gate.off(Time::from_nanos(2));
+        daemon.mic_watch_on_levels(&[], &[]);
+        assert!(!daemon.mic_watch.may_be_active.load(Ordering::Acquire));
     }
 }

@@ -20,6 +20,9 @@ use super::{Snapshot, document};
 const LIMIT: usize = 2_000;
 /// Checkpoints are never pruned, so their number is bounded instead.
 const CHECKPOINTS: usize = 500;
+/// Compact `versions.jsonl` in batches rather than rewriting it on every edit
+/// once retention is full; `open` and shutdown still compact any remainder.
+const COMPACT_STALE: usize = 64;
 const LOG: &str = "versions.jsonl";
 
 #[derive(Serialize, Deserialize)]
@@ -27,11 +30,42 @@ struct Entry {
     #[serde(flatten)]
     version: HistoryVersion,
     object: String,
+    /// Active profile when recorded; absent in logs written before profile
+    /// tracking. Kept on `Entry` only so `HistoryVersion`'s schema stays fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
     #[serde(default)]
     undo: bool,
     /// Never step over edits lost during a prolonged storage outage.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     gap_before: bool,
+}
+
+pub(super) struct Target {
+    pub id: String,
+    pub snapshot: Value,
+    /// For a direct single-step undo of a non-undo, non-checkpoint edit,
+    /// that undone edit's `by` label.
+    pub undone_by: Option<String>,
+}
+
+fn check_undo_profile(entry: &Entry, profile: &str) -> Result<()> {
+    if entry.profile.as_deref() == Some(profile) {
+        return Ok(());
+    }
+    match &entry.profile {
+        Some(other) => anyhow::bail!(
+            "cannot undo across a profile switch: version {} belongs to profile {other:?} \
+             (active profile is {profile:?}); switch to it first or use history_restore with \
+             `only`",
+            entry.version.id
+        ),
+        None => anyhow::bail!(
+            "cannot undo across a version recorded before profile tracking (version {}, active \
+             profile is {profile:?}); use history_restore with `only`",
+            entry.version.id
+        ),
+    }
 }
 
 pub(super) struct Journal {
@@ -146,8 +180,8 @@ impl Journal {
             publish(&path, b"")?;
         }
         journal.prune(Utc::now());
-        if journal.dirty() {
-            journal.flush()?;
+        if journal.stale != 0 || journal.unsynced != 0 {
+            journal.flush_all()?;
         } else {
             journal.collect();
         }
@@ -235,13 +269,15 @@ impl Journal {
     pub(super) fn target(
         &self,
         collection: &str,
+        profile: &str,
         id: Option<String>,
         steps: usize,
+        partial: bool,
         live: &isocast_protocol::Setup,
-    ) -> Result<(String, Value)> {
-        let index = match id {
-            Some(id) => self.find(&id)?,
-            None => self.undo(collection, steps, live)?,
+    ) -> Result<Target> {
+        let (index, undone_by) = match id {
+            Some(id) => (self.find(&id)?, None),
+            None => self.undo(collection, profile, steps, live)?,
         };
         let entry = &self.entries[index];
         ensure!(
@@ -251,7 +287,26 @@ impl Journal {
             entry.version.collection,
             entry.version.collection
         );
-        Ok((entry.version.id.clone(), self.read(entry)?))
+        if !partial && entry.profile.as_deref() != Some(profile) {
+            match &entry.profile {
+                Some(other) => anyhow::bail!(
+                    "version {} belongs to profile {other:?} (active profile is {profile:?}); \
+                     switch to it first (isocast profile switch {other}), or pass `only` to \
+                     restore specific sources or scenes",
+                    entry.version.id
+                ),
+                None => anyhow::bail!(
+                    "version {} was recorded before profile tracking (active profile is \
+                     {profile:?}); pass `only` to restore specific sources or scenes",
+                    entry.version.id
+                ),
+            }
+        }
+        Ok(Target {
+            id: entry.version.id.clone(),
+            snapshot: self.read(entry)?,
+            undone_by,
+        })
     }
 
     /// Follow an undo to the version it restored *before* stepping back.
@@ -259,9 +314,10 @@ impl Journal {
     fn undo(
         &self,
         collection: &str,
+        profile: &str,
         steps: usize,
         live: &isocast_protocol::Setup,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Option<String>)> {
         ensure!(steps > 0, "steps: give at least 1");
         let current = |e: &Entry| e.version.collection == collection;
         let mut index = self
@@ -275,6 +331,7 @@ impl Journal {
             self.entries[index].object == live_object,
             "cannot undo: the live setup has unsaved history changes; check status before retrying"
         );
+        check_undo_profile(&self.entries[index], profile)?;
         let head = index;
         for _ in 0..steps {
             loop {
@@ -284,22 +341,36 @@ impl Journal {
                 {
                     index = self.entries[..index].iter().rposition(|e| current(e) && e.version.id == *id)
                         .context("the previous undo target has expired; select a version with history_restore")?;
+                    check_undo_profile(&self.entries[index], profile)?;
                     continue;
                 }
                 let previous = self.entries[..index].iter().rposition(current)
                     .context("no earlier setup in this collection; use history_list to see available versions")?;
+                check_undo_profile(&self.entries[previous], profile)?;
                 index = previous;
                 if self.entries[index].object != entry.object {
                     break;
                 }
             }
         }
+        for entry in self.entries[index..=head].iter().filter(|e| current(e)) {
+            check_undo_profile(entry, profile)?;
+        }
         // A collection switch or prior undo can skip several index lines.
         ensure!(
             !self.entries[index + 1..=head].iter().any(|e| e.gap_before),
             "cannot undo across missing history; select a version with history_restore"
         );
-        Ok(index)
+        let head_entry = &self.entries[head];
+        let direct = steps == 1
+            && !head_entry.undo
+            && head_entry.version.name.is_none()
+            && self.entries[index + 1..=head]
+                .iter()
+                .filter(|e| current(e))
+                .count()
+                == 1;
+        Ok((index, direct.then(|| head_entry.version.by.clone())))
     }
 
     pub(super) fn check_room_for_checkpoint(&self) -> Result<()> {
@@ -332,7 +403,9 @@ impl Journal {
         }
         if snapshot.startup
             && self.entries.last().is_some_and(|last| {
-                last.version.collection == version.collection && last.object == object
+                last.version.collection == version.collection
+                    && last.profile.as_deref() == Some(snapshot.profile.as_str())
+                    && last.object == object
             })
         {
             return Ok(false);
@@ -385,6 +458,7 @@ impl Journal {
         let entry = Entry {
             version,
             object,
+            profile: Some(snapshot.profile.clone()),
             undo: snapshot.undo,
             gap_before: snapshot.gap_before,
         };
@@ -430,11 +504,19 @@ impl Journal {
     }
 
     pub(super) fn dirty(&self) -> bool {
-        self.stale != 0 || self.unsynced != 0
+        self.stale >= COMPACT_STALE || self.unsynced != 0
     }
 
     pub(super) fn flush(&mut self) -> Result<()> {
-        if self.stale != 0 {
+        self.flush_inner(false)
+    }
+
+    pub(super) fn flush_all(&mut self) -> Result<()> {
+        self.flush_inner(true)
+    }
+
+    fn flush_inner(&mut self, compact_all: bool) -> Result<()> {
+        if self.stale >= COMPACT_STALE || (compact_all && self.stale != 0) {
             let mut data = Vec::new();
             for entry in &self.entries {
                 serde_json::to_writer(&mut data, entry)?;
@@ -464,20 +546,24 @@ impl Journal {
 
     fn collect_unused(&self) -> Result<()> {
         let used: HashSet<&str> = self.entries.iter().map(|e| e.object.as_str()).collect();
+        let mut present = 0usize;
         for child in fs::read_dir(self.dir.join("objects"))? {
             let child = child?;
             let name = child.file_name();
             let Some(name) = name.to_str() else { continue };
-            if (is_address(name) && !used.contains(name))
-                || name.strip_suffix(".partial").is_some_and(is_address)
-            {
+            if is_address(name) {
+                if used.contains(name) {
+                    if child.file_type()?.is_file() {
+                        present += 1;
+                    }
+                } else {
+                    fs::remove_file(child.path())?;
+                }
+            } else if name.strip_suffix(".partial").is_some_and(is_address) {
                 fs::remove_file(child.path())?;
             }
         }
-        if used
-            .iter()
-            .any(|name| !self.dir.join("objects").join(name).is_file())
-        {
+        if present < used.len() {
             isocast_diagnostics::diagnostic!("warn"; "setup history: some version objects are missing; other versions remain available");
         }
         Ok(())
@@ -517,6 +603,7 @@ mod tests {
                     restored_from: None,
                 },
                 object: address(data),
+                profile: Some("default".into()),
                 undo: false,
                 gap_before: false,
             });
@@ -528,7 +615,11 @@ mod tests {
             push(now, b"4", None);
         }
         journal.prune(now);
+        // Below COMPACT_STALE, idle flush waits instead of rewriting the log.
+        assert!(!journal.dirty());
         journal.flush().unwrap();
+        assert!(path(b"2").exists());
+        journal.flush_all().unwrap();
         let reloaded = Journal::open(dir.clone()).unwrap();
         assert_eq!(reloaded.entries.len(), LIMIT + 2);
         assert_eq!(

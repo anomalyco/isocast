@@ -789,6 +789,7 @@ impl App {
                 });
                 status.state = EngineState::Recording;
                 status.live = Some(live);
+                alerts::tidy(self);
                 diagnostics::status_changed(self);
                 return true;
             }

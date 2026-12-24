@@ -47,12 +47,14 @@ LEAD = 3.0
 # one refresh after the one before; `rate` is frames drawn for each one due; `press` is refreshes
 # from the button coming up to the frame that acts on it, and `down` from it going down to the
 # frame that shows it pressed. Measured on 2026-12-22, see docs/motion-testing.md.
+# `longest_ms` (~5 refreshes at 60 Hz) catches single multi-frame stalls (including
+# at a window's start or end) that `late` and `rate` would average out.
 LIMITS = {
-    "rest": {"late": 0.05, "rate": 0.95},
-    "dialog": {"late": 0.05, "rate": 0.95, "press": 2.0, "down": 2.0},
-    "wipe": {"late": 0.05, "rate": 0.95, "press": 2.0},
-    "hover": {"late": 0.05, "rate": 0.95},
-    "meters": {"late": 0.05, "rate": 0.90},
+    "rest": {"late": 0.05, "rate": 0.95, "longest_ms": 80.0},
+    "dialog": {"late": 0.05, "rate": 0.95, "longest_ms": 80.0, "press": 2.0, "down": 2.0},
+    "wipe": {"late": 0.05, "rate": 0.95, "longest_ms": 80.0, "press": 2.0},
+    "hover": {"late": 0.05, "rate": 0.95, "longest_ms": 80.0},
+    "meters": {"late": 0.05, "rate": 0.90, "longest_ms": 80.0},
 }
 WORDS = {
     "rest": "moving picture, nothing else",
@@ -181,6 +183,7 @@ def play(ui, env, work, steps):
         except subprocess.TimeoutExpired:
             app.kill()
             app.wait()
+        log.close()
     if not ended:
         raise RuntimeError("the app closed early:\n" + (work / "app.log").read_text()[-1500:])
     rows = []
@@ -192,32 +195,57 @@ def play(ui, env, work, steps):
     return rows
 
 
-def measure(rows, parts):
+def _is_numeric(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def measure(rows, parts, allow_untimed=False):
     """Numbers for each part of each round, in refreshes and shares, and what the times are of."""
     header = next((r for r in rows if r.get("type") == "header"), {})
     refresh = 1000 / float(header.get("hz") or 60)
     frames = [r for r in rows if "t" in r]
     if len(frames) < 100:
         raise RuntimeError(f"only {len(frames)} frames were drawn")
-    # A display that shows frames says when. One that doesn't (a headless or virtual one) leaves
-    # only when the app drew them, which says nothing of what reached the glass.
-    shown = sum(1 for r in frames if r.get("present_ms")) > len(frames) * 0.8
-    at = (lambda r: r.get("present_ms") or r["t"]) if shown else (lambda r: r["t"])
+    # Rune writes numeric present_ms (including 0.0) when a drawable reached the glass,
+    # null when Metal skipped it, and omits it when untimed. Never fall back to draw
+    # times once any frame is numeric, so skipped frames can't hide as headless.
+    numeric = [float(r["present_ms"]) for r in frames if _is_numeric(r.get("present_ms"))]
+    if numeric:
+        shown = True
+        all_times = sorted(numeric)
+    elif allow_untimed:
+        shown = False
+        all_times = [float(r["t"]) for r in frames]
+    else:
+        raise RuntimeError("no frame reported a numeric present_ms (headless or virtual display); "
+                           "pass --allow-untimed to measure draw times only")
     out = {}
     for part, a, length, press in parts:
-        # The script's clock and the trace's both start as the first frame is drawn.
+        # The script's clock and the trace's (both t and present_ms) start at frame 0.
         a, length = a * 1000, length * 1000
-        inside = [r for r in frames if a <= r["t"] <= a + length]
-        times = [at(r) for r in inside]
-        gaps = [y - x for x, y in zip(times, times[1:])] or [length]
+        b = a + length
+        inside = [r for r in frames if a <= r["t"] <= b]
+        times = [p for p in all_times if a <= p <= b]
+        skipped = sum(1 for r in inside if "present_ms" in r and r["present_ms"] is None) if shown else 0
         # Pictures come at the canvas's rate, so on a faster display not every refresh has one.
         pictures = part in ("rest", "wipe")
         step = refresh * (math.ceil(1000 / 60 / refresh - 0.01) if pictures else 1)
         due = length * min(CANVAS_FPS / 1000, 1 / refresh) if pictures else length / refresh
+        late_gap = step + refresh / 2
+        if times:
+            interior = [y - x for x, y in zip(times, times[1:])]
+            edges = [times[0] - a, b - times[-1]]
+            # Include late boundary gaps without letting tiny normal edges dilute `late`.
+            gaps = interior + [g for g in edges if g > late_gap] or edges
+            longest = max(interior + edges)
+        else:
+            gaps = [length]
+            longest = length
         found = {
             "rate": min(1.0, len(times) / due),
-            "late": sum(g > step + refresh / 2 for g in gaps) / len(gaps),
-            "longest_ms": max(gaps),
+            "late": sum(g > late_gap for g in gaps) / len(gaps),
+            "longest_ms": longest,
+            "skipped": skipped,
         }
         if press:
             acts = next((r for r in inside if any("press" in str(e) for e in r.get("ev", []))), None)
@@ -241,6 +269,8 @@ def judge(found):
             bad.append(f"{median['late']:.0%} of frames late, limit {limits['late']:.0%}")
         if median["rate"] < limits["rate"]:
             bad.append(f"{median['rate']:.0%} of the frames due, limit {limits['rate']:.0%}")
+        if "longest_ms" in limits and median["longest_ms"] > limits["longest_ms"]:
+            bad.append(f"longest gap {median['longest_ms']:.0f} ms, limit {limits['longest_ms']:.0f} ms")
         if "press" in limits and median["press"] > limits["press"]:
             bad.append(f"acted {median['press']:.1f} refreshes after the button came up, limit {limits['press']:.0f}")
         if "down" in limits and median["down"] > limits["down"]:
@@ -256,24 +286,60 @@ def selfcheck():
     so on a 120 Hz display, where a picture every second refresh is all there are."""
     steps, parts = script(3)
 
-    def broken(step, wait, hz=60, pictures=None):
+    rests = [(p[1] * 1000, (p[1] + p[2]) * 1000) for p in parts if p[0] == "rest"]
+
+    def make(step, wait, hz=60, pictures=None, mode="timed", offset=0.0, skip=None, drop=None):
         presses = [(p[1] + HOLD) * 1000 + wait for p in parts if p[3]]
         still = [(p[1] * 1000, (p[1] + p[2]) * 1000) for p in parts if p[0] in ("rest", "wipe")]
-        rows, t = [{"type": "header", "hz": hz}], 0.0
+        rows, t, idx = [{"type": "header", "hz": hz}], 0.0, 0
         while t < steps[-1]["t"] * 1000:
-            row = {"t": t, "present_ms": None, "tk": [[1, "press", 1]]}
-            if presses and t >= presses[0]:
-                row["ev"] = ["press x"]
-                presses.pop(0)
-            rows.append(row)
+            if not (drop and drop(t)):
+                row = {"t": t, "tk": [[1, "press", 1]]}
+                if mode == "timed":
+                    row["present_ms"] = None if (skip and skip(idx, t)) else t + offset
+                elif mode == "null":
+                    row["present_ms"] = None
+                if presses and t >= presses[0]:
+                    row["ev"] = ["press x"]
+                    presses.pop(0)
+                rows.append(row)
+            idx += 1
             t += pictures if pictures and any(a <= t < b for a, b in still) else step
-        return judge(measure(rows, parts)[0])[1]
+        return rows
 
-    good, half, slow = broken(1000 / 60, 0), broken(1000 / 30, 0), broken(1000 / 60, 120)
-    fast, fast_half = broken(1000 / 120, 0, 120, 1000 / 60), broken(1000 / 60, 0, 120, 1000 / 30)
-    ok = (not good and len(half) == 10 and len(slow) == 2 and all("acted" in s for s in slow)
-          and not fast and len(fast_half) >= 10)
-    print("selfcheck", "passed" if ok else f"FAILED: {good} {half} {slow} {fast} {fast_half}")
+    def run_case(*a, allow_untimed=False, **kw):
+        found, shown, _ = measure(make(*a, **kw), parts, allow_untimed=allow_untimed)
+        return judge(found)[1], shown
+
+    def rejected(mode):
+        try:
+            measure(make(1000 / 60, 0, mode=mode), parts)
+        except RuntimeError:
+            return True
+        return False
+
+    def in_rest(lo, hi):
+        return lambda t: any(a + lo <= t < a + hi for a, _ in rests)
+
+    good, good_shown = run_case(1000 / 60, 0)
+    shifted, _ = run_case(1000 / 60, 0, offset=20.0)
+    half, _ = run_case(1000 / 30, 0)
+    slow, _ = run_case(1000 / 60, 120)
+    fast, _ = run_case(1000 / 120, 0, 120, 1000 / 60)
+    fast_half, _ = run_case(1000 / 60, 0, 120, 1000 / 30)
+    skip10, s10_shown = run_case(1000 / 60, 0, skip=lambda i, _t: i % 10 == 0, allow_untimed=True)
+    skip30, s30_shown = run_case(1000 / 60, 0, skip=lambda i, _t: i % 10 < 3, allow_untimed=True)
+    burst, _ = run_case(1000 / 60, 0, skip=lambda _i, t: in_rest(1000, 1170)(t))
+    untimed, u_shown = run_case(1000 / 60, 0, mode="omit", allow_untimed=True)
+    stalls = [run_case(1000 / 60, 0, drop=in_rest(lo, hi))[0] for lo, hi in ((0, 140), (1200, 1340), (2860, 3001))]
+    ok = (not good and good_shown and not shifted and len(half) == 10
+          and len(slow) == 2 and all("acted" in s for s in slow)
+          and not fast and len(fast_half) >= 10
+          and s10_shown and bool(skip10) and s30_shown and bool(skip30)
+          and any("longest gap" in s for s in burst)
+          and rejected("null") and rejected("omit") and not untimed and not u_shown
+          and all(any("longest gap" in s for s in st) for st in stalls))
+    print("selfcheck", "passed" if ok else f"FAILED: {good} {shifted} {half} {slow} {fast} {fast_half} {stalls}")
     return 0 if ok else 1
 
 
@@ -282,6 +348,8 @@ def main():
     ap.add_argument("--bin", type=Path, default=REPO / "target/release")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--allow-untimed", action="store_true",
+                    help="fall back to draw times when zero frames report a numeric present_ms (headless/virtual)")
     ap.add_argument("--selfcheck", action="store_true", help="check the arithmetic on known frames (no window)")
     args = ap.parse_args()
     if args.selfcheck:
@@ -306,7 +374,7 @@ def main():
         load = os.getloadavg()[0]
         try:
             rows = play(ui, env, work, steps)
-            found, shown, refresh = measure(rows, parts)
+            found, shown, refresh = measure(rows, parts, allow_untimed=args.allow_untimed)
         except RuntimeError as why:
             print(f"live.py: not measured: {why}", file=sys.stderr)
             sys.exit(1)

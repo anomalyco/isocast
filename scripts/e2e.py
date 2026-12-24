@@ -81,6 +81,7 @@ import collections
 import copy
 import contextlib
 import datetime
+import errno
 try:
     import fcntl  # Unix scratch locking; Windows scenarios use isolated roots instead
 except ImportError:
@@ -583,8 +584,64 @@ class WindowsChild:
                 self.handle = None
 
 
+def _build_dev_app(app, daemon):
+    binary = app / "Contents/MacOS/isocastd"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(daemon, binary)
+    shutil.copy2(REPO / "crates/isocast-daemon/Info.plist", app / "Contents/Info.plist")
+    command(["codesign", "--force", "--sign", "-", app])
+    command(["codesign", "--verify", app])
+    return binary
+
+
+def _dev_app_stamp(app):
+    bst = (app / "Contents/MacOS/isocastd").stat()
+    pst = (app / "Contents/Info.plist").stat()
+    return [bst.st_mtime_ns, bst.st_size, pst.st_mtime_ns, pst.st_size]
+
+
+def _dev_app_matches(app, stamp_path):
+    try:
+        return (app / "Contents/MacOS/isocastd").is_file() and read_json(stamp_path) == _dev_app_stamp(app)
+    except (OSError, ValueError):
+        return False
+
+
+def shared_dev_app(cache_dir, daemon):
+    """Return one ad-hoc signed Dev.app per (daemon path, mtime, size) in
+    cache_dir, safe across worker subprocesses. Returns None if a cached
+    bundle was modified so the caller falls back to a private copy."""
+    cache_dir = Path(cache_dir).resolve()
+    src = Path(daemon).resolve()
+    if (len(src.parents) >= 5 and src.name == "isocastd" and src.parents[0].name == "MacOS"
+            and src.parents[2].name == "Dev.app" and src.parents[4] == cache_dir):
+        return src.parents[2] if _dev_app_matches(src.parents[2], src.parents[3] / "stamp.json") else None
+    st = src.stat()
+    pst = (REPO / "crates/isocast-daemon/Info.plist").resolve().stat()
+    key = hashlib.sha256(f"{src}\0{st.st_mtime_ns}\0{st.st_size}\0{pst.st_mtime_ns}\0{pst.st_size}".encode()).hexdigest()[:16]
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    slot = cache_dir / key
+    app = slot / "Dev.app"
+    stamp = slot / "stamp.json"
+    with open(cache_dir / f"{key}.lock", "a") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if slot.exists():
+            return app if _dev_app_matches(app, stamp) else None
+        tmp = cache_dir / f".{key}.{os.getpid()}.tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            _build_dev_app(tmp / "Dev.app", src)
+            write_json(tmp / "stamp.json", _dev_app_stamp(tmp / "Dev.app"))
+            tmp.rename(slot)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+    return app
+
+
 class Engine:
-    def __init__(self, root, daemon):
+    def __init__(self, root, daemon, shared_app=True):
         self.root = root
         self.webrtc_receiver = Path(daemon).parent / "examples" / ("webrtc-receive.exe" if WINDOWS else "webrtc-receive")
         self.sock = root / "d.sock"
@@ -596,14 +653,15 @@ class Engine:
         else:
             require(len(os.fsencode(self.sock)) < 104,
                     "--work path too long for a macOS Unix socket; use a shorter path")
-            self.app = root / "Dev.app"
-            binary = self.app / "Contents/MacOS/isocastd"
-            binary.parent.mkdir(parents=True)
-            shutil.copy2(daemon, binary)
-            shutil.copy2(REPO / "crates/isocast-daemon/Info.plist", self.app / "Contents/Info.plist")
-            command(["codesign", "--force", "--sign", "-", self.app])
-            command(["codesign", "--verify", self.app])
-            self.binary = binary
+            root.mkdir(parents=True, exist_ok=True)
+            cache = os.environ.get("ISOCAST_E2E_APP_CACHE") if shared_app else None
+            app = shared_dev_app(cache, daemon) if cache else None
+            if app is not None:
+                self.app = app
+                self.binary = app / "Contents/MacOS/isocastd"
+            else:
+                self.app = root / "Dev.app"
+                self.binary = _build_dev_app(self.app, daemon)
         # Drop inherited Isocast overrides (including any user's stream key).
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("ISOCAST_")}
         self.env.update(ENGINE_ENV)
@@ -690,27 +748,47 @@ class Engine:
         rev = self.rpc("get")["revision"]
         return self.rpc("apply", {"revision": rev, "setup": setup})
 
-    def stop(self):
+    def stop(self, check=True):
+        error = None
         try:
             if self.process is None or self.process.poll() is not None:
                 return
             try:
                 self.rpc("shutdown", timeout=15)
-                self.process.wait(timeout=15)
-            except (OSError, ValueError, Failure, subprocess.TimeoutExpired):
-                if self.crash_parent:
-                    command(["taskkill", "/PID", str(self.process.pid), "/T", "/F"], check=False)
-                else:
-                    self.process.kill()
-                self.process.wait(timeout=5)
+                code = self.process.wait(timeout=15)
+                if code != 0 and not (code == 86 and self.env.get("ISOCAST_TEST_PART_CRASH")):
+                    error = f"daemon exited with code {code} on shutdown"
+            except (OSError, ValueError, Failure, subprocess.TimeoutExpired) as exc:
+                # A daemon that closed its socket/pipe right as it exited 0 (or
+                # on a concurrent SIGTERM) is not a hung shutdown.
+                code = None
+                if isinstance(exc, (OSError, ValueError)) and not isinstance(exc, (TimeoutError, socket.timeout)):
+                    try:
+                        code = self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        code = None
+                if code is None:
+                    if self.crash_parent:
+                        command(["taskkill", "/PID", str(self.process.pid), "/T", "/F"], check=False)
+                    else:
+                        with contextlib.suppress(ProcessLookupError):
+                            self.process.kill()
+                    self.process.wait(timeout=5)
+                    error = f"daemon did not shut down cleanly ({exc!r}); killed"
+                elif code != 0 and not (code == 86 and self.env.get("ISOCAST_TEST_PART_CRASH")):
+                    error = f"daemon exited with code {code} on shutdown ({exc!r})"
+                if isinstance(exc, InterruptedError):
+                    raise
         finally:
             if self.child:
                 self.child.close()
                 self.child = None
+        if check and error:
+            raise Failure(error)
 
-    def close(self):
+    def close(self, check=True):
         try:
-            self.stop()
+            self.stop(check=check)
         finally:
             self.log.close()
 
@@ -1117,10 +1195,27 @@ def video_packets_accounted(times, fps, accounted):
     return sum(max(1, round(n) - 1) for n in gaps) <= accounted
 
 
+DROP_EXTRA_FIELDS = ("held", "late_start_slots", "start_slots")
+
+
+def record_drops(evidence, folder, rows):
+    """Store drop_metrics() rows under resolved paths, keeping any prior
+    held, late_start_slots or start_slots fields when refreshing a row."""
+    drops = evidence.setdefault("drops", {})
+    for row in rows:
+        key = str((Path(folder) / row["output"]).resolve())
+        prior = drops.get(key)
+        if prior:
+            for field in DROP_EXTRA_FIELDS:
+                if field in prior and field not in row:
+                    row[field] = prior[field]
+        drops[key] = row
+
+
 def check_take(path, manifest, duration=None, sync=False, expected_sources=None, evidence=None):
     losses = drop_metrics(manifest)
     if evidence is not None:
-        evidence.setdefault("drops", {}).update({str(path.parent / r["output"]): r for r in losses})
+        record_drops(evidence, path.parent, losses)
     require(manifest["status"] == "complete", f"incomplete manifest: {manifest}")
     require(not manifest.get("errors"), f"manifest errors: {manifest.get('errors')}")
     require(len(losses) == len(manifest["files"]), "complete manifest lacks final frame/drop counters")
@@ -1921,7 +2016,17 @@ def scenario_take_deleted(e, cfg, evidence):
         return all(f"{name} was deleted while recording. It is back" in said for name in names)
 
     files = [f.name for f in files_of(path)]
-    shutil.rmtree(folder)
+    # Retry across isocastd renaming .session.json.partial -> .session.json.
+    for attempt in range(20):
+        try:
+            shutil.rmtree(folder)
+            break
+        except OSError as exc:
+            if exc.errno == errno.ENOENT and not folder.exists():
+                break
+            if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY) or attempt == 19:
+                raise
+            time.sleep(0.01)
     until(lambda: told(files) and path.exists() and project.exists(), 6, "the folder to be back")
     require(read_json(project) == kept, "the folder isn't the same project any more")
     time.sleep(1.5)
@@ -5045,11 +5150,24 @@ def attempt(fn):
         fn(); return "ok"
     except OSError as err:
         return f"denied: {err.strerror}"
-for _ in range(200):
-    project = call("list_projects")["result"]["projects"][0]
-    if project["files"]:
-        break
-    time.sleep(0.05)
+target_path = os.path.join(os.environ["ISOCAST_PLUGIN_DIR"], "target.json")
+data_target = os.path.join(data, "target.json")
+if os.path.exists(target_path):
+    for _ in range(600):
+        src = data_target if os.path.exists(data_target) else target_path
+        with open(src) as inp:
+            project = json.load(inp)
+        if project.get("files"):
+            break
+        time.sleep(0.05)
+    listed = call("list_projects")["result"]["projects"]
+else:
+    for _ in range(200):
+        listed = call("list_projects")["result"]["projects"]
+        project = listed[0]
+        if project["files"]:
+            break
+        time.sleep(0.05)
 media = project["files"][0]
 mine = os.path.join(project["folder"], os.environ["ISOCAST_PLUGIN_ID"] + "-note.txt")
 results = {
@@ -5071,6 +5189,7 @@ results = {
     "rewrite_own_file": attempt(lambda: open(mine, "a").write("more\n")),
     "create_in_fake_project": attempt(lambda: open(os.path.join(os.path.dirname(project["folder"]),
                                                                "2026-01-01 00-00-00 Fake", "x.txt"), "x").write("x")),
+    "listed_count": len(listed),
     "folder": project["folder"],
 }
 with open(os.path.join(data, "results.json"), "w") as out:
@@ -5094,6 +5213,9 @@ def scenario_plugin_files(e, cfg, evidence):
         folder = e.root / name
         folder.mkdir()
         (folder / "probe.py").write_text(PLUGIN_PROBE)
+        if grant is None:
+            write_json(folder / "target.json",
+                       {"folder": str(path.parent), "files": [str(f) for f in media]})
         permissions = {"methods": ["list_projects"]}
         if grant:
             permissions["recordings"] = grant
@@ -5111,6 +5233,7 @@ def scenario_plugin_files(e, cfg, evidence):
         evidence.setdefault("asked", {})[name] = added.get("plugin", {}).get("granted")
     evidence["results"] = results
     none, read, write = results["none"], results["read"], results["write"]
+    require(none["listed_count"] == 0, f"no grant could list recording projects: {none}")
     require(none["read_media"].startswith("denied") and none["list_folder"].startswith("denied"),
             f"no grant could read recordings: {none}")
     require(read["read_media"] == "ok" and read["list_folder"] == "ok", f"read grant can't read: {read}")
@@ -5184,7 +5307,13 @@ def scenario_plugin_files(e, cfg, evidence):
     # A recordings folder used for the first time: every sandboxed plugin
     # starts again with it in its rules.
     second_root = e.root / "recordings2"
+    none_target = e.root / "plugins" / "probe-none" / "data" / "target.json"
+    write_json(none_target, {"files": []})
     started = e.rpc("start", {"seconds": 2, "folder": str(second_root)})
+    none_tmp = none_target.with_suffix(".json.tmp")
+    write_json(none_tmp, {"folder": str(Path(started["manifest"]).parent),
+                          "files": started["files"]})
+    os.replace(none_tmp, none_target)
     for g in out:
         until(lambda: out[g].exists() and out[g].read_text(), 30, f"{g} probe restarted")
     time.sleep(0.2)
@@ -5195,6 +5324,8 @@ def scenario_plugin_files(e, cfg, evidence):
     require(reruns["read"]["read_media"] == "ok" and reruns["write"]["read_media"] == "ok"
             and reruns["write"]["create_file"] == "ok",
             f"a grant can't use a recordings folder first used after it started: {reruns}")
+    require(reruns["none"]["listed_count"] == 0,
+            f"no grant could list a new recordings folder's project: {reruns['none']}")
     require(reruns["none"]["read_media"].startswith("denied"),
             f"no grant could read a new recordings folder: {reruns['none']}")
     until(lambda: finished(Path(started["manifest"])), 40, "take in the new recordings folder")
@@ -6130,7 +6261,7 @@ def scenario_oracle_scenes(e, cfg, evidence):
         # offset + n at its picture n (as check_record_take reads it); its
         # missing first slots are accounted loss (test Macs: strict).
         late = round((pf.get("start_offset_seconds") or 0) * fps)
-        loss = next(row for key, row in evidence["drops"].items() if Path(key) == program)
+        loss = next(row for key, row in evidence["drops"].items() if Path(key).resolve() == program.resolve())
         require(late <= HOSTED_LATE_START_CAP,
                 f"{program.name}: started {late} frame(s) late, more than the hosted cap of {HOSTED_LATE_START_CAP}")
         require(late + loss["dropped"] - loss["head"] <= limit * (loss["slots"] + late - loss["head"]),
@@ -7439,7 +7570,7 @@ def scenario_oracle_governor(e, cfg, evidence):
         sample(8, "pinned")
         e.rpc("stop", timeout=60)
     finally:
-        foreign.close()
+        foreign.close(check=False)
         evidence["governor_samples"] = samples[::5]
     manifest = until(lambda: finished(started["manifest"]), 60, "governor take")
     pinned = [x for x in samples if x["phase"] == "pinned"]
@@ -11872,6 +12003,52 @@ def scenario_win_recovery(e, cfg, evidence):
         fragment_recovery(e, copy.deepcopy(cfg), case, kill_tree=tree)
 
 
+def windows_child_processes(parent_pid):
+    """List direct child processes via Toolhelp32, avoiding PowerShell/WMI stalls under load."""
+    import ctypes
+    from ctypes import wintypes as wt
+
+    class ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ProcessID", wt.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wt.DWORD),
+            ("cntThreads", wt.DWORD),
+            ("th32ParentProcessID", wt.DWORD),
+            ("pcPriClassBase", wt.LONG),
+            ("dwFlags", wt.DWORD),
+            ("szExeFile", wt.WCHAR * 260),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(ProcessEntry32W)]
+    k32.Process32FirstW.restype = wt.BOOL
+    k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(ProcessEntry32W)]
+    k32.Process32NextW.restype = wt.BOOL
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.CloseHandle.restype = wt.BOOL
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if snap in (None, -1, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    out = []
+    try:
+        entry = ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(ProcessEntry32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        if not ok and ctypes.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise ctypes.WinError(ctypes.get_last_error())
+        while ok:
+            if entry.th32ParentProcessID == parent_pid and entry.th32ProcessID != parent_pid:
+                out.append({"ProcessId": int(entry.th32ProcessID), "Name": entry.szExeFile})
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
 def fragment_recovery(e, cfg, evidence, kill_tree=False):
     if kill_tree:
         e.stop()
@@ -11886,12 +12063,7 @@ def fragment_recovery(e, cfg, evidence, kill_tree=False):
         return files if len(files) == 3 and all((f.get("committed_seconds") or 0) >= 2 for f in files) else None
     saved = until(committed, 30, "two committed seconds in every output")
     evidence["committed_before_kill"] = {f["source"]: f["committed_seconds"] for f in saved}
-    children = None
-    if WINDOWS:
-        children = json.loads(command(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; ConvertTo-Json -Compress -InputObject "
-            f"@(Get-CimInstance Win32_Process -Filter 'ParentProcessId={e.process.pid}' | "
-            "Select-Object ProcessId,Name)"]).stdout.decode("utf-8-sig"))
+    children = windows_child_processes(e.process.pid) if WINDOWS else None
     require(e.process.poll() is None, "engine exited before crash injection")
     daemon = e.process.pid
     if kill_tree:
@@ -12269,13 +12441,47 @@ def scenario_win_scenes(e, cfg, evidence):
     evidence.update(t0=t0, switch_slots=spans, transitions=seen, label_levels=(dark, lit))
 
 
+# Exact Skip reasons for scenarios whose OS/capability guard runs before any
+# daemon RPC. Cross-OS scenarios (win_record, win_takes, win_scenes) stay out.
+WINDOWS_ONLY_SKIPS = {
+    "win_audio_exclude": "Windows process loopback",
+    "win_app_audio": "Windows only",
+    "win_browser": "Windows only",
+    "win_monitor": "Windows WASAPI monitoring",
+    "win_preview_recording": "Windows shared-preview recording qualification",
+    "win_isolated": "Windows isolated record workspace cleanup",
+    "win_machine_profile": "Windows isolated machine profile",
+    "win_recovery": "Windows process-tree crash recovery",
+    "win_metadata": "Windows rename-over sharing semantics",
+}
+LINUX_ONLY_SKIPS = {
+    "linux_capture": "Linux only",
+    "linux_browser": "Linux only",
+}
+
+
+def pre_engine_skip(name, caps):
+    if not WINDOWS and name in WINDOWS_ONLY_SKIPS:
+        return WINDOWS_ONLY_SKIPS[name]
+    if not LINUX and name in LINUX_ONLY_SKIPS:
+        return LINUX_ONLY_SKIPS[name]
+    if name == "oracle_governor" and (caps.get("virtual_machine") or caps.get("hosted") or not caps.get("hevc")):
+        return "needs a test Mac's encoders under real pressure (not a VM or hosted runner)"
+    return None
+
+
 def worker(args):
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
     root = args.worker_root
     evidence = {"capabilities": read_json(root.parent / "capabilities.json")}
     engine = None
     started = time.monotonic()
     status, reason = "PASS", "verified"
     try:
+        skip = pre_engine_skip(args.worker, evidence["capabilities"])
+        if skip:
+            raise Skip(skip)
         if args.cli and args.cli.is_file():
             os.environ["ISOCAST_E2E_CLI"] = str(args.cli)
         for kv in args.engine_env:
@@ -12298,7 +12504,7 @@ def worker(args):
     finally:
         if engine:
             try:
-                engine.close()
+                engine.close(check=(status != "FAIL" and args.worker != "linux_handoff"))
             except Exception as exc:
                 status, reason = "FAIL", f"{reason}; engine cleanup failed: {exc}"
         # Preserve every output's counters even when an earlier assertion
@@ -12315,8 +12521,7 @@ def worker(args):
                     continue
                 manifest = read_json(path)
                 if manifest["status"] != "recording":
-                    evidence.setdefault("drops", {}).update({str(path.parent / row["output"]): row
-                                                            for row in drop_metrics(manifest)})
+                    record_drops(evidence, path.parent, drop_metrics(manifest))
         except Exception as exc:
             status, reason = "FAIL", f"{reason}; recording evidence collection failed: {exc}"
         write_json(root / "result.json", {"name": args.worker, "status": status, "reason": reason,
@@ -12360,15 +12565,16 @@ def interrupted(signum, _frame):
     raise InterruptedError(f"interrupted by signal {signum}")
 
 
-def run_case(args, root, name):
+def run_case(args, root, name, shared_dir=None):
     case = root / name
     case.mkdir()
+    env = dict(os.environ, ISOCAST_E2E_APP_CACHE=str(shared_dir)) if shared_dir else None
     with open(case / "worker.log", "wb") as log:
         process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--worker", name,
                                     "--worker-root", str(case), "--daemon", str(args.daemon.resolve()),
                                     *(["--cli", str(args.cli.resolve())] if args.cli else []),
                                     *(x for kv in args.engine_env for x in ("--engine-env", kv))],
-                                   stdout=log, stderr=log, cwd=str(case),
+                                   stdout=log, stderr=log, cwd=str(case), env=env,
                                    **({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
                                                                if WINDOWS else {"start_new_session": True}))
         try:
@@ -12572,6 +12778,7 @@ def main():
               "harness": {"e2e_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                           "scenarios": list(args.only or SCENARIOS)}}
     root = None
+    shared_dir = None
     try:
         require(sys.platform == "darwin" or WINDOWS or LINUX, "macOS, Windows or Linux is required")
         for tool in ("ffmpeg", "ffprobe") + (("codesign",) if sys.platform == "darwin" else ()):
@@ -12630,11 +12837,19 @@ def main():
             write_json(root / "capabilities.json", report["capabilities"])
             report["work"] = str(root)
             qualify = args.hosted and not args.capabilities_from
-            if qualify and not args.capabilities and scenarios_check_capacity(args.only or SCENARIOS, sys.platform):
-                print(f"e2e: skipping generic hosted capacity test: {', '.join(args.only or SCENARIOS)} "
+            selected = list(args.only or SCENARIOS)
+            skip_qualify = qualify and not args.capabilities and scenarios_check_capacity(selected, sys.platform)
+            if not (WINDOWS or LINUX):
+                shared_dir = root / ".shared-app"
+                run_qualify = qualify and not skip_qualify
+                run_any = not args.capabilities and any(pre_engine_skip(n, caps) is None for n in selected)
+                if run_qualify or run_any:
+                    shared_dev_app(shared_dir, args.daemon)
+            if skip_qualify:
+                print(f"e2e: skipping generic hosted capacity test: {', '.join(selected)} "
                       "runs its own capacity sweep", file=sys.stderr)
             elif qualify:
-                result = run_case(args, root, "capacity")
+                result = run_case(args, root, "capacity", shared_dir=shared_dir)
                 report["scenarios"].append(result)
                 measured = result.get("evidence", {})
                 losses = list(measured.get("drops", {}).values())
@@ -12655,8 +12870,8 @@ def main():
                 print(json.dumps(caps, indent=2), file=sys.stderr)
                 require(result["status"] == "PASS", "hosted profile qualification failed; see capacity results")
             if not args.capabilities:
-                for name in args.only or SCENARIOS:
-                    report["scenarios"].append(run_case(args, root, name))
+                for name in selected:
+                    report["scenarios"].append(run_case(args, root, name, shared_dir=shared_dir))
                 if caps.get("max_drop_ratio"):
                     report["suite_losses"] = suite = suite_losses(report)
                     require(suite["ratio"] <= HOSTED_SUITE_LOSS_LIMIT,
@@ -12670,10 +12885,13 @@ def main():
         try:
             if root and not args.keep and not any(r.get("artifacts") for r in report["scenarios"]):
                 shutil.rmtree(root)
-            elif root and root.parent != args.work.resolve():
-                # Kept evidence of a run in a short folder goes back under
-                # --work, so nothing is left in /tmp (#100).
-                root = keep_under(root, args.work.resolve(), report)
+            elif root:
+                if shared_dir and not args.keep and shared_dir.exists():
+                    shutil.rmtree(shared_dir, ignore_errors=True)
+                if root.parent != args.work.resolve():
+                    # Kept evidence of a run in a short folder goes back under
+                    # --work, so nothing is left in /tmp (#100).
+                    root = keep_under(root, args.work.resolve(), report)
         except Exception as exc:
             report["cleanup_error"] = str(exc)
         report["totals"] = {status: sum(r["status"] == status for r in report["scenarios"])

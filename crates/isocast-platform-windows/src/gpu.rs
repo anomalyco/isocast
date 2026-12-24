@@ -4,6 +4,7 @@
 //! output is published only after the producer's `GpuCompletion` has finished.
 
 use std::collections::HashMap;
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -18,10 +19,11 @@ use windows::core::{GUID, IUnknown, Interface, implement};
 
 use crate::Frame;
 use crate::frames::PixelFormat;
+use crate::native::SharedHandle;
 
-const KEPT_SURFACES: usize = 16;
 const MAX_SURFACES: usize = 64;
 const SURFACE_TTL: Duration = Duration::from_secs(2);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 const FRAME_LEASE: GUID = GUID::from_u128(0x5c2880e7_2659_47f3_9296_a7990b7861e1);
 
 /// An uncached import or target owns a frame lease until wgpu releases its
@@ -39,12 +41,19 @@ pub struct Dx12Importer {
     luid: (u32, i32),
     // A process normally shares one D3D11 device. Keep only the most recent
     // fence pair, so repeated device replacements cannot grow this cache.
-    fence: Option<(ID3D11Fence, ID3D12Fence)>,
+    fence: Option<CachedFence>,
     surfaces: HashMap<usize, Surface>,
+    last_sweep: Instant,
     // Drop raw COM references BEFORE the wgpu owner of the DX12 DLLs. An
     // importer can be the last owner after the renderer cache is evicted.
     device: wgpu::Device,
     generation: isocast_surfaces::generation::Owner,
+}
+
+struct CachedFence {
+    source: ID3D11Fence,
+    target: ID3D12Fence,
+    last_waited: u64,
 }
 
 struct Surface {
@@ -52,8 +61,19 @@ struct Surface {
     // a frame lease: the pool can reuse the slot once its consumers finish.
     // A texture's size and format are immutable, including across pool reuse.
     _source: ID3D11Texture2D,
+    // Tracks the shared NT handle (never `Slot`), so dropped pools/broker
+    // surfaces are evicted without blocking `Arc::get_mut` in `Frame::render`.
+    shared: Weak<SharedHandle>,
     texture: wgpu::Texture,
     used: Instant,
+}
+
+fn surface_alive<T>(shared: &Weak<T>, used: Instant, now: Instant) -> bool {
+    shared.strong_count() > 0 && now.saturating_duration_since(used) < SURFACE_TTL
+}
+
+fn needs_fence_wait(ready: u64, last_waited: u64) -> bool {
+    ready != 0 && ready > last_waited
 }
 
 impl Dx12Importer {
@@ -77,6 +97,7 @@ impl Dx12Importer {
             luid: (luid.LowPart, luid.HighPart),
             fence: None,
             surfaces: HashMap::new(),
+            last_sweep: Instant::now(),
             generation: gpu.generation().child("DX12 importer"),
         })
     }
@@ -94,25 +115,34 @@ impl Dx12Importer {
     }
 
     fn wait(&mut self, frame: &Frame) -> Result<()> {
+        let ready = frame.ready_value();
+        if ready == 0 {
+            return Ok(());
+        }
         if self
             .fence
             .as_ref()
-            .is_none_or(|(source, _)| source.as_raw() != frame.fence().as_raw())
+            .is_none_or(|cached| cached.source.as_raw() != frame.fence().as_raw())
         {
-            let mut fence = None;
-            unsafe { self.raw.OpenSharedHandle(frame.shared_fence(), &mut fence) }
+            let mut target = None;
+            unsafe { self.raw.OpenSharedHandle(frame.shared_fence(), &mut target) }
                 .context("could not open the capture fence on DX12")?;
-            self.fence = Some((
-                frame.fence().clone(),
-                fence.context("DX12 returned no capture fence")?,
-            ));
+            self.fence = Some(CachedFence {
+                source: frame.fence().clone(),
+                target: target.context("DX12 returned no capture fence")?,
+                last_waited: 0,
+            });
         }
-        let (_, fence) = self.fence.as_ref().expect("opened above");
+        let cached = self.fence.as_mut().expect("opened above");
+        if !needs_fence_wait(ready, cached.last_waited) {
+            return Ok(());
+        }
         // GPU-side wait only. D3D12 queue operations are thread-safe/FIFO:
         // any future wgpu submission using the returned texture follows this
         // wait, even when another producer submits between import and draw.
-        unsafe { self.queue.Wait(fence, frame.ready_value()) }
+        unsafe { self.queue.Wait(&cached.target, ready) }
             .context("could not wait for the captured texture on DX12")?;
+        cached.last_waited = ready;
         Ok(())
     }
 
@@ -251,30 +281,42 @@ impl Dx12Importer {
         self.check_adapter(frame)?;
         let key = frame.texture().as_raw() as usize;
         let now = Instant::now();
-        if !self.surfaces.contains_key(&key) {
+        let texture = if let Some(surface) = self.surfaces.get_mut(&key) {
+            surface.used = now;
+            if surface.shared.strong_count() == 0 {
+                surface.shared = frame.shared_handle_weak();
+            }
+            let texture = surface.texture.clone();
+            if now.saturating_duration_since(self.last_sweep) >= SWEEP_INTERVAL {
+                self.sweep(now);
+            }
+            texture
+        } else {
             let texture = self.texture(frame, false)?;
             self.forget_old(now);
             self.surfaces.insert(
                 key,
                 Surface {
                     _source: frame.texture().clone(),
-                    texture,
+                    shared: frame.shared_handle_weak(),
+                    texture: texture.clone(),
                     used: now,
                 },
             );
-        }
+            texture
+        };
         self.wait(frame)?;
-        let surface = self.surfaces.get_mut(&key).expect("inserted above");
-        surface.used = now;
-        Ok(surface.texture.clone())
+        Ok(texture)
+    }
+
+    fn sweep(&mut self, now: Instant) {
+        self.last_sweep = now;
+        self.surfaces
+            .retain(|_, surface| surface_alive(&surface.shared, surface.used, now));
     }
 
     fn forget_old(&mut self, now: Instant) {
-        if self.surfaces.len() < KEPT_SURFACES {
-            return;
-        }
-        self.surfaces
-            .retain(|_, surface| now.duration_since(surface.used) < SURFACE_TTL);
+        self.sweep(now);
         while self.surfaces.len() >= MAX_SURFACES {
             let oldest = *self
                 .surfaces
@@ -430,7 +472,7 @@ mod tests {
             }
         }
         // 128 imports, but only four native/wgpu texture wrappers. A hit
-        // still submits the current frame's producer fence wait each time.
+        // waits on the producer fence whenever `ready_value` advances.
         assert_eq!(textures.len(), 4);
         assert_eq!(importer.surfaces.len(), 4);
         let first = frames[0].texture().as_raw();
@@ -438,5 +480,140 @@ mod tests {
         let reused = pool.take()?.expect("cache must not hold a frame lease");
         assert_eq!(reused.texture().as_raw(), first);
         Ok(())
+    }
+
+    #[test]
+    fn surface_liveness_and_fence_wait_skip_redundant_work() {
+        let handle = std::sync::Arc::new(());
+        let weak = std::sync::Arc::downgrade(&handle);
+        let t0 = Instant::now();
+        assert!(surface_alive(&weak, t0, t0 + Duration::from_secs(1)));
+        assert!(!surface_alive(&weak, t0, t0 + SURFACE_TTL));
+        drop(handle);
+        assert!(!surface_alive(&weak, t0, t0));
+
+        assert!(!needs_fence_wait(0, 0));
+        assert!(needs_fence_wait(1, 0));
+        assert!(!needs_fence_wait(5, 5));
+        assert!(!needs_fence_wait(3, 5));
+        assert!(needs_fence_wait(6, 5));
+    }
+
+    #[test]
+    fn pool_trim_keeps_warm_floor_busy_slots_and_video_support_fallback_codes() {
+        use crate::frames::{
+            IDLE_POOL_TTL, MAX_POOL_FRAMES, WARM_POOL_FRAMES, retry_without_video_support,
+            trim_idle_pool,
+        };
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
+        use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_UNSUPPORTED};
+
+        assert_eq!(MAX_POOL_FRAMES, 32);
+        let t0 = Instant::now();
+        let now = t0 + IDLE_POOL_TTL + Duration::from_secs(1);
+        let mut entries: Vec<(usize, bool, Instant)> = (0..6)
+            .map(|i| (i, true, t0 + Duration::from_millis(i as u64)))
+            .collect();
+        trim_idle_pool(&mut entries, now, |e| e.1, |e| e.2);
+        assert_eq!(entries.len(), WARM_POOL_FRAMES);
+        assert_eq!(
+            entries.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [2, 3, 4, 5]
+        );
+
+        let mut mixed: Vec<(usize, bool, Instant)> = (0..7).map(|i| (i, i >= 5, t0)).collect();
+        trim_idle_pool(&mut mixed, now, |e| e.1, |e| e.2);
+        assert_eq!(
+            mixed.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+
+        let mut fresh: Vec<(usize, bool, Instant)> = (0..6).map(|i| (i, true, now)).collect();
+        trim_idle_pool(&mut fresh, now, |e| e.1, |e| e.2);
+        assert_eq!(fresh.len(), 6);
+
+        assert!(retry_without_video_support(E_INVALIDARG));
+        assert!(retry_without_video_support(DXGI_ERROR_UNSUPPORTED));
+        assert!(retry_without_video_support(E_FAIL));
+        assert!(!retry_without_video_support(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(!retry_without_video_support(E_OUTOFMEMORY));
+    }
+
+    #[test]
+    fn media_cpu_only_filters_transient_errors_and_evicts_oldest() {
+        use std::collections::VecDeque;
+        use std::path::PathBuf;
+
+        use crate::media::{MAX_CPU_ONLY, record_cpu_only, should_decode_on_cpu};
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+        use windows::Win32::Media::MediaFoundation::{
+            MF_E_INVALIDMEDIATYPE, MF_E_SAMPLEALLOCATOR_EMPTY,
+        };
+
+        assert!(should_decode_on_cpu(
+            &windows::core::Error::from_hresult(MF_E_INVALIDMEDIATYPE).into()
+        ));
+        assert!(!should_decode_on_cpu(
+            &windows::core::Error::from_hresult(MF_E_SAMPLEALLOCATOR_EMPTY).into()
+        ));
+        assert!(!should_decode_on_cpu(
+            &windows::core::Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED).into()
+        ));
+        assert!(!should_decode_on_cpu(&anyhow::anyhow!(
+            "media.frame: pool wait timed out"
+        )));
+
+        let mut cache = VecDeque::new();
+        for i in 0..=MAX_CPU_ONLY {
+            record_cpu_only(&mut cache, (PathBuf::from(format!("{i}.mp4")), 10, None, 1));
+        }
+        assert_eq!(cache.len(), MAX_CPU_ONLY);
+        assert!(!cache.contains(&(PathBuf::from("0.mp4"), 10, None, 1)));
+        assert!(cache.contains(&(PathBuf::from(format!("{MAX_CPU_ONLY}.mp4")), 10, None, 1)));
+        assert!(!cache.contains(&(PathBuf::from("1.mp4"), 10, None, 2)));
+        record_cpu_only(&mut cache, (PathBuf::from("1.mp4"), 10, None, 1));
+        assert_eq!(cache.len(), MAX_CPU_ONLY);
+        assert_eq!(cache.back().unwrap().0, PathBuf::from("1.mp4"));
+    }
+
+    #[test]
+    fn vcam_feed_state_keeps_sequence_across_clear_and_enforces_order() {
+        use crate::virtual_camera::FeedState;
+        use isocast_engine::Time;
+        use isocast_vcam_wire::{Header, Mode};
+
+        let mode = Mode::new(640, 360, 30).unwrap();
+        let mut state = FeedState::new();
+        let (s1, p1) = state
+            .advance(Time::from_nanos(100), Time::from_nanos(50))
+            .unwrap();
+        assert_eq!((s1, p1), (1, Time::from_nanos(100)));
+        assert!(
+            state
+                .advance(Time::from_nanos(99), Time::from_nanos(200))
+                .is_none()
+        );
+        assert!(state.clear().is_none());
+        let (s2, p2) = state
+            .advance(Time::from_nanos(100), Time::from_nanos(100))
+            .unwrap();
+        assert_eq!((s2, p2), (2, Time::from_nanos(101)));
+
+        let h1 = Header {
+            mode,
+            repeated: false,
+            sequence: s1,
+            source_ns: 100,
+            delivery_ns: p1.as_nanos(),
+        };
+        let h2 = Header {
+            mode,
+            repeated: true,
+            sequence: s2,
+            source_ns: 100,
+            delivery_ns: p2.as_nanos(),
+        };
+        assert_eq!(Header::decode(&h1.encode(), None).unwrap(), h1);
+        assert_eq!(Header::decode(&h2.encode(), Some(h1)).unwrap(), h2);
     }
 }

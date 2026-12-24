@@ -20,6 +20,7 @@ use crate::p010::P010Converter;
 use crate::{Frame, GraphicsDevice};
 
 const COMPLETION_TIMEOUT_MS: u32 = 2_000;
+const REMOVAL_DRAIN_MS: u32 = 50;
 
 pub(crate) struct Converter {
     device: GraphicsDevice,
@@ -34,6 +35,7 @@ pub(crate) struct Converter {
     input_format: DXGI_FORMAT,
     output_format: DXGI_FORMAT,
     pending: Option<Pending>,
+    poisoned: bool,
     owner: isocast_surfaces::generation::Owner,
 }
 
@@ -41,6 +43,7 @@ struct Pending {
     _frame: Option<Frame>,
     _source: ID3D11Texture2D,
     _target: ID3D11Texture2D,
+    event_registered: bool,
 }
 
 struct VideoProcessor {
@@ -223,6 +226,7 @@ impl Converter {
                 input_format,
                 output_format,
                 pending: None,
+                poisoned: false,
                 owner,
             })
         }
@@ -278,26 +282,23 @@ impl Converter {
         self.texture_desc(frame.texture(), self.input_format, false)?;
         self.texture_desc(target, self.output_format, true)?;
         if self.input_format == self.output_format {
+            self.wait_source(frame, "wait for captured conversion source")?;
             self.retain(Some(frame.clone()), frame.texture(), target)?;
-            self.check(
-                unsafe { self.context.Wait(frame.fence(), frame.ready_value()) },
-                "wait for captured conversion source",
-            )?;
             unsafe { self.context.CopyResource(target, frame.texture()) };
             return self.finish();
         }
         if self.p010.is_some() {
-            self.retain(Some(frame.clone()), frame.texture(), target)?;
-            self.check(
-                unsafe { self.context.Wait(frame.fence(), frame.ready_value()) },
-                "wait for captured P010 source",
-            )?;
-            self.p010.as_ref().expect("checked above").convert(
+            // Create all SRV/UAV views and enqueue the source wait before
+            // retaining so pre-dispatch failures never quarantine the device.
+            let views = self.p010.as_ref().expect("checked above").prepare(
                 frame.texture(),
                 target,
                 self.width,
                 self.height,
             )?;
+            self.wait_source(frame, "wait for captured P010 source")?;
+            self.retain(Some(frame.clone()), frame.texture(), target)?;
+            self.p010.as_ref().expect("checked above").dispatch(&views);
             return self.finish();
         }
         let video = self
@@ -344,14 +345,11 @@ impl Converter {
         let output = output.context("D3D11 returned no processor output view")?;
         let context = video.context.clone();
         let processor = video.processor.clone();
+        // Capture already submitted its signal and Flush before publishing.
+        // Interleaved immediate-context calls cannot reverse that dependency.
+        self.wait_source(frame, "wait for captured RGB")?;
         self.retain(Some(frame.clone()), frame.texture(), target)?;
-        unsafe {
-            // Capture already submitted its signal and Flush before publishing.
-            // Interleaved immediate-context calls cannot reverse that dependency.
-            self.check(
-                self.context.Wait(frame.fence(), frame.ready_value()),
-                "wait for captured RGB",
-            )?;
+        let result = unsafe {
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: ManuallyDrop::new(Some(input)),
@@ -361,8 +359,9 @@ impl Converter {
                 context.VideoProcessorBlt(&processor, &output, 0, std::slice::from_ref(&stream));
             // windows-rs represents this COM member as ManuallyDrop, not RAII.
             ManuallyDrop::drop(&mut stream.pInputSurface);
-            self.check(result, "convert RGB to YUV")?;
-        }
+            result
+        };
+        self.check_pending(result, "convert RGB to YUV")?;
         self.finish()
     }
 
@@ -370,13 +369,18 @@ impl Converter {
         self.idle()?;
         let desc = self.texture_desc(target, self.output_format, true)?;
         let staging = self.staging(desc)?;
-        let bytes = self.copy_pixels(target, None, &staging, (self.width, self.height))?;
+        let mut bytes = Vec::new();
+        self.copy_pixels_into(
+            target,
+            None,
+            &staging,
+            (self.width, self.height),
+            &mut bytes,
+        )?;
         if self.output_format == DXGI_FORMAT_B8G8R8A8_UNORM {
-            Ok(bgra_to_nv12(
-                &bytes,
-                self.width as usize,
-                self.height as usize,
-            ))
+            let mut nv12 = Vec::new();
+            bgra_to_nv12_into(&bytes, self.width as usize, self.height as usize, &mut nv12);
+            Ok(nv12)
         } else {
             Ok(bytes)
         }
@@ -384,13 +388,18 @@ impl Converter {
 
     /// The shared worker hands us completed, composited BGRA.
     /// Never enqueue a wait for a late frame on the recorder's GPU context.
-    /// The staging texture belongs only to the camera thread and is reused.
+    /// The staging texture and CPU buffers are reused across frames.
     pub(crate) fn camera_nv12(
         &mut self,
         frame: &Frame,
         staging: &mut Option<((u32, u32), ID3D11Texture2D)>,
-    ) -> Result<Option<Vec<u8>>> {
+        bgra: &mut Vec<u8>,
+        nv12: &mut Vec<u8>,
+    ) -> Result<bool> {
         self.idle()?;
+        if self.output_format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            bail!("virtual_camera: converter must output BGRA8 for software readback");
+        }
         let size = (frame.width(), frame.height());
         if !self.device.owns(frame)
             || frame.pixel_format() != PixelFormat::Bgra8
@@ -399,7 +408,7 @@ impl Converter {
             bail!("virtual_camera: expected a same-device BGRA canvas of at most 3840×2160 pixels");
         }
         if !frame.wait_ready(Duration::ZERO)? {
-            return Ok(None);
+            return Ok(false);
         }
         let (_, staging) = match staging {
             Some(pair) if pair.0 == size => pair,
@@ -409,20 +418,21 @@ impl Converter {
                 slot.insert((size, self.staging(desc)?))
             }
         };
-        let bytes = self.copy_pixels(frame.texture(), Some(frame.clone()), staging, size)?;
-        let bytes = if size == (self.width, self.height) {
-            bytes
+        self.copy_pixels_into(frame.texture(), Some(frame.clone()), staging, size, bgra)?;
+        if size == (self.width, self.height) {
+            bgra_to_nv12_into(bgra, self.width as usize, self.height as usize, nv12);
         } else {
             // All four channels are resampled independently (opaque BGRA).
             // Center the fitted image on black just like the compositor.
-            let image = image::RgbaImage::from_raw(size.0, size.1, bytes)
+            let image = image::RgbaImage::from_raw(size.0, size.1, std::mem::take(bgra))
                 .context("invalid camera BGRA length")?;
             let scale = (f64::from(self.width) / f64::from(size.0))
                 .min(f64::from(self.height) / f64::from(size.1));
             let w = ((f64::from(size.0) * scale).round() as u32).clamp(1, self.width);
             let h = ((f64::from(size.1) * scale).round() as u32).clamp(1, self.height);
             let fit = image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle);
-            if (w, h) == (self.width, self.height) {
+            *bgra = image.into_raw();
+            let fitted = if (w, h) == (self.width, self.height) {
                 fit.into_raw()
             } else {
                 let mut canvas = image::RgbaImage::new(self.width, self.height);
@@ -433,13 +443,10 @@ impl Converter {
                     i64::from((self.height - h) / 2),
                 );
                 canvas.into_raw()
-            }
-        };
-        Ok(Some(bgra_to_nv12(
-            &bytes,
-            self.width as usize,
-            self.height as usize,
-        )))
+            };
+            bgra_to_nv12_into(&fitted, self.width as usize, self.height as usize, nv12);
+        }
+        Ok(true)
     }
 
     fn staging(&self, mut desc: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
@@ -460,13 +467,14 @@ impl Converter {
         staging.context("D3D11 returned no readback texture")
     }
 
-    fn copy_pixels(
+    fn copy_pixels_into(
         &mut self,
         target: &ID3D11Texture2D,
         frame: Option<Frame>,
         staging: &ID3D11Texture2D,
         (width, height): (u32, u32),
-    ) -> Result<Vec<u8>> {
+        bytes: &mut Vec<u8>,
+    ) -> Result<()> {
         let software_rgb = self.output_format == DXGI_FORMAT_B8G8R8A8_UNORM;
         let row_bytes = width as usize
             * match self.output_format {
@@ -479,7 +487,7 @@ impl Converter {
         } else {
             height + height / 2
         } as usize;
-        let mut bytes = vec![0; row_bytes * rows];
+        bytes.resize(row_bytes * rows, 0);
         self.retain(frame, target, staging)?;
         unsafe { self.context.CopyResource(staging, target) };
         self.finish()?;
@@ -533,17 +541,28 @@ impl Converter {
         if !valid {
             bail!("D3D11 YUV readback returned a null pointer or invalid row pitch");
         }
-        Ok(bytes)
+        Ok(())
     }
 
     fn idle(&self) -> Result<()> {
         self.owner.check()?;
         unsafe { self.device.raw().GetDeviceRemovedReason() }
             .context("D3D11 conversion device lost")?;
-        if self.pending.is_some() {
+        if self.poisoned || self.pending.is_some() {
             bail!("D3D11 converter is unusable after an unfinished GPU operation");
         }
         Ok(())
+    }
+
+    fn wait_source(&self, frame: &Frame, operation: &'static str) -> Result<()> {
+        let ready = frame.ready_value();
+        if ready == 0 {
+            return Ok(());
+        }
+        self.check(
+            unsafe { self.context.Wait(frame.fence(), ready) },
+            operation,
+        )
     }
 
     fn texture_desc(
@@ -592,6 +611,7 @@ impl Converter {
             _frame: frame,
             _source: source.clone(),
             _target: target.clone(),
+            event_registered: false,
         });
         Ok(())
     }
@@ -603,40 +623,85 @@ impl Converter {
             .expect("live converter owns its event")
             .handle();
         unsafe {
-            self.check(
-                self.context.Signal(&self.fence, self.value),
-                "signal conversion fence",
-            )?;
+            let signaled = self.context.Signal(&self.fence, self.value);
+            self.check_pending(signaled, "signal conversion fence")?;
             self.context.Flush();
-            self.check(
-                self.fence.SetEventOnCompletion(self.value, event),
-                "register conversion completion",
-            )?;
+            let registered = self.fence.SetEventOnCompletion(self.value, event);
+            self.check_pending(registered, "register conversion completion")?;
+            self.pending
+                .as_mut()
+                .expect("retained before finish")
+                .event_registered = true;
             let status = WaitForSingleObject(event, COMPLETION_TIMEOUT_MS);
             let wait_error = (status == WAIT_FAILED).then(windows::core::Error::from_thread);
             let completed = self.fence.GetCompletedValue();
             // Device removal signals fences with UINT64_MAX, not success.
-            self.device
-                .raw()
-                .GetDeviceRemovedReason()
-                .context("D3D11 conversion device lost")?;
+            if let Err(removed) = self.device.raw().GetDeviceRemovedReason() {
+                self.release_on_removal(status == WAIT_OBJECT_0, REMOVAL_DRAIN_MS);
+                return Err(removed).context("D3D11 conversion device lost");
+            }
             if completed == u64::MAX {
+                self.release_on_removal(status == WAIT_OBJECT_0, REMOVAL_DRAIN_MS);
                 bail!("D3D11 conversion fence reports device removal");
             }
             match status {
                 WAIT_OBJECT_0 if completed >= self.value => {}
                 WAIT_TIMEOUT => {
+                    self.poisoned = true;
                     bail!("D3D11 conversion did not complete within {COMPLETION_TIMEOUT_MS} ms")
                 }
                 WAIT_FAILED => {
+                    self.poisoned = true;
                     return Err(wait_error.expect("captured above"))
                         .context("wait for conversion completion");
                 }
-                _ => bail!("D3D11 conversion completion was not confirmed ({status:?})"),
+                _ => {
+                    self.poisoned = true;
+                    bail!("D3D11 conversion completion was not confirmed ({status:?})");
+                }
             }
         }
         self.pending = None;
         Ok(())
+    }
+
+    /// After device removal, stop further use of this converter and drop
+    /// `pending` without quarantining the generation once no unsignaled fence
+    /// event registration remains.
+    fn release_on_removal(&mut self, event_signaled: bool, drain_ms: u32) {
+        self.poisoned = true;
+        let registered = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.event_registered);
+        let drained = !registered
+            || event_signaled
+            || self.event.as_ref().is_some_and(|event| {
+                let status = unsafe { WaitForSingleObject(event.handle(), drain_ms) };
+                status == WAIT_OBJECT_0
+            });
+        if drained {
+            self.pending = None;
+        }
+    }
+
+    fn check_pending<T>(
+        &mut self,
+        result: windows::core::Result<T>,
+        operation: &'static str,
+    ) -> Result<T> {
+        if result.is_err() {
+            self.poisoned = true;
+            if let Err(removed) = unsafe { self.device.raw().GetDeviceRemovedReason() } {
+                self.release_on_removal(false, REMOVAL_DRAIN_MS);
+                return Err(removed).context("D3D11 conversion device lost");
+            }
+            if unsafe { self.fence.GetCompletedValue() } == u64::MAX {
+                self.release_on_removal(false, REMOVAL_DRAIN_MS);
+                bail!("D3D11 conversion fence reports device removal");
+            }
+        }
+        result.context(operation)
     }
 
     fn check<T>(&self, result: windows::core::Result<T>, operation: &'static str) -> Result<T> {
@@ -651,8 +716,8 @@ impl Converter {
 /// Full-range RGB to limited-range Rec.709, with left-sited 4:2:0 chroma
 /// (horizontal [1,2,1]/4 and a two-row average), matching the P010 shader.
 /// Fixed-point coefficients include the 219/255 and 224/255 range scales.
-fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let mut nv12 = vec![0; width * height * 3 / 2];
+fn bgra_to_nv12_into(bgra: &[u8], width: usize, height: usize, nv12: &mut Vec<u8>) {
+    nv12.resize(width * height * 3 / 2, 0);
     let (luma, chroma) = nv12.split_at_mut(width * height);
     for (rgb, y) in bgra.as_chunks::<4>().0.iter().zip(luma.iter_mut()) {
         let value =
@@ -678,11 +743,16 @@ fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
             chroma[at + 1] = (128 + ((cr + 262144) >> 19)).clamp(16, 240) as u8;
         }
     }
-    nv12
 }
 
 impl Drop for Converter {
     fn drop(&mut self) {
+        if self.pending.is_some()
+            && (unsafe { self.device.raw().GetDeviceRemovedReason() }.is_err()
+                || unsafe { self.fence.GetCompletedValue() } == u64::MAX)
+        {
+            self.release_on_removal(false, 0);
+        }
         if let Some(pending) = self.pending.take() {
             // Failed Signal/timeout cannot prove the GPU stopped reading the
             // pool's frame. Like NVENC teardown, quarantine this one operation

@@ -803,6 +803,19 @@ fn next_backoff(delay: Duration, connected_for: Option<Duration>) -> (Duration, 
     (wait, (wait * 2).min(WATCH_MAX_RETRY))
 }
 
+/// Next watcher sleep and following backoff delay, or `None` when `blocked`
+/// (remote version mismatch, changed identity, or rejected client certificate):
+/// retrying cannot succeed until a person updates or pairs again.
+fn retry_after(
+    blocked: Option<Link>,
+    delay: Duration,
+    connected_for: Option<Duration>,
+) -> Option<(Duration, Duration)> {
+    blocked
+        .is_none()
+        .then(|| next_backoff(delay, connected_for))
+}
+
 /// Convert one `Client::watch_some` item without echoing raw event lines on
 /// decode errors. Valid JSON that does not match this build's `Event` enum
 /// (such as a newer local engine's event kind) is skipped instead of
@@ -834,8 +847,8 @@ fn decode_event(item: anyhow::Result<Event>) -> anyhow::Result<Option<Event>> {
 
 /// Follow the daemon's events; reconnect with back-off when it goes away.
 /// A remote engine's `hello` goes to the window first; an engine of another
-/// version, or one whose identity changed, is shown as such and asked
-/// again less often (nothing else may be called on it).
+/// version, or one whose identity changed, is shown as such and stops
+/// retrying (nothing else may be called on it).
 fn watcher(except: Vec<EventKind>, deliver: impl Fn(Update)) {
     let mut delay = WATCH_RETRY;
     let mut ever_connected = false;
@@ -955,13 +968,13 @@ fn watcher(except: Vec<EventKind>, deliver: impl Fn(Update)) {
             None => Link::Failed,
         };
         deliver(Update::Link(link, reason));
-        if blocked.is_some() {
-            // Retrying at once can't help: another version or key needs a
-            // person (an update, or pairing again).
-            thread::sleep(Duration::from_secs(10));
-            continue;
-        }
-        let (wait, next_delay) = next_backoff(delay, connected_at.map(|at| at.elapsed()));
+        let Some((wait, next_delay)) =
+            retry_after(blocked, delay, connected_at.map(|at| at.elapsed()))
+        else {
+            // Another version, changed key, or rejected client certificate
+            // needs a person (an update, or pairing again in a new window).
+            break;
+        };
         delay = next_delay;
         thread::sleep(wait);
     }
@@ -1087,6 +1100,26 @@ mod tests {
         // Healthy >= 5 s resets backoff to WATCH_RETRY.
         let (w3, d3) = next_backoff(Duration::from_secs(4), Some(WATCH_HEALTHY));
         assert_eq!((w3, d3), (WATCH_RETRY, Duration::from_millis(500)));
+
+        // Blocked links (identity changed / cert rejected, or version mismatch)
+        // stop retrying instead of looping every 10 s.
+        assert_eq!(
+            retry_after(Some(Link::IdentityChanged), WATCH_RETRY, None),
+            None
+        );
+        assert_eq!(
+            retry_after(
+                Some(Link::IdentityChanged),
+                Duration::from_secs(4),
+                Some(WATCH_HEALTHY),
+            ),
+            None
+        );
+        assert_eq!(retry_after(Some(Link::Mismatch), WATCH_RETRY, None), None);
+        assert_eq!(
+            retry_after(None, WATCH_RETRY, None),
+            Some((WATCH_RETRY, Duration::from_millis(500)))
+        );
 
         // Unknown event variant (valid JSON) is skipped; syntax error omits raw line.
         let raw_unknown = r#"{"type":"future_event","secret":"do-not-echo"}"#;

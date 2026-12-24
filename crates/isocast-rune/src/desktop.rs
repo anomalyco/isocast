@@ -7,7 +7,7 @@ mod quit;
 pub(crate) use layout::preview_video_layer;
 pub use layout::{Layout, PreviewPrefs};
 pub(crate) use layout::{lines, path as prefs_path, read_prefs, stage_height, write_prefs};
-pub use menus::{key, menus};
+pub use menus::menus;
 pub(crate) use menus::{menu_actions, plain_command};
 pub use quit::Quit;
 
@@ -17,6 +17,18 @@ use crate::{
     App, alerts, canvas, controls, cues, daemon::Link, diagnostics, history, hotkeys, kit, library,
     mixer, palette, projectors, properties, remote, scenes, settings, shows, sources, wizard,
 };
+
+pub(crate) const QUIT_STALL_SECONDS: f64 = quit::STALL_SECONDS;
+
+pub fn key(s: &mut App, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    // Holding Return outside the canvas must not re-fire Studio Mode's Take
+    // through `menus::key` -> `canvas::key` once `DOUBLE_CLICK` elapses.
+    // Nothing else in `menus::key` or `settings::key` handles `Key::Enter`.
+    if e.key == rune::Key::Enter && tx.key_repeat() {
+        return false;
+    }
+    menus::key(s, e, tx)
+}
 
 pub fn open_panel(s: &mut App, panel: &str) {
     match panel {
@@ -47,6 +59,9 @@ pub fn open_panel(s: &mut App, panel: &str) {
 }
 
 fn dialog(s: &App) -> Option<El> {
+    if s.quit != Quit::Stopping {
+        s.quit_stopping.set(None);
+    }
     if s.quit != Quit::Idle {
         return Some(quit::prompt(s));
     }
@@ -1823,6 +1838,40 @@ mod tests {
         desk.settle();
         assert!(press(&mut desk, 10));
         assert!(!press(&mut desk, 11));
+
+        // The window's outer `on_key_capture` must also let non-typing
+        // `cover.on` and `cover.toggle` bypass open menus and quit prompts.
+        let capture = |desk: &mut Desk, n: u8| {
+            let ev = rune::KeyEvent {
+                key: Key::Function(n),
+                mods: ctrl,
+            };
+            let mut taken = false;
+            desk.rt
+                .update(|s, tx| taken = crate::key_capture(s, &ev, tx));
+            taken
+        };
+        desk.rt.update(|s, _| {
+            s.confirmation = None;
+            s.dialog.clear();
+            s.menu = Some(0);
+        });
+        assert!(capture(&mut desk, 10));
+        assert!(!capture(&mut desk, 11));
+        assert!(capture(&mut desk, 12));
+
+        desk.rt.update(|s, _| {
+            s.menu = None;
+            s.quit = Quit::Asking;
+        });
+        assert!(capture(&mut desk, 10));
+        assert!(!capture(&mut desk, 11));
+        assert!(capture(&mut desk, 12));
+
+        desk.rt.update(|s, _| s.quit = Quit::Stopping);
+        assert!(capture(&mut desk, 10));
+        assert!(!capture(&mut desk, 11));
+        assert!(capture(&mut desk, 12));
     }
 
     #[test]
@@ -2036,5 +2085,284 @@ mod tests {
         );
         desk.shows("do not share");
         desk.shows("Do not share it");
+    }
+
+    #[test]
+    fn quit_stopping_poll_redraws_once_after_stall_without_stream() {
+        let mut desk = Desk::new();
+        desk.status["state"] = serde_json::json!("recording");
+        desk.status["session"] = serde_json::json!("s1");
+        desk.wait(4.);
+        let start = desk.rt.state.now;
+        desk.rt.update(|s, tx| {
+            crate::app::poll(s, start, tx);
+        });
+        desk.rt.update(|s, _| assert!(!s.can_leave()));
+        desk.settle();
+        desk.calls.clear();
+        desk.click("stop-quit");
+        let _ = desk.asks("stop");
+        assert!(desk.rt.state.quit == Quit::Stopping);
+        assert!(!desk.enabled("quit-stay"));
+
+        let poll_at = |desk: &mut Desk, at: f64| {
+            let mut changed = false;
+            desk.rt
+                .update(|s, tx| changed = crate::app::poll(s, at, tx));
+            changed
+        };
+        assert!(!poll_at(&mut desk, start + QUIT_STALL_SECONDS - 0.5));
+        assert!(poll_at(&mut desk, start + QUIT_STALL_SECONDS));
+        assert!(!poll_at(&mut desk, start + QUIT_STALL_SECONDS + 1.0));
+        desk.rt.frame(1. / 60.);
+        assert!(desk.enabled("quit-stay"));
+        assert!(desk.enabled("quit-anyway"));
+
+        // A second attempt without an intervening poll still resets the timer.
+        desk.rt.click("quit-stay");
+        desk.rt.update(|s, _| assert!(!s.can_leave()));
+        desk.rt.frame(1. / 60.);
+        desk.rt.click("stop-quit");
+        let second = desk.rt.state.now;
+        assert!(!poll_at(&mut desk, second + QUIT_STALL_SECONDS - 0.5));
+        assert!(poll_at(&mut desk, second + QUIT_STALL_SECONDS));
+    }
+
+    #[test]
+    fn event_status_tidies_ended_output_before_view() {
+        use isocast_protocol::api::{EngineState, Event, LiveStatus};
+        use isocast_protocol::manifest::{
+            VideoFaultKind, VideoIncident, VideoRecovery, VideoRecoveryScope, VideoRecoveryState,
+        };
+
+        let mut app = connected_app(None, false);
+        let (client, _asked, tell) = crate::client::ClientState::stand_in();
+        app.client = client;
+        let mut rt = Runtime::new(app, view, (1280., 800.), Env::new(true, 1.));
+        let recovery = VideoRecovery {
+            incident_count: 1,
+            history_limited: false,
+            incidents: vec![VideoIncident {
+                incident_id: 7,
+                scope: VideoRecoveryScope::Output,
+                owner_id: "camera".into(),
+                state: VideoRecoveryState::EndedEarly,
+                fault_kind: VideoFaultKind::WriterFailed,
+                attempts_started: 1,
+                reason: "disk stall".into(),
+                fps: 30,
+                first_lost_slot: 60,
+                end_slot_exclusive: 90,
+                lost_slots: 30,
+                rollover: None,
+            }],
+        };
+        let live: LiveStatus = serde_json::from_value(serde_json::json!({
+            "elapsed_seconds": 3.0,
+            "files": [],
+            "video_recovery": recovery,
+        }))
+        .unwrap();
+        tell.send(crate::daemon::Update::Event(Box::new(Event::Status {
+            live,
+        })))
+        .unwrap();
+        rt.update(|s, tx| {
+            assert!(crate::client::poll(s, 1.0, tx));
+            let status = s.session.status.as_mut().unwrap();
+            status.state = EngineState::Idle;
+            status.live = None;
+        });
+        assert!(alerts::height(&rt.state) > 0.);
+    }
+
+    #[test]
+    fn stream_key_save_redacts_closed_error_and_scopes_server() {
+        use isocast_protocol::stream::{StreamService, key_account};
+        use serde_json::json;
+
+        let save_key = |desk: &mut Desk| {
+            desk.rt.update(|s, _| settings::open_at(s, "stream/key"));
+            desk.settle();
+            desk.settle();
+            desk.calls.clear();
+            desk.click("settings/key/main/main");
+            desk.typing("tk9876");
+            desk.click("settings/key/save");
+            desk.asks("stream_key_set")
+        };
+
+        let mut desk = Desk::new();
+        let (id, params) = save_key(&mut desk);
+        assert_eq!(params["service"], "twitch");
+        assert!(params.get("server").is_none(), "{params}");
+        desk.rt.update(|s, _| s.dismiss_dialog());
+        desk.settle();
+        assert!(desk.rt.state.dialog.is_empty());
+        desk.refuse(id, -32000, "store failed for tk9876");
+        let notice = desk.rt.state.notice.as_ref().expect("error notice");
+        assert!(notice.error);
+        assert!(notice.message.contains("Couldn’t update the stream key"));
+        assert!(!notice.message.contains("tk9876"), "{}", notice.message);
+
+        let kick_url = "rtmps://fa723fc1b171.global-contribute.live-video.net/app";
+        let custom_url = "rtmps://ingest.example.invalid/app";
+        let relay_url = "rtmp://127.0.0.1:1935/app";
+        let relay_expected = (key_account(StreamService::Twitch, Some(relay_url))
+            != key_account(StreamService::Twitch, None))
+        .then_some(relay_url);
+        for (tag, service, url, expected) in [
+            ("k1", "kick", kick_url, None),
+            ("c1", "custom", custom_url, Some(custom_url)),
+            ("t1", "twitch", relay_url, relay_expected),
+        ] {
+            desk.setup["stream"] = json!({"service": service, "server": url});
+            desk.changed(tag);
+            let (id, params) = save_key(&mut desk);
+            assert_eq!(
+                params.get("server").and_then(serde_json::Value::as_str),
+                expected,
+                "{service}: {params}"
+            );
+            desk.answer(id, json!({}));
+            desk.rt.update(|s, _| s.close_dialog());
+            desk.settle();
+        }
+    }
+
+    #[test]
+    fn diagnostics_loads_devices_and_redacts_copied_checks() {
+        use isocast_protocol::api::{Check, CheckStatus, Doctor, Machine};
+        use isocast_protocol::devices::{Camera, CameraKind, Devices};
+        use serde_json::json;
+
+        let machine = || Machine {
+            chip: "TestChip".into(),
+            memory_gb: 16.0,
+            cores: 8,
+            os: "TestOS".into(),
+            hardware_encoders: Vec::new(),
+        };
+        let mut desk = Desk::new();
+        desk.calls.clear();
+        desk.rt.update(|s, _| diagnostics::open(s));
+        desk.settle();
+        let (dev_id, _) = desk.asks("devices");
+        let (doc_id, _) = desk.asks("doctor");
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+
+        desk.answer(
+            dev_id,
+            json!(Devices {
+                cameras: vec![Camera {
+                    id: "cam-uid-99".into(),
+                    name: "Acme DeskCam Pro".into(),
+                    model: "DC900".into(),
+                    manufacturer: "Acme".into(),
+                    kind: CameraKind::External,
+                    formats: Vec::new(),
+                    suspended: false,
+                }],
+                ..Default::default()
+            }),
+        );
+        desk.answer(
+            doc_id,
+            json!(Doctor {
+                machine: machine(),
+                checks: vec![Check {
+                    name: "live media source: private-clip".into(),
+                    status: CheckStatus::Warning,
+                    detail: "Acme DeskCam Pro stalled".into(),
+                    fix: None,
+                }],
+                windows_gpu: None,
+            }),
+        );
+        desk.click("diagnostics/copy");
+        let copied = desk.rt.take_copy_request().expect("copy request");
+        let text: &str = &copied;
+        assert!(text.contains("Live media source:"), "{text}");
+        assert!(!text.contains("private-clip"), "{text}");
+        assert!(!text.contains("Acme DeskCam Pro"), "{text}");
+
+        desk.click("diagnostics/refresh");
+        let (doc_id, _) = desk.asks("doctor");
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+        desk.answer(
+            doc_id,
+            json!(Doctor {
+                machine: machine(),
+                checks: vec![Check {
+                    name: "disk: https://example.invalid/secret-path".into(),
+                    status: CheckStatus::Ok,
+                    detail: "ok".into(),
+                    fix: None,
+                }],
+                windows_gpu: None,
+            }),
+        );
+        desk.hides("secret-path");
+
+        // Tab switch fetches devices only when connected and not yet loaded.
+        desk.click("diagnostics/page/diagnostics:report");
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+        desk.rt.update(|s, _| s.session.devices = None);
+        desk.click("diagnostics/page/diagnostics:error");
+        let _ = desk.asks("devices");
+        desk.rt
+            .update(|s, _| s.session.link = Some(Link::Disconnected));
+        desk.click("diagnostics/page/diagnostics:report");
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+    }
+
+    #[test]
+    fn virtual_camera_stop_and_held_return_take() {
+        use isocast_protocol::virtual_camera::{VirtualCameraState, VirtualCameraStatus};
+        use serde_json::json;
+
+        let vcam = |state| VirtualCameraStatus {
+            state,
+            transport: "windows-directshow".into(),
+            removable: true,
+            ..Default::default()
+        };
+        let mut desk = Desk::new();
+        desk.status["virtual_camera"] = json!(vcam(VirtualCameraState::Stopped));
+        desk.status["scene"] = json!("main");
+        desk.status["preview"] = json!("intro");
+        desk.wait(4.);
+        desk.calls.clear();
+
+        // Stop is never suppressed by the double-click guard, while an
+        // immediate restart right after Stop is.
+        desk.click("controls-camera");
+        let (start_id, _) = desk.asks("virtual_camera_start");
+        desk.status["virtual_camera"] = json!(vcam(VirtualCameraState::Running));
+        desk.answer(start_id, json!(vcam(VirtualCameraState::Running)));
+        desk.click("controls-camera");
+        let (stop_id, _) = desk.asks("virtual_camera_stop");
+        desk.status["virtual_camera"] = json!(vcam(VirtualCameraState::Stopped));
+        desk.answer(stop_id, json!(vcam(VirtualCameraState::Stopped)));
+        desk.click("controls-camera");
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+
+        // Held Return repeats never re-fire Take, even past DOUBLE_CLICK,
+        // whether the canvas surface is focused or focus is empty.
+        desk.rt.on_key = Some(key);
+        desk.rt.update(|_, tx| tx.focus("canvas:surface", false));
+        desk.settle();
+        desk.press(Key::Enter, Mods::NONE, false);
+        let _ = desk.asks("take");
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        desk.press(Key::Enter, Mods::NONE, true);
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+
+        desk.rt.update(|_, tx| tx.blur());
+        desk.settle();
+        desk.press(Key::Enter, Mods::NONE, true);
+        assert!(desk.calls.is_empty(), "{:?}", desk.calls);
+        desk.press(Key::Enter, Mods::NONE, false);
+        let _ = desk.asks("take");
     }
 }

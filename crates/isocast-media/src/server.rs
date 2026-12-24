@@ -6,7 +6,7 @@ use std::{
 
 use crate::decoder;
 use anyhow::{Result, bail, ensure};
-use isocast_media_protocol::{Header, MediaPart, MediaReader, read_header, write_record};
+use isocast_media_protocol::{Header, MediaPart, read_header, write_record};
 
 pub(super) fn serve(out: &mut std::fs::File, operation: &str) -> Result<()> {
     let mut input = io::stdin().lock();
@@ -41,36 +41,16 @@ pub(super) fn serve(out: &mut std::fs::File, operation: &str) -> Result<()> {
     write_record(out, b"REDY", &[])?;
     loop {
         ensure!(read_header(&mut input)? == Header::Next, "expected NEXT");
-        match part {
-            MediaPart::Video => {
-                if let Some(((w, h, pixels), at)) = reader.next_video()? {
-                    if std::mem::take(&mut test_stdout) {
-                        gstreamer::glib::g_print!("isocast-media: decoded sample stdout probe\n");
-                    }
-                    write_record(
-                        out,
-                        b"VBGR",
-                        &[
-                            &u64::try_from(at.as_nanos())?.to_le_bytes(),
-                            &w.to_le_bytes(),
-                            &h.to_le_bytes(),
-                            &pixels,
-                        ],
-                    )?;
-                    continue;
+        let wrote = match part {
+            MediaPart::Video => reader.write_next_video(out, || {
+                if std::mem::take(&mut test_stdout) {
+                    gstreamer::glib::g_print!("isocast-media: decoded sample stdout probe\n");
                 }
-            }
-            MediaPart::Audio => {
-                if let Some((samples, at)) = reader.next_audio()? {
-                    let pcm: Vec<_> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-                    write_record(
-                        out,
-                        b"AF32",
-                        &[&u64::try_from(at.as_nanos())?.to_le_bytes(), &pcm],
-                    )?;
-                    continue;
-                }
-            }
+            })?,
+            MediaPart::Audio => reader.write_next_audio(out)?,
+        };
+        if wrote {
+            continue;
         }
         return Ok(write_record(out, b"END!", &[])?);
     }

@@ -27,15 +27,18 @@ impl fmt::Display for CodecFault {
 static RECOVERING: AtomicUsize = AtomicUsize::new(0);
 struct Permit;
 impl Permit {
-    fn acquire() -> Result<Arc<Self>> {
+    fn try_acquire() -> Option<Arc<Self>> {
         RECOVERING
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < 8).then_some(n + 1)
             })
-            .map_err(|_| {
-                anyhow!("eight encoder recoveries still own native resources; cannot safely reopen")
-            })?;
-        Ok(Arc::new(Self))
+            .ok()
+            .map(|_| Arc::new(Self))
+    }
+    fn acquire() -> Result<Arc<Self>> {
+        Self::try_acquire().ok_or_else(|| {
+            anyhow!("eight encoder recoveries still own native resources; cannot safely reopen")
+        })
     }
 }
 impl Drop for Permit {
@@ -132,52 +135,76 @@ impl VideoWriter {
         {
             return Ok(());
         }
-        let context = self
-            .recovery
-            .context
-            .clone()
-            .context("no recording recovery context")?;
-        self.clear_pressure();
-        self.cancel_handoff();
-        self.parts.changed = None;
-        self.flush_staged()?;
-        let first = self.time_at(
-            self.last_written
-                .context("device lost before first encoder prefix")?
-                + u64::from(FRAME_DURATION),
-        )?;
-        let why = format!(
-            "Windows GPU generation {} removed",
-            self.recovery.recipe.as_ref().unwrap().generation
-        );
-        self.recovery.incident = Some(
-            context
-                .interrupted_by(
-                    first,
-                    crate::now(),
-                    &why,
-                    isocast_protocol::manifest::VideoFaultKind::DeviceLost,
-                )
-                .context("video recovery history full")?,
-        );
-        if let Some(ticket) = self.recovery.attempt.take() {
-            context.failed_attempt(ticket, crate::now());
+        if self.closed || self.failed.is_some() {
+            self.clear_pressure();
+            self.cancel_handoff();
+            self.parts.changed = None;
+            self.detach_device_encoder();
+            return self.healthy();
         }
-        self.recovery.device_wait = true;
-        self.recovery.last_error = why;
-        self.detach_device_encoder()?;
-        self.commit_packets()?;
-        Ok(())
+        let result = (|| -> Result<()> {
+            let context = self
+                .recovery
+                .context
+                .clone()
+                .context("no recording recovery context")?;
+            self.clear_pressure();
+            self.cancel_handoff();
+            self.parts.changed = None;
+            self.flush_staged()?;
+            let first = self.time_at(
+                self.last_written
+                    .context("device lost before first encoder prefix")?
+                    + u64::from(FRAME_DURATION),
+            )?;
+            let why = format!(
+                "Windows GPU generation {} removed",
+                self.recovery.recipe.as_ref().unwrap().generation
+            );
+            self.recovery.incident = Some(
+                context
+                    .interrupted_by(
+                        first,
+                        crate::now(),
+                        &why,
+                        isocast_protocol::manifest::VideoFaultKind::DeviceLost,
+                    )
+                    .context("video recovery history full")?,
+            );
+            if let Some(ticket) = self.recovery.attempt.take() {
+                context.failed_attempt(ticket, crate::now());
+            }
+            self.recovery.device_wait = true;
+            self.recovery.last_error = why;
+            self.detach_device_encoder();
+            self.commit_packets()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            // Always release the lost generation's encoder and retained repeat
+            // frame on error so a still-owned writer cannot block replacement.
+            self.clear_pressure();
+            self.cancel_handoff();
+            self.parts.changed = None;
+            self.detach_device_encoder();
+        }
+        result
     }
 
-    fn detach_device_encoder(&mut self) -> Result<()> {
+    fn detach_device_encoder(&mut self) {
         self.last_video.take(); // retained repeat picture also owns a native device
         self.abandon_pending();
-        if self.recovery.permit.is_none() {
-            self.recovery.permit = Some(Permit::acquire()?);
+        let has_encoder = self.encoder.is_some() || self.recovery.retired.is_some();
+        if has_encoder && self.recovery.permit.is_none() {
+            self.recovery.permit = Permit::try_acquire();
         }
         self.retire_without_reopen(); // no RecoveryAdmission: every sibling can release independently
-        Ok(())
+        if let Some(old) = self.recovery.retired.take() {
+            // All eight detached teardown/reopen permits are busy; retire
+            // inline rather than keeping the lost generation pinned or spawning
+            // an unbounded worker thread.
+            old.retire_failed();
+        }
     }
     pub(crate) fn allow_reopen(&mut self, recipe: RecordingReopen) {
         #[cfg(debug_assertions)]
@@ -250,11 +277,26 @@ impl VideoWriter {
         if self.closed || self.output_failed || self.last_written.is_none() {
             return Err(error);
         }
-        self.recovery
+        if let Err(device_error) = self
+            .recovery
             .recipe
             .as_ref()
             .expect("configured")
-            .healthy_device()?;
+            .healthy_device()
+        {
+            // `native_loss()` uses `try_lock()` on the device cache and can
+            // miss removal under brief contention before `healthy_device()`
+            // locks it and observes `GetDeviceRemovedReason()` failing.
+            if self
+                .recovery
+                .recipe
+                .as_ref()
+                .is_some_and(|recipe| recipe.lost() || recipe.native_loss())
+            {
+                return self.retire_device();
+            }
+            return Err(device_error);
+        }
         if self.recovery.incident.is_none() {
             // Keep the ready prefix if the submit failed after prior pictures
             // completed. No EOS/barrier on a broken session; queued dependent
@@ -301,6 +343,23 @@ impl VideoWriter {
     pub(super) fn poll_reopen(&mut self) -> Result<bool> {
         self.retire_device()?;
         if self.recovery.device_wait {
+            // Acquire a permit before `successor()` advances `generation`:
+            // deferring while full must keep `generation` on the lost epoch so
+            // the next poll can still observe the replacement instead of
+            // deadlocking in `device_wait`.
+            let Some(permit) = self.recovery.permit.take().or_else(Permit::try_acquire) else {
+                if let Some(id) = self.recovery.incident
+                    && let Some(context) = &self.recovery.context
+                    && let Err(why) = context.attempt_when(id, crate::now(), || None::<()>)
+                    && !matches!(why, RetryRefused::WaitUntil(_))
+                {
+                    bail!(
+                        "encoder recovery ended ({why:?}) waiting for a recovery permit: {}",
+                        self.recovery.last_error
+                    );
+                }
+                return Ok(false);
+            };
             if !self
                 .recovery
                 .recipe
@@ -308,11 +367,13 @@ impl VideoWriter {
                 .expect("configured")
                 .successor()?
             {
+                // Release `permit` while still waiting for the successor so
+                // waiting writers cannot starve active sibling teardowns.
                 return Ok(false);
             }
             self.recovery.device_wait = false;
             self.recovery.cancel = Arc::default();
-            self.recovery.permit = Some(Permit::acquire()?);
+            self.recovery.permit = Some(permit);
         }
         let Some(id) = self.recovery.incident else {
             return Ok(true);
@@ -389,7 +450,11 @@ impl VideoWriter {
         let (tx, rx) = mpsc::sync_channel(0);
         let old = self.recovery.retired.take();
         let recipe = self.recovery.recipe.clone().expect("configured");
-        let permit = self.recovery.permit.clone().expect("recovery permit");
+        let permit = self
+            .recovery
+            .permit
+            .clone()
+            .context("missing recovery permit")?;
         let cancel = self.recovery.cancel.clone();
         std::thread::Builder::new()
             .name("recording encoder reopen".into())
@@ -546,7 +611,7 @@ mod tests {
             &mut take,
             |_| {
                 for writer in &mut writers {
-                    writer.detach_device_encoder()?;
+                    writer.detach_device_encoder();
                 }
                 Ok(())
             },
@@ -593,5 +658,18 @@ mod tests {
             VideoCodec::Hevc,
             &[0, 0, 0, 3, 21 << 1, 1, 0x80]
         ));
+    }
+
+    #[test]
+    fn permit_try_acquire_caps_at_eight_and_releases_on_drop() {
+        let mut held = Vec::new();
+        while let Some(permit) = Permit::try_acquire() {
+            held.push(permit);
+            assert!(held.len() <= 8);
+        }
+        assert_eq!(held.len(), 8);
+        assert!(Permit::acquire().is_err());
+        held.pop();
+        assert!(Permit::try_acquire().is_some());
     }
 }

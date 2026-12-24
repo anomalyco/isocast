@@ -15,15 +15,33 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use isocast_engine::gpu::Gpu;
 use isocast_engine::{
-    AudioRender, AudioSink, BrowserControl, BrowserPage, CameraMetadataReader, CameraRequest,
-    CaptureFormat, EncoderAdmission, EncoderAdmissionOutput, EncoderFrameFormat, FileWriter,
-    LiveAudioSpec, LiveVideoSpec, MediaInfo, MediaPart, Platform, Probe, ScreenTarget, Time,
-    VideoSink, Volume, WriterRequest, WriterSpec, encoder_calibration,
+    AudioRender, AudioSink, AwakeGuard, BrowserControl, BrowserPage, CameraMetadataReader,
+    CameraRequest, CaptureFormat, DeviceIdentity, EncoderAdmission, EncoderAdmissionOutput,
+    EncoderFrameFormat, FileWriter, LiveAudioSpec, LiveVideoSpec, MediaInfo, MediaPart, Platform,
+    Probe, ScreenTarget, Time, VideoSink, Volume, WriterRequest, WriterSpec, encoder_calibration,
 };
 use isocast_protocol::api::Machine;
 use isocast_protocol::devices::{Devices, PermissionKind, PermissionsReport};
 use isocast_protocol::{Canvas, SourceKind};
 use parking_lot::Mutex;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Media::Audio::eCapture;
+use windows::Win32::Media::MediaFoundation::{
+    IMFActivate, IMFAttributes, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MFCreateAttributes,
+    MFEnumDeviceSources,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Power::{
+    POWER_REQUEST_TYPE, PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired,
+    PowerRequestExecutionRequired, PowerSetRequest,
+};
+use windows::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
+use windows::Win32::System::Threading::{
+    POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+};
+use windows::core::{GUID, PWSTR};
 
 use crate::camera::{CameraCapture, capture_camera};
 use crate::encoder::NvencOwner;
@@ -44,7 +62,6 @@ pub struct WindowsPlatform {
     paused: Arc<AtomicBool>,
     device: Arc<Mutex<Option<GraphicsDevice>>>,
     outputs: Arc<crate::playback::Outputs>,
-    browser_open_attempted: Arc<AtomicBool>,
 }
 
 /// Dropping any native guard stops and joins its capture worker.
@@ -688,6 +705,65 @@ fn budget_id(file: &WriterRequest<'_, Frame>) -> String {
     format!("take{}/{}", file.take, file.output)
 }
 
+fn requested_recording_preset(planned: Option<u32>, iso: bool) -> Option<u32> {
+    // Unplanned ISOs default to P3 rather than P5, while callers keep `planned`
+    // separate so an unplanned ISO is never accounted as a planned session.
+    planned.or(iso.then_some(3))
+}
+
+fn verify_planned_preset(planned: Option<u32>, applied: Option<u32>) -> Result<()> {
+    if let (Some(preset), Some(actual)) = (planned, applied)
+        && actual != preset
+    {
+        bail!("encoder.budget: planned P{preset}, but the opened encoder reports {applied:?}");
+    }
+    Ok(())
+}
+
+/// Cap a reopened output's preset to its original batch `planned_preset` when
+/// the lower preset is strictly cheaper under the active profile (matching
+/// `NvencBudgetProfile`'s `costs[0] < costs[1]` guard against inverted
+/// calibrated measurements).
+///
+/// Under `NvencAdmission`, active sessions can only shrink (no new opens or
+/// `raise_fps`), so equal settled counts before and after prove both `price`
+/// calls share the same active baseline.
+fn cap_reopen_preset(
+    selected: u32,
+    planned_preset: Option<u32>,
+    mut active_len: impl FnMut() -> Result<usize>,
+    mut price: impl FnMut(u32) -> Result<f64>,
+) -> Result<u32> {
+    let Some(cap) = planned_preset.filter(|&cap| cap < selected) else {
+        return Ok(selected);
+    };
+    anyhow::ensure!(
+        matches!(cap, 1 | 3 | 5),
+        "encoder.budget: unexpected planned preset P{cap}; valid presets are P1, P3, P5"
+    );
+    let mut before = active_len()?;
+    loop {
+        let cap_load = price(cap);
+        let selected_load = price(selected)?;
+        let after = active_len()?;
+        match after.cmp(&before) {
+            std::cmp::Ordering::Equal => {
+                // Equal/higher cost (calibrated inversion), or `cap` exceeded
+                // 85% while `selected` fit on the same settled baseline.
+                return Ok(if cap_load.is_ok_and(|load| load < selected_load) {
+                    cap
+                } else {
+                    selected
+                });
+            }
+            std::cmp::Ordering::Greater => {
+                bail!("encoder.budget: active session count grew during admission");
+            }
+            std::cmp::Ordering::Less => before = after,
+        }
+    }
+}
+
 /// Admission inputs retained by a recording, never its mux or file handle.
 /// A replacement must pay for every still-open session. It is not a split
 /// and cannot claim credit for handing over an earlier take's output.
@@ -703,6 +779,8 @@ pub(crate) struct RecordingReopen {
     pub output: String,
     iso: bool,
     input: PixelFormat,
+    planned_preset: Option<u32>,
+    allow_mf_hardware: bool,
 }
 
 impl RecordingReopen {
@@ -766,8 +844,9 @@ impl RecordingReopen {
             &[self.input],
             &budget_cache_path(),
         )?;
-        let (preset, allow_mf_hardware) = match figures {
-            Figures::Unplanned(_) => (None, true),
+        let video = &self.spec.video;
+        let (planned, allow_mf_hardware) = match figures {
+            Figures::Unplanned(_) => (None, self.allow_mf_hardware),
             Figures::Planned(f) => {
                 let id = budget_id(&file);
                 let plan = f.profile.plan_accounted(
@@ -778,25 +857,44 @@ impl RecordingReopen {
                     &[(
                         NvencBudgetOutput {
                             id: id.clone(),
-                            video: self.spec.video.clone(),
+                            video: video.clone(),
                             iso: self.iso,
                         },
                         self.output.clone(),
                     )],
                     false,
                 )?;
-                (
-                    Some(
-                        *plan
-                            .presets
-                            .get(&id)
-                            .context("replacement missing from NVENC budget")?,
-                    ),
-                    f.active.is_empty(),
-                )
+                let selected = *plan
+                    .presets
+                    .get(&id)
+                    .context("replacement missing from NVENC budget")?;
+                let qp = RecordingQuality::new(video.encoder.quality)?.nvenc_qp;
+                let owner = NvencOwner {
+                    recording: self.recording,
+                    take: self.take,
+                    output: self.output.clone(),
+                    size: (video.width, video.height, video.fps),
+                    input: self.input,
+                    planned: true,
+                };
+                let preset = cap_reopen_preset(
+                    selected,
+                    self.planned_preset,
+                    || admission.settled().map(|active| active.len()),
+                    |preset| {
+                        let candidate = owner.clone().candidate(
+                            video.encoder.codec,
+                            video.encoder.effective_bit_depth(),
+                            Some(preset),
+                            Some(qp),
+                        );
+                        f.profile.admit_fixed(&device, &admission, &candidate)
+                    },
+                )?;
+                (Some(preset), self.allow_mf_hardware && f.active.is_empty())
             }
         };
-        let video = &self.spec.video;
+        let requested = requested_recording_preset(planned, self.iso);
         let profile = isocast_protocol::api::H264Profile::High;
         #[cfg(debug_assertions)]
         let profile = if self.changed_profile && isocast_diagnostics::developer() {
@@ -808,12 +906,14 @@ impl RecordingReopen {
             &device,
             video,
             self.input,
-            preset,
+            requested,
             allow_mf_hardware,
             profile,
             &mut crate::mf::probe::Batch::default(),
         )?;
-        if encoder.nvenc_preset().is_none() {
+        let applied = encoder.nvenc_preset();
+        verify_planned_preset(planned, applied)?;
+        if applied.is_none() {
             admission.settled()?;
         }
         encoder.account(
@@ -825,7 +925,7 @@ impl RecordingReopen {
                 output: self.output.clone(),
                 size: (video.width, video.height, video.fps),
                 input: self.input,
-                planned: preset.is_some() && encoder.nvenc_preset().is_some(),
+                planned: planned.is_some() && applied.is_some(),
             },
         );
         if !self.iso {
@@ -913,6 +1013,270 @@ impl WindowsPlatform {
     }
 }
 
+const DEFAULT_AWAKE_REASON: &str = "Isocast active output";
+
+/// Encode a power-request reason as NUL-stripped, NUL-terminated UTF-16 with a
+/// non-empty fallback so `PowerCreateRequest` always receives a readable label.
+fn power_request_reason(reason: &str) -> Vec<u16> {
+    let mut wide: Vec<u16> = if reason.chars().all(|ch| ch == '\0' || ch.is_whitespace()) {
+        DEFAULT_AWAKE_REASON.encode_utf16().collect()
+    } else {
+        reason.encode_utf16().filter(|&unit| unit != 0).collect()
+    };
+    wide.push(0);
+    wide
+}
+
+fn set_power_flags(
+    mut set: impl FnMut(POWER_REQUEST_TYPE, &'static str) -> bool,
+) -> Option<(bool, bool)> {
+    let execution = set(PowerRequestExecutionRequired, "execution");
+    let display = set(PowerRequestDisplayRequired, "display");
+    (execution || display).then_some((execution, display))
+}
+
+struct PowerRequestHandle(HANDLE);
+
+// SAFETY: a power request `HANDLE` returned by `PowerCreateRequest` is an owned
+// kernel object handle, not thread- or apartment-bound. It is never exposed
+// after creation and is cleared and closed at most once in `SleepAssertion::drop`.
+unsafe impl Send for PowerRequestHandle {}
+
+struct SleepAssertion {
+    handle: PowerRequestHandle,
+    execution: bool,
+    display: bool,
+    _power: Option<crate::RecordingPowerGuard>,
+}
+
+impl SleepAssertion {
+    fn hold(reason: &str) -> Option<Self> {
+        let mut wide = power_request_reason(reason);
+        let context = REASON_CONTEXT {
+            Version: POWER_REQUEST_CONTEXT_VERSION,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 {
+                SimpleReasonString: PWSTR(wide.as_mut_ptr()),
+            },
+        };
+        // SAFETY: `context` specifies `POWER_REQUEST_CONTEXT_VERSION` and
+        // `POWER_REQUEST_CONTEXT_SIMPLE_STRING`, and `wide` stays alive and
+        // NUL-terminated across `PowerCreateRequest`.
+        let created = unsafe { PowerCreateRequest(&context) };
+        drop(wide);
+        let handle = match created {
+            Ok(handle) => handle,
+            Err(error) => {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "Windows power: could not create keep-awake request ({reason:?}): {error}"
+                );
+                return None;
+            }
+        };
+        let mut guard = Self {
+            handle: PowerRequestHandle(handle),
+            execution: false,
+            display: false,
+            _power: None,
+        };
+        // Dropping `guard` on `None` closes `handle` without clearing unset flags.
+        let (execution, display) = set_power_flags(|kind, label| {
+            // SAFETY: `handle` is a valid power request handle from
+            // `PowerCreateRequest` and remains open until `guard` drops.
+            match unsafe { PowerSetRequest(handle, kind) } {
+                Ok(()) => true,
+                Err(error) => {
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "Windows power: could not set {label} request ({reason:?}): {error}"
+                    );
+                    false
+                }
+            }
+        })?;
+        guard.execution = execution;
+        guard.display = display;
+        // Share the refcounted process power-throttling opt-out so streaming
+        // (which does not call `recording_activity`) is also covered.
+        guard._power = crate::RecordingPowerGuard::new().unwrap_or_else(|error| {
+            isocast_diagnostics::diagnostic!("warn"; "Windows recording power policy: {error:#}");
+            None
+        });
+        Some(guard)
+    }
+}
+
+impl Drop for SleepAssertion {
+    fn drop(&mut self) {
+        let handle = self.handle.0;
+        for (active, kind, label) in [
+            (self.display, PowerRequestDisplayRequired, "display"),
+            (self.execution, PowerRequestExecutionRequired, "execution"),
+        ] {
+            if !active {
+                continue;
+            }
+            // SAFETY: `handle` is open and `kind` was successfully set once on
+            // it by `SleepAssertion::hold`.
+            if let Err(error) = unsafe { PowerClearRequest(handle, kind) } {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "Windows power: could not clear {label} request: {error}"
+                );
+            }
+        }
+        // SAFETY: `handle` is owned solely by `self` and closed once here.
+        if let Err(error) = unsafe { CloseHandle(handle) } {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "Windows power: could not close keep-awake request: {error}"
+            );
+        }
+    }
+}
+
+const MAX_CAMERA_DEVICES: u32 = 256;
+
+struct MfDeviceArray {
+    items: *mut Option<IMFActivate>,
+    count: u32,
+}
+
+impl Drop for MfDeviceArray {
+    fn drop(&mut self) {
+        if !self.items.is_null() {
+            // Even a rejected oversized list owns all returned COM references.
+            for index in 0..self.count as usize {
+                // SAFETY: `MFEnumDeviceSources` initialized `self.count`
+                // contiguous `Option<IMFActivate>` slots at `self.items`.
+                drop(unsafe { (*self.items.add(index)).take() });
+            }
+            // SAFETY: `self.items` was allocated by `MFEnumDeviceSources` with
+            // the COM task allocator and is freed once here.
+            unsafe { CoTaskMemFree(Some(self.items.cast())) };
+        }
+    }
+}
+
+fn mf_attribute_string(attributes: &IMFAttributes, key: &GUID) -> Result<String> {
+    // SAFETY: `attributes` is a valid COM interface and `key` is a valid GUID.
+    let length = unsafe { attributes.GetStringLength(key) }?;
+    if length == 0 || length > 32_768 {
+        bail!("MF camera identity length {length} is invalid");
+    }
+    let mut value = vec![0u16; length as usize + 1];
+    let mut actual = 0u32;
+    // SAFETY: `value` holds `length` UTF-16 code units plus the trailing NUL,
+    // and `actual` is a valid writable out-pointer.
+    unsafe { attributes.GetString(key, &mut value, Some(&mut actual)) }?;
+    if actual > length || value[..actual as usize].contains(&0) {
+        bail!("MF camera identity changed or contains NUL");
+    }
+    Ok(String::from_utf16(&value[..actual as usize])?)
+}
+
+/// Enumerate camera symbolic links and friendly names via
+/// `MFEnumDeviceSources` on a private, joined MTA thread without activating
+/// any webcam or probing its native modes.
+fn enumerate_camera_identities() -> Result<Vec<DeviceIdentity>> {
+    std::thread::Builder::new()
+        .name("Windows camera identities".into())
+        .spawn(|| {
+            let _apartment = crate::native::Apartment::new()
+                .map_err(|error| format!("Windows camera identities: {error:#}"))?;
+            let result = (|| -> Result<Vec<DeviceIdentity>> {
+                let _runtime = crate::mf::Runtime::new()?;
+                let mut attributes = None;
+                // SAFETY: `attributes` is a valid writable out-pointer.
+                unsafe { MFCreateAttributes(&mut attributes, 1) }?;
+                let attributes = attributes.context("MF returned no attributes")?;
+                // SAFETY: `attributes` and both GUID references are valid.
+                unsafe {
+                    attributes.SetGUID(
+                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+                    )
+                }?;
+                let mut list = MfDeviceArray {
+                    items: std::ptr::null_mut(),
+                    count: 0,
+                };
+                // SAFETY: `attributes` is initialized and `list`'s out-pointers
+                // are owned and released by `MfDeviceArray::drop`.
+                unsafe { MFEnumDeviceSources(&attributes, &mut list.items, &mut list.count) }?;
+                if list.count > MAX_CAMERA_DEVICES || (list.count != 0 && list.items.is_null()) {
+                    bail!(
+                        "MF camera enumeration returned an invalid list ({} devices; limit {MAX_CAMERA_DEVICES})",
+                        list.count
+                    );
+                }
+                let mut devices = Vec::with_capacity(list.count as usize);
+                for index in 0..list.count as usize {
+                    let identity = (|| -> Result<DeviceIdentity> {
+                        // SAFETY: `index < list.count` and `list.items` is non-null.
+                        let activation = unsafe { (*list.items.add(index)).take() }
+                            .context("null camera activation")?;
+                        let id = mf_attribute_string(
+                            &activation,
+                            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                        )?;
+                        let name = mf_attribute_string(
+                            &activation,
+                            &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+                        )?;
+                        Ok(DeviceIdentity {
+                            id,
+                            name,
+                            model: String::new(),
+                        })
+                    })();
+                    match identity {
+                        Ok(identity) => devices.push(identity),
+                        Err(error) => eprintln!(
+                            "Windows camera devices: skipping identity {index}: {error:#}"
+                        ),
+                    }
+                }
+                Ok(devices)
+            })();
+            // Format and drop any COM error-info object inside this apartment.
+            result.map_err(|error| format!("Windows camera identities: {error:#}"))
+        })?
+        .join()
+        .map_err(|_| anyhow!("Windows camera identity enumeration panicked"))?
+        .map_err(anyhow::Error::msg)
+}
+
+/// Enumerate active capture endpoint ids and friendly names on a private,
+/// joined MTA thread without activating any `IAudioClient` or listing render
+/// endpoints, displays, windows or cameras.
+fn enumerate_microphone_identities() -> Result<Vec<DeviceIdentity>> {
+    std::thread::Builder::new()
+        .name("Windows microphone identities".into())
+        .spawn(|| {
+            let _apartment = crate::native::Apartment::new()
+                .map_err(|error| format!("Windows microphone identities: {error:#}"))?;
+            let result = (|| -> Result<Vec<DeviceIdentity>> {
+                let enumerator = crate::audio::enumerator()?;
+                let identities = crate::audio::endpoint_identities(&enumerator, eCapture, true)?;
+                Ok(identities
+                    .into_iter()
+                    .map(|identity| DeviceIdentity {
+                        id: identity.id,
+                        name: identity.name,
+                        model: String::new(),
+                    })
+                    .collect())
+            })();
+            // Format and drop any COM error-info object inside this apartment.
+            result.map_err(|error| format!("Windows microphone identities: {error:#}"))
+        })?
+        .join()
+        .map_err(|_| anyhow!("Windows microphone identity enumeration panicked"))?
+        .map_err(anyhow::Error::msg)
+}
+
 fn unsupported(what: &str) -> anyhow::Error {
     anyhow!("{what}: not implemented by the native Windows backend yet")
 }
@@ -943,18 +1307,11 @@ impl Platform for WindowsPlatform {
     }
 
     fn begin_source_open(&self, source: &SourceKind) -> isocast_engine::SourceOpenBudget {
-        if matches!(source, SourceKind::Browser(_) | SourceKind::Chat(_))
-            && !self.browser_open_attempted.swap(true, Ordering::Relaxed)
-        {
-            isocast_engine::SourceOpenBudget {
-                timeout: self.source_open_timeout(source),
-                wait_for_picture: Some("starting the web engine"),
-            }
-        } else {
-            isocast_engine::SourceOpenBudget {
-                timeout: Duration::from_secs(8),
-                wait_for_picture: None,
-            }
+        let wait_for_picture = matches!(source, SourceKind::Browser(_) | SourceKind::Chat(_))
+            .then_some("starting the web engine");
+        isocast_engine::SourceOpenBudget {
+            timeout: self.source_open_timeout(source),
+            wait_for_picture,
         }
     }
 
@@ -1008,6 +1365,14 @@ impl Platform for WindowsPlatform {
 
     fn devices(&self) -> Result<Devices> {
         crate::devices::devices()
+    }
+
+    fn camera_identities(&self) -> Result<Vec<DeviceIdentity>> {
+        enumerate_camera_identities()
+    }
+
+    fn microphone_identities(&self) -> Result<Vec<DeviceIdentity>> {
+        enumerate_microphone_identities()
     }
 
     fn permissions(&self) -> Result<PermissionsReport> {
@@ -1275,6 +1640,10 @@ impl Platform for WindowsPlatform {
         })))
     }
 
+    fn keep_awake(&self, reason: &str) -> Option<Box<dyn AwakeGuard>> {
+        SleepAssertion::hold(reason).map(|guard| Box::new(guard) as Box<dyn AwakeGuard>)
+    }
+
     fn retiring_video(&self) -> bool {
         let g = self.recording_generation.load(Ordering::Acquire);
         self.paused.load(Ordering::Acquire)
@@ -1501,22 +1870,17 @@ impl Platform for WindowsPlatform {
                     ),
                     None => None,
                 };
+                let requested = requested_recording_preset(planned, file.iso);
                 let mut encoder = WindowsVideoEncoder::preflight(
                     &device,
                     video,
                     format,
-                    planned,
+                    requested,
                     allow_mf_hardware,
                     &mut probes,
                 )?;
                 let applied = encoder.nvenc_preset();
-                if let (Some(preset), Some(actual)) = (planned, applied)
-                    && actual != preset
-                {
-                    bail!(
-                        "encoder.budget: planned P{preset}, but the opened encoder reports {applied:?}"
-                    );
-                }
+                verify_planned_preset(planned, applied)?;
                 if planned.is_some() && applied.is_none() {
                     // A failed NVENC close must not be masked by a successful
                     // software probe. Earlier native candidates are accounted.
@@ -1564,12 +1928,13 @@ impl Platform for WindowsPlatform {
                     file.output
                 )
             })?;
-            encoders.push(encoder);
+            let planned_preset = output.planned_preset;
+            encoders.push((encoder, planned_preset));
             report.outputs.push(output);
         }
         let mut writers = Vec::with_capacity(files.len());
         drop(probes);
-        for ((file, encoder), input) in files.iter().zip(encoders).zip(formats) {
+        for ((file, (encoder, planned_preset)), input) in files.iter().zip(encoders).zip(formats) {
             match VideoWriter::from_encoder(file.spec, encoder) {
                 Ok(mut writer) => {
                     writer.allow_reopen(RecordingReopen {
@@ -1585,6 +1950,8 @@ impl Platform for WindowsPlatform {
                         output: file.output.clone(),
                         iso: file.iso,
                         input,
+                        planned_preset,
+                        allow_mf_hardware,
                     });
                     writers.push(writer);
                 }
@@ -1873,7 +2240,7 @@ mod tests {
     use isocast_protocol::{MicrophoneSource, SystemAudioSource};
 
     #[test]
-    fn only_the_first_browser_attempt_claims_the_cold_start_deadline() {
+    fn every_browser_and_chat_open_gets_the_web_engine_deadline() {
         let platform = WindowsPlatform::default();
         let web = SourceKind::Browser(isocast_protocol::BrowserSource {
             url: Some("about:blank".into()),
@@ -1886,6 +2253,7 @@ mod tests {
             shutdown_when_hidden: false,
             refresh_when_shown: false,
         });
+        let chat = SourceKind::Chat(isocast_protocol::ChatSource::new("someone"));
         let strict = isocast_engine::SourceOpenBudget {
             timeout: Duration::from_secs(8),
             wait_for_picture: None,
@@ -1894,14 +2262,16 @@ mod tests {
         assert_eq!(platform.begin_source_open(&audio), strict);
         let wait = platform.source_open_timeout(&web);
         assert_eq!(wait, Duration::from_secs(35));
-        assert_eq!(
-            platform.clone().begin_source_open(&web),
-            isocast_engine::SourceOpenBudget {
-                timeout: wait,
-                wait_for_picture: Some("starting the web engine")
-            }
-        );
-        assert_eq!(platform.begin_source_open(&web), strict);
+        assert_eq!(platform.source_open_timeout(&chat), wait);
+        let web_budget = isocast_engine::SourceOpenBudget {
+            timeout: wait,
+            wait_for_picture: Some("starting the web engine"),
+        };
+        assert_eq!(platform.clone().begin_source_open(&web), web_budget);
+        assert_eq!(platform.begin_source_open(&web), web_budget);
+        assert_eq!(platform.clone().begin_source_open(&chat), web_budget);
+        assert_eq!(platform.begin_source_open(&chat), web_budget);
+        assert_eq!(platform.begin_source_open(&audio), strict);
     }
 
     #[test]
@@ -1938,5 +2308,146 @@ mod tests {
         );
         assert!(probe.video.is_none());
         assert_eq!(probe.channels, Some(2));
+    }
+
+    #[test]
+    fn power_request_reason_strips_nuls_and_falls_back_when_blank() {
+        let utf16z = |s: &str| {
+            s.encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            power_request_reason("Isocast is recording"),
+            utf16z("Isocast is recording")
+        );
+        assert_eq!(
+            power_request_reason("a\0b\0\u{1F3A5}"),
+            utf16z("ab\u{1F3A5}")
+        );
+        for blank in ["", "\0\0", " \t\0\n "] {
+            assert_eq!(power_request_reason(blank), utf16z(DEFAULT_AWAKE_REASON));
+        }
+    }
+
+    #[test]
+    fn keep_awake_flags_keep_partial_success_and_reject_total_failure() {
+        assert_eq!(set_power_flags(|_, _| true), Some((true, true)));
+        assert_eq!(
+            set_power_flags(|kind, _| kind == PowerRequestExecutionRequired),
+            Some((true, false))
+        );
+        assert_eq!(
+            set_power_flags(|kind, _| kind == PowerRequestDisplayRequired),
+            Some((false, true))
+        );
+        assert_eq!(set_power_flags(|_, _| false), None);
+    }
+
+    #[test]
+    fn keep_awake_guard_is_send_and_drops_across_threads() {
+        fn assert_send<T: Send>() {}
+        assert_send::<SleepAssertion>();
+        assert_send::<crate::RecordingPowerGuard>();
+
+        let guard =
+            SleepAssertion::hold("Isocast power unit test").expect("Windows keep-awake request");
+        assert!(guard.execution || guard.display);
+        std::thread::spawn(move || drop(guard)).join().unwrap();
+
+        let fallback = SleepAssertion::hold("\0").expect("Windows fallback keep-awake request");
+        assert!(fallback.execution || fallback.display);
+        drop(fallback);
+    }
+
+    #[test]
+    fn reopen_preset_cap_respects_cost_inversions_and_shrinking_ledger() {
+        let unused_len = || -> Result<usize> { panic!("unexpected ledger read") };
+        let unused_price = |_: u32| -> Result<f64> { panic!("unexpected preset pricing") };
+        assert_eq!(
+            cap_reopen_preset(3, None, unused_len, unused_price).unwrap(),
+            3
+        );
+        assert_eq!(
+            cap_reopen_preset(3, Some(3), unused_len, unused_price).unwrap(),
+            3
+        );
+        assert_eq!(
+            cap_reopen_preset(1, Some(3), unused_len, unused_price).unwrap(),
+            1
+        );
+        assert!(cap_reopen_preset(3, Some(2), unused_len, unused_price).is_err());
+
+        // Normal profile: P1 is strictly cheaper than P3, so cap to P1.
+        assert_eq!(
+            cap_reopen_preset(
+                3,
+                Some(1),
+                || Ok(0),
+                |p| Ok(if p == 1 { 0.06 } else { 0.08 })
+            )
+            .unwrap(),
+            1
+        );
+        // Inverted or tied calibrated profile: keep P3 (matches costs[0] < costs[1]).
+        assert_eq!(
+            cap_reopen_preset(
+                3,
+                Some(1),
+                || Ok(0),
+                |p| Ok(if p == 1 { 0.20 } else { 0.15 })
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            cap_reopen_preset(3, Some(1), || Ok(0), |_| Ok(0.15)).unwrap(),
+            3
+        );
+        // Inverted profile where P1 exceeds 85% while P3 fits on the same baseline.
+        assert_eq!(
+            cap_reopen_preset(
+                3,
+                Some(1),
+                || Ok(1),
+                |p| if p == 1 { bail!("above 85%") } else { Ok(0.83) },
+            )
+            .unwrap(),
+            3
+        );
+        // Unsettled ledger or adapter error on the selected preset fails closed.
+        assert!(cap_reopen_preset(3, Some(1), || Ok(1), |_| bail!("session closing")).is_err());
+        // Sibling drops between the two price calls: retry on the smaller baseline.
+        let mut counts = [2usize, 1, 1].into_iter();
+        let mut loads = [Ok::<f64, anyhow::Error>(0.56), Ok(0.08), Ok(0.06), Ok(0.08)].into_iter();
+        assert_eq!(
+            cap_reopen_preset(
+                3,
+                Some(1),
+                || Ok(counts.next().unwrap()),
+                |_| loads.next().unwrap(),
+            )
+            .unwrap(),
+            1
+        );
+        // Growing count under exclusive admission is rejected instead of looping.
+        let mut growing = [1usize, 2].into_iter();
+        assert!(
+            cap_reopen_preset(3, Some(1), || Ok(growing.next().unwrap()), |_| Ok(0.1)).is_err()
+        );
+    }
+
+    #[test]
+    fn recording_preset_requests_and_verification() {
+        assert_eq!(requested_recording_preset(None, true), Some(3));
+        assert_eq!(requested_recording_preset(None, false), None);
+        assert_eq!(requested_recording_preset(Some(1), true), Some(1));
+        assert_eq!(requested_recording_preset(Some(5), false), Some(5));
+
+        assert!(verify_planned_preset(Some(1), Some(1)).is_ok());
+        assert!(verify_planned_preset(Some(1), None).is_ok());
+        assert!(verify_planned_preset(None, Some(3)).is_ok());
+        let err = verify_planned_preset(Some(1), Some(3)).unwrap_err();
+        assert!(err.to_string().contains("planned P1"), "{err}");
     }
 }

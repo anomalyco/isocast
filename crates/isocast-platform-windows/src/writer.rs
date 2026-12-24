@@ -289,9 +289,12 @@ impl VideoWriter {
     fn keep_error<T>(&mut self, result: Result<T>) -> Result<T> {
         result.map_err(|error| {
             self.clear_pressure();
-            self.end_incident(&error);
+            let first = self.failed.is_none();
+            if first {
+                self.end_incident(&error);
+            }
             let error = error.context(format!("recording {}", self.spec.path.display()));
-            if self.failed.is_none() {
+            if first {
                 self.failed = Some(format!("{error:#}"));
             }
             error
@@ -636,6 +639,17 @@ impl VideoWriter {
         if let Some((_, last)) = &self.last_video {
             let previous = self.ticks(*last)?;
             if pts <= *last || ticks <= previous {
+                bail!(
+                    "video.pts: accepted pictures must have strictly increasing saved timestamps"
+                );
+            }
+            if ticks - previous > u64::from(u32::MAX) {
+                bail!("video.pts: gap exceeds a 32-bit sample duration; split the file");
+            }
+        } else if let Some(previous) = self.last_written {
+            // Device retirement clears `last_video` to release its GPU texture,
+            // so still guard against non-increasing or >u32-gap timestamps.
+            if ticks <= previous {
                 bail!(
                     "video.pts: accepted pictures must have strictly increasing saved timestamps"
                 );
@@ -1444,7 +1458,8 @@ impl FileWriter for VideoWriter {
         true
     }
     fn poll_device(&mut self) -> Result<()> {
-        self.retire_device()?;
+        let retired = self.retire_device();
+        self.keep_error(retired)?;
         self.release_stale_pressure()
     }
     fn end_at_last_picture(&mut self) {
@@ -1498,7 +1513,11 @@ impl FileWriter for VideoWriter {
         if frame.generation().check().is_err()
             && self.recovery.recipe.as_ref().is_some_and(|r| r.lost())
         {
-            self.retire_device()?;
+            let retired = self.retire_device();
+            self.keep_error(retired)?;
+            if self.recovery.incident.is_some() {
+                self.recovery.intentional_drops += 1;
+            }
             return Ok(false);
         }
         let result = self.healthy().and_then(|()| self.append(frame, pts, false));

@@ -43,6 +43,7 @@ enum Command {
 
 struct Snapshot {
     version: HistoryVersion,
+    profile: String,
     setup: Arc<Setup>,
     startup: bool,
     reply: Option<mpsc::Sender<Result<String, String>>>,
@@ -60,6 +61,26 @@ fn collection(state: &State) -> String {
         .map_or_else(|| "default".into(), |f| f.collection.clone())
 }
 
+fn profile(state: &State) -> String {
+    state
+        .file
+        .current()
+        .map_or_else(|| "default".into(), |f| f.profile.clone())
+}
+
+fn hidden_in(setup: &Setup) -> Vec<isocast_protocol::HiddenApp> {
+    setup
+        .sources
+        .iter()
+        .filter_map(|source| match &source.kind {
+            isocast_protocol::SourceKind::Display(display) => Some(&display.hidden_apps),
+            _ => None,
+        })
+        .flatten()
+        .cloned()
+        .collect()
+}
+
 impl Snapshot {
     fn new(state: &State, setup: Arc<Setup>, by: Option<String>, message: Option<String>) -> Self {
         static NUMBER: AtomicU64 = AtomicU64::new(1);
@@ -71,6 +92,7 @@ impl Snapshot {
             Origin::ObsWebsocket { .. } => "obs-websocket",
         };
         Self {
+            profile: profile(state),
             setup,
             version: HistoryVersion {
                 id: callers::session_token(NUMBER.fetch_add(1, Ordering::Relaxed)),
@@ -141,7 +163,7 @@ impl Writer {
         }
     }
 
-    fn drain(&mut self, flush: bool) -> Result<()> {
+    fn drain(&mut self, flush: bool, compact_all: bool) -> Result<()> {
         let journal = match &mut self.journal {
             Some(journal) => journal,
             slot @ None => slot.insert(Journal::open(self.dir.clone())?),
@@ -166,14 +188,21 @@ impl Writer {
                 daemon.send_event(snapshot.event());
             }
         }
-        if flush || self.error.is_some() {
+        if compact_all {
+            journal.flush_all()?;
+        } else if flush || self.error.is_some() {
             journal.flush()?;
         }
         Ok(())
     }
 
     fn retry(&mut self, flush: bool) {
-        let result = self.drain(flush);
+        let result = self.drain(flush, false);
+        self.report(result.err());
+    }
+
+    fn finish_and_compact(&mut self) {
+        let result = self.drain(true, true);
         self.report(result.err());
     }
 
@@ -241,6 +270,8 @@ fn writer(mut worker: Writer, rx: mpsc::Receiver<Command>) {
                         prev.version.by != s.version.by
                             || prev.peer != s.peer
                             || prev.version.origin != s.version.origin
+                            || prev.version.collection != s.version.collection
+                            || prev.profile != s.profile
                             || s.when.duration_since(prev.when) >= SAVE_QUIET
                     })
             }
@@ -264,17 +295,16 @@ fn writer(mut worker: Writer, rx: mpsc::Receiver<Command>) {
                 }
                 run(&mut worker)
             }
-            other => {
-                worker.retry(true);
-                match other {
-                    Ok(Command::Stop(done)) => {
-                        let _ = done.send(());
-                        break;
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    _ => {}
-                }
+            Ok(Command::Stop(done)) => {
+                worker.finish_and_compact();
+                let _ = done.send(());
+                break;
             }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                worker.finish_and_compact();
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => worker.retry(true),
         }
     }
 }
@@ -438,29 +468,39 @@ pub(super) struct Edit {
 pub(super) struct Restore {
     from: String,
     undo: bool,
+    cover: Arc<isocast_engine::cover::Cover>,
     pub dry_run: bool,
     pub kept: Vec<String>,
 }
 
 impl Restore {
     /// Called with the same state lock as the final plan and engine update.
-    /// A stream or recording may have started since the version was read.
+    /// A stream, recording, replay buffer or Cover may have started since the
+    /// version was read.
     pub(super) fn protect_mutes(&mut self, state: &State, change: &mut Change) {
-        if !state.on_air() {
+        let live_audio = state.on_air() || state.replay.active();
+        let keep_cover_mute = live_audio || self.cover.is_on();
+        if !keep_cover_mute {
             return;
         }
         let (Some(current), Change::Setup(target)) = (&state.setup, change) else {
             return;
         };
-        for source in &mut target.sources {
-            if !source.audio.muted
-                && let Some(old) = current.source(&source.id)
-                && old.audio.muted
-            {
-                source.audio.muted = true;
-                let name = old.name.as_deref().unwrap_or(&old.id);
-                self.kept.push(format!("{name} stays muted"));
+        if live_audio {
+            for source in &mut target.sources {
+                if !source.audio.muted
+                    && let Some(old) = current.source(&source.id)
+                    && old.audio.muted
+                {
+                    source.audio.muted = true;
+                    let name = old.name.as_deref().unwrap_or(&old.id);
+                    self.kept.push(format!("{name} stays muted"));
+                }
             }
+        }
+        if current.cover.mute && !target.cover.mute {
+            target.cover.mute = true;
+            self.kept.push("Cover keeps muting microphones".into());
         }
     }
 
@@ -599,8 +639,12 @@ impl Daemon {
                 .ok_or_else(|| state.no_setup("nothing to restore over"))?,
         );
         let collection = collection(&state);
+        let profile = profile(&state);
+        let mut hidden_now = state.hidden_while_watched.clone();
+        hidden_now.extend(hidden_in(&live));
         let undo = params.is_none();
         let dry_run = params.as_ref().is_some_and(|p| p.dry_run);
+        let partial = params.as_ref().is_some_and(|p| p.only.is_some());
         let version = params.as_ref().map(|p| p.version.clone());
         let current = live.clone();
         let requested_head = expected.clone();
@@ -611,10 +655,11 @@ impl Daemon {
                 if let Some(expected) = expected {
                     journal.check_expected(&expected)?;
                 }
-                journal.target(&collection, version, steps, &current)
+                journal.target(&collection, &profile, version, steps, partial, &current)
             })?;
         drop(state);
-        let (from, snapshot) = receive(response)?;
+        let target = receive(response)?;
+        let from = target.id;
         let requested = params.as_ref().and_then(|p| p.revision).unwrap_or(revision);
         if requested != revision {
             return Err(RpcError {
@@ -624,14 +669,29 @@ impl Daemon {
                 ),
             });
         }
-        let setup =
-            document::restore(&live, snapshot, params.and_then(|p| p.only)).map_err(failed)?;
+        let setup = document::restore(&live, target.snapshot, params.and_then(|p| p.only))
+            .map_err(failed)?;
         let message = if undo {
             format!("Undo to {from}")
         } else {
             format!("Restore {from}")
         };
-        let _restoring = crate::hidden_apps::Restoring::enter();
+        // Only a person (handled by `hidden_apps::by_person`) may freely bring
+        // back a hidden app's window on air. Let a local non-plugin caller
+        // bypass `revealed()` solely on a direct one-step undo of its own
+        // edit when the target snapshot already hid every currently hidden app.
+        let target_hidden = hidden_in(&setup);
+        let allow_restoring = crate::PluginCaller::current().is_none()
+            && callers::current().is_local()
+            && undo
+            && steps == 1
+            && callers::request_by()
+                .as_deref()
+                .is_some_and(|by| by != "engine" && target.undone_by.as_deref() == Some(by))
+            && hidden_now
+                .iter()
+                .all(|app| target_hidden.iter().any(|h| h.is(&app.id)));
+        let _restoring = allow_restoring.then(crate::hidden_apps::Restoring::enter);
         let result = self.apply_inner(
             ApplyParams {
                 revision,
@@ -643,6 +703,7 @@ impl Daemon {
             Some(Restore {
                 from,
                 undo,
+                cover: self.cover.gate.clone(),
                 dry_run,
                 kept: Vec::new(),
             }),
@@ -997,10 +1058,42 @@ mod tests {
         let _agent = callers::enter_request_by(Some("mcp:desk".into()));
         let title = serde_json::json!({ "sources": [{ "id": "chat", "title": "Inbox" }] });
         apply(title).unwrap();
+        let with_chat = daemon
+            .history_list(Default::default())
+            .unwrap()
+            .versions
+            .remove(0)
+            .id;
         apply(serde_json::json!({ "sources": [{ "id": "chat", "remove": true }] })).unwrap();
+        // An agent cannot use history_restore or undo a person's removal to
+        // bring back a hidden app's window; only a direct one-step undo of the
+        // agent's own edit (when the target already hid the app) passes.
+        let restore_err = daemon
+            .history_restore(HistoryRestoreParams {
+                version: with_chat,
+                expected: None,
+                revision: None,
+                only: None,
+                dry_run: false,
+            })
+            .unwrap_err();
+        assert!(
+            restore_err.message.contains("Show the app first"),
+            "{}",
+            restore_err.message
+        );
         daemon.history_undo(Default::default()).unwrap();
         assert!(live().source("chat").is_some(), "undo brings it back");
-        apply(serde_json::json!({ "sources": [{ "id": "chat", "remove": true }] })).unwrap();
+        {
+            let _person = callers::enter_request_by(Some("app".into()));
+            apply(serde_json::json!({ "sources": [{ "id": "chat", "remove": true }] })).unwrap();
+        }
+        let other_err = daemon.history_undo(Default::default()).unwrap_err();
+        assert!(
+            other_err.message.contains("Show the app first"),
+            "{}",
+            other_err.message
+        );
         apply(serde_json::json!({ "sources": [
             { "id": "desk", "remove": true }, { "id": "side", "remove": true },
         ] }))
@@ -1222,5 +1315,100 @@ mod tests {
 
         daemon.history.stop();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn undo_and_full_restore_stop_at_profile_switch_and_cover_mute_stays_on() {
+        let root = std::env::temp_dir().join(format!(
+            "isocast-hist-profile-{}",
+            callers::session_token(0)
+        ));
+        let daemon = Arc::new(Daemon::default());
+        let mut setup = Setup::quick(&["test-pattern".into(), "tone".into()]).unwrap();
+        setup.recording.folder = root.join("rec").to_string_lossy().into_owned();
+        setup.cover.mute = false;
+        daemon.roots.seed_for_test(&setup.recording.folder);
+        {
+            let mut state = daemon.state.lock();
+            state.file = crate::store::Store::new(root.join("setup.toml"));
+            state.file.set_current(("main", "p1"), ("Main", "P1"));
+            state.setup = Some(setup.clone());
+        }
+        daemon.start_history();
+        let p1_version = daemon
+            .history_list(Default::default())
+            .unwrap()
+            .versions
+            .remove(0)
+            .id;
+
+        // Switch to profile p2 with a different canvas fps and tone name.
+        let mut p2_setup = setup.clone();
+        p2_setup.canvas.fps = 60;
+        p2_setup.cover.mute = true;
+        p2_setup.sources[1].name = Some("Renamed".into());
+        {
+            let mut state = daemon.state.lock();
+            state.setup = Some(p2_setup.clone());
+            state.revision += 1;
+            state.file.set_current(("main", "p2"), ("Main", "P2"));
+            let mut notes = Vec::new();
+            let receipt = daemon.history.switched(&state, &mut notes);
+            drop(state);
+            receipt.unwrap().recv().unwrap().unwrap();
+        }
+
+        // Undo stops at the p1 -> p2 boundary; full restore is refused; `only` passes.
+        let undo_err = daemon.history_undo(Default::default()).unwrap_err();
+        assert!(undo_err.message.contains("profile"), "{}", undo_err.message);
+        let full_err = daemon
+            .history_restore(HistoryRestoreParams {
+                version: p1_version.clone(),
+                expected: None,
+                revision: None,
+                only: None,
+                dry_run: false,
+            })
+            .unwrap_err();
+        assert!(full_err.message.contains("profile"), "{}", full_err.message);
+        let partial = daemon
+            .history_restore(HistoryRestoreParams {
+                version: p1_version,
+                expected: None,
+                revision: None,
+                only: Some(HistoryOnly {
+                    sources: vec!["tone".into()],
+                    scenes: vec![],
+                }),
+                dry_run: true,
+            })
+            .unwrap();
+        assert!(!partial.changes.is_empty());
+
+        // While Cover is on (even off air), protect_mutes keeps cover.mute = true.
+        daemon
+            .cover
+            .gate
+            .on(isocast_engine::Time::from_nanos(1), true);
+        let mut restore = Restore {
+            from: "v".into(),
+            undo: false,
+            cover: daemon.cover.gate.clone(),
+            dry_run: false,
+            kept: Vec::new(),
+        };
+        let mut change = Change::Setup(Box::new(setup));
+        {
+            let state = daemon.state.read();
+            restore.protect_mutes(&state, &mut change);
+        }
+        let Change::Setup(after) = change else {
+            unreachable!();
+        };
+        assert!(after.cover.mute);
+        assert!(restore.kept.iter().any(|n| n.contains("Cover")));
+
+        daemon.history.stop();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -18,7 +18,7 @@ use isocast_engine::{
     AudioSink, BrowserControl, BrowserPage, CaptureFormat, FramePool, Time, VideoSink,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
+    CloseHandle, ERROR_MORE_DATA, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
 };
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -26,9 +26,12 @@ use windows::Win32::System::JobObjects::{
     JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
 };
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    PROCESS_MEMORY_COUNTERS_EX2,
+};
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    CREATE_NO_WINDOW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::core::Owned;
 
@@ -196,61 +199,114 @@ impl Job {
         let _ = unsafe { TerminateJobObject(*self.0, 1) };
     }
 
-    /// The working sets of every process in the job, in MiB.
+    /// The private memory of every process in the job, in MiB (or `u64::MAX`
+    /// if the job exceeds `MAX_JOB_PIDS` so runaway trees cannot bypass caps).
     fn memory_mb(&self) -> u64 {
-        // A fixed-size list: a header and room for 256 process ids.
-        #[repr(C)]
-        struct List {
-            header: JOBOBJECT_BASIC_PROCESS_ID_LIST,
-            more: [usize; 255],
-        }
-        let mut list = List {
-            header: JOBOBJECT_BASIC_PROCESS_ID_LIST::default(),
-            more: [0; 255],
-        };
-        if unsafe {
-            QueryInformationJobObject(
-                Some(*self.0),
-                JobObjectBasicProcessIdList,
-                (&mut list as *mut List).cast(),
-                std::mem::size_of::<List>() as u32,
-                None,
-            )
-        }
-        .is_err()
-        {
-            return 0;
-        }
-        let count = list.header.NumberOfProcessIdsInList as usize;
-        let first = list.header.ProcessIdList.as_ptr();
-        let mut total = 0u64;
-        for i in 0..count.min(256) {
-            let pid = unsafe { *first.add(i) } as u32;
-            let Ok(process) = (unsafe {
-                OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                    false,
-                    pid,
+        const INITIAL_JOB_PIDS: usize = 256;
+        const MAX_JOB_PIDS: usize = 4096;
+        const MAX_TRIES: usize = 8;
+        const HEADER_BYTES: usize =
+            std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        const HEADER_WORDS: usize = HEADER_BYTES / size_of::<usize>();
+        const _: () = assert!(HEADER_WORDS * size_of::<usize>() == HEADER_BYTES);
+        const _: () = assert!(align_of::<usize>() >= align_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>());
+        const _: () = assert!(
+            size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() == (HEADER_WORDS + 1) * size_of::<usize>()
+        );
+
+        // Query into a single `Vec<usize>` so the pointer carries provenance
+        // over the entire allocation, then read PIDs by safe slice indexing.
+        let mut capacity = INITIAL_JOB_PIDS;
+        let mut buf: Vec<usize> = Vec::new();
+        let mut tries = 0usize;
+        let count = loop {
+            buf.clear();
+            buf.resize(HEADER_WORDS + capacity, 0usize);
+            let byte_len = std::mem::size_of_val(buf.as_slice()) as u32;
+            let result = unsafe {
+                QueryInformationJobObject(
+                    Some(*self.0),
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr().cast(),
+                    byte_len,
+                    None,
                 )
-            }) else {
+            };
+            // SAFETY: `buf` is initialized, aligned for the header struct, and
+            // holds at least `HEADER_WORDS + 1` words (`capacity >= 1`).
+            let header =
+                unsafe { std::ptr::read(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+            match result {
+                Ok(()) => break (header.NumberOfProcessIdsInList as usize).min(capacity),
+                Err(error) if error.code() == ERROR_MORE_DATA.to_hresult() => {
+                    let assigned = header.NumberOfAssignedProcesses as usize;
+                    tries += 1;
+                    if assigned > MAX_JOB_PIDS || capacity >= MAX_JOB_PIDS || tries >= MAX_TRIES {
+                        return u64::MAX;
+                    }
+                    capacity = capacity
+                        .saturating_mul(2)
+                        .max(assigned.saturating_add(16))
+                        .min(MAX_JOB_PIDS);
+                }
+                Err(_) => return 0,
+            }
+        };
+        let mut total = 0u64;
+        for &raw_pid in &buf[HEADER_WORDS..HEADER_WORDS + count] {
+            let Ok(process) =
+                (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, raw_pid as u32) })
+            else {
                 continue;
             };
-            let mut counters = PROCESS_MEMORY_COUNTERS::default();
-            if unsafe {
-                GetProcessMemoryInfo(
-                    process,
-                    &mut counters,
-                    std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                )
-            }
-            .is_ok()
-            {
-                total += counters.WorkingSetSize as u64;
-            }
+            total = total.saturating_add(process_private_bytes(process));
             let _ = unsafe { CloseHandle(process) };
         }
         total / (1024 * 1024)
     }
+}
+
+/// Private working set via `PROCESS_MEMORY_COUNTERS_EX2` (avoids double-counting
+/// shared WebView2 DLLs), falling back to `EX::PrivateUsage` on older Windows.
+fn process_private_bytes(process: HANDLE) -> u64 {
+    let ex2_size = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    let ex_size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: ex2_size,
+        ..Default::default()
+    };
+    if unsafe {
+        GetProcessMemoryInfo(
+            process,
+            (&raw mut ex2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            ex2_size,
+        )
+    }
+    .is_ok()
+    {
+        if ex2.cb >= ex2_size && (ex2.PrivateWorkingSetSize > 0 || ex2.WorkingSetSize == 0) {
+            return ex2.PrivateWorkingSetSize as u64;
+        }
+        if ex2.cb >= ex_size {
+            return ex2.PrivateUsage as u64;
+        }
+    }
+    let mut ex = PROCESS_MEMORY_COUNTERS_EX {
+        cb: ex_size,
+        ..Default::default()
+    };
+    if unsafe {
+        GetProcessMemoryInfo(
+            process,
+            (&raw mut ex).cast::<PROCESS_MEMORY_COUNTERS>(),
+            ex_size,
+        )
+    }
+    .is_ok()
+    {
+        return ex.PrivateUsage as u64;
+    }
+    0
 }
 
 #[cfg(test)]

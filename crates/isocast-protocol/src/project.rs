@@ -13,7 +13,7 @@
 //! relative to themselves, so they still resolve.
 //! Recordings made before projects stay where they are.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,9 @@ pub const MAX_NAME: usize = 120;
 
 /// The format version of [`ProjectFile`].
 pub const PROJECT_VERSION: u32 = 1;
+
+const MAX_PROJECT_FILE_BYTES: u64 = 64 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 /// `.isocast-project.json`, as kept in a project's folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -121,10 +124,12 @@ pub fn check_name(name: &str) -> Result<String, Located> {
         Some(format!("is longer than {MAX_NAME} characters"))
     } else if trimmed.starts_with('.') {
         Some("starts with a dot (that would hide the folder)".to_string())
+    } else if trimmed.ends_with('.') {
+        Some("ends with a dot, which a folder name can't".to_string())
     } else {
         trimmed
             .chars()
-            .find(|c| matches!(c, '/' | ':' | '\\') || c.is_control())
+            .find(|&c| forbidden_name_char(c))
             .map(|c| format!("has {c:?}, which a folder name can't"))
     };
     match problem {
@@ -132,11 +137,49 @@ pub fn check_name(name: &str) -> Result<String, Located> {
         Some(problem) => Err(Located {
             path: "name".into(),
             message: format!(
-                "{problem}; a name is 1 to {MAX_NAME} characters with no `/`, `:`, `\\` or \
-                 control characters, not starting with `.`"
+                "{problem}; a name is 1 to {MAX_NAME} characters with no `/`, `:`, `\\`, `<`, \
+                 `>`, `\"`, `|`, `?`, `*` or control characters, not starting or ending with `.`"
             ),
         }),
     }
+}
+
+fn forbidden_name_char(c: char) -> bool {
+    matches!(c, '/' | ':' | '\\' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()
+}
+
+fn is_single_normal_name(raw: &str) -> bool {
+    if raw.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut parts = Path::new(raw).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+/// Whether a project file's `prefix` is a single safe folder-name component.
+pub fn valid_prefix(prefix: &str) -> bool {
+    !prefix.trim().is_empty()
+        && !prefix.starts_with('.')
+        && !prefix.chars().any(forbidden_name_char)
+        && is_single_normal_name(prefix)
+}
+
+fn read_regular_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).ok()?);
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 /// Whether a folder name looks like a project folder's,
@@ -149,7 +192,7 @@ pub fn named_like_project(name: &str) -> bool {
             b'd' => b.is_ascii_digit(),
             p => p == b,
         })
-        && !name[pattern.len()..].contains('/')
+        && !name[pattern.len()..].contains(['/', '\\'])
 }
 
 /// Folders directly in `root` named like project folders that aren't
@@ -168,13 +211,9 @@ pub fn named_like_but_not(root: &Path) -> Vec<PathBuf> {
 
 /// The project in `folder`, if it is one.
 pub fn read(folder: &Path) -> Option<ProjectFile> {
-    let path = folder.join(PROJECT_FILE);
-    let meta = path.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > 64 * 1024 {
-        return None;
-    }
-    let file: ProjectFile = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (!file.id.is_empty()).then_some(file)
+    let bytes = read_regular_bounded(&folder.join(PROJECT_FILE), MAX_PROJECT_FILE_BYTES)?;
+    let file: ProjectFile = serde_json::from_slice(&bytes).ok()?;
+    (!file.id.is_empty() && valid_prefix(&file.prefix)).then_some(file)
 }
 
 /// A project's name: its folder's name after the date and time, or the
@@ -327,39 +366,52 @@ pub fn recording_folders(root: &Path, limit: usize) -> Vec<PathBuf> {
 /// A project as `list_projects` shows it: its takes (manifests) and their
 /// files, read from its folder.
 pub fn describe(folder: &Path, file: &ProjectFile, recording: bool) -> Project {
-    let mut takes = Vec::new();
+    #[derive(Deserialize)]
+    struct Started {
+        #[serde(default)]
+        started_at: Option<String>,
+    }
+    let mut parsed: Vec<(Option<String>, PathBuf, Vec<PathBuf>)> = Vec::new();
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        if name.starts_with('.') || !name.ends_with(".session.json") {
             continue;
         }
-        if name.ends_with(".session.json") {
-            takes.push(entry.path());
+        let path = entry.path();
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            continue;
         }
+        let (started, take_files) = match read_regular_bounded(&path, MAX_MANIFEST_BYTES) {
+            Some(bytes) => match serde_json::from_slice::<crate::manifest::SessionManifest>(&bytes)
+            {
+                Ok(json) => {
+                    let listed = json
+                        .files
+                        .into_iter()
+                        .filter(|f| is_single_normal_name(&f.path))
+                        .map(|f| folder.join(f.path))
+                        .collect();
+                    (Some(json.started_at), listed)
+                }
+                Err(_) => {
+                    let started = serde_json::from_slice::<Started>(&bytes)
+                        .ok()
+                        .and_then(|s| s.started_at);
+                    (started, Vec::new())
+                }
+            },
+            None => (None, Vec::new()),
+        };
+        parsed.push((started, path, take_files));
     }
     // Oldest first: manifests are named for when their take began.
-    takes.sort_by_key(|path| {
-        let started = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|json| json["started_at"].as_str().map(str::to_string));
-        (started, path.clone())
-    });
-    let files = takes
-        .iter()
-        .filter_map(|path| {
-            let json: crate::manifest::SessionManifest =
-                serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-            Some(
-                json.files
-                    .into_iter()
-                    .filter(|f| Path::new(&f.path).components().count() == 1)
-                    .map(|f| folder.join(f.path))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .flatten()
-        .collect();
+    parsed.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    let mut takes = Vec::with_capacity(parsed.len());
+    let mut files = Vec::new();
+    for (_, path, take_files) in parsed {
+        takes.push(path);
+        files.extend(take_files);
+    }
     Project {
         id: file.id.clone(),
         name: name_of(folder, file),
@@ -388,7 +440,7 @@ pub fn remembered_roots() -> Vec<PathBuf> {
 }
 
 fn read_roots(path: &Path) -> Option<Vec<PathBuf>> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    serde_json::from_slice(&read_regular_bounded(path, MAX_MANIFEST_BYTES)?).ok()
 }
 
 /// Remember `root` as the newest recordings folder (20 are kept). Whether
@@ -401,8 +453,11 @@ fn read_roots(path: &Path) -> Option<Vec<PathBuf>> {
 /// copy is kept as `….json.bak`; an unreadable registry is moved aside
 /// (`….json.unreadable`) and the list continues from that copy.
 pub fn remember_root(root: &Path) -> std::io::Result<bool> {
+    remember_root_at(&remembered_path(), root)
+}
+
+fn remember_root_at(path: &Path, root: &Path) -> std::io::Result<bool> {
     use std::io::Write;
-    let path = remembered_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -412,16 +467,20 @@ pub fn remember_root(root: &Path) -> std::io::Result<bool> {
         .write(true)
         .open(path.with_extension("json.lock"))?;
     lock.lock()?;
-    let current = read_roots(&path);
+    let bak = path.with_extension("json.bak");
+    let current = read_roots(path);
     let mut roots = current
         .clone()
-        .or_else(|| read_roots(&path.with_extension("json.bak")))
+        .or_else(|| read_roots(&bak))
         .unwrap_or_default();
     let new = !roots.iter().any(|p| p == root);
     roots.retain(|p| p != root);
     roots.push(root.to_owned());
     if roots.len() > 20 {
         roots.drain(..roots.len() - 20);
+    }
+    if current.as_ref() == Some(&roots) && bak.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(false);
     }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -434,15 +493,16 @@ pub fn remember_root(root: &Path) -> std::io::Result<bool> {
             .open(&partial)?;
         file.write_all(&serde_json::to_vec(&roots).map_err(std::io::Error::other)?)?;
         file.sync_all()?;
+        drop(file);
         if current.is_none() && path.exists() {
             // Unreadable (not ours to judge): kept aside, not overwritten.
-            std::fs::rename(&path, path.with_extension("json.unreadable"))?;
+            std::fs::rename(path, path.with_extension("json.unreadable"))?;
         }
-        crate::fs::replace(&partial, &path)?;
+        crate::fs::replace(&partial, path)?;
         // The last good list, for a registry later found unreadable.
         let bak_partial = partial.with_extension("bak.partial");
-        std::fs::copy(&path, &bak_partial)
-            .and_then(|_| crate::fs::replace(&bak_partial, path.with_extension("json.bak")))
+        std::fs::copy(path, &bak_partial)
+            .and_then(|_| crate::fs::replace(&bak_partial, &bak))
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&bak_partial);
             })
@@ -464,7 +524,10 @@ mod tests {
     #[test]
     fn names_are_checked_and_trimmed() {
         assert_eq!(check_name("  Rust talk ").unwrap(), "Rust talk");
-        for bad in ["", "   ", ".hidden", "a/b", "a:b", "a\nb"] {
+        for bad in [
+            "", "   ", ".hidden", "end.", "a/b", "a\\b", "a:b", "a<b", "a>b", "a\"b", "a|b", "a?b",
+            "a*b", "a\nb",
+        ] {
             let err = check_name(bad).unwrap_err();
             assert_eq!(err.path, "name", "{bad:?}");
         }
@@ -478,6 +541,85 @@ mod tests {
         assert!(!named_like_project("2026-10-14 15-30-12"));
         assert!(!named_like_project("legacy"));
         assert!(!named_like_project("2026-10-14 15:30:12 x"));
+        assert!(!named_like_project("2026-10-14 15-30-12 a/b"));
+        assert!(!named_like_project("2026-10-14 15-30-12 a\\b"));
+    }
+
+    #[test]
+    fn prefix_describe_and_remember_root_are_guarded() {
+        assert!(valid_prefix("2026-10-14 15-30-12"));
+        for bad in [
+            "", "   ", ".dot", "..", "../x", "a/b", "a\\b", "C:x", "a:b", "a*b", "a\0b",
+        ] {
+            assert!(!valid_prefix(bad), "{bad:?}");
+        }
+        let root = std::env::temp_dir().join(format!("isocast-proj-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bad_dir = root.join("bad");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(
+            bad_dir.join(PROJECT_FILE),
+            r#"{"version":1,"id":"p1","prefix":"../escape","created_at":"t"}"#,
+        )
+        .unwrap();
+        assert!(read(&bad_dir).is_none());
+
+        let (dir, file) = create(&root, "2026-10-14 15-30-12", "20261014-153012", "t").unwrap();
+        std::fs::write(dir.join("z-bad.session.json"), b"{not json").unwrap();
+        let make = |started: &str, paths: &[&str]| {
+            let files: Vec<_> = paths
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "path": p, "source": "program", "kind": "program",
+                        "width": 16, "height": 16, "fps": 30, "audio": []
+                    })
+                })
+                .collect();
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "setup": "s", "status": "complete",
+                "started_at": started, "host_time_ns": 0, "files": files, "errors": []
+            }))
+            .unwrap()
+        };
+        std::fs::write(
+            dir.join("b.session.json"),
+            make(
+                "2026-10-14T10:00:02Z",
+                &["two.mov", "..", "/", ".", "a\\b", "a/b"],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("c.session.json"),
+            make("2026-10-14T10:00:01Z", &["one.mov"]),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("c.session.json"), dir.join("link.session.json"))
+            .unwrap();
+        let info = describe(&dir, &file, false);
+        assert_eq!(
+            info.takes,
+            vec![
+                dir.join("z-bad.session.json"),
+                dir.join("c.session.json"),
+                dir.join("b.session.json"),
+            ]
+        );
+        assert_eq!(info.files, vec![dir.join("one.mov"), dir.join("two.mov")]);
+
+        let reg = root.join("setup.recording-folders.json");
+        let bak = reg.with_extension("json.bak");
+        assert!(remember_root_at(&reg, &dir).unwrap());
+        assert!(bak.is_file());
+        std::fs::write(&bak, b"keep").unwrap();
+        assert!(!remember_root_at(&reg, &dir).unwrap());
+        assert_eq!(std::fs::read(&bak).unwrap(), b"keep");
+        std::fs::remove_file(&bak).unwrap();
+        assert!(!remember_root_at(&reg, &dir).unwrap());
+        assert_eq!(read_roots(&bak), Some(vec![dir]));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

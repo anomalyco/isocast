@@ -106,6 +106,10 @@ pub struct App {
     pub menu: Option<usize>,
     pub exit: bool,
     pub quit: desktop::Quit,
+    /// `(started_at, shown)` while `quit == Quit::Stopping`, so the 10 s
+    /// escape buttons redraw once even with no stream clock ticking.
+    pub(crate) quit_stopping: Cell<Option<(f64, bool)>>,
+    quit_wake: bool,
     /// When each button that does the opposite the next time was last pressed.
     pressed: HashMap<Cow<'static, str>, Instant>,
     /// Something came, went or moved that nobody pressed for here: it moves
@@ -352,7 +356,7 @@ fn pump(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 }
 
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    s.now = now;
+    let prev_now = std::mem::replace(&mut s.now, now);
     let state = |s: &App| (s.session.studio, controls::recording(s));
     let before = state(s);
     let mut changed = pump(s, now, tx);
@@ -390,6 +394,28 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         } else {
             tx.wake_after(Duration::from_secs_f64(notice.until - now));
+        }
+    }
+    const QUIT_WAKE: rune::WakeKey = rune::WakeKey::new(u64::from_be_bytes(*b"isoquit1"));
+    if s.quit == desktop::Quit::Stopping && !s.exit {
+        // `stop_and_quit` snapshots `s.now` before this poll advances it.
+        let (started, shown) = s.quit_stopping.get().unwrap_or((prev_now, false));
+        if now - started >= desktop::QUIT_STALL_SECONDS {
+            s.quit_stopping.set(Some((started, true)));
+            s.quit_wake = false;
+            if !shown {
+                changed = true;
+            }
+        } else {
+            s.quit_stopping.set(Some((started, false)));
+            let due = started + desktop::QUIT_STALL_SECONDS;
+            tx.wake_at_key(QUIT_WAKE, if due > now { due } else { now + NEXT_REFRESH });
+            s.quit_wake = true;
+        }
+    } else {
+        s.quit_stopping.set(None);
+        if std::mem::take(&mut s.quit_wake) {
+            tx.cancel_wake(QUIT_WAKE);
         }
     }
     if changed {

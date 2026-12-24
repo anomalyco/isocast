@@ -59,6 +59,10 @@ pub(super) enum Moment {
     Countdown(Follow),
 }
 
+/// Cover's `(times, is_on)` snapshot; `Cover::off` does not bump `times`, so
+/// both halves are needed to detect any Cover change.
+pub(super) type CoverState = (u64, bool);
+
 /// A countdown as a cue follows it.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Follow {
@@ -71,6 +75,9 @@ pub(super) struct Follow {
     /// over already: switching away and back within a transition keeps a
     /// finished countdown on air.
     looked: Time,
+    /// Latched once the countdown reaches 0:00 on air, so sibling cues still
+    /// fire after an earlier sibling switches away, unless Cover changes.
+    reached: Option<(Time, CoverState)>,
 }
 
 /// One run of a countdown, from when it came on air to 0:00.
@@ -123,7 +130,40 @@ impl Follow {
             run: None,
             spent: None,
             looked: now,
+            reached: None,
         }
+    }
+
+    /// Remember that the current run reached 0:00 on air under `cover`.
+    pub fn latch(&mut self, cover: CoverState) {
+        if self.reached.is_none() {
+            self.reached = self.run.as_ref().map(|run| (run.end, cover));
+        }
+    }
+
+    /// Whether a reached-zero latch is still valid under `cover`.
+    pub fn is_latched(&self, cover: CoverState) -> bool {
+        self.reached.is_some_and(|(_, latched)| latched == cover)
+    }
+
+    fn judge_with_cover(
+        &mut self,
+        now: Time,
+        counting: Counting,
+        going_out: bool,
+        cover: CoverState,
+    ) -> Verdict {
+        if let Some((end, latched)) = self.reached {
+            if latched == cover {
+                self.looked = now;
+                return due(
+                    now.saturating_since(end),
+                    "the engine was busy or the computer asleep",
+                );
+            }
+            self.reached = None;
+        }
+        self.judge(now, counting, going_out)
     }
 
     fn judge(&mut self, now: Time, counting: Counting, going_out: bool) -> Verdict {
@@ -210,6 +250,7 @@ impl Moment {
         set: Duration,
         counting: Counting,
         going_out: bool,
+        cover: CoverState,
     ) -> Verdict {
         match self {
             Self::Steady(at) if clocks.steady < *at => Verdict::Wait(Some(*at - clocks.steady)),
@@ -228,7 +269,9 @@ impl Moment {
                 "its countdown didn't end within 24 hours of being set",
                 true,
             ),
-            Self::Countdown(follow) => follow.judge(clocks.engine, counting, going_out),
+            Self::Countdown(follow) => {
+                follow.judge_with_cover(clocks.engine, counting, going_out, cover)
+            }
         }
     }
 }
@@ -269,8 +312,9 @@ mod tests {
         let set = clocks(100.0);
         let mut after = Moment::Steady(set.steady + 60 * SECOND);
         let mut wall = Moment::Wall(set.wall + chrono::Duration::seconds(60));
-        let judge =
-            |moment: &mut Moment, clocks: Clocks| moment.judge(&clocks, set.steady, None, true);
+        let judge = |moment: &mut Moment, clocks: Clocks| {
+            moment.judge(&clocks, set.steady, None, true, (0, false))
+        };
         // Set back an hour, 30 s later: 30 s left, and an hour and 30 s.
         let mut back = clocks(130.0);
         back.wall -= chrono::Duration::hours(1);
@@ -295,7 +339,8 @@ mod tests {
     #[test]
     fn a_cue_slept_through_is_skipped() {
         let mut after = Moment::Steady(60 * SECOND);
-        let judge = |moment: &mut Moment, now| moment.judge(&clocks(now), SECOND, None, true);
+        let judge =
+            |moment: &mut Moment, now| moment.judge(&clocks(now), SECOND, None, true, (0, false));
         assert_eq!(judge(&mut after, 65.0), Verdict::Due(5 * SECOND));
         let (text, warn) = why(judge(&mut after, 1020.0));
         assert!(warn && text.contains("16:00 ago"), "{text}");
@@ -404,10 +449,38 @@ mod tests {
         let mut moment = Moment::Countdown(Follow::new(at(0.0)));
         let day = f64::from(MAX_AHEAD_SECONDS);
         assert_eq!(
-            moment.judge(&clocks(day), Duration::ZERO, None, true),
+            moment.judge(&clocks(day), Duration::ZERO, None, true, (0, false)),
             Verdict::Wait(None)
         );
-        why(moment.judge(&clocks(day + 1.0), Duration::ZERO, None, true));
+        why(moment.judge(&clocks(day + 1.0), Duration::ZERO, None, true, (0, false)));
+    }
+
+    #[test]
+    fn latched_countdown_survives_scene_switch_until_late_or_cover_change() {
+        let mut follow = Follow::new(at(0.0));
+        assert_eq!(
+            follow.judge_with_cover(at(1.0), five(1.0), true, (1, true)),
+            Verdict::Wait(Some(300 * SECOND))
+        );
+        assert_eq!(
+            follow.judge_with_cover(at(301.0), five(1.0), true, (1, true)),
+            Verdict::Due(Duration::ZERO)
+        );
+        follow.latch((1, true));
+        assert!(follow.is_latched((1, true)));
+        // Sibling switched away (counting = None): still due under same Cover.
+        assert_eq!(
+            follow.judge_with_cover(at(302.0), None, true, (1, true)),
+            Verdict::Due(SECOND)
+        );
+        // Past MAX_LATE it still expires with a warning.
+        let mut late = follow.clone();
+        let (text, warn) = why(late.judge_with_cover(at(307.0), None, true, (1, true)));
+        assert!(warn && text.contains("too late"), "{text}");
+        // Cover::off keeps times == 1 but flips is_on -> invalidates latch.
+        assert!(!follow.is_latched((1, false)));
+        let (text, warn) = why(follow.judge_with_cover(at(302.0), None, true, (1, false)));
+        assert!(!warn && text.contains("moved on"), "{text}");
     }
 
     #[test]

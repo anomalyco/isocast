@@ -17,8 +17,9 @@ the machine's normal runner (benchmark lock on Mac; GPU lock on Windows).
 --backend stub is an explicit CPU-placeholder baseline, never native parity.
 Missing native implementations/permissions are UNAVAILABLE, not passes.
 Exit 0: all requested contracts passed; 1: failure; 2: unavailable or usage.
-Every run preserves report.json, per-worker logs and generated media. Reuse
-of a work folder is refused; no existing files or default daemon are touched.
+Every run preserves report.json, per-worker logs and generated media. Retrying
+against a folder created by an earlier run moves that run aside to .prev-N;
+unrelated non-empty folders are refused and no default daemon is touched.
 """
 
 import argparse
@@ -36,6 +37,7 @@ from fractions import Fraction
 
 CASES = ("clock", "pools", "gpu", "normal", "pressure", "ownership", "recovery", "capture")
 SUITES = {"core": CASES[:2], "media": CASES[:-1], "full": CASES}
+OWNER_MARKER = b"isocast-platform-contracts\n"
 
 
 class Failure(Exception):
@@ -78,7 +80,7 @@ def command(args, timeout=30):
 def worker(binary, backend, case, folder, timeout=45, kill_at_checkpoint=False):
     # The parent creates each directory and marker before a worker can write.
     folder.mkdir(exist_ok=False)
-    (folder / ".contract-owner").write_bytes(b"isocast-platform-contracts\n")
+    (folder / ".contract-owner").write_bytes(OWNER_MARKER)
     return worker_in(binary, backend, case, folder, timeout, kill_at_checkpoint)
 
 
@@ -142,7 +144,8 @@ def stream_ends(info):
         # A final edit list may hide otherwise-present packets. Preserving
         # bytes does not prove a commitment if the playable track was trimmed.
         if stream.get("duration") not in (None, "N/A"):
-            playable_end = Fraction(stream.get("start_time", "0")) + Fraction(stream["duration"])
+            start = stream.get("start_time")
+            playable_end = Fraction("0" if start in (None, "N/A") else start) + Fraction(stream["duration"])
             end = min(end, playable_end)
         ends[stream["index"]] = end
     return ends
@@ -318,6 +321,36 @@ def run_cases(args, binary, work, results):
         print(json.dumps(row), flush=True)
 
 
+def prepare_work(path):
+    """Create a fresh owned work folder, preserving an earlier owned attempt
+    under a .prev-N sibling so retries on the same --work path do not crash."""
+    if path.is_symlink():
+        raise FileExistsError(f"refusing symlink work folder: {path}")
+    if path.exists():
+        if not path.is_dir():
+            raise FileExistsError(f"work path exists and is not a directory: {path}")
+        marker = path / ".contract-owner"
+        owned = marker.is_file() and not marker.is_symlink() and marker.read_bytes() == OWNER_MARKER
+        if owned:
+            resolved = path.resolve()
+            n = 1
+            while True:
+                prev = resolved.parent / f"{resolved.name}.prev-{n}"
+                if not prev.exists() and not prev.is_symlink():
+                    break
+                n += 1
+            resolved.rename(prev)
+        elif any(path.iterdir()):
+            raise FileExistsError(f"refusing non-empty unrelated work folder: {path}")
+        else:
+            marker.write_bytes(OWNER_MARKER)
+            return path.resolve()
+    path.mkdir(parents=True, exist_ok=False)
+    work = path.resolve()
+    (work / ".contract-owner").write_bytes(OWNER_MARKER)
+    return work
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--bin", type=Path, required=True)
@@ -329,8 +362,7 @@ def main():
     if args.suite != "core" and not args.hardware:
         parser.error("media/full require --hardware and the test machine's normal reservation")
     binary = args.bin.resolve(strict=True)
-    args.work.mkdir(parents=True, exist_ok=False)
-    work = args.work.resolve()
+    work = prepare_work(args.work)
     results = []
     def terminate(_signum, _frame):
         raise KeyboardInterrupt("contract run terminated")
