@@ -1,0 +1,492 @@
+/// In-memory-only `chat_read` feed, cursor builder, and blocking `ChatReader`.
+///
+/// Strictly follows `docs/chat.md`:
+/// - `ChatFeed` is completely pure (`needs {}`): it cannot write to stdout,
+///   stderr, logs, or disk, and `ChatError` contains zero viewer/payload bytes.
+/// - `missed: true` wipes all retained messages before applying new entries.
+/// - `removed` drops matching messages on the same `site` and `channel` with
+///   strictly smaller `seq` (`msg.seq < entry.seq`) for `all`, `author`, or `ids`.
+/// - `std.SecureMap` (random `SipKey`) indexes untrusted message ids and
+///   removal id sets to prevent HashDoS.
+/// - `more: true` triggers an immediate follow-up (`wait_seconds: 0`) only when
+///   `after` was sent; on an initial read without `after`, `more` means older
+///   entries were omitted.
+namespace isocast_sdk
+
+pub const ROLE_OWNER: u32 = 1
+pub const ROLE_MOD: u32 = 2
+pub const ROLE_VIP: u32 = 4
+pub const ROLE_MEMBER: u32 = 8
+pub const ROLE_VERIFIED: u32 = 16
+
+pub const DEFAULT_CHAT_MAX_MESSAGES: u64 = 300
+pub const DEFAULT_CHAT_MAX_BYTES: u64 = 1024 * 1024
+pub const MAX_CHAT_WAIT_SECONDS: u32 = 30
+pub const MAX_CHAT_LIMIT: u64 = 1000
+
+@derive(Copy, Eq)
+pub enum ChatSiteState {
+    Idle,
+    Connecting,
+    Reading,
+    Retrying,
+}
+
+pub fn ChatSiteState.parse(s: str) -> ChatSiteState {
+    match s {
+        "reading" => .Reading,
+        "connecting" => .Connecting,
+        "retrying" => .Retrying,
+        _ => .Idle,
+    }
+}
+
+pub struct ChatSiteStatus {
+    pub site: str,
+    pub channel: str,
+    pub state: ChatSiteState,
+    pub messages_per_second: u32,
+}
+
+/// One sanitized, plain-text chat message kept solely in memory.
+pub struct ChatMessage {
+    pub seq: u64,
+    pub site: str,
+    pub channel: str,
+    pub id: str,
+    pub at: str,
+    pub author_id: str,
+    pub author_name: str,
+    pub has_color: bool,
+    pub color_rgb: u32,
+    pub roles: u32,
+    pub text: str,
+    pub reply_to_name: str,
+    pub paid: str,
+    pub notice: str,
+}
+
+pub fn ChatMessage.approx_bytes(m: ChatMessage) -> u64 {
+    256 + m.site.len() + m.channel.len() + m.id.len() + m.at.len()
+        + m.author_id.len() + m.author_name.len() + m.text.len()
+        + m.reply_to_name.len() + m.paid.len() + m.notice.len()
+}
+
+/// Parameters for one `chat_read` call.
+pub struct ChatReadParams {
+    pub after: Option<u64>,
+    pub limit: u64,
+    pub wait_seconds: u32,
+    pub sites: Vec<str>,
+    pub parts: bool,
+}
+
+/// Encode `ChatReadParams` as a JSON object into `out` (clamping `limit` and `wait_seconds`).
+pub fn encode_chat_read_params(mut out: std.bytes.Bytes, p: ChatReadParams) {
+    out.clear()
+    out.push_byte('{')
+    let first = true
+    if p.after is .Some(seq) {
+        out.push_str("\"after\":")
+        out.push_u64(seq)
+        first = false
+    }
+    let lim = std.num.clamp(p.limit, 1, MAX_CHAT_LIMIT)
+    if !first { out.push_byte(',') }
+    out.push_str("\"limit\":")
+    out.push_u64(lim)
+    let wait = std.num.min(p.wait_seconds, MAX_CHAT_WAIT_SECONDS)
+    if wait > 0 {
+        out.push_str(",\"wait_seconds\":")
+        out.push_u64(wait.to_u64())
+    }
+    if p.sites.len() > 0 {
+        out.push_str(",\"sites\":[")
+        for i in 0..p.sites.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, p.sites[i])
+        }
+        out.push_str("]")
+    }
+    if p.parts {
+        out.push_str(",\"parts\":true")
+    }
+    out.push_byte('}')
+}
+
+/// Fixed, payload-free error categories for `chat_read` parsing.
+@derive(Copy, Eq)
+pub enum ChatError {
+    InvalidJson,
+    NotObject,
+    MissingCursor,
+}
+
+pub fn ChatError.label(e: ChatError) -> str {
+    match e {
+        .InvalidJson => "invalid_json",
+        .NotObject => "not_object",
+        .MissingCursor => "missing_cursor",
+    }
+}
+
+/// Summary of what one `apply_reply` call changed (counts only, zero text).
+@derive(Copy, Eq)
+pub struct ChatDelta {
+    pub wiped: bool,
+    pub added: u64,
+    pub removed: u64,
+    pub evicted: u64,
+    pub sites_changed: bool,
+    pub drain_newer: bool,
+}
+
+pub fn ChatDelta.messages_changed(d: ChatDelta) -> bool {
+    d.wiped || d.added > 0 || d.removed > 0 || d.evicted > 0
+}
+
+/// Bounded in-memory chat feed with `std.SecureMap` deduplication & removal lookup.
+pub struct ChatFeed {
+    pub cursor: Option<u64>,
+    pub drain_newer: bool,
+    pub messages: Vec<ChatMessage>,
+    pub sites: Vec<ChatSiteStatus>,
+    pub bytes_used: u64,
+    pub max_messages: u64,
+    pub max_bytes: u64,
+    pub total_removed: u64,
+    pub total_wipes: u64,
+    priv sip: std.crypto.SipKey,
+    priv by_id: std.SecureMap<str, u64>,
+}
+
+pub fn ChatFeed.new(sip: std.crypto.SipKey, max_messages: u64, max_bytes: u64) -> ChatFeed {
+    ChatFeed {
+        cursor: .None,
+        drain_newer: false,
+        messages: [],
+        sites: [],
+        bytes_used: 0,
+        max_messages: std.num.clamp(max_messages, 1, 10_000),
+        max_bytes: std.num.clamp(max_bytes, 4096, 16 * 1024 * 1024),
+        total_removed: 0,
+        total_wipes: 0,
+        sip,
+        by_id: std.SecureMap.with_key<str, u64>(sip),
+    }
+}
+
+/// Length-prefixed composite key so untrusted `site`/`channel`/`id` cannot collide.
+priv fn msg_key(site: str, channel: str, id: str) -> str {
+    "${site.len()}:$site:${channel.len()}:$channel:$id"
+}
+
+/// Wipe all retained messages (keeps `cursor` unless caller resets it).
+pub fn ChatFeed.clear_messages(mut f: ChatFeed) {
+    f.messages.clear()
+    f.by_id.clear()
+    f.bytes_used = 0
+}
+
+/// Build the next `chat_read` parameters for long-polling.
+pub fn ChatFeed.next_params(f: ChatFeed, limit: u64, wait_seconds: u32, sites: [str]) -> ChatReadParams {
+    let wait: u32 = if f.cursor is .None || f.drain_newer { 0 } else { std.num.min(wait_seconds, MAX_CHAT_WAIT_SECONDS) }
+    let list: Vec<str> = []
+    for i in 0..sites.len() {
+        list.push(sites[i].clone())
+    }
+    ChatReadParams {
+        after: f.cursor,
+        limit: std.num.clamp(limit, 1, MAX_CHAT_LIMIT),
+        wait_seconds: wait,
+        sites: move list,
+        parts: false,
+    }
+}
+
+priv fn parse_roles(node: std.json.DocNode) -> u32 {
+    if !node.is_array() { return 0 }
+    let bits: u32 = 0
+    let it = node.elems()
+    let count: u64 = 0
+    loop {
+        let .Some(el) = it.next(node) else { break }
+        if el.as_str() is .Some(r) {
+            match r {
+                "owner" => bits = bits | ROLE_OWNER,
+                "moderator" => bits = bits | ROLE_MOD,
+                "vip" => bits = bits | ROLE_VIP,
+                "member" => bits = bits | ROLE_MEMBER,
+                "verified" => bits = bits | ROLE_VERIFIED,
+                _ => (),
+            }
+        }
+        count += 1
+        if count >= 32 { break }
+    }
+    bits
+}
+
+priv fn opt_clean(node: std.json.DocNode, key: str, limit: u64) -> str {
+    if node.get(key) is .Some(v) && !v.is_null() {
+        if v.as_str() is .Some(s) {
+            return sanitize_text(s, limit)
+        }
+    }
+    ""
+}
+
+priv fn apply_removal(mut f: ChatFeed, seq: u64, site: str, channel: str, entry: std.json.DocNode) -> u64 {
+    let all = if entry.get("all") is .Some(av) { av.as_bool() ?? false } else { false }
+    let has_author = false
+    let author = ""
+    if entry.get("author") is .Some(au) && !au.is_null() {
+        if au.as_str() is .Some(s) && !s.is_empty() {
+            author = s
+            has_author = true
+        }
+    }
+    let id_set = std.SecureMap.with_key<str, u8>(f.sip)
+    if entry.get("ids") is .Some(iv) && iv.is_array() {
+        let it = iv.elems()
+        let n: u64 = 0
+        loop {
+            let .Some(el) = it.next(iv) else { break }
+            if el.as_str() is .Some(id) && !id.is_empty() {
+                id_set.insert(move id, 1)
+            }
+            n += 1
+            if n >= 10_000 { break }
+        }
+    }
+    if !all && !has_author && id_set.is_empty() { return 0 }
+    if f.messages.is_empty() { return 0 }
+
+    let old = std.mem.take(mut f.messages)
+    let kept: Vec<ChatMessage> = Vec.with_capacity(old.len())
+    let dropped: u64 = 0
+    let used: u64 = 0
+    for m in move old {
+        let same_room = m.seq < seq && m.site == site && m.channel == channel
+        let hit = same_room && (all || (has_author && m.author_id == author) || id_set.contains_str(m.id))
+        if hit {
+            let k = msg_key(m.site, m.channel, m.id)
+            let _ = f.by_id.remove(k)
+            dropped += 1
+        } else {
+            used += m.approx_bytes()
+            kept.push(move m)
+        }
+    }
+    f.messages = move kept
+    f.bytes_used = used
+    f.total_removed += dropped
+    dropped
+}
+
+priv fn evict_overflow(mut f: ChatFeed) -> u64 {
+    if f.messages.len() <= f.max_messages && f.bytes_used <= f.max_bytes {
+        return 0
+    }
+    let drop_n: u64 = 0
+    let used = f.bytes_used
+    let len = f.messages.len()
+    while drop_n < len && (len - drop_n > f.max_messages || used > f.max_bytes) {
+        let sz = f.messages[drop_n].approx_bytes()
+        used = if used > sz { used - sz } else { 0 }
+        let k = msg_key(f.messages[drop_n].site, f.messages[drop_n].channel, f.messages[drop_n].id)
+        let _ = f.by_id.remove(k)
+        drop_n += 1
+    }
+    if drop_n == 0 { return 0 }
+    let old = std.mem.take(mut f.messages)
+    let kept: Vec<ChatMessage> = Vec.with_capacity(len - drop_n)
+    let idx: u64 = 0
+    for m in move old {
+        if idx >= drop_n {
+            kept.push(move m)
+        }
+        idx += 1
+    }
+    f.messages = move kept
+    f.bytes_used = used
+    drop_n
+}
+
+priv fn sites_equal(a: [ChatSiteStatus], b: [ChatSiteStatus]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].site != b[i].site || a[i].channel != b[i].channel || a[i].state != b[i].state {
+            return false
+        }
+    }
+    true
+}
+
+/// Apply one `chat_read` `result` JSON object. `had_after` must be true iff the
+/// request included `after`. Pure: never logs or performs I/O.
+pub fn ChatFeed.apply_reply(mut f: ChatFeed, result_json: [u8], had_after: bool) -> Result<ChatDelta, ChatError> {
+    let doc = std.json.Doc.parse_bytes_with(result_json, strict_json_options()) catch {
+        std.json.Bad { .. } => return .Err(.InvalidJson),
+    }
+    let root = doc.root()
+    if !root.is_object() { return .Err(.NotObject) }
+    let .Some(nv) = root.get("next") else { return .Err(.MissingCursor) }
+    let .Some(next_seq) = nv.as_u64() else { return .Err(.MissingCursor) }
+    let more = if root.get("more") is .Some(mv) { mv.as_bool() ?? false } else { false }
+    let missed = if root.get("missed") is .Some(mv) { mv.as_bool() ?? false } else { false }
+
+    let delta = ChatDelta {
+        wiped: false,
+        added: 0,
+        removed: 0,
+        evicted: 0,
+        sites_changed: false,
+        drain_newer: had_after && more,
+    }
+
+    if missed {
+        f.clear_messages()
+        f.total_wipes += 1
+        delta.wiped = true
+    }
+
+    if root.get("sites") is .Some(sv) && sv.is_array() {
+        let next_sites: Vec<ChatSiteStatus> = []
+        let it = sv.elems()
+        let count: u64 = 0
+        loop {
+            let .Some(el) = it.next(sv) else { break }
+            if el.is_object() {
+                let site = opt_clean(el, "site", 32)
+                let ch = opt_clean(el, "channel", 64)
+                let st_s = if el.get("state") is .Some(x) { x.as_str() ?? "idle" } else { "idle" }
+                let mps = if el.get("messages_per_second") is .Some(x) { std.num.min(x.as_u64() ?? 0, 1_000_000).to_u32() } else { 0 }
+                next_sites.push(ChatSiteStatus {
+                    site,
+                    channel: ch,
+                    state: ChatSiteState.parse(st_s),
+                    messages_per_second: mps,
+                })
+            }
+            count += 1
+            if count >= 32 { break }
+        }
+        delta.sites_changed = !sites_equal(f.sites.view_of(), next_sites.view_of())
+        f.sites = move next_sites
+    }
+
+    if root.get("entries") is .Some(ev) && ev.is_array() {
+        let it = ev.elems()
+        let count: u64 = 0
+        loop {
+            let .Some(en) = it.next(ev) else { break }
+            count += 1
+            if count > MAX_CHAT_LIMIT { break }
+            if !en.is_object() { continue }
+            let .Some(sqv) = en.get("seq") else { continue }
+            let .Some(seq) = sqv.as_u64() else { continue }
+            let ty = if en.get("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+            let site = if en.get("site") is .Some(x) { x.as_str() ?? "" } else { "" }
+            let channel = if en.get("channel") is .Some(x) { x.as_str() ?? "" } else { "" }
+            if ty == "removed" {
+                delta.removed += apply_removal(mut f, seq, site, channel, en)
+            } else if ty == "message" {
+                let id = if en.get("id") is .Some(x) { x.as_str() ?? "" } else { "" }
+                if id.is_empty() { continue }
+                let k = msg_key(site, channel, id)
+                if f.by_id.contains_str(k) { continue }
+                let .Some(au) = en.get("author") else { continue }
+                if !au.is_object() { continue }
+                let author_id = if au.get("id") is .Some(x) { x.as_str() ?? "" } else { "" }
+                let author_name = opt_clean(au, "name", MAX_CHAT_NAME_CHARS)
+                let has_color = false
+                let color_rgb: u32 = 0
+                if au.get("color") is .Some(cv) && !cv.is_null() {
+                    if cv.as_str() is .Some(cs) {
+                        if parse_hex_color(cs) is .Some(rgb) {
+                            has_color = true
+                            color_rgb = rgb
+                        }
+                    }
+                }
+                let roles = if au.get("roles") is .Some(rv) { parse_roles(rv) } else { 0 }
+                let reply_to_name = if en.get("reply_to") is .Some(rp) && rp.is_object() {
+                    opt_clean(rp, "name", MAX_CHAT_NAME_CHARS)
+                } else {
+                    ""
+                }
+                let msg = ChatMessage {
+                    seq,
+                    site,
+                    channel,
+                    id,
+                    at: opt_clean(en, "at", 40),
+                    author_id,
+                    author_name,
+                    has_color,
+                    color_rgb,
+                    roles,
+                    text: opt_clean(en, "text", MAX_CHAT_TEXT_CHARS),
+                    reply_to_name,
+                    paid: opt_clean(en, "paid", MAX_CHAT_META_CHARS),
+                    notice: opt_clean(en, "notice", MAX_CHAT_META_CHARS),
+                }
+                f.bytes_used += msg.approx_bytes()
+                f.by_id.insert(move k, seq)
+                f.messages.push(move msg)
+                delta.added += 1
+            }
+        }
+    }
+
+    delta.evicted = evict_overflow(mut f)
+    f.cursor = .Some(next_seq)
+    f.drain_newer = delta.drain_newer
+    .Ok(delta)
+}
+
+/// Blocking long-poll convenience wrapper for simple standalone plugins.
+pub struct ChatReader {
+    pub client: Client,
+    pub feed: ChatFeed,
+    pub limit: u64,
+    pub wait_seconds: u32,
+    pub sites: Vec<str>,
+    priv params_buf: std.bytes.Bytes,
+}
+
+pub fn ChatReader.new(socket_path: str, sip: std.crypto.SipKey) -> ChatReader {
+    ChatReader {
+        client: Client.with_max_line(socket_path, MAX_CHAT_LINE),
+        feed: ChatFeed.new(sip, DEFAULT_CHAT_MAX_MESSAGES, DEFAULT_CHAT_MAX_BYTES),
+        limit: 200,
+        wait_seconds: MAX_CHAT_WAIT_SECONDS,
+        sites: [],
+        params_buf: std.bytes.Bytes.new(),
+    }
+}
+
+/// Perform one `chat_read` call (zeroizing raw reply bytes before returning).
+pub fn ChatReader.poll_once(mut r: ChatReader) -> Result<ChatDelta, i64>
+    needs { std.sys.Unix, std.sys.Net }
+{
+    let params = r.feed.next_params(r.limit, r.wait_seconds, r.sites.view_of())
+    let had_after = params.after is .Some(_)
+    encode_chat_read_params(mut r.params_buf, params)
+    let reply = r.client.call_raw("chat_read", r.params_buf.view_of(), true)
+    if !reply.ok {
+        return .Err(reply.code)
+    }
+    let res = r.feed.apply_reply(reply.result_json.view_of(), had_after)
+    reply.zeroize()
+    match res {
+        .Ok(d) => .Ok(d),
+        .Err(_) => .Err(RPC_PARSE_ERROR),
+    }
+}
+
+pub fn ChatReader.close(mut r: ChatReader) needs { std.sys.Net } {
+    r.client.close()
+    r.feed.clear_messages()
+}
