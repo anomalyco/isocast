@@ -3,18 +3,20 @@
 //! or, before 14.2, ScreenCaptureKit.
 
 use std::ffi::c_void;
+use std::mem::size_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use isocast_engine::{AudioSink, SAMPLE_RATE, SamplesCallback};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::{
@@ -66,9 +68,10 @@ pub struct MicrophoneCapture {
     pub(crate) device_id: String,
     pub(crate) device_name: String,
     session: Retained<AVCaptureSession>,
+    output: Retained<AVCaptureAudioDataOutput>,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     _watch: Option<ChannelWatch>,
-    _delegate: Retained<AudioDelegate>,
+    delegate: Retained<AudioDelegate>,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
@@ -77,8 +80,13 @@ unsafe impl Send for MicrophoneCapture {}
 
 impl Drop for MicrophoneCapture {
     fn drop(&mut self) {
-        crate::camera::unwatch(&self.observers);
-        unsafe { self.session.stopRunning() };
+        autoreleasepool(|_| {
+            crate::camera::unwatch(&self.observers);
+            unsafe {
+                self.output.setSampleBufferDelegate_queue(None, None);
+                self.session.stopRunning();
+            }
+        });
     }
 }
 
@@ -90,6 +98,30 @@ pub fn capture_microphone(
     channels: Option<&[u32]>,
     sink: AudioSink,
 ) -> Result<(MicrophoneCapture, u32)> {
+    autoreleasepool(|_| capture_microphone_inner(query, channels, sink))
+}
+
+fn capture_microphone_inner(
+    query: &str,
+    channels: Option<&[u32]>,
+    sink: AudioSink,
+) -> Result<(MicrophoneCapture, u32)> {
+    // Match `capture_camera`: refuse to report a microphone as running while
+    // macOS has not granted access (use `devices::permissions`, not
+    // `live_report`, which spawns a child process).
+    if let Ok(perms) = crate::devices::permissions()
+        && !matches!(
+            perms.microphone,
+            isocast_protocol::devices::Permission::Granted
+                | isocast_protocol::devices::Permission::Unknown
+        )
+    {
+        bail!(
+            "microphone permission is {} (run `isocast permissions --request microphone` or allow \
+             Microphone access in System Settings → Privacy & Security → Microphone)",
+            perms.microphone.label()
+        );
+    }
     let device = find_microphone(query)?;
     let device_id = unsafe { device.uniqueID() }.to_string();
     let name = unsafe { device.localizedName() }.to_string();
@@ -106,29 +138,44 @@ pub fn capture_microphone(
         })?;
     let session = unsafe { AVCaptureSession::new() };
     let output = unsafe { AVCaptureAudioDataOutput::new() };
-    let delegate = AudioDelegate::new(sink, format.request, format.pick, format.default, &name);
+    let delegate = AudioDelegate::new(
+        sink,
+        format.request,
+        format.pick,
+        format.default,
+        &name,
+        false,
+    );
     let queue = crate::interactive_queue("isocast.microphone-capture");
     // Ask AVFoundation for the engine's format, resampled if needed.
     let settings = pcm_settings(format.request);
+    catch(|| unsafe { output.setAudioSettings(Some(&settings)) })?;
     unsafe {
-        output.setAudioSettings(Some(&settings));
         output.setSampleBufferDelegate_queue(
             Some(ProtocolObject::from_ref(&*delegate)),
             Some(&queue),
         );
     }
-    catch(|| unsafe {
+    let mut began = false;
+    let mut committed = false;
+    let added = catch(|| unsafe {
         session.beginConfiguration();
+        began = true;
         let added = session.canAddInput(&input) && session.canAddOutput(&output);
         if added {
             session.addInput(&input);
             session.addOutput(&output);
         }
         session.commitConfiguration();
+        committed = true;
         added
-    })?
-    .then_some(())
-    .with_context(|| format!("{name:?} can't be added to a capture session"))?;
+    });
+    if began && !committed {
+        let _ = catch(|| unsafe { session.commitConfiguration() });
+    }
+    added?
+        .then_some(())
+        .with_context(|| format!("{name:?} can't be added to a capture session"))?;
 
     let stopped = delegate.ivars().stopped.clone();
     let observers = watch(&session, &device, move |reason| stopped(reason));
@@ -136,23 +183,34 @@ pub fn capture_microphone(
         .core_audio
         .zip(delegate.ivars().check.as_ref())
         .map(|(device, check)| ChannelWatch::new(device, check));
-    unsafe { session.startRunning() };
-    if !unsafe { session.isRunning() } {
+    // Own the session and observers right away so a failed start runs `unwatch`,
+    // clears the delegate, and stops the session via `Drop`.
+    let capture = MicrophoneCapture {
+        device_id,
+        device_name: name.clone(),
+        session,
+        output,
+        observers,
+        _watch: channel_watch,
+        delegate,
+        _queue: queue,
+    };
+    catch(|| unsafe { capture.session.startRunning() })?;
+    if !unsafe { capture.session.isRunning() } {
         bail!("{name:?} did not start");
     }
-    *delegate.ivars().clock.lock().unwrap() = session_clock(&session, &name);
-    Ok((
-        MicrophoneCapture {
-            device_id,
-            device_name: name,
-            session,
-            observers,
-            _watch: channel_watch,
-            _delegate: delegate,
-            _queue: queue,
-        },
-        channels,
-    ))
+    *capture
+        .delegate
+        .ivars()
+        .clock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = session_clock(&capture.session, &name);
+    capture
+        .delegate
+        .ivars()
+        .ready
+        .store(true, Ordering::Release);
+    Ok((capture, channels))
 }
 
 /// What a microphone capture asks AVFoundation for, and keeps.
@@ -199,7 +257,7 @@ pub(crate) fn microphone_format(
         if available <= MAX_CHANNELS {
             // One or two inputs: the device's own signal, as before.
             return Ok(MicrophoneFormat {
-                request: most.clamp(1, MAX_CHANNELS),
+                request: available.clamp(1, MAX_CHANNELS),
                 pick: None,
                 core_audio: None,
                 default: false,
@@ -328,6 +386,15 @@ pub struct AudioIvars {
     /// The session's clock, which sample times are on; none for
     /// ScreenCaptureKit, which uses the host clock.
     clock: Mutex<Option<Retained<CMClock>>>,
+    /// Label for rate-limited timestamp warnings.
+    name: String,
+    /// False for microphones until `session_clock` is stored; true for
+    /// ScreenCaptureKit (already stamped on the host clock).
+    ready: AtomicBool,
+    /// Ensures a sample-decode error stops the capture at most once.
+    failed: AtomicBool,
+    /// Rate-limited count of skipped buffers with invalid timestamps.
+    invalid_pts: Mutex<(Option<Instant>, u64)>,
 }
 
 define_class!(
@@ -348,7 +415,9 @@ define_class!(
             sample: &CMSampleBuffer,
             _connection: &AVCaptureConnection,
         ) {
-            self.deliver(sample);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                autoreleasepool(|_| self.deliver(sample));
+            }));
         }
     }
 
@@ -361,7 +430,9 @@ define_class!(
             kind: SCStreamOutputType,
         ) {
             if kind == SCStreamOutputType::Audio {
-                self.deliver(sample);
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    autoreleasepool(|_| self.deliver(sample));
+                }));
             }
         }
     }
@@ -369,7 +440,11 @@ define_class!(
     unsafe impl SCStreamDelegate for AudioDelegate {
         #[unsafe(method(stream:didStopWithError:))]
         fn did_stop(&self, _stream: &SCStream, error: &NSError) {
-            (self.ivars().stopped)(error.localizedDescription().to_string());
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                autoreleasepool(|_| {
+                    (self.ivars().stopped)(error.localizedDescription().to_string());
+                });
+            }));
         }
     }
 );
@@ -383,6 +458,7 @@ impl AudioDelegate {
         pick: Option<Vec<usize>>,
         default: bool,
         name: &str,
+        ready: bool,
     ) -> Retained<Self> {
         let stopped: Arc<dyn Fn(String) + Send + Sync> = Arc::from(sink.stopped);
         let check = pick.as_ref().map(|pick| {
@@ -404,12 +480,19 @@ impl AudioDelegate {
             pick,
             check,
             clock: Mutex::new(None),
+            name: name.to_string(),
+            ready: AtomicBool::new(ready),
+            failed: AtomicBool::new(false),
+            invalid_pts: Mutex::new((None, 0)),
         });
         unsafe { msg_send![super(this), init] }
     }
 
     fn deliver(&self, sample: &CMSampleBuffer) {
         let ivars = self.ivars();
+        if !ivars.ready.load(Ordering::Acquire) || ivars.failed.load(Ordering::Acquire) {
+            return;
+        }
         let mut mono = false;
         if let Some(check) = &ivars.check {
             let delivered = delivered_channels(sample).unwrap_or(ivars.channels);
@@ -419,6 +502,35 @@ impl AudioDelegate {
                 return;
             }
         }
+        if unsafe { sample.num_samples() } <= 0 {
+            return;
+        }
+        let time = unsafe { sample.presentation_time_stamp() };
+        // Release the clock lock before converting timestamps or delivering.
+        let clock = ivars
+            .clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(pts) = host_time(time, clock.as_deref()) else {
+            let mut invalid = ivars.invalid_pts.lock().unwrap_or_else(|e| e.into_inner());
+            invalid.1 += 1;
+            if invalid
+                .0
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+            {
+                isocast_diagnostics::output::deferred(
+                    "warn",
+                    module_path!(),
+                    format!(
+                        "isocastd: audio {:?}: skipped {} buffer(s) with invalid timestamps",
+                        ivars.name, invalid.1
+                    ),
+                );
+                *invalid = (Some(Instant::now()), 0);
+            }
+            return;
+        };
         match interleaved_f32(sample, ivars.channels) {
             Ok(Some(samples)) => {
                 let samples = match &ivars.pick {
@@ -427,14 +539,14 @@ impl AudioDelegate {
                     Some(pick) => pick_channels(&samples, ivars.channels as usize, pick),
                     None => samples,
                 };
-                let time = unsafe { sample.presentation_time_stamp() };
-                let clock = ivars.clock.lock().unwrap();
-                if let Some(pts) = host_time(time, clock.as_deref()) {
-                    (ivars.samples)(&samples, pts);
-                }
+                (ivars.samples)(&samples, pts);
             }
             Ok(None) => {}
-            Err(err) => (ivars.stopped)(format!("{err:#}")),
+            Err(err) => {
+                if !ivars.failed.swap(true, Ordering::AcqRel) {
+                    (ivars.stopped)(format!("{err:#}"));
+                }
+            }
         }
     }
 }
@@ -488,7 +600,11 @@ impl ChannelCheck {
             self.name, self.opened
         );
         if !self.failed.swap(true, Ordering::AcqRel) {
-            isocast_diagnostics::diagnostic!("warn"; "microphone: {reason}");
+            isocast_diagnostics::output::deferred(
+                "warn",
+                module_path!(),
+                format!("microphone: {reason}"),
+            );
             (self.stopped)(reason);
         }
         false
@@ -502,14 +618,26 @@ impl ChannelCheck {
         let mono = now < 2;
         if self.mono.swap(mono, Ordering::AcqRel) != mono {
             if mono {
-                isocast_diagnostics::diagnostic!("warn";
-                    "microphone: {:?} now has {now} input channel(s) instead of {}, so the \
-                     default inputs 1 + 2 record input 1 in both channels until input 2 is \
-                     back", self.name, self.opened);
+                isocast_diagnostics::output::deferred(
+                    "warn",
+                    module_path!(),
+                    format!(
+                        "microphone: {:?} now has {now} input channel(s) instead of {}, so the \
+                         default inputs 1 + 2 record input 1 in both channels until input 2 is \
+                         back",
+                        self.name, self.opened
+                    ),
+                );
             } else {
-                isocast_diagnostics::diagnostic!("info";
-                    "microphone: {:?} has input 2 again ({now} input channels); the default \
-                     records inputs 1 + 2", self.name);
+                isocast_diagnostics::output::deferred(
+                    "info",
+                    module_path!(),
+                    format!(
+                        "microphone: {:?} has input 2 again ({now} input channels); the default \
+                         records inputs 1 + 2",
+                        self.name
+                    ),
+                );
             }
         }
         mono
@@ -528,17 +656,29 @@ impl ChannelCheck {
         if self.default {
             // Never stops; the next buffer falls back if input 2 is gone.
             if was != now {
-                isocast_diagnostics::diagnostic!("info";
-                    "microphone: {:?} now has {now} input channels instead of {was}; the \
-                     default records inputs 1 + 2 (input 1 alone in both channels with fewer \
-                     than two)", self.name);
+                isocast_diagnostics::output::deferred(
+                    "info",
+                    module_path!(),
+                    format!(
+                        "microphone: {:?} now has {now} input channels instead of {was}; the \
+                         default records inputs 1 + 2 (input 1 alone in both channels with fewer \
+                         than two)",
+                        self.name
+                    ),
+                );
             }
             return;
         }
         if self.check(now, "has") && was != now {
-            isocast_diagnostics::diagnostic!("info";
-                "microphone: {:?} now has {now} input channels instead of {was}; the picked \
-                 inputs {:?} are still there, so it records on", self.name, self.picked);
+            isocast_diagnostics::output::deferred(
+                "info",
+                module_path!(),
+                format!(
+                    "microphone: {:?} now has {now} input channels instead of {was}; the picked \
+                     inputs {:?} are still there, so it records on",
+                    self.name, self.picked
+                ),
+            );
         }
     }
 }
@@ -618,11 +758,13 @@ unsafe extern "C-unwind" fn channels_changed(
     _addresses: NonNull<AudioObjectPropertyAddress>,
     context: *mut c_void,
 ) -> i32 {
-    // SAFETY: the context is a ChannelWatch's Weak, never freed.
-    let check = unsafe { &*context.cast::<Weak<ChannelCheck>>() };
-    if let Some(check) = check.upgrade() {
-        check.changed(crate::output::input_channels(device));
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the context is a ChannelWatch's Weak, never freed.
+        let check = unsafe { &*context.cast::<Weak<ChannelCheck>>() };
+        if let Some(check) = check.upgrade() {
+            check.changed(crate::output::input_channels(device));
+        }
+    }));
     0
 }
 
@@ -630,10 +772,11 @@ unsafe extern "C-unwind" fn channels_changed(
 /// channels. Missing channels are filled from the first; extra ones are
 /// dropped. `None` for an empty buffer.
 pub(crate) fn interleaved_f32(sample: &CMSampleBuffer, channels: u32) -> Result<Option<Vec<f32>>> {
-    let frames = unsafe { sample.num_samples() } as usize;
-    if frames == 0 {
+    let num_samples = unsafe { sample.num_samples() };
+    if num_samples <= 0 {
         return Ok(None);
     }
+    let frames = num_samples as usize;
     let description = unsafe { sample.format_description() }.context("audio without a format")?;
     let asbd = unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(&description).as_ref() }
         .context("audio without a stream description")?;
@@ -673,8 +816,8 @@ pub(crate) fn interleaved_f32(sample: &CMSampleBuffer, channels: u32) -> Result<
 
     // Ask how big the buffer list is, then fill one that size (it has one
     // buffer per channel for planar audio).
-    let mut size = 0;
-    unsafe {
+    let mut size = 0usize;
+    let size_status = unsafe {
         sample.audio_buffer_list_with_retained_block_buffer(
             &mut size,
             ptr::null_mut(),
@@ -685,7 +828,14 @@ pub(crate) fn interleaved_f32(sample: &CMSampleBuffer, channels: u32) -> Result<
             ptr::null_mut(),
         )
     };
-    let mut storage = vec![0u64; size.div_ceil(8).max(1)];
+    if size_status != 0 {
+        bail!("could not size audio buffer list (CoreMedia error {size_status})");
+    }
+    if size < size_of::<AudioBufferList>() {
+        return Ok(None);
+    }
+    let mut storage = vec![0u64; size.div_ceil(size_of::<u64>())];
+    let storage_bytes = std::mem::size_of_val(storage.as_slice());
     let list = storage.as_mut_ptr().cast::<AudioBufferList>();
     let mut block: *mut CMBlockBuffer = ptr::null_mut();
     let status = unsafe {
@@ -699,14 +849,17 @@ pub(crate) fn interleaved_f32(sample: &CMSampleBuffer, channels: u32) -> Result<
             &mut block,
         )
     };
+    // Owns the memory the buffer list points into; adopt before checking
+    // `status` so a partially returned block buffer cannot leak.
+    let _block = NonNull::new(block).map(|b| unsafe { CFRetained::from_raw(b) });
     if status != 0 {
         bail!("could not read audio (CoreMedia error {status})");
     }
-    // Owns the memory the buffer list points into.
-    let _block = NonNull::new(block).map(|b| unsafe { CFRetained::from_raw(b) });
-    let list = unsafe { &*list };
+    // SAFETY: `storage` is 8-byte aligned and initialized for `storage_bytes`
+    // bytes (`>= size`); `audio_buffers` reads via raw pointers and clamps
+    // `mNumberBuffers` to `size`.
     let buffers =
-        unsafe { slice::from_raw_parts(list.mBuffers.as_ptr(), list.mNumberBuffers as usize) };
+        unsafe { crate::output::audio_buffers(list.cast_const(), Some(size.min(storage_bytes))) };
 
     let out_channels = channels as usize;
     let mut out = vec![0.0f32; frames * out_channels];
@@ -716,6 +869,10 @@ pub(crate) fn interleaved_f32(sample: &CMSampleBuffer, channels: u32) -> Result<
         let bytes = buffer.mDataByteSize as usize;
         let data = buffer.mData.cast::<u8>().cast_const();
         if data.is_null() {
+            channel += in_channels;
+            if !planar {
+                break;
+            }
             continue;
         }
         // SAFETY: CoreMedia guarantees mData points to mDataByteSize valid
@@ -860,10 +1017,12 @@ pub fn capture_system_audio(
         "system audio: capturing through {}", backend.label());
     match backend {
         Backend::ProcessTap => {
+            // Process taps exclude this process by exact PID unconditionally so
+            // monitoring turned on later never leaks, without silencing sibling
+            // tools launched from the same terminal.
             let target = Target::System {
                 exclude: exclude.to_vec(),
                 exclude_bundles,
-                exclude_own,
             };
             let (tap, channels) = tap::capture(target, sink)?;
             Ok((SystemAudioCapture::tap(tap), channels))
@@ -878,6 +1037,9 @@ pub fn capture_system_audio(
 
 /// Start capturing what one app plays, as stereo.
 pub fn capture_application_audio(app: &str, sink: AudioSink) -> Result<(SystemAudioCapture, u32)> {
+    if app.trim().is_empty() {
+        bail!("application_audio.app: give an app name or bundle id");
+    }
     let backend = tap::backend();
     isocast_diagnostics::diagnostic!("info";
         "application audio: capturing {app:?} through {}", backend.label());
@@ -921,7 +1083,9 @@ fn capture_played_audio(
             let excluded: Vec<_> = unsafe { content.applications() }
                 .iter()
                 .filter(|a| {
-                    exclude.iter().any(|q| crate::capture::app_matches(a, q))
+                    exclude
+                        .iter()
+                        .any(|q| !q.trim().is_empty() && crate::capture::app_matches(a, q))
                         || tap::bundle_listed(
                             &unsafe { a.bundleIdentifier() }.to_string(),
                             exclude_bundles,
@@ -968,16 +1132,18 @@ fn capture_played_audio(
         config.setCapturesAudio(true);
         config.setSampleRate(SAMPLE_RATE as isize);
         config.setChannelCount(CHANNELS as isize);
-        // Left out only when the session monitors: excluding "this process"
-        // also silences whatever else the same app launched (recording
-        // in-process from a terminal); the daemon is its own app, so there
-        // it leaves out only Isocast's monitoring.
-        config.setExcludesCurrentProcessAudio(exclude_own);
+        // Always exclude this process when it is its own responsible app (the
+        // bundled daemon), so monitoring enabled later never leaks or echoes.
+        // When run bare from a terminal, excluding "this process" also
+        // silences sibling tools such as `afplay`, so do it only when
+        // `exclude_own` is set.
+        let own = std::process::id() as i32;
+        config.setExcludesCurrentProcessAudio(exclude_own || tap::responsible(own) == own);
         config.setWidth(2);
         config.setHeight(2);
         config.setMinimumFrameInterval(CMTime::new(1, 1));
     }
-    let delegate = AudioDelegate::new(sink, CHANNELS, None, false, "");
+    let delegate = AudioDelegate::new(sink, CHANNELS, None, false, "system audio", true);
     let stream = unsafe {
         SCStream::initWithFilter_configuration_delegate(
             SCStream::alloc(),
@@ -1005,15 +1171,28 @@ fn capture_played_audio(
         })?;
     }
     let (tx, rx) = mpsc::channel();
-    let handler = RcBlock::new(move |error: *mut NSError| {
-        let error = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
-        let _ = tx.send(error);
+    let handler = RcBlock::new({
+        let stream = stream.clone();
+        move |error: *mut NSError| {
+            let error = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
+            let started = error.is_none();
+            if tx.send(error).is_err() && started {
+                // Caller already timed out; stop the late-started stream.
+                unsafe { stream.stopCaptureWithCompletionHandler(None) };
+            }
+        }
     });
     unsafe { stream.startCaptureWithCompletionHandler(Some(&handler)) };
     match rx.recv_timeout(STREAM_TIMEOUT) {
         Ok(None) => {}
         Ok(Some(error)) => bail!("could not start capturing system audio: {error}"),
-        Err(_) => bail!("system audio capture did not start in time"),
+        Err(_) => {
+            // Drop `rx` first so a completion racing after this point sees a
+            // closed channel and also stops the stream.
+            drop(rx);
+            unsafe { stream.stopCaptureWithCompletionHandler(None) };
+            bail!("system audio capture did not start in time");
+        }
     }
     Ok((
         StreamAudio {
@@ -1047,8 +1226,10 @@ unsafe extern "C-unwind" fn default_input_changed(
     _addresses: NonNull<AudioObjectPropertyAddress>,
     _context: *mut c_void,
 ) -> i32 {
-    let current = read_default_input();
-    *DEFAULT_INPUT.lock() = current;
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let current = read_default_input();
+        *DEFAULT_INPUT.lock() = current;
+    }));
     0
 }
 
@@ -1325,5 +1506,55 @@ mod tests {
         })
         .join()
         .expect("thread finished");
+    }
+
+    #[test]
+    fn audio_buffers_and_render_sample_count_clamp_safely() {
+        use objc2_core_audio_types::AudioBuffer;
+        use std::mem::offset_of;
+
+        let header = offset_of!(AudioBufferList, mBuffers);
+        let entry = size_of::<AudioBuffer>();
+        // Space for header + 2 AudioBuffer entries (planar stereo), 8-byte aligned.
+        let total = header + 2 * entry;
+        let mut words = vec![0u64; total.div_ceil(size_of::<u64>())];
+        let base = words.as_mut_ptr().cast::<AudioBufferList>();
+        // SAFETY: `words` is 8-byte aligned and holds `header + 2 * entry` bytes.
+        unsafe {
+            ptr::addr_of_mut!((*base).mNumberBuffers).write(9); // lies: claims 9
+            let first = base.cast::<u8>().add(header).cast::<AudioBuffer>();
+            first.write(AudioBuffer {
+                mNumberChannels: 1,
+                mDataByteSize: 16,
+                mData: ptr::null_mut(),
+            });
+            first.add(1).write(AudioBuffer {
+                mNumberChannels: 3,
+                mDataByteSize: 32,
+                mData: ptr::null_mut(),
+            });
+            let list = base.cast_const();
+            assert!(crate::output::audio_buffers(list, Some(0)).is_empty());
+            assert!(crate::output::audio_buffers(list, Some(header)).is_empty());
+            assert_eq!(
+                crate::output::audio_buffers(list, Some(header + entry)).len(),
+                1
+            );
+            let two = crate::output::audio_buffers(list, Some(total));
+            assert_eq!(two.len(), 2);
+            assert_eq!((two[0].mNumberChannels, two[1].mNumberChannels), (1, 3));
+        }
+        assert_eq!(
+            crate::output::aligned_bytes(&[0x0102_0304_0506_0708], 3).len(),
+            3
+        );
+        assert_eq!(crate::output::aligned_bytes(&[0u64], 99).len(), 8);
+
+        // Render sample count clamps to min(frames * 2, bytes / 4) rounded down to even.
+        assert_eq!(crate::output::render_sample_count(128, 4096), 256);
+        assert_eq!(crate::output::render_sample_count(512, 100), 24);
+        assert_eq!(crate::output::render_sample_count(512, 12), 2);
+        assert_eq!(crate::output::render_sample_count(0, 1024), 0);
+        assert_eq!(crate::output::render_sample_count(u32::MAX, 16), 4);
     }
 }

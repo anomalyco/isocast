@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -50,13 +51,14 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_H264EntropyMode,
     kVTCompressionPropertyKey_MaxKeyFrameInterval,
     kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+    kVTCompressionPropertyKey_PixelTransferProperties,
     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
     kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
     kVTEncodeFrameOptionKey_ForceKeyFrame, kVTH264EntropyMode_CABAC, kVTH264EntropyMode_CAVLC,
-    kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
+    kVTPixelTransferPropertyKey_ScalingMode, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
     kVTProfileLevel_H264_ConstrainedHigh_AutoLevel, kVTProfileLevel_H264_High_AutoLevel,
-    kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+    kVTScalingMode_Letterbox, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
     kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
@@ -73,9 +75,29 @@ const TIMESCALE: i32 = 1_000_000_000;
 /// Frames submitted to the encoder at once. Monitors discard at this
 /// limit; streams wait on their own worker, with a bounded tap backlog.
 const MAX_IN_FLIGHT: u64 = 8;
+/// Keep `EncoderPressure` asserted while already stalled until `in_flight`
+/// drops to or below this watermark (VideoToolbox pipelines up to 8 frames,
+/// so do not use a low threshold like 2).
+const PRESSURE_RELEASE_IN_FLIGHT: u64 = 6;
 /// Wait only on a stream's private encoder thread when its hardware stalls.
-/// The program tap absorbs the backlog; monitors still discard stale frames.
-const STALL_WAIT: Duration = Duration::from_millis(400);
+/// Capped below `VIDEO_DEPTH = 8` (133 ms at 60 fps) so one stall does not
+/// evict the whole tap or hold back AAC/`receive()` for 400 ms; monitors
+/// still discard stale frames immediately.
+const STALL_WAIT: Duration = Duration::from_millis(120);
+
+fn submission_stalled(
+    first: bool,
+    waited: bool,
+    was_stalled: bool,
+    elapsed: Duration,
+    fps: u32,
+    in_flight: u64,
+) -> bool {
+    let budget = Duration::from_secs(1) / fps.max(1);
+    waited
+        || (!first && elapsed >= budget)
+        || (was_stalled && in_flight > PRESSURE_RELEASE_IN_FLIGHT)
+}
 
 /// A live H.264 encoder: High profile (or Constrained Baseline when the
 /// spec asks), no B-frames (decode order is
@@ -130,6 +152,9 @@ struct Output {
     /// Signalled when a frame is added.
     ready: Condvar,
     dropped: AtomicU64,
+    /// Frames discarded synchronously inside `encode()` without invoking
+    /// `encoded()` (a subset of `dropped`, disjoint from `callbacks`).
+    sync_drops: AtomicU64,
     in_flight: AtomicU64,
     latency_ns: AtomicU64,
     callbacks: AtomicU64,
@@ -142,10 +167,10 @@ static ENCODERS: Mutex<Vec<Weak<Output>>> = Mutex::new(Vec::new());
 static NEXT_ENCODER: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn diagnostics() -> serde_json::Value {
-    let mut encoders = ENCODERS.lock().unwrap();
+    let mut encoders = ENCODERS.lock().unwrap_or_else(|e| e.into_inner());
     encoders.retain(|e| e.strong_count() > 0);
     serde_json::json!({"h264":encoders.iter().filter_map(Weak::upgrade).map(|e|serde_json::json!({
-        "session":e.session_id,"purpose":e.purpose,"size":e.size,"in_flight":e.in_flight.load(Ordering::Relaxed),"ready_packets":e.frames.lock().unwrap().len(),
+        "session":e.session_id,"purpose":e.purpose,"size":e.size,"in_flight":e.in_flight.load(Ordering::Relaxed),"ready_packets":e.frames.lock().unwrap_or_else(|e| e.into_inner()).len(),
         "last_submit_to_callback_ns":e.latency_ns.load(Ordering::Relaxed),"callbacks":e.callbacks.load(Ordering::Relaxed),
         "dropped":e.dropped.load(Ordering::Relaxed),"last_os_status":e.last_os_status.load(Ordering::Relaxed)
     })).collect::<Vec<_>>(),"asset_writer_internal_queue":null,"asset_writer_queue_reason":"AVAssetWriter has no public queue-depth or encode-latency counter; per-file drops and disk latency are in recording"})
@@ -166,13 +191,18 @@ impl H264Encoder {
             frames: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
             dropped: AtomicU64::new(0),
+            sync_drops: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             latency_ns: AtomicU64::new(0),
             callbacks: AtomicU64::new(0),
             last_os_status: std::sync::atomic::AtomicI32::new(0),
             profile: spec.profile,
         });
-        ENCODERS.lock().unwrap().push(Arc::downgrade(&output));
+        {
+            let mut encoders = ENCODERS.lock().unwrap_or_else(|e| e.into_inner());
+            encoders.retain(|e| e.strong_count() > 0);
+            encoders.push(Arc::downgrade(&output));
+        }
         // Monitors want each frame decoded as soon as it arrives: VideoToolbox's
         // low-latency mode says in the stream that frames are never reordered
         // (without it, decoders hold up to five frames back). Encoders without
@@ -336,6 +366,16 @@ impl H264Encoder {
                 kVTCompressionPropertyKey_ExpectedFrameRate,
                 &CFNumber::new_i32(spec.fps as i32),
             )?;
+            // Frames of another aspect ratio (a custom stream size) are scaled
+            // to fit instead of stretched; ignore encoders that refuse it.
+            let scaling = CFDictionary::<CFString, CFString>::from_slices(
+                &[kVTPixelTransferPropertyKey_ScalingMode],
+                &[kVTScalingMode_Letterbox],
+            );
+            let _ = set(
+                kVTCompressionPropertyKey_PixelTransferProperties,
+                scaling.as_opaque(),
+            );
             set(
                 kVTCompressionPropertyKey_ColorPrimaries,
                 kCVImageBufferColorPrimaries_ITU_R_709_2,
@@ -354,7 +394,11 @@ impl H264Encoder {
                 kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
                 CFBoolean::new(true),
             );
-            session.prepare_to_encode_frames();
+            let status = session.prepare_to_encode_frames();
+            if status != 0 {
+                session.invalidate();
+                bail!("the H.264 encoder could not prepare (error {status})");
+            }
             rate_control
         };
         let force_keyframe = unsafe {
@@ -481,10 +525,12 @@ impl VideoEncoder for H264Encoder {
     fn encode(&mut self, input: &PixelBuffer, pts: Time, keyframe: bool) -> Result<()> {
         let Some(frame) = input.retain(isocast_engine::FrameUse::Auxiliary) else {
             self.output.dropped.fetch_add(1, Ordering::Relaxed);
+            self.output.sync_drops.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };
         if self.started && self.priority.as_mut().is_some_and(|p| !p.admit()) {
             self.output.dropped.fetch_add(1, Ordering::Relaxed);
+            self.output.sync_drops.fetch_add(1, Ordering::Relaxed);
             if let Some(priority) = &mut self.priority {
                 priority.clear();
             }
@@ -492,23 +538,33 @@ impl VideoEncoder for H264Encoder {
         }
         // Apple's hardware encoder can expose MaxFrameDelayCount read-only.
         // Bound outstanding submissions ourselves so a stalled callback
-        // cannot pin the compositor's entire surface pool.
+        // cannot pin the compositor's entire surface pool. Start timing before
+        // `STALL_WAIT` so a fast `encode_frame` after waiting does not clear
+        // pressure and bypass `EncoderPressure`'s decay cooldown.
+        let submitted = Instant::now();
+        let was_stalled = self
+            .priority
+            .as_ref()
+            .is_some_and(EncoderPressure::is_stalled);
+        let mut waited = false;
         if self.output.in_flight.load(Ordering::Relaxed) >= MAX_IN_FLIGHT {
+            waited = true;
             if let Some(priority) = &mut self.priority {
                 priority.set(true);
             }
             if !self.low_latency {
-                let frames = self.output.frames.lock().unwrap();
+                let frames = self.output.frames.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = self
                     .output
                     .ready
                     .wait_timeout_while(frames, STALL_WAIT, |_| {
                         self.output.in_flight.load(Ordering::Relaxed) >= MAX_IN_FLIGHT
                     })
-                    .unwrap();
+                    .unwrap_or_else(|e| e.into_inner());
             }
             if self.output.in_flight.load(Ordering::Relaxed) >= MAX_IN_FLIGHT {
                 self.output.dropped.fetch_add(1, Ordering::Relaxed);
+                self.output.sync_drops.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
         }
@@ -537,7 +593,6 @@ impl VideoEncoder for H264Encoder {
             self.started = true;
         }
         self.output.in_flight.fetch_add(1, Ordering::Relaxed);
-        let submitted = Instant::now();
         let submitted_ns = self.output.health.submit();
         let cookie = self.output.sources.insert(frame, submitted_ns);
         let mut flags = VTEncodeInfoFlags(0);
@@ -555,7 +610,15 @@ impl VideoEncoder for H264Encoder {
             // outputs while the ISOs keep running. The first picture also
             // initializes the session, even with spare capacity: that is not
             // pressure. Keep pressure until a later submission fits its budget.
-            priority.set(!first && submitted.elapsed() >= Duration::from_secs(1) / self.fps);
+            let in_flight = self.output.in_flight.load(Ordering::Relaxed);
+            priority.set(submission_stalled(
+                first,
+                waited,
+                was_stalled,
+                submitted.elapsed(),
+                self.fps,
+                in_flight,
+            ));
         }
         if (status != 0 || flags.contains(VTEncodeInfoFlags::FrameDropped))
             && let Some(source) = self.output.sources.take(cookie)
@@ -564,6 +627,7 @@ impl VideoEncoder for H264Encoder {
             self.output.in_flight.fetch_sub(1, Ordering::Relaxed);
             if status == 0 {
                 self.output.dropped.fetch_add(1, Ordering::Relaxed);
+                self.output.sync_drops.fetch_add(1, Ordering::Relaxed);
             }
             self.output.ready.notify_all();
         }
@@ -578,19 +642,25 @@ impl VideoEncoder for H264Encoder {
     }
 
     fn receive(&mut self) -> Result<Option<EncodedVideo>> {
-        let result = self.output.frames.lock().unwrap().pop_front().transpose();
+        let result = self
+            .output
+            .frames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .transpose();
         self.update_idle_pressure(result.is_err());
         result
     }
 
     fn receive_timeout(&mut self, timeout: Duration) -> Result<Option<EncodedVideo>> {
         let result = {
-            let frames = self.output.frames.lock().unwrap();
+            let frames = self.output.frames.lock().unwrap_or_else(|e| e.into_inner());
             let (mut frames, _) = self
                 .output
                 .ready
                 .wait_timeout_while(frames, timeout, |frames| frames.is_empty())
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             frames.pop_front().transpose()
         };
         self.update_idle_pressure(result.is_err());
@@ -702,49 +772,67 @@ unsafe extern "C-unwind" fn encoded(
     flags: VTEncodeInfoFlags,
     sample: *mut CMSampleBuffer,
 ) {
-    // SAFETY: the refcon is the encoder's `Output`, alive until the session
-    // is invalidated.
-    let output = unsafe { &*(refcon as *const Output) };
-    let Some(source) = output.sources.take(frame) else {
-        return;
-    };
-    output.health.complete(source.submitted);
-    output.latency_ns.store(
-        crate::pressure::monotonic_ns().saturating_sub(source.submitted),
-        Ordering::Relaxed,
-    );
-    output.callbacks.fetch_add(1, Ordering::Relaxed);
-    if status != 0 {
-        output.last_os_status.store(status, Ordering::Relaxed);
-    }
-    let result = match unsafe { sample.as_ref() } {
-        _ if status != 0 => Err(anyhow!("the H.264 encoder failed (error {status})")),
-        None => {
-            let _frames = output.frames.lock().unwrap();
-            output.dropped.fetch_add(1, Ordering::Relaxed);
-            output.in_flight.fetch_sub(1, Ordering::Relaxed);
-            output.ready.notify_all();
-            return;
-        }
-        Some(_) if flags.contains(VTEncodeInfoFlags::FrameDropped) => {
-            let _frames = output.frames.lock().unwrap();
-            output.dropped.fetch_add(1, Ordering::Relaxed);
-            output.in_flight.fetch_sub(1, Ordering::Relaxed);
-            output.ready.notify_all();
-            return;
-        }
-        Some(sample) => unsafe { encoded_frame(sample) }.and_then(|frame| {
-            if let Some(sets) = &frame.parameter_sets {
-                check_profile(sets, output.profile)?;
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the refcon is the encoder's `Output`, alive until the session
+        // is invalidated.
+        let output = unsafe { &*(refcon as *const Output) };
+        let Some(source) = output.sources.take(frame) else {
+            // Session-level failures (such as VTEncoderXPCService loss) can
+            // arrive with a null source cookie; surface them without
+            // decrementing `in_flight` (non-null misses are already-claimed
+            // synchronous drops/errors).
+            if frame.is_null() && status != 0 {
+                output.last_os_status.store(status, Ordering::Relaxed);
+                let mut frames = output.frames.lock().unwrap_or_else(|e| e.into_inner());
+                frames.push_back(Err(anyhow!("the H.264 encoder failed (error {status})")));
+                drop(frames);
+                output.ready.notify_all();
             }
-            Ok(frame)
-        }),
-    };
-    let mut frames = output.frames.lock().unwrap();
-    frames.push_back(result);
-    output.in_flight.fetch_sub(1, Ordering::Relaxed);
-    drop(frames);
-    output.ready.notify_all();
+            return;
+        };
+        output.health.complete(source.submitted);
+        output.latency_ns.store(
+            crate::pressure::monotonic_ns().saturating_sub(source.submitted),
+            Ordering::Relaxed,
+        );
+        output.callbacks.fetch_add(1, Ordering::Relaxed);
+        if status != 0 {
+            output.last_os_status.store(status, Ordering::Relaxed);
+        }
+        let result = match unsafe { sample.as_ref() } {
+            _ if status != 0 => Err(anyhow!("the H.264 encoder failed (error {status})")),
+            None => {
+                let _frames = output.frames.lock().unwrap_or_else(|e| e.into_inner());
+                output.dropped.fetch_add(1, Ordering::Relaxed);
+                output.in_flight.fetch_sub(1, Ordering::Relaxed);
+                output.ready.notify_all();
+                return;
+            }
+            Some(_) if flags.contains(VTEncodeInfoFlags::FrameDropped) => {
+                let _frames = output.frames.lock().unwrap_or_else(|e| e.into_inner());
+                output.dropped.fetch_add(1, Ordering::Relaxed);
+                output.in_flight.fetch_sub(1, Ordering::Relaxed);
+                output.ready.notify_all();
+                return;
+            }
+            Some(sample) => unsafe { encoded_frame(sample) }.and_then(|frame| {
+                if let Some(sets) = &frame.parameter_sets {
+                    check_profile(sets, output.profile)?;
+                } else if frame.keyframe && output.profile == H264Profile::ConstrainedBaseline {
+                    bail!(
+                        "video.profile: constrained_baseline keyframe had no H.264 format \
+                         description"
+                    );
+                }
+                Ok(frame)
+            }),
+        };
+        let mut frames = output.frames.lock().unwrap_or_else(|e| e.into_inner());
+        frames.push_back(result);
+        output.in_flight.fetch_sub(1, Ordering::Relaxed);
+        drop(frames);
+        output.ready.notify_all();
+    }));
 }
 
 /// A compressed frame's bytes, times, keyframe flag and parameter sets.
@@ -787,6 +875,14 @@ unsafe fn encoded_frame(sample: &CMSampleBuffer) -> Result<EncodedVideo> {
 fn check_profile(sets: &ParameterSets, profile: H264Profile) -> Result<()> {
     if profile == H264Profile::High {
         return Ok(());
+    }
+    if sets.sps.is_empty() || sets.pps.is_empty() {
+        bail!(
+            "video.profile: constrained_baseline keyframe is missing H.264 parameter sets \
+             (sps: {}, pps: {})",
+            sets.sps.len(),
+            sets.pps.len()
+        );
     }
     for sps in &sets.sps {
         match sps.get(1..3) {
@@ -894,7 +990,10 @@ unsafe fn parameter_sets(format: &CMFormatDescription) -> Result<ParameterSets> 
             )
         };
         if status != 0 || pointer.is_null() || size == 0 {
-            continue;
+            bail!(
+                "could not read H.264 parameter set {index} of {count} \
+                 (CoreMedia error {status}, size {size})"
+            );
         }
         let nal = unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec();
         match nal[0] & 0x1f {
@@ -1177,6 +1276,13 @@ mod teardown_tests {
             }
             drop(encoder);
             assert_eq!(output.in_flight.load(Ordering::Relaxed), 0);
+            let callbacks = output.callbacks.load(Ordering::Relaxed);
+            let sync_drops = output.sync_drops.load(Ordering::Relaxed);
+            assert_eq!(
+                callbacks + sync_drops,
+                8,
+                "callbacks={callbacks}, sync_drops={sync_drops}"
+            );
             assert_eq!(Arc::strong_count(&output), 1);
         }
     }
@@ -1211,8 +1317,103 @@ mod profile_tests {
         assert_eq!(pps_cabac(&[0x68, 0b0100_1110, 0]), Some(true));
         assert_eq!(pps_cabac(&[0x68, 0b0100_1100, 0]), Some(false));
         assert_eq!(pps_cabac(&[0x68]), None);
+        // Empty SPS or PPS: refused for Constrained Baseline.
+        assert!(
+            check_profile(
+                &ParameterSets {
+                    sps: Vec::new(),
+                    pps: vec![cavlc.to_vec()],
+                },
+                profile,
+            )
+            .is_err()
+        );
+        assert!(
+            check_profile(
+                &ParameterSets {
+                    sps: vec![vec![0x67, 66, 0xe0, 31]],
+                    pps: Vec::new(),
+                },
+                profile,
+            )
+            .is_err()
+        );
         // High keeps whatever was made, as before.
         check_profile(&sets(&[0x67, 100, 0, 31], &cabac), H264Profile::High).unwrap();
+    }
+
+    #[test]
+    fn submission_pressure_keeps_wait_and_vt_hysteresis() {
+        let fast = Duration::from_millis(1);
+        let slow = Duration::from_millis(20); // >= 16.67 ms at 60 fps
+        assert!(!submission_stalled(true, false, false, slow, 60, 1));
+        assert!(submission_stalled(false, true, false, fast, 60, 4));
+        assert!(submission_stalled(false, false, false, slow, 60, 1));
+        assert!(!submission_stalled(false, false, false, fast, 60, 7));
+        assert!(submission_stalled(false, false, true, fast, 60, 7));
+        assert!(!submission_stalled(false, false, true, fast, 60, 6));
+        const { assert!(STALL_WAIT.as_millis() <= 133) };
+    }
+
+    #[test]
+    fn null_frame_callback_error_surfaces_without_decrementing_in_flight() {
+        let output = Arc::new(Output {
+            health: crate::pressure::EncodeHealth::new(30, false),
+            sources: crate::frames::NativeFrames::default(),
+            session_id: 0,
+            purpose: "test",
+            size: [64, 64],
+            frames: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            dropped: AtomicU64::new(0),
+            sync_drops: AtomicU64::new(0),
+            in_flight: AtomicU64::new(2),
+            latency_ns: AtomicU64::new(0),
+            callbacks: AtomicU64::new(0),
+            last_os_status: std::sync::atomic::AtomicI32::new(0),
+            profile: H264Profile::High,
+        });
+        let refcon = Arc::as_ptr(&output).cast_mut().cast::<c_void>();
+        // SAFETY: `refcon` points to the live `output` and `sample` is null.
+        unsafe {
+            // Null cookie with status 0 and unknown non-null cookie are ignored.
+            encoded(
+                refcon,
+                ptr::null_mut(),
+                0,
+                VTEncodeInfoFlags(0),
+                ptr::null_mut(),
+            );
+            encoded(
+                refcon,
+                ptr::without_provenance_mut(99),
+                -12903,
+                VTEncodeInfoFlags(0),
+                ptr::null_mut(),
+            );
+            assert!(output.frames.lock().unwrap().is_empty());
+            // Null cookie with non-zero status surfaces the error once.
+            encoded(
+                refcon,
+                ptr::null_mut(),
+                -12903,
+                VTEncodeInfoFlags(0),
+                ptr::null_mut(),
+            );
+        }
+        assert_eq!(output.in_flight.load(Ordering::Relaxed), 2);
+        assert_eq!(output.callbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(output.last_os_status.load(Ordering::Relaxed), -12903);
+        let queued = output
+            .frames
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("queued error");
+        let Err(err) = queued else {
+            panic!("expected queued encoder error");
+        };
+        assert!(err.to_string().contains("-12903"), "{err}");
     }
 
     #[test]
