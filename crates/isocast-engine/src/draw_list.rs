@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use isocast_protocol::SceneItem;
 use isocast_protocol::zoom::ZoomedItem;
@@ -27,12 +28,16 @@ use crate::render::{
 use crate::scene::{ItemLook, canvas_texture, push_item_path};
 use crate::zoom::{Motion, Zoom, Zooming};
 
-/// How many ticks a cached bind group lives on unused.
+/// How many ticks and how long a cached bind group lives on unused.
 const GROUP_TTL: u64 = 120;
+const GROUP_AGE: Duration = Duration::from_secs(2);
+/// Upper bound on cached bind groups (kept >= 64 so pooled surfaces do not
+/// thrash across multi-source scenes).
+const MAX_GROUPS: usize = 128;
 
 /// The size of the staging buffers record uploads go through (a write
 /// bigger than one gets one of its own, kept for later writes too).
-const STAGING_CHUNK: u64 = 256 * 1024;
+const STAGING_CHUNK: u64 = 16 * 1024;
 
 pub(crate) struct DrawList {
     compiled: Arc<CompiledScenes>,
@@ -75,6 +80,8 @@ pub(crate) struct DrawList {
     /// surface by the importer, or a filter's canvas), by their first
     /// plane.
     groups: HashMap<wgpu::Texture, Group>,
+    group_seq: u64,
+    groups_pruned: Instant,
     tick: u64,
     /// Content items' pictures as textures, by content index.
     contents: Vec<Option<Arc<ContentTexture>>>,
@@ -141,6 +148,8 @@ struct Group {
     plane1: wgpu::Texture,
     group: wgpu::BindGroup,
     used: u64,
+    used_at: Instant,
+    seq: u64,
 }
 
 /// A canvas a scene shown inside others is drawn on.
@@ -201,6 +210,8 @@ impl DrawList {
             looking: false,
             draws: 0,
             groups: HashMap::new(),
+            group_seq: 0,
+            groups_pruned: Instant::now(),
             tick: 0,
             contents: Vec::new(),
             content_textures: HashMap::new(),
@@ -228,13 +239,14 @@ impl DrawList {
     /// pictures already adopted. A new picture the size of one no longer
     /// shown is drawn into its texture (text changing in a fixed box, a
     /// counter: no texture made per change); the rest are let go. Returns
-    /// whether it made, wrote or let go of any.
+    /// `(wrote, dropped)`: whether it queued any texture write, and whether
+    /// it let go of any unused texture.
     fn adopt_contents(
         &mut self,
         gpu: &Gpu,
         renderer: &Renderer,
         compiled: &CompiledScenes,
-    ) -> bool {
+    ) -> (bool, bool) {
         self.contents.clear();
         let mut old = std::mem::take(&mut self.content_textures);
         let mut textures = HashMap::with_capacity(compiled.contents.len());
@@ -243,12 +255,16 @@ impl DrawList {
                 textures.insert(content.key, texture);
             }
         }
-        let touched = compiled
-            .contents
-            .iter()
-            .any(|content| content.picture.is_some() && !textures.contains_key(&content.key))
-            || !old.is_empty();
-        let mut spare: Vec<Arc<ContentTexture>> = old.into_values().collect();
+        // Never overwrite a texture still referenced by an active exit
+        // animation (or any other shared owner).
+        let mut spare: Vec<Arc<ContentTexture>> = old
+            .into_iter()
+            .filter(|(key, texture)| {
+                !self.exit_content_textures.contains_key(key) && Arc::strong_count(texture) == 1
+            })
+            .map(|(_, texture)| texture)
+            .collect();
+        let mut wrote = false;
         self.contents = compiled
             .contents
             .iter()
@@ -265,10 +281,14 @@ impl DrawList {
                     Some(at) => {
                         let texture = spare.swap_remove(at);
                         write_picture(gpu, &texture.texture, picture);
+                        wrote = true;
                         texture
                     }
                     None => match content_texture(gpu, renderer, picture) {
-                        Ok(texture) => Arc::new(texture),
+                        Ok(texture) => {
+                            wrote = true;
+                            Arc::new(texture)
+                        }
                         Err(err) => {
                             isocast_diagnostics::diagnostic!(
                                 "warn";
@@ -282,8 +302,9 @@ impl DrawList {
                 Some(texture)
             })
             .collect();
+        let dropped = !spare.is_empty();
         self.content_textures = textures;
-        touched
+        (wrote, dropped)
     }
 
     /// Content `content`'s picture (a content index), as a picture for
@@ -308,23 +329,27 @@ impl DrawList {
     ) {
         let had_old = self.adoptions > 0;
         let old = std::mem::replace(&mut self.compiled, compiled.clone());
-        let old_content_textures = self.content_textures.clone();
         self.motion.zooms.clear();
         if self.zoomed {
             let zooms = self.state.iter().map(|state| state.zoom);
             self.motion.zooms.extend(zooms);
         }
         self.motion.adopt(had_old.then_some(&*old), &compiled, at);
+        let mut dropped_canvases = false;
         let mut canvases: Vec<Option<Canvas>> = compiled.list.iter().map(|_| None).collect();
         for (index, scene) in old.list.iter().enumerate() {
-            if let Some(canvas) = self.canvases.get_mut(index).and_then(Option::take)
-                && compiled.canvas == old.canvas
-                && let Some(new) = compiled.list.iter().position(|s| s.id == scene.id)
-                && compiled.list[new].filter_key == scene.filter_key
-            {
-                canvases[new] = Some(canvas);
+            if let Some(canvas) = self.canvases.get_mut(index).and_then(Option::take) {
+                if compiled.canvas == old.canvas
+                    && let Some(new) = compiled.list.iter().position(|s| s.id == scene.id)
+                    && compiled.list[new].filter_key == scene.filter_key
+                {
+                    canvases[new] = Some(canvas);
+                } else {
+                    dropped_canvases = true;
+                }
             }
         }
+        dropped_canvases |= self.canvases.iter().any(Option::is_some);
         self.canvases = canvases;
         self.drawn = vec![0; compiled.list.len()];
         self.records = compiled.records.clone();
@@ -336,15 +361,18 @@ impl DrawList {
             }
         }
         self.records.resize(next_record, [[0.0; 4]; 17]);
-        if self.buffer.capacity < self.records.len()
-            || self.buffer.clip_capacity < compiled.clips.len()
-        {
+        let reallocated = self.buffer.capacity < self.records.len()
+            || self.buffer.clip_capacity < compiled.clips.len();
+        if reallocated {
             self.buffer = renderer.record_buffer(gpu, self.records.len(), compiled.clips.len());
         }
-        // Clips change with the scenes, and as animations move them.
+        // Clips change with the scenes, and as animations move them. Skip the
+        // blit when the buffer already holds the exact same clip records.
+        let clips_changed = !compiled.clips.is_empty()
+            && (reallocated || self.clips_dirty.is_some() || self.clips != compiled.clips);
         self.clips.clone_from(&compiled.clips);
         self.clips_dirty = None;
-        if !compiled.clips.is_empty() {
+        if clips_changed && !gpu.is_lost() {
             record_bytes(&compiled.clips, &mut self.bytes);
             gpu.queue.write_buffer(&self.buffer.clips, 0, &self.bytes);
         }
@@ -380,31 +408,52 @@ impl DrawList {
         self.node_look_opacity = vec![1.0; compiled.nodes.len()];
         self.node_look_shown = vec![false; compiled.nodes.len()];
         self.looking = false;
-        // Writes to the queue wait for a submission, and textures let go of
-        // wait for the device to be polled: a program that isn't drawn
-        // (nothing records, streams or watches it) adopts scenes all the
-        // same, so it does both here rather than keep them until it draws.
-        if self.adopt_contents(gpu, renderer, &compiled) || !compiled.clips.is_empty() {
-            gpu.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
-            let _ = gpu.device.poll(wgpu::PollType::Poll);
-        }
-        // Keep content textures referenced by active exiting items alive.
+        // Clone (don't remove) content textures referenced by active exiting
+        // items BEFORE `adopt_contents` recycles removed same-size textures,
+        // so live items sharing a key keep reusing them and exiting ghosts
+        // are never overwritten with new pixels. Also drop expired exit,
+        // ghost and group references before waking the completion thread.
         let exit_keys = self.motion.exit_content_keys();
         let mut retained = HashMap::with_capacity(exit_keys.len());
         for key in exit_keys {
             if let Some(tex) = self
                 .content_textures
                 .get(&key)
-                .or_else(|| old_content_textures.get(&key))
                 .or_else(|| self.exit_content_textures.get(&key))
             {
                 retained.insert(key, tex.clone());
             }
         }
-        self.exit_content_textures = retained;
+        let prev_exits = std::mem::replace(&mut self.exit_content_textures, retained);
+        let dropped_exits = prev_exits
+            .keys()
+            .any(|key| !self.exit_content_textures.contains_key(key));
+        drop(prev_exits);
         let exit_sources = self.motion.exit_sources();
+        let prev_ghosts = self.ghost_pictures.len();
         self.ghost_pictures
             .retain(|id, _| exit_sources.iter().any(|s| s == id));
+        let dropped_ghosts = self.ghost_pictures.len() < prev_ghosts;
+        let prev_groups = self.groups.len();
+        self.prune_groups(Instant::now());
+        let dropped_groups = self.groups.len() < prev_groups;
+        // Writes to the queue wait for a submission, and textures let go of
+        // wait for the device to be polled: a program that isn't drawn adopts
+        // scenes all the same. Poll on the contained completion thread rather
+        // than calling `device.poll` directly (which panics on device loss).
+        let (wrote_contents, dropped_contents) = self.adopt_contents(gpu, renderer, &compiled);
+        if !gpu.is_lost() {
+            if wrote_contents || clips_changed {
+                gpu.flush();
+            } else if dropped_contents
+                || dropped_exits
+                || dropped_ghosts
+                || dropped_groups
+                || dropped_canvases
+            {
+                gpu.nudge();
+            }
+        }
         let canvas = Texels {
             width: compiled.canvas.0,
             height: compiled.canvas.1,
@@ -626,6 +675,11 @@ impl DrawList {
     /// started at `epoch`, and rewrite the records (and clips) they change.
     /// Returns whether any changed. With nothing animated this is an empty loop.
     pub(crate) fn animate(&mut self, scene: usize, at: Time, on_air: Time, epoch: Time) -> bool {
+        // `next_tick` is skipped on reused still frames, so prune expired
+        // bind groups here as well (at most once per `GROUP_AGE / 2`).
+        if !self.groups.is_empty() {
+            self.prune_groups_if_due(Instant::now());
+        }
         let generation = self.generation;
         let compiled = self.compiled.clone();
         let nested = &compiled.list[scene].nested;
@@ -713,6 +767,8 @@ impl DrawList {
         let list = &compiled.list[scene_idx];
         let animations = &compiled.animations;
         let mut any_still_active = false;
+        let first_node = list.nodes.start;
+        let mut effective_shown = vec![false; list.nodes.len()];
         for ni in list.nodes.clone() {
             let node = &compiled.nodes[ni];
             let mut snap = node.snapshot;
@@ -772,14 +828,21 @@ impl DrawList {
             let world = parent_world.after(place);
             self.motion.world[ni] = world;
             let kf_opacity = values[4].clamp(0.0, 1.0);
+            let parent_kf = node.parent.map_or(1.0, |p| self.moved[p].1);
             let parent_opacity = node.parent.map_or(1.0, |p| self.motion.opacity[p]);
             let look_opacity = self.node_look_opacity.get(ni).copied().unwrap_or(1.0);
             let eff_opacity =
                 (parent_opacity * snap.opacity * kf_opacity * look_opacity).clamp(0.0, 1.0);
             self.motion.opacity[ni] = eff_opacity;
-            self.moved[ni] = (world, kf_opacity);
-            let node_shown = self.motion.shown.get(ni).copied().unwrap_or(node.visible)
-                || self.node_look_shown.get(ni).copied().unwrap_or(false);
+            self.moved[ni] = (world, parent_kf * kf_opacity);
+            let parent_shown = node.parent.is_none_or(|p| {
+                p.checked_sub(first_node)
+                    .and_then(|i| effective_shown.get(i).copied())
+                    .unwrap_or_else(|| self.motion.shown.get(p).copied().unwrap_or(true))
+            });
+            let node_shown = parent_shown
+                && (node.visible || self.node_look_shown.get(ni).copied().unwrap_or(false));
+            effective_shown[ni - first_node] = node_shown;
 
             for draw in node.draws.clone() {
                 self.rewrite_dynamic(
@@ -1143,7 +1206,20 @@ impl DrawList {
     ) {
         let source = source as usize;
         let Some((frame, group)) = picture else {
-            self.pictures[source] = None;
+            if self.pictures[source].take().is_some() {
+                for &index in &self.by_source[source] {
+                    self.state[index].texels = None;
+                    self.state[index].empty = false;
+                }
+                for (ti, item) in self.compiled.temporal.iter().enumerate() {
+                    if item.source as usize == source && self.temporal_pictures[ti].is_none() {
+                        for &index in &self.by_temporal[ti] {
+                            self.state[index].texels = None;
+                            self.state[index].empty = false;
+                        }
+                    }
+                }
+            }
             return;
         };
         let texels = frame.texels();
@@ -1186,7 +1262,21 @@ impl DrawList {
     ) {
         let temporal = temporal as usize;
         let Some((frame, group)) = picture else {
-            self.temporal_pictures[temporal] = None;
+            if self.temporal_pictures[temporal].take().is_some() {
+                let source = self.compiled.temporal[temporal].source as usize;
+                let fallback = self.pictures[source].as_ref().map(|(texels, _)| *texels);
+                for i in 0..self.by_temporal[temporal].len() {
+                    let index = self.by_temporal[temporal][i];
+                    if self.state[index].texels != fallback {
+                        self.state[index].texels = fallback;
+                        if fallback.is_some() {
+                            self.rewrite(index);
+                        } else {
+                            self.state[index].empty = false;
+                        }
+                    }
+                }
+            }
             return;
         };
         let texels = frame.texels();
@@ -1214,12 +1304,32 @@ impl DrawList {
         renderer: &Renderer,
         frame: &GpuFrame,
     ) -> wgpu::BindGroup {
+        let now = Instant::now();
+        self.prune_groups_if_due(now);
+        self.group_seq = self.group_seq.wrapping_add(1);
+        let seq = self.group_seq;
         let (plane0, plane1) = frame.planes();
         if let Some(cached) = self.groups.get_mut(plane0)
             && cached.plane1 == *plane1
         {
             cached.used = self.tick;
+            cached.used_at = now;
+            cached.seq = seq;
             return cached.group.clone();
+        }
+        if !self.groups.contains_key(plane0) && self.groups.len() >= MAX_GROUPS {
+            self.prune_groups(now);
+            while self.groups.len() >= MAX_GROUPS {
+                let Some(oldest) = self
+                    .groups
+                    .iter()
+                    .min_by_key(|(_, group)| (group.used_at, group.seq))
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                self.groups.remove(&oldest);
+            }
         }
         let group = renderer.frame_group(gpu, frame);
         self.groups.insert(
@@ -1228,6 +1338,8 @@ impl DrawList {
                 plane1: plane1.clone(),
                 group: group.clone(),
                 used: self.tick,
+                used_at: now,
+                seq,
             },
         );
         group
@@ -1236,10 +1348,31 @@ impl DrawList {
     /// A new frame begins: bind groups unused for a while are let go.
     pub(crate) fn next_tick(&mut self) {
         self.tick += 1;
-        if self.tick.is_multiple_of(GROUP_TTL) {
-            let tick = self.tick;
-            self.groups
-                .retain(|_, group| tick - group.used <= GROUP_TTL);
+        if self.groups.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if self.tick.is_multiple_of(GROUP_TTL)
+            || now.saturating_duration_since(self.groups_pruned) >= GROUP_AGE / 2
+        {
+            self.prune_groups(now);
+        }
+    }
+
+    fn prune_groups(&mut self, now: Instant) {
+        let tick = self.tick;
+        self.groups.retain(|_, group| {
+            tick.saturating_sub(group.used) <= GROUP_TTL
+                && now.saturating_duration_since(group.used_at) < GROUP_AGE
+        });
+        self.groups_pruned = now;
+    }
+
+    fn prune_groups_if_due(&mut self, now: Instant) {
+        if !self.groups.is_empty()
+            && now.saturating_duration_since(self.groups_pruned) >= GROUP_AGE / 2
+        {
+            self.prune_groups(now);
         }
     }
 
@@ -1270,7 +1403,11 @@ impl DrawList {
                 [look.shift[0] * node.size[0], look.shift[1] * node.size[1]]
             });
             let state = &mut self.state[index];
-            state.shown = shown && !faded(opacity);
+            let next_shown = shown && !faded(opacity);
+            if state.shown != next_shown {
+                state.shown = next_shown;
+                self.generation += 1;
+            }
             if state.opacity != opacity || state.shift != shift {
                 state.opacity = opacity;
                 state.shift = shift;

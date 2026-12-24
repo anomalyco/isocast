@@ -142,6 +142,9 @@ fn test(s: &mut App) {
         service: Some(opt.service),
         server: server(opt),
         seconds: None,
+        // `test_upload` confirms with the user before calling `test` for Custom.
+        allow_live: opt.service == StreamService::Custom,
+        ..Default::default()
     };
     s.wizard.optimize.speed = None;
     let revision = s.session.revision;

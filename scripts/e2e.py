@@ -4753,6 +4753,9 @@ def scenario_cues(e, cfg, evidence):
     evidence["lost"] = lost
     e.rpc("cue_set", {"cues": [wrap]})
     e.stop()
+    hold = e.root / "picture.hold"
+    if not WINDOWS:
+        e.env["ISOCAST_DEBUG_PICTURE_HOLD"] = str(hold)
     e.start()
     require(not e.rpc("cue_list").get("recent") and
             not any(p["where"] == "cues" for p in e.rpc("overview")["problems"]),
@@ -4764,13 +4767,12 @@ def scenario_cues(e, cfg, evidence):
         overlay = e.root / "overlay.svg"
         svg = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32"/></svg>'
         overlay.write_text(svg)
+        cfg["developer"] = {"enabled": True, "auto_off_hours": 0}
         cfg["sources"].append({"id": "overlay", "kind": "image", "path": str(overlay)})
         cfg["scenes"][0]["items"].append({"source": "overlay", "rect": full})
         e.apply(cfg)
         air("brb")
-        overlay.unlink()
-        os.mkfifo(overlay)
-        fd = os.open(overlay, os.O_RDWR | os.O_NONBLOCK)
+        hold.write_text("1")
         try:
             shots = [{"id": f"shot-{i}", "when": {"after_seconds": 1},
                       "do": {"action": "program.screenshot", "args": {"path": str(e.root / f"shot-{i}.png")}}}
@@ -4787,9 +4789,8 @@ def scenario_cues(e, cfg, evidence):
             until(lambda: e.rpc("status")["cover"]["on"], 4, "emergency Cover")
             until(lambda: not e.rpc("cue_list")["cues"], 7, "overloaded cue expired")
         finally:
-            overlay.unlink()
-            overlay.write_text(svg)
-            os.close(fd)
+            hold.unlink(missing_ok=True)
+            e.env.pop("ISOCAST_DEBUG_PICTURE_HOLD", None)
         until(lambda: len(e.rpc("cue_list").get("recent", [])) == 7, 20, "snapshot completion")
         outcomes = {c["id"]: c for c in e.rpc("cue_list")["recent"]}
         require(outcomes["privacy"]["outcome"] == "fired" and outcomes["shot-4"]["outcome"] == "cancelled"

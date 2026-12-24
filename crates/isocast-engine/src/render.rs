@@ -10,11 +10,11 @@
 //! their records uploaded between frames; [`Renderer::render`] draws a
 //! one-off list of [`Layer`]s the same way.
 
-use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::num::NonZeroU64;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -249,16 +249,36 @@ fn resample(at: vec2<f32>, reach: vec2<f32>) -> vec4<f32> {
     var weight = 0.0;
     if (method == 4) {
         // Every texel the target pixel covers, by how much it covers it.
+        // Above 64 texels on an axis, stride evenly across the full footprint
+        // instead of clipping to the top-left 64.
         let lo = at * size - reach;
         let hi = at * size + reach;
         let first = floor(lo);
-        let count = min(vec2<i32>(ceil(hi) - first), vec2<i32>(64));
+        let total = max(ceil(hi) - first, vec2<f32>(1.0));
+        let count = clamp(vec2<i32>(min(total, vec2<f32>(64.0))), vec2<i32>(1), vec2<i32>(64));
+        let wide = total > vec2<f32>(64.0);
+        let stride = max(hi - lo, vec2<f32>(1e-6)) / vec2<f32>(count);
         for (var j = 0; j < count.y; j++) {
-            let y = first.y + f32(j);
-            let wy = min(y + 1.0, hi.y) - max(y, lo.y);
+            var y: f32;
+            var wy: f32;
+            if (wide.y) {
+                y = floor(lo.y + (f32(j) + 0.5) * stride.y);
+                wy = stride.y;
+            } else {
+                y = first.y + f32(j);
+                wy = min(y + 1.0, hi.y) - max(y, lo.y);
+            }
             for (var i = 0; i < count.x; i++) {
-                let x = first.x + f32(i);
-                let w = (min(x + 1.0, hi.x) - max(x, lo.x)) * wy;
+                var x: f32;
+                var wx: f32;
+                if (wide.x) {
+                    x = floor(lo.x + (f32(i) + 0.5) * stride.x);
+                    wx = stride.x;
+                } else {
+                    x = first.x + f32(i);
+                    wx = min(x + 1.0, hi.x) - max(x, lo.x);
+                }
+                let w = wx * wy;
                 sum += tap(vec2<f32>(x, y), size) * w;
                 weight += w;
             }
@@ -269,14 +289,25 @@ fn resample(at: vec2<f32>, reach: vec2<f32>) -> vec4<f32> {
     let base = floor(texels);
     let f = texels - base;
     let taps = select(2, 3, method == 3);
-    for (var j = 1 - taps; j <= taps; j++) {
-        for (var i = 1 - taps; i <= taps; i++) {
-            let d = vec2<f32>(f32(i), f32(j)) - f;
-            var w = cubic(d.x) * cubic(d.y);
-            if (method == 3) {
-                w = lanczos(d.x) * lanczos(d.y);
-            }
-            sum += tap(base + vec2<f32>(f32(i), f32(j)), size) * w;
+    let n = taps * 2;
+    var wx: array<f32, 6>;
+    var wy: array<f32, 6>;
+    for (var k = 0; k < n; k++) {
+        let offset = f32(k + 1 - taps);
+        if (method == 3) {
+            wx[k] = lanczos(offset - f.x);
+            wy[k] = lanczos(offset - f.y);
+        } else {
+            wx[k] = cubic(offset - f.x);
+            wy[k] = cubic(offset - f.y);
+        }
+    }
+    for (var j = 0; j < n; j++) {
+        let y = base.y + f32(j + 1 - taps);
+        let wj = wy[j];
+        for (var i = 0; i < n; i++) {
+            let w = wx[i] * wj;
+            sum += tap(vec2<f32>(base.x + f32(i + 1 - taps), y), size) * w;
             weight += w;
         }
     }
@@ -895,6 +926,10 @@ pub struct Renderer {
     owner: isocast_surfaces::generation::Owner,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The records of a one-off list of layers, and the buffer they go in.
 #[derive(Default)]
 struct Immediate {
@@ -904,22 +939,120 @@ struct Immediate {
     /// Each record's mode, blend and (for pictures) layer.
     draws: Vec<(Mode, Blend, Option<usize>)>,
     buffer: Option<RecordBuffer>,
+    /// Last bytes written to `buffer`, kept independently of `cached` so
+    /// unchanged draw records skip `queue.write_buffer` blits even for
+    /// uncached imports (they hold no frame leases).
+    uploaded: Option<Vec<u8>>,
+    uploaded_clips: Option<Vec<u8>>,
     cached: Option<CachedFrames>,
+    #[cfg(test)]
+    uploads: usize,
+}
+
+struct CachedEntry<V> {
+    value: V,
+    used_at: Instant,
+    seq: u64,
+}
+
+struct TimedCache<K, V> {
+    entries: HashMap<K, CachedEntry<V>>,
+    seq: u64,
+    last_prune: Option<Instant>,
+}
+
+impl<K, V> Default for TimedCache<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            seq: 0,
+            last_prune: None,
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> TimedCache<K, V> {
+    fn prune(&mut self, now: Instant, ttl: Duration) {
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.used_at) < ttl);
+        self.last_prune = Some(now);
+    }
+
+    fn prune_if_due(&mut self, now: Instant, ttl: Duration) {
+        if !self.entries.is_empty()
+            && self
+                .last_prune
+                .is_none_or(|last| now.saturating_duration_since(last) >= ttl / 2)
+        {
+            self.prune(now, ttl);
+        }
+    }
+
+    fn get_or_insert(
+        &mut self,
+        key: K,
+        now: Instant,
+        ttl: Duration,
+        cap: usize,
+        make: impl FnOnce() -> V,
+    ) -> V {
+        self.prune_if_due(now, ttl);
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.used_at = now;
+            entry.seq = seq;
+            return entry.value.clone();
+        }
+        if self.entries.len() >= cap {
+            self.prune(now, ttl);
+            while self.entries.len() >= cap {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| (entry.used_at, entry.seq))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        let value = make();
+        self.entries.insert(
+            key,
+            CachedEntry {
+                value: value.clone(),
+                used_at: now,
+                seq,
+            },
+        );
+        value
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// Only for pooled imports that do not retain a frame lease. Recording's
 /// uncached imports must not be kept alive by their texture bindings.
 #[derive(Default)]
 struct CachedFrames {
-    uploaded: Option<Vec<u8>>,
-    uploaded_clips: Option<Vec<u8>>,
-    groups: HashMap<(wgpu::Texture, wgpu::Texture), wgpu::BindGroup>,
-    views: HashMap<wgpu::Texture, wgpu::TextureView>,
-    #[cfg(test)]
-    uploads: usize,
+    groups: TimedCache<(wgpu::Texture, wgpu::Texture), wgpu::BindGroup>,
+    views: TimedCache<wgpu::Texture, wgpu::TextureView>,
+}
+
+impl CachedFrames {
+    fn prune_if_due(&mut self, now: Instant) {
+        self.groups.prune_if_due(now, CACHED_FRAME_TTL);
+        self.views.prune_if_due(now, CACHED_FRAME_TTL);
+    }
 }
 
 const CACHED_FRAMES: usize = 64;
+const CACHED_FRAME_TTL: Duration = Duration::from_secs(2);
 
 /// Storage buffers of draw records and clip records, and the bind group
 /// that reads them.
@@ -937,7 +1070,11 @@ impl Renderer {
     /// Reuse monitor draw parameters and pooled texture bindings. The caller
     /// must keep each source frame alive until its submitted GPU read finishes.
     pub(crate) fn cache_pooled_frames(&mut self, enabled: bool) {
-        let cached = &mut self.immediate.get_mut().cached;
+        let cached = &mut self
+            .immediate
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .cached;
         if enabled {
             cached.get_or_insert_default();
         } else {
@@ -945,12 +1082,25 @@ impl Renderer {
         }
     }
 
+    /// Drop pooled texture bindings that have gone unused past their TTL, for
+    /// callers idling on a still scene between draws.
+    pub(crate) fn prune_cached_frames(&mut self) {
+        if let Some(cached) = &mut self
+            .immediate
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .cached
+        {
+            cached.prune_if_due(Instant::now());
+        }
+    }
+
     /// Share the device-local PSOs and their layouts. In particular, never
     /// share a draw-record buffer, source texture binding cache or target view
     /// between canvases submitting on different threads.
-    #[cfg(windows)]
     pub(crate) fn with_fresh_draw_state(&self) -> Self {
         Self {
+            #[cfg(windows)]
             owner: self.owner.child("renderer pipelines"),
             format: self.format,
             pipelines: self.pipelines.clone(),
@@ -964,8 +1114,17 @@ impl Renderer {
     }
 
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
+        let slot = gpu.renderer_slot(format);
+        if let Some(renderer) = slot.get() {
+            return renderer.with_fresh_draw_state();
+        }
         #[cfg(windows)]
         let _build = gpu.pipeline_build_guard();
+        slot.get_or_init(|| Self::build(gpu, format))
+            .with_fresh_draw_state()
+    }
+
+    fn build(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
         #[cfg(windows)]
         let _span =
             isocast_diagnostics::gpu_startup_span(if format == wgpu::TextureFormat::Bgra8Unorm {
@@ -973,12 +1132,6 @@ impl Renderer {
             } else {
                 "pipelines.picture.rgba"
             });
-        #[cfg(windows)]
-        if format == wgpu::TextureFormat::Bgra8Unorm
-            && let Some(renderer) = gpu.warmed_bgra.get()
-        {
-            return renderer.with_fresh_draw_state();
-        }
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("draw"),
@@ -1258,14 +1411,18 @@ impl Renderer {
         size: (u32, u32),
         clear: wgpu::Color,
     ) {
-        let mut immediate = self.immediate.lock();
+        let mut immediate = lock(&self.immediate);
         let Immediate {
             records,
             clips,
             bytes,
             draws,
             buffer,
+            uploaded,
+            uploaded_clips,
             cached,
+            #[cfg(test)]
+            uploads,
         } = &mut *immediate;
         records.clear();
         clips.clear();
@@ -1303,37 +1460,26 @@ impl Renderer {
                 .is_none_or(|b| b.capacity < records.len() || b.clip_capacity < clips.len())
             {
                 *buffer = Some(self.record_buffer(gpu, records.len(), clips.len()));
-                if let Some(cached) = cached {
-                    cached.uploaded = None;
-                    cached.uploaded_clips = None;
-                }
+                *uploaded = None;
+                *uploaded_clips = None;
             }
             if let Some(buffer) = buffer.as_ref().filter(|_| !clips.is_empty()) {
                 record_bytes(clips, bytes);
-                if cached
-                    .as_ref()
-                    .is_none_or(|c| c.uploaded_clips.as_deref() != Some(bytes.as_slice()))
-                {
+                if uploaded_clips.as_deref() != Some(bytes.as_slice()) {
                     gpu.queue.write_buffer(&buffer.clips, 0, bytes);
-                    if let Some(cached) = cached {
-                        cached
-                            .uploaded_clips
-                            .get_or_insert_default()
-                            .clone_from(bytes);
-                    }
+                    uploaded_clips.get_or_insert_default().clone_from(bytes);
                 }
             }
             record_bytes(records, bytes);
         }
-        let view = if let Some(cached) = cached {
-            if cached.views.len() >= CACHED_FRAMES && !cached.views.contains_key(target) {
-                cached.views.clear();
-            }
+        let now = cached.is_some().then(Instant::now);
+        let view = if let (Some(cached), Some(now)) = (cached.as_mut(), now) {
+            cached.prune_if_due(now);
             cached
                 .views
-                .entry(target.clone())
-                .or_insert_with(|| target.create_view(&Default::default()))
-                .clone()
+                .get_or_insert(target.clone(), now, CACHED_FRAME_TTL, CACHED_FRAMES, || {
+                    target.create_view(&Default::default())
+                })
         } else {
             target.create_view(&Default::default())
         };
@@ -1353,36 +1499,32 @@ impl Renderer {
         let Some(buffer) = buffer.as_ref().filter(|_| !records.is_empty()) else {
             return;
         };
-        if cached
-            .as_ref()
-            .is_none_or(|c| c.uploaded.as_deref() != Some(bytes.as_slice()))
-        {
+        if uploaded.as_deref() != Some(bytes.as_slice()) {
             gpu.queue.write_buffer(&buffer.buffer, 0, bytes);
-            if let Some(cached) = cached {
-                cached.uploaded.get_or_insert_default().clone_from(bytes);
-                #[cfg(test)]
-                {
-                    cached.uploads += 1;
-                }
+            uploaded.get_or_insert_default().clone_from(bytes);
+            #[cfg(test)]
+            {
+                *uploads += 1;
             }
         }
         pass.set_bind_group(0, &buffer.group, &[]);
+        let mut active_pipeline = None;
         for (record, &(mode, blend, frame)) in draws.iter().enumerate() {
-            pass.set_pipeline(self.pipeline(mode, blend));
+            if active_pipeline != Some((mode, blend)) {
+                pass.set_pipeline(self.pipeline(mode, blend));
+                active_pipeline = Some((mode, blend));
+            }
             match frame.and_then(|index| layers[index].frame) {
                 Some(frame) => {
-                    let group = if let Some(cached) = cached {
+                    let group = if let (Some(cached), Some(now)) = (cached.as_mut(), now) {
                         let (plane0, plane1) = frame.planes();
-                        let key = (plane0.clone(), plane1.clone());
-                        if cached.groups.len() >= CACHED_FRAMES && !cached.groups.contains_key(&key)
-                        {
-                            cached.groups.clear();
-                        }
-                        cached
-                            .groups
-                            .entry(key)
-                            .or_insert_with(|| self.frame_group(gpu, frame))
-                            .clone()
+                        cached.groups.get_or_insert(
+                            (plane0.clone(), plane1.clone()),
+                            now,
+                            CACHED_FRAME_TTL,
+                            CACHED_FRAMES,
+                            || self.frame_group(gpu, frame),
+                        )
                     } else {
                         self.frame_group(gpu, frame)
                     };
@@ -1441,6 +1583,9 @@ fn planes_group(
     plane1: &wgpu::Texture,
 ) -> wgpu::BindGroup {
     let view0 = plane0.create_view(&Default::default());
+    if plane0 == plane1 {
+        return views_group(gpu, layout, &view0, &view0);
+    }
     let view1 = plane1.create_view(&Default::default());
     views_group(gpu, layout, &view0, &view1)
 }
@@ -1492,6 +1637,9 @@ pub(crate) fn read_rgb(
     mut encoder: wgpu::CommandEncoder,
     target: &wgpu::Texture,
 ) -> Result<Vec<u8>> {
+    if gpu.is_lost() {
+        return Err(crate::gpu::GpuLost.into());
+    }
     let device = &gpu.device;
     let (width, height) = (target.width(), target.height());
     let size = target.size();
@@ -1521,13 +1669,12 @@ pub(crate) fn read_rgb(
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(5)),
-        })
-        .context("the GPU did not finish drawing")?;
-    rx.recv()
+    gpu.poll_checked(wgpu::PollType::Wait {
+        submission_index: Some(submission),
+        timeout: Some(Duration::from_secs(5)),
+    })
+    .context("the GPU did not finish drawing")?;
+    rx.recv_timeout(Duration::from_secs(5))
         .context("the GPU did not return the picture")?
         .context("could not read the picture back from the GPU")?;
 
@@ -1705,9 +1852,9 @@ mod tests {
             draw(frame, &targets[i % 2], ScaleFilter::Area, color)?;
         }
         {
-            let state = renderer.immediate.lock();
+            let state = lock(&renderer.immediate);
             let cached = state.cached.as_ref().unwrap();
-            assert_eq!(cached.uploads, 1);
+            assert_eq!(state.uploads, 1);
             assert_eq!(cached.groups.len(), 2);
             assert_eq!(cached.views.len(), 2);
         }
@@ -1715,23 +1862,55 @@ mod tests {
         draw(&green, &targets[0], ScaleFilter::Area, [0, 255, 0, 255])?;
         // Stretching still uses the same normalized record; the new source
         // gets its own binding and the shader reads its texture dimensions.
-        assert_eq!(
-            renderer.immediate.lock().cached.as_ref().unwrap().uploads,
-            1
-        );
+        assert_eq!(lock(&renderer.immediate).uploads, 1);
         let larger = renderer.png_target(&gpu, 16, 8)?;
         draw(&green, &larger, ScaleFilter::Area, [0, 255, 0, 255])?;
         draw(&green, &larger, ScaleFilter::Point, [0, 255, 0, 255])?;
         // A replacement buffer must upload even when the record bytes match.
-        renderer.immediate.lock().buffer = None;
+        lock(&renderer.immediate).buffer = None;
         draw(&green, &larger, ScaleFilter::Point, [0, 255, 0, 255])?;
-        assert_eq!(
-            renderer.immediate.lock().cached.as_ref().unwrap().uploads,
-            4
-        );
+        assert_eq!(lock(&renderer.immediate).uploads, 4);
         renderer.cache_pooled_frames(false);
-        assert!(renderer.immediate.lock().cached.is_none());
+        assert!(lock(&renderer.immediate).cached.is_none());
+        // Draw-record byte dedup stays active without pooled frame caching.
+        let mut layer = Layer::full(&green, 16, 8);
+        layer.scale_filter = ScaleFilter::Point;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.encode(
+            &gpu,
+            &mut encoder,
+            &larger,
+            &[layer],
+            (16, 8),
+            wgpu::Color::BLACK,
+        );
+        let _ = read_png(&gpu, encoder, &larger)?;
+        assert_eq!(lock(&renderer.immediate).uploads, 4);
         Ok(())
+    }
+
+    #[test]
+    fn timed_cache_evicts_lru_and_expired_entries() {
+        let mut cache: TimedCache<u32, u32> = TimedCache::default();
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(2);
+        assert_eq!(cache.get_or_insert(1, t0, ttl, 2, || 10), 10);
+        assert_eq!(cache.get_or_insert(2, t0, ttl, 2, || 20), 20);
+        // Touch key 1 at the same Instant so key 2 is least-recently-used.
+        assert_eq!(cache.get_or_insert(1, t0, ttl, 2, || unreachable!()), 10);
+        assert_eq!(cache.get_or_insert(3, t0, ttl, 2, || 30), 30);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.entries.contains_key(&1));
+        assert!(cache.entries.contains_key(&3));
+        assert!(!cache.entries.contains_key(&2));
+
+        // Refresh key 3 at t0 + 1.5 s; at t0 + 2.5 s key 1 expires while 3 stays.
+        let t1 = t0 + Duration::from_millis(1500);
+        assert_eq!(cache.get_or_insert(3, t1, ttl, 2, || unreachable!()), 30);
+        let t2 = t0 + Duration::from_millis(2500);
+        cache.prune_if_due(t2, ttl);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.entries.contains_key(&3));
     }
 
     fn apply(t: Affine, x: f32, y: f32) -> (f32, f32) {

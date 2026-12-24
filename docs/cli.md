@@ -2243,7 +2243,7 @@ Commands:
   status       Show each destination's state, bitrates, dropped frames, outages, congestion and reconnects, and whether its stream key is set
   destination  Add, remove or change the places the program streams to
   key          Keep or remove the stream key (in the Keychain, never in a setup)
-  speed-test   Measure the upload speed to the service's ingest (a short publish of filler: Twitch's bandwidth test mode, or a custom server, which shows it for a few seconds if it relays to a live service) and recommend a stream bitrate. YouTube, Facebook and Kick have no test mode, so they get a safe bitrate instead, with the reason
+  speed-test   Measure the upload speed to the service's ingest (a short publish of filler: Twitch's bandwidth test mode, or a custom server with --allow-live, which shows it for a few seconds if it relays to a live service) and recommend a stream bitrate. YouTube, Facebook and Kick (and custom without --allow-live) get a safe bitrate instead, with the reason
   help         Print this message or the help of the given subcommand(s)
 
 Options:
@@ -2464,7 +2464,7 @@ Options:
 ## isocast stream speed-test
 
 ```text
-Measure the upload speed to the service's ingest (a short publish of filler: Twitch's bandwidth test mode, or a custom server, which shows it for a few seconds if it relays to a live service) and recommend a stream bitrate. YouTube, Facebook and Kick have no test mode, so they get a safe bitrate instead, with the reason
+Measure the upload speed to the service's ingest (a short publish of filler: Twitch's bandwidth test mode, or a custom server with --allow-live, which shows it for a few seconds if it relays to a live service) and recommend a stream bitrate. YouTube, Facebook and Kick (and custom without --allow-live) get a safe bitrate instead, with the reason
 
 Usage: isocast stream speed-test [OPTIONS]
 
@@ -2473,7 +2473,9 @@ Options:
       --engine <ENGINE>            Engine to control: local, a paired name/id, or host[:port]. Also ISOCAST_ENGINE
       --service <SERVICE>          custom, twitch, youtube, kick or facebook
       --server <SERVER>            For custom: the server the key belongs to (rtmp://host/app)
+      --canvas <CANVAS>            Which canvas: main ([stream]), vertical ([vertical.stream]) or a [[canvases]] id, each with its own destinations and keys [default: main]
       --seconds <SECONDS>          Seconds to send for, 3 to 20 (8 by default)
+      --allow-live                 Allow publishing filler video to a custom server (it has no test mode and may go live, for example on X or a relay)
       --json                       
   -h, --help                       Print help
 ```

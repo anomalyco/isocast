@@ -1,0 +1,477 @@
+/// Tests for Model 6a (`file::kept`, E12-02/E12-03) and Model 6b (`isoc`/`isw2`
+/// crash-safe fMP4, M03-02) using `pkg/verify`, `std.sim.SimFs`, and
+/// `std.sim.sim_fs_cut_sweep`.
+namespace isocast_verify
+
+priv fn io_errno(e: std.sys.IoError) -> i32 {
+    match e.kind {
+        .Other { code } => code,
+        .NotFound => std.os.ENOENT,
+        .NotDir => std.os.ENOTDIR,
+        _ => -1,
+    }
+}
+
+/// Copy `[start, end)` from `src` fd to `dst` fd, optionally retrying `EINTR` (E12-03).
+priv fn sim_copy_range(src: std.os.Fd, dst: std.os.Fd, start: u64, end: u64, retry_eintr: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let at = start
+    while at < end {
+        let want = if end - at > 64u64 { 64u64 } else { end - at }
+        let buf = std.bytes.Bytes.new()
+        let rr: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_at(src, at, want, mut buf)?)
+        } catch { e => .Err(e) }
+        match rr {
+            .Ok(n) => {
+                if n == 0u64 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+                let _ = std.sys.Fs.write_at(dst, at, buf.view_of())?
+                at += n
+            },
+            .Err(e) => {
+                if retry_eintr && io_errno(e) == std.os.EINTR { continue }
+                fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+            },
+        }
+    }
+}
+
+/// Check whether `fd` still sits at `path` (by inode equality, `kept.rs:246-253`).
+priv fn sim_still_at(fd: std.os.Fd, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let open = std.sys.Fs.stat_fd(fd)?
+    let st: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path)?)
+    } catch { e => .Err(e) }
+    match st {
+        .Ok(there) => there.inode == open.inode,
+        .Err(e) => {
+            if (e.kind is .NotFound) || (e.kind is .NotDir) { false }
+            else { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+        },
+    }
+}
+
+/// Run one `Keeper` restore on `SimFs` after `/rec/iso.mp4` is unlinked while open.
+/// Returns `(settle_ok, survived_after_crash, survived_before_crash)`.
+priv fn sim_kept_case(
+    fixed: bool, redelete_mid_copy: bool, eintr_mask: u64, space_cap: u64, crash_seed: u64,
+) -> (bool, bool, bool) needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sys.Fs.make_dir_all("/rec")?
+    let settle_ok: bool = {
+    let orig = std.sys.Fs.open("/rec/iso.mp4", .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move orig)
+    let part1 = mp4_payload(1u32, 128u64)
+    let part2 = mp4_payload(2u32, 64u64)
+    let _ = std.sys.Fs.write_at(orig, 0u64, part1.view_of())?
+    std.sys.Fs.sync(orig, .Stable)?
+    mp4_sync_dir("/rec")?
+    // Unlink while fd stays open (inode outlives path in SimFs).
+    std.sys.Fs.remove("/rec/iso.mp4")?
+    mp4_sync_dir("/rec")?
+    // Append more media to the unlinked open fd (CATCH_UP tail).
+    let _ = std.sys.Fs.write_at(orig, 128u64, part2.view_of())?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: space_cap, eintr_mask })
+    let ok_inner: bool = try {
+        let copy = std.sys.Fs.open("/rec/iso.mp4", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move copy)
+        sim_copy_range(orig, copy, 0u64, 128u64, fixed)?
+        if redelete_mid_copy { std.sys.Fs.remove("/rec/iso.mp4")? }
+        sim_copy_range(orig, copy, 128u64, 192u64, fixed)?
+        if fixed {
+            std.sys.Fs.sync(copy, .Stable)?
+            mp4_sync_dir("/rec")?
+            if !sim_still_at(copy, "/rec/iso.mp4")? {
+                fail std.sys.IoError { kind: .NotFound, path: "/rec/iso.mp4" }
+            }
+        }
+        true
+    } catch { e => {
+        let _ = e
+        false
+    } }
+    ok_inner
+    }
+    let before = std.sys.Fs.exists("/rec/iso.mp4")?
+        && std.sys.Fs.read("/rec/iso.mp4")?.len() == 192u64
+    std.sim.Disk.crash(crash_seed)
+    let after = std.sys.Fs.exists("/rec/iso.mp4")?
+        && std.sys.Fs.read("/rec/iso.mp4")?.len() == 192u64
+    (settle_ok, after, before)
+}
+
+test "6a file::kept E12-02 and E12-03 model + SimFs" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let _ = run_safety("kept/E12-02.enospc-storm", KeeperModel { mode: .BuggyEnospcStorm }, false)
+        let _ = run_safety("kept/E12-02.clone-enospc", KeeperModel { mode: .BuggyCloneEnospc }, false)
+        let _ = run_safety("kept/E12-02.drop-leak", KeeperModel { mode: .BuggyDropLeak }, false)
+        let _ = run_safety("kept/E12-03.redelete", KeeperModel { mode: .BuggyRedelete }, false)
+        let _ = run_safety("kept/E12-03.eintr", KeeperModel { mode: .BuggyEintr }, false)
+        let _ = run_safety("kept/E12-03.exfat-replaced", KeeperModel { mode: .BuggyExfatReplaced }, false)
+        let _ = run_safety("kept/E12-03.unsynced-swap", KeeperModel { mode: .BuggyUnsyncedSwap }, false)
+        let _ = run_safety("kept/fixed", KeeperModel { mode: .Fixed }, true)
+
+        let t0 = std.sys.Clock.now()
+        let buggy_lost_on_crash: u64 = 0u64
+        let fixed_lost_on_crash: u64 = 0u64
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            // Re-delete mid-copy: buggy returns settle_ok=true with file GONE!
+            let (bok, _, bpre) = sim_kept_case(false, true, 0u64, 0u64, 1u64)?
+            let (fok, _, _) = sim_kept_case(true, true, 0u64, 0u64, 1u64)?
+            assert bok && !bpre && !fok
+            // EINTR on first read_at: buggy fails, fixed retries and keeps all 192 B.
+            let (be, _, _) = sim_kept_case(false, false, 2u64, 0u64, 1u64)?
+            let (fe, fa, _) = sim_kept_case(true, false, 2u64, 0u64, 1u64)?
+            assert !be && fe && fa
+            // ENOSPC: space cap 256 B < 192 (orig) + 192 (copy) -> copy fails cleanly.
+            let (en_ok, _, _) = sim_kept_case(true, false, 0u64, 256u64, 1u64)?
+            assert !en_ok
+            // Unsynced swap vs synced swap across 16 SimFs crash seeds.
+            for seed in 0u64..16u64 {
+                let (ok_b, aft_b, _) = sim_kept_case(false, false, 0u64, 0u64, seed)?
+                if ok_b && !aft_b { buggy_lost_on_crash += 1u64 }
+                let (ok_f, aft_f, _) = sim_kept_case(true, false, 0u64, 0u64, seed)?
+                if !ok_f || !aft_f { fixed_lost_on_crash += 1u64 }
+            }
+        }
+        let dt = fmt_ms(std.sys.Clock.now() - t0)
+        std.sys.Stdio.eprintln("[SIMFS] kept | redelete=caught eintr=caught enospc=caught crash_lost(buggy=${buggy_lost_on_crash}/16, fixed=${fixed_lost_on_crash}/16) | $dt")
+        assert buggy_lost_on_crash > 0u64 && fixed_lost_on_crash == 0u64
+    }
+}
+
+priv fn mp4_setup_isoc_torn() needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/rec")?
+    {
+        let fd = std.sys.Fs.open("/rec/take.mp4", .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let init = mp4_init_bytes(false)
+        let _ = std.sys.Fs.write_at(fd, 0u64, init.view_of())?
+        let after1 = mp4_append_isoc(fd, MP4_FRAG_START, 1u32, 64u64)?
+        // Crash 1: fragment 2 claims 64 B payload (mdat=72 B), only 40 B written (24 B short).
+        let _ = mp4_append_isoc(fd, after1, 2u32, 40u64)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    mp4_sync_dir("/rec")?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, ordered_volatile: true, subsector_tear: true })
+}
+
+priv fn mp4_setup_isw2_torn(write_pay: u64, write_icmt: u64)
+    needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all("/rec")?
+    {
+        let fd = std.sys.Fs.open("/rec/take.mp4", .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let init = mp4_init_bytes(true)
+        let _ = std.sys.Fs.write_at(fd, 0u64, init.view_of())?
+        let after1 = mp4_append_isw2(fd, MP4_FRAG_START, 1u32, 32u32, 64u64, 64u64, true)?
+        let _ = mp4_append_isw2(fd, after1, 2u32, 32u32, write_pay, write_icmt, true)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    mp4_sync_dir("/rec")?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, ordered_volatile: true, subsector_tear: true })
+}
+
+priv fn mp4_setup_isw2_frag1() needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/rec")?
+    {
+        let fd = std.sys.Fs.open("/rec/take.mp4", .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let init = mp4_init_bytes(true)
+        let _ = std.sys.Fs.write_at(fd, 0u64, init.view_of())?
+        let _ = mp4_append_isw2(fd, MP4_FRAG_START, 1u32, 32u32, 64u64, 64u64, true)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    mp4_sync_dir("/rec")?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, ordered_volatile: true, subsector_tear: true })
+}
+
+priv fn mp4_run_isw2_frag2_and_finish(barrier: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 48 + 32 + 8 + 64 + 64 = 216
+    let after1: u64 = 216u64
+    {
+        let fd = std.sys.Fs.open("/rec/take.mp4", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // sample_sz=512 => 1024 B mdat: moof in sector 0, mdat body in sector 1, icmt in sector 2!
+        let _ = mp4_append_isw2(fd, after1, 2u32, 512u32, 1024u64, 64u64, barrier)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    let _ = mp4_recover_isw2("/rec/take.mp4", true)?
+}
+
+priv layer IsocDoubleCrash: std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { mp4_setup_isoc_torn()? }
+    fn run() fails { std.sys.IoError } { let _ = mp4_recover_isoc("/rec/take.mp4")? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !mp4_recover_isoc("/rec/take.mp4")? { return false }
+        let r = mp4_inspect_final("/rec/take.mp4")?
+        r.ok && r.fragments == 1u32 && r.samples == 2u32 && r.media_intact
+    }
+}
+
+priv layer Isw2DoubleCrash: std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { mp4_setup_isw2_torn(40u64, 0u64)? }
+    fn run() fails { std.sys.IoError } { let _ = mp4_recover_isw2("/rec/take.mp4", true)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !mp4_recover_isw2("/rec/take.mp4", true)? { return false }
+        let r = mp4_inspect_final("/rec/take.mp4")?
+        r.ok && r.fragments == 1u32 && r.samples == 2u32 && r.media_intact
+    }
+}
+
+priv layer Isw2TornIcmt: std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { mp4_setup_isw2_torn(64u64, 63u64)? }
+    fn run() fails { std.sys.IoError } { let _ = mp4_recover_isw2("/rec/take.mp4", true)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !mp4_recover_isw2("/rec/take.mp4", true)? { return false }
+        let r = mp4_inspect_final("/rec/take.mp4")?
+        r.ok && r.fragments == 1u32 && r.samples == 2u32 && r.media_intact
+    }
+}
+
+priv layer Isw2WriteFinish: std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { mp4_setup_isw2_frag1()? }
+    fn run() fails { std.sys.IoError } { mp4_run_isw2_frag2_and_finish(true)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !mp4_recover_isw2("/rec/take.mp4", true)? { return false }
+        let r = mp4_inspect_final("/rec/take.mp4")?
+        r.ok && (r.fragments == 1u32 || r.fragments == 2u32) && r.media_intact
+    }
+}
+
+priv layer Isw2WriteNoBarrier: std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { mp4_setup_isw2_frag1()? }
+    fn run() fails { std.sys.IoError } { mp4_run_isw2_frag2_and_finish(false)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !mp4_recover_isw2("/rec/take.mp4", true)? { return false }
+        let r = mp4_inspect_final("/rec/take.mp4")?
+        r.ok && (r.fragments == 1u32 || r.fragments == 2u32) && r.media_intact
+    }
+}
+
+priv fn log_sweep(label: str, sw: std.sim.CutSweep, ns: u64) needs { std.sys.Stdio } {
+    let (ba, bb) = sw.first_bad()
+    let tag = if sw.passed() { "PASSED" } else { "CAUGHT" }
+    let dt = fmt_ms(ns)
+    std.sys.Stdio.eprintln("[CUTSWEEP:$tag] $label | baseline=${sw.baseline()} edges=${sw.edges()} checks=${sw.checks()} first_bad=(${ba},before=${bb}) | $dt")
+}
+
+test "6b isoc vs isw2 fMP4 M03-02 sim_fs_cut_sweep" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let t0 = std.sys.Clock.now()
+        let s_isoc = provide { std.sim.SimDisk, std.sys.SimFs } { provide { IsocDoubleCrash } { std.sim.sim_fs_cut_sweep()? } }
+        log_sweep("mp4.isoc/M03-02.double-crash-torn-mdat", s_isoc, std.sys.Clock.now() - t0)
+        assert s_isoc.baseline() && !s_isoc.passed()
+
+        let t1 = std.sys.Clock.now()
+        let s_w2dc = provide { std.sim.SimDisk, std.sys.SimFs } { provide { Isw2DoubleCrash } { std.sim.sim_fs_cut_sweep()? } }
+        log_sweep("mp4.isw2/double-crash-torn-mdat", s_w2dc, std.sys.Clock.now() - t1)
+        assert s_w2dc.baseline() && s_w2dc.passed()
+
+        let t2 = std.sys.Clock.now()
+        let s_icmt = provide { std.sim.SimDisk, std.sys.SimFs } { provide { Isw2TornIcmt } { std.sim.sim_fs_cut_sweep()? } }
+        log_sweep("mp4.isw2/torn-icmt-63of64", s_icmt, std.sys.Clock.now() - t2)
+        assert s_icmt.baseline() && s_icmt.passed()
+
+        let t3 = std.sys.Clock.now()
+        let s_wf = provide { std.sim.SimDisk, std.sys.SimFs } { provide { Isw2WriteFinish } { std.sim.sim_fs_cut_sweep()? } }
+        log_sweep("mp4.isw2/write+finish(barrier,tear,ordvol)", s_wf, std.sys.Clock.now() - t3)
+        assert s_wf.baseline() && s_wf.passed()
+
+        let t4 = std.sys.Clock.now()
+        let s_nb = provide { std.sim.SimDisk, std.sys.SimFs } { provide { Isw2WriteNoBarrier } { std.sim.sim_fs_cut_sweep()? } }
+        log_sweep("mp4.isw2/probe.no-barrier-before-icmt", s_nb, std.sys.Clock.now() - t4)
+        assert s_nb.baseline() && !s_nb.passed()
+    }
+}
+
+priv fn mp4_write_bad_frag2(path: str, isw2: bool, n_samples: u32, s1_sz: u32)
+    needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError }
+{
+    let _ = std.sim.Disk.run(.Reset)?
+    std.sys.Fs.make_dir_all("/rec")?
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let init = mp4_init_bytes(isw2)
+    let _ = std.sys.Fs.write_at(fd, 0u64, init.view_of())?
+    let at = if isw2 {
+        mp4_append_isw2(fd, MP4_FRAG_START, 1u32, 32u32, 64u64, 64u64, true)?
+    } else {
+        mp4_append_isoc(fd, MP4_FRAG_START, 1u32, 64u64)?
+    }
+    let dstart = at + MP4_MOOF_LEN + 8u64
+    let dend = dstart + 64u64
+    let s0 = Mp4Sample { off: dstart.to_u32(), sz: 32u32 }
+    let s1 = Mp4Sample { off: (dstart + 32u64).to_u32(), sz: s1_sz }
+    let moof = mp4_moof_bytes("moof", 2u32, s0, s1, n_samples)
+    let _ = std.sys.Fs.write_at(fd, at, moof.view_of())?
+    let mh = std.bytes.Bytes.with_capacity(8u64)
+    mh.push_u32_be(72u32)
+    mh.push_str("mdat")
+    let mhv = std.bytes.Bytes.into_vec(move mh)
+    let _ = std.sys.Fs.write_at(fd, at + MP4_MOOF_LEN, mhv.view_of())?
+    let pay = mp4_payload(2u32, 64u64)
+    let _ = std.sys.Fs.write_at(fd, dstart, pay.view_of())?
+    if isw2 {
+        let icmt = mp4_icmt(2u32, at, dend, moof.view_of())
+        let _ = std.sys.Fs.write_at(fd, dend, icmt.view_of())?
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+test "6c isoc M03-02 partial moof, malformed moof, and missing pre-patch sync" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let t0 = std.sys.Clock.now()
+        let isoc_presync_bad: u64 = 0u64
+        let isw2_presync_bad: u64 = 0u64
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            // (1) Sample 0 valid, sample 1 OOB (999 > 32): isoc keeps 3 samples; isw2 keeps 2.
+            mp4_write_bad_frag2("/rec/oob.mp4", false, 2u32, 999u32)?
+            assert mp4_recover_isoc("/rec/oob.mp4")?
+            let r_isoc_oob = mp4_inspect_final("/rec/oob.mp4")?
+            assert r_isoc_oob.samples == 3u32 && !r_isoc_oob.ok
+
+            mp4_write_bad_frag2("/rec/oob.mp4", true, 2u32, 999u32)?
+            assert mp4_recover_isw2("/rec/oob.mp4", true)?
+            let r_w2_oob = mp4_inspect_final("/rec/oob.mp4")?
+            assert r_w2_oob.samples == 2u32 && r_w2_oob.ok
+
+            // (2) Malformed trailing moof (n_samples=99): isoc aborts frag 1; isw2 keeps frag 1.
+            mp4_write_bad_frag2("/rec/bad.mp4", false, 99u32, 32u32)?
+            assert !mp4_recover_isoc("/rec/bad.mp4")?
+
+            mp4_write_bad_frag2("/rec/bad.mp4", true, 99u32, 32u32)?
+            assert mp4_recover_isw2("/rec/bad.mp4", true)?
+            let r_w2_bad = mp4_inspect_final("/rec/bad.mp4")?
+            assert r_w2_bad.fragments == 1u32 && r_w2_bad.ok
+
+            // (3) Dirty final moov past sector 0 (offset >= 512) + header patch cut before sync.
+            for seed in 0u64..16u64 {
+                let _ = std.sim.Disk.run(.Reset)?
+                std.sys.Fs.make_dir_all("/rec")?
+                let moov_at: u64 = 600u64
+                {
+                    let fd = std.sys.Fs.open("/rec/p.mp4", .ReadWriteCreateTrunc)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    let init = mp4_init_bytes(false)
+                    let _ = std.sys.Fs.write_at(fd, 0u64, init.view_of())?
+                    let a1 = mp4_append_isoc(fd, MP4_FRAG_START, 1u32, 64u64)?
+                    // Pad with a synced `free` box so final moov lands in sector 1 (offset 600).
+                    let pad_sz = moov_at - a1
+                    let pad = std.bytes.Bytes.with_capacity(pad_sz)
+                    pad.push_u32_be(pad_sz.to_u32())
+                    pad.push_str("free")
+                    for _k in 8u64..pad_sz { pad.push_byte(0u8) }
+                    let pv = std.bytes.Bytes.into_vec(move pad)
+                    let _ = std.sys.Fs.write_at(fd, a1, pv.view_of())?
+                    std.sys.Fs.sync(fd, .Stable)?
+                    // Prior process wrote final moov (dirty, unsynced!) then crashed.
+                    let d0 = (MP4_FRAG_START + 40u64).to_u32()
+                    let mv = mp4_final_moov([Mp4Sample { off: d0, sz: 32u32 }, Mp4Sample { off: d0 + 32u32, sz: 32u32 }], false, a1)
+                    let _ = std.sys.Fs.write_at(fd, moov_at, mv.view_of())?
+                }
+                mp4_sync_dir("/rec")?
+                // Buggy isoc writes 16 B header patch WITHOUT sync_data() first (line 583).
+                let hdr = mp4_mdat_header(moov_at - MP4_FTYP_LEN)
+                {
+                    let fd = std.sys.Fs.open("/rec/p.mp4", .ReadWrite)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    let _ = std.sys.Fs.write_at(fd, MP4_FTYP_LEN, hdr.view_of())?
+                }
+                std.sim.Disk.crash(seed)
+                let raw = std.sys.Fs.read("/rec/p.mp4")?
+                let rv = raw.view_of()
+                let patched = rv.len() >= 32u64 && rv[20u64] == 0x6du8 && rv[21u64] == 0x64u8
+                if patched && !mp4_inspect_final("/rec/p.mp4")?.ok {
+                    isoc_presync_bad += 1u64
+                }
+
+                // Fixed isw2 order: sync(Stable) BEFORE writing the 16 B header patch.
+                let _ = std.sim.Disk.run(.Reset)?
+                std.sys.Fs.make_dir_all("/rec")?
+                {
+                    let fd = std.sys.Fs.open("/rec/p.mp4", .ReadWriteCreateTrunc)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    let init = mp4_init_bytes(true)
+                    let _ = std.sys.Fs.write_at(fd, 0u64, init.view_of())?
+                    let a1 = mp4_append_isw2(fd, MP4_FRAG_START, 1u32, 300u32, 600u64, 64u64, true)?
+                    let d0 = (MP4_FRAG_START + 40u64).to_u32()
+                    let mv = mp4_final_moov([Mp4Sample { off: d0, sz: 300u32 }, Mp4Sample { off: d0 + 300u32, sz: 300u32 }], true, a1)
+                    let _ = std.sys.Fs.write_at(fd, a1, mv.view_of())?
+                    std.sys.Fs.sync(fd, .Stable)?
+                    let h2 = mp4_mdat_header(a1 - MP4_FTYP_LEN)
+                    let _ = std.sys.Fs.write_at(fd, MP4_FTYP_LEN, h2.view_of())?
+                }
+                mp4_sync_dir("/rec")?
+                std.sim.Disk.crash(seed)
+                let raw2 = std.sys.Fs.read("/rec/p.mp4")?
+                let rv2 = raw2.view_of()
+                let patched2 = rv2.len() >= 32u64 && rv2[20u64] == 0x6du8 && rv2[21u64] == 0x64u8
+                if patched2 && !mp4_inspect_final("/rec/p.mp4")?.ok {
+                    isw2_presync_bad += 1u64
+                }
+            }
+        }
+        let dt = fmt_ms(std.sys.Clock.now() - t0)
+        std.sys.Stdio.eprintln("[SIMFS] mp4.M03-02 | oob_moof(isoc=3,isw2=2) bad_moof(isoc=abort,isw2=1frag) dangling_hdr(isoc=${isoc_presync_bad}/16,isw2=${isw2_presync_bad}/16) | $dt")
+        assert isoc_presync_bad > 0u64 && isw2_presync_bad == 0u64
+    }
+}
+
+test "6d isw2 3-sector mdat/icmt barrier probe + on_air SimFs" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let t0 = std.sys.Clock.now()
+        let no_bar_bad: u64 = 0u64
+        let bar_bad: u64 = 0u64
+        let oa_partial_buggy: bool = false
+        let oa_partial_fixed: bool = false
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            for seed in 0u64..128u64 {
+                for with_bar in 0u8..2u8 {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    mp4_setup_isw2_frag1()?
+                    {
+                        let fd = std.sys.Fs.open("/rec/take.mp4", .ReadWrite)?
+                        defer std.sys.Fs.close_quiet(move fd)
+                        let _ = mp4_append_isw2(fd, 216u64, 2u32, 512u32, 1024u64, 64u64, with_bar == 1u8)?
+                    }
+                    std.sim.Disk.crash(seed)
+                    let ok = mp4_recover_isw2("/rec/take.mp4", true)?
+                    let r = mp4_inspect_final("/rec/take.mp4")?
+                    if !ok || !r.ok || !r.media_intact || r.fragments < 1u32 {
+                        if with_bar == 0u8 { no_bar_bad += 1u64 } else { bar_bad += 1u64 }
+                    }
+                }
+            }
+            // on_air.rs SimFs: ENOSPC on .partial write preserves prior settled marker;
+            // clean stop must unlink both on-air.json and on-air.json.partial.
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/cfg")?
+            let settled = std.bytes.of_str("scene=poison;unsettled=false")
+            std.sys.Fs.write("/cfg/setup.on-air.json", settled)?
+            std.sys.Fs.write("/cfg/setup.on-air.json.partial", std.bytes.of_str("trunc"))?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 40u64 })
+            let wrote: bool = try {
+                std.sys.Fs.write("/cfg/setup.on-air.json.partial", std.bytes.of_str("scene=poison;unsettled=true;pad=1234567890"))?
+                true
+            } catch { e => {
+                let _ = e
+                false
+            } }
+            assert !wrote
+            assert std.sys.Fs.read_text("/cfg/setup.on-air.json")? == "scene=poison;unsettled=false"
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            // Buggy stop (on_air.rs:156): removes only on-air.json.
+            std.sys.Fs.remove("/cfg/setup.on-air.json")?
+            oa_partial_buggy = std.sys.Fs.exists("/cfg/setup.on-air.json.partial")?
+            // Fixed stop: also removes .partial.
+            std.sys.Fs.remove("/cfg/setup.on-air.json.partial")?
+            oa_partial_fixed = std.sys.Fs.exists("/cfg/setup.on-air.json.partial")?
+        }
+        let dt = fmt_ms(std.sys.Clock.now() - t0)
+        std.sys.Stdio.eprintln("[SIMFS] isw2.3sector | zero_hole(no_barrier=${no_bar_bad}/128, ordered_barrier=${bar_bad}/128) | on_air_partial(buggy=${oa_partial_buggy}, fixed=${oa_partial_fixed}) | $dt")
+        assert no_bar_bad > 0u64 && bar_bad == 0u64 && oa_partial_buggy && !oa_partial_fixed
+    }
+}

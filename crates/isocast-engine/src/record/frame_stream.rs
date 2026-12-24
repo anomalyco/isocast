@@ -11,13 +11,12 @@
 //! native encoders need not support implicit scaling. Both the stage and
 //! encoder are shared by `frames` clients and WHEP viewers at this width.
 
-use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use isocast_protocol::ScaleFilter;
@@ -44,6 +43,14 @@ const VIEWER_QUEUE: usize = 16;
 const WAIT: Duration = Duration::from_millis(50);
 /// The longest an encoded frame may take to come out.
 const ENCODE_TIMEOUT: Duration = Duration::from_millis(100);
+/// Initial and maximum delay between recovery keyframes for a viewer whose
+/// queue filled up, so one stalled viewer cannot force all-intra encoding.
+const RECOVERY_FIRST: Duration = Duration::from_millis(500);
+const RECOVERY_MAX: Duration = Duration::from_secs(16);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// One record's bytes, shared by every viewer.
 pub type Record = Arc<[u8]>;
@@ -73,7 +80,7 @@ pub(crate) struct Streams {
 pub(crate) fn stop(streams: &Streams) {
     // Serialize shutdown with admission and other stop callers. Workers never
     // take this lock, including while removing themselves from the map.
-    let mut workers = streams.workers.lock();
+    let mut workers = lock(&streams.workers);
     streams.stopping.store(true, Ordering::SeqCst);
     for worker in workers.drain(..) {
         let _ = worker.join();
@@ -113,7 +120,7 @@ const DRAWN_KEPT: usize = 32;
 
 /// Note that the frame at `tick` was drawn from `stamp`.
 pub(crate) fn drawn<T: PartialEq>(drawn: &Runs<T>, tick: Time, stamp: T) {
-    let mut drawn = drawn.lock();
+    let mut drawn = lock(drawn);
     if let Some((_, last, current)) = drawn.back_mut()
         && *current == stamp
         && tick >= *last
@@ -129,7 +136,7 @@ pub(crate) fn drawn<T: PartialEq>(drawn: &Runs<T>, tick: Time, stamp: T) {
 
 /// What the frame at `tick` was drawn from, if known.
 pub(crate) fn stamp_at<T: Clone>(drawn: &Runs<T>, tick: Time) -> Option<T> {
-    let drawn = drawn.lock();
+    let drawn = lock(drawn);
     drawn
         .iter()
         .rev()
@@ -152,6 +159,9 @@ struct Viewer {
     fps: Arc<AtomicU32>,
     /// Has the current config and a keyframe, so frames decode.
     synced: bool,
+    /// Fell behind because its bounded queue was full; recovered with backed-off
+    /// keyframes rather than urgent `want_keyframe` requests.
+    stalled: bool,
     /// The setup revision and layout generation it was last told frames
     /// show.
     revision: Option<Stamp>,
@@ -181,7 +191,7 @@ impl FrameFeed {
 
     /// PLI/FIR recovery is coalesced and rate-limited by the shared encoder.
     pub fn request_keyframe(&self) {
-        let mut last = self.shared.feedback_at.lock();
+        let mut last = lock(&self.shared.feedback_at);
         if last.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
             *last = Some(std::time::Instant::now());
             self.shared.want_keyframe.store(true, Ordering::SeqCst);
@@ -208,13 +218,11 @@ impl FeedRate {
 
 /// The highest rate any running stream's viewer asks for.
 pub(crate) fn highest_rate(streams: &Streams) -> Option<u32> {
-    let running = streams.running.lock();
+    let running = lock(&streams.running);
     running
         .values()
         .flat_map(|shared| {
-            shared
-                .viewers
-                .lock()
+            lock(&shared.viewers)
                 .iter()
                 .map(|viewer| viewer.fps.load(Ordering::Relaxed))
                 .collect::<Vec<_>>()
@@ -224,10 +232,7 @@ pub(crate) fn highest_rate(streams: &Streams) -> Option<u32> {
 
 impl Drop for FrameFeed {
     fn drop(&mut self) {
-        self.shared
-            .viewers
-            .lock()
-            .retain(|viewer| viewer.id != self.id);
+        lock(&self.shared.viewers).retain(|viewer| viewer.id != self.id);
     }
 }
 
@@ -243,7 +248,7 @@ pub(crate) fn watch<P: Platform>(
     cover: Option<Arc<crate::cover::Cover>>,
     source: impl Fn(u32) -> Result<Source<P::Frame>, String> + Send + 'static,
 ) -> Result<FrameFeed, String> {
-    let mut workers = streams.workers.lock();
+    let mut workers = lock(&streams.workers);
     if streams.stopping.load(Ordering::SeqCst) {
         return Err("engine stopped".into());
     }
@@ -253,7 +258,7 @@ pub(crate) fn watch<P: Platform>(
     let (tx, records) = sync_channel(VIEWER_QUEUE);
     // Held while the viewer is added, so a stream whose last viewer just
     // left can't remove itself in between.
-    let mut running = streams.running.lock();
+    let mut running = lock(&streams.running);
     let shared = match running.get(&key) {
         Some(shared) => shared.clone(),
         None => {
@@ -279,8 +284,9 @@ pub(crate) fn watch<P: Platform>(
                             if platform.reconnect_live_video()
                                 && platform.recording_device_failed() =>
                         {
-                            for viewer in stream.viewers.lock().iter_mut() {
+                            for viewer in lock(&stream.viewers).iter_mut() {
                                 viewer.synced = false;
+                                viewer.stalled = false;
                             }
                         }
                         Err(why) => {
@@ -298,11 +304,12 @@ pub(crate) fn watch<P: Platform>(
     };
     let id = shared.next_viewer.fetch_add(1, Ordering::Relaxed);
     let fps = Arc::new(AtomicU32::new(fps.clamp(1, MAX_FPS)));
-    shared.viewers.lock().push(Viewer {
+    lock(&shared.viewers).push(Viewer {
         id,
         tx,
         fps: fps.clone(),
         synced: false,
+        stalled: false,
         revision: None,
     });
     shared.want_keyframe.store(true, Ordering::SeqCst);
@@ -332,6 +339,24 @@ struct Encoding<E> {
     /// by time.
     revisions: VecDeque<(Time, Option<Stamp>, u64)>,
     cover: u64,
+    /// Next time a recovery keyframe may be emitted for a stalled viewer,
+    /// kept separate from `Shared::want_keyframe` so it cannot bypass
+    /// governor pause during Cover.
+    recovery_at: Option<Instant>,
+    recovery_delay: Duration,
+}
+
+impl<E> Encoding<E> {
+    fn take_recovery_keyframe(&mut self, now: Instant) -> bool {
+        if self.recovery_at.is_some_and(|at| now >= at) {
+            // Defer until `deliver_at` sees whether the recovery IDR fit, so
+            // back-to-back frames do not queue duplicates while it encodes.
+            self.recovery_at = Some(now + self.recovery_delay);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Encode the target's frames, at most as many a second as any viewer
@@ -357,15 +382,13 @@ fn run<P: Platform>(
         if streams.stopping.load(Ordering::SeqCst) {
             return end(streams, key, shared, "engine stopped");
         }
-        let fps = shared
-            .viewers
-            .lock()
+        let fps = lock(&shared.viewers)
             .iter()
             .map(|viewer| viewer.fps.load(Ordering::Relaxed))
             .max();
         let Some(fps) = fps else {
-            let mut running = streams.running.lock();
-            if shared.viewers.lock().is_empty() {
+            let mut running = lock(&streams.running);
+            if lock(&shared.viewers).is_empty() {
                 remove(&mut running, key, shared);
                 return;
             }
@@ -379,8 +402,9 @@ fn run<P: Platform>(
                 rebinding = true;
                 scaling = None;
                 (scaled_tx, scaled_rx) = sync_channel(1);
-                for viewer in shared.viewers.lock().iter_mut() {
+                for viewer in lock(&shared.viewers).iter_mut() {
                     viewer.synced = false;
+                    viewer.stalled = false;
                 }
                 pace = Pace::default();
             }
@@ -413,8 +437,14 @@ fn run<P: Platform>(
             grid = None;
             shared.want_keyframe.store(true, Ordering::SeqCst);
         }
-        // Someone who just joined gets the newest frame again.
-        let again = || shared.want_keyframe.load(Ordering::SeqCst);
+        // Someone who just joined (or a stalled viewer whose recovery backoff
+        // elapsed) gets the newest frame again. Recovery does not feed
+        // `refresh` above, so it never bypasses a governor pause.
+        let recovery_due = encoding
+            .as_ref()
+            .and_then(|e| e.recovery_at)
+            .is_some_and(|at| Instant::now() >= at);
+        let again = || shared.want_keyframe.load(Ordering::SeqCst) || recovery_due;
         let Some((frame, at)) = pace.next(platform, &slot, grid, fps, again) else {
             continue;
         };
@@ -573,7 +603,8 @@ fn run<P: Platform>(
             Some(last) if at <= last => last + Duration::from_millis(1),
             _ => at,
         };
-        let keyframe = shared.want_keyframe.swap(false, Ordering::SeqCst);
+        let recover = encoding.take_recovery_keyframe(Instant::now());
+        let keyframe = shared.want_keyframe.swap(false, Ordering::SeqCst) || recover;
         let revision = drawn.and_then(|drawn| stamp_at(&drawn, at));
         let result = encoding
             .encoder
@@ -636,6 +667,28 @@ impl Pace {
         again: impl Fn() -> bool,
         wait_limit: Duration,
     ) -> Option<(P::Frame, Time)> {
+        self.pick_with(
+            || platform.now(),
+            slot,
+            grid,
+            fps,
+            again,
+            wait_limit,
+            |frame| P::retain_frame(frame, crate::FrameUse::Auxiliary),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick_with<F: Clone>(
+        &mut self,
+        now: impl Fn() -> Time,
+        slot: &FrameSlot<F>,
+        grid: Option<(Time, u32)>,
+        fps: u32,
+        again: impl Fn() -> bool,
+        wait_limit: Duration,
+        retain: impl FnOnce(&F) -> Option<F>,
+    ) -> Option<(F, Time)> {
         let period = Duration::from_secs(1) / fps;
         // On the canvas's grid at a multiple of the stream's rate, only every
         // n-th tick from its start: then every program and preview stream at
@@ -648,10 +701,10 @@ impl Pace {
         let from = self
             .last
             .map_or(Time::from_nanos(i64::MIN), |last| last + period * 3 / 4);
-        let from = self
-            .skipped
-            .map_or(from, |at| from.max(Time::from_nanos(at.as_nanos() + 1)));
-        if let Some(wait) = from.as_nanos().checked_sub(platform.now().as_nanos())
+        let from = self.skipped.map_or(from, |at| {
+            from.max(Time::from_nanos(at.as_nanos().saturating_add(1)))
+        });
+        if let Some(wait) = from.as_nanos().checked_sub(now().as_nanos())
             && wait > 0
         {
             if wait_limit.is_zero() {
@@ -659,14 +712,26 @@ impl Pace {
             }
             thread::sleep(Duration::from_nanos(wait as u64).min(wait_limit));
         }
-        let (picked, again) = match slot.wait_from(from, wait_limit) {
+        let (picked, allow_off_grid) = match slot.wait_from(from, wait_limit) {
             Some(frame) => (Some(frame), false),
             None if again() => (slot.newest_timed(), true),
-            None => (None, false),
+            // Still-scene monitor slots omit reused ticks: a frame that fell
+            // off-grid (or inside `last + 3/4 period`) would never be followed
+            // by an on-grid tick, so deliver it once a full period passes.
+            None => {
+                let stale = (self.skipped.is_some() || self.last.is_some())
+                    .then(|| slot.newest_timed())
+                    .flatten()
+                    .filter(|(_, at)| {
+                        self.last.is_none_or(|last| *at > last)
+                            && now().saturating_since(*at) >= period
+                    });
+                (stale, true)
+            }
         };
         let (frame, at) = picked?;
         if let Some((start, rate)) = grid
-            && !again
+            && !allow_off_grid
             && at
                 .ticks_since(start, rate)
                 .rem_euclid(i64::from(rate / fps))
@@ -675,9 +740,17 @@ impl Pace {
             self.skipped = Some(at);
             return None;
         }
+        // Advance `last` only after `retain` succeeds so a transient auxiliary
+        // refusal does not permanently drop a still frame.
+        let Some(frame) = retain(&frame) else {
+            if !wait_limit.is_zero() {
+                thread::sleep(wait_limit.min(Duration::from_millis(5)));
+            }
+            return None;
+        };
         self.last = Some(at);
         self.skipped = None;
-        P::retain_frame(&frame, crate::FrameUse::Auxiliary).map(|frame| (frame, at))
+        Some((frame, at))
     }
 }
 
@@ -711,6 +784,8 @@ fn start_encoder<P: Platform>(
         last_pts: None,
         revisions: VecDeque::with_capacity(DRAWN_KEPT),
         cover: 0,
+        recovery_at: None,
+        recovery_delay: RECOVERY_FIRST,
     })
 }
 
@@ -747,6 +822,10 @@ fn scaled((width, height): (u32, u32), max_width: Option<u32>) -> (u32, u32) {
 /// (just joined, or fell behind) gets the config and waits for a keyframe;
 /// one that doesn't know the setup revision the frame shows is told first.
 fn deliver<E>(shared: &Shared, encoding: &mut Encoding<E>, encoded: EncodedVideo) {
+    deliver_at(shared, encoding, encoded, Instant::now());
+}
+
+fn deliver_at<E>(shared: &Shared, encoding: &mut Encoding<E>, encoded: EncodedVideo, now: Instant) {
     let (width, height) = encoding.output;
     let (revision, cover) = match encoding
         .revisions
@@ -799,8 +878,11 @@ fn deliver<E>(shared: &Shared, encoding: &mut Encoding<E>, encoded: EncodedVideo
         payload[8..].copy_from_slice(&stamp.generation.to_be_bytes());
         frames::encode(frames::REVISION, seq, 0, 0, &payload).into()
     });
-    let mut behind = false;
-    shared.viewers.lock().retain_mut(|viewer| {
+    let mut unsynced_new = false;
+    let mut stalled_behind = false;
+    let mut keyframe_full = false;
+    let has_config = encoding.config.is_some();
+    lock(&shared.viewers).retain_mut(|viewer| {
         if cut {
             viewer.synced = false;
             viewer.revision = None;
@@ -810,7 +892,10 @@ fn deliver<E>(shared: &Shared, encoding: &mut Encoding<E>, encoded: EncodedVideo
             if let Some(config) = &encoding.config {
                 match viewer.tx.try_send((cover, config.clone())) {
                     Ok(()) => viewer.synced = true,
-                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Full(_)) => {
+                        viewer.stalled = true;
+                        keyframe_full = true;
+                    }
                     Err(TrySendError::Disconnected(_)) => return false,
                 }
             }
@@ -821,35 +906,58 @@ fn deliver<E>(shared: &Shared, encoding: &mut Encoding<E>, encoded: EncodedVideo
         {
             match viewer.tx.try_send((cover, update.clone())) {
                 Ok(()) => viewer.revision = revision,
-                Err(TrySendError::Full(_)) => viewer.synced = false,
+                Err(TrySendError::Full(_)) => {
+                    viewer.synced = false;
+                    viewer.stalled = true;
+                    keyframe_full |= encoded.keyframe;
+                }
                 Err(TrySendError::Disconnected(_)) => return false,
             }
         }
         if viewer.synced {
             match viewer.tx.try_send((cover, record.clone())) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => viewer.synced = false,
+                Ok(()) => viewer.stalled = false,
+                Err(TrySendError::Full(_)) => {
+                    viewer.synced = false;
+                    viewer.stalled = true;
+                    keyframe_full |= encoded.keyframe;
+                }
                 Err(TrySendError::Disconnected(_)) => return false,
             }
         }
         if !viewer.synced {
             // Told again once back in sync.
             viewer.revision = None;
-            behind = true;
+            if viewer.stalled {
+                stalled_behind = true;
+            } else if !encoded.keyframe || !has_config {
+                unsynced_new = true;
+            }
         }
         true
     });
-    if behind {
+    if unsynced_new {
         shared.want_keyframe.store(true, Ordering::SeqCst);
+    }
+    if !stalled_behind {
+        encoding.recovery_at = None;
+        encoding.recovery_delay = RECOVERY_FIRST;
+    } else if keyframe_full {
+        // A keyframe itself hit a full queue: back off instead of setting
+        // `want_keyframe`, avoiding an all-IDR storm and governor-pause bypass.
+        encoding.recovery_at = Some(now + encoding.recovery_delay);
+        encoding.recovery_delay = encoding.recovery_delay.saturating_mul(2).min(RECOVERY_MAX);
+    } else if encoding.recovery_at.is_none() {
+        encoding.recovery_at = Some(now + encoding.recovery_delay);
     }
 }
 
 /// Stop the stream: tell every viewer why, then close their channels.
 fn end(streams: &Streams, key: &Key, shared: &Arc<Shared>, why: &str) {
-    remove(&mut streams.running.lock(), key, shared);
+    remove(&mut lock(&streams.running), key, shared);
     let record: Record = frames::encode(frames::END, 0, 0, 0, why.as_bytes()).into();
     let cover = shared.cover.as_ref().map_or(0, |gate| gate.times());
-    for viewer in shared.viewers.lock().drain(..) {
+    for viewer in lock(&shared.viewers).drain(..) {
         let _ = viewer.tx.try_send((cover, record.clone()));
     }
 }
@@ -881,7 +989,7 @@ mod tests {
         let worker_streams = streams.clone();
         let (events, received) = sync_channel(2);
         let finished = events.clone();
-        streams.workers.lock().push(thread::spawn(move || {
+        lock(&streams.workers).push(thread::spawn(move || {
             let _resource = Resource(events);
             while !worker_streams.stopping.load(Ordering::SeqCst) {
                 thread::yield_now();
@@ -924,6 +1032,7 @@ mod tests {
                 tx,
                 fps: Arc::new(AtomicU32::new(30)),
                 synced: true,
+                stalled: false,
                 revision: None,
             }]),
             want_keyframe: AtomicBool::new(false),
@@ -941,6 +1050,8 @@ mod tests {
             last_pts: None,
             revisions: VecDeque::new(),
             cover: 0,
+            recovery_at: None,
+            recovery_delay: RECOVERY_FIRST,
         };
         let frame = |n, keyframe| EncodedVideo {
             data: vec![0, 0, 0, 1, if n == 3 { 0x65 } else { 0x41 }],
@@ -1002,5 +1113,229 @@ mod tests {
         assert_eq!(scaled((1280, 720), Some(1920)), (1280, 720));
         assert_eq!(scaled((1206, 2622), Some(500)), (500, 1086));
         assert_eq!(scaled((3, 3), None), (2, 2));
+    }
+
+    #[test]
+    fn pace_delivers_off_grid_still_frames_and_retries_refused_retain() {
+        use super::*;
+        use crate::source::Timeline;
+
+        let slot: FrameSlot<u32> = FrameSlot::with_capacity(Arc::new(Timeline::default()), 2);
+        let epoch = Time::from_nanos(1_000_000_000);
+        let grid = Some((epoch, 60));
+        let period = Duration::from_secs(1) / 30;
+        let mut pace = Pace::default();
+
+        // Odd tick 1 alone: skipped at arrival, delivered once a full period passes.
+        let t1 = epoch.add_ticks(1, 60);
+        slot.push(1, t1);
+        assert_eq!(
+            pace.pick_with(
+                || t1,
+                &slot,
+                grid,
+                30,
+                || false,
+                Duration::ZERO,
+                |f| Some(*f)
+            ),
+            None
+        );
+        // Transient retain refusal must not advance `last` or lose the still frame.
+        assert_eq!(
+            pace.pick_with(
+                || t1 + period,
+                &slot,
+                grid,
+                30,
+                || false,
+                Duration::ZERO,
+                |_| None
+            ),
+            None
+        );
+        assert_eq!(
+            pace.pick_with(
+                || t1 + period,
+                &slot,
+                grid,
+                30,
+                || false,
+                Duration::ZERO,
+                |f| Some(*f)
+            ),
+            Some((1, t1))
+        );
+        // Already delivered: stays idle on the still scene.
+        assert_eq!(
+            pace.pick_with(
+                || t1 + period * 2,
+                &slot,
+                grid,
+                30,
+                || false,
+                Duration::ZERO,
+                |f| Some(*f),
+            ),
+            None
+        );
+
+        // Even tick 10 delivered, then odd tick 11 (inside `last + 3/4 period`)
+        // followed by stillness: still delivered after a full period.
+        let t10 = epoch.add_ticks(10, 60);
+        slot.push(10, t10);
+        assert_eq!(
+            pace.pick_with(
+                || t10,
+                &slot,
+                grid,
+                30,
+                || false,
+                Duration::ZERO,
+                |f| Some(*f)
+            ),
+            Some((10, t10))
+        );
+        let t11 = epoch.add_ticks(11, 60);
+        slot.push(11, t11);
+        assert_eq!(
+            pace.pick_with(
+                || t11 + Duration::from_millis(10),
+                &slot,
+                grid,
+                30,
+                || false,
+                Duration::ZERO,
+                |f| Some(*f),
+            ),
+            None
+        );
+        assert_eq!(
+            pace.pick_with(
+                || t11 + period,
+                &slot,
+                grid,
+                30,
+                || false,
+                Duration::ZERO,
+                |f| Some(*f),
+            ),
+            Some((11, t11))
+        );
+    }
+
+    #[test]
+    fn stalled_viewer_backs_off_recovery_idrs_without_setting_want_keyframe() {
+        use super::*;
+
+        let cover = Arc::new(crate::cover::Cover::default());
+        let (slow_tx, slow_rx) = sync_channel(VIEWER_QUEUE);
+        let (fast_tx, fast_rx) = sync_channel(VIEWER_QUEUE);
+        let shared = Shared {
+            cover: Some(cover.clone()),
+            viewers: Mutex::new(vec![
+                Viewer {
+                    id: 0,
+                    tx: slow_tx,
+                    fps: Arc::new(AtomicU32::new(60)),
+                    synced: true,
+                    stalled: false,
+                    revision: None,
+                },
+                Viewer {
+                    id: 1,
+                    tx: fast_tx,
+                    fps: Arc::new(AtomicU32::new(60)),
+                    synced: true,
+                    stalled: false,
+                    revision: None,
+                },
+            ]),
+            want_keyframe: AtomicBool::new(false),
+            feedback_at: Mutex::default(),
+            next_viewer: AtomicU64::new(2),
+        };
+        let mut encoding = Encoding {
+            encoder: (),
+            input: (32, 32),
+            output: (32, 32),
+            fps: 60,
+            refused: None,
+            notice: crate::governor::PreviewRate::new(),
+            config: Some(frames::encode(frames::CONFIG, 0, 32, 32, &[1]).into()),
+            last_pts: None,
+            revisions: VecDeque::new(),
+            cover: 0,
+            recovery_at: None,
+            recovery_delay: RECOVERY_FIRST,
+        };
+        let t0 = Instant::now();
+        let mut idrs = 0;
+        for i in 0..60u64 {
+            let now = t0 + Duration::from_millis(i * 16);
+            let recover = encoding.take_recovery_keyframe(now);
+            let keyframe = shared.want_keyframe.swap(false, Ordering::SeqCst) || recover;
+            if keyframe {
+                idrs += 1;
+            }
+            let pts = Time::from_nanos(i as i64 + 1);
+            encoding.revisions.push_back((pts, None, 0));
+            deliver_at(
+                &shared,
+                &mut encoding,
+                EncodedVideo {
+                    data: vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }],
+                    keyframe,
+                    pts,
+                    dts: pts,
+                    parameter_sets: None,
+                },
+                now,
+            );
+            // A stalled viewer must never set urgent `want_keyframe`.
+            assert!(!shared.want_keyframe.load(Ordering::SeqCst));
+            while fast_rx.try_recv().is_ok() {}
+        }
+        assert!(idrs <= 2, "expected backed-off recovery IDRs, got {idrs}");
+        assert!(encoding.recovery_delay > RECOVERY_FIRST);
+
+        // Cover cut IDR hitting the still-full viewer must not set `want_keyframe`
+        // (so `allowed == 0` stays paused after the single Cover refresh).
+        cover.on(Time::from_nanos(100), true);
+        let pts = Time::from_nanos(100);
+        encoding.revisions.push_back((pts, None, 1));
+        deliver_at(
+            &shared,
+            &mut encoding,
+            EncodedVideo {
+                data: vec![0, 0, 0, 1, 0x65],
+                keyframe: true,
+                pts,
+                dts: pts,
+                parameter_sets: None,
+            },
+            t0 + Duration::from_secs(1),
+        );
+        assert!(!shared.want_keyframe.load(Ordering::SeqCst));
+
+        // Once the slow viewer drains, the next recovery IDR resyncs it and resets backoff.
+        while slow_rx.try_recv().is_ok() {}
+        while fast_rx.try_recv().is_ok() {}
+        let pts = Time::from_nanos(101);
+        encoding.revisions.push_back((pts, None, 1));
+        deliver_at(
+            &shared,
+            &mut encoding,
+            EncodedVideo {
+                data: vec![0, 0, 0, 1, 0x65],
+                keyframe: true,
+                pts,
+                dts: pts,
+                parameter_sets: None,
+            },
+            t0 + Duration::from_secs(10),
+        );
+        assert!(encoding.recovery_at.is_none());
+        assert_eq!(encoding.recovery_delay, RECOVERY_FIRST);
     }
 }

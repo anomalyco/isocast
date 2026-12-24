@@ -1,0 +1,285 @@
+/// Model 7b: RTMP reconnect loop (`stream/mod.rs:62, 72, 75, 1122-1280`, `rtmp.rs:28`).
+/// Audit finding E11-07:
+/// - `STABLE == WRITE_TIMEOUT == 10 s` + `attempts = 0` on accept (`:1155`): a
+///   blackholing ingest times out at 10 s, hits `connected.elapsed() >= STABLE`,
+///   and loops forever bypassing `max_retries` and the 2 h cap at 2 s backoff.
+/// - `unreachable` (`:1209`) is never cleared on stable, disabling `short_lived >= 5`.
+/// - Post-publish `onStatus` refusal hardcodes `refused = false` (`:1202`), bypassing
+///   `SERVER_REFUSAL_MAX_ATTEMPTS = 3`.
+namespace isocast_verify
+
+pub const RC_WRITE_TIMEOUT: u8 = 10u8
+pub const RC_STABLE_BUGGY: u8 = 10u8
+pub const RC_STABLE_FIXED: u8 = 30u8
+pub const RC_REFUSAL_MAX: u8 = 3u8
+pub const RC_SHORT_MAX: u8 = 5u8
+pub const RC_OUTAGE_CAP: u8 = 8u8 // scaled 2 h cap (1 unit = 15 min, or 10 s in blackhole)
+
+@derive(Copy, Eq, Hash)
+pub enum ReconMode {
+    BuggyBlackhole,
+    BuggyStickyUnreachable,
+    BuggyPostPublishRefusal,
+    Fixed,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct ReconState {
+    pub done: bool,
+    pub was_live: bool,
+    pub attempts: u8,          // 0..=8
+    pub refusals: u8,          // 0..=4
+    pub short_lived: u8,       // 0..=6
+    pub unreachable: bool,
+    pub outage_ticks: u8,      // 0 = None, 1..=9
+    pub fails_since_stable: u8,// 0..=9 (ground-truth counter)
+    pub consec_refusals: u8,   // 0..=4 (ground-truth)
+    pub consec_short_clean: u8,// 0..=6 (ground-truth: short drops since last stable, no unreach since)
+    pub saw_unreach_since_stable: bool,
+    pub last_backoff_step: u8, // `attempts` passed to reconnect_delay
+    pub backoff_pinned: bool,
+    pub blackhole_only: bool,  // liveness: ingest permanently blackholes
+    pub exceeded_max: bool,
+    pub exceeded_refusal: bool,
+    pub exceeded_short: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ReconAct {
+    AcceptBlackhole,       // accepted, 0 media acked, write timeout at 10 s
+    AcceptInstantDrop,     // accepted, dropped at 1 s
+    AcceptBadName,         // accepted, post-publish onStatus refusal at 1 s
+    AcceptStableThenDrop,  // accepted, 30 s of ok media writes, then drop
+    ConnectUnreachable,    // TCP/TLS failure
+    ConnectRefused,        // pre-publish server refusal
+    LockBlackhole,         // liveness: switch to permanent blackhole
+    Idle,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ReconPred { Blackholed, Stopped }
+
+@derive(Copy, Eq, Hash)
+pub enum ReconLaw { Retry }
+
+@derive(Copy)
+pub struct ReconnectModel {
+    pub mode: ReconMode,
+    pub max_retries: u8, // 0 means `None` (default 2 h + short_lived=5 policy)
+    pub check_safety: bool = true,
+}
+
+priv fn rc_cap(v: u8, hi: u8) -> u8 { if v >= hi { hi } else { v + 1u8 } }
+
+priv fn rc_outcome(m: ReconnectModel, mut s: ReconState, a: ReconAct) {
+    let fixed_stable = !(m.mode is .BuggyBlackhole)
+    let fixed_unreach = !(m.mode is .BuggyStickyUnreachable)
+    let fixed_refuse = !(m.mode is .BuggyPostPublishRefusal)
+    let refused: bool = false
+    let accepted: bool = false
+    let elapsed: u8 = 0u8
+    let media_ok: u8 = 0u8
+    let is_bad_name: bool = false
+    let is_unreach: bool = false
+    match a {
+        .AcceptBlackhole => {
+            accepted = true
+            elapsed = RC_WRITE_TIMEOUT
+        },
+        .AcceptInstantDrop => {
+            accepted = true
+            elapsed = 1u8
+        },
+        .AcceptBadName => {
+            accepted = true
+            elapsed = 1u8
+            is_bad_name = true
+        },
+        .AcceptStableThenDrop => {
+            accepted = true
+            elapsed = 30u8
+            media_ok = 30u8
+        },
+        .ConnectUnreachable => { is_unreach = true },
+        .ConnectRefused => { refused = true },
+        _ => return,
+    }
+    if accepted {
+        s.was_live = true
+        if !fixed_stable {
+            // stream/mod.rs:1155-1156 resets attempts & refusals on accept!
+            s.attempts = 0u8
+            s.refusals = 0u8
+        }
+        let stable = if fixed_stable { media_ok >= RC_STABLE_FIXED }
+            else { elapsed >= RC_STABLE_BUGGY }
+        if stable {
+            s.short_lived = 0u8
+            s.outage_ticks = 0u8
+            if fixed_stable {
+                s.attempts = 0u8
+                s.refusals = 0u8
+            }
+            if fixed_unreach { s.unreachable = false }
+        } else {
+            s.short_lived = rc_cap(s.short_lived, 6u8)
+        }
+        if is_bad_name && fixed_refuse {
+            refused = true
+            s.refusals = rc_cap(s.refusals, 4u8)
+        } else if !is_bad_name && fixed_stable {
+            s.refusals = 0u8
+        }
+    } else if refused {
+        s.refusals = rc_cap(s.refusals, 4u8)
+    } else if is_unreach {
+        s.unreachable = true
+        s.refusals = 0u8
+    }
+    // Ground-truth accounting (only real 30 s media delivery counts as stable).
+    if media_ok >= RC_STABLE_FIXED {
+        s.fails_since_stable = 0u8
+        s.consec_refusals = 0u8
+        s.consec_short_clean = 0u8
+        s.saw_unreach_since_stable = false
+    } else {
+        s.fails_since_stable = rc_cap(s.fails_since_stable, 9u8)
+        if is_bad_name || (a is .ConnectRefused) {
+            s.consec_refusals = rc_cap(s.consec_refusals, 4u8)
+        } else {
+            s.consec_refusals = 0u8
+        }
+        if is_unreach {
+            s.saw_unreach_since_stable = true
+            s.consec_short_clean = 0u8
+        } else if accepted && !s.saw_unreach_since_stable {
+            s.consec_short_clean = rc_cap(s.consec_short_clean, 6u8)
+        }
+    }
+    if !s.was_live {
+        s.done = true
+        return
+    }
+    s.outage_ticks = rc_cap(s.outage_ticks, 9u8)
+    if refused {
+        let lim = if m.max_retries > 0u8 && m.max_retries < RC_REFUSAL_MAX { m.max_retries } else { RC_REFUSAL_MAX }
+        if s.refusals >= lim {
+        s.done = true
+        return
+    }
+    }
+    if m.max_retries > 0u8 {
+        if s.attempts >= m.max_retries || s.short_lived >= m.max_retries {
+            s.done = true
+            return
+        }
+    } else {
+        if s.outage_ticks > RC_OUTAGE_CAP {
+        s.done = true
+        return
+    }
+        if !s.unreachable && s.short_lived >= RC_SHORT_MAX {
+        s.done = true
+        return
+    }
+    }
+    s.attempts = rc_cap(s.attempts, 8u8)
+    if s.fails_since_stable >= 2u8 && s.attempts == 1u8 { s.backoff_pinned = true }
+    s.last_backoff_step = s.attempts
+    if m.max_retries > 0u8 && s.fails_since_stable > m.max_retries { s.exceeded_max = true }
+    if s.consec_refusals >= RC_REFUSAL_MAX { s.exceeded_refusal = true }
+    if m.max_retries == 0u8 && s.consec_short_clean >= RC_SHORT_MAX { s.exceeded_short = true }
+}
+
+impl verify.Named<ReconAct> for ReconnectModel {
+    fn action_name(_m: Self, a: ReconAct) -> str {
+        match a {
+            .AcceptBlackhole => "accept:blackhole(10s)",
+            .AcceptInstantDrop => "accept:drop(1s)",
+            .AcceptBadName => "accept:BadName",
+            .AcceptStableThenDrop => "accept:stable(30s)+drop",
+            .ConnectUnreachable => "conn:unreachable",
+            .ConnectRefused => "conn:refused",
+            .LockBlackhole => "env:blackhole_forever",
+            .Idle => "idle",
+        }
+    }
+}
+
+impl verify.Model<ReconState, ReconAct> for ReconnectModel {
+    fn init(_m: Self, mut out: Vec<ReconState>) {
+        out.push(ReconState {
+            done: false, was_live: false, attempts: 0u8, refusals: 0u8,
+            short_lived: 0u8, unreachable: false, outage_ticks: 0u8,
+            fails_since_stable: 0u8, consec_refusals: 0u8, consec_short_clean: 0u8,
+            saw_unreach_since_stable: false, last_backoff_step: 0u8,
+            backoff_pinned: false, blackhole_only: false,
+            exceeded_max: false, exceeded_refusal: false, exceeded_short: false,
+        })
+    }
+
+    fn actions(_m: Self, s: ReconState, mut out: Vec<ReconAct>) {
+        if s.done {
+            out.push(.Idle)
+            return
+        }
+        if s.blackhole_only {
+            out.push(.AcceptBlackhole)
+            return
+        }
+        out.push(.AcceptBlackhole)
+        out.push(.AcceptInstantDrop)
+        out.push(.AcceptBadName)
+        out.push(.AcceptStableThenDrop)
+        out.push(.ConnectUnreachable)
+        out.push(.ConnectRefused)
+        out.push(.LockBlackhole)
+    }
+
+    fn step(m: Self, s: ReconState, a: ReconAct) -> Option<ReconState> {
+        let ns = s
+        match a {
+            .Idle => if !ns.done { return .None },
+            .LockBlackhole => {
+                if ns.done || ns.blackhole_only { return .None }
+                ns.blackhole_only = true
+            },
+            _ => {
+                if ns.done { return .None }
+                if ns.blackhole_only && !(a is .AcceptBlackhole) { return .None }
+                rc_outcome(m, mut ns, a)
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: ReconState, mut broken: Vec<verify.FailureId>) {
+        if !m.check_safety { return }
+        if (m.mode is .Fixed | .BuggyBlackhole) && s.exceeded_max {
+            broken.push(inv("rtmp.reconnect", "blackhole-exceeded-max-retries"))
+        }
+        if (m.mode is .Fixed) && s.backoff_pinned {
+            broken.push(inv("rtmp.reconnect", "backoff-pinned-at-2s"))
+        }
+        if (m.mode is .Fixed | .BuggyStickyUnreachable) && s.exceeded_short {
+            broken.push(inv("rtmp.reconnect", "sticky-unreachable-bypassed-short-cap"))
+        }
+        if (m.mode is .Fixed | .BuggyPostPublishRefusal) && s.exceeded_refusal {
+            broken.push(inv("rtmp.reconnect", "post-publish-refusal-bypassed-cap"))
+        }
+    }
+}
+
+impl verify.Temporal<ReconState, ReconAct, ReconPred, ReconLaw> for ReconnectModel {
+    fn law(_m: Self, a: ReconAct) -> Option<ReconLaw> {
+        match a { .AcceptBlackhole => .Some(.Retry), _ => .None }
+    }
+    fn law_bit(_m: Self, _law: ReconLaw) -> u8 { 0u8 }
+    fn holds(_m: Self, p: ReconPred, s: ReconState) -> bool {
+        match p { .Blackholed => s.blackhole_only, .Stopped => s.done }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<ReconPred>>, mut fair: Vec<verify.Fairness<ReconLaw>>) {
+        props.push(.LeadsTo { trigger: .Blackholed, response: .Stopped })
+        fair.push(.Weak { law: .Retry })
+    }
+}

@@ -1,0 +1,263 @@
+/// Model 3b: `pending_commit` pause barrier (`record/engine.rs:6846-6947`, `file.rs:791-792`).
+/// Audit finding E07-04: early ack on non-pause `note_changed()`, lazy `crash_safe`,
+/// stopped ISO skipping healthy `program` commit, `pause -> resume -> split` checking
+/// the new take's plans, and redundant `fsync` on a marker while paused.
+namespace isocast_verify
+
+@derive(Copy, Eq, Hash)
+pub enum CommitMode {
+    BuggyEarlyAck,
+    BuggyLazyCrashSafe,
+    BuggyStoppedIso,
+    BuggySplitWrongTake,
+    BuggyRedundantFsync,
+    Fixed,
+}
+
+/// Per-take commit state for 2 plans: bit 0 = program, bit 1 = iso.
+@derive(Copy, Eq, Hash)
+pub struct TakePlans {
+    pub crash_safe: u8, // bitmask
+    pub req_prog: u8,
+    pub req_iso: u8,
+    pub done_prog: u8,
+    pub done_iso: u8,
+    pub iso_stopped: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct CommitState {
+    pub paused: bool,
+    pub gen: u8,              // 0..=2 (1 = pause, 2 = resume)
+    pub changed: bool,        // control.take_changed() pending
+    pub saved_gen: u8,        // saved_pause_generation
+    pub outcome_gen: u8,      // pause_outcome recorded for gen
+    pub last_committed: u8,   // fixed: last_committed_pause
+    pub pending_gen: u8,      // 0 = None
+    pub pending_take: u8,     // fixed: take index of pending_commit
+    pub pending_req: u8,      // fixed: requested bitmask
+    pub take: u8,             // 0 or 1
+    pub t0: TakePlans,
+    pub t1: TakePlans,
+    pub barriers_for_g1: u8,
+    pub early_ack: bool,
+    pub skipped_barrier: bool,
+    pub skipped_prog_on_iso_stop: bool,
+    pub wrong_take_timeout: bool,
+    pub redundant_fsync: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CommitAct {
+    OpenWriters,
+    Pause,
+    Resume,
+    Split,
+    Marker,       // non-pause note_changed() returning Some(gen)
+    CommitProg,
+    CommitIso,
+    StopIso,
+    EngineTick,
+    Timeout,
+}
+
+@derive(Copy)
+pub struct PendingCommitModel { pub mode: CommitMode }
+
+priv fn tp_new(eager: bool) -> TakePlans {
+    TakePlans {
+        crash_safe: if eager { 3u8 } else { 0u8 },
+        req_prog: 0u8, req_iso: 0u8, done_prog: 0u8, done_iso: 0u8, iso_stopped: false,
+    }
+}
+
+priv fn tp_get(s: CommitState, idx: u8) -> TakePlans { if idx == 0u8 { s.t0 } else { s.t1 } }
+priv fn tp_put(mut s: CommitState, idx: u8, p: TakePlans) { if idx == 0u8 { s.t0 = p } else { s.t1 = p } }
+
+priv fn pc_checkpoint(fixed: bool, mut s: CommitState, g: u8, durable: bool) {
+    if fixed && !durable && s.pending_gen == g && g > 0u8 { return }
+    if g > s.saved_gen { s.saved_gen = g }
+    if !durable && s.pending_gen == g && g > 0u8 && s.outcome_gen < g {
+        s.early_ack = true
+    }
+}
+
+priv fn pc_resolve(fixed: bool, mut s: CommitState, timed_out: bool) {
+    let g = s.pending_gen
+    if g == 0u8 { return }
+    let idx = if fixed { s.pending_take } else { s.take }
+    let p = tp_get(s, idx)
+    let mask = if fixed { s.pending_req } else { p.crash_safe }
+    let want_prog = (mask & 1u8) != 0u8
+    let want_iso = (mask & 2u8) != 0u8
+    let prog_ok = !want_prog || p.done_prog >= g
+    let iso_ok = !want_iso || p.done_iso >= g || (fixed && p.iso_stopped)
+    let all = prog_ok && iso_ok
+    let failed = !fixed && want_iso && p.iso_stopped
+    if all || failed || timed_out {
+        if !timed_out && want_prog && p.done_prog < g {
+            s.skipped_prog_on_iso_stop = true
+        }
+        if timed_out && !all && idx != s.pending_take {
+            s.wrong_take_timeout = true
+        }
+        s.outcome_gen = g
+        s.last_committed = g
+        s.pending_gen = 0u8
+        s.pending_req = 0u8
+        pc_checkpoint(fixed, mut s, g, true)
+    }
+}
+
+priv fn pc_engine_tick(fixed: bool, mut s: CommitState) {
+    if s.changed {
+        s.changed = false
+        let g = s.gen
+        let cur = tp_get(s, s.take)
+        let start_ok = s.paused && g > 0u8
+            && (s.pending_gen == 0u8 || s.pending_gen < g)
+            && (!fixed || g > s.last_committed)
+            && cur.crash_safe != 0u8
+        if start_ok {
+            if (cur.crash_safe & 1u8) != 0u8 { cur.req_prog = g }
+            if (cur.crash_safe & 2u8) != 0u8 && !cur.iso_stopped { cur.req_iso = g }
+            tp_put(mut s, s.take, cur)
+            s.pending_gen = g
+            s.pending_take = s.take
+            s.pending_req = cur.crash_safe
+            if g == 1u8 {
+                if s.barriers_for_g1 >= 1u8 { s.redundant_fsync = true }
+                else { s.barriers_for_g1 += 1u8 }
+            }
+        } else {
+            if s.paused && g == 1u8 && cur.crash_safe == 0u8 && s.last_committed == 0u8 {
+                s.skipped_barrier = true
+            }
+            pc_checkpoint(fixed, mut s, g, false)
+        }
+    }
+    pc_resolve(fixed, mut s, false)
+}
+
+impl verify.Named<CommitAct> for PendingCommitModel {
+    fn action_name(_m: Self, a: CommitAct) -> str {
+        match a {
+            .OpenWriters => "writers:open",
+            .Pause => "pause(g=1)",
+            .Resume => "resume(g=2)",
+            .Split => "split(take=1)",
+            .Marker => "marker",
+            .CommitProg => "prog:commit",
+            .CommitIso => "iso:commit",
+            .StopIso => "iso:stop",
+            .EngineTick => "engine_tick",
+            .Timeout => "commit_timeout",
+        }
+    }
+}
+
+impl verify.Model<CommitState, CommitAct> for PendingCommitModel {
+    fn init(m: Self, mut out: Vec<CommitState>) {
+        let eager = m.mode is .Fixed
+        out.push(CommitState {
+            paused: false, gen: 0u8, changed: false, saved_gen: 0u8,
+            outcome_gen: 0u8, last_committed: 0u8, pending_gen: 0u8,
+            pending_take: 0u8, pending_req: 0u8, take: 0u8,
+            t0: tp_new(eager), t1: tp_new(eager), barriers_for_g1: 0u8,
+            early_ack: false, skipped_barrier: false,
+            skipped_prog_on_iso_stop: false, wrong_take_timeout: false,
+            redundant_fsync: false,
+        })
+    }
+
+    fn actions(_m: Self, s: CommitState, mut out: Vec<CommitAct>) {
+        let cur = tp_get(s, s.take)
+        if cur.crash_safe == 0u8 { out.push(.OpenWriters) }
+        if !s.paused && s.gen == 0u8 { out.push(.Pause) }
+        if s.paused && s.gen == 1u8 { out.push(.Resume) }
+        if !s.paused && s.gen == 2u8 && s.take == 0u8 { out.push(.Split) }
+        if !s.changed && s.gen > 0u8 { out.push(.Marker) }
+        let pt = tp_get(s, s.pending_take)
+        if pt.req_prog > pt.done_prog { out.push(.CommitProg) }
+        if pt.req_iso > pt.done_iso && !pt.iso_stopped { out.push(.CommitIso) }
+        if !cur.iso_stopped { out.push(.StopIso) }
+        if s.changed || s.pending_gen > 0u8 { out.push(.EngineTick) }
+        if s.pending_gen > 0u8 { out.push(.Timeout) }
+    }
+
+    fn step(m: Self, s: CommitState, a: CommitAct) -> Option<CommitState> {
+        let fixed = m.mode is .Fixed
+        let ns = s
+        match a {
+            .OpenWriters => {
+                let p = tp_get(ns, ns.take)
+                if p.crash_safe != 0u8 { return .None }
+                p.crash_safe = 3u8
+                tp_put(mut ns, ns.take, p)
+            },
+            .Pause => {
+                if ns.paused || ns.gen != 0u8 { return .None }
+                ns.paused = true
+                ns.gen = 1u8
+                ns.changed = true
+            },
+            .Resume => {
+                if !ns.paused || ns.gen != 1u8 { return .None }
+                ns.paused = false
+                ns.gen = 2u8
+                ns.changed = true
+            },
+            .Split => {
+                if ns.paused || ns.gen != 2u8 || ns.take != 0u8 { return .None }
+                ns.take = 1u8
+            },
+            .Marker => {
+                if ns.changed || ns.gen == 0u8 { return .None }
+                ns.changed = true
+            },
+            .CommitProg => {
+                let p = tp_get(ns, ns.pending_take)
+                if p.req_prog <= p.done_prog { return .None }
+                p.done_prog = p.req_prog
+                tp_put(mut ns, ns.pending_take, p)
+            },
+            .CommitIso => {
+                let p = tp_get(ns, ns.pending_take)
+                if p.req_iso <= p.done_iso || p.iso_stopped { return .None }
+                p.done_iso = p.req_iso
+                tp_put(mut ns, ns.pending_take, p)
+            },
+            .StopIso => {
+                let p = tp_get(ns, ns.take)
+                if p.iso_stopped { return .None }
+                p.iso_stopped = true
+                tp_put(mut ns, ns.take, p)
+            },
+            .EngineTick => pc_engine_tick(fixed, mut ns),
+            .Timeout => {
+                if ns.pending_gen == 0u8 { return .None }
+                pc_resolve(fixed, mut ns, true)
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: CommitState, mut broken: Vec<verify.FailureId>) {
+        let all = m.mode is .Fixed
+        if (all || (m.mode is .BuggyEarlyAck)) && s.early_ack {
+            broken.push(inv("record.commit", "early-ack-without-durability"))
+        }
+        if (all || (m.mode is .BuggyLazyCrashSafe)) && s.skipped_barrier {
+            broken.push(inv("record.commit", "lazy-crash-safe-skipped-barrier"))
+        }
+        if (all || (m.mode is .BuggyStoppedIso)) && s.skipped_prog_on_iso_stop {
+            broken.push(inv("record.commit", "stopped-iso-skipped-program-commit"))
+        }
+        if (all || (m.mode is .BuggySplitWrongTake)) && s.wrong_take_timeout {
+            broken.push(inv("record.commit", "split-checked-wrong-take"))
+        }
+        if (all || (m.mode is .BuggyRedundantFsync)) && s.redundant_fsync {
+            broken.push(inv("record.commit", "redundant-fsync-on-marker"))
+        }
+    }
+}

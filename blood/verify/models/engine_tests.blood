@@ -1,0 +1,152 @@
+/// Tests for Models 2 (pressure/governor), 3 (recording lifecycle),
+/// 4 (shared_frames ring), 5 (on_air), and 8 (GPU generation).
+namespace isocast_verify
+
+pub fn run_safety<M: verify.Model<S, A> + verify.Named<A> + std.Clone, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    label: str, m: M, expect_ok: bool,
+) -> verify.Space<S, A, verify.Exact<M, S>>
+    needs { std.sys.Clock, std.sys.Stdio, std.test.Asserts }
+{
+    let t0 = std.sys.Clock.now()
+    let res = verify.spec<M, S, A>(m.clone())
+        .try_explore(.{ name: label.clone(), max_states: .Some(1_000_000u64) })
+    let dt = std.sys.Clock.now() - t0
+    std.sys.Stdio.eprintln(fmt_verdict(label, m, res.verdict.clone(), res.space.states_len(), res.space.generated_edges(), dt))
+    if expect_ok {
+        res.verdict.assert_proved()
+    } else {
+        assert trace_replays_violation<M, S, A>(m, res.verdict.clone())
+        verify.breaks(label, res.verdict, .{}).assert_caught()
+    }
+    res.space
+}
+
+pub fn run_live<
+    M: verify.Model<S, A> + verify.Named<A> + verify.Temporal<S, A, P, K> + std.Clone,
+    S: std.Clone + std.Eq + std.Hash,
+    A: std.Clone,
+    P: std.Clone,
+    K: std.Clone + std.Eq,
+>(label: str, m: M, expect_ok: bool)
+    needs { std.sys.Clock, std.sys.Stdio, std.test.Asserts }
+{
+    let spec = verify.spec<M, S, A>(m.clone())
+    let t0 = std.sys.Clock.now()
+    let found = spec.try_explore(.{ name: label.clone(), max_states: .Some(1_000_000u64) })
+    found.verdict.assert_proved()
+    let live = spec.try_liveness(found.space.clone(), .{ name: label.clone() })
+    let dt = std.sys.Clock.now() - t0
+    std.sys.Stdio.eprintln(fmt_verdict(label, m, live.clone(), found.space.states_len(), found.space.generated_edges(), dt))
+    if expect_ok {
+        live.assert_proved()
+    } else {
+        verify.breaks(label, live, .{}).assert_caught()
+    }
+}
+
+test "2a pressure flap E13-02" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let _ = run_safety("pressure.flap/E13-02.rising-edge", PressureFlapModel { mode: .BuggyRisingEdge, guards: 1u8, two_main: false }, false)
+        let _ = run_safety("pressure.flap/E13-02.per-guard", PressureFlapModel { mode: .BuggyPerGuard, guards: 2u8, two_main: true }, false)
+        let _ = run_safety("pressure.flap/mutant.vert-first", PressureFlapModel { mode: .MutantVertFirst, guards: 2u8, two_main: false }, false)
+        let _ = run_safety("pressure.flap/fixed(main+vert)", PressureFlapModel { mode: .Fixed, guards: 2u8, two_main: false }, true)
+        let _ = run_safety("pressure.flap/fixed(2xmain)", PressureFlapModel { mode: .Fixed, guards: 2u8, two_main: true }, true)
+        // Exact integer replay at 60 fps (16 ms/frame, 30 frames = 480 ms).
+        let (b8, b22, bv30, bc) = replay_exact_flap_60fps(false)
+        let (f8, f22, fv30, fc) = replay_exact_flap_60fps(true)
+        std.sys.Stdio.eprintln("[REPLAY] pressure.60fps | buggy: iso@8=$b8 iso@22=$b22 vert@30=$bv30 cuts=$bc | fixed: iso@8=$f8 iso@22=$f22 vert@30=$fv30 cuts=$fc")
+        assert b8 == 99u32 && b22 == 0u32 && bv30 == 0u32 && bc == 30u32
+        assert fc <= 5u32 && f22 > 200u32 && fv30 == 1000u32
+    }
+}
+
+test "2b pressure stale E13-01 liveness" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        run_live("pressure.stale/E13-01.silent", PressureStaleModel { mode: .BuggySilent }, false)
+        run_live("pressure.stale/E13-01.audio-only", PressureStaleModel { mode: .BuggyAudioOnly }, false)
+        run_live("pressure.stale/E13-01.refused-vert", PressureStaleModel { mode: .BuggyRefusedVert }, false)
+        run_live("pressure.stale/fixed", PressureStaleModel { mode: .Fixed }, true)
+    }
+}
+
+test "2c governor miss-burst ratchet E13-03" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let _ = run_safety("governor/E13-03.ratchet", GovernorModel { mode: .BuggyRatchet, max_bursts: 1u8 }, false)
+        let _ = run_safety("governor/E13-03.ratchet-paused", GovernorModel { mode: .BuggyRatchetPaused, max_bursts: 1u8 }, false)
+        let _ = run_safety("governor/E13-03.stray-120s", GovernorModel { mode: .BuggyStrayBackoff, max_bursts: 2u8 }, false)
+        let sp: verify.Space<GovState, GovAct, verify.Exact<GovernorModel, GovState>> = run_safety("governor/fixed(bursts=4)", GovernorModel { mode: .Fixed, max_bursts: 4u8 }, true)
+        // Non-vacuity: 4 distinct bursts still reach PREVIEW_PAUSED (level 4).
+        let saw_paused: bool = false
+        for i in 0u64..sp.states_len() {
+            let got: Option<GovState> = verify.Space.get_cloned<GovState, GovAct, verify.Exact<GovernorModel, GovState>>(sp, i)
+            if got is .Some(st) && st.preview == 4u8 { saw_paused = true }
+        }
+        assert saw_paused
+        // Exact 4-step replay: 1 burst + 3 quiet 1 s ticks pauses previews on 57417df8, stops at 30 fps on fixed.
+        let bm = GovernorModel { mode: .BuggyRatchet, max_bursts: 1u8 }
+        let fm = GovernorModel { mode: .Fixed, max_bursts: 1u8 }
+        let bs0: Vec<GovState> = []
+        verify.Model.init(bm, mut bs0)
+        let bs = bs0[0]
+        let fs = bs0[0]
+        let seq: Vec<GovAct> = [.MissBurst2, .Tick1s, .Tick1s, .Tick1s]
+        for k in 0u64..seq.len() {
+            bs = verify.Model.step(bm, bs, seq[k]) ?? bs
+            fs = verify.Model.step(fm, fs, seq[k]) ?? fs
+        }
+        assert bs.preview == 4u8 && fs.preview == 1u8
+        run_live("governor/fixed.liveness", GovernorModel { mode: .Fixed, max_bursts: 4u8 }, true)
+    }
+}
+
+test "3 recording lifecycle E07-01 and E07-04" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let _ = run_safety("record.timed/E07-01.commit-abort", TimedPauseModel { mode: .BuggyCommitAbort }, false)
+        let _ = run_safety("record.timed/E07-01.truncate", TimedPauseModel { mode: .BuggyTruncate }, false)
+        let _ = run_safety("record.timed/E07-01.silent-iso-loss", TimedPauseModel { mode: .BuggySilentIsoLoss }, false)
+        let _ = run_safety("record.timed/fixed", TimedPauseModel { mode: .Fixed }, true)
+        let _ = run_safety("record.commit/E07-04.early-ack", PendingCommitModel { mode: .BuggyEarlyAck }, false)
+        let _ = run_safety("record.commit/E07-04.lazy-crash-safe", PendingCommitModel { mode: .BuggyLazyCrashSafe }, false)
+        let _ = run_safety("record.commit/E07-04.stopped-iso", PendingCommitModel { mode: .BuggyStoppedIso }, false)
+        let _ = run_safety("record.commit/E07-04.split-wrong-take", PendingCommitModel { mode: .BuggySplitWrongTake }, false)
+        let _ = run_safety("record.commit/E07-04.redundant-fsync", PendingCommitModel { mode: .BuggyRedundantFsync }, false)
+        let _ = run_safety("record.commit/fixed", PendingCommitModel { mode: .Fixed }, true)
+    }
+}
+
+test "4 shared_frames ring E02-01, resize, withdraw, cover hold" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let _ = run_safety("shared_ring/E02-01.spin-size", SharedRingModel { mode: .BuggySpin, slots: 4u8, max_gen: 1u8, allow_cover: false, allow_withdraw: false }, false)
+        let _ = run_safety("shared_ring/E02-01.spin-release", SharedRingModel { mode: .BuggySpinOnRelease, slots: 4u8, max_gen: 1u8, allow_cover: false, allow_withdraw: false }, false)
+        let _ = run_safety("shared_ring/withdrawn-bail", SharedRingModel { mode: .BuggyWithdrawnBail, slots: 2u8, max_gen: 2u8, allow_cover: false, allow_withdraw: true }, false)
+        let _ = run_safety("shared_ring/mutant.no-ret-lease", SharedRingModel { mode: .MutantIgnoreRetiredLease, slots: 2u8, max_gen: 2u8, allow_cover: true, allow_withdraw: false }, false)
+        let _ = run_safety("shared_ring/mutant.no-dae-gate", SharedRingModel { mode: .MutantNoDaemonCoverGate, slots: 2u8, max_gen: 1u8, allow_cover: true, allow_withdraw: false }, false)
+        let _ = run_safety("shared_ring/mutant.ignore-rel-gen", SharedRingModel { mode: .MutantIgnoreReleaseGen, slots: 2u8, max_gen: 2u8, allow_cover: false, allow_withdraw: false }, false)
+        let _ = run_safety("shared_ring/fixed(4slots,cover)", SharedRingModel { mode: .Fixed, slots: 4u8, max_gen: 1u8, allow_cover: true, allow_withdraw: false }, true)
+        let _ = run_safety("shared_ring/fixed(2slots,2gen,cover,withdraw)", SharedRingModel { mode: .Fixed, slots: 2u8, max_gen: 2u8, allow_cover: true, allow_withdraw: true }, true)
+        let _ = run_safety("shared_ring/fixed(3slots,2gen,cover,withdraw)", SharedRingModel { mode: .Fixed, slots: 3u8, max_gen: 2u8, allow_cover: true, allow_withdraw: true }, true)
+    }
+}
+
+test "5 on_air crash-restore D01-17" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let _ = run_safety("on_air/D01-17.write-fail", OnAirModel { mode: .BuggyWriteFail }, false)
+        let _ = run_safety("on_air/D01-17.pre-draw-settled", OnAirModel { mode: .BuggyPreDrawSettled }, false)
+        let _ = run_safety("on_air/D01-17.partial-left", OnAirModel { mode: .BuggyPartialLeft }, false)
+        let _ = run_safety("on_air/mutant.auto-live", OnAirModel { mode: .MutantAutoLive }, false)
+        run_live("on_air/D01-17.stale-kept", OnAirModel { mode: .BuggyStaleKept }, false)
+        run_live("on_air/fixed(safety+live)", OnAirModel { mode: .Fixed }, true)
+    }
+}
+
+test "8 gpu generation recovery X02-22 and W04-01" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let _ = run_safety("gpu.gen/X02-22.early-take-drop", GpuGenModel { mode: .BuggyEarlyTakeDrop }, false)
+        let _ = run_safety("gpu.gen/X02-22.publish-order", GpuGenModel { mode: .BuggyPublishOrder }, false)
+        let _ = run_safety("gpu.gen/W04-01.presubmit-quarantine", GpuGenModel { mode: .BuggyPreSubmitQuarantine }, false)
+        let _ = run_safety("gpu.gen/mutant.stale-frame", GpuGenModel { mode: .MutantStaleFrame }, false)
+        let _ = run_safety("gpu.gen/mutant.late-repeat-loss", GpuGenModel { mode: .MutantLateRepeatLoss }, false)
+        run_live("gpu.gen/W04-01.stuck-quarantine-live", GpuGenModel { mode: .BuggyPreSubmitQuarantine, check_safety: false }, false)
+        run_live("gpu.gen/fixed(safety+live)", GpuGenModel { mode: .Fixed }, true)
+    }
+}

@@ -1013,7 +1013,7 @@ impl ClipPose {
     fn to_layer_clip(self) -> LayerClip {
         let size = [self.size[0].max(0.0), self.size[1].max(0.0)];
         let transform = Affine::translate(self.center[0], self.center[1])
-            .after(Affine::rotate(self.angle.to_degrees()))
+            .after(Affine::rotate(wrap_angle(self.angle).to_degrees()))
             .after(Affine::scale(self.scale))
             .after(Affine::scale_xy(self.across, 1.0))
             .after(Affine::translate(-size[0] / 2.0, -size[1] / 2.0));
@@ -1120,7 +1120,7 @@ impl MovePose {
     pub(crate) fn apply_to_layer<'a>(self, to: Layer<'a>) -> Layer<'a> {
         let size = [self.size[0].max(0.0), self.size[1].max(0.0)];
         let transform = Affine::translate(self.center[0], self.center[1])
-            .after(Affine::rotate(self.angle.to_degrees()))
+            .after(Affine::rotate(wrap_angle(self.angle).to_degrees()))
             .after(Affine::scale(self.scale))
             .after(Affine::scale_xy(self.across, 1.0))
             .after(Affine::translate(-size[0] / 2.0, -size[1] / 2.0));
@@ -1156,15 +1156,41 @@ impl MovePose {
     }
 }
 
+/// Wrap an angle in radians into `[-PI, PI]` in `f64` so extreme easings
+/// cannot lose precision past `2^27` or overflow `f32::to_degrees()`.
+fn wrap_angle(angle: f32) -> f32 {
+    use std::f64::consts::{PI, TAU};
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    if (-std::f32::consts::PI..=std::f32::consts::PI).contains(&angle) {
+        return angle;
+    }
+    ((f64::from(angle) + PI).rem_euclid(TAU) - PI) as f32
+}
+
 fn unwrap_angle(from: f32, to: f32) -> f32 {
-    let mut diff = to - from;
-    while diff > std::f32::consts::PI {
-        diff -= std::f32::consts::TAU;
+    use std::f64::consts::{PI, TAU};
+    if !from.is_finite() || !to.is_finite() {
+        return if to.is_finite() {
+            to
+        } else if from.is_finite() {
+            from
+        } else {
+            0.0
+        };
     }
-    while diff < -std::f32::consts::PI {
-        diff += std::f32::consts::TAU;
+    let diff = f64::from(to) - f64::from(from);
+    let f32_pi = f64::from(std::f32::consts::PI);
+    if (-f32_pi..=f32_pi).contains(&diff) {
+        return to;
     }
-    from + diff
+    // Constant-time reduction in f64: repeated `diff ± TAU` in f32 stalls
+    // forever once `|diff| >= 2^27` (where half-ULP exceeds `TAU`), and
+    // `to - from` in f32 can overflow for opposite-sign extremes.
+    let wrapped = (diff + PI).rem_euclid(TAU) - PI;
+    let out = (f64::from(from) + wrapped) as f32;
+    if out.is_finite() { out } else { to }
 }
 
 fn eval_scalar(
@@ -1175,26 +1201,30 @@ fn eval_scalar(
     elapsed_ns: i64,
     duration_ns: i64,
 ) -> (f32, f32) {
-    if let Easing::Spring {
+    let (value, velocity) = if let Easing::Spring {
         stiffness,
         damping,
         mass,
     } = easing
     {
         let t_sec = (elapsed_ns.max(0) as f64 / 1e9) as f32;
-        return isocast_protocol::spring_eval(stiffness, damping, mass, t_sec, from, vel0, to);
-    }
-    if duration_ns <= 0 || elapsed_ns >= duration_ns {
-        return (to, 0.0);
-    }
-    if elapsed_ns <= 0 {
-        return (from, 0.0);
-    }
-    let dur_sec = (duration_ns as f64 / 1e9) as f32;
-    let p = (elapsed_ns as f64 / duration_ns as f64).clamp(0.0, 1.0) as f32;
-    let t = easing.apply(p);
-    let delta = to - from;
-    (from + delta * t, delta * easing.derivative(p) / dur_sec)
+        isocast_protocol::spring_eval(stiffness, damping, mass, t_sec, from, vel0, to)
+    } else if duration_ns <= 0 || elapsed_ns >= duration_ns {
+        (to, 0.0)
+    } else if elapsed_ns <= 0 {
+        (from, 0.0)
+    } else {
+        let dur_sec = (duration_ns as f64 / 1e9) as f32;
+        let p = (elapsed_ns as f64 / duration_ns as f64).clamp(0.0, 1.0) as f32;
+        let t = easing.apply(p);
+        let delta = to - from;
+        (from + delta * t, delta * easing.derivative(p) / dur_sec)
+    };
+    let fallback = if to.is_finite() { to } else { 0.0 };
+    (
+        if value.is_finite() { value } else { fallback },
+        if velocity.is_finite() { velocity } else { 0.0 },
+    )
 }
 
 fn eval_pose(
@@ -1394,7 +1424,7 @@ impl ActiveMove {
             .iter()
             .map(|item| {
                 let local = (elapsed_total - item.delay_ns).max(0);
-                let (pose, vel) = eval_pose(
+                let (mut pose, vel) = eval_pose(
                     &item.start_pose,
                     &item.start_vel,
                     &item.target_pose,
@@ -1402,6 +1432,10 @@ impl ActiveMove {
                     local,
                     item.item_dur_ns,
                 );
+                pose.angle = wrap_angle(pose.angle);
+                if let Some(clip) = &mut pose.clip {
+                    clip.angle = wrap_angle(clip.angle);
+                }
                 (item.identity.clone(), pose, vel)
             })
             .collect()
@@ -2531,5 +2565,78 @@ mod tests {
             "only_b faded out: {}",
             only_b_end.opacity
         );
+    }
+
+    #[test]
+    fn unwrap_angle_and_extreme_move_interrupt_stay_finite_without_hanging() {
+        use std::f32::consts::{PI, TAU};
+        assert_eq!(unwrap_angle(0.0, 0.5), 0.5);
+        assert_eq!(unwrap_angle(0.0, PI), PI);
+        assert_eq!(unwrap_angle(0.0, -PI), -PI);
+        assert!((unwrap_angle(0.1, 0.1 + 3.0 * TAU + 0.2) - 0.3).abs() < 1e-5);
+        assert!((unwrap_angle(0.1, 0.1 - 3.0 * TAU - 0.2) + 0.1).abs() < 1e-5);
+        for extreme in [1e9_f32, -1e9, f32::MAX, f32::MIN] {
+            let wrapped = unwrap_angle(0.0, extreme);
+            assert!(
+                wrapped.is_finite() && (-PI..=PI).contains(&wrapped),
+                "{extreme}: {wrapped}"
+            );
+            assert!(unwrap_angle(extreme, 0.0).is_finite(), "{extreme}");
+        }
+        assert!(unwrap_angle(-f32::MAX, f32::MAX).is_finite());
+        assert!((-PI..=PI).contains(&wrap_angle(1e38)));
+        assert_eq!(wrap_angle(f32::NAN), 0.0);
+        assert_eq!(unwrap_angle(f32::INFINITY, 1.0), 1.0);
+        assert_eq!(unwrap_angle(f32::NEG_INFINITY, -1.0), -1.0);
+        assert_eq!(unwrap_angle(f32::NAN, 0.25), 0.25);
+        assert_eq!(unwrap_angle(0.25, f32::NAN), 0.25);
+        assert_eq!(unwrap_angle(0.25, f32::INFINITY), 0.25);
+        assert_eq!(unwrap_angle(f32::NAN, f32::NAN), 0.0);
+
+        for y in [1e9_f32, 1e38] {
+            let mut tracker = MoveTracker::default();
+            let t0 = crate::Time::from_nanos(1_000_000_000);
+            let t_mid = t0 + std::time::Duration::from_millis(500);
+            let t_after = t_mid + std::time::Duration::from_millis(250);
+            let easing = Easing::CubicBezier([0.5, y, 0.5, y]);
+            let scene_a = || {
+                vec![MoveEntry {
+                    identity: id("shared"),
+                    layer: layer(0.0, 0.0, 100.0, 0.0, 1.0),
+                    anim: None,
+                }]
+            };
+            let scene_b = || {
+                vec![MoveEntry {
+                    identity: id("shared"),
+                    layer: layer(0.0, 0.0, 100.0, 90.0, 1.0),
+                    anim: None,
+                }]
+            };
+            let spec_ab = MoveSpec {
+                began: t0,
+                duration_ms: 1000,
+                easing,
+                stagger_ms: 0,
+                freeze_before: false,
+            };
+            let spec_ba = MoveSpec {
+                began: t_mid,
+                duration_ms: 1000,
+                easing,
+                stagger_ms: 0,
+                freeze_before: false,
+            };
+            let _ = tracker.evaluate(spec_ab, t_mid, scene_a(), scene_b());
+            let _ = tracker.evaluate(spec_ba, t_mid, scene_b(), scene_a());
+            let out = tracker.evaluate(spec_ba, t_after, scene_b(), scene_a());
+            assert!(out[0].transform.0.iter().all(|v| v.is_finite()), "y={y}");
+            let (pose, vel) = tracker.sample_item(&id("shared"), t_after).unwrap();
+            assert!(pose.angle.is_finite() && vel.angle.is_finite(), "y={y}");
+            let t_end = t_mid + std::time::Duration::from_millis(1000);
+            let out_end = tracker.evaluate(spec_ba, t_end, scene_b(), scene_a());
+            let end_angle = Placement::of(out_end[0].transform, out_end[0].size).angle;
+            assert!(end_angle.abs() < 1e-5, "y={y}: {end_angle}");
+        }
     }
 }

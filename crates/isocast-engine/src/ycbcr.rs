@@ -9,6 +9,7 @@ use crate::gpu::Gpu;
 /// 2×2 block of pixels.
 const SHADER: &str = r#"
 @group(0) @binding(0) var picture: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
 
 struct Varyings {
     @builtin(position) position: vec4<f32>,
@@ -32,7 +33,8 @@ fn luma(rgb: vec3<f32>) -> f32 {
 
 fn texel(at: vec2<i32>) -> vec3<f32> {
     let last = vec2<i32>(textureDimensions(picture)) - vec2<i32>(1);
-    return textureLoad(picture, clamp(at, vec2<i32>(0), last), 0).rgb;
+    let rgb = textureLoad(picture, clamp(at, vec2<i32>(0), last), 0).rgb;
+    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 @fragment
@@ -43,9 +45,15 @@ fn fs_luma(in: Varyings) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_chroma(in: Varyings) -> @location(0) vec4<f32> {
-    let at = vec2<i32>(in.position.xy) * 2;
-    let rgb = (texel(at) + texel(at + vec2<i32>(1, 0)) + texel(at + vec2<i32>(0, 1))
-        + texel(at + vec2<i32>(1, 1))) * 0.25;
+    // `in.position.xy` is `(cx + 0.5, cy + 0.5)`, so doubling lands on the
+    // exact centre of the 2×2 block `(2*cx + 1, 2*cy + 1)`; ClampToEdge
+    // matches edge-clamped 2×2 averaging on odd dimensions too.
+    let uv = (in.position.xy * 2.0) / vec2<f32>(textureDimensions(picture));
+    let rgb = clamp(
+        textureSampleLevel(picture, smp, uv, 0.0).rgb,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
     let y = luma(rgb);
     let cb = (rgb.b - y) / (2.0 * (1.0 - KB));
     let cr = (rgb.r - y) / (2.0 * (1.0 - KR));
@@ -54,16 +62,25 @@ fn fs_chroma(in: Varyings) -> @location(0) vec4<f32> {
 "#;
 
 /// The passes that convert a picture into a frame's Y'CbCr planes.
+#[derive(Clone)]
 pub struct ToYCbCr {
     layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     luma: wgpu::RenderPipeline,
     chroma: wgpu::RenderPipeline,
 }
 
 impl ToYCbCr {
     pub fn new(gpu: &Gpu) -> Self {
+        if let Some(cached) = gpu.to_ycbcr.get() {
+            return cached.clone();
+        }
         #[cfg(windows)]
         let _build = gpu.pipeline_build_guard();
+        gpu.to_ycbcr.get_or_init(|| Self::build(gpu)).clone()
+    }
+
+    fn build(gpu: &Gpu) -> Self {
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("to ycbcr"),
@@ -71,16 +88,32 @@ impl ToYCbCr {
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("to ycbcr"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("to ycbcr"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("to ycbcr"),
@@ -118,6 +151,7 @@ impl ToYCbCr {
             luma: pipeline("fs_luma", wgpu::TextureFormat::R8Unorm),
             chroma: pipeline("fs_chroma", wgpu::TextureFormat::Rg8Unorm),
             layout,
+            sampler,
         }
     }
 
@@ -128,10 +162,16 @@ impl ToYCbCr {
         gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("to ycbcr"),
             layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
         })
     }
 

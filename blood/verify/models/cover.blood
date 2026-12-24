@@ -1,0 +1,421 @@
+/// Model 1a: `isocast_engine::cover::Cover` (`crates/isocast-engine/src/cover.rs:60-95, 206-214`).
+///
+/// Two concurrent callers interleave the individual atomic and `spans.lock()`
+/// steps of `Cover::on(now, mute=true)` and `Cover::off(now)` with possibly
+/// out-of-order timestamps captured before entry (audit finding E14-02).
+///
+/// `57417df8` runs `on`/`off` without a writer mutex, updates `muted_at` after
+/// `muted_until = ON`, unconditionally CASes `muted_until` in `off()`, uses
+/// caller-supplied `muted_at` as `last_mute()`, and locks `spans` after the
+/// atomic swaps. The fixed design serializes `on`/`off` under a leaf mutex
+/// (readers stay lock-free, so every intermediate atomic store is still
+/// checked), clamps `now` monotonically, stores `muted_at` before
+/// `muted_until = ON`, bumps a monotonic `mute_gen` after `muted_until = ON`,
+/// gates `muted_until` clearing on `changed`, and updates `spans` under the
+/// same lock before publishing `until = ON`.
+namespace isocast_verify
+
+pub const COVER_NEVER: u8 = 0u8
+pub const COVER_ON: u8 = 15u8
+
+/// Which defect slice to check on `CoverGateModel` so each E14-02 race yields
+/// its own minimal counterexample trace; `Fixed` enables every invariant.
+@derive(Copy, Eq, Hash)
+pub enum CoverGateMode {
+    /// `57417df8` code, checking only quiescent `is_on() => is_muting()`.
+    BuggyMicUnmuted,
+    /// `57417df8` code, checking only quiescent `spans` integrity (orphan/inverted).
+    BuggyOrphanSpan,
+    /// `57417df8` code, checking only lock-free `muted_at()` != NEVER while muting.
+    BuggyMutedAtOrder,
+    /// `57417df8` code, checking only monotonic `last_mute()`.
+    BuggyLastMuteRegress,
+    /// Leaf-mutex + monotonic `now` + `mute_gen` + ordered stores; all checks on.
+    Fixed,
+}
+
+/// Program counter of one thread inside `Cover::on` or `Cover::off`.
+@derive(Copy, Eq, Hash)
+pub enum GatePc {
+    Idle,
+    // Shared/buggy `on(t, true)` steps (fixed enters via OnLock).
+    OnLock,
+    OnStoreMutedAt,
+    OnSwapMute,
+    OnBumpMuteGen,
+    OnPushSpan,
+    OnSwapUntil,
+    OnBumpTimes,
+    OnUnlock,
+    // `off(t)` steps.
+    OffLock,
+    OffCasUntil,
+    OffCasMute,
+    OffCloseSpan,
+    OffUnlock,
+}
+
+/// Per-thread local variables.
+@derive(Copy, Eq, Hash)
+pub struct GateThread {
+    pub pc: GatePc,
+    pub ts: u8,
+    pub muted: bool,
+    pub changed: bool,
+}
+
+/// Up to 4 spans packed in `u32`: byte `i` holds `(start << 4) | end`, where
+/// `end == 0` means `None` (open) and timestamps are `1..=6`.
+@derive(Copy, Eq, Hash)
+pub struct CoverGateState {
+    pub until: u8,
+    pub muted_until: u8,
+    pub muted_at: u8,
+    pub mute_gen: u8,
+    pub max_last_mute: u8,
+    pub last_ts: u8,
+    pub times: u8,
+    pub gate_lock: u8, // 0 = free, 1 = T0, 2 = T1
+    pub spans: u32,
+    pub span_len: u8,
+    pub next_ts: u8,
+    pub ops_left: u8,
+    pub t0: GateThread,
+    pub t1: GateThread,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CoverGateAct {
+    StartOn { who: u8 },
+    StartOff { who: u8 },
+    Step { who: u8, pc: GatePc },
+    /// Pre-capture a stale earlier timestamp (models preemption between `now()` and `on()`).
+    StartOnStale { who: u8 },
+}
+
+@derive(Copy)
+pub struct CoverGateModel {
+    pub mode: CoverGateMode,
+    pub max_ops: u8,
+}
+
+priv fn span_get(spans: u32, idx: u8) -> (u8, u8) {
+    let b = ((spans >> (idx.to_u32() * 8u32)) & 0xffu32).to_u8()
+    (b >> 4u8, b & 0x0fu8)
+}
+
+priv fn span_set(spans: u32, idx: u8, start: u8, end: u8) -> u32 {
+    let sh = idx.to_u32() * 8u32
+    let b = (((start & 0x0fu8) << 4u8) | (end & 0x0fu8)).to_u32()
+    (spans & ~(0xffu32 << sh)) | (b << sh)
+}
+
+priv fn gate_is_fixed(mode: CoverGateMode) -> bool {
+    mode is .Fixed
+}
+
+priv fn gate_idle() -> GateThread {
+    GateThread { pc: .Idle, ts: 0u8, muted: false, changed: false }
+}
+
+priv fn gate_get(s: CoverGateState, who: u8) -> GateThread {
+    if who == 0u8 { s.t0 } else { s.t1 }
+}
+
+priv fn gate_put(mut s: CoverGateState, who: u8, th: GateThread) {
+    if who == 0u8 { s.t0 = th } else { s.t1 = th }
+}
+
+priv fn gate_last_mute(fixed: bool, s: CoverGateState) -> u8 {
+    if fixed { s.mute_gen } else { s.muted_at }
+}
+
+priv fn gate_can_step(s: CoverGateState, who: u8) -> bool {
+    let th = gate_get(s, who)
+    match th.pc {
+        .Idle => false,
+        .OnLock | .OffLock => s.gate_lock == 0u8,
+        _ => true,
+    }
+}
+
+priv fn gate_step_thread(fixed: bool, mut s: CoverGateState, who: u8) {
+    let th = gate_get(s, who)
+    let id = who + 1u8
+    match th.pc {
+        .Idle => {},
+        .OnLock => {
+            s.gate_lock = id
+            let clamped = if th.ts < s.last_ts { s.last_ts } else { th.ts }
+            s.last_ts = clamped
+            th.ts = clamped
+            th.muted = s.muted_until != COVER_ON
+            th.pc = if th.muted { .OnStoreMutedAt } else { .OnPushSpan }
+        },
+        .OnStoreMutedAt => {
+            if th.muted {
+                s.muted_at = th.ts
+            }
+            th.pc = if fixed { .OnSwapMute } else { .OnSwapUntil }
+        },
+        .OnSwapMute => {
+            if fixed {
+                s.muted_until = COVER_ON
+                th.pc = .OnBumpMuteGen
+            } else {
+                let prev = s.muted_until
+                s.muted_until = COVER_ON
+                th.muted = prev != COVER_ON
+                th.pc = if th.muted { .OnStoreMutedAt } else { .OnSwapUntil }
+            }
+        },
+        .OnBumpMuteGen => {
+            s.mute_gen += 1u8
+            th.pc = .OnPushSpan
+        },
+        .OnPushSpan => {
+            if fixed {
+                th.changed = s.until != COVER_ON
+                if th.changed && s.span_len < 4u8 {
+                    s.spans = span_set(s.spans, s.span_len, th.ts, 0u8)
+                    s.span_len += 1u8
+                }
+                th.pc = .OnSwapUntil
+            } else {
+                if th.changed && s.span_len < 4u8 {
+                    s.spans = span_set(s.spans, s.span_len, th.ts, 0u8)
+                    s.span_len += 1u8
+                }
+                th = gate_idle()
+            }
+        },
+        .OnSwapUntil => {
+            if fixed {
+                s.until = COVER_ON
+                th.pc = if th.changed || th.muted { .OnBumpTimes } else { .OnUnlock }
+            } else {
+                let prev = s.until
+                s.until = COVER_ON
+                th.changed = prev != COVER_ON
+                th.pc = if th.changed || th.muted { .OnBumpTimes } else { .Idle }
+                if th.pc is .Idle { th = gate_idle() }
+            }
+        },
+        .OnBumpTimes => {
+            s.times += 1u8
+            if fixed {
+                th.pc = .OnUnlock
+            } else if th.changed {
+                th.pc = .OnPushSpan
+            } else {
+                th = gate_idle()
+            }
+        },
+        .OnUnlock => {
+            s.gate_lock = 0u8
+            th = gate_idle()
+        },
+        .OffLock => {
+            s.gate_lock = id
+            let clamped = if th.ts < s.last_ts { s.last_ts } else { th.ts }
+            s.last_ts = clamped
+            th.ts = clamped
+            th.pc = .OffCasUntil
+        },
+        .OffCasUntil => {
+            if s.until == COVER_ON {
+                s.until = th.ts
+                th.changed = true
+            } else {
+                th.changed = false
+            }
+            if fixed {
+                th.pc = if th.changed { .OffCasMute } else { .OffUnlock }
+            } else {
+                // 57417df8 cover.rs:88-90: unconditional CAS on muted_until.
+                th.pc = .OffCasMute
+            }
+        },
+        .OffCasMute => {
+            if s.muted_until == COVER_ON {
+                s.muted_until = th.ts
+            }
+            if th.changed {
+                th.pc = .OffCloseSpan
+            } else if fixed {
+                th.pc = .OffUnlock
+            } else {
+                th = gate_idle()
+            }
+        },
+        .OffCloseSpan => {
+            if s.span_len > 0u8 {
+                let last = s.span_len - 1u8
+                let (st, _en) = span_get(s.spans, last)
+                s.spans = span_set(s.spans, last, st, th.ts)
+            }
+            if fixed {
+                th.pc = .OffUnlock
+            } else {
+                th = gate_idle()
+            }
+        },
+        .OffUnlock => {
+            s.gate_lock = 0u8
+            th = gate_idle()
+        },
+    }
+    let lm = gate_last_mute(fixed, s)
+    if lm > s.max_last_mute { s.max_last_mute = lm }
+    gate_put(mut s, who, th)
+}
+
+impl verify.Named<CoverGateAct> for CoverGateModel {
+    fn action_name(_m: Self, a: CoverGateAct) -> str {
+        match a {
+            .StartOn { who } => "t${who}:on",
+            .StartOff { who } => "t${who}:off",
+            .StartOnStale { who } => "t${who}:on(stale=1)",
+            .Step { who, pc } => {
+                let tag = match pc {
+                    .Idle => "idle",
+                    .OnLock => "lock",
+                    .OnStoreMutedAt => "store_muted_at",
+                    .OnSwapMute => "swap_mute",
+                    .OnBumpMuteGen => "bump_mute_gen",
+                    .OnPushSpan => "push_span",
+                    .OnSwapUntil => "swap_until",
+                    .OnBumpTimes => "bump_times",
+                    .OnUnlock => "unlock",
+                    .OffLock => "lock",
+                    .OffCasUntil => "cas_until",
+                    .OffCasMute => "cas_mute",
+                    .OffCloseSpan => "close_span",
+                    .OffUnlock => "unlock",
+                }
+                "t${who}:${tag}"
+            },
+        }
+    }
+}
+
+impl verify.Model<CoverGateState, CoverGateAct> for CoverGateModel {
+    fn init(m: Self, mut out: Vec<CoverGateState>) {
+        out.push(CoverGateState {
+            until: COVER_NEVER,
+            muted_until: COVER_NEVER,
+            muted_at: COVER_NEVER,
+            mute_gen: 0u8,
+            max_last_mute: 0u8,
+            last_ts: 0u8,
+            times: 0u8,
+            gate_lock: 0u8,
+            spans: 0u32,
+            span_len: 0u8,
+            next_ts: 2u8,
+            ops_left: m.max_ops,
+            t0: gate_idle(),
+            t1: gate_idle(),
+        })
+    }
+
+    fn actions(_m: Self, s: CoverGateState, mut out: Vec<CoverGateAct>) {
+        for who in 0u8..2u8 {
+            if gate_can_step(s, who) {
+                out.push(.Step { who, pc: gate_get(s, who).pc })
+            } else if (gate_get(s, who).pc is .Idle) && s.ops_left > 0u8 {
+                out.push(.StartOn { who })
+                out.push(.StartOff { who })
+                if s.next_ts > 2u8 {
+                    out.push(.StartOnStale { who })
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: CoverGateState, a: CoverGateAct) -> Option<CoverGateState> {
+        let fixed = gate_is_fixed(m.mode)
+        let ns = s
+        match a {
+            .StartOn { who } => {
+                if !(gate_get(ns, who).pc is .Idle) || ns.ops_left == 0u8 { return .None }
+                let pc: GatePc = if fixed { .OnLock } else { .OnSwapMute }
+                let th = GateThread { pc, ts: ns.next_ts, muted: false, changed: false }
+                ns.next_ts += 1u8
+                ns.ops_left -= 1u8
+                gate_put(mut ns, who, th)
+            },
+            .StartOnStale { who } => {
+                if !(gate_get(ns, who).pc is .Idle) || ns.ops_left == 0u8 || ns.next_ts <= 2u8 { return .None }
+                let pc: GatePc = if fixed { .OnLock } else { .OnSwapMute }
+                let th = GateThread { pc, ts: 1u8, muted: false, changed: false }
+                ns.ops_left -= 1u8
+                gate_put(mut ns, who, th)
+            },
+            .StartOff { who } => {
+                if !(gate_get(ns, who).pc is .Idle) || ns.ops_left == 0u8 { return .None }
+                let pc: GatePc = if fixed { .OffLock } else { .OffCasUntil }
+                let th = GateThread { pc, ts: ns.next_ts, muted: false, changed: false }
+                ns.next_ts += 1u8
+                ns.ops_left -= 1u8
+                gate_put(mut ns, who, th)
+            },
+            .Step { who, pc } => {
+                if !gate_can_step(ns, who) || gate_get(ns, who).pc != pc { return .None }
+                gate_step_thread(fixed, mut ns, who)
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: CoverGateState, mut broken: Vec<verify.FailureId>) {
+        let fixed = gate_is_fixed(m.mode)
+        let quiet = (s.t0.pc is .Idle) && (s.t1.pc is .Idle)
+        let all = m.mode is .Fixed
+
+        if (all || (m.mode is .BuggyMutedAtOrder)) && s.muted_until == COVER_ON && s.muted_at == COVER_NEVER {
+            broken.push(inv("cover.gate", "muted-at-never-while-muting"))
+        }
+        if (all || (m.mode is .BuggyLastMuteRegress)) && gate_last_mute(fixed, s) < s.max_last_mute {
+            broken.push(inv("cover.gate", "last-mute-regressed"))
+        }
+        if quiet && (all || (m.mode is .BuggyMicUnmuted)) {
+            if s.until == COVER_ON && s.muted_until != COVER_ON {
+                broken.push(inv("cover.gate", "mic-unmuted-while-covered"))
+            }
+            if s.until != COVER_ON && s.muted_until == COVER_ON {
+                broken.push(inv("cover.gate", "mic-stuck-muted-while-uncovered"))
+            }
+        }
+        if quiet && (all || (m.mode is .BuggyOrphanSpan)) {
+            let prev_end: u8 = 0u8
+            for i in 0u8..s.span_len {
+                let (st, en) = span_get(s.spans, i)
+                let is_last = i + 1u8 == s.span_len
+                if !is_last && en == 0u8 {
+                    broken.push(inv("cover.gate", "orphan-unclosed-span"))
+                } else if en != 0u8 && en < st {
+                    broken.push(inv("cover.gate", "inverted-span"))
+                } else if st < prev_end {
+                    broken.push(inv("cover.gate", "overlapping-span"))
+                }
+                if en != 0u8 { prev_end = en }
+            }
+            if s.until == COVER_ON {
+                if s.span_len == 0u8 || span_get(s.spans, s.span_len - 1u8).1 != 0u8 {
+                    broken.push(inv("cover.gate", "covered-without-open-span"))
+                }
+            } else if s.span_len > 0u8 && span_get(s.spans, s.span_len - 1u8).1 == 0u8 {
+                broken.push(inv("cover.gate", "orphan-unclosed-span"))
+            }
+        }
+        if all && quiet && s.gate_lock != 0u8 {
+            broken.push(inv("cover.gate", "lock-leaked"))
+        }
+        // In fixed mode, lock-free readers also never see `until == ON` with an empty/closed span
+        // or `until == ON` without `muted_until == ON` (since `on` mutes before `until = ON`).
+        if all && s.until == COVER_ON && s.muted_until != COVER_ON {
+            broken.push(inv("cover.gate", "live-mic-window-while-covered"))
+        }
+    }
+}

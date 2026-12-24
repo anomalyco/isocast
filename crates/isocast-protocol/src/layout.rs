@@ -320,7 +320,10 @@ fn parse_number(text: &str) -> Option<f32> {
         && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
         && digits.chars().filter(|c| *c == '.').count() <= 1
         && digits != ".";
-    plain.then(|| text.parse().ok()).flatten()
+    plain
+        .then(|| text.parse::<f32>().ok())
+        .flatten()
+        .filter(|v| v.is_finite())
 }
 
 /// Lengths for the four sides, as CSS's `margin`, `padding` and `inset`
@@ -417,6 +420,35 @@ pub enum GridTrack {
     Repeat(GridRepeat, Vec<TrackSize>),
 }
 
+/// Most explicit tracks, `repeat()` count, `span`, or grid line magnitude on
+/// one axis, keeping the layout engine's dense occupancy grid bounded.
+pub const MAX_GRID_TRACKS: u16 = 1000;
+
+/// Smallest fixed pixel size allowed on a track inside `repeat(auto-fill, ...)`
+/// or `repeat(auto-fit, ...)`.
+pub const MIN_AUTO_REPEAT_PX: f32 = 1.0;
+
+/// Smallest fixed percentage size allowed on a track inside
+/// `repeat(auto-fill, ...)` or `repeat(auto-fit, ...)`, so at most
+/// [`MAX_GRID_TRACKS`] repetitions fit in 100%.
+pub const MIN_AUTO_REPEAT_PERCENT: f32 = 100.0 / MAX_GRID_TRACKS as f32;
+
+impl TrackSize {
+    /// Whether at least one bound is a definite pixel or percentage length,
+    /// as CSS Grid requires on every track of an axis with `auto-fill` or
+    /// `auto-fit`.
+    pub fn has_fixed_component(self) -> bool {
+        match self {
+            Self::Px(_) | Self::Percent(_) => true,
+            Self::MinMax(min, max) => {
+                matches!(min, TrackMin::Px(_) | TrackMin::Percent(_))
+                    || matches!(max, TrackMax::Px(_) | TrackMax::Percent(_))
+            }
+            Self::Fr(_) | Self::Auto | Self::MinContent | Self::MaxContent => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridRepeat {
     Count(u16),
@@ -438,7 +470,10 @@ impl GridTracks {
 }
 
 fn parse_tracks(text: &str) -> Result<Vec<GridTrack>, String> {
+    let max_tracks = usize::from(MAX_GRID_TRACKS);
     let mut out = Vec::new();
+    let mut total_tracks = 0usize;
+    let mut has_auto_repeat = false;
     let mut rest = text.trim();
     if rest.is_empty() {
         return Err("no tracks".into());
@@ -448,9 +483,7 @@ fn parse_tracks(text: &str) -> Result<Vec<GridTrack>, String> {
         rest = after.trim_start();
         match word.strip_prefix("repeat(") {
             Some(inner) => {
-                let inner = inner
-                    .strip_suffix(')')
-                    .expect("a word ends with its parenthesis");
+                let inner = inner.strip_suffix(')').ok_or_else(|| not_track(word))?;
                 let (count, sizes) = inner
                     .split_once(',')
                     .ok_or_else(|| format!("{word:?} needs a count and sizes"))?;
@@ -458,11 +491,11 @@ fn parse_tracks(text: &str) -> Result<Vec<GridTrack>, String> {
                     "auto-fill" => GridRepeat::AutoFill,
                     "auto-fit" => GridRepeat::AutoFit,
                     n => match n.parse::<u16>() {
-                        Ok(n) if n >= 1 => GridRepeat::Count(n),
+                        Ok(n) if (1..=MAX_GRID_TRACKS).contains(&n) => GridRepeat::Count(n),
                         _ => {
                             return Err(format!(
-                                "{n:?} is not a repeat count (a whole number from 1, \
-                                 auto-fill or auto-fit)"
+                                "{n:?} is not a repeat count (a whole number from 1 to \
+                                 {MAX_GRID_TRACKS}, auto-fill or auto-fit)"
                             ));
                         }
                     },
@@ -473,16 +506,93 @@ fn parse_tracks(text: &str) -> Result<Vec<GridTrack>, String> {
                     return Err(format!("{word:?} repeats no sizes"));
                 }
                 while !sizes.is_empty() {
+                    if tracks.len() >= max_tracks {
+                        return Err(format!("at most {MAX_GRID_TRACKS} tracks per axis"));
+                    }
                     let (size, after) = next_word(sizes)?;
                     tracks.push(parse_track(size)?);
                     sizes = after.trim_start();
                 }
+                let added = match count {
+                    GridRepeat::Count(n) => usize::from(n).saturating_mul(tracks.len()),
+                    GridRepeat::AutoFill | GridRepeat::AutoFit => {
+                        if has_auto_repeat {
+                            return Err(
+                                "only one auto-fill or auto-fit repeat() is allowed per axis"
+                                    .into(),
+                            );
+                        }
+                        has_auto_repeat = true;
+                        tracks.len()
+                    }
+                };
+                total_tracks = total_tracks.saturating_add(added);
+                if total_tracks > max_tracks {
+                    return Err(format!("at most {MAX_GRID_TRACKS} tracks per axis"));
+                }
                 out.push(GridTrack::Repeat(count, tracks));
             }
-            None => out.push(GridTrack::Size(parse_track(word)?)),
+            None => {
+                total_tracks = total_tracks.saturating_add(1);
+                if total_tracks > max_tracks {
+                    return Err(format!("at most {MAX_GRID_TRACKS} tracks per axis"));
+                }
+                out.push(GridTrack::Size(parse_track(word)?));
+            }
+        }
+    }
+    if has_auto_repeat {
+        for entry in &out {
+            let (is_auto, sizes) = match entry {
+                GridTrack::Size(size) => (false, std::slice::from_ref(size)),
+                GridTrack::Repeat(GridRepeat::Count(_), sizes) => (false, sizes.as_slice()),
+                GridTrack::Repeat(GridRepeat::AutoFill | GridRepeat::AutoFit, sizes) => {
+                    (true, sizes.as_slice())
+                }
+            };
+            for &size in sizes {
+                if !size.has_fixed_component() {
+                    return Err(
+                        "auto-fill and auto-fit require every track on the axis to have a fixed \
+                         px or % size (or minmax() with one)"
+                            .into(),
+                    );
+                }
+                if is_auto && !valid_auto_repeat_size(size) {
+                    return Err(format!(
+                        "auto-fill and auto-fit tracks must be at least {MIN_AUTO_REPEAT_PX}px \
+                         or {MIN_AUTO_REPEAT_PERCENT}%"
+                    ));
+                }
+            }
         }
     }
     Ok(out)
+}
+
+fn valid_auto_repeat_size(size: TrackSize) -> bool {
+    let ok_px = |px: f32| px.is_finite() && px >= MIN_AUTO_REPEAT_PX;
+    let ok_pct = |pct: f32| pct.is_finite() && pct >= MIN_AUTO_REPEAT_PERCENT;
+    match size {
+        TrackSize::Px(px) => ok_px(px),
+        TrackSize::Percent(pct) => ok_pct(pct),
+        TrackSize::MinMax(min, max) => {
+            let min_ok = match min {
+                TrackMin::Px(px) => ok_px(px),
+                TrackMin::Percent(pct) => ok_pct(pct),
+                TrackMin::Auto | TrackMin::MinContent | TrackMin::MaxContent => false,
+            };
+            let max_ok = match max {
+                TrackMax::Px(px) => ok_px(px),
+                TrackMax::Percent(pct) => ok_pct(pct),
+                TrackMax::Fr(_) | TrackMax::Auto | TrackMax::MinContent | TrackMax::MaxContent => {
+                    false
+                }
+            };
+            min_ok || max_ok
+        }
+        TrackSize::Fr(_) | TrackSize::Auto | TrackSize::MinContent | TrackSize::MaxContent => false,
+    }
 }
 
 /// The first word of `text` (which starts with one), keeping a
@@ -509,13 +619,17 @@ fn next_word(text: &str) -> Result<(&str, &str), String> {
 
 fn parse_track(word: &str) -> Result<TrackSize, String> {
     if let Some(inner) = word.strip_prefix("minmax(") {
-        let inner = inner
-            .strip_suffix(')')
-            .ok_or_else(|| format!("{word:?} is not a track size"))?;
+        let inner = inner.strip_suffix(')').ok_or_else(|| not_track(word))?;
         let (min, max) = inner
             .split_once(',')
             .ok_or_else(|| format!("{word:?} needs a least and a most size"))?;
-        let min = match parse_track(min.trim())? {
+        let min = min.trim();
+        if min.starts_with("minmax(") {
+            return Err(format!(
+                "the least size in {word:?} can't be a fraction (fr) or minmax()"
+            ));
+        }
+        let min = match parse_simple_track(min)? {
             TrackSize::Px(px) => TrackMin::Px(px),
             TrackSize::Percent(percent) => TrackMin::Percent(percent),
             TrackSize::Auto => TrackMin::Auto,
@@ -527,7 +641,11 @@ fn parse_track(word: &str) -> Result<TrackSize, String> {
                 ));
             }
         };
-        let max = match parse_track(max.trim())? {
+        let max = max.trim();
+        if max.starts_with("minmax(") {
+            return Err(format!("minmax() inside {word:?}"));
+        }
+        let max = match parse_simple_track(max)? {
             TrackSize::Px(px) => TrackMax::Px(px),
             TrackSize::Percent(percent) => TrackMax::Percent(percent),
             TrackSize::Fr(fr) => TrackMax::Fr(fr),
@@ -538,6 +656,10 @@ fn parse_track(word: &str) -> Result<TrackSize, String> {
         };
         return Ok(TrackSize::MinMax(min, max));
     }
+    parse_simple_track(word)
+}
+
+fn parse_simple_track(word: &str) -> Result<TrackSize, String> {
     let size = match word {
         "auto" => TrackSize::Auto,
         "min-content" => TrackSize::MinContent,
@@ -587,10 +709,12 @@ pub enum GridPlace {
 impl GridLine {
     /// Its start and end, or what is wrong with it.
     pub fn places(&self) -> Result<(GridPlace, GridPlace), String> {
+        let max_line = MAX_GRID_TRACKS as i16;
         let problem = || {
             format!(
                 "{} is not a grid placement; use a line like 2, or \"1 / 3\", \"span 2\" or \
-                 \"2 / span 3\" (lines count from 1, or from -1 at the end)",
+                 \"2 / span 3\" (lines from -{max_line} to {max_line} except 0; spans from 1 to \
+                 {MAX_GRID_TRACKS})",
                 match self {
                     Self::Line(line) => line.to_string(),
                     Self::Text(text) => format!("{text:?}"),
@@ -604,18 +728,24 @@ impl GridLine {
             }
             if let Some(span) = text.strip_prefix("span ") {
                 return match span.trim().parse::<u16>() {
-                    Ok(span) if span >= 1 => Some(GridPlace::Span(span)),
+                    Ok(span) if (1..=MAX_GRID_TRACKS).contains(&span) => {
+                        Some(GridPlace::Span(span))
+                    }
                     _ => None,
                 };
             }
             match text.parse::<i16>() {
-                Ok(0) | Err(_) => None,
-                Ok(line) => Some(GridPlace::Line(line)),
+                Ok(line) if line != 0 && (-max_line..=max_line).contains(&line) => {
+                    Some(GridPlace::Line(line))
+                }
+                _ => None,
             }
         };
         match self {
-            Self::Line(0) => Err(problem()),
-            Self::Line(line) => Ok((GridPlace::Line(*line), GridPlace::Auto)),
+            Self::Line(line) if *line != 0 && (-max_line..=max_line).contains(line) => {
+                Ok((GridPlace::Line(*line), GridPlace::Auto))
+            }
+            Self::Line(_) => Err(problem()),
             Self::Text(text) => {
                 let (start, end) = match text.split_once('/') {
                     Some((start, end)) => (place(start), place(end)),
@@ -878,6 +1008,80 @@ mod tests {
             assert!(places(bad).is_err(), "{bad:?}");
         }
         assert!(GridLine::Line(0).places().is_err());
+        assert_eq!(
+            GridLine::Line(MAX_GRID_TRACKS as i16).places(),
+            Ok((GridPlace::Line(MAX_GRID_TRACKS as i16), GridPlace::Auto))
+        );
+        assert_eq!(
+            places("-1000 / span 1000"),
+            Ok((GridPlace::Line(-1000), GridPlace::Span(1000)))
+        );
+        for bad in [
+            "1001",
+            "-1001",
+            "32767",
+            "-32768",
+            "span 1001",
+            "span 65535",
+        ] {
+            assert!(places(bad).is_err(), "{bad:?}");
+        }
+        for bad in [1001, -1001, i16::MAX, i16::MIN] {
+            assert!(GridLine::Line(bad).places().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn grid_parser_rejects_malformed_nested_infinite_and_unbounded_inputs() {
+        let tracks = |text: &str| GridTracks(text.into()).tracks();
+        let huge = "9".repeat(50);
+        assert!(Length::Text(format!("{huge}px")).value().is_err());
+        assert!(Length::Text(format!("-{huge}px")).value().is_err());
+        assert!(Length::Text(format!("{huge}%")).value().is_err());
+        assert!(tracks(&format!("{huge}px")).is_err());
+        assert!(tracks(&format!("{huge}fr")).is_err());
+
+        for bad in [
+            "repeat(2, 1fr), 1fr",
+            "repeat(2, 1fr)100px",
+            "repeat(2, 1fr)repeat(2, 1fr)",
+            "minmax(0, minmax(0, 1fr))",
+            "minmax(minmax(0, 10px), 1fr)",
+            "repeat(1001, 1fr)",
+            "repeat(65535, 1px)",
+            "repeat(40000, 1px 1px)",
+            "repeat(501, 1px 1px)",
+            "repeat(600, 1px) repeat(500, 1px)",
+            "repeat(auto-fill, 0px)",
+            "repeat(auto-fill, 0.03px)",
+            "repeat(auto-fit, 0.99px)",
+            "repeat(auto-fill, 0%)",
+            "repeat(auto-fill, 0.01%)",
+            "repeat(auto-fill, minmax(0px, 1fr))",
+            "repeat(auto-fill, 100px 0px)",
+            "repeat(auto-fill, 1fr)",
+            "repeat(auto-fit, auto)",
+            "1fr repeat(auto-fill, 100px)",
+            "repeat(auto-fill, 100px) repeat(auto-fit, 100px)",
+        ] {
+            assert!(tracks(bad).is_err(), "{bad:?}");
+        }
+
+        // Deeply nested minmax() must fail without overflowing the stack.
+        let deep = format!("{}1fr{}", "minmax(0,".repeat(60_000), ")".repeat(60_000));
+        assert!(tracks(&deep).is_err());
+
+        // Exact boundary and valid auto-repeat forms stay accepted.
+        assert!(tracks("repeat(1000, 1px)").is_ok());
+        assert!(tracks("repeat(500, 1px 1px)").is_ok());
+        assert!(tracks("100px repeat(auto-fit, minmax(100px, 1fr))").is_ok());
+        assert!(tracks("repeat(auto-fill, 1px)").is_ok());
+        assert!(tracks("repeat(auto-fill, 0.1%)").is_ok());
+        assert!(tracks("repeat(auto-fill, minmax(0px, 100px))").is_ok());
+        let too_many = std::iter::repeat_n("1px", 1001)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(tracks(&too_many).is_err());
     }
 
     #[test]

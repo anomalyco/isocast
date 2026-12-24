@@ -1,0 +1,147 @@
+/// Model 7c: Twitch VOD `vod_outputs` startup race (`stream/mod.rs:365-383, 806-835, 1322-1342`).
+/// Audit finding E11-09: `vod_outputs.fetch_add(1)` runs on `"stream send"` AFTER
+/// `subscribe_canvas`. Pre-`vod_outputs` audio (held in `MIX_DELAY`) has `vod = None`,
+/// passes `Gate::Open` after a queued keyframe, permanently latches `Vod::EncodeFailed`,
+/// and omits track 1's AAC sequence header despite `onMetaData` advertising track 1.
+namespace isocast_verify
+
+@derive(Copy, Eq, Hash)
+pub enum VodMode { Buggy, Fixed }
+
+@derive(Copy, Eq, Hash)
+pub enum VodStatus { Active, EncodeFailed }
+
+/// Audio packet `vod` payload: 0=none queued, 1=NotReady(pre-vod_outputs), 2=Frame(ready).
+@derive(Copy, Eq, Hash)
+pub struct VodState {
+    pub subscribed: bool,
+    pub vod_outputs: u8,    // 0 or 1
+    pub vod_from: u8,       // fixed: timestamp when vod_outputs incremented (0 = unset)
+    pub published: bool,    // onMetaData advertised audioTrackIdInfoMap["1"]
+    pub gate_open: bool,
+    pub now: u8,            // 1..=4
+    pub mix_pkt_ts: u8,     // 0 = empty, else pts in MIX_DELAY pipeline
+    pub mix_pkt_vod: u8,    // 1 = NotReady (None in 57417df8), 2 = Frame
+    pub vod: VodStatus,
+    pub sent_live_cfg: bool,
+    pub sent_vod_cfg: bool,
+    pub sent_vod_frame: bool,
+    pub sent_live_after_ready: bool,
+    pub real_enc_error: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum VodAct {
+    StartStream,     // buggy: subscribe only; fixed: vod_outputs++ + vod_from, then subscribe
+    SenderIncVod,    // buggy: stream-send thread runs vod_outputs.fetch_add(1)
+    MixAudio,        // mixer produces audio at `now` with want_vod = (vod_outputs > 0)
+    PublishAndKey,   // publish + send_metadata(vod=true) + queued keyframe opens gate
+    DeliverAudio,    // delayed audio exits MIX_DELAY into SendQueue -> AudioPublisher::send
+    Tick,
+}
+
+@derive(Copy)
+pub struct TwitchVodModel { pub mode: VodMode }
+
+impl verify.Named<VodAct> for TwitchVodModel {
+    fn action_name(_m: Self, a: VodAct) -> str {
+        match a {
+            .StartStream => "start:subscribe",
+            .SenderIncVod => "sender:vod_outputs++",
+            .MixAudio => "mix:audio",
+            .PublishAndKey => "publish+keyframe",
+            .DeliverAudio => "deliver:audio",
+            .Tick => "tick",
+        }
+    }
+}
+
+impl verify.Model<VodState, VodAct> for TwitchVodModel {
+    fn init(_m: Self, mut out: Vec<VodState>) {
+        out.push(VodState {
+            subscribed: false, vod_outputs: 0u8, vod_from: 0u8,
+            published: false, gate_open: false, now: 1u8,
+            mix_pkt_ts: 0u8, mix_pkt_vod: 0u8, vod: .Active,
+            sent_live_cfg: false, sent_vod_cfg: false,
+            sent_vod_frame: false, sent_live_after_ready: false,
+            real_enc_error: false,
+        })
+    }
+
+    fn actions(m: Self, s: VodState, mut out: Vec<VodAct>) {
+        if !s.subscribed { out.push(.StartStream) }
+        if (m.mode is .Buggy) && s.subscribed && s.vod_outputs == 0u8 { out.push(.SenderIncVod) }
+        if s.mix_pkt_ts == 0u8 { out.push(.MixAudio) }
+        if s.subscribed && s.vod_outputs == 1u8 && !s.published { out.push(.PublishAndKey) }
+        if s.mix_pkt_ts > 0u8 { out.push(.DeliverAudio) }
+        if s.now < 4u8 { out.push(.Tick) }
+    }
+
+    fn step(m: Self, s: VodState, a: VodAct) -> Option<VodState> {
+        let fixed = m.mode is .Fixed
+        let ns = s
+        match a {
+            .StartStream => {
+                if ns.subscribed { return .None }
+                if fixed {
+                    ns.vod_outputs = 1u8
+                    ns.vod_from = ns.now
+                }
+                ns.subscribed = true
+            },
+            .SenderIncVod => {
+                if fixed || !ns.subscribed || ns.vod_outputs != 0u8 { return .None }
+                ns.vod_outputs = 1u8
+            },
+            .MixAudio => {
+                if ns.mix_pkt_ts != 0u8 { return .None }
+                ns.mix_pkt_ts = ns.now
+                ns.mix_pkt_vod = if ns.vod_outputs > 0u8 { 2u8 } else { 1u8 }
+            },
+            .PublishAndKey => {
+                if !ns.subscribed || ns.vod_outputs == 0u8 || ns.published { return .None }
+                ns.published = true
+                ns.gate_open = true
+            },
+            .DeliverAudio => {
+                if ns.mix_pkt_ts == 0u8 { return .None }
+                let ts = ns.mix_pkt_ts
+                let kind = ns.mix_pkt_vod
+                ns.mix_pkt_ts = 0u8
+                ns.mix_pkt_vod = 0u8
+                if !ns.gate_open { return .Some(ns) }
+                if fixed && (ts < ns.vod_from || kind == 1u8) {
+                    // Gate pre-vod_from / NotReady packets; never latch EncodeFailed!
+                    return .Some(ns)
+                }
+                if !fixed && (ns.vod is .Active) && kind == 1u8 {
+                    // stream/mod.rs:366-368: `media.vod.is_none()` latches EncodeFailed!
+                    ns.vod = .EncodeFailed
+                }
+                let has_arch = (ns.vod is .Active) && kind == 2u8
+                if !ns.sent_live_cfg {
+                    ns.sent_live_cfg = true
+                    if has_arch { ns.sent_vod_cfg = true }
+                } else if fixed && has_arch && !ns.sent_vod_cfg {
+                    ns.sent_vod_cfg = true
+                }
+                if has_arch { ns.sent_vod_frame = true }
+                if kind == 2u8 { ns.sent_live_after_ready = true }
+            },
+            .Tick => {
+                if ns.now >= 4u8 { return .None }
+                ns.now += 1u8
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(_m: Self, s: VodState, mut broken: Vec<verify.FailureId>) {
+        if (s.vod is .EncodeFailed) && !s.real_enc_error {
+            broken.push(inv("rtmp.vod", "false-encode-failed-latch"))
+        }
+        if s.published && s.sent_live_after_ready && (!s.sent_vod_cfg || !s.sent_vod_frame) {
+            broken.push(inv("rtmp.vod", "missing-vod-track1-header-or-frame"))
+        }
+    }
+}

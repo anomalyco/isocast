@@ -1,0 +1,435 @@
+/// Model 6b: `isoc` (`platform-macos/src/crash_safe/mp4.rs`, M03-02) vs `isw2`
+/// (`isocast-mux/src/mp4.rs`) crash-safe fMP4 writer & recovery over `std.sys.Fs`
+/// (`std.sim.SimFs` + `std.sim.sim_fs_cut_sweep` with `subsector_tear` and
+/// `ordered_volatile`).
+namespace isocast_verify
+
+pub const MP4_FTYP_LEN: u64 = 16u64
+pub const MP4_PLACEHOLDER: u64 = 16u64
+pub const MP4_INIT_MOOV: u64 = 16u64
+pub const MP4_FRAG_START: u64 = 48u64
+pub const MP4_MOOF_LEN: u64 = 32u64
+pub const MP4_ICMT_LEN: u64 = 64u64
+pub const MP4_ISFN_LEN: u64 = 28u64
+pub const MP4_ABANDONED: u8 = 0x21u8 // b'!'
+pub const MP4_SAMPLE_SZ: u32 = 32u32 // 2 samples/fragment => 64 B mdat payload
+
+@derive(Copy, Eq, Hash)
+pub struct Mp4Sample { pub off: u32, pub sz: u32 }
+
+@derive(Copy, Eq, Hash)
+pub struct Mp4Report {
+    pub ok: bool,
+    pub fragments: u32,
+    pub samples: u32,
+    pub media_intact: bool,
+    pub header_valid: bool,
+}
+
+priv fn be32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1u64].to_u32() << 16u32)
+        | (b[at + 2u64].to_u32() << 8u32)
+        | b[at + 3u64].to_u32()
+}
+
+priv fn be64(b: [u8], at: u64) -> u64 {
+    (be32(b, at).to_u64() << 32u64) | be32(b, at + 4u64).to_u64()
+}
+
+priv fn tag_eq(b: [u8], at: u64, t: str) -> bool {
+    b[at] == t.byte(0u64)
+        && b[at + 1u64] == t.byte(1u64)
+        && b[at + 2u64] == t.byte(2u64)
+        && b[at + 3u64] == t.byte(3u64)
+}
+
+priv fn slice_eq(a: [u8], a_off: u64, b: [u8]) -> bool {
+    if a_off > a.len() || a.len() - a_off < b.len() { return false }
+    for i in 0u64..b.len() {
+        if a[a_off + i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn mp4_init_bytes(isw2: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_u32_be(16u32)
+    out.push_str("ftyp")
+    out.push_str(if isw2 { "isw2" } else { "isoc" })
+    out.push_u32_be(0u32)
+    // 16-byte `free` placeholder after `ftyp`
+    out.push_u32_be(16u32)
+    out.push_str("free")
+    out.push_u64_be(0u64)
+    // Initial fragmented `moov` containing `mvex`
+    out.push_u32_be(16u32)
+    out.push_str("moov")
+    out.push_u32_be(8u32)
+    out.push_str("mvex")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn mp4_mdat_header(size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_u32_be(1u32)
+    out.push_str("mdat")
+    out.push_u64_be(size)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn mp4_moof_bytes(kind: str, seq: u32, s0: Mp4Sample, s1: Mp4Sample, n_samples: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_u32_be(32u32)
+    out.push_str(kind)
+    out.push_u32_be(seq)
+    out.push_u32_be(n_samples)
+    out.push_u32_be(s0.off)
+    out.push_u32_be(s0.sz)
+    out.push_u32_be(s1.off)
+    out.push_u32_be(s1.sz)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn mp4_payload(seq: u32, len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let fill = (0xA0u32 + seq).to_u8()
+    for _i in 0u64..len { out.push_byte(fill) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Exact 64-byte `icmt` v1 trailer (`isocast-mux/src/mp4.rs:400-415`).
+pub fn mp4_icmt(seq: u32, moof_off: u64, data_end: u64, canon_moof: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_u32_be(64u32)
+    out.push_str("icmt")
+    out.push_u32_be(0x0100_0000u32)
+    out.push_u32_be(seq)
+    out.push_u64_be(moof_off)
+    out.push_u64_be(data_end)
+    let digest: [u8; 32] = std.crypto.sha256(canon_moof)
+    for i in 0u64..32u64 { out.push_byte(digest[i]) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Final `moov` with `mvhd`, `stbl`, and (for `isw2`) 28-byte `isfn` v1 footer.
+pub fn mp4_final_moov(samples: Vec<Mp4Sample>, isw2: bool, committed_end: u64) -> Vec<u8> {
+    let stbl_len = 8u64 + samples.len() * 8u64
+    let total = 8u64 + 12u64 + stbl_len + (if isw2 { MP4_ISFN_LEN } else { 0u64 })
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_be(total.to_u32())
+    out.push_str("moov")
+    out.push_u32_be(12u32)
+    out.push_str("mvhd")
+    out.push_u32_be(samples.len().to_u32())
+    out.push_u32_be(stbl_len.to_u32())
+    out.push_str("stbl")
+    for i in 0u64..samples.len() {
+        out.push_u32_be(samples[i].off)
+        out.push_u32_be(samples[i].sz)
+    }
+    if isw2 {
+        out.push_u32_be(28u32)
+        out.push_str("isfn")
+        out.push_u32_be(0x0100_0000u32)
+        out.push_u64_be(total)
+        out.push_u64_be(committed_end)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mp4_write_at_all(fd: std.os.Fd, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = std.sys.Fs.write_at(fd, at, data)?
+    if n != data.len() {
+        fail std.sys.IoError { kind: .UnexpectedEof, path: "" }
+    }
+}
+
+pub fn mp4_sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dfd = std.sys.Fs.open(dir, .Read)?
+    defer std.sys.Fs.close_quiet(move dfd)
+    std.sys.Fs.sync(dfd, .Stable)?
+}
+
+/// Append one `isoc` fragment (optionally truncated to `write_payload` of 64 B).
+pub fn mp4_append_isoc(fd: std.os.Fd, at: u64, seq: u32, write_payload: u64) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let data_start = at + MP4_MOOF_LEN + 8u64
+    let s0 = Mp4Sample { off: data_start.to_u32(), sz: MP4_SAMPLE_SZ }
+    let s1 = Mp4Sample { off: (data_start + 32u64).to_u32(), sz: MP4_SAMPLE_SZ }
+    let moof = mp4_moof_bytes("moof", seq, s0, s1, 2u32)
+    let hdr = std.bytes.Bytes.with_capacity(40u64)
+    hdr.push_bytes(moof.view_of())
+    hdr.push_u32_be(72u32) // 8 + 64
+    hdr.push_str("mdat")
+    let hv = std.bytes.Bytes.into_vec(move hdr)
+    mp4_write_at_all(fd, at, hv.view_of())?
+    let pay = mp4_payload(seq, write_payload)
+    if write_payload > 0u64 {
+        mp4_write_at_all(fd, data_start, pay.view_of())?
+    }
+    data_start + write_payload
+}
+
+/// Append one `isw2` fragment (`free` -> `mdat` -> [Ordered barrier] -> `icmt` -> `moof`).
+/// `sample_sz` allows crossing a 512 B sector boundary when testing reordering.
+pub fn mp4_append_isw2(
+    fd: std.os.Fd, at: u64, seq: u32, sample_sz: u32,
+    write_payload: u64, write_icmt: u64, barrier_before_icmt: bool,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data_len = sample_sz.to_u64() * 2u64
+    let data_start = at + MP4_MOOF_LEN + 8u64
+    let data_end = data_start + data_len
+    let s0 = Mp4Sample { off: data_start.to_u32(), sz: sample_sz }
+    let s1 = Mp4Sample { off: (data_start + sample_sz.to_u64()).to_u32(), sz: sample_sz }
+    let canon = mp4_moof_bytes("moof", seq, s0, s1, 2u32)
+    let icmt = mp4_icmt(seq, at, data_end, canon.view_of())
+    let draft = mp4_moof_bytes("free", seq, s0, s1, 2u32)
+    let hdr = std.bytes.Bytes.with_capacity(40u64)
+    hdr.push_bytes(draft.view_of())
+    hdr.push_u32_be((data_len + 8u64).to_u32())
+    hdr.push_str("mdat")
+    let hv = std.bytes.Bytes.into_vec(move hdr)
+    mp4_write_at_all(fd, at, hv.view_of())?
+    if write_payload > 0u64 {
+        let pay = mp4_payload(seq, write_payload)
+        mp4_write_at_all(fd, data_start, pay.view_of())?
+    }
+    if write_payload < data_len { return data_start + write_payload }
+    if barrier_before_icmt {
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    if write_icmt > 0u64 {
+        let part = icmt.slice(0u64, write_icmt)
+        mp4_write_at_all(fd, data_end, part.view_of())?
+    }
+    if write_icmt < MP4_ICMT_LEN { return data_end + write_icmt }
+    let pub_tag = std.bytes.of_str("moof")
+    mp4_write_at_all(fd, at + 4u64, pub_tag.view_of())?
+    data_end + MP4_ICMT_LEN
+}
+
+/// Mirror of `platform-macos/src/crash_safe/mp4.rs:539-681` (buggy `57417df8`, M03-02).
+/// Returns `Ok(true)` if recovered/already finished, `Ok(false)` if recovery bailed.
+pub fn mp4_recover_isoc(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let b = data.view_of()
+    let len = b.len()
+    if len < MP4_FRAG_START { return false }
+    let pointed_sz = be64(b, MP4_FTYP_LEN + 8u64)
+    let moov_at: Option<u64> = .None
+    if pointed_sz <= len && MP4_FTYP_LEN <= len - pointed_sz {
+        let at = MP4_FTYP_LEN + pointed_sz
+        if at >= 40u64 && at + 8u64 <= len && tag_eq(b, at + 4u64, "moov") {
+            let sz = be32(b, at).to_u64()
+            // crash_safe/mp4.rs:545-548: checks `at + sz <= len` and no `mvex`, not `== len` or `mvhd`.
+            if sz >= 8u64 && at + sz <= len && !(sz >= 16u64 && tag_eq(b, at + 12u64, "mvex")) {
+                moov_at = .Some(at)
+            }
+        }
+    }
+    // Scan top-level boxes behind placeholder up to first truncated box (:556-564).
+    let pos: u64 = MP4_FTYP_LEN + MP4_PLACEHOLDER
+    let boxes: Vec<(u64, u64)> = []
+    while pos + 8u64 <= len {
+        let sz = be32(b, pos).to_u64()
+        if sz < 8u64 || sz > len - pos { break }
+        if tag_eq(b, pos + 4u64, "moov") && !(sz >= 16u64 && tag_eq(b, pos + 12u64, "mvex")) {
+            if moov_at is .None { moov_at = .Some(pos) }
+        }
+        boxes.push((pos, sz))
+        pos += sz
+    }
+    if moov_at is .Some(at) {
+        let hdr = mp4_mdat_header(at - MP4_FTYP_LEN)
+        if slice_eq(b, MP4_FTYP_LEN, hdr.view_of()) { return true }
+        // crash_safe/mp4.rs:583-584: patches placeholder WITHOUT sync_data() first!
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        mp4_write_at_all(fd, MP4_FTYP_LEN, hdr.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+        return true
+    }
+    let samples: Vec<Mp4Sample> = []
+    let end: u64 = MP4_FRAG_START
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        let (bpos, bsz) = boxes[i]
+        i += 1u64
+        if !tag_eq(b, bpos + 4u64, "moof") {
+            if bpos + bsz > end { end = bpos + bsz }
+            continue
+        }
+        if i >= boxes.len() { break }
+        let (mpos, msz) = boxes[i]
+        if !tag_eq(b, mpos + 4u64, "mdat") { break }
+        // crash_safe/mp4.rs:625: `parse_moof(...)?` aborts ALL prior valid fragments!
+        if bsz != MP4_MOOF_LEN || be32(b, bpos + 12u64) != 2u32 { return false }
+        let dstart = mpos + 8u64
+        let dend = mpos + msz
+        let s0 = Mp4Sample { off: be32(b, bpos + 16u64), sz: be32(b, bpos + 20u64) }
+        let s1 = Mp4Sample { off: be32(b, bpos + 24u64), sz: be32(b, bpos + 28u64) }
+        // crash_safe/mp4.rs:625-641: pushes sample 0 BEFORE validating sample 1!
+        let pair: Vec<Mp4Sample> = [s0, s1]
+        let whole: bool = for k in 0u64..2u64 {
+            let sp = pair[k]
+            let so = sp.off.to_u64()
+            let ss = sp.sz.to_u64()
+            if so < dstart || ss > dend || so > dend - ss {
+                break false
+            }
+            samples.push(sp)
+        } else { true }
+        if !whole { break }
+        end = dend
+        i += 1u64
+    }
+    if samples.is_empty() { return false }
+    let moov = mp4_final_moov(samples, false, end)
+    let target = if len > end { len } else { end }
+    // crash_safe/mp4.rs:675: appends `moov` at `len.max(end)` WITHOUT sealing torn tail!
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    mp4_write_at_all(fd, target, moov.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+    let hdr = mp4_mdat_header(target - MP4_FTYP_LEN)
+    mp4_write_at_all(fd, MP4_FTYP_LEN, hdr.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+    true
+}
+
+/// Mirror of `isocast-mux/src/mp4.rs:520-720` (`isw2` recovery).
+/// `sync_seal = true` adds `sync(Stable)` right after writing `'!'` at `mp4.rs:540`
+/// so a power loss cannot persist the appended `moov` ahead of the `'!'` seal.
+pub fn mp4_recover_isw2(path: str, sync_seal: bool) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let data = std.sys.Fs.read(path)?
+    let b = data.view_of()
+    let len = b.len()
+    if len < MP4_FRAG_START { return false }
+    let samples: Vec<Mp4Sample> = []
+    let frags: u32 = 0u32
+    let pos: u64 = MP4_FRAG_START
+    while len - pos >= 8u64 {
+        // mp4.rs:635: single-byte '!' marker precedes all interpretation.
+        if b[pos + 4u64] == MP4_ABANDONED { break }
+        let sz = be32(b, pos).to_u64()
+        if sz != MP4_MOOF_LEN || sz > len - pos { break }
+        let mdat = pos + sz
+        if len - mdat < 8u64 { break }
+        let dsz = be32(b, mdat).to_u64()
+        if !tag_eq(b, mdat + 4u64, "mdat") || dsz < 8u64 || dsz > len - mdat { break }
+        let dstart = mdat + 8u64
+        let dend = mdat + dsz
+        if len - dend < MP4_ICMT_LEN { break }
+        // Canonicalize kind to "moof" (accepts torn publication tag like "fref"/"foof").
+        let canon = std.bytes.Bytes.with_capacity(MP4_MOOF_LEN)
+        for k in 0u64..MP4_MOOF_LEN {
+            let byte = if k == 4u64 { 0x6du8 }
+                else if k == 5u64 || k == 6u64 { 0x6fu8 }
+                else if k == 7u64 { 0x66u8 }
+                else { b[pos + k] }
+            canon.push_byte(byte)
+        }
+        let cv = std.bytes.Bytes.into_vec(move canon)
+        let seq = frags + 1u32
+        let want = mp4_icmt(seq, pos, dend, cv.view_of())
+        if !slice_eq(b, dend, want.view_of()) { break }
+        // mp4.rs:682-714: validate the ENTIRE moof before pushing ANY sample;
+        // malformed trailing moof breaks cleanly instead of aborting prior fragments.
+        if be32(b, pos + 8u64) != seq || be32(b, pos + 12u64) != 2u32 { break }
+        let s0 = Mp4Sample { off: be32(b, pos + 16u64), sz: be32(b, pos + 20u64) }
+        let s1 = Mp4Sample { off: be32(b, pos + 24u64), sz: be32(b, pos + 28u64) }
+        let s0_end = s0.off.to_u64() + s0.sz.to_u64()
+        let s1_end = s1.off.to_u64() + s1.sz.to_u64()
+        if s0.off.to_u64() != dstart || s0_end > dend || s1.off.to_u64() != s0_end || s1_end != dend {
+            break
+        }
+        samples.push(s0)
+        samples.push(s1)
+        frags = seq
+        pos = dend + MP4_ICMT_LEN
+    }
+    if samples.is_empty() { return false }
+    let committed_end = pos
+    let final_moov = mp4_final_moov(samples, true, committed_end)
+    let mlen = final_moov.len()
+    // mp4.rs:18-19, 622-623: trust a trailing final moov only if byte-for-byte canonical.
+    let final_at: Option<u64> = if len >= committed_end + mlen
+        && slice_eq(b, len - mlen, final_moov.view_of())
+    {
+        .Some(len - mlen)
+    } else {
+        .None
+    }
+    if final_at is .Some(at) {
+        let hdr = mp4_mdat_header(at - MP4_FTYP_LEN)
+        if slice_eq(b, MP4_FTYP_LEN, hdr.view_of()) { return true }
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // mp4.rs:529-531: sync_data() BEFORE publishing the 16-byte header patch!
+        std.sys.Fs.sync(fd, .Stable)?
+        mp4_write_at_all(fd, MP4_FTYP_LEN, hdr.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+        return true
+    }
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let append_at = len
+    if len > committed_end {
+        let mark_at = committed_end + 4u64
+        mp4_write_at_all(fd, mark_at, [MP4_ABANDONED])?
+        if sync_seal { std.sys.Fs.sync(fd, .Stable)? }
+        if mark_at + 1u64 > append_at { append_at = mark_at + 1u64 }
+    }
+    mp4_write_at_all(fd, append_at, final_moov.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+    let hdr = mp4_mdat_header(append_at - MP4_FTYP_LEN)
+    mp4_write_at_all(fd, MP4_FTYP_LEN, hdr.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+    true
+}
+
+/// Inspect a finalized/recovered file: verify the 16-byte `mdat` header points
+/// to a valid `moov` (`mvhd` + `stbl`) ending at EOF, and every indexed sample's
+/// payload bytes equal `0xA0 + (sample_idx / 2 + 1)` (never aborted `moov` bytes
+/// or zeroed unwritten sectors!).
+pub fn mp4_inspect_final(path: str) -> Mp4Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bad = Mp4Report { ok: false, fragments: 0u32, samples: 0u32, media_intact: false, header_valid: false }
+    let data = std.sys.Fs.read(path)?
+    let b = data.view_of()
+    let len = b.len()
+    if len < MP4_FRAG_START { return bad }
+    if be32(b, MP4_FTYP_LEN) != 1u32 || !tag_eq(b, MP4_FTYP_LEN + 4u64, "mdat") { return bad }
+    let mdat_sz = be64(b, MP4_FTYP_LEN + 8u64)
+    if mdat_sz < MP4_PLACEHOLDER || mdat_sz > len - MP4_FTYP_LEN { return bad }
+    let at = MP4_FTYP_LEN + mdat_sz
+    if len - at < 28u64 || !tag_eq(b, at + 4u64, "moov") { return bad }
+    let msz = be32(b, at).to_u64()
+    if msz < 28u64 || at + msz != len { return bad }
+    if !tag_eq(b, at + 12u64, "mvhd") || !tag_eq(b, at + 24u64, "stbl") { return bad }
+    let n = be32(b, at + 16u64)
+    let stbl_need = 28u64 + n.to_u64() * 8u64
+    if stbl_need > msz { return bad }
+    let intact: bool = (n % 2u32) == 0u32
+    for i in 0u32..n {
+        let e = at + 28u64 + i.to_u64() * 8u64
+        let off = be32(b, e).to_u64()
+        let sz = be32(b, e + 4u64).to_u64()
+        if off > at || sz > at - off {
+            intact = false
+            break
+        }
+        let want = (0xA0u32 + (i / 2u32) + 1u32).to_u8()
+        for k in 0u64..sz {
+            if b[off + k] != want {
+                intact = false
+                break
+            }
+        }
+        if !intact { break }
+    }
+    Mp4Report { ok: intact, fragments: n / 2u32, samples: n, media_intact: intact, header_valid: true }
+}

@@ -1,0 +1,399 @@
+/// Model 4: `shared_frames` slot ring (`record/shared_frames.rs:115-175, 300-308,
+/// 410-716`, `isocast-client/src/shared.rs:220-277`, `isocast-daemon/src/main.rs:1060-1120`,
+/// `gpu.rs:1011` `MAX_FRAMES_IN_FLIGHT = 3`, `DEFAULT_SLOTS = 4`).
+///
+/// Covers E02-01 (100% CPU busy-spin when `in_flight == 3` and `pending` is
+/// non-empty, delaying `leases.holding`), non-Windows withdrawn ring offer
+/// bailing (`client/src/shared.rs:225-236`), generation bump on resize with
+/// `retired` ring, Cover hold across resize and `output.begin(cover)`, and
+/// no double-write of a client-held or GPU-active slot.
+namespace isocast_verify
+
+pub const SR_MAX_IN_FLIGHT: u8 = 3u8
+pub const SR_IDLE: u8 = 2u8 // CoverOutput IDLE (u64::MAX); cover gens are 0, 1
+
+// Per-slot 2-bit `srv_held`: 0 = None, 1 = Some(cov 0), 2 = Some(cov 1).
+// Per-slot 2-bit `loc`:      0 = free/released, 1 = gpu, 2 = daemon tx, 3 = client.
+@derive(Copy, Eq, Hash)
+pub enum RingMode {
+    /// `57417df8`: `!in_flight.available()` waits/continues before `control.take()`.
+    BuggySpin,
+    /// `57417df8` E02-01 triggered specifically by a queued slot `release` (4 slots, 3 in-flight).
+    BuggySpinOnRelease,
+    /// `57417df8` macOS/Linux `client/src/shared.rs:225-236`: withdrawn offer bails.
+    BuggyWithdrawnBail,
+    /// Mutant: `held()` ignores `retired` ring on resize.
+    MutantIgnoreRetiredLease,
+    /// Mutant: daemon omits `output.begin(cover)` check before sending `Frame`.
+    MutantNoDaemonCoverGate,
+    /// Mutant: `release(old_gen, slot)` ignores generation and clears `cur` ring.
+    MutantIgnoreReleaseGen,
+    /// Fixed: drain `control.take()` before `in_flight.available()`, skip withdrawn offers.
+    Fixed,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum OfferState { None, Live, Withdrawn }
+
+@derive(Copy, Eq, Hash)
+pub struct RingState {
+    pub cur_gen: u8,         // 1..=2
+    pub cur_srv: u8,         // 4 x 2-bit: 0=None, 1=cov0, 2=cov1
+    pub cur_loc: u8,         // 4 x 2-bit: 0=none, 1=gpu, 2=tx, 3=client
+    pub has_ret: bool,       // retired ring (gen = cur_gen - 1)
+    pub ret_srv: u8,
+    pub ret_loc: u8,
+    pub pend_cur: u8,        // 4-bit pending.released for cur_gen
+    pub pend_ret: u8,        // 4-bit pending.released for cur_gen - 1
+    pub pend_size: bool,     // pending.size.is_some()
+    pub want_resize: bool,   // worker saw size change, waiting for retired.is_none()
+    pub offer: OfferState,   // exporter offer for cur_gen
+    pub client_gen: u8,      // 0 = no ring fetched, else 1..=2
+    pub sampled: u8,         // 0 = none, 1 = sampled cov0, 2 = sampled cov1 (line 476..635)
+    pub cover_gen: u8,       // 0 or 1
+    pub cover_acked: bool,
+    pub leases_shown: u8,    // 0, 1, or SR_IDLE(2)
+    pub daemon_shown: u8,    // 0, 1, or SR_IDLE(2)
+    pub spins: u8,           // consecutive zero-sleep, zero-drain waits (0..=2)
+    pub double_write: bool,
+    pub client_bailed: bool,
+    pub stale_shown_after_ack: bool,
+    pub resized_once: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum RingAct {
+    WorkerTick,
+    WorkerSubmit,
+    GpuDone { retired: bool, slot: u8 },
+    DaemonSend { retired: bool, slot: u8 },
+    ClientRelease { retired: bool, slot: u8 },
+    ClientFetchRing,
+    WithdrawOffer,
+    SetSize,
+    StaleRelease { slot: u8 },
+    CoverOn,
+    CoverAck,
+}
+
+@derive(Copy)
+pub struct SharedRingModel {
+    pub mode: RingMode,
+    pub slots: u8,      // 2..=4
+    pub max_gen: u8,    // 1 or 2
+    pub allow_cover: bool,
+    pub allow_withdraw: bool,
+}
+
+priv fn sr_get2(bits: u8, i: u8) -> u8 { (bits >> (i * 2u8)) & 3u8 }
+priv fn sr_set2(bits: u8, i: u8, v: u8) -> u8 {
+    let sh = i * 2u8
+    (bits & ~(3u8 << sh)) | ((v & 3u8) << sh)
+}
+priv fn sr_bit(bits: u8, i: u8) -> bool { ((bits >> i) & 1u8) != 0u8 }
+priv fn sr_setb(bits: u8, i: u8) -> u8 { bits | (1u8 << i) }
+
+priv fn sr_in_flight(s: RingState, slots: u8) -> u8 {
+    let n: u8 = 0u8
+    for i in 0u8..slots {
+        if sr_get2(s.cur_loc, i) == 1u8 { n += 1u8 }
+        if s.has_ret && sr_get2(s.ret_loc, i) == 1u8 { n += 1u8 }
+    }
+    n
+}
+
+priv fn sr_first_free(srv: u8, slots: u8) -> Option<u8> {
+    for i in 0u8..slots {
+        if sr_get2(srv, i) == 0u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sr_min_held(mode: RingMode, s: RingState, slots: u8) -> u8 {
+    let best: u8 = SR_IDLE
+    for i in 0u8..slots {
+        let c = sr_get2(s.cur_srv, i)
+        if c > 0u8 && c - 1u8 < best { best = c - 1u8 }
+        if s.has_ret && !(mode is .MutantIgnoreRetiredLease) {
+            let r = sr_get2(s.ret_srv, i)
+            if r > 0u8 && r - 1u8 < best { best = r - 1u8 }
+        }
+    }
+    best
+}
+
+priv fn sr_client_holds_cov0(s: RingState, slots: u8) -> bool {
+    for i in 0u8..slots {
+        if sr_get2(s.cur_loc, i) == 3u8 && sr_get2(s.cur_srv, i) == 1u8 { return true }
+        if s.has_ret && sr_get2(s.ret_loc, i) == 3u8 && sr_get2(s.ret_srv, i) == 1u8 { return true }
+    }
+    false
+}
+
+priv fn sr_drain_pending(m: SharedRingModel, mut s: RingState) {
+    let returned = s.pend_cur != 0u8 || s.pend_ret != 0u8
+    for i in 0u8..m.slots {
+        if sr_bit(s.pend_cur, i) { s.cur_srv = sr_set2(s.cur_srv, i, 0u8) }
+        if sr_bit(s.pend_ret, i) {
+            if m.mode is .MutantIgnoreReleaseGen {
+                s.cur_srv = sr_set2(s.cur_srv, i, 0u8)
+            } else if s.has_ret {
+                s.ret_srv = sr_set2(s.ret_srv, i, 0u8)
+            }
+        }
+    }
+    s.pend_cur = 0u8
+    s.pend_ret = 0u8
+    if returned { s.leases_shown = sr_min_held(m.mode, s, m.slots) }
+    if s.has_ret && s.ret_srv == 0u8 { s.has_ret = false }
+    if s.pend_size {
+        s.pend_size = false
+        if s.cur_gen < m.max_gen { s.want_resize = true }
+    }
+}
+
+impl verify.Named<RingAct> for SharedRingModel {
+    fn action_name(_m: Self, a: RingAct) -> str {
+        match a {
+            .WorkerTick => "worker:tick",
+            .WorkerSubmit => "worker:submit",
+            .GpuDone { retired, slot } => if retired { "gpu:done(ret,$slot)" } else { "gpu:done($slot)" },
+            .DaemonSend { retired, slot } => if retired { "dae:send(ret,$slot)" } else { "dae:send($slot)" },
+            .ClientRelease { retired, slot } => if retired { "cli:rel(ret,$slot)" } else { "cli:rel($slot)" },
+            .ClientFetchRing => "cli:fetch_ring",
+            .WithdrawOffer => "dae:withdraw_offer",
+            .SetSize => "cli:set_size",
+            .StaleRelease { slot } => "cli:stale_rel($slot)",
+            .CoverOn => "cover:on",
+            .CoverAck => "cover:ack",
+        }
+    }
+}
+
+priv fn sr_worker_tick(m: SharedRingModel, mut s: RingState) {
+    let buggy_order = m.mode is .BuggySpin | .BuggySpinOnRelease
+    let full = sr_in_flight(s, m.slots) >= SR_MAX_IN_FLIGHT
+    if buggy_order && full {
+        let has_pend = s.pend_cur != 0u8 || s.pend_ret != 0u8 || s.pend_size
+        if has_pend && s.spins < 2u8 { s.spins += 1u8 }
+        return
+    }
+    sr_drain_pending(m, mut s)
+    if full {
+        // Fixed: pending was just drained; wait sleeps until GPU done or new control.
+        let has_pend = s.pend_cur != 0u8 || s.pend_ret != 0u8 || s.pend_size
+        if has_pend && s.spins < 2u8 { s.spins += 1u8 } else { s.spins = 0u8 }
+        return
+    }
+    s.spins = 0u8
+    if sr_first_free(s.cur_srv, m.slots) is .None { return }
+    // shared_frames.rs:476: sample cover generation before choosing input & drawing.
+    s.sampled = s.cover_gen + 1u8
+}
+
+priv fn sr_worker_submit(m: SharedRingModel, mut s: RingState) {
+    let cov = s.sampled // 1 = cov0, 2 = cov1
+    s.sampled = 0u8
+    if s.want_resize && !s.has_ret && s.cur_gen < m.max_gen {
+        s.ret_srv = s.cur_srv
+        s.ret_loc = s.cur_loc
+        s.has_ret = s.cur_srv != 0u8
+        s.pend_ret = s.pend_cur
+        s.pend_cur = 0u8
+        s.cur_srv = 0u8
+        s.cur_loc = 0u8
+        s.cur_gen += 1u8
+        s.offer = .Live
+        s.want_resize = false
+        s.resized_once = true
+    }
+    let .Some(idx) = sr_first_free(s.cur_srv, m.slots) else { return }
+    if sr_get2(s.cur_loc, idx) != 0u8 { s.double_write = true }
+    s.cur_srv = sr_set2(s.cur_srv, idx, cov)
+    s.cur_loc = sr_set2(s.cur_loc, idx, 1u8) // gpu in-flight
+    s.leases_shown = sr_min_held(m.mode, s, m.slots)
+}
+
+priv fn sr_daemon_send(m: SharedRingModel, mut s: RingState, retired: bool, slot: u8) {
+    let srv = if retired { s.ret_srv } else { s.cur_srv }
+    let raw = sr_get2(srv, slot)
+    if raw == 0u8 {
+        s.double_write = true
+        return
+    }
+    let cov = raw - 1u8 // 0 or 1
+    let gen = if retired { s.cur_gen - 1u8 } else { s.cur_gen }
+    let pass = (m.mode is .MutantNoDaemonCoverGate) || cov == s.cover_gen
+    if !pass {
+        // daemon/src/main.rs:1113: client never saw this slot; release it back.
+        if retired {
+            s.ret_loc = sr_set2(s.ret_loc, slot, 0u8)
+            s.pend_ret = sr_setb(s.pend_ret, slot)
+        } else {
+            s.cur_loc = sr_set2(s.cur_loc, slot, 0u8)
+            s.pend_cur = sr_setb(s.pend_cur, slot)
+        }
+        return
+    }
+    s.daemon_shown = cov
+    // client/src/shared.rs:258-268: mismatched/withdrawn ring drops release at once.
+    if s.client_gen != gen {
+        if retired {
+            s.ret_loc = sr_set2(s.ret_loc, slot, 0u8)
+            s.pend_ret = sr_setb(s.pend_ret, slot)
+        } else {
+            s.cur_loc = sr_set2(s.cur_loc, slot, 0u8)
+            s.pend_cur = sr_setb(s.pend_cur, slot)
+        }
+    } else {
+        if retired { s.ret_loc = sr_set2(s.ret_loc, slot, 3u8) }
+        else { s.cur_loc = sr_set2(s.cur_loc, slot, 3u8) }
+        if s.cover_acked && cov == 0u8 { s.stale_shown_after_ack = true }
+    }
+}
+
+impl verify.Model<RingState, RingAct> for SharedRingModel {
+    fn init(m: Self, mut out: Vec<RingState>) {
+        out.push(RingState {
+            cur_gen: 1u8, cur_srv: 0u8, cur_loc: 0u8,
+            has_ret: false, ret_srv: 0u8, ret_loc: 0u8,
+            pend_cur: 0u8, pend_ret: 0u8, pend_size: false, want_resize: false,
+            offer: if m.allow_withdraw { .Live } else { .None },
+            client_gen: if m.allow_withdraw { 0u8 } else { 1u8 },
+            sampled: 0u8, cover_gen: 0u8, cover_acked: false,
+            leases_shown: SR_IDLE, daemon_shown: SR_IDLE,
+            spins: 0u8, double_write: false, client_bailed: false,
+            stale_shown_after_ack: false, resized_once: false,
+        })
+    }
+
+    fn actions(m: Self, s: RingState, mut out: Vec<RingAct>) {
+        if s.client_bailed { return }
+        if s.sampled == 0u8 { out.push(.WorkerTick) }
+        else { out.push(.WorkerSubmit) }
+        for i in 0u8..m.slots {
+            match sr_get2(s.cur_loc, i) {
+                1u8 => out.push(.GpuDone { retired: false, slot: i }),
+                2u8 => if s.offer is .None { out.push(.DaemonSend { retired: false, slot: i }) },
+                3u8 => out.push(.ClientRelease { retired: false, slot: i }),
+                _ => {},
+            }
+            if s.has_ret {
+                match sr_get2(s.ret_loc, i) {
+                    1u8 => out.push(.GpuDone { retired: true, slot: i }),
+                    2u8 => out.push(.DaemonSend { retired: true, slot: i }),
+                    3u8 => out.push(.ClientRelease { retired: true, slot: i }),
+                    _ => {},
+                }
+            }
+        }
+        if !(s.offer is .None) { out.push(.ClientFetchRing) }
+        if m.allow_withdraw && (s.offer is .Live) { out.push(.WithdrawOffer) }
+        if !s.pend_size && !(m.mode is .BuggySpinOnRelease) {
+            if m.max_gen == 1u8 || (!s.want_resize && s.cur_gen < m.max_gen) {
+                out.push(.SetSize)
+            }
+        }
+        if !s.has_ret && s.cur_gen >= 2u8 && !sr_bit(s.pend_ret, 0u8) {
+            out.push(.StaleRelease { slot: 0u8 })
+        }
+        if m.allow_cover && s.cover_gen == 0u8 { out.push(.CoverOn) }
+        if m.allow_cover && s.cover_gen == 1u8 && !s.cover_acked
+            && s.leases_shown >= 1u8 && s.daemon_shown >= 1u8
+        {
+            out.push(.CoverAck)
+        }
+    }
+
+    fn step(m: Self, s: RingState, a: RingAct) -> Option<RingState> {
+        let ns = s
+        match a {
+            .WorkerTick => {
+                if ns.sampled != 0u8 { return .None }
+                sr_worker_tick(m, mut ns)
+            },
+            .WorkerSubmit => {
+                if ns.sampled == 0u8 { return .None }
+                sr_worker_submit(m, mut ns)
+            },
+            .GpuDone { retired, slot } => {
+                if retired {
+                    if !ns.has_ret || sr_get2(ns.ret_loc, slot) != 1u8 { return .None }
+                    ns.ret_loc = sr_set2(ns.ret_loc, slot, 2u8)
+                } else {
+                    if sr_get2(ns.cur_loc, slot) != 1u8 { return .None }
+                    ns.cur_loc = sr_set2(ns.cur_loc, slot, 2u8)
+                }
+            },
+            .DaemonSend { retired, slot } => {
+                let loc = if retired { ns.ret_loc } else { ns.cur_loc }
+                if sr_get2(loc, slot) != 2u8 { return .None }
+                sr_daemon_send(m, mut ns, retired, slot)
+            },
+            .ClientRelease { retired, slot } => {
+                if retired {
+                    if !ns.has_ret || sr_get2(ns.ret_loc, slot) != 3u8 { return .None }
+                    ns.ret_loc = sr_set2(ns.ret_loc, slot, 0u8)
+                    ns.pend_ret = sr_setb(ns.pend_ret, slot)
+                } else {
+                    if sr_get2(ns.cur_loc, slot) != 3u8 { return .None }
+                    ns.cur_loc = sr_set2(ns.cur_loc, slot, 0u8)
+                    ns.pend_cur = sr_setb(ns.pend_cur, slot)
+                }
+            },
+            .ClientFetchRing => match ns.offer {
+                .Live => {
+                    ns.client_gen = ns.cur_gen
+                    ns.offer = .None
+                },
+                .Withdrawn => {
+                    ns.offer = .None
+                    if m.mode is .BuggyWithdrawnBail { ns.client_bailed = true }
+                    else { ns.client_gen = 0u8 }
+                },
+                .None => return .None,
+            },
+            .WithdrawOffer => {
+                if !(ns.offer is .Live) { return .None }
+                ns.offer = .Withdrawn
+            },
+            .SetSize => {
+                if ns.pend_size { return .None }
+                ns.pend_size = true
+            },
+            .StaleRelease { slot } => {
+                // Release for already-retired gen (cur_gen - 1) after `retired` was dropped.
+                if ns.has_ret || ns.cur_gen < 2u8 { return .None }
+                ns.pend_ret = sr_setb(ns.pend_ret, slot)
+            },
+            .CoverOn => {
+                if ns.cover_gen != 0u8 { return .None }
+                ns.cover_gen = 1u8
+            },
+            .CoverAck => {
+                if ns.cover_gen != 1u8 || ns.cover_acked || ns.leases_shown < 1u8 || ns.daemon_shown < 1u8 { return .None }
+                ns.cover_acked = true
+                if sr_client_holds_cov0(ns, m.slots) { ns.stale_shown_after_ack = true }
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: RingState, mut broken: Vec<verify.FailureId>) {
+        if sr_in_flight(s, m.slots) > SR_MAX_IN_FLIGHT {
+            broken.push(inv("shared_ring", "in-flight-exceeds-3"))
+        }
+        if s.double_write {
+            broken.push(inv("shared_ring", "double-write-held-slot"))
+        }
+        if s.spins >= 2u8 {
+            broken.push(inv("shared_ring", "busy-spin-in-flight-full"))
+        }
+        if s.client_bailed {
+            broken.push(inv("shared_ring", "withdrawn-offer-bailed-stream"))
+        }
+        if s.stale_shown_after_ack || (s.cover_acked && sr_client_holds_cov0(s, m.slots)) {
+            broken.push(inv("shared_ring", "pre-cover-slot-after-ack"))
+        }
+    }
+}

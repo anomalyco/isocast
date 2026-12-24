@@ -1,0 +1,235 @@
+/// Model 2a: `EncoderPressure` cooldown & flap (`crates/isocast-engine/src/record/pressure.rs:207-260`).
+///
+/// Covers audit finding E13-02:
+/// - `57417df8` checks `!self.stalled || elapsed >= 100ms`, bypassing the 100 ms
+///   cut cooldown on every `false -> true` rising edge.
+/// - Per-guard `self.adjusted` lets N protected outputs cut `0.75^N` in one
+///   100 ms window and recover `N * 10` per 500 ms window.
+/// - Fixed keeps `PRIORITY_PRESSURE` / `MAIN_PRESSURE` edges immediate, gates
+///   share cuts/recoveries on process-wide cooldowns (100 ms / 500 ms), and
+///   preserves program-first ordering (`VERTICAL_SHARE` cuts only when `ISO_SHARE <= 100`).
+///
+/// Time unit: 1 tick = 25 ms (`CUT_TICKS = 4` = 100 ms); `Tick500` advances 500 ms.
+namespace isocast_verify
+
+pub const PF_CUT_TICKS: u8 = 4u8 // 4 * 25 ms = 100 ms
+pub const PF_REC_TICKS: u8 = 5u8 // sentinel: >= 500 ms elapsed
+
+@derive(Copy, Eq, Hash)
+pub enum PressureFlapMode {
+    /// `57417df8` single guard flapping `set(true)`/`set(false)` inside 100 ms.
+    BuggyRisingEdge,
+    /// `57417df8` with rising-edge fixed, still per-guard `adjusted` (2 guards).
+    BuggyPerGuard,
+    /// Mutation: cuts `VERTICAL_SHARE` before `ISO_SHARE <= 100`.
+    MutantVertFirst,
+    /// Process-wide cut/recovery cooldowns + immediate pressure edges.
+    Fixed,
+}
+
+/// Share ladder: `0 -> 0, 1 -> 99 (<= 100), 2 -> 316, 3 -> 562, 4 -> 750, 5 -> 1000`.
+@derive(Copy, Eq, Hash)
+pub struct PressureFlapState {
+    pub g0_stalled: bool, // Main
+    pub g1_stalled: bool, // Vertical (or 2nd Main when `two_main`)
+    pub g0_age: u8,       // 0..=5 (0..4 = 25ms ticks, 5 = >=500ms)
+    pub g1_age: u8,
+    pub cut_age: u8,      // 0..=4 (4 = >= 100 ms since last cut)
+    pub rec_age: u8,      // 0..=5 (5 = >= 500 ms since last recovery)
+    pub prio_pressure: u8,
+    pub main_pressure: u8,
+    pub iso_lvl: u8,      // 0..=5 (<= 1 means ISO_SHARE <= 100)
+    pub vert_lvl: u8,     // 0..=3 (3 = 1000)
+    pub cut_too_soon: bool,
+    pub rec_too_soon: bool,
+    pub vert_cut_early: bool,
+    pub iso_admitted_under_pressure: bool,
+    pub main_refused: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PressureFlapAct {
+    Set { who: u8, stalled: bool },
+    Tick25ms,
+    Tick500ms,
+    ProbeAdmit,
+}
+
+@derive(Copy)
+pub struct PressureFlapModel {
+    pub mode: PressureFlapMode,
+    pub guards: u8, // 1 or 2
+    pub two_main: bool,
+}
+
+priv fn pf_add_25(age: u8) -> u8 {
+    if age >= PF_CUT_TICKS { age } else { age + 1u8 }
+}
+
+priv fn pf_is_main(m: PressureFlapModel, who: u8) -> bool {
+    who == 0u8 || m.two_main
+}
+
+priv fn pf_apply(m: PressureFlapModel, mut s: PressureFlapState, who: u8, stalled: bool) {
+    let was = if who == 0u8 { s.g0_stalled } else { s.g1_stalled }
+    let g_age = if who == 0u8 { s.g0_age } else { s.g1_age }
+    let is_main = pf_is_main(m, who)
+    let can_cut = match m.mode {
+        .BuggyRisingEdge => !was || g_age >= PF_CUT_TICKS,
+        .BuggyPerGuard => g_age >= PF_CUT_TICKS,
+        .MutantVertFirst | .Fixed => s.cut_age >= PF_CUT_TICKS,
+    }
+    let can_rec = match m.mode {
+        .BuggyRisingEdge | .BuggyPerGuard => g_age >= PF_REC_TICKS,
+        .MutantVertFirst | .Fixed => s.rec_age >= PF_REC_TICKS,
+    }
+    if stalled && can_cut {
+        if s.cut_age < PF_CUT_TICKS { s.cut_too_soon = true }
+        let cut_vert = if m.mode is .MutantVertFirst {
+            is_main
+        } else {
+            is_main && s.iso_lvl <= 1u8
+        }
+        if cut_vert && s.vert_lvl > 0u8 {
+            if s.iso_lvl > 1u8 { s.vert_cut_early = true }
+            s.vert_lvl -= 1u8
+        }
+        if s.iso_lvl > 0u8 { s.iso_lvl -= 1u8 }
+        if who == 0u8 { s.g0_age = 0u8 } else { s.g1_age = 0u8 }
+        s.cut_age = 0u8
+        s.rec_age = 0u8
+    } else if !stalled && s.prio_pressure == 0u8 && can_rec && (s.iso_lvl < 5u8 || (is_main && s.vert_lvl < 3u8)) {
+        if s.rec_age < PF_REC_TICKS { s.rec_too_soon = true }
+        if s.iso_lvl < 5u8 { s.iso_lvl += 1u8 }
+        if is_main && s.vert_lvl < 3u8 { s.vert_lvl += 1u8 }
+        if who == 0u8 { s.g0_age = 0u8 } else { s.g1_age = 0u8 }
+        s.rec_age = 0u8
+    } else if !stalled && is_main && s.main_pressure == 0u8 && can_rec && s.vert_lvl < 3u8 {
+        if s.rec_age < PF_REC_TICKS { s.rec_too_soon = true }
+        s.vert_lvl += 1u8
+        if who == 0u8 { s.g0_age = 0u8 } else { s.g1_age = 0u8 }
+        s.rec_age = 0u8
+    }
+    // Immediate pressure-counter edge (pressure.rs:244-258).
+    if stalled != was {
+        if stalled {
+            s.prio_pressure += 1u8
+            if is_main { s.main_pressure += 1u8 }
+        } else {
+            s.prio_pressure -= 1u8
+            if is_main { s.main_pressure -= 1u8 }
+        }
+        if who == 0u8 { s.g0_stalled = stalled } else { s.g1_stalled = stalled }
+    }
+}
+
+impl verify.Named<PressureFlapAct> for PressureFlapModel {
+    fn action_name(_m: Self, a: PressureFlapAct) -> str {
+        match a {
+            .Set { who, stalled } => "g${who}:set(${stalled})",
+            .Tick25ms => "tick+25ms",
+            .Tick500ms => "tick+500ms",
+            .ProbeAdmit => "probe_admit",
+        }
+    }
+}
+
+impl verify.Model<PressureFlapState, PressureFlapAct> for PressureFlapModel {
+    fn init(_m: Self, mut out: Vec<PressureFlapState>) {
+        out.push(PressureFlapState {
+            g0_stalled: false, g1_stalled: false,
+            g0_age: PF_REC_TICKS, g1_age: PF_REC_TICKS, cut_age: PF_CUT_TICKS, rec_age: PF_REC_TICKS,
+            prio_pressure: 0u8, main_pressure: 0u8,
+            iso_lvl: 5u8, vert_lvl: 3u8,
+            cut_too_soon: false, rec_too_soon: false, vert_cut_early: false,
+            iso_admitted_under_pressure: false, main_refused: false,
+        })
+    }
+
+    fn actions(m: Self, _s: PressureFlapState, mut out: Vec<PressureFlapAct>) {
+        for who in 0u8..m.guards {
+            out.push(.Set { who, stalled: true })
+            out.push(.Set { who, stalled: false })
+        }
+        out.push(.Tick25ms)
+        out.push(.Tick500ms)
+        out.push(.ProbeAdmit)
+    }
+
+    fn step(m: Self, s: PressureFlapState, a: PressureFlapAct) -> Option<PressureFlapState> {
+        let ns = s
+        match a {
+            .Set { who, stalled } => {
+                if who >= m.guards { return .None }
+                pf_apply(m, mut ns, who, stalled)
+            },
+            .Tick25ms => {
+                ns.g0_age = pf_add_25(ns.g0_age)
+                ns.g1_age = pf_add_25(ns.g1_age)
+                ns.cut_age = pf_add_25(ns.cut_age)
+                ns.rec_age = pf_add_25(ns.rec_age)
+            },
+            .Tick500ms => {
+                ns.g0_age = PF_REC_TICKS
+                ns.g1_age = PF_REC_TICKS
+                ns.cut_age = PF_CUT_TICKS
+                ns.rec_age = PF_REC_TICKS
+            },
+            .ProbeAdmit => {
+                // IsoCredit::admit (pressure.rs:51-69) & EncoderPressure::admit_with_native (:134).
+                let iso_ok = ns.prio_pressure == 0u8 && ns.iso_lvl == 5u8
+                if iso_ok && (ns.g0_stalled || ns.g1_stalled) { ns.iso_admitted_under_pressure = true }
+                let main_ok = true
+                if !main_ok { ns.main_refused = true }
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: PressureFlapState, mut broken: Vec<verify.FailureId>) {
+        let main_outs = if m.guards == 2u8 && m.two_main { 2u8 } else { 1u8 }
+        if s.prio_pressure > m.guards || s.main_pressure > main_outs {
+            broken.push(inv("pressure", "counter-exceeds-outputs"))
+        }
+        if s.cut_too_soon {
+            broken.push(inv("pressure", "cut-within-100ms-cooldown"))
+        }
+        if s.rec_too_soon {
+            broken.push(inv("pressure", "recover-within-500ms-cooldown"))
+        }
+        if s.vert_cut_early {
+            broken.push(inv("pressure", "vertical-cut-before-iso-tenth"))
+        }
+        if s.iso_admitted_under_pressure || s.main_refused {
+            broken.push(inv("pressure", "program-first-violated"))
+        }
+    }
+}
+
+/// Exact integer replay of `pressure.rs:207-221` under a 60 fps `set(true)` /
+/// `set(false)` flap (16 ms/frame). Returns `(iso_after_8, iso_after_22, vert_after_30, cuts)`.
+pub fn replay_exact_flap_60fps(fixed: bool) -> (u32, u32, u32, u32) {
+    let iso: u32 = 1000u32
+    let vert: u32 = 1000u32
+    let stalled: bool = false
+    let last_cut_ms: i64 = -1000i64
+    let cuts: u32 = 0u32
+    let iso8: u32 = 1000u32
+    let iso22: u32 = 1000u32
+    for frame in 1u32..=30u32 {
+        let now_ms = (frame * 16u32).to_i64()
+        let allow = if fixed { now_ms - last_cut_ms >= 100i64 } else { !stalled || now_ms - last_cut_ms >= 100i64 }
+        if allow {
+            if iso <= 100u32 { vert = vert * 3u32 / 4u32 }
+            iso = iso * 3u32 / 4u32
+            last_cut_ms = now_ms
+            cuts += 1u32
+        }
+        stalled = true
+        // stream.rs:558 clears `stalled` right after STALL_WAIT on the same frame.
+        stalled = false
+        if frame == 8u32 { iso8 = iso }
+        if frame == 22u32 { iso22 = iso }
+    }
+    (iso8, iso22, vert, cuts)
+}

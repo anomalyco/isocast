@@ -1,0 +1,197 @@
+/// Model 2c: `governor::Controller` preview shedding (`crates/isocast-engine/src/governor.rs:819-820, 988-1007, 1256-1363`).
+///
+/// Audit finding E13-03: `MISS_WINDOW = 5 s`, `MISS_RATE = 2`. `57417df8` sheds
+/// a preview step every 1 s (`60 -> 30 -> 15 -> 5 -> PREVIEW_PAUSED`) while
+/// `sum(misses) >= 2` without clearing `misses` or requiring a miss strictly
+/// after `last_shed`, and arms the 120 s `restore_after` backoff on a lone
+/// 1-frame `production_loss` after a restore.
+namespace isocast_verify
+
+@derive(Copy, Eq, Hash)
+pub enum GovMode {
+    BuggyRatchet,
+    BuggyRatchetPaused,
+    BuggyStrayBackoff,
+    Fixed,
+}
+
+/// `misses` holds 6 1-second buckets (ages 0..=5, 2 bits each, capped at 2).
+/// `preview`: 0=full(60), 1=30, 2=15, 3=5, 4=PREVIEW_PAUSED.
+@derive(Copy, Eq, Hash)
+pub struct GovState {
+    pub preview: u8,
+    pub misses: u16,
+    pub last_restore: bool,
+    pub backoff_120: u8,     // 0=none, 1..=4 (each Quiet30s removes 1 -> 120 s)
+    pub bursts_left: u8,
+    pub total_bursts: u8,
+    pub sheds_since_miss: u8,
+    pub stray_backoff: bool,
+    pub quiet_forever: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum GovAct {
+    MissBurst2, // 1 s tick with 2 missed program ticks
+    StrayLoss1, // 1 s tick with 1 stray production_loss (1 miss < MISS_RATE)
+    Tick1s,     // 1 s quiet tick
+    Quiet30s,   // 30 s quiet healthy interval (when miss window is empty)
+    GoQuiet,    // stop injecting faults (for liveness)
+}
+
+@derive(Copy, Eq, Hash)
+pub enum GovPred { Quiet, Full }
+
+@derive(Copy, Eq, Hash)
+pub enum GovLaw { Progress }
+
+@derive(Copy)
+pub struct GovernorModel {
+    pub mode: GovMode,
+    pub max_bursts: u8,
+}
+
+priv fn gov_push_miss(misses: u16, count: u8) -> u16 {
+    let c = if count > 2u8 { 2u8 } else { count }
+    ((misses << 2u16) & 0x0fffu16) | c.to_u16()
+}
+
+priv fn gov_sum(misses: u16) -> u8 {
+    let total: u8 = 0u8
+    for i in 0u16..6u16 {
+        total += ((misses >> (i * 2u16)) & 3u16).to_u8()
+    }
+    total
+}
+
+priv fn gov_tick_1s(mode: GovMode, mut s: GovState, new_misses: u8, prod_loss: bool) {
+    let fixed = mode is .Fixed
+    s.misses = gov_push_miss(s.misses, new_misses)
+    if new_misses > 0u8 { s.sheds_since_miss = 0u8 }
+    let program_loss = gov_sum(s.misses) >= 2u8
+
+    // governor.rs:1256-1261: post-restore 120 s backoff.
+    if s.last_restore {
+        let arm = if fixed { program_loss } else { prod_loss || program_loss }
+        if arm {
+            if !program_loss { s.stray_backoff = true }
+            s.backoff_120 = 4u8
+            s.last_restore = false
+        }
+    }
+
+    // governor.rs:1271-1304: 1 s elapsed since previous tick (so >= 1 s since last_shed).
+    if program_loss && s.preview < 4u8 {
+        s.preview += 1u8
+        s.sheds_since_miss += 1u8
+        if s.last_restore {
+            s.backoff_120 = 4u8
+            s.last_restore = false
+        }
+        if fixed {
+            // Require fresh misses strictly after `last_shed`.
+            s.misses = 0u16
+        }
+    }
+}
+
+impl verify.Named<GovAct> for GovernorModel {
+    fn action_name(_m: Self, a: GovAct) -> str {
+        match a {
+            .MissBurst2 => "tick1s(miss=2)",
+            .StrayLoss1 => "tick1s(stray_loss=1)",
+            .Tick1s => "tick1s(quiet)",
+            .Quiet30s => "quiet+30s",
+            .GoQuiet => "env:quiet",
+        }
+    }
+}
+
+impl verify.Model<GovState, GovAct> for GovernorModel {
+    fn init(m: Self, mut out: Vec<GovState>) {
+        out.push(GovState {
+            preview: 0u8, misses: 0u16, last_restore: false, backoff_120: 0u8,
+            bursts_left: m.max_bursts, total_bursts: 0u8,
+            sheds_since_miss: 0u8, stray_backoff: false, quiet_forever: false,
+        })
+    }
+
+    fn actions(_m: Self, s: GovState, mut out: Vec<GovAct>) {
+        if !s.quiet_forever {
+            if s.bursts_left > 0u8 {
+                out.push(.MissBurst2)
+                out.push(.StrayLoss1)
+            }
+            out.push(.GoQuiet)
+        }
+        out.push(.Tick1s)
+        if s.misses == 0u16 { out.push(.Quiet30s) }
+    }
+
+    fn step(m: Self, s: GovState, a: GovAct) -> Option<GovState> {
+        let ns = s
+        match a {
+            .MissBurst2 => {
+                if ns.quiet_forever || ns.bursts_left == 0u8 { return .None }
+                ns.bursts_left -= 1u8
+                ns.total_bursts += 1u8
+                gov_tick_1s(m.mode, mut ns, 2u8, true)
+            },
+            .StrayLoss1 => {
+                if ns.quiet_forever || ns.bursts_left == 0u8 { return .None }
+                ns.bursts_left -= 1u8
+                gov_tick_1s(m.mode, mut ns, 0u8, true)
+            },
+            .Tick1s => gov_tick_1s(m.mode, mut ns, 0u8, false),
+            .Quiet30s => {
+                if ns.misses != 0u16 { return .None }
+                if ns.backoff_120 > 0u8 {
+                    ns.backoff_120 -= 1u8
+                } else if ns.preview > 0u8 {
+                    ns.preview -= 1u8
+                    ns.last_restore = true
+                } else {
+                    ns.last_restore = false
+                }
+            },
+            .GoQuiet => {
+                if ns.quiet_forever { return .None }
+                ns.quiet_forever = true
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: GovState, mut broken: Vec<verify.FailureId>) {
+        let all = m.mode is .Fixed
+        if (all || (m.mode is .BuggyRatchet)) && s.sheds_since_miss > 1u8 {
+            broken.push(inv("governor", "runaway-ratchet-without-new-miss"))
+        }
+        if (all || (m.mode is .BuggyRatchetPaused)) && s.total_bursts == 1u8 && s.preview == 4u8 {
+            broken.push(inv("governor", "single-burst-paused-preview"))
+        }
+        if (all || (m.mode is .BuggyStrayBackoff)) && s.stray_backoff {
+            broken.push(inv("governor", "stray-loss-armed-120s-backoff"))
+        }
+    }
+}
+
+impl verify.Temporal<GovState, GovAct, GovPred, GovLaw> for GovernorModel {
+    fn law(_m: Self, a: GovAct) -> Option<GovLaw> {
+        match a {
+            .Quiet30s => .Some(.Progress),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, _law: GovLaw) -> u8 { 0u8 }
+    fn holds(_m: Self, p: GovPred, s: GovState) -> bool {
+        match p {
+            .Quiet => s.quiet_forever,
+            .Full => s.preview == 0u8,
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<GovPred>>, mut fair: Vec<verify.Fairness<GovLaw>>) {
+        props.push(.LeadsTo { trigger: .Quiet, response: .Full })
+        fair.push(.Weak { law: .Progress })
+    }
+}

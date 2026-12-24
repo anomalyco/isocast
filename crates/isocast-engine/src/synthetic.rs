@@ -7,6 +7,8 @@
 use std::f64::consts::TAU;
 use std::time::Duration;
 
+use isocast_protocol::MAX_PICTURE_DIMENSION;
+
 use crate::SAMPLE_RATE;
 
 /// How long each flash and beep lasts.
@@ -29,6 +31,9 @@ const BLACK: [u8; 4] = [0, 0, 0, 255];
 /// Seconds a bar takes to scroll across the whole frame.
 const SCROLL_SECONDS: usize = 4;
 
+/// Highest frame rate accepted by `TestPatternSource` validation.
+const MAX_FPS: u32 = 240;
+
 /// Moving colour bars with the source label, frame number and session time
 /// burnt in, and a band along the bottom that flashes white on every pulse.
 pub struct TestPattern {
@@ -44,7 +49,17 @@ pub struct TestPattern {
 
 impl TestPattern {
     pub fn new(label: &str, width: u32, height: u32, fps: u32) -> Self {
-        let (width, height) = (width as usize, height as usize);
+        // Bound unvalidated callers before allocating `bars` (callers may
+        // construct this before `Platform::frame_pool` rejects huge sizes).
+        let (width, height) = if width == 0 || height == 0 {
+            (0, 0)
+        } else {
+            (
+                width.min(MAX_PICTURE_DIMENSION) as usize,
+                height.min(MAX_PICTURE_DIMENSION) as usize,
+            )
+        };
+        let fps = fps.min(MAX_FPS);
         let mut bars = Vec::with_capacity(width * 2 * 4);
         for x in 0..width * 2 {
             bars.extend_from_slice(&BARS[(x % width) * BARS.len() / width]);
@@ -63,11 +78,18 @@ impl TestPattern {
     /// started, into a BGRA buffer with `stride` bytes per row.
     pub fn draw(&self, frame: u64, since_start: Duration, pixels: &mut [u8], stride: usize) {
         let (w, h, s) = (self.width, self.height, self.scale);
+        let row_bytes = w * 4;
+        if w == 0 || h == 0 || self.fps == 0 || stride < row_bytes || pixels.len() < row_bytes {
+            return;
+        }
+        let rows = h.min((pixels.len() - row_bytes) / stride + 1);
 
-        let shift = (frame as usize * w / (SCROLL_SECONDS * self.fps as usize)) % w;
+        let period = SCROLL_SECONDS as u64 * u64::from(self.fps);
+        let phase = frame % period;
+        let shift = ((u128::from(phase) * w as u128) / u128::from(period)) as usize % w;
         let row = &self.bars[shift * 4..(shift + w) * 4];
-        for y in 0..h {
-            pixels[y * stride..y * stride + w * 4].copy_from_slice(row);
+        for y in 0..rows {
+            pixels[y * stride..y * stride + row_bytes].copy_from_slice(row);
         }
 
         let flash = since_start.subsec_nanos() < PULSE.as_nanos() as u32;
@@ -272,5 +294,34 @@ impl Tone {
             };
             frame.fill(value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pattern_guards_zero_and_huge_inputs() {
+        let huge = TestPattern::new("huge", u32::MAX, u32::MAX, u32::MAX);
+        assert_eq!(huge.width, MAX_PICTURE_DIMENSION as usize);
+        assert_eq!(huge.height, MAX_PICTURE_DIMENSION as usize);
+        assert_eq!(huge.fps, MAX_FPS);
+        assert_eq!(huge.bars.len(), MAX_PICTURE_DIMENSION as usize * 2 * 4);
+
+        let mut buf = vec![0xaa; 64 * 64 * 4];
+        for (w, h, fps) in [(0, 64, 30), (64, 0, 30), (64, 64, 0)] {
+            let p = TestPattern::new("zero", w, h, fps);
+            p.draw(10, Duration::from_millis(50), &mut buf, 64 * 4);
+            assert!(buf.iter().all(|&b| b == 0xaa));
+        }
+
+        // Undersized buffer and u64::MAX frame index must not panic or overflow.
+        let ok = TestPattern::new("ok", 64, 64, 30);
+        ok.draw(u64::MAX, Duration::ZERO, &mut buf, 64 * 4);
+        assert!(buf.iter().any(|&b| b != 0xaa));
+        let mut tiny = [0u8; 4];
+        ok.draw(0, Duration::ZERO, &mut tiny, 4);
+        huge.draw(0, Duration::ZERO, &mut buf, 64 * 4);
     }
 }

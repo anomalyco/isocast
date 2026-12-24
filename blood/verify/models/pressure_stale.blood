@@ -1,0 +1,247 @@
+/// Model 2b: stale `EncoderPressure` release (`pressure.rs:156-205`,
+/// `record/file.rs:524-530`, `platform-macos/src/crash_safe/mod.rs:254-371, 741-761`).
+///
+/// Audit finding E13-01 / #386:
+/// - `BuggySilent`: `MacWriter::monitors_device()` defaults to `false`, so
+///   `file.rs:524-530` skips `poll_device()` on `packet.is_none()` for `!iso`.
+/// - `BuggyAudioOnly`: `append_samples` calls `drain_ready(false)` ->
+///   `priority.set(submission_stalled || pending > 2)`, resetting `last_feed`
+///   and keeping `submission_stalled = true` when `pending_video` is empty.
+/// - `BuggyRefusedVert`: refused vertical `append_frame` calls `drain_ready(false)`
+///   instead of `clear()`.
+/// - `Fixed`: polls `poll_device()` on idle for `!iso`, separates non-feeding
+///   queue updates from `set()`, clears `submission_stalled` when drained, and
+///   calls `clear()` on vertical refusal.
+///
+/// Proves `LeadsTo(Quiesced, Recovered)` (`PRIORITY_PRESSURE == 0 && iso == 1000`)
+/// under weak fairness of `DrainGpu` and the active tick law.
+namespace isocast_verify
+
+pub const STALE_FRAMES: u8 = 3u8
+
+@derive(Copy, Eq, Hash)
+pub enum StaleMode {
+    BuggySilent,
+    BuggyAudioOnly,
+    BuggyRefusedVert,
+    Fixed,
+}
+
+/// Environment phase once a protected writer runs: `Active` may stall, then
+/// transitions permanently into a healthy post-stall regime for liveness.
+@derive(Copy, Eq, Hash)
+pub enum StaleEnv { Active, Silent, AudioOnly, RefusedVert }
+
+@derive(Copy, Eq, Hash)
+pub struct StaleState {
+    pub env: StaleEnv,
+    pub sub_stalled: bool,
+    pub pending: u8,     // 0..=3
+    pub in_flight: u8,   // 0..=3
+    pub stalled: bool,   // EncoderPressure.stalled (PRIORITY_PRESSURE)
+    pub feed_age: u8,    // 0..=3 (3 == STALE_FRAMES)
+    pub has_fed: bool,
+    pub adj_age: u8,     // 0..=2 (2 == 500 ms recovery window)
+    pub iso: u8,         // 0..=4 (4 == 1000, 0 == 0)
+    pub is_vert: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum StaleAct {
+    SlowSubmit,
+    GoSilent,
+    GoAudioOnly,
+    GoRefusedVert,
+    DrainGpu,
+    Tick,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum StalePred { Quiesced, Recovered }
+
+@derive(Copy, Eq, Hash)
+pub enum StaleLaw { Drain, Tick }
+
+@derive(Copy)
+pub struct PressureStaleModel { pub mode: StaleMode }
+
+priv fn ps_update(mut s: StaleState, want: bool) {
+    if want && (!s.stalled || s.adj_age >= 1u8) {
+        if s.iso > 0u8 { s.iso -= 1u8 }
+        s.adj_age = 0u8
+    } else if !want && !s.stalled && s.adj_age >= 2u8 {
+        if s.iso < 4u8 { s.iso += 1u8 }
+        s.adj_age = 0u8
+    }
+    s.stalled = want
+}
+
+priv fn ps_set(mut s: StaleState, want: bool) {
+    ps_update(mut s, want)
+    s.has_fed = true
+    s.feed_age = 0u8
+}
+
+priv fn ps_poll_device(fixed: bool, mut s: StaleState) {
+    if !s.has_fed || s.feed_age < STALE_FRAMES { return }
+    if s.pending > 0u8 && s.in_flight < 3u8 {
+        s.pending -= 1u8
+        s.in_flight += 1u8
+        s.sub_stalled = false
+        if !fixed {
+            ps_set(mut s, s.sub_stalled || s.pending > 2u8)
+        } else {
+            ps_update(mut s, s.sub_stalled || s.pending > 2u8)
+        }
+    }
+    if s.pending <= 2u8 && s.in_flight <= 2u8 {
+        s.sub_stalled = false
+        if s.has_fed && s.feed_age >= STALE_FRAMES {
+            if s.stalled || s.iso < 4u8 {
+                ps_update(mut s, false)
+            }
+        }
+    }
+}
+
+priv fn ps_advance_clock(mut s: StaleState) {
+    if s.has_fed && s.feed_age < STALE_FRAMES { s.feed_age += 1u8 }
+    if s.adj_age < 2u8 { s.adj_age += 1u8 }
+}
+
+impl verify.Named<StaleAct> for PressureStaleModel {
+    fn action_name(_m: Self, a: StaleAct) -> str {
+        match a {
+            .SlowSubmit => "slow_video_submit",
+            .GoSilent => "env:silent",
+            .GoAudioOnly => "env:audio_only",
+            .GoRefusedVert => "env:refused_vert",
+            .DrainGpu => "gpu:drain",
+            .Tick => "tick",
+        }
+    }
+}
+
+impl verify.Model<StaleState, StaleAct> for PressureStaleModel {
+    fn init(_m: Self, mut out: Vec<StaleState>) {
+        out.push(StaleState {
+            env: .Active, sub_stalled: false, pending: 0u8, in_flight: 0u8,
+            stalled: false, feed_age: 0u8, has_fed: false, adj_age: 2u8,
+            iso: 4u8, is_vert: false,
+        })
+    }
+
+    fn actions(m: Self, s: StaleState, mut out: Vec<StaleAct>) {
+        if s.env is .Active {
+            out.push(.SlowSubmit)
+            match m.mode {
+                .BuggySilent => out.push(.GoSilent),
+                .BuggyAudioOnly => out.push(.GoAudioOnly),
+                .BuggyRefusedVert => out.push(.GoRefusedVert),
+                .Fixed => {
+                    out.push(.GoSilent)
+                    out.push(.GoAudioOnly)
+                    out.push(.GoRefusedVert)
+                },
+            }
+        }
+        if s.in_flight > 0u8 { out.push(.DrainGpu) }
+        out.push(.Tick)
+    }
+
+    fn step(m: Self, s: StaleState, a: StaleAct) -> Option<StaleState> {
+        let fixed = m.mode is .Fixed
+        let ns = s
+        match a {
+            .SlowSubmit => {
+                if !(ns.env is .Active) { return .None }
+                ns.sub_stalled = true
+                if ns.in_flight < 3u8 { ns.in_flight += 1u8 }
+                else if ns.pending < 3u8 { ns.pending += 1u8 }
+                ps_set(mut ns, true)
+            },
+            .GoSilent => {
+                if !(ns.env is .Active) { return .None }
+                ns.env = .Silent
+            },
+            .GoAudioOnly => {
+                if !(ns.env is .Active) { return .None }
+                ns.env = .AudioOnly
+            },
+            .GoRefusedVert => {
+                if !(ns.env is .Active) { return .None }
+                ns.env = .RefusedVert
+                ns.is_vert = true
+            },
+            .DrainGpu => {
+                if ns.in_flight == 0u8 { return .None }
+                ns.in_flight -= 1u8
+            },
+            .Tick => {
+                ps_advance_clock(mut ns)
+                match ns.env {
+                    .Active | .Silent => {
+                        // file.rs:524-530: buggy MacWriter skips poll_device() on !iso.
+                        if fixed || !(m.mode is .BuggySilent) {
+                            ps_poll_device(fixed, mut ns)
+                        }
+                    },
+                    .AudioOnly => {
+                        // file.rs:530 runs poll_device() first, then append_samples -> drain_ready.
+                        ps_poll_device(fixed, mut ns)
+                        if fixed {
+                            if ns.pending == 0u8 && ns.in_flight <= 2u8 {
+                                ns.sub_stalled = false
+                            }
+                            ps_update(mut ns, ns.sub_stalled || ns.pending > 2u8)
+                        } else {
+                            // crash_safe/mod.rs:370 resets last_feed and keeps sub_stalled!
+                            ps_set(mut ns, ns.sub_stalled || ns.pending > 2u8)
+                        }
+                    },
+                    .RefusedVert => {
+                        if fixed {
+                            ns.sub_stalled = false
+                            ps_update(mut ns, false) // clear() without resetting last_feed
+                            ps_poll_device(true, mut ns)
+                        } else {
+                            // crash_safe/mod.rs:263 calls drain_ready(false) instead of clear().
+                            ps_set(mut ns, ns.sub_stalled || ns.pending > 2u8)
+                        }
+                    },
+                }
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(_m: Self, s: StaleState, mut broken: Vec<verify.FailureId>) {
+        if s.iso > 4u8 || s.pending > 3u8 || s.in_flight > 3u8 {
+            broken.push(inv("pressure.stale", "out-of-bounds"))
+        }
+    }
+}
+
+impl verify.Temporal<StaleState, StaleAct, StalePred, StaleLaw> for PressureStaleModel {
+    fn law(_m: Self, a: StaleAct) -> Option<StaleLaw> {
+        match a {
+            .DrainGpu => .Some(.Drain),
+            .Tick => .Some(.Tick),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: StaleLaw) -> u8 {
+        match law { .Drain => 0u8, .Tick => 1u8 }
+    }
+    fn holds(_m: Self, p: StalePred, s: StaleState) -> bool {
+        match p {
+            .Quiesced => !(s.env is .Active),
+            .Recovered => !s.stalled && s.iso == 4u8,
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<StalePred>>, mut fair: Vec<verify.Fairness<StaleLaw>>) {
+        props.push(.LeadsTo { trigger: .Quiesced, response: .Recovered })
+        fair.push(.Weak { law: .Drain })
+        fair.push(.Weak { law: .Tick })
+    }
+}

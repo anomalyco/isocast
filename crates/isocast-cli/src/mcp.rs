@@ -1993,7 +1993,11 @@ impl Isocast {
                        mode, and without a key nothing can be tested: then `measured` is false, \
                        `reason` says why, and `recommended_kbps` is a safe default. Refused \
                        while streaming.",
-        annotations(read_only_hint = true)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn test_upload_speed(
         &self,
@@ -2979,5 +2983,19 @@ mod tests {
             .expect("tune_encoders tool");
         let annotations = tool.annotations.expect("tune_encoders annotations");
         assert_eq!(annotations.read_only_hint, Some(false));
+    }
+
+    #[test]
+    fn test_upload_speed_is_not_marked_read_only() {
+        let router = Isocast::tool_router();
+        let tool = router
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "test_upload_speed")
+            .expect("test_upload_speed tool");
+        let annotations = tool.annotations.expect("test_upload_speed annotations");
+        assert_eq!(annotations.read_only_hint, Some(false));
+        assert_eq!(annotations.destructive_hint, Some(true));
+        assert_eq!(annotations.open_world_hint, Some(true));
     }
 }
