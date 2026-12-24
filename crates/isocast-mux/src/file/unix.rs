@@ -1,4 +1,4 @@
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -43,7 +43,10 @@ pub(super) fn open_child(directory: &File, name: &OsStr, mode: OpenMode) -> io::
 
 pub(super) fn validate_file(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
+    if !metadata.is_file()
+        || metadata.nlink() == 0
+        || (metadata.nlink() > 1 && hard_links_possible(file))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "child must be a regular file with exactly one link",
@@ -52,12 +55,61 @@ pub(super) fn validate_file(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+fn hard_links_possible(file: &File) -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        // exFAT on macOS does not support hard links and can report nlink > 1.
+        // -1 means "no limit" or error; stay strict in either case.
+        // SAFETY: file owns a live descriptor; fpathconf only queries limits.
+        !matches!(
+            unsafe { libc::fpathconf(file.as_raw_fd(), libc::_PC_LINK_MAX) },
+            0 | 1
+        )
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = file;
+        true
+    }
+}
+
 pub(super) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     file.read_at(buf, offset)
 }
 
 pub(super) fn write_at(file: &File, buf: &[u8], offset: u64) -> io::Result<usize> {
     file.write_at(buf, offset)
+}
+
+pub(super) fn sync_barrier(file: &File) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: file owns a live descriptor for the duration of fcntl.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if !error.raw_os_error().is_some_and(|code| {
+            [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOTTY].contains(&code)
+        }) {
+            return Err(error);
+        }
+    }
+    file.sync_data()
+}
+
+pub(super) fn sync_directory(directory: &File) -> io::Result<()> {
+    match directory.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.raw_os_error().is_some_and(|code| {
+                [libc::EINVAL, libc::EROFS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+            }) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -91,7 +143,6 @@ pub(super) fn manifest_names(
     Ok(names.into_iter().rev().collect())
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn replace_metadata(
     directory: &File,
     name: &OsStr,
@@ -141,49 +192,219 @@ pub(super) fn replace_metadata(
     file.write_all(bytes)
         .context("could not write metadata temporary; partial retained")?;
     let replace = permissions.is_some();
-    if let Some(permissions) = permissions {
-        file.set_permissions(permissions)
-            .context("could not preserve metadata permissions; partial retained")?;
+    if let Some(permissions) = permissions
+        && let Err(error) = file.set_permissions(permissions)
+        && !error
+            .raw_os_error()
+            .is_some_and(|code| [libc::EPERM, libc::EOPNOTSUPP, libc::ENOTSUP].contains(&code))
+    {
+        return Err(error).context("could not preserve metadata permissions; partial retained");
     }
     if durable {
         file.sync_all()
             .context("could not flush metadata temporary; partial retained")?;
     }
     let destination = CString::new(name.as_bytes())?;
-    let flags = if replace { 0 } else { libc::RENAME_NOREPLACE };
-    // SAFETY: both names are single NUL-terminated leaves in the same pinned
-    // directory. rename replaces directory entries; it never follows a link
-    // or writes through an existing target into some other file.
-    if unsafe {
-        libc::renameat2(
-            directory.as_raw_fd(),
-            leaf.as_ptr(),
-            directory.as_raw_fd(),
-            destination.as_ptr(),
-            flags,
-        )
-    } != 0
-    {
-        return Err(io::Error::last_os_error())
-            .context("could not publish metadata; partial retained");
-    }
+    rename_metadata(directory, &leaf, &destination, replace)
+        .context("could not publish metadata; partial retained")?;
     if durable {
-        directory
-            .sync_all()
-            .context("metadata published, but directory flush failed")?;
+        sync_directory(directory).context("metadata published, but directory flush failed")?;
     }
     Ok(())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+fn rename_metadata(directory: &File, from: &CStr, to: &CStr, replace: bool) -> io::Result<()> {
+    let dirfd = directory.as_raw_fd();
+    if replace {
+        // SAFETY: both names are single NUL-terminated leaves in the same pinned
+        // directory. renameat replaces directory entries; it never follows a
+        // link or writes through an existing target into some other file.
+        if unsafe { libc::renameat(dirfd, from.as_ptr(), dirfd, to.as_ptr()) } == 0 {
+            return Ok(());
+        }
+        return Err(io::Error::last_os_error());
+    }
+    rename_noreplace(dirfd, from, to)
+}
+
+fn rename_noreplace(dirfd: libc::c_int, from: &CStr, to: &CStr) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: dirfd is live and both names are single NUL-terminated leaves.
+        if unsafe {
+            libc::renameat2(
+                dirfd,
+                from.as_ptr(),
+                dirfd,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } == 0
+        {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if !error.raw_os_error().is_some_and(|code| {
+            [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP, libc::ENOTSUP].contains(&code)
+        }) {
+            return Err(error);
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: dirfd is live and both names are single NUL-terminated leaves.
+        if unsafe {
+            libc::renameatx_np(dirfd, from.as_ptr(), dirfd, to.as_ptr(), libc::RENAME_EXCL)
+        } == 0
+        {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if !error
+            .raw_os_error()
+            .is_some_and(|code| [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL].contains(&code))
+        {
+            return Err(error);
+        }
+    }
+    rename_noreplace_fallback(dirfd, from, to)
+}
+
+/// Fallback when the filesystem rejects `RENAME_NOREPLACE` / `RENAME_EXCL`
+/// (e.g. FAT/exFAT, some FUSE/NFS/SMB mounts). Tries atomic `linkat`+`unlinkat`
+/// first, then `fstatat(AT_SYMLINK_NOFOLLOW)`+`renameat` when hard links are
+/// also unsupported.
+fn rename_noreplace_fallback(dirfd: libc::c_int, from: &CStr, to: &CStr) -> io::Result<()> {
+    // SAFETY: dirfd is live, both names are single NUL-terminated leaves, and
+    // flags = 0 never follows a symlink at `from`.
+    if unsafe { libc::linkat(dirfd, from.as_ptr(), dirfd, to.as_ptr(), 0) } == 0 {
+        // SAFETY: dirfd is live and `from` is our just-linked temporary leaf.
+        if unsafe { libc::unlinkat(dirfd, from.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+        return Err(io::Error::last_os_error());
+    }
+    let error = io::Error::last_os_error();
+    if !error.raw_os_error().is_some_and(|code| {
+        [
+            libc::EPERM,
+            libc::EOPNOTSUPP,
+            libc::ENOTSUP,
+            libc::EMLINK,
+            libc::ENOSYS,
+        ]
+        .contains(&code)
+    }) {
+        return Err(error);
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: dirfd is live, `to` is a single NUL-terminated leaf, and `stat`
+    // is valid writable storage for `libc::stat`.
+    if unsafe {
+        libc::fstatat(
+            dirfd,
+            to.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    let stat_error = io::Error::last_os_error();
+    if stat_error.kind() != io::ErrorKind::NotFound {
+        return Err(stat_error);
+    }
+    // SAFETY: dirfd is live and both names are single NUL-terminated leaves.
+    if unsafe { libc::renameat(dirfd, from.as_ptr(), dirfd, to.as_ptr()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::file::Directory;
     use std::io::Read;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     #[test]
+    fn replace_metadata_noreplace_and_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "isocast-unix-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let directory = Directory::for_recording(&root).unwrap();
+        directory
+            .replace_metadata(OsStr::new("meta.json"), b"v1", true)
+            .unwrap();
+        directory
+            .replace_metadata(OsStr::new("meta.json"), b"v2", true)
+            .unwrap();
+        let mut text = String::new();
+        directory
+            .open_for_read(OsStr::new("meta.json"))
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "v2");
+
+        let dir = open_directory(&root).unwrap();
+        std::fs::write(root.join("src.partial"), b"new").unwrap();
+        symlink(root.join("missing-target"), root.join("dangling.json")).unwrap();
+        let from = CString::new("src.partial").unwrap();
+        let existing = CString::new("meta.json").unwrap();
+        let dangling = CString::new("dangling.json").unwrap();
+        let fresh = CString::new("fresh.json").unwrap();
+
+        assert_eq!(
+            rename_noreplace(dir.as_raw_fd(), &from, &existing)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            rename_noreplace_fallback(dir.as_raw_fd(), &from, &existing)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            rename_noreplace_fallback(dir.as_raw_fd(), &from, &dangling)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(root.join("meta.json")).unwrap(), b"v2");
+        assert!(
+            directory
+                .replace_metadata(OsStr::new("dangling.json"), b"bad", true)
+                .is_err()
+        );
+
+        rename_noreplace_fallback(dir.as_raw_fd(), &from, &fresh).unwrap();
+        assert!(!root.join("src.partial").exists());
+        assert_eq!(std::fs::read(root.join("fresh.json")).unwrap(), b"new");
+        assert_eq!(
+            std::fs::metadata(root.join("fresh.json")).unwrap().nlink(),
+            1
+        );
+        drop(dir);
+        drop(directory);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn manifest_operations_stay_in_the_pinned_directory() {
+        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!(
             "isocast-metadata-{}-{}",
             std::process::id(),
