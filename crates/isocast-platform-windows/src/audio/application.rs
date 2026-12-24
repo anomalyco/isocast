@@ -8,10 +8,10 @@ use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::process::ChildStdin;
 use std::sync::atomic::AtomicI64;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::ensure;
-use parking_lot::Mutex;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{
     E_ACCESSDENIED, ERROR_NO_MORE_FILES, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -33,8 +33,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, OSVERSIONINFOW};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject,
 };
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{Owned, Ref};
@@ -43,11 +43,12 @@ use super::*;
 use crate::audio_apps;
 
 mod exclusion;
+pub(in crate::audio) use exclusion::capture_desktop;
 pub(crate) use exclusion::probe_system_audio;
-pub(in crate::audio) use exclusion::{capture_desktop, probe_exclude_warning};
 
 const MIN_BUILD: u32 = 19041;
 const SCAN_INTERVAL: Duration = Duration::from_millis(250);
+const DORMANT_SLEEP_MS: u32 = 40;
 // Audio handles can close before the owning process object becomes signaled.
 // On an API failure, allow that bounded exit tail before failing the source.
 const EXIT_GRACE_MS: u32 = 250;
@@ -112,11 +113,53 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Completion_Impl {
     }
 }
 
+fn wait_for_ready(
+    state: &State,
+    extra_stop: Option<&ManualResetEvent>,
+    ready: &Event,
+    timeout_ms: u32,
+) -> std::result::Result<(), Option<u32>> {
+    let mut handles = [HANDLE::default(); 3];
+    handles[0] = state.stop.handle();
+    let mut count = 1;
+    if let Some(stop) = extra_stop {
+        handles[count] = stop.handle();
+        count += 1;
+    }
+    let ready_idx = count as u32;
+    handles[count] = ready.handle();
+    count += 1;
+    let wait = unsafe { WaitForMultipleObjects(&handles[..count], false, timeout_ms) };
+    let idx = wait.0.wrapping_sub(WAIT_OBJECT_0.0);
+    if idx < ready_idx {
+        Err(None)
+    } else if idx == ready_idx {
+        Ok(())
+    } else {
+        Err(Some(wait.0))
+    }
+}
+
+fn wait_process_exit(state: &State, process: HANDLE) -> bool {
+    if state.stopping.load(Ordering::Acquire) {
+        return false;
+    }
+    let wait =
+        unsafe { WaitForMultipleObjects(&[state.stop.handle(), process], false, EXIT_GRACE_MS) };
+    wait.0 == WAIT_OBJECT_0.0 + 1
+}
+
 pub(super) fn activate_mode(
     pid: u32,
     mode: PROCESS_LOOPBACK_MODE,
     state: &Arc<State>,
+    extra_stop: Option<&ManualResetEvent>,
 ) -> Result<Session> {
+    if state.stopping.load(Ordering::Acquire)
+        || extra_stop.is_some_and(ManualResetEvent::is_signaled)
+    {
+        bail!("process-loopback activation cancelled");
+    }
     let activation = Arc::new(Activation {
         params: AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -163,21 +206,12 @@ pub(super) fn activate_mode(
     .context(
         "activate Windows process loopback (requires Windows with process-loopback support)",
     )?;
-    let wait = unsafe {
-        WaitForMultipleObjects(
-            &[state.stop.handle(), activation.complete.handle()],
-            false,
-            5000,
-        )
-    };
-    if wait == WAIT_OBJECT_0 {
-        bail!("process-loopback activation cancelled");
-    }
-    if wait.0 != WAIT_OBJECT_0.0 + 1 {
-        bail!(
-            "process-loopback activation did not complete within 5 seconds (wait={})",
-            wait.0
-        );
+    match wait_for_ready(state, extra_stop, &activation.complete, 5000) {
+        Ok(()) => {}
+        Err(None) => bail!("process-loopback activation cancelled"),
+        Err(Some(code)) => {
+            bail!("process-loopback activation did not complete within 5 seconds (wait={code})")
+        }
     }
     let mut status = HRESULT(0);
     let mut unknown = None;
@@ -218,13 +252,20 @@ pub(super) fn activate_mode(
 
 const HELPER_RING_SLOTS: usize = 64;
 const HELPER_MAGIC: [u8; 4] = *b"ISAP";
-const HELPER_VERSION: u8 = 1;
+const HELPER_VERSION: u8 = 2;
 const HELPER_STARTUP_MS: u32 = 5000;
+const HELPER_DROP_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct HelperPacket {
+    pub(super) frames: u32,
+    pub(super) flags: u32,
+    pub(super) qpc: u64,
+    pub(super) non_finite: u64,
+}
 
 struct HelperSlot {
-    frames: u32,
-    flags: u32,
-    qpc: u64,
+    packet: HelperPacket,
     samples: Vec<f32>,
 }
 
@@ -236,13 +277,15 @@ struct HelperQueue {
     error: Option<String>,
 }
 
+fn lock_queue(queue: &Mutex<HelperQueue>) -> MutexGuard<'_, HelperQueue> {
+    queue.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl HelperQueue {
     fn new() -> Self {
         let slots = (0..HELPER_RING_SLOTS)
             .map(|_| HelperSlot {
-                frames: 0,
-                flags: 0,
-                qpc: 0,
+                packet: HelperPacket::default(),
                 samples: Vec::with_capacity(960),
             })
             .collect();
@@ -255,15 +298,33 @@ impl HelperQueue {
         }
     }
 
-    fn pop(&mut self, out_samples: &mut Vec<f32>) -> Result<Option<(u32, u32, u64)>> {
+    /// Push a packet, dropping the oldest buffered slot when full and flagging
+    /// the new head as discontinuous so `process_timestamp` reports the QPC
+    /// gap instead of aborting capture. Returns `true` if a slot was dropped.
+    fn push(&mut self, packet: HelperPacket, samples: &mut Vec<f32>) -> bool {
+        let dropped = self.len == HELPER_RING_SLOTS;
+        if dropped {
+            self.head = (self.head + 1) % HELPER_RING_SLOTS;
+            self.len -= 1;
+            self.slots[self.head].packet.flags |= AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32;
+        }
+        let idx = (self.head + self.len) % HELPER_RING_SLOTS;
+        let slot = &mut self.slots[idx];
+        slot.packet = packet;
+        std::mem::swap(&mut slot.samples, samples);
+        self.len += 1;
+        dropped
+    }
+
+    fn pop(&mut self, out_samples: &mut Vec<f32>) -> Result<Option<HelperPacket>> {
         if self.len > 0 {
             let head = self.head;
             let slot = &mut self.slots[head];
-            let (frames, flags, qpc) = (slot.frames, slot.flags, slot.qpc);
+            let packet = slot.packet;
             std::mem::swap(&mut slot.samples, out_samples);
             self.head = (head + 1) % HELPER_RING_SLOTS;
             self.len -= 1;
-            return Ok(Some((frames, flags, qpc)));
+            return Ok(Some(packet));
         }
         if let Some(err) = &self.error {
             bail!("{err}");
@@ -333,8 +394,9 @@ impl HelperClient {
     fn spawn(
         pid: u32,
         mode: PROCESS_LOOPBACK_MODE,
-        wake_handle: HANDLE,
+        wake: Arc<Event>,
         state: &State,
+        extra_stop: Option<&ManualResetEvent>,
     ) -> Result<Self> {
         let helper = std::env::current_exe()?.with_file_name("isocast-capture.exe");
         let (pid_arg, mode_arg) = (pid.to_string(), mode.0.to_string());
@@ -351,7 +413,6 @@ impl HelperClient {
             queue: queue.clone(),
             reader: None,
         };
-        let wake = wake_handle.0 as usize;
         let reader_ready = ready_event.clone();
         let thread = thread::Builder::new()
             .name("Windows app-audio pipe".into())
@@ -362,27 +423,23 @@ impl HelperClient {
                 let _ = ready_tx.send(startup);
                 reader_ready.signal();
                 if ok {
-                    helper_pipe_reader(reader, queue, wake);
+                    let _ = crate::audio_thread();
+                    helper_pipe_reader(reader, queue, &wake);
                 }
             })?;
         client.reader = Some(thread);
-        let wait = unsafe {
-            WaitForMultipleObjects(
-                &[state.stop.handle(), ready_event.handle()],
-                false,
-                HELPER_STARTUP_MS,
-            )
-        };
-        if wait == WAIT_OBJECT_0 {
-            client.process.shutdown(false);
-            bail!("process-loopback helper startup cancelled");
-        }
-        if wait.0 != WAIT_OBJECT_0.0 + 1 {
-            client.process.shutdown(false);
-            bail!(
-                "process-loopback helper did not complete startup within 5 seconds (wait={})",
-                wait.0
-            );
+        match wait_for_ready(state, extra_stop, &ready_event, HELPER_STARTUP_MS) {
+            Ok(()) => {}
+            Err(None) => {
+                client.process.shutdown(false);
+                bail!("process-loopback helper startup cancelled");
+            }
+            Err(Some(code)) => {
+                client.process.shutdown(false);
+                bail!(
+                    "process-loopback helper did not complete startup within 5 seconds (wait={code})"
+                );
+            }
         }
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(client),
@@ -397,11 +454,8 @@ impl HelperClient {
         }
     }
 
-    pub(super) fn next_packet(
-        &self,
-        out_samples: &mut Vec<f32>,
-    ) -> Result<Option<(u32, u32, u64)>> {
-        self.queue.lock().pop(out_samples)
+    pub(super) fn next_packet(&self, out_samples: &mut Vec<f32>) -> Result<Option<HelperPacket>> {
+        lock_queue(&self.queue).pop(out_samples)
     }
 }
 
@@ -420,33 +474,32 @@ impl Drop for HelperClient {
     }
 }
 
-fn helper_pipe_reader(
-    mut reader: BufReader<std::process::ChildStdout>,
-    queue: Arc<Mutex<HelperQueue>>,
-    wake: usize,
-) {
+fn helper_pipe_reader(mut reader: impl Read, queue: Arc<Mutex<HelperQueue>>, wake: &Event) {
     let mut scratch = Vec::with_capacity(960);
     let mut byte_buf = vec![0u8; 960 * 4];
+    let mut pending_non_finite = 0_u64;
+    let mut dropped_total = 0_u64;
+    let mut last_drop_warn: Option<Instant> = None;
     loop {
         let mut tag = [0u8; 1];
         if reader.read_exact(&mut tag).is_err() {
-            let mut q = queue.lock();
+            let mut q = lock_queue(&queue);
             q.error
                 .get_or_insert_with(|| "process-loopback helper exited unexpectedly".into());
             q.eof = true;
             drop(q);
-            let _ = unsafe { SetEvent(HANDLE(wake as *mut _)) };
+            wake.signal();
             return;
         }
         match tag[0] {
             1 => {
                 let mut hdr = [0u8; 20];
                 if reader.read_exact(&mut hdr).is_err() {
-                    let mut q = queue.lock();
+                    let mut q = lock_queue(&queue);
                     q.error
                         .get_or_insert_with(|| "process-loopback helper pipe truncated".into());
                     drop(q);
-                    let _ = unsafe { SetEvent(HANDLE(wake as *mut _)) };
+                    wake.signal();
                     return;
                 }
                 let frames = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
@@ -457,14 +510,15 @@ fn helper_pipe_reader(
                     || frames > MAX_FRAMES
                     || (payload != 0 && payload != frames as usize * 8)
                 {
-                    let mut q = queue.lock();
+                    let mut q = lock_queue(&queue);
                     q.error.get_or_insert_with(|| {
                         "process-loopback helper sent invalid packet header".into()
                     });
                     drop(q);
-                    let _ = unsafe { SetEvent(HANDLE(wake as *mut _)) };
+                    wake.signal();
                     return;
                 }
+                let mut non_finite = std::mem::take(&mut pending_non_finite);
                 scratch.clear();
                 if payload == 0 {
                     scratch.resize(frames as usize * 2, 0.0);
@@ -473,43 +527,53 @@ fn helper_pipe_reader(
                         byte_buf.resize(payload, 0);
                     }
                     if reader.read_exact(&mut byte_buf[..payload]).is_err() {
-                        let mut q = queue.lock();
+                        let mut q = lock_queue(&queue);
                         q.error.get_or_insert_with(|| {
                             "process-loopback helper payload truncated".into()
                         });
                         drop(q);
-                        let _ = unsafe { SetEvent(HANDLE(wake as *mut _)) };
+                        wake.signal();
                         return;
                     }
                     for chunk in byte_buf[..payload].as_chunks::<4>().0 {
-                        scratch.push(f32::from_le_bytes(*chunk));
+                        let sample = f32::from_le_bytes(*chunk);
+                        if sample.is_finite() {
+                            scratch.push(sample);
+                        } else {
+                            scratch.push(0.0);
+                            non_finite = non_finite.saturating_add(1);
+                        }
                     }
                 }
-                {
-                    let mut q = queue.lock();
-                    if q.len == HELPER_RING_SLOTS {
-                        q.error.get_or_insert_with(|| {
-                            "process-loopback helper ring overflowed (64 packets)".into()
-                        });
-                        drop(q);
-                        let _ = unsafe { SetEvent(HANDLE(wake as *mut _)) };
-                        return;
+                let dropped = lock_queue(&queue).push(
+                    HelperPacket {
+                        frames,
+                        flags,
+                        qpc,
+                        non_finite,
+                    },
+                    &mut scratch,
+                );
+                wake.signal();
+                if dropped {
+                    dropped_total += 1;
+                    let now = Instant::now();
+                    if last_drop_warn
+                        .is_none_or(|prev| now.duration_since(prev) >= HELPER_DROP_WARN_INTERVAL)
+                    {
+                        last_drop_warn = Some(now);
+                        isocast_diagnostics::diagnostic!(
+                            "warn";
+                            "Windows process-loopback helper ring full ({HELPER_RING_SLOTS} packets); dropped oldest packet ({dropped_total} total)"
+                        );
                     }
-                    let idx = (q.head + q.len) % HELPER_RING_SLOTS;
-                    let slot = &mut q.slots[idx];
-                    slot.frames = frames;
-                    slot.flags = flags;
-                    slot.qpc = qpc;
-                    std::mem::swap(&mut slot.samples, &mut scratch);
-                    q.len += 1;
                 }
-                let _ = unsafe { SetEvent(HANDLE(wake as *mut _)) };
             }
             2 => {
-                let mut q = queue.lock();
+                let mut q = lock_queue(&queue);
                 q.eof = true;
                 drop(q);
-                let _ = unsafe { SetEvent(HANDLE(wake as *mut _)) };
+                wake.signal();
                 return;
             }
             3 => {
@@ -522,22 +586,102 @@ fn helper_pipe_reader(
                 } else {
                     "process-loopback helper failed".into()
                 };
-                let mut q = queue.lock();
+                let mut q = lock_queue(&queue);
                 q.error.get_or_insert(msg);
                 drop(q);
-                let _ = unsafe { SetEvent(HANDLE(wake as *mut _)) };
+                wake.signal();
                 return;
             }
+            4 => {
+                let mut count_buf = [0u8; 4];
+                if reader.read_exact(&mut count_buf).is_err() {
+                    let mut q = lock_queue(&queue);
+                    q.error
+                        .get_or_insert_with(|| "process-loopback helper pipe truncated".into());
+                    drop(q);
+                    wake.signal();
+                    return;
+                }
+                pending_non_finite =
+                    pending_non_finite.saturating_add(u64::from(u32::from_le_bytes(count_buf)));
+            }
             _ => {
-                let mut q = queue.lock();
+                let mut q = lock_queue(&queue);
                 q.error
                     .get_or_insert_with(|| "process-loopback helper protocol error".into());
                 drop(q);
-                let _ = unsafe { SetEvent(HANDLE(wake as *mut _)) };
+                wake.signal();
                 return;
             }
         }
     }
+}
+
+/// Validate a leased WASAPI stereo float32 buffer and copy it into `scratch`
+/// as little-endian bytes, replacing non-finite samples with 0.0 without
+/// mutating the leased read buffer. Returns the sanitized sample count.
+///
+/// # Safety
+/// When `data` is non-null, aligned, and in range for `frames * 2` `f32`
+/// values, the caller must hold a valid WASAPI read lease covering those bytes.
+unsafe fn copy_sanitized_helper_pcm(
+    data: *const u8,
+    frames: u32,
+    scratch: &mut Vec<u8>,
+) -> Result<u32> {
+    let len = (frames as usize)
+        .checked_mul(2)
+        .context("WASAPI sample length overflow")?;
+    let bytes = len
+        .checked_mul(size_of::<f32>())
+        .context("WASAPI byte length overflow")?;
+    if data.is_null()
+        || !(data as usize).is_multiple_of(align_of::<f32>())
+        || bytes > isize::MAX as usize
+        || (data as usize).checked_add(bytes).is_none()
+    {
+        bail!("invalid float32 packet pointer");
+    }
+    // SAFETY: caller holds the WASAPI read lease; null, alignment, and
+    // address-range bounds were verified above.
+    let slice = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), len) };
+    scratch.clear();
+    scratch.reserve(bytes);
+    let mut non_finite = 0_u32;
+    for &sample in slice {
+        let clean = if sample.is_finite() {
+            sample
+        } else {
+            non_finite += 1;
+            0.0
+        };
+        scratch.extend_from_slice(&clean.to_le_bytes());
+    }
+    Ok(non_finite)
+}
+
+fn write_helper_packet(
+    out: &mut impl Write,
+    frames: u32,
+    flags: u32,
+    qpc: u64,
+    payload: &[u8],
+    non_finite: u32,
+) -> std::io::Result<()> {
+    if non_finite > 0 {
+        out.write_all(&[4u8])?;
+        out.write_all(&non_finite.to_le_bytes())?;
+    }
+    let payload_bytes = payload.len() as u32;
+    out.write_all(&[1u8])?;
+    out.write_all(&frames.to_le_bytes())?;
+    out.write_all(&flags.to_le_bytes())?;
+    out.write_all(&qpc.to_le_bytes())?;
+    out.write_all(&payload_bytes.to_le_bytes())?;
+    if !payload.is_empty() {
+        out.write_all(payload)?;
+    }
+    Ok(())
 }
 
 /// Entry point of `isocast-capture.exe --process-loopback <pid> <mode>`.
@@ -576,7 +720,7 @@ pub fn process_audio_helper_main() -> ! {
         Err(e) => fail_startup(&mut out, e),
     };
     let _ = crate::audio_thread();
-    let session = match activate_mode(pid, PROCESS_LOOPBACK_MODE(mode_raw), &state) {
+    let session = match activate_mode(pid, PROCESS_LOOPBACK_MODE(mode_raw), &state, None) {
         Ok(s) => s,
         Err(e) => fail_startup(&mut out, e),
     };
@@ -603,6 +747,7 @@ pub fn process_audio_helper_main() -> ! {
     } else {
         2
     };
+    let mut pcm_scratch = Vec::with_capacity(480 * 8);
     loop {
         let wait = unsafe { WaitForMultipleObjects(&handles[..count], false, INFINITE) };
         if wait == WAIT_OBJECT_0 {
@@ -637,35 +782,33 @@ pub fn process_audio_helper_main() -> ! {
                     )
                 }
                 .context("GetBuffer")?;
+                if frames == 0 {
+                    // `AUDCLNT_S_BUFFER_EMPTY` folds into `Ok(())`; do not
+                    // construct `Packet` or call `ReleaseBuffer(0)`.
+                    break;
+                }
                 let lease = Packet {
                     capture,
                     frames,
                     held: true,
                 };
-                if frames == 0 || frames > MAX_FRAMES {
+                if frames > MAX_FRAMES {
                     bail!("invalid packet frames {frames}");
                 }
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-                let payload_bytes = if silent { 0u32 } else { frames * 8 };
-                out.write_all(&[1u8])?;
-                out.write_all(&frames.to_le_bytes())?;
-                out.write_all(&flags.to_le_bytes())?;
-                out.write_all(&qpc.to_le_bytes())?;
-                out.write_all(&payload_bytes.to_le_bytes())?;
-                if !silent {
-                    let len = frames as usize * 2;
-                    let bytes = len * size_of::<f32>();
-                    if data.is_null() || !(data as usize).is_multiple_of(align_of::<f32>()) {
-                        bail!("invalid float32 packet pointer");
-                    }
-                    let slice = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), len) };
-                    if slice.iter().any(|s| !s.is_finite()) {
-                        bail!("WASAPI returned non-finite float32 samples");
-                    }
-                    let raw = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), bytes) };
-                    out.write_all(raw)?;
-                }
+                // Validate and copy into `pcm_scratch`, then release the WASAPI
+                // lease before writing tag-1 so errors never leave a dangling
+                // header ahead of tag-3 and pipe writes never hold the lease.
+                let non_finite = if silent {
+                    pcm_scratch.clear();
+                    0
+                } else {
+                    unsafe {
+                        copy_sanitized_helper_pcm(data.cast_const(), frames, &mut pcm_scratch)
+                    }?
+                };
                 lease.release()?;
+                write_helper_packet(&mut out, frames, flags, qpc, &pcm_scratch, non_finite)?;
             }
             out.flush()?;
             Ok(())
@@ -694,32 +837,28 @@ pub(super) fn open_started_process_loopback(
     pid: u32,
     mode: PROCESS_LOOPBACK_MODE,
     state: &Arc<State>,
+    extra_stop: Option<&ManualResetEvent>,
 ) -> Result<Session> {
+    if state.stopping.load(Ordering::Acquire)
+        || extra_stop.is_some_and(ManualResetEvent::is_signaled)
+    {
+        bail!("process-loopback activation cancelled");
+    }
     if std::env::current_exe()
         .ok()
         .is_some_and(|exe| exe.with_file_name("isocast-capture.exe").is_file())
     {
-        let event = Event::new()?;
-        let helper = HelperClient::spawn(pid, mode, event.handle(), state)?;
+        let event = Arc::new(Event::new()?);
+        let helper = HelperClient::spawn(pid, mode, event.clone(), state, extra_stop)?;
         return Ok(Session::from_helper(helper, event));
     }
-    let session = activate_mode(pid, mode, state)?;
+    let session = activate_mode(pid, mode, state, extra_stop)?;
     session.start_client()?;
     Ok(session)
 }
 
 fn image_name(process: HANDLE) -> windows::core::Result<String> {
-    let mut path = vec![0u16; 32768];
-    let mut length = path.len() as u32;
-    unsafe {
-        QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut length,
-        )
-    }?;
-    Ok(String::from_utf16_lossy(&path[..length as usize]))
+    audio_apps::query_image_name(process)
 }
 
 /// Pin the actual process object, not merely its reusable PID. Recheck its
@@ -897,43 +1036,57 @@ pub(super) fn descendant_pids(root_pid: u32) -> Vec<u32> {
         next = unsafe { Process32NextW(*snapshot, &mut entry) };
     }
     let mut times = HashMap::new();
-    let mut known =
-        |pid: u32| (*times.entry(pid).or_insert_with(|| creation_time(pid))).filter(|&t| t < taken);
+    descendant_pids_in(&entries, root_pid, taken, |pid| {
+        *times.entry(pid).or_insert_with(|| creation_time(pid))
+    })
+}
+
+/// BFS downward from `root_pid` so creation times are queried only for
+/// `root_pid` and its candidate descendants, never every OS process.
+fn descendant_pids_in(
+    entries: &[(u32, u32)],
+    root_pid: u32,
+    taken: u64,
+    mut created: impl FnMut(u32) -> Option<u64>,
+) -> Vec<u32> {
+    if root_pid == 0 {
+        return vec![0];
+    }
+    let mut known = |pid: u32| created(pid).filter(|&t| t < taken);
     let Some(root_time) = known(root_pid) else {
         return vec![root_pid];
     };
-    let mut out = vec![root_pid];
-    for &(pid, _) in &entries {
-        if pid == root_pid {
-            continue;
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, parent) in entries {
+        if parent != 0 && parent != pid && pid != root_pid {
+            children.entry(parent).or_default().push(pid);
         }
-        let mut current = pid;
-        let Some(mut current_time) = known(pid) else {
+    }
+    let mut out = vec![root_pid];
+    let mut queue = vec![(root_pid, root_time)];
+    let mut cursor = 0;
+    while cursor < queue.len() {
+        let (parent, parent_time) = queue[cursor];
+        cursor += 1;
+        let Some(kids) = children.get(&parent) else {
             continue;
         };
-        for _ in 0..entries.len() {
-            if current == root_pid {
-                out.push(pid);
-                break;
+        for &child in kids {
+            if let Some(child_time) = known(child).filter(|&t| parent_time < t)
+                && !out.contains(&child)
+            {
+                out.push(child);
+                queue.push((child, child_time));
             }
-            let Some(&(_, parent)) = entries.iter().find(|&&(id, _)| id == current) else {
-                break;
-            };
-            if parent == 0 || parent == current || parent == pid {
-                break;
-            }
-            let Some(parent_time) = known(parent).filter(|&t| t < current_time && t >= root_time)
-            else {
-                break;
-            };
-            current = parent;
-            current_time = parent_time;
         }
     }
     out
 }
 
-fn silence_until(sink: &AudioSink, end: &AtomicI64, until: Time) {
+fn silence_until(sink: &AudioSink, end: &AtomicI64, until: Time, stopping: &AtomicBool) {
+    if stopping.load(Ordering::Acquire) {
+        return;
+    }
     let mut next = end.load(Ordering::Relaxed);
     let until = until.as_nanos();
     // A suspended worker must not allocate or burst an unbounded backlog.
@@ -943,6 +1096,9 @@ fn silence_until(sink: &AudioSink, end: &AtomicI64, until: Time) {
     }
     let silence = [0.0; 960];
     loop {
+        if stopping.load(Ordering::Acquire) {
+            break;
+        }
         let frames = (i128::from(until.saturating_sub(next)) * i128::from(SAMPLE_RATE)
             / 1_000_000_000)
             .clamp(0, 480) as usize;
@@ -967,7 +1123,7 @@ fn application_worker(
     thread_start: fn(),
 ) -> Result<()> {
     let _apartment = Apartment::new()?;
-    thread_start();
+    let mut mmcss_started = false;
     let end = Arc::new(AtomicI64::new(crate::now().as_nanos()));
     let mut identity = identity;
     let mut scan = Instant::now();
@@ -980,20 +1136,27 @@ fn application_worker(
         }
         if Instant::now() >= scan {
             scan = Instant::now() + SCAN_INTERVAL;
-            let apps = match audio_apps::current_apps(!*running) {
-                Ok(apps) => apps,
-                Err(error) if *running => {
-                    if !warned {
-                        eprintln!("Windows application audio: waiting for app listing: {error:#}");
-                        warned = true;
-                    }
-                    Vec::new()
-                }
-                Err(error) => return Err(error),
-            };
             // Keep the executable identity across restarts; display-name
-            // changes must never switch the selected application.
-            let selection = audio_apps::resolve(&identity, &apps);
+            // changes must never switch the selected application. Skip the COM
+            // session scan when `identity` is already an absolute path.
+            let selection = if Path::new(&identity).is_absolute() {
+                audio_apps::resolve(&identity, &[])
+            } else {
+                let apps = match audio_apps::current_apps(!*running) {
+                    Ok(apps) => apps,
+                    Err(error) if *running => {
+                        if !warned {
+                            eprintln!(
+                                "Windows application audio: waiting for app listing: {error:#}"
+                            );
+                            warned = true;
+                        }
+                        Vec::new()
+                    }
+                    Err(error) => return Err(error),
+                };
+                audio_apps::resolve(&identity, &apps)
+            };
             let selected = match selection {
                 Ok(selected) => selected,
                 Err(error) if *running => {
@@ -1051,34 +1214,25 @@ fn application_worker(
                 // The root was verified moments ago; any failure here is the
                 // same exit/replacement race the next scan resolves.
                 if let Ok(Some(process)) = open_process(pid, &identity) {
-                    let capture = match open_started_process_loopback(
-                        pid,
-                        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-                        state,
-                    )
-                    .context("application_audio.app")
-                    {
-                        Ok(capture) => capture,
-                        Err(_)
-                            if unsafe { WaitForSingleObject(*process, EXIT_GRACE_MS) }
-                                == WAIT_OBJECT_0 =>
-                        {
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
+                    if state.stopping.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     let opener: super::process_clock::ProcessSessionOpener = {
                         let state = state.clone();
-                        Arc::new(move || {
+                        Arc::new(move |clock_stop| {
                             let session = open_started_process_loopback(
                                 pid,
                                 PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
                                 &state,
+                                Some(clock_stop),
                             )
                             .context("application_audio.app")?;
                             Ok(super::process_clock::MtaSession(session))
                         })
                     };
+                    // Start ProcessClock before spawning the helper so slow
+                    // endpoint startup cannot fill the helper ring and a
+                    // strict_start refusal does not spawn a helper.
                     let process_clock = match super::process_clock::ProcessClock::start(
                         super::process_clock::ClockTarget::App {
                             root_pid: pid,
@@ -1089,12 +1243,24 @@ fn application_worker(
                         !*running,
                     ) {
                         Ok(clock) => clock,
-                        Err(_)
-                            if unsafe { WaitForSingleObject(*process, EXIT_GRACE_MS) }
-                                == WAIT_OBJECT_0 =>
-                        {
-                            continue;
-                        }
+                        Err(_) if wait_process_exit(state, *process) => continue,
+                        Err(_) if state.stopping.load(Ordering::Acquire) => return Ok(()),
+                        Err(error) => return Err(error),
+                    };
+                    if state.stopping.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let capture = match open_started_process_loopback(
+                        pid,
+                        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                        state,
+                        None,
+                    )
+                    .context("application_audio.app")
+                    {
+                        Ok(capture) => capture,
+                        Err(_) if wait_process_exit(state, *process) => continue,
+                        Err(_) if state.stopping.load(Ordering::Acquire) => return Ok(()),
                         Err(error) => return Err(error),
                     };
                     warned = false;
@@ -1106,14 +1272,23 @@ fn application_worker(
                     let forward = AudioSink {
                         report_gap: Box::new({
                             let sink = sink.clone();
-                            move |until, duration| (sink.report_gap)(until, duration)
+                            let state = state.clone();
+                            move |until, duration| {
+                                if !state.stopping.load(Ordering::Acquire) {
+                                    (sink.report_gap)(until, duration);
+                                }
+                            }
                         }),
                         samples: Box::new({
                             let sink = sink.clone();
                             let end = end.clone();
+                            let state = state.clone();
                             move |samples, at| {
                                 if first.swap(false, Ordering::Relaxed) {
-                                    silence_until(&sink, &end, at);
+                                    silence_until(&sink, &end, at, &state.stopping);
+                                }
+                                if state.stopping.load(Ordering::Acquire) {
+                                    return;
                                 }
                                 (sink.samples)(samples, at);
                                 end.store(
@@ -1126,20 +1301,35 @@ fn application_worker(
                         }),
                         stopped: Box::new(|_| {}),
                     };
+                    if !mmcss_started {
+                        thread_start();
+                        mmcss_started = true;
+                    }
                     // Process exit is a lifecycle event, not source
                     // failure. Drop stops only our loopback client.
-                    if let Err(error) = capture.run_with_clock(
+                    let run_result = capture.run_with_clock(
                         state,
                         &forward,
                         Some(*process),
                         Some(process_clock.shared()),
-                    ) && unsafe { WaitForSingleObject(*process, EXIT_GRACE_MS) } != WAIT_OBJECT_0
+                    );
+                    if state.stopping.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if let Err(error) = run_result
+                        && !wait_process_exit(state, *process)
                     {
+                        if state.stopping.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
                         return Err(error);
                     }
                     scan = Instant::now();
                 }
             }
+        }
+        if state.stopping.load(Ordering::Acquire) {
+            return Ok(());
         }
         if !*running {
             let _ = started.send(Ok(()));
@@ -1151,8 +1341,12 @@ fn application_worker(
             sink,
             &end,
             Time::from_nanos(crate::now().as_nanos() - 50_000_000),
+            &state.stopping,
         );
-        match unsafe { WaitForSingleObject(state.stop.handle(), 10) } {
+        if state.stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match unsafe { WaitForSingleObject(state.stop.handle(), DORMANT_SLEEP_MS) } {
             WAIT_OBJECT_0 => return Ok(()),
             WAIT_TIMEOUT => {}
             _ => bail!("application audio stop-event wait failed"),
@@ -1297,6 +1491,42 @@ mod tests {
     }
 
     #[test]
+    fn descendant_pids_bfs_skips_unrelated_and_recycled_pids() {
+        let entries = [
+            (1, 0),
+            (10, 1),
+            (20, 10),
+            (21, 20),
+            (22, 10),
+            (23, 22),
+            (99, 1),
+        ];
+        let times = [
+            (10, 200_u64),
+            (20, 300),
+            (21, 400),
+            (22, 150),
+            (23, 500),
+            (99, 250),
+        ];
+        let mut queried = Vec::new();
+        let mut got = descendant_pids_in(&entries, 10, 1000, |pid| {
+            queried.push(pid);
+            times.iter().find(|&&(id, _)| id == pid).map(|&(_, t)| t)
+        });
+        got.sort_unstable();
+        assert_eq!(got, [10, 20, 21]);
+        assert!(!queried.contains(&1) && !queried.contains(&99) && !queried.contains(&23));
+        // A child created at or after `taken` is excluded.
+        assert_eq!(
+            descendant_pids_in(&[(10, 1), (20, 10)], 10, 300, |pid| {
+                times.iter().find(|&&(id, _)| id == pid).map(|&(_, t)| t)
+            }),
+            [10]
+        );
+    }
+
+    #[test]
     fn unlisted_executable_probe_requires_a_file_and_normalizes_slashes() {
         let executable = std::env::current_exe().unwrap();
         let identity = executable.to_str().unwrap();
@@ -1394,49 +1624,82 @@ mod tests {
         let mut clock = PacketClock::new(SAMPLE_RATE, MAX_FRAMES, false);
         for packet in 0..10 {
             let qpc = 1_000_000 + packet * 100_000;
-            let (time, gap) = clock.process_timestamp(480, qpc, 0).unwrap();
+            let (time, gap) = clock.process_timestamp(480, qpc, 0).unwrap().unwrap();
             assert_eq!(time.as_nanos(), qpc as i64 * 100);
             assert_eq!(gap, 0);
         }
-        assert_eq!(clock.process_timestamp(480, 2_100_000, 0).unwrap().1, 480);
-        assert!(clock.process_timestamp(480, 2_100_000, 0).is_err());
-        assert!(
+        assert_eq!(
             clock
-                .process_timestamp(
-                    480,
-                    2_200_000,
-                    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32
-                )
-                .is_err()
+                .process_timestamp(480, 2_100_000, 0)
+                .unwrap()
+                .unwrap()
+                .1,
+            480
         );
+        // Transient non-advancing QPC extrapolates instead of ending capture.
+        let (extrap, gap) = clock.process_timestamp(480, 2_100_000, 0).unwrap().unwrap();
+        assert_eq!(extrap.as_nanos(), 2_200_000 * 100);
+        assert_eq!(gap, 0);
+        assert_eq!(clock.timestamp_errors, 1);
+        // Flagged discontinuity without a measurable QPC gap re-anchors and counts.
+        let (disc_time, disc_gap) = clock
+            .process_timestamp(
+                480,
+                2_300_000,
+                AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(disc_time.as_nanos(), 2_300_000 * 100);
+        assert_eq!(disc_gap, 0);
+        assert_eq!(clock.timestamp_errors, 2);
+        assert_eq!(clock.reanchors, 1);
+        // Sustained >1 s invalid QPC still fails closed.
+        for _ in 0..100 {
+            assert!(clock.process_timestamp(480, 0, 0).unwrap().is_some());
+        }
+        assert!(clock.process_timestamp(480, 0, 0).is_err());
     }
 
     #[test]
     fn idle_silence_ends_on_the_real_packet_boundary_without_a_short_gap() {
         let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_on_next = Arc::new(AtomicBool::new(false));
         let sink = AudioSink {
             report_gap: Box::new(|_, gap| panic!("unexpected gap: {gap:?}")),
             samples: Box::new({
                 let delivered = delivered.clone();
+                let stopping = stopping.clone();
+                let stop_on_next = stop_on_next.clone();
                 move |samples, at| {
                     assert!(samples.iter().all(|&v| v == 0.0));
                     delivered
                         .lock()
                         .unwrap()
                         .push((samples.len() / 2, at.as_nanos()));
+                    if stop_on_next.load(Ordering::Relaxed) {
+                        stopping.store(true, Ordering::Release);
+                    }
                 }
             }),
             stopped: Box::new(|reason| panic!("{reason}")),
         };
         let end = AtomicI64::new(1_000_000_000);
-        silence_until(&sink, &end, Time::from_nanos(1_015_000_000));
+        silence_until(&sink, &end, Time::from_nanos(1_015_000_000), &stopping);
         assert_eq!(
             *delivered.lock().unwrap(),
             [(480, 1_000_000_000), (240, 1_010_000_000)]
         );
         assert_eq!(end.load(Ordering::Relaxed), 1_015_000_000);
-        silence_until(&sink, &end, Time::from_nanos(1_014_000_000));
+        silence_until(&sink, &end, Time::from_nanos(1_014_000_000), &stopping);
         assert_eq!(delivered.lock().unwrap().len(), 2);
+        // Stopping inside a callback prevents any further silence callbacks.
+        stop_on_next.store(true, Ordering::Relaxed);
+        silence_until(&sink, &end, Time::from_nanos(1_055_000_000), &stopping);
+        assert_eq!(delivered.lock().unwrap().len(), 3);
+        silence_until(&sink, &end, Time::from_nanos(1_095_000_000), &stopping);
+        assert_eq!(delivered.lock().unwrap().len(), 3);
     }
 
     #[test]
@@ -1444,14 +1707,17 @@ mod tests {
         let mut out = Vec::new();
         let mut q = HelperQueue::new();
         assert!(q.pop(&mut out).unwrap().is_none());
-        q.slots[0].frames = 480;
-        q.slots[0].flags = 0;
-        q.slots[0].qpc = 123_456;
-        q.slots[0].samples = vec![0.25; 960];
-        q.len = 1;
+        let expected = HelperPacket {
+            frames: 480,
+            flags: 0,
+            qpc: 123_456,
+            non_finite: 0,
+        };
+        let mut samples = vec![0.25; 960];
+        assert!(!q.push(expected, &mut samples));
         q.eof = true;
         // Buffered packets before EOF are still delivered first.
-        assert_eq!(q.pop(&mut out).unwrap(), Some((480, 0, 123_456)));
+        assert_eq!(q.pop(&mut out).unwrap(), Some(expected));
         assert_eq!(out.len(), 960);
         // Once empty, EOF returns Err instead of Ok(None) forever.
         assert!(
@@ -1475,5 +1741,58 @@ mod tests {
         );
         assert!(read_helper_startup(&mut &[0u8; 6][..]).is_err());
         assert!(read_helper_startup(&mut &[b'I', b'S', b'A', b'P', 99, 0][..]).is_err());
+    }
+
+    #[test]
+    fn helper_wire_validates_before_tag1_sanitizes_pcm_and_drops_oldest_on_overflow() {
+        let source = [0.5_f32, f32::NAN, f32::INFINITY, -0.25];
+        let ptr = source.as_ptr().cast::<u8>();
+        let mut scratch = Vec::new();
+        let mut wire = Vec::new();
+        assert!(unsafe { copy_sanitized_helper_pcm(std::ptr::null(), 2, &mut scratch) }.is_err());
+        assert!(
+            unsafe { copy_sanitized_helper_pcm(ptr.wrapping_add(1), 1, &mut scratch) }.is_err()
+        );
+        assert!(wire.is_empty());
+
+        let bad = unsafe { copy_sanitized_helper_pcm(ptr, 2, &mut scratch) }.unwrap();
+        assert_eq!(bad, 2);
+        // Original leased buffer is never mutated.
+        assert!(source[1].is_nan() && source[2].is_infinite());
+        write_helper_packet(&mut wire, 2, 0, 500_000, &scratch, bad).unwrap();
+        // Append a clean tag-3 error frame after the packet.
+        let msg = b"invalid float32 packet pointer";
+        wire.push(3);
+        wire.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+        wire.extend_from_slice(msg);
+
+        let queue = Arc::new(Mutex::new(HelperQueue::new()));
+        let wake = Event::new().unwrap();
+        helper_pipe_reader(wire.as_slice(), queue.clone(), &wake);
+        let mut out = Vec::new();
+        let pkt = lock_queue(&queue).pop(&mut out).unwrap().unwrap();
+        assert_eq!(pkt.non_finite, 2);
+        assert_eq!(out, [0.5, 0.0, 0.0, -0.25]);
+        assert_eq!(
+            lock_queue(&queue).pop(&mut out).unwrap_err().to_string(),
+            "invalid float32 packet pointer"
+        );
+
+        // Overflow drops the oldest slot and marks the new head discontinuous.
+        let mut overflow_wire = Vec::new();
+        for i in 0..(HELPER_RING_SLOTS + 2) as u64 {
+            write_helper_packet(&mut overflow_wire, 480, 0, 1_000_000 + i * 100_000, &[], 0)
+                .unwrap();
+        }
+        overflow_wire.push(2);
+        let oq = Arc::new(Mutex::new(HelperQueue::new()));
+        helper_pipe_reader(overflow_wire.as_slice(), oq.clone(), &wake);
+        let first = lock_queue(&oq).pop(&mut out).unwrap().unwrap();
+        assert_eq!(first.qpc, 1_200_000);
+        assert_ne!(
+            first.flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32,
+            0
+        );
+        assert_eq!(lock_queue(&oq).len, HELPER_RING_SLOTS - 1);
     }
 }

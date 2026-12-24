@@ -74,28 +74,6 @@ pub(crate) fn probe_system_audio(exclude: &[String]) -> Result<String> {
     Ok(plan(exclude)?.description)
 }
 
-pub(in crate::audio) fn probe_exclude_warning(exclude: &[String]) -> Option<String> {
-    let exclude = exclude.to_vec();
-    thread::Builder::new()
-        .name("Windows exclude audio check".into())
-        .spawn(move || -> Option<String> {
-            let _apt = Apartment::new().ok()?;
-            let plan = plan(&exclude).ok()?;
-            let mut excluded = descendant_pids(plan.pid);
-            let own = std::process::id();
-            if !excluded.contains(&own) {
-                excluded.extend(descendant_pids(own));
-            }
-            audio_apps::non_default_output_warning(&excluded)
-                .ok()
-                .flatten()
-        })
-        .ok()?
-        .join()
-        .ok()
-        .flatten()
-}
-
 pub(in crate::audio) fn capture_desktop(
     exclude: &[String],
     sink: AudioSink,
@@ -114,25 +92,22 @@ pub(in crate::audio) fn capture_desktop(
         let _apt = Apartment::new()?;
         let plan = plan(&exclude)?;
         thread_start();
-        let capture = open_started_process_loopback(
-            plan.pid,
-            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-            state,
-        )
-        .context("system_audio.exclude: could not activate filtered desktop audio; unfiltered capture is not a fallback")?;
         let opener: super::super::process_clock::ProcessSessionOpener = {
             let pid = plan.pid;
             let state = state.clone();
-            Arc::new(move || {
+            Arc::new(move |clock_stop| {
                 let session = open_started_process_loopback(
                     pid,
                     PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
                     &state,
+                    Some(clock_stop),
                 )
                 .context("system_audio.exclude")?;
                 Ok(super::super::process_clock::MtaSession(session))
             })
         };
+        // Start the endpoint clock before spawning the helper so slow clock
+        // startup cannot fill the helper's packet ring before draining begins.
         let process_clock = super::super::process_clock::ProcessClock::start(
             super::super::process_clock::ClockTarget::DefaultRender {
                 exclude_key: exclude.clone(),
@@ -142,16 +117,30 @@ pub(in crate::audio) fn capture_desktop(
             state.clone(),
             true,
         )?;
+        let capture = open_started_process_loopback(
+            plan.pid,
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            state,
+            None,
+        )
+        .context("system_audio.exclude: could not activate filtered desktop audio; unfiltered capture is not a fallback")?;
         isocast_diagnostics::diagnostic!("info"; "Windows system audio opened: mode=process-loopback-exclude");
         let process = plan.root.as_ref().map(|handle| **handle);
         let _ = started.send(Ok(()));
         *running = true;
-        if let Err(error) =
-            capture.run_with_clock(state, sink, process, Some(process_clock.shared()))
-            && plan.root.as_ref().is_none_or(
-                |root| unsafe { WaitForSingleObject(**root, EXIT_GRACE_MS) } != WAIT_OBJECT_0,
-            )
+        let run_result = capture.run_with_clock(state, sink, process, Some(process_clock.shared()));
+        if state.stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Err(error) = run_result
+            && plan
+                .root
+                .as_ref()
+                .is_none_or(|root| !wait_process_exit(state, **root))
         {
+            if state.stopping.load(Ordering::Acquire) {
+                return Ok(());
+            }
             return Err(error);
         }
         ensure!(
