@@ -557,3 +557,114 @@ fn abort_discards_a_stalled_program_write_instead_of_draining_it() -> io::Result
     assert!(received < accepted);
     Ok(())
 }
+
+#[test]
+fn accept_action_classifies_transient_and_fatal_errors() {
+    use crate::listener::{AcceptAction, accept_action};
+    assert_eq!(
+        accept_action(&io::Error::from(io::ErrorKind::WouldBlock)),
+        AcceptAction::Wait
+    );
+    for kind in [
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::ConnectionReset,
+    ] {
+        assert_eq!(accept_action(&io::Error::from(kind)), AcceptAction::Retry);
+    }
+    assert_eq!(
+        accept_action(&io::Error::from(io::ErrorKind::OutOfMemory)),
+        AcceptAction::Backoff
+    );
+    #[cfg(unix)]
+    for code in [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOBUFS,
+        libc::ENOMEM,
+        libc::EPROTO,
+    ] {
+        assert_eq!(
+            accept_action(&io::Error::from_raw_os_error(code)),
+            AcceptAction::Backoff
+        );
+    }
+    #[cfg(windows)]
+    for code in [10024, 10055] {
+        assert_eq!(
+            accept_action(&io::Error::from_raw_os_error(code)),
+            AcceptAction::Backoff
+        );
+    }
+    assert_eq!(
+        accept_action(&io::Error::from(io::ErrorKind::InvalidInput)),
+        AcceptAction::Fatal
+    );
+}
+
+#[test]
+fn unpaired_peer_gets_alert_and_json_does_not_burn_pairing_code() -> io::Result<()> {
+    use crate::{Hooks, Identity, Pins, Server, pairing::Pairing};
+    let engine = Arc::new(Identity::from_pkcs8(&Identity::generate()?)?);
+    let stranger = Identity::from_pkcs8(&Identity::generate()?)?;
+    let friend = Identity::from_pkcs8(&Identity::generate()?)?;
+    let pairing = Arc::new(Pairing::default());
+    let server = Server::bind(
+        engine.clone(),
+        Vec::new(),
+        pairing.clone(),
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        Some(0),
+        Hooks {
+            on_link: Box::new(|_| false),
+            paired: Box::new(|_, _| Ok(())),
+            connected: Box::new(|_| unreachable!("unpaired peer must never enter connected")),
+        },
+    )?;
+    assert!(server.is_running());
+    assert!(server.error().is_none());
+
+    // With pairing closed, an unpaired/revoked client receives a fatal
+    // AccessDenied alert rather than a bare UnexpectedEof.
+    let pins = Arc::new(Pins::default());
+    pins.insert(engine.spki().to_vec())?;
+    let rejected = match crate::connect(server.local_addr(), crate::client_config(&stranger, pins)?)
+    {
+        Err(error) => error,
+        Ok(mut stream) => {
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.read(&mut [0u8; 1]).unwrap_err()
+        }
+    };
+    assert!(
+        rejected
+            .to_string()
+            .contains("received fatal alert: AccessDenied"),
+        "expected AccessDenied alert, got: {rejected}"
+    );
+
+    // With pairing open, an unpaired client sending JSON-RPC does not burn the code.
+    let code = pairing.begin()?;
+    let mut probe = crate::connect(
+        server.local_addr(),
+        crate::pairing_client_config(&stranger)?,
+    )?;
+    probe.set_read_timeout(Some(Duration::from_secs(2)))?;
+    probe.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\"}\n")?;
+    probe.flush()?;
+    let mut buf = [0u8; 1];
+    match probe.read(&mut buf) {
+        Ok(0) | Err(_) => {}
+        Ok(n) => panic!("unexpected {n} byte(s) from rejected probe"),
+    }
+    assert!(pairing.is_open());
+
+    let mut pair_stream =
+        crate::connect(server.local_addr(), crate::pairing_client_config(&friend)?)?;
+    let spki = crate::pairing::finish(&mut pair_stream, &friend, "friend", code.as_str())?;
+    assert_eq!(spki, engine.spki());
+
+    server.disable();
+    assert!(!server.is_running());
+    Ok(())
+}

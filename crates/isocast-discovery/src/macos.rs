@@ -29,6 +29,7 @@ const FLAGS_ADD: Flags = 0x2;
 const PROTOCOL_IPV4: u32 = 0x01;
 const PROTOCOL_IPV6: u32 = 0x02;
 const ERR_NONE: ErrorType = 0;
+const ERR_NO_SUCH_RECORD: ErrorType = -65554;
 const ERR_SERVICE_NOT_RUNNING: ErrorType = -65563;
 const ERR_POLICY_DENIED: ErrorType = -65570;
 
@@ -428,8 +429,17 @@ const OPERATION_SLICE: Duration = Duration::from_millis(10);
 const MAX_FAILURES: u32 = 5;
 const ADDRS_PER_ENGINE: usize = 16;
 
+const RESTART_MIN: Duration = Duration::from_millis(200);
+const RESTART_MAX: Duration = Duration::from_secs(1);
+
 fn backoff(failures: u32) -> Duration {
     Duration::from_secs((1u64 << failures.min(5)).min(60))
+}
+
+fn restart_backoff(restarts: u32) -> Duration {
+    RESTART_MIN
+        .saturating_mul(1u32 << restarts.min(3))
+        .min(RESTART_MAX)
 }
 
 pub struct Watch {
@@ -530,6 +540,8 @@ struct Shared {
     stop: Arc<AtomicBool>,
     /// The end of the current loop's reading budget.
     deadline: Cell<Instant>,
+    /// Replies admitted during the current `DNSServiceProcessResult` call.
+    admitted: Cell<usize>,
 }
 
 /// A callback's context: its operation, and the ref, so the callback can
@@ -591,8 +603,9 @@ impl Drop for Op {
 unsafe fn admit<'a>(context: *mut c_void) -> Option<(&'a Ctx, &'a Shared)> {
     let ctx = unsafe { &*context.cast::<Ctx>() };
     let shared = unsafe { &*ctx.shared };
+    let admitted = shared.admitted.get();
     let over = shared.stop.load(Ordering::Acquire)
-        || Instant::now() >= shared.deadline.get()
+        || (admitted > 0 && Instant::now() >= shared.deadline.get())
         || shared.queue.borrow().len() >= QUEUE_LIMIT;
     if over {
         if !ctx.ended.get() {
@@ -603,6 +616,7 @@ unsafe fn admit<'a>(context: *mut c_void) -> Option<(&'a Ctx, &'a Shared)> {
         }
         return None;
     }
+    shared.admitted.set(admitted + 1);
     Some((ctx, shared))
 }
 
@@ -709,6 +723,12 @@ unsafe extern "C" fn on_address(
     else {
         return;
     };
+    if error == ERR_NO_SUCH_RECORD {
+        // One address family (for example AAAA on an IPv4-only host) has no
+        // record; keep the query and existing addresses, and never read
+        // `address` (undefined on error per dns_sd.h).
+        return;
+    }
     if error != ERR_NONE {
         shared.queue.borrow_mut().push(Reply::AddressFailed {
             instance,
@@ -767,14 +787,18 @@ struct Seen {
     /// Kept running: it reports SRV and TXT changes too.
     resolve: Option<(Op, u64)>,
     resolve_failures: u32,
+    resolve_restarts: u32,
     resolve_at: Option<Instant>,
     addresses: Option<(Op, u64)>,
     address_failures: u32,
+    address_restarts: u32,
     address_at: Option<Instant>,
     /// The host the address query follows.
     host: Option<String>,
     resolved: Option<(String, u16, Txt)>,
     addrs: BTreeSet<SocketAddr>,
+    /// Kept from a previous lookup of the same host until the first fresh add.
+    addrs_stale: bool,
 }
 
 /// Which socket a poll entry is.
@@ -792,6 +816,8 @@ struct Browser {
     /// The current browse's last reply said more were coming (its batch
     /// isn't complete). No reply at all counts as complete: zero results.
     more_coming: bool,
+    browse_truncated: bool,
+    browse_restarts: u32,
     browse_started: Instant,
     restart_at: Option<Instant>,
     generations: u64,
@@ -809,9 +835,12 @@ impl Browser {
                 queue: RefCell::new(Vec::new()),
                 stop,
                 deadline: Cell::new(Instant::now()),
+                admitted: Cell::new(0),
             }),
             browse: None,
             more_coming: false,
+            browse_truncated: false,
+            browse_restarts: 0,
             browse_started: Instant::now(),
             restart_at: None,
             generations: 0,
@@ -873,6 +902,7 @@ impl Browser {
         let op = Self::started(op, sd, error)?;
         self.browse = Some((op, generation));
         self.more_coming = false;
+        self.browse_truncated = false;
         self.browse_started = Instant::now();
         Ok(())
     }
@@ -943,7 +973,7 @@ impl Browser {
         let op = Self::started(op, sd, error)?;
         if let Some(seen) = self.instances.get_mut(instance) {
             seen.addresses = Some((op, generation));
-            seen.addrs.clear();
+            seen.addrs_stale = !seen.addrs.is_empty();
             seen.address_at = None;
         }
         Ok(())
@@ -987,6 +1017,7 @@ impl Browser {
         seen.host = None;
         seen.resolved = None;
         seen.addrs.clear();
+        seen.addrs_stale = false;
         seen.resolve_failures += 1;
         seen.resolve_at = (seen.resolve_failures < MAX_FAILURES)
             .then(|| Instant::now() + backoff(seen.resolve_failures));
@@ -1003,6 +1034,7 @@ impl Browser {
         };
         seen.addresses = None;
         seen.addrs.clear();
+        seen.addrs_stale = false;
         seen.address_failures += 1;
         seen.address_at = (seen.address_failures < MAX_FAILURES)
             .then(|| Instant::now() + backoff(seen.address_failures));
@@ -1050,7 +1082,8 @@ impl Browser {
             if self.stopping() {
                 break;
             }
-            self.apply();
+            self.apply_replies();
+            self.settle_browse();
             self.report();
         }
     }
@@ -1078,46 +1111,98 @@ impl Browser {
 
     /// Process the results waiting on one operation, within the budget.
     fn process(&mut self, which: Which) {
-        let result = match &which {
-            Which::Browse => self.browse.as_ref().map(|(op, _)| op.process()),
+        self.shared.admitted.set(0);
+        let outcome = match &which {
+            Which::Browse => self
+                .browse
+                .as_ref()
+                .map(|(op, generation)| (*generation, op.process())),
             Which::Resolve(instance) => self
                 .instances
                 .get(instance)
                 .and_then(|seen| seen.resolve.as_ref())
-                .map(|(op, _)| op.process()),
+                .map(|(op, generation)| (*generation, op.process())),
             Which::Address(instance) => self
                 .instances
                 .get(instance)
                 .and_then(|seen| seen.addresses.as_ref())
-                .map(|(op, _)| op.process()),
+                .map(|(op, generation)| (*generation, op.process())),
         };
+        let Some((generation, result)) = outcome else {
+            return;
+        };
+        // Apply queued replies before clearing an ended slot so replies from
+        // this generation aren't dropped, and so one op can't starve another
+        // in the shared queue.
+        if !self.stopping() {
+            self.apply_replies();
+        }
         let now = Instant::now();
         match (which, result) {
-            (_, None | Some(Processed::Done(ERR_NONE))) => {}
-            // Ended by a callback: on stop the loop exits; otherwise the
-            // operation is restarted right away (not a failure).
-            (Which::Browse, Some(Processed::Ended)) => {
-                self.browse = None;
-                self.restart_at = Some(now);
+            (Which::Browse, Processed::Done(ERR_NONE)) => {
+                if self.current_browse(generation) {
+                    self.browse_restarts = 0;
+                }
             }
-            (Which::Resolve(instance), Some(Processed::Ended)) => {
-                if let Some(seen) = self.instances.get_mut(&instance) {
+            (Which::Resolve(instance), Processed::Done(ERR_NONE)) => {
+                if self.current_resolve(&instance, generation)
+                    && let Some(seen) = self.instances.get_mut(&instance)
+                {
+                    seen.resolve_restarts = 0;
+                }
+            }
+            (Which::Address(instance), Processed::Done(ERR_NONE)) => {
+                if self.current_addresses(&instance, generation)
+                    && let Some(seen) = self.instances.get_mut(&instance)
+                {
+                    seen.address_restarts = 0;
+                }
+            }
+            // Ended by a callback: on stop the loop exits; otherwise restart
+            // after a short bounded backoff (not a failure).
+            (Which::Browse, Processed::Ended) => {
+                if self.current_browse(generation) {
+                    self.browse = None;
+                    self.browse_truncated = true;
+                    let delay = restart_backoff(self.browse_restarts);
+                    self.browse_restarts = self.browse_restarts.saturating_add(1);
+                    self.restart_at = Some(now + delay);
+                }
+            }
+            (Which::Resolve(instance), Processed::Ended) => {
+                if self.current_resolve(&instance, generation)
+                    && let Some(seen) = self.instances.get_mut(&instance)
+                {
                     seen.resolve = None;
-                    seen.resolve_at = Some(now);
+                    let delay = restart_backoff(seen.resolve_restarts);
+                    seen.resolve_restarts = seen.resolve_restarts.saturating_add(1);
+                    seen.resolve_at = Some(now + delay);
                 }
             }
-            (Which::Address(instance), Some(Processed::Ended)) => {
-                if let Some(seen) = self.instances.get_mut(&instance) {
+            (Which::Address(instance), Processed::Ended) => {
+                if self.current_addresses(&instance, generation)
+                    && let Some(seen) = self.instances.get_mut(&instance)
+                {
                     seen.addresses = None;
-                    seen.address_at = Some(now);
+                    let delay = restart_backoff(seen.address_restarts);
+                    seen.address_restarts = seen.address_restarts.saturating_add(1);
+                    seen.address_at = Some(now + delay);
                 }
             }
-            (Which::Browse, Some(Processed::Done(code))) => self.browse_failed(code),
-            (Which::Resolve(instance), Some(Processed::Done(code))) => {
-                self.resolve_failed(&instance, code)
+            (Which::Browse, Processed::Done(code)) => {
+                if self.current_browse(generation) {
+                    self.browse_failed(code);
+                }
             }
-            (Which::Address(instance), Some(Processed::Done(code))) => {
-                self.address_failed(&instance, code)
+            (Which::Resolve(instance), Processed::Done(code)) => {
+                if self.current_resolve(&instance, generation) {
+                    self.resolve_failed(&instance, code);
+                }
+            }
+            (Which::Address(instance), Processed::Done(code)) => {
+                if self.current_addresses(&instance, generation) {
+                    self.address_failed(&instance, code);
+                }
             }
         }
     }
@@ -1149,6 +1234,12 @@ impl Browser {
         }
     }
 
+    fn current_browse(&self, generation: u64) -> bool {
+        self.browse
+            .as_ref()
+            .is_some_and(|(_, current)| *current == generation)
+    }
+
     fn current_resolve(&self, instance: &Instance, generation: u64) -> bool {
         self.instances
             .get(instance)
@@ -1165,13 +1256,12 @@ impl Browser {
 
     /// Apply the queued replies (those of replaced operations are
     /// ignored).
-    fn apply(&mut self) {
+    fn apply_replies(&mut self) {
         let replies = std::mem::take(&mut *self.shared.queue.borrow_mut());
-        let browsing = self.browse.as_ref().map(|(_, generation)| *generation);
         for reply in replies {
             match reply {
                 Reply::BrowseFailed { generation, error } => {
-                    if Some(generation) == browsing {
+                    if self.current_browse(generation) {
                         self.browse_failed(error);
                     }
                 }
@@ -1183,7 +1273,7 @@ impl Browser {
                     regtype,
                     domain,
                 } => {
-                    if Some(generation) != browsing {
+                    if !self.current_browse(generation) {
                         continue;
                     }
                     self.last_error = None;
@@ -1262,6 +1352,7 @@ impl Browser {
                         seen.host = Some(host);
                         seen.addresses = None;
                         seen.addrs.clear();
+                        seen.addrs_stale = false;
                         seen.address_failures = 0;
                         if let Err(code) = self.start_addresses(&instance) {
                             self.address_failed(&instance, code);
@@ -1282,6 +1373,10 @@ impl Browser {
                     };
                     seen.address_failures = 0;
                     if add {
+                        if seen.addrs_stale {
+                            seen.addrs.clear();
+                            seen.addrs_stale = false;
+                        }
                         if seen.addrs.len() < ADDRS_PER_ENGINE {
                             seen.addrs.insert(addr);
                         }
@@ -1291,11 +1386,17 @@ impl Browser {
                 }
             }
         }
-        // A restarted browse re-announces every instance it still sees;
-        // once its initial batch is in, the rest went away meanwhile.
-        // Settled: 2 s since the browse started (Bonjour may pause between
-        // parts of a large batch) and its batch complete, judged now rather
-        // than on a later reply, so a quiet network settles too.
+    }
+
+    /// A restarted browse re-announces every instance it still sees; once its
+    /// initial batch is in (and wasn't truncated), the rest went away.
+    /// Settled: 2 s since the browse started and its batch complete, judged
+    /// now rather than on a later reply so a quiet network settles too.
+    fn settle_browse(&mut self) {
+        if self.browse_truncated {
+            return;
+        }
+        let browsing = self.browse.as_ref().map(|(_, generation)| *generation);
         let settled = !self.more_coming && self.browse_started.elapsed() >= Duration::from_secs(2);
         if let (Some(generation), true) = (browsing, settled) {
             self.instances
@@ -1399,5 +1500,124 @@ mod tests {
             ..Txt::default()
         };
         assert!(txt_to_wire(&txt).is_err());
+    }
+
+    fn dummy_op(browser: &Browser, tag: Tag) -> Op {
+        let op = browser.op(tag);
+        // Mark ended so Drop and admit never call DNSServiceRefDeallocate(null).
+        op.ctx.ended.set(true);
+        op
+    }
+
+    #[test]
+    fn no_such_record_is_ignored_and_admit_allows_one_reply_past_deadline() {
+        let browser = Browser::new(Box::new(|_| {}), Arc::new(AtomicBool::new(false)));
+        let op = dummy_op(
+            &browser,
+            Tag::Address {
+                instance: ("eng".into(), 1),
+                generation: 1,
+            },
+        );
+        let ctx = (&raw const *op.ctx).cast_mut().cast::<c_void>();
+        browser
+            .shared
+            .deadline
+            .set(Instant::now() + Duration::from_secs(1));
+        // SAFETY: `ctx` points to a live `Ctx` whose `Shared` outlives it, and
+        // `on_address` must not dereference `address` on ERR_NO_SUCH_RECORD.
+        unsafe {
+            on_address(
+                std::ptr::null_mut(),
+                0,
+                1,
+                ERR_NO_SUCH_RECORD,
+                std::ptr::null(),
+                std::ptr::dangling::<libc::sockaddr>(),
+                0,
+                ctx,
+            );
+        }
+        assert!(browser.shared.queue.borrow().is_empty());
+
+        browser.shared.admitted.set(0);
+        browser.shared.deadline.set(Instant::now());
+        // SAFETY: `ctx` is live and already marked ended (no deallocate).
+        assert!(unsafe { admit(ctx) }.is_some());
+        assert!(unsafe { admit(ctx) }.is_none());
+
+        browser.shared.admitted.set(0);
+        browser.shared.stop.store(true, Ordering::Release);
+        assert!(unsafe { admit(ctx) }.is_none());
+
+        assert_eq!(restart_backoff(0), Duration::from_millis(200));
+        assert_eq!(restart_backoff(1), Duration::from_millis(400));
+        assert_eq!(restart_backoff(2), Duration::from_millis(800));
+        assert_eq!(restart_backoff(3), Duration::from_secs(1));
+        assert_eq!(restart_backoff(9), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn browse_failed_drops_later_replies_and_stale_addrs_wait_for_refresh() {
+        let mut browser = Browser::new(Box::new(|_| {}), Arc::new(AtomicBool::new(false)));
+        let op = dummy_op(&browser, Tag::Browse { generation: 1 });
+        browser.browse = Some((op, 1));
+        {
+            let mut queue = browser.shared.queue.borrow_mut();
+            queue.push(Reply::BrowseFailed {
+                generation: 1,
+                error: -65537,
+            });
+            queue.push(Reply::Browse {
+                generation: 1,
+                add: true,
+                more: false,
+                instance: ("late".into(), 1),
+                regtype: SERVICE_TYPE.into(),
+                domain: "local.".into(),
+            });
+        }
+        browser.apply_replies();
+        assert!(browser.browse.is_none());
+        assert!(browser.instances.is_empty());
+
+        let instance: Instance = ("eng".into(), 1);
+        let old_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let new_addr: SocketAddr = "127.0.0.2:0".parse().unwrap();
+        let addr_op = dummy_op(
+            &browser,
+            Tag::Address {
+                instance: instance.clone(),
+                generation: 2,
+            },
+        );
+        let mut seen = Seen {
+            browse_generation: 1,
+            addresses: Some((addr_op, 2)),
+            addrs_stale: true,
+            ..Seen::default()
+        };
+        seen.addrs.insert(old_addr);
+        browser.instances.insert(instance.clone(), seen);
+
+        let browse_op = dummy_op(&browser, Tag::Browse { generation: 2 });
+        browser.browse = Some((browse_op, 2));
+        browser.browse_started = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
+        browser.browse_truncated = true;
+        browser.settle_browse();
+        assert!(browser.instances.contains_key(&instance));
+
+        browser.shared.queue.borrow_mut().push(Reply::Address {
+            instance: instance.clone(),
+            generation: 2,
+            add: true,
+            addr: new_addr,
+        });
+        browser.apply_replies();
+        let seen = &browser.instances[&instance];
+        assert!(!seen.addrs_stale);
+        assert_eq!(seen.addrs, BTreeSet::from([new_addr]));
     }
 }

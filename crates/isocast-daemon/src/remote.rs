@@ -11,10 +11,19 @@ use std::io;
 
 #[derive(Default)]
 pub(super) struct Runtime {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     pairing: Arc<Pairing>,
     /// Open connections by client id (presence: `remote_clients`).
     open: Arc<Mutex<std::collections::HashMap<String, u32>>>,
+    /// Cached `last_seen` epoch seconds per client id so frequent reconnects
+    /// skip locking and parsing `remote.json` within the 60 s window.
+    last_seen: Arc<Mutex<std::collections::HashMap<String, u64>>>,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 #[derive(Default)]
@@ -22,7 +31,25 @@ struct Inner {
     settings: RemoteSettings,
     server: Option<Server>,
     advertisement: Option<isocast_discovery::Registration>,
+    generation: u64,
     error: Option<String>,
+}
+
+fn drop_advertisement(advertisement: Option<isocast_discovery::Registration>) {
+    let Some(advertisement) = advertisement else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("remote discovery stop".into())
+        .spawn(move || drop(advertisement));
+}
+
+fn discovery_error(error: impl std::fmt::Display) -> String {
+    #[cfg(target_os = "linux")]
+    let advice = "ensure avahi-daemon and the system D-Bus are running";
+    #[cfg(not(target_os = "linux"))]
+    let advice = "allow Local Network access for Isocast on this engine";
+    format!("listening by address, but discovery is unavailable: {error}; {advice}")
 }
 
 fn path() -> PathBuf {
@@ -78,23 +105,32 @@ impl Runtime {
         }
     }
     pub fn status(&self) -> RemoteStatus {
-        let inner = self.inner.lock();
-        RemoteStatus {
-            enabled: inner.settings.enabled,
-            running: inner.server.is_some(),
-            identity: inner.settings.identity.clone(),
-            address: inner
-                .server
-                .as_ref()
-                .map(|server| server.local_addr().to_string()),
-            pairing_open: self.pairing.is_open(),
-            error: inner.error.clone().or_else(|| {
-                inner
-                    .advertisement
+        let (status, stale_ad) = {
+            let mut inner = self.inner.lock();
+            let running = inner.server.as_ref().is_some_and(Server::is_running);
+            let server_error = inner.server.as_ref().and_then(Server::error);
+            let stale_ad = (!running).then(|| inner.advertisement.take()).flatten();
+            let status = RemoteStatus {
+                enabled: inner.settings.enabled,
+                running,
+                identity: inner.settings.identity.clone(),
+                address: inner
+                    .server
                     .as_ref()
-                    .and_then(|advertisement| advertisement.error())
-            }),
-        }
+                    .filter(|server| server.is_running())
+                    .map(|server| server.local_addr().to_string()),
+                pairing_open: self.pairing.is_open(),
+                error: inner.error.clone().or(server_error).or_else(|| {
+                    inner
+                        .advertisement
+                        .as_ref()
+                        .and_then(|advertisement| advertisement.error())
+                }),
+            };
+            (status, stale_ad)
+        };
+        drop_advertisement(stale_ad);
+        status
     }
     pub fn enable(
         &self,
@@ -118,7 +154,7 @@ impl Runtime {
         }
         settings.identity = Some(public);
         settings.enabled = true;
-        if inner.server.is_some()
+        if inner.server.as_ref().is_some_and(Server::is_running)
             && settings.port == inner.settings.port
             && settings.bind == inner.settings.bind
         {
@@ -126,173 +162,267 @@ impl Runtime {
             drop(inner);
             return Ok(self.status());
         }
+        inner.generation += 1;
+        let generation = inner.generation;
         // Never hold the store's lock while waiting on the listener's admission
         // lock: a pairing commit holds admission before persisting its pin.
         if let Some(server) = inner.server.take() {
             server.disable();
         }
-        inner.advertisement = None;
-        let clients = settings
-            .peers
-            .iter()
-            .map(|peer| {
-                Ok(PairedClient {
-                    spki: store::decode(&peer.spki)?,
-                    name: peer.name.clone(),
+        let old_ad = inner.advertisement.take();
+        let started = (|| -> Result<(Server, RemoteSettings), RpcError> {
+            // Re-read peers after `disable()` so a peer paired concurrently
+            // before the old listener closed stays in the new server's pins.
+            settings.peers = store::read(&path()).map_err(failed)?.peers;
+            let clients = settings
+                .peers
+                .iter()
+                .map(|peer| {
+                    Ok(PairedClient {
+                        spki: store::decode(&peer.spki)?,
+                        name: peer.name.clone(),
+                    })
                 })
-            })
-            .collect::<io::Result<Vec<_>>>()
-            .map_err(failed)?;
-        let publish = Arc::downgrade(daemon);
-        let connected = Arc::downgrade(daemon);
-        let open = self.open.clone();
-        let networks = Mutex::new((std::time::Instant::now(), prefixes()));
-        let server = Server::bind(
-            identity,
-            clients,
-            self.pairing.clone(),
-            settings
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(failed)?;
+            let bind_ip: std::net::IpAddr = settings
                 .bind
                 .as_deref()
                 .unwrap_or("0.0.0.0")
                 .parse()
-                .map_err(failed)?,
-            settings.port,
-            Hooks {
-                on_link: Box::new(move |ip| {
-                    let mut networks = networks.lock();
-                    if networks.0.elapsed() >= Duration::from_secs(10) {
-                        *networks = (std::time::Instant::now(), prefixes());
-                    }
-                    isocast_protocol::remote::on_link(ip, &networks.1)
-                }),
-                paired: Box::new(move |spki, name| {
-                    let store = Store::lock(&path())?;
-                    let mut settings = store.read()?;
-                    let client = RemotePeer {
-                        id: isocast_remote::fingerprint(spki),
-                        name: name.into(),
-                        spki: store::encode(spki),
-                        paired_at: store::now(),
-                        last_seen: Some(store::now()),
-                        address: None,
-                        connections: None,
-                    };
-                    settings.peers.retain(|peer| peer.id != client.id);
-                    settings.peers.push(client.clone());
-                    store.save(&settings)?;
-                    if let Some(daemon) = publish.upgrade() {
-                        daemon.cues.pairing_changed(&client.id, true);
-                        daemon.publish(Event::RemotePaired { client });
-                    }
-                    Ok(())
-                }),
-                connected: Box::new(move |stream| {
-                    if let Some(daemon) = connected.upgrade() {
-                        let peer = audit_peer(stream.peer());
-                        if let Ok(store) = Store::lock(&path())
-                            && let Ok(mut settings) = store.read()
-                            && let Some(client) = settings
-                                .peers
-                                .iter_mut()
-                                .find(|client| client.id == peer.client_id)
-                            && client
-                                .last_seen
-                                .is_none_or(|last| store::now().saturating_sub(last) >= 60)
-                        {
-                            client.last_seen = Some(store::now());
-                            let _ = store.save(&settings);
+                .map_err(failed)?;
+            let publish = Arc::downgrade(daemon);
+            let connected = Arc::downgrade(daemon);
+            let open = self.open.clone();
+            let paired_seen = self.last_seen.clone();
+            let last_seen = self.last_seen.clone();
+            let networks = Mutex::new((std::time::Instant::now(), prefixes()));
+            let server = Server::bind(
+                identity,
+                clients,
+                self.pairing.clone(),
+                bind_ip,
+                settings.port,
+                Hooks {
+                    on_link: Box::new(move |ip| {
+                        let mut networks = networks.lock();
+                        if networks.0.elapsed() >= Duration::from_secs(10) {
+                            *networks = (std::time::Instant::now(), prefixes());
                         }
-                        *open.lock().entry(peer.client_id.clone()).or_default() += 1;
-                        daemon.publish(Event::RemoteClientConnected { peer: peer.clone() });
-                        daemon.projector_owner_connected(&peer.client_id);
-                        daemon.contain("remote API connection", || {
-                            let caller = isocast_protocol::caller::Caller {
-                                origin: isocast_protocol::caller::Origin::Remote {
-                                    client_id: stream.peer().client_id.clone(),
-                                    name: stream.peer().name.clone(),
-                                    addr: stream.peer().addr,
-                                },
-                            };
-                            let _ = handle(UnixStream::Tls(stream), &daemon, None, caller);
-                        });
-                        daemon.projector_owner_disconnected(&peer.client_id, &peer.name);
-                        {
-                            let mut open = open.lock();
-                            if let Some(count) = open.get_mut(&peer.client_id) {
-                                *count = count.saturating_sub(1);
-                                if *count == 0 {
-                                    open.remove(&peer.client_id);
+                        isocast_protocol::remote::on_link(ip, &networks.1)
+                    }),
+                    paired: Box::new(move |spki, name| {
+                        let store = Store::lock(&path())?;
+                        let mut settings = store.read()?;
+                        let now = store::now();
+                        let client = RemotePeer {
+                            id: isocast_remote::fingerprint(spki),
+                            name: name.into(),
+                            spki: store::encode(spki),
+                            paired_at: now,
+                            last_seen: Some(now),
+                            address: None,
+                            connections: None,
+                        };
+                        settings.peers.retain(|peer| peer.id != client.id);
+                        settings.peers.push(client.clone());
+                        store.save(&settings)?;
+                        paired_seen.lock().insert(client.id.clone(), now);
+                        if let Some(daemon) = publish.upgrade() {
+                            daemon.cues.pairing_changed(&client.id, true);
+                            daemon.publish(Event::RemotePaired { client });
+                        }
+                        Ok(())
+                    }),
+                    connected: Box::new(move |stream| {
+                        if let Some(daemon) = connected.upgrade() {
+                            let peer = audit_peer(stream.peer());
+                            let now = store::now();
+                            let due = last_seen
+                                .lock()
+                                .get(&peer.client_id)
+                                .is_none_or(|last| now.saturating_sub(*last) >= 60);
+                            if due
+                                && let Ok(store) = Store::lock(&path())
+                                && let Ok(mut settings) = store.read()
+                                && let Some(client) = settings
+                                    .peers
+                                    .iter_mut()
+                                    .find(|client| client.id == peer.client_id)
+                            {
+                                let now = store::now();
+                                if client
+                                    .last_seen
+                                    .is_none_or(|last| now.saturating_sub(last) >= 60)
+                                {
+                                    client.last_seen = Some(now);
+                                    if store.save(&settings).is_ok() {
+                                        last_seen.lock().insert(peer.client_id.clone(), now);
+                                    }
+                                } else if let Some(last) = client.last_seen {
+                                    last_seen.lock().insert(peer.client_id.clone(), last);
                                 }
                             }
+                            *open.lock().entry(peer.client_id.clone()).or_default() += 1;
+                            daemon.publish(Event::RemoteClientConnected { peer: peer.clone() });
+                            daemon.projector_owner_connected(&peer.client_id);
+                            daemon.contain("remote API connection", || {
+                                let caller = isocast_protocol::caller::Caller {
+                                    origin: isocast_protocol::caller::Origin::Remote {
+                                        client_id: stream.peer().client_id.clone(),
+                                        name: stream.peer().name.clone(),
+                                        addr: stream.peer().addr,
+                                    },
+                                };
+                                let _ = handle(UnixStream::Tls(stream), &daemon, None, caller);
+                            });
+                            daemon.projector_owner_disconnected(&peer.client_id, &peer.name);
+                            {
+                                let mut open = open.lock();
+                                if let Some(count) = open.get_mut(&peer.client_id) {
+                                    *count = count.saturating_sub(1);
+                                    if *count == 0 {
+                                        open.remove(&peer.client_id);
+                                    }
+                                }
+                            }
+                            daemon.publish(Event::RemoteClientDisconnected { peer });
                         }
-                        daemon.publish(Event::RemoteClientDisconnected { peer });
-                    }
-                }),
-            },
-        )
-        .map_err(failed)?;
-        settings.port = Some(server.local_addr().port());
-        // Retain the newest peers; pairing commits may have updated the file.
-        {
-            let store = Store::lock(&path()).map_err(failed)?;
-            settings.peers = store.read().map_err(failed)?.peers;
-            store.save(&settings).map_err(failed)?;
-        }
-        inner.error = None;
-        if !server.local_addr().ip().is_loopback() {
-            let identity = settings
-                .identity
-                .as_ref()
-                .expect("identity was loaded before binding");
-            match isocast_discovery::register(
-                &identity.name,
-                server.local_addr().port(),
-                &isocast_discovery::Txt {
-                    id: identity.id.clone(),
-                    proto: "1".into(),
-                    name: identity.name.clone(),
+                    }),
                 },
-            ) {
-                Ok(registration) => inner.advertisement = Some(registration),
-                Err(error) => {
-                    #[cfg(target_os = "linux")]
-                    let advice = "ensure avahi-daemon and the system D-Bus are running";
-                    #[cfg(not(target_os = "linux"))]
-                    let advice = "allow Local Network access for Isocast on this engine";
-                    inner.error = Some(format!(
-                        "listening by address, but discovery is unavailable: {error}; {advice}"
-                    ))
-                }
+            )
+            .map_err(failed)?;
+            settings.port = Some(server.local_addr().port());
+            // Retain the newest peers; pairing commits may have updated the file.
+            {
+                let store = Store::lock(&path()).map_err(failed)?;
+                settings.peers = store.read().map_err(failed)?.peers;
+                store.save(&settings).map_err(failed)?;
             }
-        }
+            Ok((server, settings))
+        })();
+        let (server, settings) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                inner.error = Some(error.message.clone());
+                drop(inner);
+                drop_advertisement(old_ad);
+                return Err(error);
+            }
+        };
+        let addr = server.local_addr();
+        let advertise = (!addr.ip().is_loopback()).then(|| {
+            (
+                settings
+                    .identity
+                    .clone()
+                    .expect("identity was loaded before binding"),
+                addr.port(),
+            )
+        });
+        inner.error = None;
         inner.settings = settings;
         inner.server = Some(server);
         drop(inner);
+        if let Some((identity, port)) = advertise {
+            // Deregister the old advertisement and register the new one off
+            // `inner` so slow DNS-SD (up to 8 s total) cannot block `hello`
+            // or daemon startup.
+            let shared = self.inner.clone();
+            let spawned = std::thread::Builder::new()
+                .name("remote discovery".into())
+                .spawn(move || {
+                    drop(old_ad);
+                    if shared.lock().generation != generation {
+                        return;
+                    }
+                    let result = isocast_discovery::register(
+                        &identity.name,
+                        port,
+                        &isocast_discovery::Txt {
+                            id: identity.id,
+                            proto: "1".into(),
+                            name: identity.name.clone(),
+                        },
+                    );
+                    let mut guard = shared.lock();
+                    if guard.generation != generation
+                        || !guard.server.as_ref().is_some_and(Server::is_running)
+                    {
+                        drop(guard);
+                        drop(result);
+                        return;
+                    }
+                    match result {
+                        Ok(registration) => {
+                            let previous = guard.advertisement.replace(registration);
+                            drop(guard);
+                            drop(previous);
+                        }
+                        Err(error) => {
+                            guard.error = Some(discovery_error(error));
+                        }
+                    }
+                });
+            if let Err(error) = spawned {
+                let mut guard = self.inner.lock();
+                if guard.generation == generation {
+                    guard.error = Some(discovery_error(error));
+                }
+            }
+        } else {
+            drop_advertisement(old_ad);
+        }
         Ok(self.status())
     }
     pub fn disable(&self, daemon: &Daemon) -> Result<RemoteStatus, RpcError> {
-        let mut inner = self.inner.lock();
-        if let Some(server) = inner.server.take() {
-            server.disable();
-        }
-        inner.advertisement = None;
-        self.pairing.close();
-        inner.settings.enabled = false;
-        let store = Store::lock(&path()).map_err(failed)?;
-        let mut settings = store.read().map_err(failed)?;
-        settings.enabled = false;
-        store.save(&settings).map_err(failed)?;
-        drop(store);
-        drop(inner);
+        let (old_ad, saved) = {
+            let mut inner = self.inner.lock();
+            inner.generation += 1;
+            if let Some(server) = inner.server.take() {
+                server.disable();
+            }
+            let old_ad = inner.advertisement.take();
+            self.pairing.close();
+            inner.settings.enabled = false;
+            inner.error = None;
+            let saved = (|| -> Result<(), RpcError> {
+                let store = Store::lock(&path()).map_err(failed)?;
+                let mut settings = store.read().map_err(failed)?;
+                settings.enabled = false;
+                store.save(&settings).map_err(failed)?;
+                Ok(())
+            })();
+            if let Err(error) = &saved {
+                inner.error = Some(error.message.clone());
+            }
+            (old_ad, saved)
+        };
+        drop(old_ad);
+        saved?;
         daemon.publish(Event::RemoteDisabled);
         Ok(self.status())
+    }
+    /// Stop the listener and deregister DNS-SD on daemon shutdown without
+    /// changing the persisted `enabled` flag (unlike [`Self::disable`]).
+    pub(crate) fn stop(&self) {
+        let (server, advertisement) = {
+            let mut inner = self.inner.lock();
+            inner.generation += 1;
+            (inner.server.take(), inner.advertisement.take())
+        };
+        self.pairing.close();
+        if let Some(server) = server {
+            server.disable();
+        }
+        drop(advertisement);
     }
     pub fn begin(&self) -> Result<RemotePairWindow, RpcError> {
         let inner = self.inner.lock();
         let server = inner
             .server
             .as_ref()
+            .filter(|server| server.is_running())
             .ok_or_else(|| failed("enable remote control before opening a pairing window"))?;
         let identity = inner
             .settings
@@ -338,6 +468,7 @@ impl Runtime {
         }
         .map_err(failed)?;
         drop(inner);
+        self.last_seen.lock().remove(id);
         daemon.drop_client_cues(id);
         daemon.publish(Event::RemoteRevoked {
             client_id: id.into(),

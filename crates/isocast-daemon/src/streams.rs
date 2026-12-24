@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,14 +32,14 @@ use isocast_protocol::api::{
 use isocast_protocol::change::Change;
 use isocast_protocol::stream::{
     Destination, InterruptedStream, MAIN_DESTINATION, MAX_DESTINATIONS, StreamDestination,
-    StreamService, StreamSettings, StreamState, StreamStatus,
+    StreamEncode, StreamService, StreamSettings, StreamState, StreamStatus,
 };
 use isocast_protocol::{CanvasId, Scene, SceneItem, Setup, counted};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Daemon, STREAM_START_TIMEOUT, State, has_stream_key, key_label, key_problem, key_service,
-    stream_key, stream_settings,
+    Daemon, LiveEngine, STREAM_START_TIMEOUT, State, has_stream_key, key_label, key_problem,
+    key_service, stream_key, stream_settings,
 };
 
 fn failed(message: impl Into<String>) -> RpcError {
@@ -239,6 +239,149 @@ fn label(state: &State, slot: &str) -> String {
     }
 }
 
+/// Sentinel stored in `crate::KEY_CHECKED` so `forget_key_problem()` (called
+/// whenever a stream key is set or cleared) advances the offline key cache
+/// epoch without requiring a separate hook in `main.rs`.
+const KEY_EPOCH_SENTINEL: &str = "\0isocast.key_epoch";
+const KEY_STATUS_CACHE_LIMIT: usize = 128;
+
+static KEY_EPOCH: AtomicU64 = AtomicU64::new(0);
+static KEY_STATUS_CACHE: parking_lot::Mutex<KeyStatusCache> =
+    parking_lot::Mutex::new(KeyStatusCache::new());
+
+struct CachedKeyStatus {
+    at: Instant,
+    revision: u64,
+    key_set: bool,
+    problem: Option<String>,
+}
+
+struct KeyStatusCache {
+    epoch: u64,
+    entries: BTreeMap<String, CachedKeyStatus>,
+}
+
+impl KeyStatusCache {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn get(
+        &mut self,
+        account: &str,
+        epoch: u64,
+        revision: u64,
+        now: Instant,
+    ) -> Option<(bool, Option<String>)> {
+        if epoch > self.epoch {
+            self.epoch = epoch;
+            self.entries.clear();
+            return None;
+        }
+        if epoch < self.epoch {
+            return None;
+        }
+        let entry = self.entries.get(account)?;
+        (entry.revision == revision && now.saturating_duration_since(entry.at) < crate::KEY_RECHECK)
+            .then(|| (entry.key_set, entry.problem.clone()))
+    }
+
+    fn insert(
+        &mut self,
+        account: &str,
+        epoch: u64,
+        revision: u64,
+        now: Instant,
+        value: (bool, Option<String>),
+    ) {
+        if epoch < self.epoch {
+            return;
+        }
+        if epoch > self.epoch {
+            self.epoch = epoch;
+            self.entries.clear();
+        }
+        if self.entries.len() >= KEY_STATUS_CACHE_LIMIT && !self.entries.contains_key(account) {
+            self.entries
+                .retain(|_, entry| now.saturating_duration_since(entry.at) < crate::KEY_RECHECK);
+            if self.entries.len() >= KEY_STATUS_CACHE_LIMIT
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.at)
+                    .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            account.to_string(),
+            CachedKeyStatus {
+                at: now,
+                revision,
+                key_set: value.0,
+                problem: value.1,
+            },
+        );
+    }
+}
+
+fn current_key_epoch() -> u64 {
+    let mut checked = crate::KEY_CHECKED.lock();
+    let map = checked.get_or_insert_with(HashMap::new);
+    if let Some((_, Some(tag))) = map.get(KEY_EPOCH_SENTINEL)
+        && let Ok(epoch) = tag.parse::<u64>()
+    {
+        return epoch;
+    }
+    let epoch = KEY_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    map.insert(
+        KEY_EPOCH_SENTINEL.to_string(),
+        (Instant::now(), Some(epoch.to_string())),
+    );
+    epoch
+}
+
+/// Cached `(key_set, key_problem)` for an offline destination. Still calls
+/// [`has_stream_key`] under `state` on a miss so legacy-key migration stays
+/// serialized with destination changes (decision 26), and skips
+/// [`key_problem`]'s `secret()` read off macOS where it always returns `None`.
+fn offline_key_status(state: &State, account: &str) -> (bool, Option<String>) {
+    let epoch = current_key_epoch();
+    let now = Instant::now();
+    if let Some(cached) = KEY_STATUS_CACHE
+        .lock()
+        .get(account, epoch, state.revision, now)
+    {
+        return cached;
+    }
+    let value = match has_stream_key(state, account) {
+        Ok(true) => (
+            true,
+            if cfg!(target_os = "macos") {
+                key_problem(account)
+            } else {
+                None
+            },
+        ),
+        Err(_) if cfg!(target_os = "macos") => {
+            (false, Some(crate::KEYCHAIN_UNAVAILABLE.to_owned()))
+        }
+        _ => (false, None),
+    };
+    KEY_STATUS_CACHE.lock().insert(
+        account,
+        epoch,
+        state.revision,
+        Instant::now(),
+        value.clone(),
+    );
+    value
+}
+
 /// Every main-canvas destination's status (see [`canvas_statuses`]).
 pub(crate) fn stream_statuses(state: &State) -> Vec<StreamStatus> {
     canvas_statuses(state, CanvasId::Main)
@@ -262,13 +405,7 @@ pub(crate) fn stream_statuses_for_setup(
             let (key_set, problem) = if from_env {
                 (true, None)
             } else {
-                match has_stream_key(state, account) {
-                    Ok(true) => (true, key_problem(account)),
-                    Err(_) if cfg!(target_os = "macos") => {
-                        (false, Some(crate::KEYCHAIN_UNAVAILABLE.to_owned()))
-                    }
-                    _ => (false, None),
-                }
+                offline_key_status(state, account)
             };
             let mut status = StreamStatus::offline_destination(&destination, key_set);
             status.canvas = canvas;
@@ -306,13 +443,7 @@ pub(crate) fn canvas_statuses(state: &State, canvas: CanvasId) -> Vec<StreamStat
             let (key_set, problem) = if from_env {
                 (true, None)
             } else {
-                match has_stream_key(state, account) {
-                    Ok(true) => (true, key_problem(account)),
-                    Err(_) if cfg!(target_os = "macos") => {
-                        (false, Some(crate::KEYCHAIN_UNAVAILABLE.to_owned()))
-                    }
-                    _ => (false, None),
-                }
+                offline_key_status(state, account)
             };
             let mut offline = StreamStatus::offline_destination(&destination, key_set);
             offline.canvas = canvas;
@@ -380,6 +511,136 @@ impl State {
 }
 
 impl Daemon {
+    fn stream_start_gate(&self, state: &State) -> Option<RpcError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Some(wrong("the daemon is shutting down"));
+        }
+        if state.tuning {
+            return Some(wrong("wait for tune to finish before starting a stream"));
+        }
+        if isocast_engine::Platform::retiring_video(crate::native()) {
+            return Some(wrong("wait for GPU recovery before starting a stream"));
+        }
+        None
+    }
+
+    fn stream_start_block(
+        &self,
+        state: &State,
+        canvas: CanvasId,
+        token: &StopToken,
+        engine: &Arc<dyn LiveEngine>,
+    ) -> Option<RpcError> {
+        if let Some(err) = self.stream_start_gate(state) {
+            return Some(err);
+        }
+        if state.stream_reported.is_canvas_cancelled(token) {
+            return Some(failed("the stream was stopped before it went live"));
+        }
+        if !same_engine(state, engine) {
+            return Some(wrong(
+                "the live engine stopped before the stream could start",
+            ));
+        }
+        engine
+            .canvas_stopped(canvas)
+            .map(|reason| canvas_stopped_error(canvas, &reason))
+    }
+
+    fn discard_streams(&self, discarded: Vec<(String, u64, Stream)>) {
+        if discarded.is_empty() {
+            return;
+        }
+        let mut gens = Vec::with_capacity(discarded.len());
+        thread::scope(|scope| {
+            let handles: Vec<_> = discarded
+                .into_iter()
+                .map(|(slot_id, generation, stream)| {
+                    gens.push((slot_id, generation));
+                    scope.spawn(move || stream.stop())
+                })
+                .collect();
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
+        let mut flush_seq = 0u64;
+        for (slot_id, generation) in gens {
+            flush_seq = flush_seq.max(self.clear_live_stream(&slot_id, generation));
+        }
+        if flush_seq > 0 {
+            self.flush_live_streams(flush_seq);
+        }
+    }
+
+    fn open_stream_destination(
+        self: &Arc<Self>,
+        engine: &Arc<dyn LiveEngine>,
+        canvas: CanvasId,
+        destination: &Destination,
+        slot_id: &str,
+        generation: u64,
+        key: String,
+    ) -> anyhow::Result<Stream> {
+        let daemon = Arc::downgrade(self);
+        let attributed = slot_id.to_string();
+        let last_vod = parking_lot::Mutex::new(None);
+        let on_change: OnChange = Box::new(move |status| {
+            if let Some(daemon) = daemon.upgrade() {
+                let mut stream = status.clone();
+                stream.canvas = canvas;
+                match stream.state {
+                    StreamState::Live => {
+                        daemon.record_live_stream(&attributed, generation, &stream);
+                    }
+                    StreamState::Reconnecting => {
+                        daemon.mark_reconnecting_live_stream(&attributed, generation);
+                        daemon.show_log.record_stream(generation, &stream);
+                    }
+                    StreamState::Offline | StreamState::Failed => {
+                        daemon.clear_live_stream(&attributed, generation);
+                        daemon.show_log.record_stream(generation, &stream);
+                    }
+                    StreamState::Connecting => {}
+                }
+                let by = daemon.stream_by.lock().get(&attributed).cloned().flatten();
+                let changed = {
+                    let mut last = last_vod.lock();
+                    let changed = *last != stream.vod_warning;
+                    *last = stream.vod_warning.clone();
+                    changed
+                };
+                if changed && let Some(warning) = &stream.vod_warning {
+                    daemon.publish(Event::Warning {
+                        message: format!("{attributed}: {warning}"),
+                    });
+                }
+                daemon.publish(Event::Stream { stream, by });
+            }
+        });
+        let daemon_for_peer = Arc::downgrade(self);
+        let own_slot = slot_id.to_string();
+        let peer_active: PeerActive = Arc::new(move || {
+            let Some(daemon) = daemon_for_peer.upgrade() else {
+                return false;
+            };
+            let state = daemon.state.read();
+            state.stream_reported.has_other_starting(&own_slot)
+                || state.streams.iter().any(|(other, output)| {
+                    other != &own_slot
+                        && matches!(output.state(), StreamState::Live | StreamState::Connecting)
+                })
+        });
+        engine.stream_canvas_with_peers(
+            canvas,
+            &destination.id,
+            destination.settings.clone(),
+            key,
+            on_change,
+            Some(peer_active),
+        )
+    }
+
     /// Start streaming the live engine's program to the live setup's
     /// enabled destinations (or `only` those), starting the engine if
     /// needed. Destinations already streaming are left alone.
@@ -388,65 +649,101 @@ impl Daemon {
         params: StreamStartParams,
     ) -> Result<Streaming, RpcError> {
         let canvas = params.canvas;
-        let mut state = self.state.lock();
-        let settings = match canvas_stream_settings(&state, canvas) {
-            Some(settings) => settings,
-            None if canvas.is_main() => {
-                return Err(wrong(
-                    "the live setup has no stream; add one (for example the patch \
-                     {\"stream\": {\"service\": \"twitch\"}} with `isocast apply --patch` or \
-                     MCP's apply_change, or `isocast stream destination add twitch`), then set \
-                     the key (`isocast stream key set`, or MCP's set_stream_key)",
-                ));
+        let caller_by = crate::callers::by();
+        let stop_deadline = Instant::now() + STREAM_START_TIMEOUT;
+        let (
+            starting,
+            keys,
+            slot_ids,
+            token,
+            start_id,
+            key_epoch,
+            revision,
+            was_recording,
+            capacity,
+        ) = loop {
+            let mut state = self.state.lock();
+            if let Some(err) = self.stream_start_gate(&state) {
+                return Err(err);
             }
-            None => return Err(no_vertical_stream(&state, canvas)),
-        };
-        let chosen = choose(&settings, canvas, &params.only)?;
-        // This canvas's destinations already streaming, by id.
-        let active = active_ids(&state, canvas);
-        let starting: Vec<Destination> = chosen
-            .into_iter()
-            .filter(|d| !active.contains(&d.id))
-            .collect();
-        if starting.is_empty() {
-            return Err(wrong(format!(
-                "already streaming {}to {}; stop it first (`isocast stream stop{}`, or call \
-                 `stream_stop`)",
-                canvas_words(canvas),
-                active.join(", "),
-                canvas_flag(canvas),
-            )));
-        }
-        // Every destination must be ready before any starts: nothing
-        // half-starts on a setup problem.
-        let mut keys = Vec::new();
-        let mut problems = Vec::new();
-        for destination in &starting {
-            if let Err(err) = destination.settings.server() {
-                let prefix = match &state.setup {
-                    Some(setup) if !canvas.is_main() => format!("{}.", setup.canvas_field(canvas)),
-                    _ => String::new(),
+            let settings = require_canvas_settings(&state, canvas)?;
+            let chosen = choose(&settings, canvas, &params.only)?;
+            // This canvas's destinations already streaming or starting, by id.
+            let mut busy = active_ids(&state, canvas);
+            for destination in &chosen {
+                if state
+                    .stream_reported
+                    .is_starting(&slot(canvas, &destination.id))
+                    && !busy.contains(&destination.id)
+                {
+                    busy.push(destination.id.clone());
+                }
+            }
+            let starting: Vec<Destination> = chosen
+                .into_iter()
+                .filter(|d| !busy.contains(&d.id))
+                .collect();
+            if starting.is_empty() {
+                return Err(wrong(format!(
+                    "already streaming {}to {}; stop it first (`isocast stream stop{}`, or call \
+                     `stream_stop`)",
+                    canvas_words(canvas),
+                    busy.join(", "),
+                    canvas_flag(canvas),
+                )));
+            }
+            let slot_ids: Vec<String> = starting.iter().map(|d| slot(canvas, &d.id)).collect();
+            let waits = state.stream_reported.stopping_waits(&slot_ids);
+            if !waits.is_empty() {
+                let wait_token = state.stream_reported.stop_token(canvas, &slot_ids);
+                drop(state);
+                for wait in waits {
+                    wait.wait_until(stop_deadline, &self.shutting_down)?;
+                }
+                let all_cancelled = {
+                    let state = self.state.read();
+                    slot_ids
+                        .iter()
+                        .all(|s| state.stream_reported.is_slot_cancelled(s, &wait_token))
                 };
-                problems.push(if destination.id == MAIN_DESTINATION {
-                    format!("{prefix}{err}")
-                } else {
-                    format!(
-                        "{prefix}stream.destinations ({}): {}",
-                        destination.id,
-                        err.trim_start_matches("stream.")
-                    )
-                });
+                if all_cancelled {
+                    return Err(failed("the stream was stopped before it went live"));
+                }
                 continue;
             }
-            match destination_key(&state, destination, canvas) {
-                Ok(key) => keys.push(key),
-                Err(message) => problems.push(message),
-            }
+            // Every destination must be ready before any starts: nothing
+            // half-starts on a setup problem.
+            let key_epoch = current_key_epoch();
+            let keys = resolve_destination_keys(&state, canvas, &starting)?;
+            let revision = state.revision;
+            let was_recording = state.session.is_some();
+            let capacity = prepare_stream_capacity(&state, canvas, &starting);
+            let token = state.stream_reported.stop_token(canvas, &slot_ids);
+            let start_id = state.stream_reported.reserve_starting(&slot_ids);
+            // Capacity, engine start and encoder init happen outside the lock;
+            // until the streams are in `state`, this keeps the engine alive.
+            state.streams_starting += 1;
+            break (
+                starting,
+                keys,
+                slot_ids,
+                token,
+                start_id,
+                key_epoch,
+                revision,
+                was_recording,
+                capacity,
+            );
+        };
+        let mut guard = StartingGuard {
+            daemon: self,
+            start_id,
+            slots: slot_ids.clone(),
+            active: true,
+        };
+        if let Some(check) = capacity {
+            check.run(canvas, &starting)?;
         }
-        if !problems.is_empty() {
-            return Err(failed(problems.join("; ")));
-        }
-        self.check_stream_capacity(&state, canvas, &starting)?;
         for (destination, key) in starting.iter().zip(&keys) {
             isocast_diagnostics::redact::remember_secret(
                 key_service(),
@@ -454,198 +751,304 @@ impl Daemon {
                 key,
             );
         }
-        // Starting the engine happens outside the lock; until the streams
-        // are in the state, this keeps the engine from idling out.
-        state.streams_starting += 1;
-        drop(state);
-        let engine = self.ensure_engine();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(wrong("the daemon is shutting down"));
+        }
+        let engine = self.ensure_engine()?;
+        let mut cancelled_any = false;
+        let (pairs, recheck_capacity) = {
+            let mut state = self.state.lock();
+            if let Some(err) = self.stream_start_block(&state, canvas, &token, &engine) {
+                guard.finish(&mut state);
+                return Err(err);
+            }
+            let changed = state.revision != revision || current_key_epoch() != key_epoch;
+            let pairs: Vec<(Destination, String)> = if changed {
+                let settings = match require_canvas_settings(&state, canvas) {
+                    Ok(settings) => settings,
+                    Err(err) => {
+                        guard.finish(&mut state);
+                        return Err(err);
+                    }
+                };
+                let chosen = match choose(&settings, canvas, &params.only) {
+                    Ok(chosen) => chosen,
+                    Err(err) => {
+                        guard.finish(&mut state);
+                        return Err(err);
+                    }
+                };
+                let mut fresh = Vec::new();
+                for destination in chosen {
+                    let slot_id = slot(canvas, &destination.id);
+                    if !slot_ids.contains(&slot_id) {
+                        continue;
+                    }
+                    if state.stream_reported.is_slot_cancelled(&slot_id, &token) {
+                        cancelled_any = true;
+                        continue;
+                    }
+                    if state
+                        .streams
+                        .iter()
+                        .any(|(other, output)| *other == slot_id && output.is_active())
+                    {
+                        continue;
+                    }
+                    fresh.push(destination);
+                }
+                if fresh.is_empty() {
+                    guard.finish(&mut state);
+                    return Err(if cancelled_any {
+                        failed("the stream was stopped before it went live")
+                    } else {
+                        wrong("the stream destination changed before it could start; try again")
+                    });
+                }
+                let fresh_keys = match resolve_destination_keys(&state, canvas, &fresh) {
+                    Ok(keys) => keys,
+                    Err(err) => {
+                        guard.finish(&mut state);
+                        return Err(err);
+                    }
+                };
+                for (destination, key) in fresh.iter().zip(&fresh_keys) {
+                    isocast_diagnostics::redact::remember_secret(
+                        key_service(),
+                        &destination.key_account,
+                        key,
+                    );
+                }
+                fresh.into_iter().zip(fresh_keys).collect()
+            } else {
+                let mut kept = Vec::new();
+                for (destination, key) in starting.into_iter().zip(keys) {
+                    let slot_id = slot(canvas, &destination.id);
+                    if state.stream_reported.is_slot_cancelled(&slot_id, &token) {
+                        cancelled_any = true;
+                        continue;
+                    }
+                    if state
+                        .streams
+                        .iter()
+                        .any(|(other, output)| *other == slot_id && output.is_active())
+                    {
+                        continue;
+                    }
+                    kept.push((destination, key));
+                }
+                if kept.is_empty() {
+                    guard.finish(&mut state);
+                    return Err(if cancelled_any {
+                        failed("the stream was stopped before it went live")
+                    } else {
+                        wrong("already streaming to every destination asked for; stop it first")
+                    });
+                }
+                kept
+            };
+            let dropped_slots: Vec<String> = slot_ids
+                .iter()
+                .filter(|s| !pairs.iter().any(|(d, _)| slot(canvas, &d.id) == **s))
+                .cloned()
+                .collect();
+            if !dropped_slots.is_empty() {
+                state
+                    .stream_reported
+                    .release_starting(start_id, &dropped_slots);
+            }
+            let recheck = (state.revision != revision || state.session.is_some() != was_recording)
+                .then(|| {
+                    let dests: Vec<Destination> = pairs.iter().map(|(d, _)| d.clone()).collect();
+                    prepare_stream_capacity(&state, canvas, &dests).map(|check| (check, dests))
+                })
+                .flatten();
+            (pairs, recheck)
+        };
+        if let Some((check, dests)) = recheck_capacity {
+            check.run(canvas, &dests)?;
+        }
+        let mut opened = Vec::new();
+        let mut abort = None;
+        for (destination, key) in pairs {
+            let slot_id = slot(canvas, &destination.id);
+            let generation = {
+                let state = self.state.lock();
+                if let Some(err) = self.stream_start_block(&state, canvas, &token, &engine) {
+                    abort = Some(err);
+                    break;
+                }
+                if state.stream_reported.is_slot_cancelled(&slot_id, &token) {
+                    cancelled_any = true;
+                    continue;
+                }
+                if state
+                    .streams
+                    .iter()
+                    .any(|(other, output)| *other == slot_id && output.is_active())
+                {
+                    continue;
+                }
+                self.stream_by
+                    .lock()
+                    .insert(slot_id.clone(), caller_by.clone());
+                self.register_live_stream_generation(&slot_id)
+            };
+            let made = self.open_stream_destination(
+                &engine,
+                canvas,
+                &destination,
+                &slot_id,
+                generation,
+                key,
+            );
+            opened.push((destination, slot_id, generation, made));
+        }
+        if let Some(err) = abort {
+            let discarded = opened
+                .into_iter()
+                .filter_map(|(_, slot_id, generation, made)| {
+                    made.ok().map(|stream| (slot_id, generation, stream))
+                })
+                .collect();
+            self.discard_streams(discarded);
+            drop(guard);
+            return Err(err);
+        }
         // Hold superseded outputs outside `state` so dropping a finished
         // `Stream` (which joins its sender thread) never happens under the
         // daemon state lock (the sender may acquire `state.read()` for
         // `PeerActive`).
         let mut replaced: Vec<Output> = Vec::new();
-        let mut state = self.state.lock();
-        state.streams_starting -= 1;
-        let engine = engine?;
-        // A vertical canvas whose compositor failed has no picture to send. Checked under
-        // the lock that adds the streams, so a failure after this check
-        // still ends them (#96).
-        if !canvas.is_main()
-            && let Some(reason) = engine.canvas_stopped(canvas)
-        {
-            let recovery = if reason.contains("scene state is broken")
-                || reason.contains("scene worker has broken state")
-            {
-                "restart the engine once recording and streaming stop"
-            } else if canvas.is_vertical() {
-                "after recording stops, turn the vertical canvas off and on again (Settings › Video, \
-                 or apply {\"vertical\": null} and then its settings again), or restart the engine"
-            } else {
-                "after recording stops, turn the canvas off and on again (Settings › Canvases), \
-                 or restart the engine"
-            };
-            let whose = match canvas {
-                CanvasId::Vertical => "the vertical canvas".to_string(),
-                other => format!("canvas {other:?}"),
-            };
-            return Err(wrong(format!(
-                "{whose} stopped ({reason}), so it can't stream; {recovery}"
-            )));
-        }
-        let show = state.cue_show();
-        let mut started = Vec::new();
-        for (destination, key) in starting.into_iter().zip(keys) {
-            let id = destination.id.clone();
-            let slot_id = slot(canvas, &id);
-            // Another start may have begun this one meanwhile.
-            if state
-                .streams
-                .iter()
-                .any(|(other, output)| *other == slot_id && output.is_active())
-            {
-                continue;
+        let mut discarded = Vec::new();
+        let mut failed_events = Vec::new();
+        let (started, discard_stop) = {
+            let mut state = self.state.lock();
+            if let Some(err) = self.stream_start_block(&state, canvas, &token, &engine) {
+                drop(state);
+                let discarded = opened
+                    .into_iter()
+                    .filter_map(|(_, slot_id, generation, made)| {
+                        made.ok().map(|stream| (slot_id, generation, stream))
+                    })
+                    .collect();
+                self.discard_streams(discarded);
+                drop(guard);
+                return Err(err);
             }
-            // Its previous stream, finished, makes way; drop it after
-            // releasing `state`.
-            replaced.extend(take_slot(&mut state.streams, &slot_id));
-            state.stream_reported.remove(&slot_id);
-            self.stream_by
-                .lock()
-                .insert(slot_id.clone(), crate::callers::by());
-            let generation = self.register_live_stream_generation(&slot_id);
-            let daemon = Arc::downgrade(self);
-            let attributed = slot_id.clone();
-            let last_vod = parking_lot::Mutex::new(None);
-            let on_change: OnChange = Box::new(move |status| {
-                if let Some(daemon) = daemon.upgrade() {
-                    let mut stream = status.clone();
-                    stream.canvas = canvas;
-                    match stream.state {
-                        StreamState::Live => {
-                            daemon.record_live_stream(&attributed, generation, &stream);
-                        }
-                        StreamState::Reconnecting => {
-                            daemon.mark_reconnecting_live_stream(&attributed, generation);
-                            daemon.show_log.record_stream(generation, &stream);
-                        }
-                        StreamState::Offline | StreamState::Failed => {
-                            daemon.clear_live_stream(&attributed, generation);
-                            daemon.show_log.record_stream(generation, &stream);
-                        }
-                        StreamState::Connecting => {}
+            let show = state.cue_show();
+            let mut started = Vec::new();
+            for (destination, slot_id, generation, made) in opened {
+                if state.stream_reported.is_slot_cancelled(&slot_id, &token) {
+                    cancelled_any = true;
+                    if let Ok(stream) = made {
+                        discarded.push((slot_id, generation, stream));
                     }
-                    let by = daemon.stream_by.lock().get(&attributed).cloned().flatten();
-                    let changed = {
-                        let mut last = last_vod.lock();
-                        let changed = *last != stream.vod_warning;
-                        *last = stream.vod_warning.clone();
-                        changed
-                    };
-                    if changed && let Some(warning) = &stream.vod_warning {
-                        daemon.publish(Event::Warning {
-                            message: format!("{attributed}: {warning}"),
-                        });
-                    }
-                    daemon.publish(Event::Stream { stream, by });
+                    continue;
                 }
-            });
-            let daemon_for_peer = Arc::downgrade(self);
-            let own_slot = slot_id.clone();
-            let peer_active: PeerActive = Arc::new(move || {
-                let Some(daemon) = daemon_for_peer.upgrade() else {
-                    return false;
+                if state
+                    .streams
+                    .iter()
+                    .any(|(other, output)| *other == slot_id && output.is_active())
+                {
+                    if let Ok(stream) = made {
+                        discarded.push((slot_id, generation, stream));
+                    }
+                    continue;
+                }
+                replaced.extend(take_slot(&mut state.streams, &slot_id));
+                state.stream_reported.remove(&slot_id);
+                let output = match made {
+                    Ok(stream) => {
+                        let daemon = Arc::downgrade(self);
+                        let clock_id = slot_id.clone();
+                        stream.on_media_base(Box::new(move |base| {
+                            if let Some(daemon) = daemon.upgrade() {
+                                daemon
+                                    .show_log
+                                    .record_stream_media_base(&clock_id, generation, base);
+                            }
+                        }));
+                        Output::Running(stream)
+                    }
+                    Err(err) => {
+                        let mut status = StreamStatus::offline_destination(&destination, true);
+                        status.canvas = canvas;
+                        status.state = StreamState::Failed;
+                        status.last_error = Some(format!("{err:#}"));
+                        failed_events.push(status.clone());
+                        Output::Failed(Box::new(status))
+                    }
                 };
-                let state = daemon.state.read();
-                state.streams.iter().any(|(other, output)| {
-                    other != &own_slot
-                        && matches!(output.state(), StreamState::Live | StreamState::Connecting)
-                })
-            });
-            let settings = destination.settings.clone();
-            let made = engine.stream_canvas_with_peers(
-                canvas,
-                &id,
-                settings,
-                key,
-                on_change,
-                Some(peer_active),
-            );
-            let output = match made {
-                Ok(stream) => {
-                    let daemon = Arc::downgrade(self);
-                    let clock_id = slot_id.clone();
-                    stream.on_media_base(Box::new(move |base| {
-                        if let Some(daemon) = daemon.upgrade() {
-                            daemon
-                                .show_log
-                                .record_stream_media_base(&clock_id, generation, base);
-                        }
-                    }));
-                    Output::Running(stream)
-                }
-                Err(err) => {
-                    // One destination's encoder failing doesn't stop the
-                    // others.
-                    let mut status = StreamStatus::offline_destination(&destination, true);
-                    status.canvas = canvas;
-                    status.state = StreamState::Failed;
-                    status.last_error = Some(format!("{err:#}"));
-                    self.publish(Event::Stream {
-                        stream: status.clone(),
-                        by: crate::callers::by(),
-                    });
-                    Output::Failed(Box::new(status))
-                }
-            };
-            // In the state while it connects, so the engine stays up for
-            // it, a second start leaves it alone and `stream stop` can
-            // cancel it.
-            state.streams.push((slot_id.clone(), output));
-            started.push(slot_id);
-        }
-        if !started.is_empty() {
-            state.output_run = show;
-            *state.stream_starts.entry(canvas).or_default() += 1;
-        }
-        // The main canvas's first, each canvas's main destination first, as
-        // the setups list them.
-        let canvases = state
-            .setup
-            .as_ref()
-            .map(|setup| setup.canvas_ids())
-            .unwrap_or_else(|| vec![CanvasId::Main]);
-        let orders: Vec<Vec<String>> = canvases
-            .iter()
-            .map(|&canvas| {
-                canvas_stream_settings(&state, canvas)
-                    .map(|s| s.destination_ids())
-                    .unwrap_or_default()
-            })
-            .collect();
-        state.streams.sort_by_key(|(key, _)| {
-            let (other, id) = slot_canvas(key);
-            let place = canvases
+                state.streams.push((slot_id.clone(), output));
+                started.push(slot_id);
+            }
+            if !started.is_empty() {
+                state.output_run = show;
+                *state.stream_starts.entry(canvas).or_default() += 1;
+            }
+            let canvases = state
+                .setup
+                .as_ref()
+                .map(|setup| setup.canvas_ids())
+                .unwrap_or_else(|| vec![CanvasId::Main]);
+            let orders: Vec<Vec<String>> = canvases
                 .iter()
-                .position(|c| *c == other)
-                .unwrap_or(usize::MAX);
-            let order = orders.get(place).map_or(&[][..], |o| &o[..]);
-            (
-                place,
-                order.iter().position(|o| o == id).unwrap_or(usize::MAX),
-            )
+                .map(|&canvas| {
+                    canvas_stream_settings(&state, canvas)
+                        .map(|s| s.destination_ids())
+                        .unwrap_or_default()
+                })
+                .collect();
+            state.streams.sort_by_key(|(key, _)| {
+                let (other, id) = slot_canvas(key);
+                let place = canvases
+                    .iter()
+                    .position(|c| *c == other)
+                    .unwrap_or(usize::MAX);
+                let order = orders.get(place).map_or(&[][..], |o| &o[..]);
+                (
+                    place,
+                    order.iter().position(|o| o == id).unwrap_or(usize::MAX),
+                )
+            });
+            guard.finish(&mut state);
+            let discard_stop = (!discarded.is_empty()).then(|| {
+                let slots: Vec<String> = discarded.iter().map(|(s, _, _)| s.clone()).collect();
+                let wait = state.stream_reported.begin_stopping(&slots);
+                (slots, wait)
+            });
+            (started, discard_stop)
+        };
+        let discard_guard = discard_stop.map(|(slots, wait)| StoppingGuard {
+            daemon: self,
+            slots,
+            wait,
         });
-        drop(state);
         drop(replaced);
+        for status in failed_events {
+            self.publish(Event::Stream {
+                stream: status,
+                by: caller_by.clone(),
+            });
+        }
+        if discard_guard.is_some() {
+            self.discard_streams(discarded);
+            drop(discard_guard);
+        }
         if started.is_empty() {
-            return Err(wrong(
-                "already streaming to every destination asked for; stop it first",
-            ));
+            return Err(if cancelled_any {
+                failed("the stream was stopped before it went live")
+            } else {
+                wrong("already streaming to every destination asked for; stop it first")
+            });
         }
         let deadline = Instant::now() + STREAM_START_TIMEOUT;
         let finals = loop {
             let state = self.state.read();
             let statuses: Vec<StreamStatus> = started
                 .iter()
+                .filter(|key| !state.stream_reported.is_slot_cancelled(key, &token))
                 .filter_map(|key| {
                     state
                         .streams
@@ -669,45 +1072,48 @@ impl Daemon {
         // If no destination on any canvas is live or still connecting, any
         // newly-started destination that only entered Reconnecting while a
         // sibling was Connecting should fail now instead of retrying alone.
-        let any_live_or_connecting = {
+        let finals = {
             let state = self.state.read();
-            state.streams.iter().any(|(_, output)| {
+            let any_live_or_connecting = state.streams.iter().any(|(_, output)| {
                 matches!(output.state(), StreamState::Live | StreamState::Connecting)
-            })
-        };
-        let finals = if !any_live_or_connecting {
-            let state = self.state.read();
-            let mut failed_initial = false;
-            for key in &started {
-                if let Some((_, Output::Running(stream))) =
-                    state.streams.iter().find(|(other, _)| other == key)
-                    && !stream.has_been_live()
-                    && stream.governor_state() == StreamState::Reconnecting
-                {
-                    let why = stream
-                        .status()
-                        .last_error
-                        .unwrap_or_else(|| "could not connect to the stream server".into());
-                    stream.fail(why);
-                    failed_initial = true;
+            });
+            if !any_live_or_connecting {
+                let mut failed_initial = false;
+                for key in &started {
+                    if state.stream_reported.is_slot_cancelled(key, &token) {
+                        continue;
+                    }
+                    if let Some((_, Output::Running(stream))) =
+                        state.streams.iter().find(|(other, _)| other == key)
+                        && !stream.has_been_live()
+                        && stream.governor_state() == StreamState::Reconnecting
+                    {
+                        let why = stream
+                            .status()
+                            .last_error
+                            .unwrap_or_else(|| "could not connect to the stream server".into());
+                        stream.fail(why);
+                        failed_initial = true;
+                    }
                 }
-            }
-            if failed_initial {
-                started
-                    .iter()
-                    .filter_map(|key| {
-                        state
-                            .streams
-                            .iter()
-                            .find(|(other, _)| other == key)
-                            .map(|(other, output)| slot_status(other, output))
-                    })
-                    .collect()
+                if failed_initial {
+                    started
+                        .iter()
+                        .filter(|key| !state.stream_reported.is_slot_cancelled(key, &token))
+                        .filter_map(|key| {
+                            state
+                                .streams
+                                .iter()
+                                .find(|(other, _)| other == key)
+                                .map(|(other, output)| slot_status(other, output))
+                        })
+                        .collect()
+                } else {
+                    finals
+                }
             } else {
                 finals
             }
-        } else {
-            finals
         };
         let ended = |status: &StreamStatus| {
             matches!(status.state, StreamState::Failed | StreamState::Offline)
@@ -820,145 +1226,6 @@ impl Daemon {
         })
     }
 
-    /// Refuse a start whose destinations need more H.264 encodes than this
-    /// Mac's encoders can take (#66's estimate). Destinations sharing a
-    /// format on one canvas share an encode, so this only matters when one
-    /// has its own bitrate or size, or when both canvases stream (each
-    /// canvas's program is its own encode). Judged on the whole live setup:
-    /// both canvases, with every stream running on either and these.
-    fn check_stream_capacity(
-        &self,
-        state: &State,
-        canvas: CanvasId,
-        starting: &[Destination],
-    ) -> Result<(), RpcError> {
-        let Some(setup) = state.setup.as_ref() else {
-            return Ok(());
-        };
-        // The destinations that will stream: the running ones (either
-        // canvas's) and these.
-        let on = |other: CanvasId, id: &str| {
-            state
-                .streams
-                .iter()
-                .any(|(key, output)| output.is_active() && slot_canvas(key) == (other, id))
-                || (other == canvas && starting.iter().any(|d| d.id == id))
-        };
-        let switch = |stream: &mut StreamSettings, other: CanvasId| {
-            stream.enabled = on(other, MAIN_DESTINATION);
-            for extra in &mut stream.destinations {
-                extra.enabled = on(other, &extra.id);
-            }
-        };
-        let mut candidate = setup.clone();
-        let mut encodes = Vec::new();
-        let main_size = (setup.canvas.width, setup.canvas.height);
-        if let Some(stream) = candidate.stream.as_mut() {
-            switch(stream, CanvasId::Main);
-            let made = stream.encodes(main_size);
-            encodes.extend(made.into_iter().map(|e| (CanvasId::Main, e)));
-        }
-        if candidate
-            .stream
-            .as_ref()
-            .is_some_and(|s| s.encodes(main_size).is_empty())
-        {
-            candidate.stream = None;
-        }
-        // Every other canvas (`[vertical]`, `[[canvases]]`, #84).
-        for other in setup.extra_canvas_ids() {
-            let Some(extra) = candidate.extra_canvas_mut(other) else {
-                continue;
-            };
-            let size = (extra.width, extra.height);
-            if let Some(stream) = extra.stream.as_mut() {
-                switch(stream, other);
-                let made = stream.encodes(size);
-                if made.is_empty() {
-                    extra.stream = None;
-                }
-                encodes.extend(made.into_iter().map(|e| (other, e)));
-            }
-        }
-        if encodes.len() <= 1 {
-            return Ok(());
-        }
-        // Judged against what runs now: the recording's files only while
-        // one records (starting one later warns on its own, #66).
-        if state.session.is_none() {
-            candidate.recording.program.enabled = false;
-            candidate.recording.iso.enabled = false;
-            if let Some(vertical) = candidate.vertical.as_mut() {
-                vertical.recording = None;
-            }
-            for extra in &mut candidate.canvases {
-                extra.recording = None;
-            }
-        }
-        let memory = capacity::memory_path(state.file.legacy());
-        let estimate = match crate::estimate_capacity(
-            &candidate,
-            state.engine.as_deref(),
-            [true; 2],
-            state.session.is_some(),
-            &memory,
-            None,
-            &crate::prores_backends(state),
-        ) {
-            Ok(estimate) => estimate,
-            // No estimate for this Mac: nothing to judge by.
-            Err(_) => return Ok(()),
-        };
-        if estimate.capacity != Capacity::CannotKeepUp {
-            return Ok(());
-        }
-        let name = |other: CanvasId, id: &str| {
-            if other.is_main() {
-                id.to_string()
-            } else {
-                format!("{id} ({other})")
-            }
-        };
-        let own: Vec<String> = encodes[1..]
-            .iter()
-            .flat_map(|(other, encode)| encode.ids.iter().map(move |id| (*other, id)))
-            .filter(|(other, id)| *other == canvas && starting.iter().any(|d| d.id == **id))
-            .map(|(other, id)| name(other, id))
-            .collect();
-        let (shared_canvas, shared) = &encodes[0];
-        let one = own.len() <= 1;
-        let flag = canvas_flag(canvas);
-        Err(failed(format!(
-            "not streaming: {} {} an H.264 encoder of {} own, as {} canvas, bitrate, size, \
-             rate control, keyframe interval or audio bitrate differs from {}'s {}×{} at {} kb/s; \
-             with {} encodes at once{}, {}. Give {} the same settings to share one encoder \
-             (`isocast stream destination set ID{flag} --clear video_bitrate_kbps --clear size \
-             --clear rate_control --clear keyframe_interval_seconds --clear audio_bitrate_kbps`), stop the other canvas's \
-             streams, or start without {} (`isocast stream start{flag} --only …`)",
-            if own.is_empty() {
-                "these destinations".to_string()
-            } else {
-                own.join(", ")
-            },
-            if one { "needs" } else { "need" },
-            if one { "its" } else { "their" },
-            if one { "its" } else { "their" },
-            name(*shared_canvas, &shared.ids[0]),
-            shared.width,
-            shared.height,
-            shared.video_bitrate_kbps,
-            encodes.len(),
-            if state.session.is_some() {
-                " beside the recording"
-            } else {
-                ""
-            },
-            estimate.summary,
-            if one { "it" } else { "them" },
-            if one { "it" } else { "them" },
-        )))
-    }
-
     /// Stop streaming to every destination (or `only` those); the others
     /// keep going.
     pub(crate) fn stream_stop(&self, params: StreamStartParams) -> Result<Streaming, RpcError> {
@@ -991,6 +1258,16 @@ impl Daemon {
         let wanted = |key: &str| {
             mine(key).is_some_and(|id| params.only.is_empty() || params.only.contains(&id))
         };
+        let cancelled_starting = state.stream_reported.starting.keys().any(|key| wanted(key));
+        let stopping_keys: Vec<String> = state
+            .stream_reported
+            .stopping
+            .keys()
+            .filter(|key| wanted(key))
+            .cloned()
+            .collect();
+        let already_stopping = state.stream_reported.stopping_waits(&stopping_keys);
+        state.stream_reported.bump_stop(canvas, &params.only);
         // Their slots.
         let active: Vec<String> = state
             .streams
@@ -999,10 +1276,18 @@ impl Daemon {
             .map(|(key, _)| key.clone())
             .collect();
         if active.is_empty() {
-            // A contained canvas failure may have ended the stream since
-            // the app's last status poll. Stop is already satisfied; keep
-            // its failed status/reason visible rather than toasting an error.
-            if !canvas.is_main() {
+            let waited_stopping = !already_stopping.is_empty();
+            if waited_stopping {
+                drop(state);
+                let deadline = Instant::now() + STREAM_START_TIMEOUT;
+                for wait in already_stopping {
+                    let _ = wait.wait_until(deadline, &self.shutting_down);
+                }
+                state = self.state.lock();
+            }
+            // A contained canvas failure, an in-flight start cancelled above,
+            // or a concurrent stop already satisfied this stop.
+            if cancelled_starting || waited_stopping || !canvas.is_main() {
                 let destinations = canvas_statuses(&state, canvas);
                 if let Some(stream) = destinations
                     .iter()
@@ -1084,8 +1369,6 @@ impl Daemon {
                 (slot.clone(), generation)
             })
             .collect();
-        drop(state);
-        self.mic_watch_sync();
         {
             let by = crate::callers::by();
             let mut stream_by = self.stream_by.lock();
@@ -1093,6 +1376,15 @@ impl Daemon {
                 stream_by.insert(slot.clone(), by.clone());
             }
         }
+        let stopping_slots: Vec<String> = stopping.iter().map(|(slot, _)| slot.clone()).collect();
+        let stop_wait = state.stream_reported.begin_stopping(&stopping_slots);
+        drop(state);
+        let stopping_guard = StoppingGuard {
+            daemon: self,
+            slots: stopping_slots,
+            wait: stop_wait,
+        };
+        self.mic_watch_sync();
         // Each says goodbye to its server at once, rather than one after
         // another's grace period.
         let finals: Vec<StreamStatus> = thread::scope(|scope| {
@@ -1117,6 +1409,13 @@ impl Daemon {
         }
         if flush_seq > 0 {
             self.flush_live_streams(flush_seq);
+        }
+        drop(stopping_guard);
+        if !already_stopping.is_empty() {
+            let deadline = Instant::now() + STREAM_START_TIMEOUT;
+            for wait in already_stopping {
+                let _ = wait.wait_until(deadline, &self.shutting_down);
+            }
         }
         let mut destinations = canvas_statuses(&self.state.read(), canvas);
         // The stopped ones as they ended (their offline status from the
@@ -1411,7 +1710,7 @@ impl Daemon {
         let destinations = {
             let mut state = self.state.lock();
             removed_outputs.extend(take_inactive_slot(&mut state.streams, &key));
-            state.stream_reported.remove(&key);
+            state.stream_reported.remove_destination(&key);
             canvas_statuses(&state, canvas)
         };
         drop(removed_outputs);
@@ -1709,7 +2008,9 @@ fn destination_key(
     }
     let account = &destination.key_account;
     let flag = canvas_flag(canvas);
-    match stream_key(state, account) {
+    let resolved = stream_key(state, account);
+    KEY_STATUS_CACHE.lock().entries.remove(account);
+    match resolved {
         Ok(Some(key)) => Ok(key),
         Ok(None) if destination.id == MAIN_DESTINATION && canvas.is_main() => Err(format!(
             "no stream key is set for {}; run `isocast stream key set` (it reads the key from \
@@ -1736,8 +2037,447 @@ fn destination_key(
     }
 }
 
-/// Losses warned about per destination, kept in the daemon's state.
-pub(crate) type ReportedMap = HashMap<String, Reported>;
+#[derive(Default)]
+struct StopWait {
+    done: parking_lot::Mutex<bool>,
+    ready: parking_lot::Condvar,
+}
+
+impl StopWait {
+    fn finish(&self) {
+        *self.done.lock() = true;
+        self.ready.notify_all();
+    }
+
+    fn wait_until(&self, deadline: Instant, shutting_down: &AtomicBool) -> Result<(), RpcError> {
+        let mut done = self.done.lock();
+        while !*done {
+            if shutting_down.load(Ordering::SeqCst) {
+                return Err(wrong("the daemon is shutting down"));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(wrong(
+                    "the previous stream is still stopping; try again in a moment",
+                ));
+            }
+            let slice = (deadline - now).min(Duration::from_millis(100));
+            self.ready.wait_for(&mut done, slice);
+        }
+        Ok(())
+    }
+}
+
+/// Snapshot of the stop generations observed when a `stream_start` reserves
+/// its slots, so a concurrent `stream_stop` cancels it across unlocked work.
+struct StopToken {
+    canvas: CanvasId,
+    canvas_gen: u64,
+    slots: HashMap<String, u64>,
+}
+
+/// Losses warned about per destination plus per-canvas/slot start and stop
+/// lifecycle state, kept in the daemon's `State`.
+#[derive(Default)]
+pub(crate) struct ReportedMap {
+    losses: HashMap<String, Reported>,
+    canvas_stop_gen: BTreeMap<CanvasId, u64>,
+    slot_stop_gen: HashMap<String, u64>,
+    starting: HashMap<String, u64>,
+    stopping: HashMap<String, Arc<StopWait>>,
+    next_start_id: u64,
+}
+
+impl ReportedMap {
+    fn remove(&mut self, slot: &str) {
+        self.losses.remove(slot);
+    }
+
+    fn remove_destination(&mut self, slot: &str) {
+        self.losses.remove(slot);
+        if !self.starting.contains_key(slot) {
+            self.slot_stop_gen.remove(slot);
+        }
+    }
+
+    fn entry(&mut self, slot: String) -> std::collections::hash_map::Entry<'_, String, Reported> {
+        self.losses.entry(slot)
+    }
+
+    fn stop_token(&self, canvas: CanvasId, slots: &[String]) -> StopToken {
+        let canvas_gen = self.canvas_stop_gen.get(&canvas).copied().unwrap_or(0);
+        let slots = slots
+            .iter()
+            .map(|s| (s.clone(), self.slot_stop_gen.get(s).copied().unwrap_or(0)))
+            .collect();
+        StopToken {
+            canvas,
+            canvas_gen,
+            slots,
+        }
+    }
+
+    fn bump_stop(&mut self, canvas: CanvasId, only: &[String]) {
+        if only.is_empty() {
+            *self.canvas_stop_gen.entry(canvas).or_default() += 1;
+        } else {
+            for id in only {
+                *self.slot_stop_gen.entry(slot(canvas, id)).or_default() += 1;
+            }
+        }
+    }
+
+    fn is_canvas_cancelled(&self, token: &StopToken) -> bool {
+        self.canvas_stop_gen
+            .get(&token.canvas)
+            .copied()
+            .unwrap_or(0)
+            != token.canvas_gen
+    }
+
+    fn is_slot_cancelled(&self, slot_id: &str, token: &StopToken) -> bool {
+        if self.is_canvas_cancelled(token) {
+            return true;
+        }
+        let expected = token.slots.get(slot_id).copied().unwrap_or(0);
+        self.slot_stop_gen.get(slot_id).copied().unwrap_or(0) != expected
+    }
+
+    fn reserve_starting(&mut self, slots: &[String]) -> u64 {
+        self.next_start_id += 1;
+        let id = self.next_start_id;
+        for slot_id in slots {
+            self.starting.insert(slot_id.clone(), id);
+        }
+        id
+    }
+
+    fn release_starting(&mut self, start_id: u64, slots: &[String]) {
+        for slot_id in slots {
+            if self.starting.get(slot_id) == Some(&start_id) {
+                self.starting.remove(slot_id);
+            }
+        }
+    }
+
+    fn is_starting(&self, slot_id: &str) -> bool {
+        self.starting.contains_key(slot_id)
+    }
+
+    fn has_other_starting(&self, own_slot: &str) -> bool {
+        self.starting.keys().any(|other| other != own_slot)
+    }
+
+    fn stopping_waits(&self, slots: &[String]) -> Vec<Arc<StopWait>> {
+        let mut waits: Vec<Arc<StopWait>> = Vec::new();
+        for slot_id in slots {
+            if let Some(wait) = self.stopping.get(slot_id)
+                && !waits.iter().any(|existing| Arc::ptr_eq(existing, wait))
+            {
+                waits.push(wait.clone());
+            }
+        }
+        waits
+    }
+
+    fn begin_stopping(&mut self, slots: &[String]) -> Arc<StopWait> {
+        let wait = Arc::new(StopWait::default());
+        for slot_id in slots {
+            self.stopping.insert(slot_id.clone(), wait.clone());
+        }
+        wait
+    }
+
+    fn finish_stopping(&mut self, slots: &[String], wait: &Arc<StopWait>) {
+        for slot_id in slots {
+            if self
+                .stopping
+                .get(slot_id)
+                .is_some_and(|current| Arc::ptr_eq(current, wait))
+            {
+                self.stopping.remove(slot_id);
+            }
+        }
+    }
+}
+
+struct StartingGuard<'a> {
+    daemon: &'a Daemon,
+    start_id: u64,
+    slots: Vec<String>,
+    active: bool,
+}
+
+impl StartingGuard<'_> {
+    fn finish(&mut self, state: &mut State) {
+        if self.active {
+            self.active = false;
+            state.streams_starting = state.streams_starting.saturating_sub(1);
+            state
+                .stream_reported
+                .release_starting(self.start_id, &self.slots);
+        }
+    }
+}
+
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.daemon.state.lock();
+            self.finish(&mut state);
+        }
+    }
+}
+
+struct StoppingGuard<'a> {
+    daemon: &'a Daemon,
+    slots: Vec<String>,
+    wait: Arc<StopWait>,
+}
+
+impl Drop for StoppingGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.daemon.state.lock();
+            state
+                .stream_reported
+                .finish_stopping(&self.slots, &self.wait);
+        }
+        self.wait.finish();
+    }
+}
+
+fn same_engine(state: &State, engine: &Arc<dyn LiveEngine>) -> bool {
+    state.engine.as_ref().is_some_and(|current| {
+        std::ptr::eq(
+            Arc::as_ptr(current).cast::<()>(),
+            Arc::as_ptr(engine).cast::<()>(),
+        )
+    })
+}
+
+fn canvas_stopped_error(canvas: CanvasId, reason: &str) -> RpcError {
+    let recovery = if canvas.is_main()
+        || reason.contains("scene state is broken")
+        || reason.contains("scene worker has broken state")
+    {
+        "restart the engine once recording and streaming stop"
+    } else if canvas.is_vertical() {
+        "after recording stops, turn the vertical canvas off and on again (Settings › Video, \
+         or apply {\"vertical\": null} and then its settings again), or restart the engine"
+    } else {
+        "after recording stops, turn the canvas off and on again (Settings › Canvases), \
+         or restart the engine"
+    };
+    let whose = match canvas {
+        CanvasId::Main => "the main canvas".to_string(),
+        CanvasId::Vertical => "the vertical canvas".to_string(),
+        other => format!("canvas {other:?}"),
+    };
+    wrong(format!(
+        "{whose} stopped ({reason}), so it can't stream; {recovery}"
+    ))
+}
+
+fn require_canvas_settings(state: &State, canvas: CanvasId) -> Result<StreamSettings, RpcError> {
+    match canvas_stream_settings(state, canvas) {
+        Some(settings) => Ok(settings),
+        None if canvas.is_main() => Err(wrong(
+            "the live setup has no stream; add one (for example the patch \
+             {\"stream\": {\"service\": \"twitch\"}} with `isocast apply --patch` or \
+             MCP's apply_change, or `isocast stream destination add twitch`), then set \
+             the key (`isocast stream key set`, or MCP's set_stream_key)",
+        )),
+        None => Err(no_vertical_stream(state, canvas)),
+    }
+}
+
+fn resolve_destination_keys(
+    state: &State,
+    canvas: CanvasId,
+    starting: &[Destination],
+) -> Result<Vec<String>, RpcError> {
+    let mut keys = Vec::new();
+    let mut problems = Vec::new();
+    for destination in starting {
+        if let Err(err) = destination.settings.server() {
+            let prefix = match &state.setup {
+                Some(setup) if !canvas.is_main() => format!("{}.", setup.canvas_field(canvas)),
+                _ => String::new(),
+            };
+            problems.push(if destination.id == MAIN_DESTINATION {
+                format!("{prefix}{err}")
+            } else {
+                format!(
+                    "{prefix}stream.destinations ({}): {}",
+                    destination.id,
+                    err.trim_start_matches("stream.")
+                )
+            });
+            continue;
+        }
+        match destination_key(state, destination, canvas) {
+            Ok(key) => keys.push(key),
+            Err(message) => problems.push(message),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(failed(problems.join("; ")));
+    }
+    Ok(keys)
+}
+
+struct CapacityCheck {
+    candidate: Setup,
+    encodes: Vec<(CanvasId, StreamEncode)>,
+    engine: Option<Arc<dyn LiveEngine>>,
+    recording: bool,
+    memory: PathBuf,
+    backends: Vec<(isocast_protocol::Codec, Option<bool>)>,
+}
+
+/// Snapshot the live setup and active/starting destinations under `state` so
+/// [`CapacityCheck::run`] can run `estimate_capacity` without holding it.
+fn prepare_stream_capacity(
+    state: &State,
+    canvas: CanvasId,
+    starting: &[Destination],
+) -> Option<CapacityCheck> {
+    let setup = state.setup.as_ref()?;
+    let on = |other: CanvasId, id: &str| {
+        let key = slot(other, id);
+        state
+            .streams
+            .iter()
+            .any(|(existing, output)| output.is_active() && *existing == key)
+            || state.stream_reported.is_starting(&key)
+            || (other == canvas && starting.iter().any(|d| d.id == id))
+    };
+    let switch = |stream: &mut StreamSettings, other: CanvasId| {
+        stream.enabled = on(other, MAIN_DESTINATION);
+        for extra in &mut stream.destinations {
+            extra.enabled = on(other, &extra.id);
+        }
+    };
+    let mut candidate = setup.clone();
+    let mut encodes = Vec::new();
+    let main_size = (setup.canvas.width, setup.canvas.height);
+    if let Some(stream) = candidate.stream.as_mut() {
+        switch(stream, CanvasId::Main);
+        let made = stream.encodes(main_size);
+        encodes.extend(made.into_iter().map(|e| (CanvasId::Main, e)));
+    }
+    if candidate
+        .stream
+        .as_ref()
+        .is_some_and(|s| s.encodes(main_size).is_empty())
+    {
+        candidate.stream = None;
+    }
+    for other in setup.extra_canvas_ids() {
+        let Some(extra) = candidate.extra_canvas_mut(other) else {
+            continue;
+        };
+        let size = (extra.width, extra.height);
+        if let Some(stream) = extra.stream.as_mut() {
+            switch(stream, other);
+            let made = stream.encodes(size);
+            if made.is_empty() {
+                extra.stream = None;
+            }
+            encodes.extend(made.into_iter().map(|e| (other, e)));
+        }
+    }
+    if encodes.len() <= 1 {
+        return None;
+    }
+    let recording = state.session.is_some();
+    if !recording {
+        candidate.recording.program.enabled = false;
+        candidate.recording.iso.enabled = false;
+        if let Some(vertical) = candidate.vertical.as_mut() {
+            vertical.recording = None;
+        }
+        for extra in &mut candidate.canvases {
+            extra.recording = None;
+        }
+    }
+    Some(CapacityCheck {
+        candidate,
+        encodes,
+        engine: state.engine.clone(),
+        recording,
+        memory: capacity::memory_path(state.file.legacy()),
+        backends: crate::prores_backends(state),
+    })
+}
+
+impl CapacityCheck {
+    /// Refuse a start whose destinations need more H.264 encodes than this
+    /// machine's encoders can take (#66's estimate).
+    fn run(self, canvas: CanvasId, starting: &[Destination]) -> Result<(), RpcError> {
+        let estimate = match crate::estimate_capacity(
+            &self.candidate,
+            self.engine.as_deref(),
+            [true; 2],
+            self.recording,
+            &self.memory,
+            None,
+            &self.backends,
+        ) {
+            Ok(estimate) => estimate,
+            Err(_) => return Ok(()),
+        };
+        if estimate.capacity != Capacity::CannotKeepUp {
+            return Ok(());
+        }
+        let name = |other: CanvasId, id: &str| {
+            if other.is_main() {
+                id.to_string()
+            } else {
+                format!("{id} ({other})")
+            }
+        };
+        let own: Vec<String> = self.encodes[1..]
+            .iter()
+            .flat_map(|(other, encode)| encode.ids.iter().map(move |id| (*other, id)))
+            .filter(|(other, id)| *other == canvas && starting.iter().any(|d| d.id == **id))
+            .map(|(other, id)| name(other, id))
+            .collect();
+        let (shared_canvas, shared) = &self.encodes[0];
+        let one = own.len() <= 1;
+        let flag = canvas_flag(canvas);
+        Err(failed(format!(
+            "not streaming: {} {} an H.264 encoder of {} own, as {} canvas, bitrate, size, \
+             rate control, keyframe interval or audio bitrate differs from {}'s {}×{} at {} kb/s; \
+             with {} encodes at once{}, {}. Give {} the same settings to share one encoder \
+             (`isocast stream destination set ID{flag} --clear video_bitrate_kbps --clear size \
+             --clear rate_control --clear keyframe_interval_seconds --clear audio_bitrate_kbps`), stop the other canvas's \
+             streams, or start without {} (`isocast stream start{flag} --only …`)",
+            if own.is_empty() {
+                "these destinations".to_string()
+            } else {
+                own.join(", ")
+            },
+            if one { "needs" } else { "need" },
+            if one { "its" } else { "their" },
+            if one { "its" } else { "their" },
+            name(*shared_canvas, &shared.ids[0]),
+            shared.width,
+            shared.height,
+            shared.video_bitrate_kbps,
+            self.encodes.len(),
+            if self.recording {
+                " beside the recording"
+            } else {
+                ""
+            },
+            estimate.summary,
+            if one { "it" } else { "them" },
+            if one { "it" } else { "them" },
+        )))
+    }
+}
 
 /// Non-blocking pre-flight notes for `stream_start`:
 /// - visible on-air sources that have failed or are waiting,
@@ -2986,5 +3726,125 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("deadlocked: superseded stream dropped while holding daemon.state");
         assert!(daemon.state.read().streams.is_empty());
+    }
+
+    #[test]
+    fn key_status_cache_respects_ttl_epoch_revision_and_limit() {
+        let mut cache = KeyStatusCache::new();
+        let t0 = Instant::now();
+        cache.insert("twitch", 1, 10, t0, (false, None));
+        assert_eq!(cache.get("twitch", 1, 10, t0), Some((false, None)));
+        assert_eq!(cache.get("twitch", 1, 11, t0), None);
+        assert_eq!(cache.get("twitch", 1, 10, t0 + crate::KEY_RECHECK), None);
+        cache.insert("twitch", 2, 10, t0, (true, None));
+        cache.insert("twitch", 1, 10, t0, (false, None));
+        assert_eq!(cache.get("twitch", 2, 10, t0), Some((true, None)));
+        assert_eq!(cache.get("twitch", 3, 10, t0), None);
+
+        for i in 0..(KEY_STATUS_CACHE_LIMIT + 8) {
+            cache.insert(
+                &format!("acct-{i}"),
+                3,
+                1,
+                t0 + Duration::from_millis(i as u64),
+                (false, None),
+            );
+        }
+        assert_eq!(cache.entries.len(), KEY_STATUS_CACHE_LIMIT);
+        assert!(
+            cache
+                .get("acct-0", 3, 1, t0 + Duration::from_secs(1))
+                .is_none()
+        );
+
+        let before = current_key_epoch();
+        crate::forget_key_problem();
+        let after = current_key_epoch();
+        assert!(after > before);
+    }
+
+    #[test]
+    fn stream_stop_cancels_in_flight_start_and_stopping_guard_wakes_waiters() {
+        let daemon = Daemon::default();
+        let main_slots = vec!["main".to_string(), "yt".to_string()];
+        let vert_slots = vec!["vertical:main".to_string()];
+        let (main_token, vert_token, main_id, vert_id) = {
+            let mut state = daemon.state.lock();
+            let mt = state
+                .stream_reported
+                .stop_token(CanvasId::Main, &main_slots);
+            let vt = state
+                .stream_reported
+                .stop_token(CanvasId::Vertical, &vert_slots);
+            let mid = state.stream_reported.reserve_starting(&main_slots);
+            let vid = state.stream_reported.reserve_starting(&vert_slots);
+            state.streams_starting = 2;
+            (mt, vt, mid, vid)
+        };
+        let main_guard = StartingGuard {
+            daemon: &daemon,
+            start_id: main_id,
+            slots: main_slots,
+            active: true,
+        };
+        let vert_guard = StartingGuard {
+            daemon: &daemon,
+            start_id: vert_id,
+            slots: vert_slots,
+            active: true,
+        };
+        {
+            let mut state = daemon.state.lock();
+            state
+                .stream_reported
+                .bump_stop(CanvasId::Main, &["yt".to_string()]);
+            assert!(!state.stream_reported.is_slot_cancelled("main", &main_token));
+            assert!(state.stream_reported.is_slot_cancelled("yt", &main_token));
+            assert!(
+                !state
+                    .stream_reported
+                    .is_slot_cancelled("vertical:main", &vert_token)
+            );
+        }
+        let _ = daemon.stream_stop(StreamStartParams {
+            only: Vec::new(),
+            canvas: CanvasId::Vertical,
+        });
+        {
+            let state = daemon.state.read();
+            assert!(state.stream_reported.is_canvas_cancelled(&vert_token));
+            assert!(!state.stream_reported.is_slot_cancelled("main", &main_token));
+        }
+        drop(main_guard);
+        drop(vert_guard);
+        assert_eq!(daemon.state.read().streams_starting, 0);
+        assert!(!daemon.state.read().stream_reported.is_starting("main"));
+
+        let wait = daemon
+            .state
+            .lock()
+            .stream_reported
+            .begin_stopping(&["main".to_string()]);
+        let guard = StoppingGuard {
+            daemon: &daemon,
+            slots: vec!["main".to_string()],
+            wait: wait.clone(),
+        };
+        drop(guard);
+        assert!(
+            wait.wait_until(
+                Instant::now() + Duration::from_secs(1),
+                &daemon.shutting_down,
+            )
+            .is_ok()
+        );
+        assert!(
+            daemon
+                .state
+                .read()
+                .stream_reported
+                .stopping_waits(&["main".to_string()])
+                .is_empty()
+        );
     }
 }

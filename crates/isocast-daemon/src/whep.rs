@@ -74,6 +74,88 @@ fn transient_send(error: &io::Error) -> bool {
     false
 }
 
+const MAX_VIEWER_LINE: usize = 1024;
+const VIEWER_LINE_TIMEOUT: Duration = Duration::from_secs(2);
+const SEND_DROP_LOG_EVERY: Duration = Duration::from_secs(5);
+
+fn ignorable_recv(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::Interrupted {
+        return true;
+    }
+    // Winsock reports ICMP Port Unreachable on UDP as WSAECONNRESET (10054).
+    cfg!(windows) && error.kind() == io::ErrorKind::ConnectionReset
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LinePoll {
+    Incomplete,
+    Eof,
+    TooLong,
+    Line(String),
+}
+
+/// Read at most one already-ready chunk toward a `<= MAX_VIEWER_LINE` request
+/// line so a 1-byte trickle cannot stall shedding or shutdown.
+fn poll_viewer_line<R: BufRead>(
+    reader: &mut R,
+    pending: &mut Vec<u8>,
+    started: &mut Option<Instant>,
+    now: Instant,
+) -> io::Result<LinePoll> {
+    let chunk = match reader.fill_buf() {
+        Ok(chunk) => chunk,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ) =>
+        {
+            return Ok(LinePoll::Incomplete);
+        }
+        Err(error) => return Err(error),
+    };
+    if chunk.is_empty() {
+        return Ok(LinePoll::Eof);
+    }
+    started.get_or_insert(now);
+    let nl = chunk.iter().position(|&b| b == b'\n');
+    let take = nl.map_or(chunk.len(), |i| i + 1);
+    if pending.len().saturating_add(take) > MAX_VIEWER_LINE {
+        let consume = (MAX_VIEWER_LINE + 1 - pending.len()).min(take);
+        reader.consume(consume);
+        pending.clear();
+        *started = None;
+        return Ok(LinePoll::TooLong);
+    }
+    pending.extend_from_slice(&chunk[..take]);
+    reader.consume(take);
+    if nl.is_some() {
+        let raw = std::mem::take(pending);
+        *started = None;
+        let line = String::from_utf8(raw)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(LinePoll::Line(line))
+    } else {
+        Ok(LinePoll::Incomplete)
+    }
+}
+
+fn profile_compatible(encoded: u32, negotiated: Option<u32>) -> bool {
+    let offered = negotiated.unwrap_or(0x42001f);
+    let target = h264_codec(offered);
+    let p = target.params()[0];
+    let codecs = h264_codec(encoded);
+    let high_subset = encoded >> 8 == 0x640c
+        && offered >> 8 == 0x6400
+        && h264_codec(0x64001f).match_params(p).is_some();
+    let baseline_subset = codecs
+        .match_params(h264_codec(0x42e01f).params()[0])
+        .is_some()
+        && h264_codec(0x42001f).match_params(p).is_some();
+    (codecs.match_params(p).is_some() || high_subset || baseline_subset)
+        && level_rank(encoded) <= level_rank(offered)
+}
+
 pub(super) struct Viewer {
     answer: WhepAnswer,
     rtc: Rtc,
@@ -86,6 +168,7 @@ pub(super) struct Viewer {
     audio_track: (Mid, Pt),
     config: Vec<u8>,
     parameter_sets: Vec<u8>,
+    negotiated_profile: Option<u32>,
     admission: RemoteViewer,
 }
 
@@ -268,10 +351,20 @@ fn prepare_offer(
             "whep_offer: media is limited to loopback or LAN peers",
         ));
     }
-    let engine = daemon.ensure_engine()?;
-    let requested_profile = monitor_profile(&offer, engine.monitor_h264_constrained_high())?;
+    if daemon.shutting_down.load(Ordering::SeqCst) {
+        return Err(unavailable("whep_offer: the daemon is shutting down"));
+    }
+    let constrained_high = daemon.state.read().engine.as_ref().map_or_else(
+        || native().monitor_h264_constrained_high(),
+        |engine| engine.monitor_h264_constrained_high(),
+    );
+    let requested_profile = monitor_profile(&offer, constrained_high)?;
     let admission =
         RemoteViewer::acquire().map_err(|reason| unavailable(&format!("whep_offer: {reason}")))?;
+    let engine = daemon.ensure_engine()?;
+    if daemon.shutting_down.load(Ordering::SeqCst) {
+        return Err(unavailable("whep_offer: the daemon is shutting down"));
+    }
     // UDP connect chooses the route without sending a packet. Bind the actual
     // media socket only to that interface, never advertise wildcard addresses.
     let probe = UdpSocket::bind(if peer.is_ipv4() {
@@ -293,7 +386,7 @@ fn prepare_offer(
         profile: Some(requested_profile),
     })?;
     // Check the actual SPS before answering, never label a High stream Baseline.
-    let config = video_config(&video.records)?;
+    let config = video_config(&video.records, &daemon.shutting_down)?;
     let parameter_sets = avcc_config(&config).map_err(failed)?;
     let encoded = u32::from_be_bytes([0, config[1], config[2], config[3]]);
     let profile = answer_profile(&offer, encoded)?;
@@ -332,15 +425,33 @@ fn prepare_offer(
         audio_track,
         config,
         parameter_sets,
+        negotiated_profile: profile,
         admission,
     })
 }
 
-fn video_config(records: &mpsc::Receiver<(u64, Arc<[u8]>)>) -> Result<Vec<u8>, RpcError> {
+fn video_config(
+    records: &mpsc::Receiver<(u64, Arc<[u8]>)>,
+    shutting_down: &AtomicBool,
+) -> Result<Vec<u8>, RpcError> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let (_, bytes) = records.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| invalid("whep_offer: program encoder did not provide H.264 configuration within 3 seconds"))?;
+        if shutting_down.load(Ordering::SeqCst) {
+            return Err(unavailable("whep_offer: the daemon is shutting down"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(invalid(
+                "whep_offer: program encoder did not provide H.264 configuration within 3 seconds",
+            ));
+        }
+        let (_, bytes) = match records.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(item) => item,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(invalid("whep_offer: program encoder ended"));
+            }
+        };
         let record = frames::Record::read(&mut bytes.as_ref())
             .map_err(failed)?
             .ok_or_else(|| invalid("whep_offer: program encoder ended"))?;
@@ -349,11 +460,6 @@ fn video_config(records: &mpsc::Receiver<(u64, Arc<[u8]>)>) -> Result<Vec<u8>, R
         }
         if record.kind == frames::CONFIG {
             return Ok(record.payload);
-        }
-        if Instant::now() >= deadline {
-            return Err(invalid(
-                "whep_offer: program encoder configuration timed out",
-            ));
         }
     }
 }
@@ -452,6 +558,13 @@ impl Viewer {
         let mut generation = gate.times();
         let mut wanted_at = Instant::now();
         let mut buffer = [0u8; 2048];
+        let mut annex = Vec::new();
+        let mut pending_line = Vec::new();
+        let mut line_started: Option<Instant> = None;
+        let mut read_timeout = Some(TICK);
+        let mut send_drops: u64 = 0;
+        let mut send_drops_unlogged: u64 = 0;
+        let mut last_send_drop_log: Option<Instant> = None;
         while self.rtc.is_alive()
             && !writer.aborted()
             && !hung_up(writer)
@@ -466,38 +579,69 @@ impl Viewer {
                 isocast_diagnostics::diagnostic!("warn"; "WebRTC program viewer handshake timed out after 10 seconds");
                 return Ok(());
             }
-            if !reader.buffer().is_empty() || isocast_ipc::readable(reader.get_ref())? {
-                let mut line = String::new();
-                if (&mut *reader).take(1025).read_line(&mut line)? == 0 {
-                    return Ok(());
-                }
-                if line.len() > 1024 {
-                    let reply = Response::err(
-                        None,
-                        RpcError {
-                            code: RpcError::INVALID_REQUEST,
-                            message: "viewer request exceeds 1024 bytes".into(),
-                        },
-                    );
-                    writeln!(writer, "{}", serde_json::to_string(&reply)?)?;
-                    return Ok(());
-                }
-                let (reply, close) = match serde_json::from_str::<Request>(&line) {
-                    Ok(request) if request.jsonrpc == "2.0" => (
-                        viewer_reply(&request), request.method == Method::WhepClose,
-                    ),
-                    Ok(request) => (Response::err(Some(request.id), RpcError {
+            if line_started.is_some_and(|at| at.elapsed() > VIEWER_LINE_TIMEOUT) {
+                let reply = Response::err(
+                    None,
+                    RpcError {
                         code: RpcError::INVALID_REQUEST,
-                        message: "jsonrpc: expected 2.0".into(),
-                    }), false),
-                    Err(_) => (Response::err(id_of(&line), RpcError {
-                        code: request_error_code(&line),
-                        message: "invalid viewer request; only whep_close is accepted on this connection".into(),
-                    }), false),
-                };
+                        message: "viewer request timed out".into(),
+                    },
+                );
                 writeln!(writer, "{}", serde_json::to_string(&reply)?)?;
-                if close {
-                    return Ok(());
+                return Ok(());
+            }
+            if !reader.buffer().is_empty() || isocast_ipc::readable(reader.get_ref())? {
+                match poll_viewer_line(
+                    reader,
+                    &mut pending_line,
+                    &mut line_started,
+                    Instant::now(),
+                )? {
+                    LinePoll::Incomplete => {}
+                    LinePoll::Eof => return Ok(()),
+                    LinePoll::TooLong => {
+                        let reply = Response::err(
+                            None,
+                            RpcError {
+                                code: RpcError::INVALID_REQUEST,
+                                message: "viewer request exceeds 1024 bytes".into(),
+                            },
+                        );
+                        writeln!(writer, "{}", serde_json::to_string(&reply)?)?;
+                        return Ok(());
+                    }
+                    LinePoll::Line(line) => {
+                        let (reply, close) = match serde_json::from_str::<Request>(&line) {
+                            Ok(request) if request.jsonrpc == "2.0" => (
+                                viewer_reply(&request),
+                                request.method == Method::WhepClose,
+                            ),
+                            Ok(request) => (
+                                Response::err(
+                                    Some(request.id),
+                                    RpcError {
+                                        code: RpcError::INVALID_REQUEST,
+                                        message: "jsonrpc: expected 2.0".into(),
+                                    },
+                                ),
+                                false,
+                            ),
+                            Err(_) => (
+                                Response::err(
+                                    id_of(&line),
+                                    RpcError {
+                                        code: request_error_code(&line),
+                                        message: "invalid viewer request; only whep_close is accepted on this connection".into(),
+                                    },
+                                ),
+                                false,
+                            ),
+                        };
+                        writeln!(writer, "{}", serde_json::to_string(&reply)?)?;
+                        if close {
+                            return Ok(());
+                        }
+                    }
                 }
             }
             // Drain after each mutation, as required by str0m's sans-I/O API.
@@ -523,7 +667,15 @@ impl Viewer {
                             let Some(write) = output.begin(generation) else {
                                 continue;
                             };
-                            match self.socket.send_to(&packet.contents, packet.destination) {
+                            let sent = loop {
+                                match self.socket.send_to(&packet.contents, packet.destination) {
+                                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                                        continue;
+                                    }
+                                    other => break other,
+                                }
+                            };
+                            match sent {
                                 // SRTP leaves the RTP header visible. The marker on
                                 // the last fragment completes a video access unit.
                                 Ok(_)
@@ -535,7 +687,24 @@ impl Viewer {
                                     write.shown()
                                 }
                                 Ok(_) => {}
-                                Err(error) if transient_send(&error) => {}
+                                Err(error) if transient_send(&error) => {
+                                    send_drops += 1;
+                                    send_drops_unlogged += 1;
+                                    let now = Instant::now();
+                                    if last_send_drop_log.is_none_or(|at| {
+                                        now.saturating_duration_since(at) >= SEND_DROP_LOG_EVERY
+                                    }) {
+                                        isocast_diagnostics::diagnostic!(
+                                            "warn";
+                                            "WebRTC program viewer dropped {send_drops_unlogged} \
+                                             UDP packet(s) on transient send error ({:?}; \
+                                             {send_drops} total)",
+                                            error.kind()
+                                        );
+                                        send_drops_unlogged = 0;
+                                        last_send_drop_log = Some(now);
+                                    }
+                                }
                                 Err(error) => return Err(error),
                             }
                         }
@@ -551,7 +720,32 @@ impl Viewer {
             if connected {
                 let video = match self.video.records.try_recv() {
                     Ok((cover, bytes)) if cover == generation => Some(bytes),
-                    Ok(_) => continue,
+                    Ok((cover, bytes)) => {
+                        let current = gate.times();
+                        if cover > generation && cover == current {
+                            discard_media(&mut self.rtc, self.video_track.0, self.audio_track.0);
+                            generation = cover;
+                            synced = false;
+                            self.video.connected();
+                            Some(bytes)
+                        } else {
+                            if let Some(record) = frames::Record::read(&mut bytes.as_ref())? {
+                                if record.kind == frames::END {
+                                    return Ok(());
+                                }
+                                if cover > generation
+                                    && record.kind == frames::CONFIG
+                                    && record.payload != self.config
+                                {
+                                    if !self.update_config(&record.payload) {
+                                        return Ok(());
+                                    }
+                                    synced = false;
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 };
@@ -560,23 +754,32 @@ impl Viewer {
                         .ok_or_else(|| io::Error::other("empty frame"))?;
                     match record.kind {
                         frames::END => return Ok(()),
-                        frames::CONFIG if record.payload != self.config => return Ok(()),
+                        frames::CONFIG => {
+                            if record.payload != self.config {
+                                if !self.update_config(&record.payload) {
+                                    return Ok(());
+                                }
+                                synced = false;
+                            }
+                            continue;
+                        }
                         frames::KEY_FRAME | frames::FRAME => {
                             if record.kind == frames::KEY_FRAME {
                                 synced = true;
                             }
                             if synced {
-                                let mut annex = if record.kind == frames::KEY_FRAME {
-                                    self.parameter_sets.clone()
+                                annex.clear();
+                                let headers = if record.kind == frames::KEY_FRAME {
+                                    self.parameter_sets.as_slice()
                                 } else {
-                                    Vec::new()
+                                    &[]
                                 };
-                                avcc_frame(&record.payload, &mut annex)?;
+                                avcc_frame(&record.payload, headers, &mut annex)?;
                                 self.write(self.video_track, record.seq, &annex, began, clock)?;
-                                continue;
                             }
+                            continue;
                         }
-                        _ => {}
+                        _ => continue,
                     }
                 }
                 let audio = match self.audio.packets.try_recv() {
@@ -603,7 +806,9 @@ impl Viewer {
                             let record = frames::Record::read(&mut bytes.as_ref())?
                                 .ok_or_else(|| io::Error::other("empty frame"))?;
                             if record.kind == frames::END
-                                || (record.kind == frames::CONFIG && record.payload != self.config)
+                                || (record.kind == frames::CONFIG
+                                    && record.payload != self.config
+                                    && !self.update_config(&record.payload))
                             {
                                 return Ok(());
                             }
@@ -627,7 +832,10 @@ impl Viewer {
                     .map_err(io::Error::other)?;
                 continue;
             }
-            self.socket.set_read_timeout(Some(wait))?;
+            if read_timeout != Some(wait) {
+                self.socket.set_read_timeout(Some(wait))?;
+                read_timeout = Some(wait);
+            }
             match self.socket.recv_from(&mut buffer) {
                 Ok((length, source)) if source.ip() == self.peer => {
                     let Ok(contents) = (&buffer[..length]).try_into() else {
@@ -656,10 +864,25 @@ impl Viewer {
                         .handle_input(Input::Timeout(Instant::now()))
                         .map_err(io::Error::other)?;
                 }
+                Err(error) if ignorable_recv(&error) => continue,
                 Err(error) => return Err(error),
             }
         }
         Ok(())
+    }
+
+    fn update_config(&mut self, payload: &[u8]) -> bool {
+        let Ok(sets) = avcc_config(payload) else {
+            return false;
+        };
+        let encoded = u32::from_be_bytes([0, payload[1], payload[2], payload[3]]);
+        if !profile_compatible(encoded, self.negotiated_profile) {
+            return false;
+        }
+        self.config.clear();
+        self.config.extend_from_slice(payload);
+        self.parameter_sets = sets;
+        true
     }
 
     fn write(
@@ -720,7 +943,12 @@ fn avcc_config(bytes: &[u8]) -> io::Result<Vec<u8>> {
     Ok(output)
 }
 
-fn avcc_frame(mut bytes: &[u8], output: &mut Vec<u8>) -> io::Result<()> {
+/// Convert length-prefixed AVC NAL units to Annex B, placing `headers`
+/// (Annex B SPS/PPS) after any leading Access Unit Delimiter (NAL type 9)
+/// so AUD remains first in the access unit (H.264 §7.4.1.2.3).
+fn avcc_frame(mut bytes: &[u8], headers: &[u8], output: &mut Vec<u8>) -> io::Result<()> {
+    output.reserve(headers.len() + bytes.len());
+    let mut inserted = headers.is_empty();
     while !bytes.is_empty() {
         if bytes.len() < 4 {
             return Err(io::Error::other("truncated AVC length"));
@@ -730,9 +958,17 @@ fn avcc_frame(mut bytes: &[u8], output: &mut Vec<u8>) -> io::Result<()> {
         if length == 0 || bytes.len() < length {
             return Err(io::Error::other("truncated AVC NAL"));
         }
+        let nal = &bytes[..length];
+        if !inserted && (nal[0] & 0x1f) != 9 {
+            output.extend_from_slice(headers);
+            inserted = true;
+        }
         output.extend_from_slice(&[0, 0, 0, 1]);
-        output.extend_from_slice(&bytes[..length]);
+        output.extend_from_slice(nal);
         bytes = &bytes[length..];
+    }
+    if !inserted {
+        output.extend_from_slice(headers);
     }
     Ok(())
 }
@@ -923,7 +1159,7 @@ mod tests {
         let reason = b"video.profile: this Mac's H.264 encoder refused constrained_baseline";
         send.send((0, frames::encode(frames::END, 0, 0, 0, reason).into()))
             .unwrap();
-        let error = video_config(&records).unwrap_err();
+        let error = video_config(&records, &AtomicBool::new(false)).unwrap_err();
         assert_eq!(error.code, RpcError::FAILED);
         assert_eq!(
             error.message,
@@ -1039,11 +1275,75 @@ mod tests {
     #[test]
     fn avcc_converts_lengths_and_rejects_truncation() {
         let mut bytes = Vec::new();
-        avcc_frame(&[0, 0, 0, 2, 0x65, 7, 0, 0, 0, 1, 9], &mut bytes).unwrap();
+        avcc_frame(&[0, 0, 0, 2, 0x65, 7, 0, 0, 0, 1, 9], &[], &mut bytes).unwrap();
         assert_eq!(bytes, [0, 0, 0, 1, 0x65, 7, 0, 0, 0, 1, 9]);
         for bad in [&[0, 0][..], &[0, 0, 0, 0], &[0, 0, 0, 2, 5]] {
-            assert!(avcc_frame(bad, &mut Vec::new()).is_err());
+            assert!(avcc_frame(bad, &[], &mut Vec::new()).is_err());
         }
+        // Leading AUD (NAL type 9) stays before prepended SPS/PPS headers.
+        let headers = [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68];
+        bytes.clear();
+        avcc_frame(
+            &[0, 0, 0, 2, 0x09, 0xf0, 0, 0, 0, 2, 0x65, 7],
+            &headers,
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(
+            bytes,
+            [
+                0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65, 7
+            ]
+        );
+    }
+
+    #[test]
+    fn viewer_line_poll_handles_splits_limit_and_eof() {
+        let now = Instant::now();
+        let mut pending = Vec::new();
+        let mut started = None;
+        let mut first = io::Cursor::new(b"{\"id\":1".as_slice());
+        assert_eq!(
+            poll_viewer_line(&mut first, &mut pending, &mut started, now).unwrap(),
+            LinePoll::Incomplete
+        );
+        assert_eq!(started, Some(now));
+        let mut second = io::Cursor::new(b"}\n".as_slice());
+        assert_eq!(
+            poll_viewer_line(&mut second, &mut pending, &mut started, now).unwrap(),
+            LinePoll::Line("{\"id\":1}\n".into())
+        );
+        assert!(started.is_none());
+        let mut exact = vec![b'a'; MAX_VIEWER_LINE - 1];
+        exact.push(b'\n');
+        let mut cur = io::Cursor::new(exact.as_slice());
+        assert!(matches!(
+            poll_viewer_line(&mut cur, &mut pending, &mut started, now).unwrap(),
+            LinePoll::Line(_)
+        ));
+        let over = vec![b'a'; MAX_VIEWER_LINE + 1];
+        let mut cur = io::Cursor::new(over.as_slice());
+        assert_eq!(
+            poll_viewer_line(&mut cur, &mut pending, &mut started, now).unwrap(),
+            LinePoll::TooLong
+        );
+        let mut empty = io::Cursor::new(b"".as_slice());
+        assert_eq!(
+            poll_viewer_line(&mut empty, &mut pending, &mut started, now).unwrap(),
+            LinePoll::Eof
+        );
+        assert!(ignorable_recv(&io::Error::from(io::ErrorKind::Interrupted)));
+        assert_eq!(
+            ignorable_recv(&io::Error::from(io::ErrorKind::ConnectionReset)),
+            cfg!(windows)
+        );
+        assert!(profile_compatible(0x640c1f, Some(0x64001f)));
+        assert!(!profile_compatible(0x640028, Some(0x64001f)));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        assert_eq!(
+            video_config(&rx, &AtomicBool::new(true)).unwrap_err().code,
+            RpcError::WRONG_STATE
+        );
     }
 
     #[test]

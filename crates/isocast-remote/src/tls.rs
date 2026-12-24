@@ -193,7 +193,11 @@ impl ClientCertVerifier for Verifier {
         intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        self.verify(key, intermediates)?;
+        // Map rejection to `ApplicationVerificationFailure` so rustls sends a
+        // fatal `AccessDenied` alert instead of a generic `HandshakeFailure`.
+        self.verify(key, intermediates).map_err(|_| {
+            Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure)
+        })?;
         Ok(ClientCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -306,16 +310,33 @@ pub(crate) fn handshake(
         // One operation at a time: complete_io can perform many reads before
         // returning and would reset the OS timeout for every one of them.
         if connection.wants_write() {
-            connection.write_tls(&mut socket)?;
-            continue;
+            match connection.write_tls(&mut socket) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "TLS handshake write closed",
+                    ));
+                }
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
         }
-        if connection.read_tls(&mut socket)? == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "TLS handshake closed",
-            ));
+        match connection.read_tls(&mut socket) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "TLS handshake closed",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
-        connection.process_new_packets().map_err(io::Error::other)?;
+        if let Err(error) = connection.process_new_packets() {
+            flush_tls_alert(&mut socket, &mut connection, deadline);
+            return Err(io::Error::other(error));
+        }
     }
     if connection.alpn_protocol() != Some(ALPN) {
         return Err(io::Error::other("peer does not speak isocast/1"));
@@ -323,6 +344,26 @@ pub(crate) fn handshake(
     socket.set_read_timeout(None)?;
     socket.set_write_timeout(None)?;
     Ok((socket, connection))
+}
+
+fn flush_tls_alert(socket: &mut TcpStream, connection: &mut rustls::Connection, deadline: Instant) {
+    while connection.wants_write() {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            break;
+        };
+        if socket.set_write_timeout(Some(remaining)).is_err() {
+            break;
+        }
+        match connection.write_tls(socket) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 pub fn connect(addr: SocketAddr, config: Arc<ClientConfig>) -> io::Result<Duplex> {

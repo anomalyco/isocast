@@ -7,8 +7,11 @@ use std::time::{Duration, Instant};
 use crate::{Duplex, Identity, Peer, Pins, pairing::Pairing, tls};
 
 const HANDSHAKES: usize = 8;
+const UNPAIRED: usize = 2;
 const TOTAL: usize = 64;
 const PER_CLIENT: usize = 16;
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(200);
 const RATE_IPS: usize = 1024;
 const RATE_WINDOW: Duration = Duration::from_secs(10);
 // Control clients (especially CLI/MCP) reconnect for individual calls. Allow
@@ -45,7 +48,10 @@ pub struct Server {
 
 struct State {
     enabled: bool,
+    running: bool,
+    error: Option<String>,
     handshakes: usize,
+    unpaired: usize,
     next: u64,
     peers: HashMap<String, PairedClient>,
     active: HashMap<u64, Active>,
@@ -62,6 +68,7 @@ struct Admission {
     state: Arc<Mutex<State>>,
     id: u64,
     handshake: bool,
+    unpaired: bool,
 }
 
 impl Drop for Admission {
@@ -71,7 +78,42 @@ impl Drop for Admission {
         if self.handshake {
             state.handshakes -= 1;
         }
+        if self.unpaired {
+            state.unpaired -= 1;
+        }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AcceptAction {
+    Wait,
+    Retry,
+    Backoff,
+    Fatal,
+}
+
+pub(crate) fn accept_action(error: &io::Error) -> AcceptAction {
+    match error.kind() {
+        io::ErrorKind::WouldBlock => return AcceptAction::Wait,
+        io::ErrorKind::Interrupted
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset => return AcceptAction::Retry,
+        io::ErrorKind::OutOfMemory => return AcceptAction::Backoff,
+        _ => {}
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::EPROTO)
+    ) {
+        return AcceptAction::Backoff;
+    }
+    // WSAEMFILE (10024), WSAENOBUFS (10055).
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10024 | 10055)) {
+        return AcceptAction::Backoff;
+    }
+    AcceptAction::Fatal
 }
 
 impl Server {
@@ -112,7 +154,10 @@ impl Server {
         let config = tls::server_config(&identity, pins.clone(), pairing.clone())?;
         let state = Arc::new(Mutex::new(State {
             enabled: true,
+            running: true,
+            error: None,
             handshakes: 0,
+            unpaired: 0,
             next: 0,
             peers: peers
                 .into_iter()
@@ -158,12 +203,18 @@ impl Server {
         let accept_thread = std::thread::Builder::new()
             .name("remote listener".into())
             .spawn(move || {
+                let mut backoff = ACCEPT_BACKOFF_MIN;
                 loop {
-                    if !state.lock().unwrap().enabled {
-                        break;
+                    {
+                        let mut inner = state.lock().unwrap();
+                        if !inner.enabled {
+                            inner.running = false;
+                            break;
+                        }
                     }
                     match listener.accept() {
                         Ok((socket, addr)) => {
+                            backoff = ACCEPT_BACKOFF_MIN;
                             if !local_address(addr.ip()) && !(admission_hooks.on_link)(addr.ip()) {
                                 continue;
                             }
@@ -176,11 +227,25 @@ impl Server {
                                 ));
                             }
                         }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(20))
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+                        Err(error) => match accept_action(&error) {
+                            AcceptAction::Wait => {
+                                backoff = ACCEPT_BACKOFF_MIN;
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            AcceptAction::Retry => continue,
+                            AcceptAction::Backoff => {
+                                std::thread::sleep(backoff);
+                                backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+                            }
+                            AcceptAction::Fatal => {
+                                let mut inner = state.lock().unwrap();
+                                if inner.enabled {
+                                    inner.error = Some(format!("remote listener stopped: {error}"));
+                                }
+                                inner.running = false;
+                                break;
+                            }
+                        },
                     }
                 }
             })?;
@@ -190,6 +255,17 @@ impl Server {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Whether the accept loop is still enabled and running.
+    pub fn is_running(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.enabled && state.running
+    }
+
+    /// The fatal error that stopped the accept loop, if any.
+    pub fn error(&self) -> Option<String> {
+        self.state.lock().unwrap().error.clone()
     }
 
     /// Revoke an in-memory identity. Persistent servers use revoke_with so
@@ -223,6 +299,7 @@ impl Server {
         {
             let mut state = self.state.lock().unwrap();
             state.enabled = false;
+            state.running = false;
             for active in state.active.values() {
                 active.close();
             }
@@ -295,6 +372,7 @@ fn admit(
         state: state.clone(),
         id,
         handshake: true,
+        unpaired: false,
     }))
 }
 
@@ -329,21 +407,31 @@ fn accept(
         .get(&client_id)
         .cloned()
         .filter(|peer| peer.spki == spki && pins.contains(&spki));
-    if paired.is_some()
-        && inner
+    let is_paired = paired.is_some();
+    if is_paired {
+        if inner
             .active
             .values()
             .filter(|active| active.client.as_deref() == Some(&client_id))
             .count()
             >= PER_CLIENT
-    {
-        return Err(io::Error::other("remote connection limit for this client"));
+        {
+            return Err(io::Error::other("remote connection limit for this client"));
+        }
+    } else {
+        if inner.unpaired >= UNPAIRED {
+            return Err(io::Error::other(
+                "remote connection limit for unpaired clients",
+            ));
+        }
+        inner.unpaired += 1;
+        admission.unpaired = true;
     }
     let name = paired
         .as_ref()
         .map(|peer| peer.name.clone())
         .unwrap_or_default();
-    let stream = Duplex::start(
+    let mut stream = Duplex::start(
         socket,
         connection,
         Peer {
@@ -356,13 +444,30 @@ fn accept(
     let active = inner.active.get_mut(&admission.id).unwrap();
     active.client = Some(client_id.clone());
     active.close = Some(stream.close_handle());
-    inner.handshakes -= 1;
-    admission.handshake = false;
+    if is_paired {
+        inner.handshakes -= 1;
+        admission.handshake = false;
+    }
     drop(inner);
-    // Claim outside the admission lock: pairing's final persistence callback
-    // takes it while holding the pairing lock (close and commit serialize).
-    let attempt = if paired.is_none() {
-        Some(pairing.claim()?)
+    // Check pairing and claim outside the admission lock: pairing's final
+    // persistence callback takes admission while holding the pairing lock.
+    // Unpaired peers must send the full prelude within the handshake deadline
+    // (still holding their handshake slot) before burning the pairing code.
+    let attempt = if !is_paired {
+        if !pairing.is_open() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        crate::pairing::read_prelude(&mut stream, deadline)?;
+        let attempt = pairing.claim()?;
+        {
+            let mut inner = state.lock().unwrap();
+            inner.handshakes -= 1;
+            admission.handshake = false;
+            if !inner.enabled {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        Some(attempt)
     } else {
         None
     };
@@ -375,15 +480,22 @@ fn accept(
         .name("remote client".into())
         .spawn(move || {
             let _admission = admission;
+            let mut stream = stream;
             // A known client may have forgotten its engine pin. It must be
             // able to perform the same PAKE again, never an unauthenticated
             // repin. Inspect only during an explicitly opened local window.
-            let attempt = if attempt.is_none() && pairing.is_open() {
+            let attempt = if attempt.is_none() && is_paired && pairing.is_open() {
                 match crate::pairing::requested(&stream) {
-                    Ok(true) => match pairing.claim() {
-                        Ok(attempt) => Some(attempt),
-                        Err(_) => return,
-                    },
+                    Ok(true) => {
+                        let prelude_deadline = Instant::now() + Duration::from_secs(2);
+                        if crate::pairing::read_prelude(&mut stream, prelude_deadline).is_err() {
+                            return;
+                        }
+                        match pairing.claim() {
+                            Ok(attempt) => Some(attempt),
+                            Err(_) => return,
+                        }
+                    }
                     Ok(false) => None,
                     Err(_) => return,
                 }
@@ -391,9 +503,8 @@ fn accept(
                 attempt
             };
             if let Some(attempt) = attempt {
-                let mut stream = stream;
                 let close = stream.close_handle();
-                let _ = attempt.finish(&mut stream, &identity, |spki, name| {
+                let _ = attempt.finish_after_prelude(&mut stream, &identity, |spki, name| {
                     let mut inner = state.lock().unwrap();
                     if !inner.enabled || close.aborted() {
                         return Err(io::ErrorKind::PermissionDenied.into());
@@ -409,7 +520,7 @@ fn accept(
                     );
                     Ok(())
                 });
-            } else if !stream.aborted() {
+            } else if is_paired && !stream.aborted() {
                 (hooks.connected)(stream);
             }
         })?;
