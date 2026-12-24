@@ -22,7 +22,7 @@
 //! part of a frame after the take's zero is lined up to the frame.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use isocast_protocol::api::RpcError;
 use isocast_protocol::manifest::SessionManifest;
@@ -51,9 +51,15 @@ fn failed(message: impl Into<String>) -> RpcError {
 
 /// Audio is 48 kHz in every recording (the engine's `SAMPLE_RATE`).
 const SAMPLE_RATE: u32 = 48_000;
-/// Floating-point slack when finding the frame on screen at a moment, in
-/// frames (a manifest's times are rounded to microseconds).
-const FRAME_SLACK: f64 = 1e-3;
+/// Largest manifest `take_export_nle` will read into memory.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+/// Most channels accepted on a single manifest audio stream.
+const MAX_AUDIO_CHANNELS: u32 = 64;
+/// Most total video + audio tracks (and linked items per clip/file) in xmeml,
+/// bounding all-pairs `<link>` expansion.
+const MAX_XMEML_TRACKS: usize = 256;
+/// Upper bound on frame counts so `i64` rational times cannot overflow.
+const MAX_FRAMES: f64 = (i64::MAX as f64) / 2.0;
 
 /// A frame rate as a fraction, `num / den` frames a second (`60000/1001`
 /// for 59.94).
@@ -94,14 +100,22 @@ impl Rate {
 
     /// `frames` frames as FCPXML's rational seconds (`"1001/60000s"`).
     fn seconds(self, frames: i64) -> String {
-        time_text(frames * self.den as i64, self.num)
+        time_text(frames.saturating_mul(self.den as i64), self.num)
     }
 
     /// `frames` frames at this rate as frames at `to`, rounded.
     fn convert(self, frames: u64, to: Rate) -> u64 {
         let num = u128::from(frames) * u128::from(to.num) * u128::from(self.den);
         let den = u128::from(to.den) * u128::from(self.num);
-        ((num + den / 2) / den) as u64
+        u64::try_from((num + den / 2) / den).unwrap_or(u64::MAX)
+    }
+
+    /// `frames` frames at this rate as frames at `to`, rounded down so a
+    /// clip never runs past the end of its media.
+    fn convert_floor(self, frames: u64, to: Rate) -> u64 {
+        let num = u128::from(frames) * u128::from(to.num) * u128::from(self.den);
+        let den = u128::from(to.den) * u128::from(self.num);
+        u64::try_from(num / den).unwrap_or(u64::MAX)
     }
 }
 
@@ -224,6 +238,44 @@ struct Model {
     notes: Vec<String>,
 }
 
+fn safe_relative_file(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains(['\\', '\0']) {
+        return false;
+    }
+    let mut has_normal = false;
+    for part in Path::new(raw).components() {
+        match part {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => return false,
+        }
+    }
+    has_normal
+}
+
+fn sort_and_trim(items: &mut Vec<Item>) {
+    items.sort_by_key(|item| (item.start, item.clip, item.media));
+    let mut kept: Vec<Item> = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        if item.length == 0 {
+            continue;
+        }
+        if let Some(prev) = kept.last_mut() {
+            if item.start == prev.start {
+                if item.length > prev.length {
+                    *prev = item;
+                }
+                continue;
+            }
+            if prev.start.saturating_add(prev.length) > item.start {
+                prev.length = item.start - prev.start;
+            }
+        }
+        kept.push(item);
+    }
+    *items = kept;
+}
+
 /// Lays the clips out on tracks (see the module docs).
 fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
     let first = takes.first().ok_or("no take to export")?;
@@ -241,10 +293,23 @@ fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
     let mut audio_keys: Vec<(String, String)> = Vec::new();
     for take in takes {
         for file in &take.manifest.files {
+            if !safe_relative_file(&file.path) {
+                return Err(format!(
+                    "take {}'s {} file path {:?} must be a relative path inside the take's folder",
+                    take.id, file.source, file.path
+                ));
+            }
             if !sources.contains(&file.source) {
                 sources.push(file.source.clone());
             }
             for audio in &file.audio {
+                if audio.channels > MAX_AUDIO_CHANNELS {
+                    return Err(format!(
+                        "take {}'s {} audio track {:?} has {} channels (at most \
+                         {MAX_AUDIO_CHANNELS} are supported)",
+                        take.id, file.source, audio.source, audio.channels
+                    ));
+                }
                 let key = (file.source.clone(), audio.source.clone());
                 if !audio_keys.contains(&key) {
                     audio_keys.push(key);
@@ -299,7 +364,11 @@ fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
         let take_rate = Rate::whole(take.fps);
         let start = (elapsed * rate.fps()).round() as u64;
         elapsed += take.frames as f64 / take_rate.fps();
-        let end = (elapsed * rate.fps()).round() as u64;
+        let end_f = (elapsed * rate.fps()).round();
+        if !end_f.is_finite() || end_f > MAX_FRAMES {
+            return Err(format!("take {} is too long to export", take.id));
+        }
+        let end = end_f as u64;
         let length = end.saturating_sub(start);
         clips.push(Span {
             id: take.id.clone(),
@@ -327,6 +396,31 @@ fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
                 ));
                 continue;
             };
+            if file.fps == 0 || !offset.is_finite() || !seconds.is_finite() || seconds <= 0.0 {
+                note(format!(
+                    "take {}'s {} file {} has no valid timing; it is left out",
+                    take.id,
+                    file.source,
+                    path.display()
+                ));
+                continue;
+            }
+            let file_rate = Rate::whole(file.fps);
+            // Its length on its own frame grid, from its duration: a file
+            // that dropped frames still spans its whole time (an editor
+            // holds a picture over a dropped slot), so its stored frame
+            // count would end it early and cut the angle short. A recovered file without final counters
+            // keeps its stored frames, when known.
+            let raw_frames = (seconds * file_rate.fps()).round();
+            if !raw_frames.is_finite() || raw_frames > MAX_FRAMES {
+                note(format!(
+                    "take {}'s {} file {} has an out-of-range duration; it is left out",
+                    take.id,
+                    file.source,
+                    path.display()
+                ));
+                continue;
+            }
             if !path.exists() {
                 note(format!(
                     "take {}'s {} file {} is missing: the editor shows it offline until it is \
@@ -336,15 +430,9 @@ fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
                     path.display()
                 ));
             }
-            let file_rate = Rate::whole(file.fps);
-            // Its length on its own frame grid, from its duration: a file
-            // that dropped frames still spans its whole time (an editor
-            // holds a picture over a dropped slot), so its stored frame
-            // count would end it early and cut the angle short. A recovered file without final counters
-            // keeps its stored frames, when known.
-            let from_duration = (seconds * file_rate.fps()).round().max(0.0) as u64;
+            let from_duration = raw_frames.max(0.0) as u64;
             let file_frames = match (file.dropped_frames, file.frames) {
-                (None, Some(frames)) if file.part.is_none() => frames,
+                (None, Some(frames)) if file.part.is_none() => frames.min((i64::MAX / 2) as u64),
                 _ => from_duration,
             };
             let media_index = match media.iter().position(|m| m.path == path) {
@@ -369,27 +457,39 @@ fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
                     media.len() - 1
                 }
             };
-            // The file's frame on screen at the take's start.
-            let first_frame = (-offset * file_rate.fps() + FRAME_SLACK).floor() as i64;
-            let (lead, source_in) = match first_frame {
-                k if k < 0 => {
+            let file_rate = media[media_index].rate;
+            let file_frames = media[media_index].frames;
+            // Line the file's first frame up to the nearest frame without
+            // biasing tiny positive jitter into a whole-frame delay.
+            let (lead, source_in) = if offset >= 0.0 {
+                let raw = (offset * rate.fps()).round();
+                if !raw.is_finite() || raw > MAX_FRAMES {
+                    continue;
+                }
+                let lead = raw as u64;
+                if lead > 0 {
                     note(format!(
                         "take {}'s {} file starts {:.1} ms after the take: its first frame comes \
                          {} in",
                         take.id,
                         file.source,
                         offset * 1000.0,
-                        counted(file_rate.convert(k.unsigned_abs(), rate), "frame")
+                        counted(lead, "frame")
                     ));
-                    (file_rate.convert(k.unsigned_abs(), rate), 0)
                 }
-                k => (0, k as u64),
+                (lead, 0)
+            } else {
+                let raw = (-offset * file_rate.fps()).round();
+                if !raw.is_finite() || raw > MAX_FRAMES {
+                    continue;
+                }
+                (0, raw as u64)
             };
-            let available = file_rate.convert(file_frames.saturating_sub(source_in), rate);
+            let available = file_rate.convert_floor(file_frames.saturating_sub(source_in), rate);
             let item_length = length.saturating_sub(lead).min(available);
             if item_length < length.saturating_sub(lead) {
                 note(format!(
-                    "take {}'s {} file ends {} before the program does",
+                    "take {}'s {} file ends {} before the take does",
                     take.id,
                     file.source,
                     counted(length.saturating_sub(lead) - item_length, "frame")
@@ -401,7 +501,7 @@ fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
             let item = Item {
                 clip: index,
                 media: media_index,
-                start: start + lead,
+                start: start.saturating_add(lead),
                 length: item_length,
                 source_in,
                 enabled: file.source == on,
@@ -409,10 +509,14 @@ fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
             if let Some(track) = video.iter_mut().find(|t| t.source == file.source) {
                 let mut picture = item.clone();
                 if let Some(seconds) = file.part.as_ref().and_then(|p| p.video_duration_seconds) {
-                    picture.length = picture.length.min(file_rate.convert(
-                        ((seconds * file_rate.fps()).round() as u64).saturating_sub(source_in),
-                        rate,
-                    ));
+                    let video_frames = if seconds.is_finite() && seconds > 0.0 {
+                        (seconds * file_rate.fps()).round().min(MAX_FRAMES) as u64
+                    } else {
+                        0
+                    };
+                    picture.length = picture
+                        .length
+                        .min(file_rate.convert_floor(video_frames.saturating_sub(source_in), rate));
                 }
                 if picture.length > 0 {
                     track.items.push(picture);
@@ -430,8 +534,12 @@ fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
             }
         }
         for marker in &take.manifest.markers {
-            if marker.time_seconds >= 0.0 && marker.time_seconds < out_seconds {
-                let at = start + (marker.time_seconds * rate.fps()).round() as u64;
+            if marker.time_seconds.is_finite()
+                && marker.time_seconds >= 0.0
+                && marker.time_seconds < out_seconds
+            {
+                let offset = (marker.time_seconds * rate.fps()).round().min(MAX_FRAMES) as u64;
+                let at = start.saturating_add(offset);
                 markers.push((at.min(end.saturating_sub(1)), marker.label.clone()));
             }
         }
@@ -451,7 +559,10 @@ fn build(name: &str, takes: &[TakeClip]) -> Result<Model, String> {
             *n = number;
         }
     }
-    let duration = clips.last().map_or(0, |c| c.start + c.length);
+    for track in video.iter_mut().chain(audio.iter_mut()) {
+        sort_and_trim(&mut track.items);
+    }
+    let duration = clips.last().map_or(0, |c| c.start.saturating_add(c.length));
     Ok(Model {
         name: name.to_string(),
         rate,
@@ -682,24 +793,28 @@ fn fcpxml(model: &Model) -> String {
             }
         }
         for (n, source) in audio_sources.iter().enumerate() {
-            let Some(track) = model.audio.iter().find(|t| &t.source == source) else {
-                continue;
-            };
-            for item in track.items.iter().filter(|i| i.clip == index) {
-                let media = &model.media[item.media];
-                let mut clip = el("asset-clip")
-                    .attr("ref", &assets[item.media])
-                    .attr("lane", -(n as i64) - 1)
-                    .attr("offset", local(item))
-                    .attr("name", format!("{} {} audio", span.id, source))
-                    .attr("start", media.rate.seconds(item.source_in as i64))
-                    .attr("duration", rate.seconds(item.length as i64))
-                    .attr("srcEnable", "audio")
-                    .attr("tcFormat", "NDF");
-                if !item.enabled {
-                    clip = clip.attr("enabled", "0");
+            let mut seen_media = Vec::new();
+            for track in model.audio.iter().filter(|t| &t.source == source) {
+                for item in track.items.iter().filter(|i| i.clip == index) {
+                    if seen_media.contains(&item.media) {
+                        continue;
+                    }
+                    seen_media.push(item.media);
+                    let media = &model.media[item.media];
+                    let mut clip = el("asset-clip")
+                        .attr("ref", &assets[item.media])
+                        .attr("lane", -(n as i64) - 1)
+                        .attr("offset", local(item))
+                        .attr("name", format!("{} {} audio", span.id, source))
+                        .attr("start", media.rate.seconds(item.source_in as i64))
+                        .attr("duration", rate.seconds(item.length as i64))
+                        .attr("srcEnable", "audio")
+                        .attr("tcFormat", "NDF");
+                    if !item.enabled {
+                        clip = clip.attr("enabled", "0");
+                    }
+                    gap = gap.child(clip);
                 }
-                gap = gap.child(clip);
             }
         }
         for (at, label) in model
@@ -813,7 +928,14 @@ type Linked = (bool, usize, usize);
 /// (stereo); Resolve reads a clip's `trackindex` as one channel of the file
 /// (it made a stereo clip a mono track of its left channel), so for it
 /// each channel gets its own track, a stereo pair panned left and right.
-fn xmeml(model: &Model, app: NleApp) -> String {
+fn xmeml(model: &Model, app: NleApp) -> Result<String, String> {
+    if model.video.len() > MAX_XMEML_TRACKS {
+        return Err(format!(
+            "take: xmeml export has {} video tracks (at most {MAX_XMEML_TRACKS} total tracks are \
+             supported)",
+            model.video.len()
+        ));
+    }
     let rate = model.rate;
     // The audio tracks written: a model track, and for Resolve which of its
     // channels (and how many it has).
@@ -829,9 +951,31 @@ fn xmeml(model: &Model, app: NleApp) -> String {
     };
     let mut emitted: Vec<(usize, Option<(u32, u32)>)> = Vec::new();
     for (t, track) in model.audio.iter().enumerate() {
+        let channels = channels_of(track);
+        if channels > MAX_AUDIO_CHANNELS {
+            return Err(format!(
+                "take: audio track {:?} has {channels} channels (at most {MAX_AUDIO_CHANNELS} are \
+                 supported)",
+                track.name()
+            ));
+        }
+        let add = match app {
+            NleApp::Resolve => channels as usize,
+            _ => 1,
+        };
+        if model
+            .video
+            .len()
+            .saturating_add(emitted.len())
+            .saturating_add(add)
+            > MAX_XMEML_TRACKS
+        {
+            return Err(format!(
+                "take: xmeml export exceeds the {MAX_XMEML_TRACKS}-track limit"
+            ));
+        }
         match app {
             NleApp::Resolve => {
-                let channels = channels_of(track);
                 emitted.extend((0..channels).map(|k| (t, Some((k, channels)))));
             }
             _ => emitted.push((t, None)),
@@ -897,6 +1041,11 @@ fn xmeml(model: &Model, app: NleApp) -> String {
                 .push((true, n + 1, i + 1));
         }
     }
+    if groups.values().any(|group| group.len() > MAX_XMEML_TRACKS) {
+        return Err(format!(
+            "take: xmeml export exceeds {MAX_XMEML_TRACKS} linked items for one media file"
+        ));
+    }
     let id_of = |audio: bool, track: usize, place: usize| {
         format!("clipitem-{}{track}-{place}", if audio { "a" } else { "v" })
     };
@@ -908,7 +1057,9 @@ fn xmeml(model: &Model, app: NleApp) -> String {
                     channel: Option<(u32, u32)>| {
         let item = &track.items[i];
         let media = &model.media[item.media];
-        let source_frames = rate.convert(item.length, media.rate);
+        let source_frames = rate
+            .convert(item.length, media.rate)
+            .min(media.frames.saturating_sub(item.source_in));
         let mut clip = el("clipitem")
             .attr("id", id_of(audio, t + 1, i + 1))
             .child(leaf(
@@ -1056,7 +1207,7 @@ fn xmeml(model: &Model, app: NleApp) -> String {
         .attr("version", "5")
         .child(sequence)
         .render(&mut out, 0);
-    out
+    Ok(out)
 }
 
 fn otio_time(value: u64, rate: Rate) -> Value {
@@ -1084,13 +1235,18 @@ fn otio(model: &Model) -> String {
         let mut at = 0u64;
         for item in &track.items {
             if item.start > at {
+                let gap = item.start - at;
                 children.push(json!({
                     "OTIO_SCHEMA": "Gap.1", "metadata": {}, "name": "", "effects": [],
                     "markers": [], "enabled": true,
-                    "source_range": otio_range(0, item.start - at, rate),
+                    "source_range": otio_range(0, gap, rate),
                 }));
+                at += gap;
             }
             let media = &model.media[item.media];
+            let source_frames = rate
+                .convert(item.length, media.rate)
+                .min(media.frames.saturating_sub(item.source_in));
             let mut meta = json!({
                 "clip": model.clips[item.clip].id,
                 "source": track.source,
@@ -1106,7 +1262,7 @@ fn otio(model: &Model) -> String {
                 "source_range": {
                     "OTIO_SCHEMA": "TimeRange.1",
                     "start_time": otio_time(item.source_in, media.rate),
-                    "duration": otio_time(rate.convert(item.length, media.rate), media.rate),
+                    "duration": otio_time(source_frames, media.rate),
                 },
                 "effects": [], "markers": [], "enabled": item.enabled,
                 "media_references": {"DEFAULT_MEDIA": {
@@ -1119,7 +1275,7 @@ fn otio(model: &Model) -> String {
                 }},
                 "active_media_reference_key": "DEFAULT_MEDIA",
             }));
-            at = item.start + item.length;
+            at = at.saturating_add(media.rate.convert(source_frames, rate));
         }
         json!({
             "OTIO_SCHEMA": "Track.1", "metadata": {}, "name": track.name(),
@@ -1154,23 +1310,75 @@ fn otio(model: &Model) -> String {
 }
 
 /// The project file for `model`.
-fn render(model: &Model, format: NleFormat, app: NleApp) -> String {
+fn render(model: &Model, format: NleFormat, app: NleApp) -> Result<String, String> {
     match format {
-        NleFormat::Fcpxml => fcpxml(model),
+        NleFormat::Fcpxml => Ok(fcpxml(model)),
         NleFormat::Xmeml => xmeml(model, app),
-        NleFormat::Otio => otio(model),
+        NleFormat::Otio => Ok(otio(model)),
     }
+}
+
+/// Open `path` without blocking on a Unix FIFO and verify it is a regular file.
+fn open_regular(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, meta))
+}
+
+fn read_manifest(path: &Path) -> Result<Vec<u8>, RpcError> {
+    use std::io::Read;
+    let (file, meta) = open_regular(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::InvalidInput {
+            invalid(format!("take: {} is not a regular file", path.display()))
+        } else {
+            failed(format!("take: could not read {}: {err}", path.display()))
+        }
+    })?;
+    let too_big = || {
+        invalid(format!(
+            "take: {} is larger than {} MiB; give a take's manifest (`….session.json`)",
+            path.display(),
+            MAX_MANIFEST_BYTES / (1024 * 1024)
+        ))
+    };
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| failed(format!("take: could not read {}: {err}", path.display())))?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(too_big());
+    }
+    Ok(bytes)
 }
 
 /// Whether the file at `path` is one of these exports (its marker near the
 /// start).
 fn ours(path: &Path) -> bool {
     use std::io::Read;
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok((file, _)) = open_regular(path) else {
+        return false;
+    };
     let mut head = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(4096).read_to_end(&mut head))
-        .is_ok()
-        && String::from_utf8_lossy(&head).contains(MARK)
+    file.take(4096).read_to_end(&mut head).is_ok() && String::from_utf8_lossy(&head).contains(MARK)
 }
 
 /// Writes `text` to `path` atomically (a new partial file, then renamed),
@@ -1294,21 +1502,20 @@ impl Daemon {
                 manifest_path.display().to_string()
             )));
         }
-        let manifest: SessionManifest = std::fs::read(&manifest_path)
-            .map_err(|err| {
-                failed(format!(
-                    "take: could not read {}: {err}",
-                    manifest_path.display()
-                ))
-            })
-            .and_then(|bytes| {
-                serde_json::from_slice(&bytes).map_err(|err| {
-                    invalid(format!(
-                        "take: {} isn't a take's manifest (`….session.json`): {err}",
-                        manifest_path.display()
-                    ))
-                })
-            })?;
+        // Re-check after resolving a project folder so a symlinked
+        // `*.session.json` cannot escape a network caller's folder roots.
+        let manifest_path = self.checked_path(
+            "take",
+            &manifest_path.to_string_lossy(),
+            crate::roots::Access::Read,
+        )?;
+        let bytes = read_manifest(&manifest_path)?;
+        let manifest: SessionManifest = serde_json::from_slice(&bytes).map_err(|err| {
+            invalid(format!(
+                "take: {} isn't a take's manifest (`….session.json`): {err}",
+                manifest_path.display()
+            ))
+        })?;
         if manifest.status == SessionStatus::Recording {
             return Err(RpcError {
                 code: RpcError::WRONG_STATE,
@@ -1342,7 +1549,7 @@ impl Daemon {
             fps,
         };
         let model = build(&name, std::slice::from_ref(&take)).map_err(failed)?;
-        let text = render(&model, format, app);
+        let text = render(&model, format, app).map_err(invalid)?;
         let path = match &params.path {
             Some(path) => {
                 if let Some(parent) = path.parent().filter(|p| !p.is_dir()) {
@@ -1544,9 +1751,9 @@ mod tests {
         };
         assert_eq!(spans(&model.video[0]), [(0, 60), (90, 60)]);
         assert_eq!(spans(&model.audio[0]), [(0, 90), (90, 60)]);
-        let xml = render(&model, NleFormat::Fcpxml, NleApp::FinalCut);
+        let xml = render(&model, NleFormat::Fcpxml, NleApp::FinalCut).unwrap();
         assert!(xml.contains("ref=\"a2\" lane=\"1\" offset=\"3s\""));
-        let premiere = render(&model, NleFormat::Xmeml, NleApp::Premiere);
+        let premiere = render(&model, NleFormat::Xmeml, NleApp::Premiere).unwrap();
         assert!(premiere.contains("<start>90</start>"));
     }
 
@@ -1634,5 +1841,216 @@ mod tests {
         assert_eq!(covered, 100, "its track ends with its last stored frame");
         let program = model.media.iter().find(|m| m.source == PROGRAM).unwrap();
         assert_eq!(program.frames, 150);
+    }
+
+    #[test]
+    fn take_length_handles_offsets_bounds_and_early_program_end() {
+        let row = |source: &str, fps: u32, offset: f64, dur: f64| {
+            json!({
+                "path": format!("{source}.mov"), "source": source, "kind": "program",
+                "width": 320, "height": 180, "fps": fps, "audio": [],
+                "start_offset_seconds": offset, "duration_seconds": dur
+            })
+        };
+        let wrap = |files: Value, recovery: Option<Value>| -> SessionManifest {
+            let mut v = json!({
+                "version": 1, "setup": "s", "status": "complete",
+                "started_at": "2026-11-04T12:00:00Z", "host_time_ns": 0,
+                "files": files, "errors": []
+            });
+            if let Some(r) = recovery {
+                v["video_recovery"] = r;
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        // Late-starting program includes its offset.
+        assert_eq!(
+            take_length(&wrap(json!([row(PROGRAM, 30, 0.5, 2.0)]), None)),
+            Some((75, 30))
+        );
+        // Zero, negative, NaN, and overflowing durations are ignored.
+        assert_eq!(
+            take_length(&wrap(json!([row(PROGRAM, 30, 0.0, 0.0)]), None)),
+            None
+        );
+        assert_eq!(
+            take_length(&wrap(json!([row(PROGRAM, 30, 0.0, 1e308)]), None)),
+            None
+        );
+        let mut nan = wrap(json!([row(PROGRAM, 30, 0.0, 1.0)]), None);
+        nan.files[0].duration_seconds = Some(f64::NAN);
+        assert_eq!(take_length(&nan), None);
+        // A 30 fps ISO 1 ISO frame past a 60 fps program stays on the program's end.
+        let m = wrap(
+            json!([
+                row(PROGRAM, 60, 0.0, 3.0),
+                row("cam", 30, 0.0, 3.0 + 1.0 / 30.0)
+            ]),
+            None,
+        );
+        assert_eq!(take_length(&m), Some((180, 60)));
+        // An ISO well past the program, or an EndedEarly program, uses max end.
+        let m = wrap(
+            json!([row(PROGRAM, 60, 0.0, 3.0), row("cam", 30, 0.0, 5.0)]),
+            None,
+        );
+        assert_eq!(take_length(&m), Some((300, 60)));
+        let early = json!({
+            "incident_count": 1, "history_limited": false,
+            "incidents": [{
+                "incident_id": 1, "scope": "output", "owner_id": PROGRAM,
+                "state": "ended_early", "fault_kind": "writer_failed",
+                "attempts_started": 0, "reason": "disk", "fps": 60,
+                "first_lost_slot": 180, "end_slot_exclusive": 182, "lost_slots": 2
+            }]
+        });
+        let m = wrap(
+            json!([
+                row(PROGRAM, 60, 0.0, 3.0),
+                row("cam", 30, 0.0, 3.0 + 1.0 / 30.0)
+            ]),
+            Some(early),
+        );
+        assert_eq!(take_length(&m), Some((182, 60)));
+        // Without a program file, the longest ISO wins.
+        let m = wrap(
+            json!([row("a", 30, 0.0, 2.0), row("b", 30, 0.0, 4.0)]),
+            None,
+        );
+        assert_eq!(take_length(&m), Some((120, 30)));
+    }
+
+    #[test]
+    fn nle_rounds_offsets_clamps_mixed_fps_trims_overlaps_and_guards_inputs() {
+        // 20 us jitter rounds to 0; 101f 60-in-30 floors to 50 seq frames (100 source frames).
+        let manifest: SessionManifest = serde_json::from_value(json!({
+            "version": 1, "setup": "s", "status": "complete",
+            "started_at": "2026-11-04T12:00:00Z", "host_time_ns": 0, "errors": [],
+            "files": [
+                {"path": "p.mov", "source": PROGRAM, "kind": "program", "width": 320, "height": 180,
+                 "fps": 30, "audio": [], "start_offset_seconds": 0.00002, "duration_seconds": 2.0,
+                 "frames": 60, "dropped_frames": 0},
+                {"path": "hi.mov", "source": "hi", "kind": "camera", "width": 320, "height": 180,
+                 "fps": 60, "audio": [], "start_offset_seconds": 0.0, "duration_seconds": 101.0 / 60.0,
+                 "frames": 101, "dropped_frames": 0}
+            ]
+        }))
+        .unwrap();
+        let (frames, fps) = take_length(&manifest).unwrap();
+        let model = build(
+            "s",
+            &[TakeClip {
+                id: "t".into(),
+                folder: PathBuf::from("/take"),
+                manifest,
+                frames,
+                fps,
+            }],
+        )
+        .unwrap();
+        let prog = model.video.iter().find(|t| t.source == PROGRAM).unwrap();
+        assert_eq!((prog.items[0].start, prog.items[0].length), (0, 60));
+        let hi = model.video.iter().find(|t| t.source == "hi").unwrap();
+        assert_eq!(hi.items[0].length, 50);
+        let xml = render(&model, NleFormat::Xmeml, NleApp::Premiere).unwrap();
+        assert!(xml.contains("<out>100</out>") && !xml.contains("<out>102</out>"));
+
+        // Out-of-order overlapping parts are sorted and trimmed without OTIO drift.
+        let overlap: SessionManifest = serde_json::from_value(json!({
+            "version": 1, "setup": "s", "status": "complete",
+            "started_at": "2026-11-04T12:00:00Z", "host_time_ns": 0, "errors": [],
+            "files": [
+                {"path": "b.mov", "source": PROGRAM, "kind": "program", "width": 320, "height": 180,
+                 "fps": 30, "audio": [], "part": {"number": 2},
+                 "start_offset_seconds": 1.0, "duration_seconds": 1.0},
+                {"path": "a.mov", "source": PROGRAM, "kind": "program", "width": 320, "height": 180,
+                 "fps": 30, "audio": [], "part": {"number": 1},
+                 "start_offset_seconds": 0.017, "duration_seconds": 1.05},
+                {"path": "c.mov", "source": PROGRAM, "kind": "program", "width": 320, "height": 180,
+                 "fps": 30, "audio": [], "part": {"number": 3},
+                 "start_offset_seconds": 3.0, "duration_seconds": 1.0}
+            ]
+        }))
+        .unwrap();
+        let (frames, fps) = take_length(&overlap).unwrap();
+        let model = build(
+            "s",
+            &[TakeClip {
+                id: "t".into(),
+                folder: PathBuf::from("/take"),
+                manifest: overlap,
+                frames,
+                fps,
+            }],
+        )
+        .unwrap();
+        let spans: Vec<_> = model.video[0]
+            .items
+            .iter()
+            .map(|i| (i.start, i.length))
+            .collect();
+        assert_eq!(spans, [(1, 29), (30, 30), (90, 30)]);
+        let doc: Value = serde_json::from_str(&otio(&model)).unwrap();
+        let total: f64 = doc["tracks"]["children"][0]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["source_range"]["duration"]["value"].as_f64().unwrap())
+            .sum();
+        assert_eq!(total, 120.0);
+
+        // Traversal paths, >64 channels, and >256 xmeml tracks are rejected.
+        let mk = |path: &str, audio: Value| {
+            let m: SessionManifest = serde_json::from_value(json!({
+                "version": 1, "setup": "s", "status": "complete",
+                "started_at": "2026-11-04T12:00:00Z", "host_time_ns": 0, "errors": [],
+                "files": [{"path": path, "source": PROGRAM, "kind": "program", "width": 16,
+                           "height": 16, "fps": 30, "audio": audio,
+                           "start_offset_seconds": 0.0, "duration_seconds": 1.0}]
+            }))
+            .unwrap();
+            build(
+                "s",
+                &[TakeClip {
+                    id: "t".into(),
+                    folder: PathBuf::from("/take"),
+                    manifest: m,
+                    frames: 30,
+                    fps: 30,
+                }],
+            )
+        };
+        assert!(mk("../secret.mov", json!([])).is_err());
+        assert!(mk("/etc/passwd", json!([])).is_err());
+        assert!(mk("a\\b.mov", json!([])).is_err());
+        assert!(mk("p.mov", json!([{"source": "m", "channels": 65}])).is_err());
+        let wide: Vec<_> = (0..5)
+            .map(|i| json!({"source": format!("m{i}"), "channels": 64}))
+            .collect();
+        let wide_model = mk("p.mov", Value::Array(wide)).unwrap();
+        assert!(render(&wide_model, NleFormat::Xmeml, NleApp::Resolve).is_err());
+
+        // Oversized manifest and non-regular files are rejected without hanging.
+        let dir = std::env::temp_dir().join(format!("isocast-nle-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.session.json");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_MANIFEST_BYTES + 1)
+            .unwrap();
+        assert!(read_manifest(&big).is_err());
+        assert!(!ours(&dir));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = dir.join("pipe.session.json");
+            let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path in our temp directory.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            assert!(read_manifest(&fifo).is_err());
+            assert!(!ours(&fifo));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

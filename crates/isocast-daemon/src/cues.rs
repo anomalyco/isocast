@@ -23,13 +23,15 @@ use isocast_protocol::cues::{
     Cue, CueCancelParams, CueHoldParams, CueList, CueOutcome, CueSetParams, CueState, CueWhen,
     CuesStatus, FinishedCue, MAX_AHEAD_SECONDS, MAX_CUES, MAX_LATE_SECONDS, WaitingCue,
 };
-use isocast_protocol::hotkeys::{Arguments, Binding, Phase};
-use isocast_protocol::{CanvasId, Setup};
+use isocast_protocol::hotkeys::{
+    Arguments, Binding, MAX_MARKER_LABEL_BYTES, MAX_SCREENSHOT_PATH_BYTES, Phase,
+};
+use isocast_protocol::{CanvasId, SceneItem, Setup};
 use parking_lot::{Condvar, Mutex};
 
 use crate::show_log::clean_label;
 use crate::{Daemon, PluginCaller, State, callers, hotkeys};
-use judge::{Clocks, Counting, Follow, Moment, Verdict, steady};
+use judge::{Clocks, Counting, CoverState, Follow, Moment, Verdict, steady};
 use words::Expected;
 
 mod judge;
@@ -44,8 +46,156 @@ const CLOCK_POLL: Duration = Duration::from_secs(1);
 const ACTION_SLOTS: usize = 4;
 /// How many finished cues `recent` keeps.
 const RECENT: usize = MAX_CUES;
+const SAVE_RETRY: Duration = Duration::from_secs(1);
+const MAX_CUE_ARGS_BYTES: usize = 16 * 1024;
+const MAX_SAVED_CUES_BYTES: u64 = 1024 * 1024;
+const MAX_SAVED_WORDS_BYTES: usize = 1024;
+const MAX_SAVED_FIELD_BYTES: usize = 256;
 const PLUGIN_GONE: &str = "the plugin that set it was disabled, removed or replaced";
 const UNPAIRED: &str = "the computer that set it was unpaired";
+
+fn truncate_bytes(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        text.truncate(text.floor_char_boundary(max));
+    }
+    text
+}
+
+fn clean_bounded(text: &str, max: usize) -> String {
+    let head = &text[..text.floor_char_boundary(max.saturating_mul(2))];
+    truncate_bytes(clean_label(head), max)
+}
+
+fn take_budget(budget: &mut usize, n: usize) -> bool {
+    match budget.checked_sub(n) {
+        Some(left) => {
+            *budget = left;
+            true
+        }
+        None => false,
+    }
+}
+
+fn json_within(value: &serde_json::Value, budget: &mut usize) -> bool {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => take_budget(budget, 4),
+        serde_json::Value::Number(n) => take_budget(budget, n.to_string().len()),
+        serde_json::Value::String(s) => take_budget(budget, s.len().saturating_add(2)),
+        serde_json::Value::Array(items) => {
+            take_budget(budget, 2) && items.iter().all(|item| json_within(item, budget))
+        }
+        serde_json::Value::Object(map) => {
+            take_budget(budget, 2)
+                && map.iter().all(|(k, v)| {
+                    take_budget(budget, k.len().saturating_add(4)) && json_within(v, budget)
+                })
+        }
+    }
+}
+
+fn has_scene_item(items: &[SceneItem], target: &str) -> bool {
+    items.iter().any(|item| {
+        item.id.as_deref().or(item.source.as_deref()) == Some(target)
+            || has_scene_item(&item.children, target)
+    })
+}
+
+fn collect_scene_item_ids<'a>(items: &'a [SceneItem], ids: &mut Vec<&'a str>) {
+    for item in items {
+        if let Some(id) = item.id.as_deref().or(item.source.as_deref()) {
+            ids.push(id);
+        }
+        collect_scene_item_ids(&item.children, ids);
+    }
+}
+
+fn is_reserved_screenshot_name(name: &str) -> bool {
+    if name.starts_with('.')
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
+    {
+        return true;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn read_saved_cues(path: &std::path::Path) -> anyhow::Result<Option<Vec<SavedCue>>> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "not a regular file");
+    anyhow::ensure!(
+        meta.len() <= MAX_SAVED_CUES_BYTES,
+        "larger than {MAX_SAVED_CUES_BYTES} bytes"
+    );
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_SAVED_CUES_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_SAVED_CUES_BYTES,
+        "larger than {MAX_SAVED_CUES_BYTES} bytes"
+    );
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn remove_saved_files(path: &std::path::Path) -> anyhow::Result<()> {
+    for file in [
+        path.to_path_buf(),
+        path.with_added_extension("partial"),
+        path.with_added_extension("bak"),
+        path.with_added_extension("bak.partial"),
+    ] {
+        if let Err(error) = std::fs::remove_file(file)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 pub(crate) struct Cues {
@@ -73,11 +223,21 @@ impl Cues {
     }
 }
 
+impl Drop for Cues {
+    fn drop(&mut self) {
+        // Do not lock `book`: `work` drops its `Arc<Daemon>` while holding it.
+        self.shared.changed.notify_all();
+        self.shared.save_wake.notify_all();
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     book: Mutex<Book>,
     /// Signalled when the book changes.
     changed: Condvar,
+    /// Signalled when the recovery file needs saving or `completed` can flush.
+    save_wake: Condvar,
 }
 
 #[derive(Default)]
@@ -96,11 +256,16 @@ struct Book {
     recent: VecDeque<FinishedCue>,
     /// Lost at startup, until set again.
     lost: Vec<(String, String)>,
-    /// The worker coalesces removals across a batch, outside dispatch.
-    dirty: bool,
+    /// Bumped on every mutation to `waiting` (and when consuming a file at
+    /// startup). `saved_gen` advances only after disk I/O succeeds.
+    dirty_gen: u64,
+    saved_gen: u64,
+    /// Earliest retry after a failed recovery-file save.
+    save_retry_at: Option<std::time::Instant>,
     /// A watcher can disconnect or kill the engine on the first event.
-    /// Publish these only once the batch has left the recovery file.
-    completed: Vec<Event>,
+    /// Tagged with `dirty_gen` so they publish only once that generation has
+    /// left the recovery file (or after a save failure has been warned).
+    completed: Vec<(u64, Event)>,
 }
 
 /// Descriptions only. This file is never a source of commands or authority.
@@ -134,22 +299,22 @@ impl Daemon {
     /// next engine also crashes. A clean shutdown has already removed it.
     pub(crate) fn recover_cues(&self, path: std::path::PathBuf) {
         *self.cues.file.lock() = Some(path.clone());
-        let saved = match std::fs::read(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-            Err(error) => Err(error.into()),
-            Ok(bytes) => {
-                serde_json::from_slice::<Vec<SavedCue>>(&bytes).map_err(anyhow::Error::from)
-            }
+        let saved = match read_saved_cues(&path) {
+            Ok(None) => return,
+            Ok(Some(saved)) => Ok(saved),
+            Err(error) => Err(error),
         };
         let message = match saved {
             Ok(saved) => {
                 let mut book = self.cues.shared.book.lock();
                 let at = Local::now().to_rfc3339_opts(SecondsFormat::Millis, false);
-                for mut cue in saved {
-                    cue.id = clean_label(&cue.id);
-                    cue.label = cue.label.map(|label| clean_label(&label));
-                    cue.words = clean_label(&cue.words);
-                    cue.by = cue.by.map(|by| clean_label(&by));
+                for mut cue in saved.into_iter().take(MAX_CUES) {
+                    cue.id = clean_bounded(&cue.id, MAX_SAVED_FIELD_BYTES);
+                    cue.label = cue
+                        .label
+                        .map(|label| clean_bounded(&label, MAX_SAVED_FIELD_BYTES));
+                    cue.words = clean_bounded(&cue.words, MAX_SAVED_WORDS_BYTES);
+                    cue.by = cue.by.map(|by| clean_bounded(&by, MAX_SAVED_FIELD_BYTES));
                     book.lost.push((
                         cue.id.clone(),
                         cue.label.clone().unwrap_or_else(|| cue.words.clone()),
@@ -165,11 +330,15 @@ impl Daemon {
                         why: Some("the engine restarted while it was waiting; set it again".into()),
                     });
                 }
+                book.dirty_gen += 1;
                 book.restart_warning()
             }
-            Err(error) => Some(format!(
-                "Could not read the cues waiting at restart: {error}. Check the plan and set them again."
-            )),
+            Err(error) => {
+                self.cues.shared.book.lock().dirty_gen += 1;
+                Some(format!(
+                    "Could not read the cues waiting at restart: {error}. Check the plan and set them again."
+                ))
+            }
         };
         self.save_cues();
         if let Some(message) = message {
@@ -185,50 +354,119 @@ impl Daemon {
     /// never put back a cancelled cue. File -> book; callers have dropped
     /// state and book, and no engine or book lock is held for disk I/O.
     fn save_cues(&self) {
-        if let Err(error) = self.cues.save() {
-            self.publish(Event::Warning {
-                message: format!("Could not update the list of cues for crash recovery: {error:#}"),
-            });
+        match self.cues.save() {
+            Ok(_) => {
+                if !self.cues.shared.book.lock().completed.is_empty() {
+                    self.cues.shared.save_wake.notify_all();
+                }
+            }
+            Err((_, error)) => {
+                self.cues.shared.save_wake.notify_all();
+                self.publish(Event::Warning {
+                    message: format!(
+                        "Could not update the list of cues for crash recovery: {error:#}"
+                    ),
+                });
+            }
         }
+    }
+
+    /// Persist pending `waiting` changes (unless backing off) and publish any
+    /// `completed` events whose generation is now saved (or whose save failed
+    /// and was just warned).
+    fn flush_cues(&self, respect_backoff: bool) {
+        let (need_save, saved_before) = {
+            let book = self.cues.shared.book.lock();
+            let dirty = book.dirty_gen != book.saved_gen;
+            let allowed = !respect_backoff
+                || book
+                    .save_retry_at
+                    .is_none_or(|at| std::time::Instant::now() >= at);
+            (dirty && allowed, book.saved_gen)
+        };
+        let publish_through = if need_save {
+            match self.cues.save() {
+                Ok(saved) => saved,
+                Err((attempted, error)) => {
+                    self.publish(Event::Warning {
+                        message: format!(
+                            "Could not update the list of cues for crash recovery: {error:#}"
+                        ),
+                    });
+                    attempted
+                }
+            }
+        } else {
+            saved_before
+        };
+        let events = {
+            let mut book = self.cues.shared.book.lock();
+            let through = publish_through.max(book.saved_gen);
+            let mut ready = Vec::new();
+            let mut pending = Vec::new();
+            for (generation, event) in std::mem::take(&mut book.completed) {
+                if generation <= through {
+                    ready.push(event);
+                } else {
+                    pending.push((generation, event));
+                }
+            }
+            book.completed = pending;
+            ready
+        };
+        self.publish_all(events);
     }
 }
 
 impl Cues {
-    fn save(&self) -> anyhow::Result<()> {
+    fn save(&self) -> Result<u64, (u64, anyhow::Error)> {
         let file = self.file.lock();
-        let mut book = self.shared.book.lock();
-        book.dirty = false;
-        let Some(path) = file.as_ref() else {
-            return Ok(());
-        };
-        let waiting: Vec<_> = {
-            book.waiting
+        let (generation, waiting) = {
+            let mut book = self.shared.book.lock();
+            let generation = book.dirty_gen;
+            if generation == book.saved_gen {
+                return Ok(generation);
+            }
+            if file.is_none() {
+                book.saved_gen = generation;
+                book.save_retry_at = None;
+                return Ok(generation);
+            }
+            let waiting: Vec<_> = book
+                .waiting
                 .iter()
                 .map(|w| SavedCue {
                     id: w.cue.id.clone(),
                     label: w.cue.label.clone(),
-                    words: words::action(&w.names, &w.cue.action),
+                    words: truncate_bytes(
+                        words::action(&w.names, &w.cue.action),
+                        MAX_SAVED_WORDS_BYTES,
+                    ),
                     by: w.by.clone(),
                 })
-                .collect()
+                .collect();
+            (generation, waiting)
         };
-        drop(book);
-        if waiting.is_empty() {
-            for file in [
-                path.clone(),
-                path.with_added_extension("partial"),
-                path.with_added_extension("bak"),
-            ] {
-                if let Err(error) = std::fs::remove_file(file)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(error.into());
-                }
-            }
+        let path = file.as_ref().expect("checked above");
+        let result = if waiting.is_empty() {
+            remove_saved_files(path)
         } else {
-            crate::store::write_atomically(path, &serde_json::to_vec(&waiting)?)?;
+            serde_json::to_vec(&waiting)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| crate::store::write_atomically(path, &bytes))
+        };
+        let mut book = self.shared.book.lock();
+        match result {
+            Ok(()) => {
+                book.saved_gen = book.saved_gen.max(generation);
+                book.save_retry_at = None;
+                Ok(book.saved_gen)
+            }
+            Err(error) => {
+                book.save_retry_at = Some(std::time::Instant::now() + SAVE_RETRY);
+                Err((generation, error))
+            }
         }
-        Ok(())
     }
 }
 
@@ -504,11 +742,12 @@ fn check_references(setup: &Setup, cue: &Cue, saved: Option<&words::Names>) -> R
         }
         Arguments::Item(args) => {
             check_scene(&args.scene)?;
-            let scene = setup.scenes.iter().find(|s| s.id == args.scene);
-            let mut ids = Vec::new();
-            let items = scene.map(|scene| serde_json::to_value(&scene.items).unwrap_or_default());
-            hotkeys::item_ids(&items.unwrap_or_default(), &mut ids);
-            if !ids.contains(&args.item) {
+            let items = setup
+                .scenes
+                .iter()
+                .find(|s| s.id == args.scene)
+                .map_or(&[][..], |scene| scene.items.as_slice());
+            if !has_scene_item(items, &args.item) {
                 if let Some(names) = saved {
                     return Err(format!(
                         "{} is no longer in {}",
@@ -516,6 +755,8 @@ fn check_references(setup: &Setup, cue: &Cue, saved: Option<&words::Names>) -> R
                         words::scene(setup, &args.scene)
                     ));
                 }
+                let mut ids = Vec::new();
+                collect_scene_item_ids(items, &mut ids);
                 return Err(format!(
                     "do.args.item: no item {:?} in scene {:?}; items: {}",
                     args.item,
@@ -634,13 +875,23 @@ impl Waiting {
         shown.then_some((since, whole))
     }
 
+    fn cover_state(&self) -> CoverState {
+        let times = self.cover.times();
+        (times, self.cover.is_on())
+    }
+
     /// Whether it may still fire, looked at as it does.
     fn ready(&self, state: &State) -> Result<(), Skip> {
         if let Some(why) = self.problem(state) {
             return Err(Skip { why, warn: true });
         }
         let skip = |why: String| Err(Skip { why, warn: false });
-        if matches!(self.cue.when, CueWhen::CountdownEnds(_)) && self.counting(state).is_none() {
+        let cover = self.cover_state();
+        let latched = matches!(&self.moment, Moment::Countdown(follow) if follow.is_latched(cover));
+        if matches!(self.cue.when, CueWhen::CountdownEnds(_))
+            && !latched
+            && self.counting(state).is_none()
+        {
             return skip("the show had moved on from the countdown before it ended".into());
         }
         let arguments = self.cue.action.arguments();
@@ -650,7 +901,7 @@ impl Waiting {
             .and_then(canvas_of)
             .unwrap_or_default();
         let setup = state.setup.as_ref().expect("checked by problem");
-        let covered = self.cover.is_on();
+        let covered = cover.1;
         if let Some(only) = &self.cue.only_if_scene {
             let scene = state.visible_scene(setup, canvas, covered);
             if scene.is_none_or(|actual| actual.id != *only) {
@@ -691,7 +942,13 @@ impl Waiting {
     fn view(&self, state: &State, clocks: &Clocks, now: DateTime<Local>) -> (Duration, WaitingCue) {
         // A copy: looking doesn't advance it.
         let mut moment = self.moment.clone();
-        let verdict = moment.judge(clocks, self.set, self.counting(state), going_out(state));
+        let verdict = moment.judge(
+            clocks,
+            self.set,
+            self.counting(state),
+            going_out(state),
+            self.cover_state(),
+        );
         let whole = match (&self.cue.when, &state.setup) {
             (CueWhen::CountdownEnds(id), Some(setup)) => words::countdown(setup, id),
             _ => None,
@@ -837,8 +1094,11 @@ impl Book {
                 continue;
             }
             let before = cue.moment.clone();
+            let cover = cue.cover_state();
             let counting = cue.counting(state);
-            let verdict = cue.moment.judge(&clocks, cue.set, counting, going_out);
+            let verdict = cue
+                .moment
+                .judge(&clocks, cue.set, counting, going_out, cover);
             pass.moved |= cue.moment.moved_from(&before);
             match verdict {
                 Verdict::Wait(left) => {
@@ -858,6 +1118,12 @@ impl Book {
                     },
                 )),
                 Verdict::Due(late) => {
+                    if counting.is_some()
+                        && cue.cover_state() == cover
+                        && let Moment::Countdown(follow) = &mut cue.moment
+                    {
+                        follow.latch(cover);
+                    }
                     // Waiting for capacity or for a claim never pauses expiry.
                     let expiry = Duration::from_secs(MAX_LATE_SECONDS).saturating_sub(late);
                     pass.sleep = pass.sleep.min(expiry + Duration::from_millis(1));
@@ -889,6 +1155,9 @@ impl Book {
             }
         }
         self.waiting = kept;
+        if !pass.skipped.is_empty() {
+            self.dirty_gen += 1;
+        }
         // Reserve in deadline order, then admission order for ties. Leave
         // excess work in the book, with no attempt and no thread behind it.
         ready.sort_by_key(|&(_, late)| std::cmp::Reverse(late));
@@ -1022,9 +1291,53 @@ impl Daemon {
                 params.cues.len()
             )));
         }
-        // Before any lock: a caller who may not write there is told now, not
-        // when the cue fires (which checks again).
+        // Before any lock: bound argument sizes, check plugin action grants,
+        // and refuse a screenshot path the caller may not write.
+        let plugin = PluginCaller::scope();
         for (i, cue) in params.cues.iter().enumerate() {
+            if cue
+                .label
+                .as_ref()
+                .is_some_and(|l| l.len() > MAX_MARKER_LABEL_BYTES)
+            {
+                return Err(invalid(format!("cues[{i}].label: at most 80 characters")));
+            }
+            if cue.action.action == "recording.marker"
+                && cue
+                    .action
+                    .args
+                    .get("label")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|l| l.len() > MAX_MARKER_LABEL_BYTES)
+            {
+                return Err(invalid(format!(
+                    "cues[{i}].do.args.label: at most {MAX_MARKER_LABEL_BYTES} bytes"
+                )));
+            }
+            if cue.action.action == "program.screenshot"
+                && cue
+                    .action
+                    .args
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|p| p.len() > MAX_SCREENSHOT_PATH_BYTES)
+            {
+                return Err(invalid(format!(
+                    "cues[{i}].do.args.path: at most {MAX_SCREENSHOT_PATH_BYTES} bytes"
+                )));
+            }
+            let mut budget = MAX_CUE_ARGS_BYTES;
+            if !json_within(&cue.action.args, &mut budget) {
+                return Err(invalid(format!(
+                    "cues[{i}].do.args: at most {MAX_CUE_ARGS_BYTES} bytes"
+                )));
+            }
+            if let Some(message) = plugin.as_ref().and_then(|scope| plugin_refusal(scope, cue)) {
+                return Err(RpcError {
+                    code: RpcError::NOT_PERMITTED,
+                    message: format!("cues[{i}].do.action: {message}"),
+                });
+            }
             if let Ok(Arguments::Screenshot(args)) = cue.action.arguments() {
                 self.check_cue_path(&format!("cues[{i}].do.args.path"), &args.path)?;
             }
@@ -1040,7 +1353,6 @@ impl Daemon {
         };
         let (clocks, now) = (read_clocks(), Local::now());
         let mut problems: Vec<String> = Vec::new();
-        let plugin = PluginCaller::scope();
         let caller = callers::current();
         if self.cues.unpaired(&caller) {
             return Err(RpcError {
@@ -1081,10 +1393,6 @@ impl Daemon {
             if cue.label.as_ref().is_some_and(|l| l.chars().count() > 80) {
                 problem("label: at most 80 characters".into());
             }
-            if let Err(message) = check_references(setup, &cue, None) {
-                problem(message);
-                continue;
-            }
             if let Some(message) = plugin
                 .as_ref()
                 .and_then(|scope| plugin_refusal(scope, &cue))
@@ -1093,6 +1401,10 @@ impl Daemon {
                     code: RpcError::NOT_PERMITTED,
                     message: format!("cues[{i}].do.action: {message}"),
                 });
+            }
+            if let Err(message) = check_references(setup, &cue, None) {
+                problem(message);
+                continue;
             }
             let moment = match &cue.when {
                 CueWhen::AfterSeconds(seconds) if (1..=MAX_AHEAD_SECONDS).contains(seconds) => {
@@ -1144,6 +1456,24 @@ impl Daemon {
             .iter()
             .cloned()
             .partition(|cue| new.iter().any(|new| new.cue.id == cue.cue.id));
+        if let Some(scope) = &plugin
+            && let Some(other) = replaced.iter().find(|other| {
+                !other
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, scope))
+            })
+            && let Some(message) = scope.method_refusal("cue_cancel")
+        {
+            return Err(RpcError {
+                code: RpcError::NOT_PERMITTED,
+                message: format!(
+                    "replace: replacing cue {:?} set by another caller requires cue_cancel \
+                     ({message})",
+                    other.cue.id
+                ),
+            });
+        }
         if waiting.len() + new.len() > MAX_CUES {
             return Err(invalid(format!(
                 "cues: at most {MAX_CUES} can wait at once; {} are waiting and this adds {}. \
@@ -1173,6 +1503,7 @@ impl Daemon {
         book.lost
             .retain(|(id, _)| !waiting.iter().any(|cue| cue.cue.id == *id));
         book.waiting = waiting;
+        book.dirty_gen += 1;
         let list = book.list(&state, &book.waiting, false);
         let changed = book.changed(by);
         drop(state);
@@ -1222,6 +1553,9 @@ impl Daemon {
                 ));
             }
         };
+        if !cancelled.is_empty() {
+            book.dirty_gen += 1;
+        }
         let why = by.as_ref().map(|by| format!("cancelled by {by}"));
         for cue in &cancelled {
             let words = cue.words(&state);
@@ -1319,9 +1653,18 @@ impl Daemon {
         })
     }
 
-    /// How many cues are waiting.
+    /// How many cues are waiting or still executing after being claimed.
     pub(crate) fn cues_waiting(&self) -> usize {
-        self.cues.shared.book.lock().waiting.len()
+        let book = self.cues.shared.book.lock();
+        let claimed = book
+            .actions
+            .iter()
+            .chain([&book.cover_action, &book.ordered])
+            .filter(|slot| {
+                slot.strong_count() != 0 && !book.waiting.iter().any(|w| w.attempt.ptr_eq(slot))
+            })
+            .count();
+        book.waiting.len() + claimed
     }
 
     /// Drop the waiting cues `gone` picks, saying `why`.
@@ -1336,6 +1679,7 @@ impl Daemon {
         if dropped.is_empty() {
             return;
         }
+        book.dirty_gen += 1;
         let events: Vec<_> = dropped
             .into_iter()
             .map(|cue| {
@@ -1355,7 +1699,9 @@ impl Daemon {
     pub(crate) fn stop_cues(&self) {
         self.drop_cues("the engine was stopped", |_| true);
         // Also drain a last claim whose action is still running.
-        self.save_cues();
+        self.flush_cues(false);
+        self.cues.shared.changed.notify_all();
+        self.cues.shared.save_wake.notify_all();
     }
 
     /// A computer was unpaired: what it queued doesn't run either.
@@ -1375,16 +1721,62 @@ impl Daemon {
     fn check_cue_path(&self, field: &str, path: &std::path::Path) -> Result<(), RpcError> {
         self.checked_path(field, &path.to_string_lossy(), crate::roots::Access::Write)?;
         if PluginCaller::current().is_some() {
+            if path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(RpcError {
+                    code: RpcError::NOT_PERMITTED,
+                    message: format!("{field}: plugin screenshot paths may not contain `..`"),
+                });
+            }
+            let is_png = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            let valid_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| is_png && !is_reserved_screenshot_name(name));
+            if !valid_name {
+                return Err(RpcError {
+                    code: RpcError::NOT_PERMITTED,
+                    message: format!(
+                        "{field}: plugin screenshots must use a non-reserved `.png` file name \
+                         (not starting with `.`)"
+                    ),
+                });
+            }
             let mut roots = self.remembered_recording_folders();
-            let state = self.state.read();
-            roots.extend(
-                state
-                    .setup
-                    .as_ref()
-                    .map(|setup| crate::expand_home(&setup.recording.folder)),
-            );
+            {
+                let state = self.state.read();
+                roots.extend(
+                    state
+                        .setup
+                        .as_ref()
+                        .map(|setup| crate::expand_home(&setup.recording.folder)),
+                );
+            }
             let folder = path.parent().unwrap_or(path);
-            crate::plugin_folder_refusal(field, &crate::projects::root_of(folder), &roots)?;
+            let root = crate::projects::root_of(folder);
+            crate::plugin_folder_refusal(field, &root, &roots)?;
+            if folder != root {
+                let real_dir = folder.symlink_metadata().is_ok_and(|m| m.is_dir());
+                let inside = matches!(
+                    (std::fs::canonicalize(folder), std::fs::canonicalize(&root)),
+                    (Ok(f), Ok(r)) if f.starts_with(&r) && f != r
+                );
+                if !real_dir || !inside {
+                    return Err(RpcError {
+                        code: RpcError::NOT_PERMITTED,
+                        message: format!(
+                            "{field}: plugin screenshots in a project folder must use a real \
+                             folder inside {}",
+                            root.display()
+                        ),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -1399,12 +1791,27 @@ impl Daemon {
         self.cues.worker.get_or_init(|| {
             let shared = self.cues.shared.clone();
             let daemon = Arc::downgrade(self);
+            let save_shared = shared.clone();
+            let save_daemon = daemon.clone();
             thread::spawn(move || {
                 // A panic (contained) must not end the cues that still wait.
                 while let Err(message) =
                     isocast_diagnostics::contain("cues", || work(&shared, &daemon))
                 {
                     let Some(daemon) = daemon.upgrade() else {
+                        return;
+                    };
+                    daemon.worker_failed(message);
+                    thread::sleep(Duration::from_secs(1));
+                }
+            });
+            thread::spawn(move || {
+                // Persist recovery files off the clock thread so `fsync` never
+                // delays due cues such as `cover.on`.
+                while let Err(message) = isocast_diagnostics::contain("cues save", || {
+                    save_loop(&save_shared, &save_daemon)
+                }) {
+                    let Some(daemon) = save_daemon.upgrade() else {
                         return;
                     };
                     daemon.worker_failed(message);
@@ -1535,10 +1942,11 @@ impl Daemon {
         } else if let Err(skip) = cue.ready(state) {
             Decision::Skip(skip)
         } else {
+            let cover = cue.cover_state();
             let counting = cue.counting(state);
             match cue
                 .moment
-                .judge(&read_clocks(), cue.set, counting, going_out(state))
+                .judge(&read_clocks(), cue.set, counting, going_out(state), cover)
             {
                 // Look last: resolving a countdown can wait on the engine.
                 Verdict::Due(_) if self.cues.unpaired(&cue.caller) => Decision::Skip(Skip {
@@ -1571,8 +1979,9 @@ impl Daemon {
             }
         };
         book.waiting.remove(i);
-        book.dirty = true;
+        book.dirty_gen += 1;
         self.cues.shared.changed.notify_all();
+        self.cues.shared.save_wake.notify_all();
         decision
     }
 
@@ -1583,6 +1992,11 @@ impl Daemon {
             return self
                 .switch_scene_if(args.scene, None, args.canvas, |state| self.claim_cue(state))
                 .map(|_| ());
+        }
+        if cue.plugin.is_some()
+            && let Ok(Arguments::Screenshot(args)) = cue.cue.action.arguments()
+        {
+            self.check_cue_path("do.args.path", &args.path)?;
         }
         let binding = Binding {
             keys: String::new(),
@@ -1640,28 +2054,37 @@ impl Daemon {
         let over = finished(cue, words.clone(), outcome, Some(late_ms), error.clone());
         let mut book = self.cues.shared.book.lock();
         book.finish(over);
+        let generation = book.dirty_gen;
         if let Some(error) = &error {
-            book.completed.push(Event::Warning {
-                message: format!("cue {:?} ({words}) failed: {error}", cue.cue.id),
-            });
+            book.completed.push((
+                generation,
+                Event::Warning {
+                    message: format!("cue {:?} ({words}) failed: {error}", cue.cue.id),
+                },
+            ));
         }
-        book.completed.push(Event::CueFired {
-            id: cue.cue.id.clone(),
-            error,
-            label: cue.cue.label.clone(),
-            words,
-            late_ms,
-            by: cue.by.clone(),
-        });
-        self.cues.shared.changed.notify_all();
+        book.completed.push((
+            generation,
+            Event::CueFired {
+                id: cue.cue.id.clone(),
+                error,
+                label: cue.cue.label.clone(),
+                words,
+                late_ms,
+                by: cue.by.clone(),
+            },
+        ));
+        self.cues.shared.save_wake.notify_all();
     }
 
     fn cue_skipped(&self, cue: Waiting, skip: Skip) {
         let state = self.state.read();
         let mut book = self.cues.shared.book.lock();
         let events = book.skip(&state, cue, skip);
-        book.completed.extend(events);
-        self.cues.shared.changed.notify_all();
+        let generation = book.dirty_gen;
+        book.completed
+            .extend(events.into_iter().map(|event| (generation, event)));
+        self.cues.shared.save_wake.notify_all();
     }
 }
 
@@ -1728,51 +2151,94 @@ fn finished(
 }
 
 /// Wait for cues and fire them, until the daemon is gone.
-fn work(shared: &Shared, daemon: &Weak<Daemon>) {
+fn work(shared: &Shared, weak: &Weak<Daemon>) {
     loop {
-        let Some(daemon) = daemon.upgrade() else {
+        let Some(daemon) = weak.upgrade() else {
             return;
         };
         let state = daemon.state.read();
         let mut book = shared.book.lock();
-        if book.dirty || !book.completed.is_empty() {
-            let events = std::mem::take(&mut book.completed);
-            drop(state);
-            drop(book);
-            daemon.save_cues();
-            daemon.publish_all(events);
-            continue;
-        }
         if book.waiting.is_empty() {
             drop(state);
             drop(daemon);
+            if weak.strong_count() == 0 {
+                return;
+            }
             shared.changed.wait(&mut book);
             continue;
         }
         let pass = book.look(&state);
+        let wake_saver = !pass.skipped.is_empty();
+        let generation = book.dirty_gen;
         for (cue, skip) in pass.skipped {
             let events = book.skip(&state, cue, skip);
-            book.completed.extend(events);
+            book.completed
+                .extend(events.into_iter().map(|event| (generation, event)));
         }
         let moved = pass.moved.then(|| book.changed(None));
         drop(state);
-        if pass.due.is_empty()
-            && book.completed.is_empty()
-            && moved.is_none()
-            && pass.overload.is_none()
-        {
+        if pass.due.is_empty() && !wake_saver && moved.is_none() && pass.overload.is_none() {
             drop(daemon);
+            if weak.strong_count() == 0 {
+                return;
+            }
             shared.changed.wait_for(&mut book, pass.sleep);
             continue;
         }
         drop(book);
-        daemon.fire_cues(pass.due);
+        // Dispatch due cues (including `cover.on`) before waking the saver.
+        if !pass.due.is_empty() {
+            daemon.fire_cues(pass.due);
+        }
+        if wake_saver {
+            shared.save_wake.notify_all();
+        }
         if let Some(message) = pass.overload {
             daemon.publish(Event::Warning { message });
         }
         if let Some(event) = moved {
             daemon.publish(event);
         }
+    }
+}
+
+/// Coalesce recovery-file writes and publish `completed` events once saved.
+fn save_loop(shared: &Shared, weak: &Weak<Daemon>) {
+    loop {
+        {
+            let mut book = shared.book.lock();
+            loop {
+                if weak.strong_count() == 0 {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                let dirty = book.dirty_gen != book.saved_gen;
+                let retry_wait = if dirty {
+                    book.save_retry_at
+                        .and_then(|at| at.checked_duration_since(now))
+                } else {
+                    None
+                };
+                let can_save = dirty && retry_wait.is_none();
+                let has_ready = book
+                    .completed
+                    .iter()
+                    .any(|(generation, _)| *generation <= book.saved_gen);
+                if can_save || has_ready {
+                    break;
+                }
+                match retry_wait {
+                    Some(wait) => {
+                        shared.save_wake.wait_for(&mut book, wait);
+                    }
+                    None => shared.save_wake.wait(&mut book),
+                }
+            }
+        }
+        let Some(daemon) = weak.upgrade() else {
+            return;
+        };
+        daemon.flush_cues(true);
     }
 }
 
@@ -2925,5 +3391,254 @@ mod tests {
             daemon.cue_list().recent[1].why.as_deref(),
             Some("the engine was stopped")
         );
+    }
+
+    #[test]
+    fn cue_guards_replace_paths_sizes_recovery_and_claimed_count() {
+        use crate::plugins::Scope;
+        use isocast_protocol::plugin::Permissions;
+
+        let dir = std::env::temp_dir().join(format!("isocast-cue-guards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon = daemon();
+        daemon.cues.worker.set(()).unwrap();
+        daemon.roots.seed_for_test(&dir.to_string_lossy());
+        daemon.state.lock().setup.as_mut().unwrap().recording.folder =
+            dir.to_string_lossy().into_owned();
+
+        // D05-09: plugin replace needs cue_cancel for another owner's cue, not its own.
+        daemon
+            .cue_set(set(vec![cue(
+                "user-cover",
+                CueWhen::AfterSeconds(60),
+                "cover.on",
+                json!({}),
+            )]))
+            .unwrap();
+        let grant = |methods: &[&str]| {
+            Arc::new(Scope::new(
+                "deck",
+                &Permissions {
+                    methods: methods.iter().map(|m| m.to_string()).collect(),
+                    ..Default::default()
+                },
+            ))
+        };
+        let deck = grant(&["cue_set", "marker", "snapshot"]);
+        {
+            let _caller = PluginCaller::set(&deck);
+            let mut replace_user = set(vec![cue(
+                "user-cover",
+                CueWhen::AfterSeconds(60),
+                "recording.marker",
+                json!({"label": "hi"}),
+            )]);
+            replace_user.replace = true;
+            replace_user.dry_run = true;
+            let err = daemon.cue_set(replace_user.clone()).unwrap_err();
+            assert_eq!(err.code, RpcError::NOT_PERMITTED);
+            replace_user.dry_run = false;
+            assert_eq!(
+                daemon.cue_set(replace_user).unwrap_err().code,
+                RpcError::NOT_PERMITTED
+            );
+
+            // Own cue can be replaced without cue_cancel.
+            let own = |label: &str| {
+                cue(
+                    "own",
+                    CueWhen::AfterSeconds(60),
+                    "recording.marker",
+                    json!({"label": label}),
+                )
+            };
+            daemon.cue_set(set(vec![own("a")])).unwrap();
+            let mut rep = set(vec![own("b")]);
+            rep.replace = true;
+            daemon.cue_set(rep).unwrap();
+
+            // D05-03: program.screenshot requires permissions.recordings = "write".
+            let no_write = daemon
+                .cue_set(set(vec![cue(
+                    "shot-no-write",
+                    CueWhen::AfterSeconds(60),
+                    "program.screenshot",
+                    json!({"path": dir.join("ok.png")}),
+                )]))
+                .unwrap_err();
+            assert_eq!(no_write.code, RpcError::NOT_PERMITTED, "{no_write:?}");
+            assert!(
+                no_write.message.contains("permissions.recordings"),
+                "{no_write:?}"
+            );
+        }
+        {
+            use isocast_protocol::plugin::RecordingsAccess;
+            let deck_read = Arc::new(Scope::new(
+                "deck",
+                &Permissions {
+                    methods: vec!["cue_set".into(), "snapshot".into()],
+                    recordings: Some(RecordingsAccess::Read),
+                    ..Default::default()
+                },
+            ));
+            let _caller = PluginCaller::set(&deck_read);
+            let err = daemon
+                .cue_set(set(vec![cue(
+                    "shot-read-only",
+                    CueWhen::AfterSeconds(60),
+                    "program.screenshot",
+                    json!({"path": dir.join("ok.png")}),
+                )]))
+                .unwrap_err();
+            assert_eq!(err.code, RpcError::NOT_PERMITTED, "{err:?}");
+            assert!(err.message.contains("permissions.recordings"), "{err:?}");
+        }
+        {
+            use isocast_protocol::plugin::RecordingsAccess;
+            let deck_write = Arc::new(Scope::new(
+                "deck",
+                &Permissions {
+                    methods: vec!["cue_set".into(), "marker".into(), "snapshot".into()],
+                    recordings: Some(RecordingsAccess::Write),
+                    ..Default::default()
+                },
+            ));
+            let _caller = PluginCaller::set(&deck_write);
+            // D05-03: plugin screenshot filename, `..` and symlinked-folder rules.
+            for bad in [
+                dir.join("x.session.json"),
+                dir.join("x.png.partial"),
+                dir.join(".isocast.png"),
+                dir.join("CON.png"),
+                dir.join("sub").join("..").join("ok.png"),
+            ] {
+                let err = daemon
+                    .cue_set(set(vec![cue(
+                        "shot-bad",
+                        CueWhen::AfterSeconds(60),
+                        "program.screenshot",
+                        json!({"path": bad}),
+                    )]))
+                    .unwrap_err();
+                assert_eq!(err.code, RpcError::NOT_PERMITTED, "{bad:?}: {err:?}");
+            }
+            #[cfg(unix)]
+            {
+                let link = dir.join("linked-dir");
+                std::os::unix::fs::symlink(&dir, &link).unwrap();
+                let err = daemon
+                    .cue_set(set(vec![cue(
+                        "shot-link",
+                        CueWhen::AfterSeconds(60),
+                        "program.screenshot",
+                        json!({"path": link.join("ok.png")}),
+                    )]))
+                    .unwrap_err();
+                assert_eq!(err.code, RpcError::NOT_PERMITTED, "{err:?}");
+            }
+            daemon
+                .cue_set(set(vec![cue(
+                    "shot-ok",
+                    CueWhen::AfterSeconds(60),
+                    "program.screenshot",
+                    json!({"path": dir.join("ok.png")}),
+                )]))
+                .unwrap();
+        }
+        {
+            let _caller = PluginCaller::set(&grant(&["cue_set", "marker", "cue_cancel"]));
+            let mut rep = set(vec![cue(
+                "user-cover",
+                CueWhen::AfterSeconds(60),
+                "recording.marker",
+                json!({"label": "ok"}),
+            )]);
+            rep.replace = true;
+            daemon.cue_set(rep).unwrap();
+        }
+
+        // D05-07: oversized marker label and screenshot path are rejected.
+        let big = "x".repeat(MAX_MARKER_LABEL_BYTES + 1);
+        assert_eq!(
+            daemon
+                .cue_set(set(vec![cue(
+                    "big-m",
+                    CueWhen::AfterSeconds(60),
+                    "recording.marker",
+                    json!({"label": big}),
+                )]))
+                .unwrap_err()
+                .code,
+            RpcError::INVALID_PARAMS
+        );
+        let big_path = dir.join(format!("{}.png", "p".repeat(MAX_SCREENSHOT_PATH_BYTES)));
+        assert_eq!(
+            daemon
+                .cue_set(set(vec![cue(
+                    "big-p",
+                    CueWhen::AfterSeconds(60),
+                    "program.screenshot",
+                    json!({"path": big_path}),
+                )]))
+                .unwrap_err()
+                .code,
+            RpcError::INVALID_PARAMS
+        );
+
+        // D05-10: claimed slot stays counted in cues_waiting until dropped.
+        let due = {
+            let state = daemon.state.read();
+            let mut book = daemon.cues.shared.book.lock();
+            let i = book
+                .waiting
+                .iter()
+                .position(|w| w.cue.id == "shot-ok")
+                .unwrap();
+            book.waiting[i].moment = Moment::Wall(Utc::now());
+            book.look(&state).due.pop().unwrap()
+        };
+        assert_eq!(daemon.cues_waiting(), 3); // 3 waiting, unclaimed shot-ok not double-counted
+        assert!(matches!(
+            daemon.decide_cue(&daemon.state.read(), &Arc::downgrade(&due.attempt), true),
+            Decision::Fire(_)
+        ));
+        assert_eq!(daemon.cues_waiting(), 3); // 2 waiting + 1 claimed live slot
+        drop(due);
+        assert_eq!(daemon.cues_waiting(), 2);
+
+        // D05-05 & D05-07: recover_cues caps at MAX_CUES, truncates words, and removes .bak.partial.
+        let rec_path = dir.join("setup.cues.json");
+        let many: Vec<_> = (0..MAX_CUES + 10)
+            .map(|i| SavedCue {
+                id: format!("c-{i}"),
+                label: None,
+                words: "é".repeat(MAX_SAVED_WORDS_BYTES),
+                by: None,
+            })
+            .collect();
+        std::fs::write(&rec_path, serde_json::to_vec(&many).unwrap()).unwrap();
+        let bak_partial = rec_path.with_added_extension("bak.partial");
+        std::fs::write(&bak_partial, b"stale").unwrap();
+        let fresh = super::tests::daemon();
+        fresh.recover_cues(rec_path.clone());
+        assert_eq!(fresh.cues.shared.book.lock().lost.len(), MAX_CUES);
+        assert!(fresh.cue_list().recent[0].words.len() <= MAX_SAVED_WORDS_BYTES);
+        assert!(!rec_path.exists() && !bak_partial.exists());
+
+        // Failed save does not advance saved_gen.
+        let bad_path = dir.join("as-dir");
+        std::fs::create_dir(&bad_path).unwrap();
+        *fresh.cues.file.lock() = Some(bad_path);
+        let target_gen = {
+            let mut book = fresh.cues.shared.book.lock();
+            book.dirty_gen += 1;
+            book.dirty_gen
+        };
+        assert!(fresh.cues.save().is_err());
+        assert!(fresh.cues.shared.book.lock().saved_gen < target_gen);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

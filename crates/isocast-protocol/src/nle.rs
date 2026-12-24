@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{ManifestFile, SessionManifest};
+use crate::manifest::{ManifestFile, SessionManifest, VideoRecoveryState};
 
 /// A project format other editors open (#104), for
 /// `take_export_nle`.
@@ -174,24 +174,52 @@ pub struct NleTrack {
 /// own grid (a 30 fps file can run a little past a 60 fps program). `None`
 /// if no file finished.
 pub fn take_length(manifest: &SessionManifest) -> Option<(u64, u32)> {
-    let finished = |file: &&ManifestFile| file.duration_seconds.is_some() && file.fps > 0;
-    let file = manifest
+    const MAX_FRAMES: f64 = (i64::MAX as f64) / 2.0;
+    let file_end = |file: &ManifestFile| -> Option<f64> {
+        if file.fps == 0 {
+            return None;
+        }
+        let offset = file.start_offset_seconds?;
+        let duration = file.duration_seconds?;
+        if !offset.is_finite() || !duration.is_finite() || duration <= 0.0 {
+            return None;
+        }
+        let end = offset + duration;
+        (end.is_finite() && end > 0.0 && end * f64::from(file.fps) <= MAX_FRAMES).then_some(end)
+    };
+    let program = manifest
         .files
         .iter()
-        .filter(finished)
-        .find(|file| file.source == crate::PROGRAM)
-        .or_else(|| manifest.files.iter().find(finished))?;
-    let seconds = if manifest.files.iter().any(|f| f.part.is_some()) {
-        manifest
-            .files
-            .iter()
-            .filter_map(|f| Some(f.start_offset_seconds? + f.duration_seconds?))
-            .reduce(f64::max)?
-    } else {
-        file.duration_seconds?
+        .find(|file| file.source == crate::PROGRAM && file_end(file).is_some());
+    let anchor = program.or_else(|| manifest.files.iter().find(|file| file_end(file).is_some()))?;
+    let max_end = manifest
+        .files
+        .iter()
+        .filter_map(file_end)
+        .reduce(f64::max)?;
+    let has_parts = manifest.files.iter().any(|f| f.part.is_some());
+    let program_ended_early = manifest.video_recovery.as_ref().is_some_and(|recovery| {
+        recovery.incidents.iter().any(|incident| {
+            incident.state == VideoRecoveryState::EndedEarly && incident.owner_id == crate::PROGRAM
+        })
+    });
+    let seconds = match program {
+        Some(prog) if !has_parts && !program_ended_early => {
+            let prog_end = file_end(prog)?;
+            let exceeded = manifest.files.iter().any(|file| {
+                let Some(end) = file_end(file) else {
+                    return false;
+                };
+                let min_fps = f64::from(file.fps.min(prog.fps));
+                end - prog_end > 1.0 / min_fps + 1e-6
+            });
+            if exceeded { max_end } else { prog_end }
+        }
+        _ => max_end,
     };
-    Some((
-        (seconds * f64::from(file.fps)).round().max(0.0) as u64,
-        file.fps,
-    ))
+    let frames = (seconds * f64::from(anchor.fps)).round();
+    if !frames.is_finite() || frames <= 0.0 || frames > MAX_FRAMES {
+        return None;
+    }
+    Some((frames as u64, anchor.fps))
 }

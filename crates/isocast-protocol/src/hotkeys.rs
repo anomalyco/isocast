@@ -266,6 +266,11 @@ arguments!(ItemArgs {
     scene: String,
     item: String
 });
+/// Maximum byte length of `recording.marker`'s `args.label`.
+pub const MAX_MARKER_LABEL_BYTES: usize = 4096;
+/// Maximum byte length of `program.screenshot`'s `args.path`.
+pub const MAX_SCREENSHOT_PATH_BYTES: usize = 4096;
+
 /// `recording.marker`: a marker label, optionally shifted `back_seconds` earlier.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -362,6 +367,11 @@ impl Binding {
             "transition.take" => parse(&self.args).map(Arguments::Take),
             "recording.marker" => {
                 let args: MarkerArgs = parse(&self.args)?;
+                if args.label.len() > MAX_MARKER_LABEL_BYTES {
+                    return Err(format!(
+                        "args.label: at most {MAX_MARKER_LABEL_BYTES} bytes"
+                    ));
+                }
                 if let Some(back) = args.back_seconds
                     && (!back.is_finite() || back < 0.0)
                 {
@@ -398,6 +408,11 @@ impl Binding {
             }
             "program.screenshot" => {
                 let args: ScreenshotArgs = parse(&self.args)?;
+                if args.path.as_os_str().len() > MAX_SCREENSHOT_PATH_BYTES {
+                    return Err(format!(
+                        "args.path: at most {MAX_SCREENSHOT_PATH_BYTES} bytes"
+                    ));
+                }
                 if !args.path.is_absolute() {
                     return Err("args.path: give an absolute PNG file path".into());
                 }

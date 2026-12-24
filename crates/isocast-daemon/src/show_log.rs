@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::time::Duration;
 
@@ -63,6 +63,8 @@ enum ShowRecord {
         initial_scene: Option<String>,
         #[serde(default)]
         scene_names: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        covered: bool,
     },
     Heartbeat {
         offset_ns: i64,
@@ -94,6 +96,8 @@ enum ShowRecord {
         take: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         take_time_seconds: Option<f64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        covered: bool,
     },
     TakeStart {
         offset_ns: i64,
@@ -407,19 +411,82 @@ fn open_append(path: &Path) -> std::io::Result<File> {
     opts.open(path)
 }
 
-fn record_rows(input: impl Read) -> impl Iterator<Item = std::io::Result<ShowRecord>> {
-    // Split bytes before UTF-8 decoding: a torn code point must not hide
-    // the recovery row appended after it on the next launch.
-    BufReader::new(input).split(b'\n').filter_map(|line| {
-        let bytes = match line {
-            Ok(bytes) => bytes,
-            Err(err) => return Some(Err(err)),
-        };
-        match serde_json::from_slice::<ShowRecord>(&bytes) {
-            Ok(ShowRecord::Unknown) | Err(_) => None,
-            Ok(row) => Some(Ok(row)),
+struct RecordRows<R> {
+    reader: BufReader<R>,
+    buf: Vec<u8>,
+}
+
+impl<R: Read> Iterator for RecordRows<R> {
+    type Item = std::io::Result<ShowRecord>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // Split bytes before UTF-8 decoding with one reused, bounded buffer:
+        // a torn code point or oversized line must not hide the recovery row
+        // appended after it on the next launch.
+        let limit = (MAX_LINE_BYTES as u64) + 1;
+        loop {
+            self.buf.clear();
+            let n = match (&mut self.reader)
+                .take(limit)
+                .read_until(b'\n', &mut self.buf)
+            {
+                Ok(n) => n,
+                Err(err) => return Some(Err(err)),
+            };
+            if n == 0 {
+                return None;
+            }
+            if self.buf.len() > MAX_LINE_BYTES && !self.buf.ends_with(b"\n") {
+                loop {
+                    self.buf.clear();
+                    match (&mut self.reader)
+                        .take(limit)
+                        .read_until(b'\n', &mut self.buf)
+                    {
+                        Ok(0) => return None,
+                        Ok(_) if self.buf.ends_with(b"\n") => break,
+                        Ok(_) => {}
+                        Err(err) => return Some(Err(err)),
+                    }
+                }
+                continue;
+            }
+            let body = self.buf.strip_suffix(b"\n").unwrap_or(&self.buf);
+            if body.len() > MAX_LINE_BYTES {
+                continue;
+            }
+            match serde_json::from_slice::<ShowRecord>(body) {
+                Ok(ShowRecord::Unknown) | Err(_) => continue,
+                Ok(row) => return Some(Ok(row)),
+            }
         }
-    })
+    }
+}
+
+fn record_rows(input: impl Read) -> impl Iterator<Item = std::io::Result<ShowRecord>> {
+    RecordRows {
+        reader: BufReader::new(input),
+        buf: Vec::new(),
+    }
+}
+
+fn open_show_file(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((file, meta))
 }
 
 // Recovery retains one row at a time, even after a multi-day show. A read
@@ -546,11 +613,27 @@ struct SavedShow {
 
 const MAX_FALLBACK_BYTES: usize = 1024 * 1024;
 const MAX_RECENT_BYTES: usize = 4 * MAX_FALLBACK_BYTES;
+const MAX_SHOW_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 256 * 1024;
+const MAX_LOADED_RECORDS: usize = 100_000;
 const QUEUE_DEPTH: usize = 256;
 // Ordinary events and reader requests cannot exhaust the boundary reserve.
 const ORDINARY_LIMIT: usize = QUEUE_DEPTH - 16;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_CATALOG_BYTES: usize = 64 * 1024;
+type DoneFlag = (parking_lot::Mutex<bool>, parking_lot::Condvar);
+type CachedListItem = (u64, std::time::SystemTime, ShowListItem);
+
+fn wait_flag(flag: &DoneFlag, deadline: std::time::Instant) -> bool {
+    let mut done = flag.0.lock();
+    while !*done {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        flag.1.wait_for(&mut done, left);
+    }
+    true
+}
 // Also bound stale entries if an overloaded input queue lost a disconnect.
 const MAX_STREAMS: usize =
     (1 + isocast_protocol::MAX_EXTRA_CANVASES) * isocast_protocol::stream::MAX_DESTINATIONS;
@@ -566,6 +649,7 @@ struct Reader {
     active: Option<SavedShow>,
     recent: Vec<SavedShow>,
     live_counts: BTreeMap<String, (u64, StreamCounts)>,
+    list_cache: Arc<parking_lot::Mutex<BTreeMap<String, CachedListItem>>>,
 }
 
 struct Files {
@@ -582,7 +666,6 @@ enum DiskJob {
         pending_finals: usize,
     },
     Snapshot(mpsc::SyncSender<Reader>),
-    Shutdown(mpsc::SyncSender<()>),
 }
 
 impl Files {
@@ -594,6 +677,7 @@ impl Files {
                 active: None,
                 recent: Vec::new(),
                 live_counts: BTreeMap::new(),
+                list_cache: Arc::default(),
             },
             file: None,
             closing: BTreeMap::new(),
@@ -687,24 +771,45 @@ impl Files {
         }
         // Keep room for final counters, the loss count and a clean end even
         // when a long stretch of ordinary events exhausts the fallback.
-        let reserve = match record {
+        let reserve = match &record {
             ShowRecord::ShowEnd { .. } => 0,
             ShowRecord::LogLoss { .. } => 512,
             ShowRecord::RecordingStopped { .. }
             | ShowRecord::TakeEnd { .. }
             | ShowRecord::StreamState { .. }
             | ShowRecord::StreamSample { .. } => 2048,
+            ShowRecord::Event { kind, .. } if kind == "cover_changed" => 2048,
             _ => 16 * 1024,
         };
-        if let Some(file) = &mut self.file
-            && let Err(err) = file.write_all(&bytes)
-        {
-            self.warn(err);
+        let disk_reserve = if reserve == 16 * 1024 {
+            256 * 1024
+        } else {
+            reserve as u64
+        };
+        let current_disk = self.view.active.as_ref().map_or(0, |s| s.disk_bytes);
+        let mut disk_capped = false;
+        if let Some(file) = &mut self.file {
+            if current_disk.saturating_add(bytes.len() as u64) <= MAX_SHOW_FILE_BYTES - disk_reserve
+            {
+                if let Err(err) = file.write_all(&bytes) {
+                    self.warn(err);
+                }
+            } else {
+                disk_capped = true;
+            }
         }
         let Some(show) = self.view.active.as_mut() else {
             return;
         };
-        if self.file.is_some() {
+        if disk_capped {
+            show.omitted += 1;
+            show.disk_note.get_or_insert_with(|| {
+                format!(
+                    "Show log reached the {} MiB file limit; keeping boundary records only.",
+                    MAX_SHOW_FILE_BYTES / (1024 * 1024)
+                )
+            });
+        } else if self.file.is_some() {
             show.disk_bytes += bytes.len() as u64;
         } else if show.fallback.len() + bytes.len() <= MAX_FALLBACK_BYTES - reserve {
             Arc::make_mut(&mut show.fallback).extend_from_slice(&bytes);
@@ -793,7 +898,7 @@ impl Files {
                 let _ = file.write_all(b"\n");
                 let _ = file.write_all(line.as_bytes());
                 let _ = file.write_all(b"\n");
-                let _ = file.flush();
+                let _ = file.sync_data();
             }
         }
     }
@@ -875,12 +980,36 @@ impl Reader {
             let cached = live.or_else(|| self.recent.iter().find(|show| show.id == id));
             let path = self.dir.join(format!("{id}.jsonl"));
             if cached.is_some() || path.exists() {
+                let mut truncated = false;
                 let mut records = match cached {
                     Some(show) if show.disk_bytes == 0 => Vec::new(),
-                    _ => File::open(&path)
-                        .and_then(|f| {
-                            record_rows(f.take(cached.map_or(u64::MAX, |s| s.disk_bytes)))
-                                .collect::<std::io::Result<Vec<_>>>()
+                    _ => open_show_file(&path)
+                        .and_then(|(f, meta)| {
+                            let wanted = cached.map_or(meta.len(), |s| s.disk_bytes);
+                            let cap = wanted.min(MAX_SHOW_FILE_BYTES);
+                            if wanted > MAX_SHOW_FILE_BYTES {
+                                truncated = true;
+                            }
+                            let mut out = Vec::new();
+                            let mut last_heartbeat: Option<i64> = None;
+                            for row in record_rows(f.take(cap)) {
+                                let row = row?;
+                                if let ShowRecord::Heartbeat { offset_ns } = row {
+                                    last_heartbeat = Some(
+                                        last_heartbeat.map_or(offset_ns, |m| m.max(offset_ns)),
+                                    );
+                                    continue;
+                                }
+                                if out.len() >= MAX_LOADED_RECORDS {
+                                    truncated = true;
+                                    break;
+                                }
+                                out.push(row);
+                            }
+                            if let Some(offset_ns) = last_heartbeat {
+                                out.push(ShowRecord::Heartbeat { offset_ns });
+                            }
+                            Ok(out)
                         })
                         .map_err(|err| RpcError {
                             code: RpcError::FAILED,
@@ -889,13 +1018,28 @@ impl Reader {
                 };
                 let mut extra_note = cached.and_then(|s| s.disk_note.clone());
                 if let Some(show) = cached {
-                    records.extend(record_rows(show.fallback.as_slice()).map_while(Result::ok));
+                    if !truncated {
+                        for row in record_rows(show.fallback.as_slice()).map_while(Result::ok) {
+                            if records.len() >= MAX_LOADED_RECORDS {
+                                truncated = true;
+                                break;
+                            }
+                            records.push(row);
+                        }
+                    }
                     if show.omitted != 0 {
                         extra_note.get_or_insert_default().push_str(&format!(
                             " Memory limit reached; omitted {} events.",
                             show.omitted
                         ));
                     }
+                }
+                if truncated {
+                    let note = extra_note.get_or_insert_default();
+                    if !note.is_empty() {
+                        note.push(' ');
+                    }
+                    note.push_str("Show log exceeded the read limit; later events were omitted.");
                 }
                 return Ok(LoadedShow {
                     records,
@@ -948,10 +1092,39 @@ impl Reader {
         let ids = self.all_show_ids();
         let total = ids.len();
         let mut shows = Vec::new();
-        for (id, _) in ids.into_iter().take(limit) {
+        for (id, is_live) in ids.into_iter().take(limit) {
+            let cacheable = !is_live && !self.recent.iter().any(|s| s.id == id);
+            let stamp = if cacheable {
+                fs::symlink_metadata(self.dir.join(format!("{id}.jsonl")))
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| Some((m.len(), m.modified().ok()?)))
+            } else {
+                None
+            };
+            if let Some((len, mtime)) = stamp
+                && let Some(item) = self
+                    .list_cache
+                    .lock()
+                    .get(&id)
+                    .filter(|(l, t, _)| *l == len && *t == mtime)
+                    .map(|(_, _, item)| item.clone())
+            {
+                shows.push(item);
+                continue;
+            }
             if let Ok(loaded) = self.load_show(Some(&id), now_ns)
                 && let Some(item) = summarize_list_item(&loaded)
             {
+                if let Some((len, mtime)) = stamp
+                    && item.status != ShowStatus::Live
+                {
+                    let mut cache = self.list_cache.lock();
+                    if cache.len() >= MAX_LIST_LIMIT {
+                        cache.pop_first();
+                    }
+                    cache.insert(id, (len, mtime, item.clone()));
+                }
                 shows.push(item);
             }
         }
@@ -1005,6 +1178,7 @@ struct Queue<T> {
     tx: mpsc::SyncSender<T>,
     pending: Arc<AtomicUsize>,
     lost: Arc<AtomicU64>,
+    done: Arc<DoneFlag>,
 }
 
 impl<T: Send + 'static> Queue<T> {
@@ -1017,30 +1191,96 @@ impl<T: Send + 'static> Queue<T> {
         let queued = pending.clone();
         let lost = Arc::new(AtomicU64::new(0));
         let losses = lost.clone();
+        let done: Arc<DoneFlag> = Arc::default();
+        let finished = done.clone();
+        let label = name.to_string();
         if let Err(err) = std::thread::Builder::new()
-            .name(name.into())
+            .name(label.clone())
             .spawn(move || {
-                let mut handle = init(losses);
-                for msg in rx {
-                    queued.fetch_sub(1, Ordering::Relaxed);
-                    if !handle(msg) {
-                        break;
+                match isocast_diagnostics::contain(&label, || init(losses)) {
+                    Ok(mut handle) => {
+                        for msg in rx {
+                            queued.fetch_sub(1, Ordering::Release);
+                            match isocast_diagnostics::contain(&label, || handle(msg)) {
+                                Ok(true) => {}
+                                Ok(false) => break,
+                                Err(message) => {
+                                    isocast_diagnostics::diagnostic!(
+                                        "warn";
+                                        "show log: {message}"
+                                    );
+                                }
+                            }
+                        }
+                        // Drop `handle` (and any downstream queue sender it
+                        // owns) before signalling exit.
+                        drop(handle);
+                    }
+                    Err(message) => {
+                        isocast_diagnostics::diagnostic!("warn"; "show log: {message}");
                     }
                 }
+                *finished.0.lock() = true;
+                finished.1.notify_all();
             })
         {
             isocast_diagnostics::diagnostic!("warn"; "show log: could not start {name}: {err}");
+            *done.0.lock() = true;
+            done.1.notify_all();
         }
-        Self { tx, pending, lost }
+        Self {
+            tx,
+            pending,
+            lost,
+            done,
+        }
+    }
+
+    fn try_offer(&self, msg: T, limit: usize) -> Result<(), mpsc::TrySendError<T>> {
+        // Reserve below `limit` via CAS so concurrent ordinary senders never
+        // momentarily overshoot into the boundary reserve.
+        let mut current = self.pending.load(Ordering::Relaxed);
+        loop {
+            if current >= limit {
+                return Err(mpsc::TrySendError::Full(msg));
+            }
+            match self.pending.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        match self.tx.try_send(msg) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.pending.fetch_sub(1, Ordering::Release);
+                Err(err)
+            }
+        }
     }
 
     fn offer(&self, msg: T, limit: usize) -> bool {
-        let n = self.pending.fetch_add(1, Ordering::Relaxed);
-        if n < limit && self.tx.try_send(msg).is_ok() {
-            return true;
+        self.try_offer(msg, limit).is_ok()
+    }
+
+    fn offer_until(&self, mut msg: T, limit: usize, deadline: std::time::Instant) -> bool {
+        loop {
+            match self.try_offer(msg, limit) {
+                Ok(()) => return true,
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    msg = returned;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
         }
-        self.pending.fetch_sub(1, Ordering::Relaxed);
-        false
     }
 
     fn send(&self, msg: T, limit: usize) -> bool {
@@ -1084,6 +1324,7 @@ impl ActiveShow {
 struct ShowStore {
     disk: Queue<DiskJob>,
     active: Option<ActiveShow>,
+    active_flag: Arc<AtomicBool>,
     // Superseded sender generation -> original show, even across a restart.
     draining: BTreeMap<u64, i64>,
     cached_ctx: ShowContext,
@@ -1104,10 +1345,6 @@ impl ShowStore {
                     DiskJob::Snapshot(reply) => {
                         let _ = reply.try_send(files.view.clone());
                     }
-                    DiskJob::Shutdown(reply) => {
-                        let _ = reply.try_send(());
-                        return false;
-                    }
                 }
                 true
             })
@@ -1115,6 +1352,7 @@ impl ShowStore {
         Self {
             disk,
             active: None,
+            active_flag: Arc::default(),
             draining: BTreeMap::new(),
             cached_ctx: ShowContext::default(),
             input_lost: Arc::default(),
@@ -1133,7 +1371,7 @@ impl ShowStore {
         }
         // Even a stream of lifecycle changes leaves room for the final
         // loss count and a clean end. A new header needs the same reserve.
-        let limit = match record {
+        let limit = match &record {
             ShowRecord::ShowEnd { .. } | ShowRecord::LogLoss { .. } => QUEUE_DEPTH,
             ShowRecord::ShowStart { .. }
             | ShowRecord::TakeStart { .. }
@@ -1143,6 +1381,7 @@ impl ShowStore {
             | ShowRecord::StreamSample { .. }
             | ShowRecord::StreamMediaBase { .. }
             | ShowRecord::TakePause { .. } => QUEUE_DEPTH - 2,
+            ShowRecord::Event { kind, .. } if kind == "cover_changed" => QUEUE_DEPTH - 2,
             _ => ORDINARY_LIMIT,
         };
         let pending_finals = if matches!(record, ShowRecord::ShowEnd { .. }) {
@@ -1205,10 +1444,12 @@ impl ShowStore {
             profile: ctx.profile.clone(),
             initial_scene,
             scene_names: ctx.scene_names.clone(),
+            covered: ctx.covered,
         });
         if let Some(show) = &mut self.active {
             show.header_queued = queued;
         }
+        self.active_flag.store(queued, Ordering::Release);
         if ctx.covered {
             self.on_cover(origin_ns, true, None);
         }
@@ -1236,6 +1477,55 @@ impl ShowStore {
             reason: None,
         });
         self.active = None;
+        self.active_flag.store(false, Ordering::Release);
+    }
+
+    /// Close the active show during graceful shutdown, retrying enqueue on a
+    /// full disk queue within `deadline` so `LogLoss` and `ShowEnd` are not
+    /// silently dropped.
+    fn finish_active_until(&mut self, at_ns: i64, wall_at: String, deadline: std::time::Instant) {
+        let Some(active) = self.active.take() else {
+            self.active_flag.store(false, Ordering::Release);
+            return;
+        };
+        self.active_flag.store(false, Ordering::Release);
+        if !active.header_queued {
+            return;
+        }
+        let count = self
+            .input_lost
+            .swap(0, Ordering::Relaxed)
+            .saturating_add(self.disk.lost.swap(0, Ordering::Relaxed));
+        if count != 0 {
+            let _ = self.disk.offer_until(
+                DiskJob::Row {
+                    origin_ns: active.origin_ns,
+                    record: ShowRecord::LogLoss { count },
+                    pending_finals: 0,
+                },
+                QUEUE_DEPTH,
+                deadline,
+            );
+        }
+        let pending_finals = self
+            .draining
+            .values()
+            .filter(|&&origin| origin == active.origin_ns)
+            .count();
+        let _ = self.disk.offer_until(
+            DiskJob::Row {
+                origin_ns: active.origin_ns,
+                record: ShowRecord::ShowEnd {
+                    offset_ns: active.offset_ns(at_ns).max(0),
+                    ended_at: wall_at,
+                    status: ShowStatus::Finished,
+                    reason: None,
+                },
+                pending_finals,
+            },
+            QUEUE_DEPTH,
+            deadline,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1511,7 +1801,11 @@ impl ShowStore {
                 scene_names: ctx.scene_names.clone(),
             });
         }
+        // Only startup (`start_show_log`) and `record_cover` own `covered`;
+        // setup snapshots captured under daemon state can race `set_cover`.
+        let covered = self.cached_ctx.covered;
         self.cached_ctx.clone_from(ctx);
+        self.cached_ctx.covered = covered;
         self.refresh_visible_scene(at_ns);
     }
 
@@ -1536,6 +1830,7 @@ impl ShowStore {
             clamped: target < 0,
             take,
             take_time_seconds,
+            covered: self.cached_ctx.covered,
         })
         .then(|| (active.id.clone(), round_ms(offset_ns as f64 / 1e9)))
     }
@@ -1566,10 +1861,14 @@ impl ShowStore {
         let Some(active) = self.active.as_mut() else {
             return;
         };
-        if active.alert_count >= MAX_SHOW_ALERTS {
-            return;
+        // Cover transitions drive chapter privacy filtering, so an alert storm
+        // must never drop them (`parse_show` still caps `summary.alerts`).
+        if kind != "cover_changed" {
+            if active.alert_count >= MAX_SHOW_ALERTS {
+                return;
+            }
+            active.alert_count += 1;
         }
-        active.alert_count += 1;
         let offset_ns = active.offset_ns(at_ns);
         self.append(ShowRecord::Event {
             offset_ns,
@@ -1701,6 +2000,7 @@ struct MarkerRow {
     clamped: bool,
     take: Option<u32>,
     take_time_seconds: Option<f64>,
+    covered: bool,
 }
 
 struct PauseSpan {
@@ -1846,6 +2146,7 @@ fn parse_show(loaded: &LoadedShow) -> Option<ParsedShow> {
         profile,
         initial_scene,
         scene_names,
+        covered: initially_covered,
         ..
     } = loaded.records.first()?
     else {
@@ -1873,6 +2174,9 @@ fn parse_show(loaded: &LoadedShow) -> Option<ParsedShow> {
     let mut warnings = Vec::new();
     let mut alerts = Vec::new();
     let mut cover_changes = Vec::new();
+    if *initially_covered {
+        cover_changes.push((0, true));
+    }
     let mut takes: Vec<TakeTrack> = Vec::new();
     let mut streams: Vec<StreamTrack> = Vec::new();
     let mut pauses: Vec<PauseSpan> = Vec::new();
@@ -1937,6 +2241,7 @@ fn parse_show(loaded: &LoadedShow) -> Option<ParsedShow> {
                 clamped,
                 take,
                 take_time_seconds,
+                covered,
             } => {
                 markers.push(MarkerRow {
                     placed_offset_ns: *placed_offset_ns,
@@ -1946,6 +2251,7 @@ fn parse_show(loaded: &LoadedShow) -> Option<ParsedShow> {
                     clamped: *clamped,
                     take: *take,
                     take_time_seconds: *take_time_seconds,
+                    covered: *covered,
                 });
             }
             ShowRecord::TakeStart {
@@ -2199,12 +2505,14 @@ fn parse_show(loaded: &LoadedShow) -> Option<ParsedShow> {
                         .unwrap_or(summary != "Uncovered");
                     cover_changes.push((*offset_ns, on));
                 }
-                alerts.push(ShowAlert {
-                    time_seconds: round_ms(*offset_ns as f64 / 1e9),
-                    kind: kind.clone(),
-                    summary: summary.clone(),
-                    data: data.clone(),
-                });
+                if alerts.len() < MAX_SHOW_ALERTS {
+                    alerts.push(ShowAlert {
+                        time_seconds: round_ms(*offset_ns as f64 / 1e9),
+                        kind: kind.clone(),
+                        summary: summary.clone(),
+                        data: data.clone(),
+                    });
+                }
             }
             ShowRecord::ShowEnd {
                 offset_ns,
@@ -2702,6 +3010,7 @@ fn build_section_chapters(
         for m in &parsed.markers {
             if m.offset_ns < section_start_ns
                 || m.offset_ns >= section_end_ns
+                || m.covered
                 || parsed.covered_at(m.offset_ns)
                 || parsed.covered_at(m.placed_offset_ns)
             {
@@ -2980,6 +3289,8 @@ fn invalid(message: impl Into<String>) -> RpcError {
 #[derive(Default)]
 pub(crate) struct ShowLog {
     queue: OnceLock<Queue<Change>>,
+    disk_done: OnceLock<Arc<DoneFlag>>,
+    active: Arc<AtomicBool>,
 }
 
 type Change = Box<dyn FnOnce(&mut ShowStore) -> bool + Send>;
@@ -3004,6 +3315,8 @@ impl ShowLog {
     pub(crate) fn start(&self, dir: PathBuf, initial_ctx: ShowContext, daemon: Weak<Daemon>) {
         let mut store = ShowStore::open(dir, MAX_SAVED_SHOWS, daemon);
         store.cached_ctx = initial_ctx;
+        store.active_flag = self.active.clone();
+        let _ = self.disk_done.set(store.disk.done.clone());
         let queue = Queue::spawn("show-clock", move |lost| {
             store.input_lost = lost;
             Box::new(move |change: Change| change(&mut store))
@@ -3030,6 +3343,9 @@ impl ShowLog {
     /// Called by the idle monitor. Skip the checkpoint under pressure:
     /// a heartbeat must not compete with actual events or count as a loss.
     pub(crate) fn heartbeat(&self) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
         let at = now().as_nanos();
         if let Some(queue) = self.queue.get() {
             queue.offer(
@@ -3057,18 +3373,26 @@ impl ShowLog {
         let Some(queue) = self.queue.get() else {
             return;
         };
-        let (tx, rx) = mpsc::sync_channel(1);
+        // Graceful daemon shutdown only, after all media outputs have stopped.
+        // Share one 2 s budget across enqueueing the close, exiting `show-clock`
+        // (which drops the sole `show-files` sender, needing no queue slot),
+        // and draining/syncing `show-files`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let at = now().as_nanos();
-        queue.send(
+        let sent = queue.offer_until(
             Box::new(move |store| {
-                store.finish_active(at, wall_now());
-                store.disk.offer(DiskJob::Shutdown(tx), QUEUE_DEPTH);
+                store.finish_active_until(at, wall_now(), deadline);
                 false
             }),
             QUEUE_DEPTH,
+            deadline,
         );
-        // Graceful daemon shutdown only, after all media outputs have stopped.
-        let _ = rx.recv_timeout(Duration::from_secs(2));
+        if sent {
+            let _ = wait_flag(&queue.done, deadline);
+            if let Some(disk_done) = self.disk_done.get() {
+                let _ = wait_flag(disk_done, deadline);
+            }
+        }
     }
 
     pub(crate) fn record_take_start(
@@ -4450,8 +4774,10 @@ mod tests {
                 tx,
                 pending: Arc::default(),
                 lost: Arc::default(),
+                done: Arc::default(),
             },
             active: None,
+            active_flag: Arc::default(),
             draining: BTreeMap::new(),
             cached_ctx: ShowContext::default(),
             input_lost: Arc::default(),
@@ -4862,6 +5188,96 @@ mod tests {
         assert_eq!(summary.dropped_frames.recording, 4);
         assert_eq!(summary.dropped_frames.total, 4);
         assert_eq!(summary.dropped_frames.audio_dropouts, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_survives_alert_storm_and_setup_change_and_queue_guards_hold() {
+        let dir = temp_dir("cover-storm");
+        let mut store = ShowStore::open(dir.clone(), 10, Weak::new());
+        let mut c = ctx(&[("a", "Intro"), ("b", "Demo"), ("brb", "Break")], "a");
+        c.cover_scene = Some("brb".into());
+        store.on_take_start(0, wall_now(), &c, 1, None, None, None);
+        for i in 0..MAX_SHOW_ALERTS + 20 {
+            store.on_notable_event(SEC, "cue_fired".into(), format!("n{i}"), Value::Null);
+            if i % 100 == 99 {
+                drop(store.reader());
+            }
+        }
+        drop(store.reader());
+        store.on_cover(20 * SEC, true, Some("secret".into()));
+        // Stale setup snapshot with covered = false must not clear Cover.
+        c.covered = false;
+        c.current_scene = Some("b".into());
+        store.on_setup_changed(25 * SEC, &c);
+        assert!(store.cached_ctx.covered);
+        store.on_marker(30 * SEC, 30 * SEC, "TopSecret".into(), None, None);
+        store.on_cover(40 * SEC, false, None);
+        // Backdated marker placed after Uncover targeting the covered window.
+        store.on_marker(
+            45 * SEC,
+            30 * SEC,
+            "BackdatedSecret".into(),
+            Some(15.0),
+            None,
+        );
+        store.on_marker(55 * SEC, 55 * SEC, "Public".into(), None, None);
+        store.on_recording_stopped(70 * SEC, wall_now(), "");
+        let view = store.reader();
+        let summary = view.get(Default::default(), 70 * SEC).unwrap();
+        assert_eq!(summary.alerts.len(), MAX_SHOW_ALERTS);
+        let ch = view.chapters(Default::default(), 70 * SEC).unwrap();
+        assert!(!ch.text.contains("TopSecret") && !ch.text.contains("BackdatedSecret"));
+        assert!(ch.text.contains("Public"), "{}", ch.text);
+        assert_eq!(
+            view.list(Default::default(), 70 * SEC).unwrap().shows.len(),
+            1
+        );
+        assert_eq!(
+            view.list(Default::default(), 70 * SEC).unwrap().shows.len(),
+            1
+        );
+
+        // Queue::offer preserves boundary reserve, contains panics, and drains on drop.
+        let (tx, _rx) = mpsc::sync_channel::<u32>(QUEUE_DEPTH);
+        let q = Queue {
+            tx,
+            pending: Arc::new(AtomicUsize::new(ORDINARY_LIMIT)),
+            lost: Arc::default(),
+            done: Arc::default(),
+        };
+        assert!(!q.offer(1, ORDINARY_LIMIT));
+        assert_eq!(q.pending.load(Ordering::Relaxed), ORDINARY_LIMIT);
+        assert!(q.offer(2, QUEUE_DEPTH - 2));
+
+        let (out_tx, out_rx) = mpsc::sync_channel(2);
+        let worker = Queue::spawn("show-panic-test", move |_| {
+            Box::new(move |n: u32| {
+                if n == 0 {
+                    panic!("boom");
+                }
+                let _ = out_tx.send(n);
+                true
+            })
+        });
+        assert!(worker.offer(0, QUEUE_DEPTH));
+        assert!(worker.offer(42, QUEUE_DEPTH));
+        assert_eq!(out_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 42);
+        let done = worker.done.clone();
+        drop(worker);
+        assert!(wait_flag(
+            &done,
+            std::time::Instant::now() + Duration::from_secs(2)
+        ));
+
+        // Idle heartbeat does not enqueue work; stop drains cleanly.
+        let log = ShowLog::default();
+        log.start(dir.join("log"), ShowContext::default(), Weak::new());
+        assert!(!log.active.load(Ordering::Acquire));
+        log.heartbeat();
+        log.stop();
+        assert!(*log.disk_done.get().unwrap().0.lock());
 
         let _ = fs::remove_dir_all(&dir);
     }

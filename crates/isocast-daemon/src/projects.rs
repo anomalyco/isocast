@@ -10,6 +10,7 @@ use isocast_protocol::project::{
 };
 
 use crate::Daemon;
+use crate::roots::Access;
 
 fn invalid(message: impl Into<String>) -> RpcError {
     RpcError {
@@ -47,9 +48,10 @@ const DEFAULT_LIMIT: u32 = 100;
 /// The recordings folder a recording asked to write into `folder` uses:
 /// the folder holding it, if it is a project's; else `folder` itself.
 pub(crate) fn root_of(folder: &Path) -> PathBuf {
-    match project::read(folder) {
-        Some(_) => folder.parent().unwrap_or(folder).to_path_buf(),
-        None => folder.to_path_buf(),
+    if folder.symlink_metadata().is_ok_and(|m| m.is_dir()) && project::read(folder).is_some() {
+        folder.parent().unwrap_or(folder).to_path_buf()
+    } else {
+        folder.to_path_buf()
     }
 }
 
@@ -123,9 +125,17 @@ impl Daemon {
         state.session.as_ref().and_then(|s| s.project.clone())
     }
 
+    /// The recordings folders the current caller is allowed to read.
+    fn visible_recording_roots(&self) -> Vec<PathBuf> {
+        self.recording_roots()
+            .into_iter()
+            .filter(|root| self.check_path("folder", root, Access::Read).is_ok())
+            .collect()
+    }
+
     /// See [`Method::ListProjects`](isocast_protocol::api::Method::ListProjects).
     pub(crate) fn list_projects(&self, params: ListProjectsParams) -> Projects {
-        let folders = self.recording_roots();
+        let folders = self.visible_recording_roots();
         let recording = self.recording_project().map(|p| p.folder);
         let mut found: Vec<_> = folders
             .iter()
@@ -147,7 +157,7 @@ impl Daemon {
 
     /// The project with id `id`: its folder and file.
     fn find_project(&self, id: &str) -> Result<(PathBuf, project::ProjectFile), RpcError> {
-        let roots = self.recording_roots();
+        let roots = self.visible_recording_roots();
         let mut all: Vec<_> = roots.iter().flat_map(|root| project::scan(root)).collect();
         if let Some(at) = all.iter().position(|(_, file)| file.id == id) {
             return Ok(all.swap_remove(at));
@@ -179,6 +189,13 @@ impl Daemon {
         // so neither sees the other half done.
         let _projects = self.projects.lock();
         let (folder, file) = self.find_project(&params.project)?;
+        self.check_path("project", &folder, Access::Write)?;
+        if !project::valid_prefix(&file.prefix) {
+            return Err(invalid(format!(
+                "project: {:?} has an unsafe folder prefix {:?}",
+                file.id, file.prefix
+            )));
+        }
         if self
             .recording_project()
             .is_some_and(|p| same_folder(&p.folder, &folder))
@@ -198,13 +215,28 @@ impl Daemon {
                 notes: vec!["it already has that name".into()],
             });
         }
-        let root = folder.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let Some(root) = folder.parent().map(Path::to_path_buf) else {
+            return Err(invalid(format!(
+                "project: {} has no parent folder",
+                folder.display()
+            )));
+        };
         let mut renamed = None;
         for n in 1..100u32 {
             let target = match n {
                 1 => root.join(format!("{} {name}", file.prefix)),
                 n => root.join(format!("{} {name} {n}", file.prefix)),
             };
+            if target.parent() != Some(root.as_path()) {
+                return Err(invalid(format!(
+                    "name: renamed folder would leave {}",
+                    root.display()
+                )));
+            }
+            if target.symlink_metadata().is_ok() {
+                continue;
+            }
+            self.check_path("name", &target, Access::Write)?;
             match rename_exclusive(&folder, &target) {
                 Ok(()) => {
                     if n > 1 {

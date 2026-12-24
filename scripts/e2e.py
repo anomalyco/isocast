@@ -5045,11 +5045,24 @@ def attempt(fn):
         fn(); return "ok"
     except OSError as err:
         return f"denied: {err.strerror}"
-for _ in range(200):
-    project = call("list_projects")["result"]["projects"][0]
-    if project["files"]:
-        break
-    time.sleep(0.05)
+target_path = os.path.join(os.environ["ISOCAST_PLUGIN_DIR"], "target.json")
+data_target = os.path.join(data, "target.json")
+if os.path.exists(target_path):
+    for _ in range(600):
+        src = data_target if os.path.exists(data_target) else target_path
+        with open(src) as inp:
+            project = json.load(inp)
+        if project.get("files"):
+            break
+        time.sleep(0.05)
+    listed = call("list_projects")["result"]["projects"]
+else:
+    for _ in range(200):
+        listed = call("list_projects")["result"]["projects"]
+        project = listed[0]
+        if project["files"]:
+            break
+        time.sleep(0.05)
 media = project["files"][0]
 mine = os.path.join(project["folder"], os.environ["ISOCAST_PLUGIN_ID"] + "-note.txt")
 results = {
@@ -5071,6 +5084,7 @@ results = {
     "rewrite_own_file": attempt(lambda: open(mine, "a").write("more\n")),
     "create_in_fake_project": attempt(lambda: open(os.path.join(os.path.dirname(project["folder"]),
                                                                "2026-01-01 00-00-00 Fake", "x.txt"), "x").write("x")),
+    "listed_count": len(listed),
     "folder": project["folder"],
 }
 with open(os.path.join(data, "results.json"), "w") as out:
@@ -5094,6 +5108,9 @@ def scenario_plugin_files(e, cfg, evidence):
         folder = e.root / name
         folder.mkdir()
         (folder / "probe.py").write_text(PLUGIN_PROBE)
+        if grant is None:
+            write_json(folder / "target.json",
+                       {"folder": str(path.parent), "files": [str(f) for f in media]})
         permissions = {"methods": ["list_projects"]}
         if grant:
             permissions["recordings"] = grant
@@ -5111,6 +5128,7 @@ def scenario_plugin_files(e, cfg, evidence):
         evidence.setdefault("asked", {})[name] = added.get("plugin", {}).get("granted")
     evidence["results"] = results
     none, read, write = results["none"], results["read"], results["write"]
+    require(none["listed_count"] == 0, f"no grant could list recording projects: {none}")
     require(none["read_media"].startswith("denied") and none["list_folder"].startswith("denied"),
             f"no grant could read recordings: {none}")
     require(read["read_media"] == "ok" and read["list_folder"] == "ok", f"read grant can't read: {read}")
@@ -5184,7 +5202,13 @@ def scenario_plugin_files(e, cfg, evidence):
     # A recordings folder used for the first time: every sandboxed plugin
     # starts again with it in its rules.
     second_root = e.root / "recordings2"
+    none_target = e.root / "plugins" / "probe-none" / "data" / "target.json"
+    write_json(none_target, {"files": []})
     started = e.rpc("start", {"seconds": 2, "folder": str(second_root)})
+    none_tmp = none_target.with_suffix(".json.tmp")
+    write_json(none_tmp, {"folder": str(Path(started["manifest"]).parent),
+                          "files": started["files"]})
+    os.replace(none_tmp, none_target)
     for g in out:
         until(lambda: out[g].exists() and out[g].read_text(), 30, f"{g} probe restarted")
     time.sleep(0.2)
@@ -5195,6 +5219,8 @@ def scenario_plugin_files(e, cfg, evidence):
     require(reruns["read"]["read_media"] == "ok" and reruns["write"]["read_media"] == "ok"
             and reruns["write"]["create_file"] == "ok",
             f"a grant can't use a recordings folder first used after it started: {reruns}")
+    require(reruns["none"]["listed_count"] == 0,
+            f"no grant could list a new recordings folder's project: {reruns['none']}")
     require(reruns["none"]["read_media"].startswith("denied"),
             f"no grant could read a new recordings folder: {reruns['none']}")
     until(lambda: finished(Path(started["manifest"])), 40, "take in the new recordings folder")
