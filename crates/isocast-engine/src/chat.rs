@@ -17,7 +17,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
 use isocast_protocol::ChatSource;
-use parking_lot::Mutex;
+
+use crate::record::Lock;
 
 /// Twitch's chat servers, over a WebSocket.
 const TWITCH: &str = "wss://irc-ws.chat.twitch.tv";
@@ -98,7 +99,7 @@ fn html(chat: &ChatSource, channel: &str, socket: &str) -> String {
 /// What the page has said, shared with the source's status.
 #[derive(Default)]
 pub(crate) struct Said {
-    state: Mutex<State>,
+    state: Lock<State>,
 }
 
 #[derive(Default)]

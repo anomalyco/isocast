@@ -318,9 +318,9 @@ impl Drop for EncoderPressure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::Mutex;
+    use crate::record::Lock;
 
-    static LOCK: Mutex<()> = Mutex::new(());
+    static LOCK: Lock<()> = Lock::new(());
 
     #[test]
     fn stale_pressure_clears_after_idle_window_and_recovers_iso_and_vertical() {

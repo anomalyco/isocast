@@ -123,9 +123,8 @@ pub struct Gpu {
     ycbcr_10bit: bool,
     #[cfg(windows)]
     warmup_done: Arc<AtomicBool>,
-    // Kept as `parking_lot::Mutex` for `record/program.rs`'s `.lock().take()`.
     #[cfg(windows)]
-    pub(crate) first_canvas: Arc<parking_lot::Mutex<Option<crate::record::CanvasPasses>>>,
+    pub(crate) first_canvas: Arc<crate::record::Lock<Option<crate::record::CanvasPasses>>>,
     // wgpu-hal 30 shares one IDxcCompiler3 within an instance. Serialize
     // actual builds across clones too (e.g. independent scene viewers).
     // On CPU adapters, competing compiler workers also starve WARP's queue.

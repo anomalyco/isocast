@@ -1377,7 +1377,7 @@ pub(crate) fn open_with_claims<P: Platform>(
     timeline: &Arc<Timeline>,
     data: &Arc<DataStore>,
     budget: SourceOpenBudget,
-    claims: Option<Arc<parking_lot::Mutex<DeviceClaims>>>,
+    claims: Option<Arc<crate::record::Lock<DeviceClaims>>>,
 ) -> Result<Opened<P>> {
     let kind = setup.source(id).map(|s| &s.kind);
     let permission = kind.and_then(|kind| platform.source_permission(kind));
@@ -1484,7 +1484,7 @@ fn open_native<P: Platform>(
     id: &str,
     timeline: &Arc<Timeline>,
     data: &Arc<DataStore>,
-    claims: Option<&Arc<parking_lot::Mutex<DeviceClaims>>>,
+    claims: Option<&Arc<crate::record::Lock<DeviceClaims>>>,
 ) -> Result<Opened<P>> {
     let Some(source) = setup.source(id) else {
         let ids: Vec<&str> = setup.sources.iter().map(|s| s.id.as_str()).collect();
