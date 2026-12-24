@@ -10,7 +10,6 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
 use std::sync::Arc;
 
 use isocast_protocol::Container;
@@ -71,19 +70,27 @@ pub(crate) fn size(clip: &Clip) -> u64 {
     media + 16 * (clip.video.len() + clip.audio.len()) as u64 + 4096
 }
 
-/// Write `clip` to `path`, which must not exist. Returns its size.
-pub(crate) fn write(path: &Path, clip: &Clip, container: Container) -> std::io::Result<u64> {
+/// Write `clip` to a newly created `file` and sync it. Returns its size.
+pub(crate) fn write(file: File, clip: &Clip, container: Container) -> std::io::Result<u64> {
     let mov = container == Container::Mov;
     let Some(&(start, _, _)) = clip.video.first() else {
         return Err(std::io::Error::other("a replay needs at least one picture"));
     };
+    let scale = video_timescale(clip.fps);
+    let video_duration = video_total(clip, start, scale) as u32;
+    // Skip audio samples when no audio falls inside the video (for example a
+    // single pre-roll frame) so `moov` omits the track and `mdat` stays clean.
+    let audio = if audio_edit(clip, start, scale, video_duration).is_some() {
+        clip.audio.as_slice()
+    } else {
+        &[]
+    };
     let media: u64 = clip.video.iter().map(|s| s.2.len() as u64).sum::<u64>()
-        + clip.audio.iter().map(|s| s.1.len() as u64).sum::<u64>();
+        + audio.iter().map(|s| s.1.len() as u64).sum::<u64>();
     let wide = media + (64 << 20) > u64::from(u32::MAX);
 
     // Samples in time order: (time, is video, index).
-    let mut order: Vec<(i64, bool, usize)> =
-        Vec::with_capacity(clip.video.len() + clip.audio.len());
+    let mut order: Vec<(i64, bool, usize)> = Vec::with_capacity(clip.video.len() + audio.len());
     order.extend(
         clip.video
             .iter()
@@ -91,7 +98,7 @@ pub(crate) fn write(path: &Path, clip: &Clip, container: Container) -> std::io::
             .map(|(i, s)| (s.0.as_nanos(), true, i)),
     );
     order.extend(
-        clip.audio
+        audio
             .iter()
             .enumerate()
             .map(|(i, s)| (s.0.as_nanos(), false, i)),
@@ -104,24 +111,23 @@ pub(crate) fn write(path: &Path, clip: &Clip, container: Container) -> std::io::
     let build = |video_offsets: &[u64], audio_offsets: &[u64]| {
         moov(clip, start, mov, wide, video_offsets, audio_offsets)
     };
-    let placeholder_moov = build(&vec![0; clip.video.len()], &vec![0; clip.audio.len()]);
+    let placeholder_moov = build(&vec![0; clip.video.len()], &vec![0; audio.len()]);
     let mdat_header = if wide { 16 } else { 8 };
     let mut offset = (ftyp.len() + placeholder_moov.len() + mdat_header) as u64;
     let mut video_offsets = vec![0; clip.video.len()];
-    let mut audio_offsets = vec![0; clip.audio.len()];
+    let mut audio_offsets = vec![0; audio.len()];
     for &(_, video, i) in &order {
         if video {
             video_offsets[i] = offset;
             offset += clip.video[i].2.len() as u64;
         } else {
             audio_offsets[i] = offset;
-            offset += clip.audio[i].1.len() as u64;
+            offset += audio[i].1.len() as u64;
         }
     }
     let moov = build(&video_offsets, &audio_offsets);
     debug_assert_eq!(moov.len(), placeholder_moov.len());
 
-    let file = File::create_new(path)?;
     let mut out = BufWriter::with_capacity(1 << 20, file);
     out.write_all(&ftyp)?;
     out.write_all(&moov)?;
@@ -137,7 +143,7 @@ pub(crate) fn write(path: &Path, clip: &Clip, container: Container) -> std::io::
         if video {
             out.write_all(&clip.video[i].2)?;
         } else {
-            out.write_all(&clip.audio[i].1)?;
+            out.write_all(&audio[i].1)?;
         }
     }
     let file = out.into_inner().map_err(|err| err.into_error())?;
@@ -415,6 +421,43 @@ fn roll(frames: u32) -> Vec<u8> {
     concat(&[boxed(b"sgpd", &sgpd), full(b"sbgp", 0, &sbgp)])
 }
 
+fn video_total(clip: &Clip, start: Time, scale: u32) -> i64 {
+    let last = clip
+        .video
+        .last()
+        .map_or(0, |s| units(s.0.as_nanos() - start.as_nanos(), scale));
+    units(clip.end.as_nanos() - start.as_nanos(), scale).max(last + 1)
+}
+
+/// `(empty, segment, media_time)` for the audio edit list, or `None` when
+/// `segment == 0` (avoiding a degenerate `elst` with zero duration or
+/// `media_time >= mdhd.duration`).
+fn audio_edit(
+    clip: &Clip,
+    start: Time,
+    scale: u32,
+    video_duration: u32,
+) -> Option<(u32, u32, u32)> {
+    let &(first, _) = clip.audio.first()?;
+    let frames = clip.audio.len() as u32;
+    let media_duration = frames * AAC_FRAME;
+    // Where the media starts against the video, in samples: positive
+    // skips the media's head (its priming frame), negative waits.
+    let skip = units(start.as_nanos() - first.as_nanos(), SAMPLE_RATE);
+    let (empty, media_time) = if skip >= 0 {
+        (0, u32::try_from(skip).unwrap_or(u32::MAX))
+    } else {
+        let wait = units(first.as_nanos() - start.as_nanos(), scale);
+        (u32::try_from(wait).unwrap_or(u32::MAX), 0)
+    };
+    // The edit can't run past the audio there is.
+    let left = i64::from(media_duration.saturating_sub(media_time));
+    let available = units(left * 1_000_000_000 / i64::from(SAMPLE_RATE), scale);
+    let available = u32::try_from(available).unwrap_or(u32::MAX);
+    let segment = video_duration.saturating_sub(empty).min(available);
+    (segment > 0).then_some((empty, segment, media_time))
+}
+
 fn moov(
     clip: &Clip,
     start: Time,
@@ -431,7 +474,7 @@ fn moov(
         .iter()
         .map(|s| units(since(s.0), scale))
         .collect();
-    let total = units(since(clip.end), scale).max(times.last().copied().unwrap_or(0) + 1);
+    let total = video_total(clip, start, scale);
     let durations = times
         .iter()
         .zip(times.iter().skip(1).chain(std::iter::once(&total)))
@@ -494,21 +537,9 @@ fn moov(
     );
 
     let mut traks = vec![video_trak];
-    if let Some(&(first, _)) = clip.audio.first() {
+    if let Some((empty, segment, media_time)) = audio_edit(clip, start, scale, video_duration) {
         let frames = clip.audio.len() as u32;
         let media_duration = frames * AAC_FRAME;
-        // Where the media starts against the video, in samples: positive
-        // skips the media's head (its priming frame), negative waits.
-        let skip = units(start.as_nanos() - first.as_nanos(), SAMPLE_RATE);
-        let (empty, media_time) = if skip >= 0 {
-            (0, skip as u32)
-        } else {
-            (units(since(first), scale) as u32, 0)
-        };
-        // The edit can't run past the audio there is.
-        let left = i64::from(media_duration.saturating_sub(media_time));
-        let available = units(left * 1_000_000_000 / i64::from(SAMPLE_RATE), scale) as u32;
-        let segment = video_duration.saturating_sub(empty).min(available);
         let mut smhd = Vec::new();
         smhd.u16(0).u16(0);
         let audio_stbl = boxed(
@@ -561,4 +592,109 @@ fn moov(
     let mut parts = vec![full(b"mvhd", 0, &mvhd)];
     parts.extend(traks);
     boxed(b"moov", &concat(&parts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boxes(mut buf: &[u8]) -> Vec<([u8; 4], &[u8])> {
+        let mut out = Vec::new();
+        while !buf.is_empty() {
+            let size = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+            assert!(size >= 8 && size <= buf.len(), "bad box size {size}");
+            let kind: [u8; 4] = buf[4..8].try_into().unwrap();
+            out.push((kind, &buf[8..size]));
+            buf = &buf[size..];
+        }
+        out
+    }
+
+    fn find_box<'a>(buf: &'a [u8], want: &[u8; 4]) -> &'a [u8] {
+        boxes(buf)
+            .into_iter()
+            .find(|(kind, _)| kind == want)
+            .unwrap()
+            .1
+    }
+
+    fn render(start_ns: i64, end_ns: i64, audio: Vec<(i64, &[u8])>) -> Vec<u8> {
+        let clip = Clip {
+            width: 640,
+            height: 360,
+            fps: 30,
+            avc_config: Arc::new(vec![1, 0x64, 0, 0x1f, 0xff, 0xe0, 0]),
+            video: vec![(
+                Time::from_nanos(start_ns),
+                true,
+                Arc::from([0, 0, 0, 1, 0x65].as_slice()),
+            )],
+            end: Time::from_nanos(end_ns),
+            audio: audio
+                .into_iter()
+                .map(|(ts, data)| (Time::from_nanos(ts), Arc::from(data)))
+                .collect(),
+            audio_config: [0x11, 0x90],
+            channels: 2,
+            audio_kbps: 160,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.mp4");
+        let file = File::create_new(&path).unwrap();
+        let written = write(file, &clip, Container::Mp4).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(data.len() as u64, written);
+        data
+    }
+
+    fn next_track_id(moov: &[u8]) -> u32 {
+        let mvhd = find_box(moov, b"mvhd");
+        u32::from_be_bytes(mvhd[mvhd.len() - 4..].try_into().unwrap())
+    }
+
+    #[test]
+    fn omits_audio_track_when_edit_segment_is_zero() {
+        let start = 1_000_000_000;
+        let end = start + 33_333_333;
+        // One pre-roll AAC frame (1024 samples = 21.3 ms) starting 30 ms
+        // before the video: all of it is skipped (media_time = 1440 > 1024).
+        let preroll_only = render(start, end, vec![(start - 30_000_000, &[0xaa, 0xbb])]);
+        // One AAC frame whose offset rounds up to video_duration (2000 ticks).
+        let tail_rounded = render(start, end, vec![(start + 33_333_000, &[0xcc, 0xdd])]);
+        for data in [&preroll_only, &tail_rounded] {
+            let moov = find_box(data, b"moov");
+            let traks = boxes(moov)
+                .into_iter()
+                .filter(|(k, _)| k == b"trak")
+                .count();
+            assert_eq!(traks, 1);
+            assert_eq!(next_track_id(moov), 2);
+            assert_eq!(find_box(data, b"mdat"), &[0, 0, 0, 1, 0x65]);
+        }
+    }
+
+    #[test]
+    fn keeps_audio_track_with_positive_edit_segment() {
+        let start = 1_000_000_000;
+        let end = start + 33_333_333;
+        let data = render(
+            start,
+            end,
+            vec![(start - 10_000_000, &[0xaa]), (start + 11_333_333, &[0xbb])],
+        );
+        let moov = find_box(&data, b"moov");
+        let traks: Vec<_> = boxes(moov)
+            .into_iter()
+            .filter_map(|(k, body)| (&k == b"trak").then_some(body))
+            .collect();
+        assert_eq!(traks.len(), 2);
+        assert_eq!(next_track_id(moov), 3);
+        let elst = find_box(find_box(traks[1], b"edts"), b"elst");
+        let entries = u32::from_be_bytes(elst[4..8].try_into().unwrap());
+        let segment = u32::from_be_bytes(elst[8..12].try_into().unwrap());
+        let media_time = u32::from_be_bytes(elst[12..16].try_into().unwrap());
+        assert_eq!(entries, 1);
+        assert!(segment > 0);
+        assert_eq!(media_time, 480);
+    }
 }
