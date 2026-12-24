@@ -18,21 +18,26 @@ use std::cell::{Cell, RefCell};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::out::{FrameOutcome, FrameTiming, Out};
 use base64::Engine as _;
 use isocast_browser_protocol as protocol;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoTaskMemPWSTR,
     CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DownloadStartingEventHandler,
+    LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, ScriptDialogOpeningEventHandler,
+    WebMessageReceivedEventHandler,
 };
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -40,8 +45,9 @@ use windows::Graphics::SizeInt32;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{Compositor, ContainerVisual, Visual};
 use windows::Win32::Foundation::{
-    CloseHandle, E_POINTER, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0,
-    WPARAM,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, E_POINTER, HANDLE, HANDLE_FLAG_INHERIT,
+    HANDLE_FLAGS, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, RO_E_CLOSED, STILL_ACTIVE,
+    SetHandleInformation, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -53,13 +59,16 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice,
+};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
-    GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, SetEvent,
-    SetWaitableTimer, TIMER_ALL_ACCESS,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentProcess,
+    GetCurrentThreadId, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent, SetWaitableTimer,
+    TIMER_ALL_ACCESS, TerminateProcess,
 };
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -78,7 +87,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WM_APP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
+use windows::core::{HRESULT, HSTRING, Interface, PCWSTR, PWSTR, w};
 use windows_numerics::Vector2;
 
 /// Where to get the runtime when it's missing.
@@ -86,8 +95,6 @@ const RUNTIME_LINK: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 /// The script that routes a page's sound to `isocastAudio` (shared with
 /// the macOS and Linux browser sources).
 const AUDIO_SCRIPT: &str = include_str!("../../isocast-platform-macos/src/browser/audio.js");
-/// Pictures waiting for isocastd; more are dropped, so memory stays bounded.
-const QUEUE: usize = 2;
 /// How long WebView2 may take to start its browser and the page's view.
 const START: Duration = Duration::from_secs(30);
 /// While a page loads or shows a still picture (no new pictures), how often
@@ -95,6 +102,12 @@ const START: Duration = Duration::from_secs(30);
 const BEAT: Duration = Duration::from_secs(1);
 /// A page still loading after this fails, and isocastd restarts it.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// After `NavigationCompleted` with no WGC frame yet, wait this long before
+/// emitting one transparent `FRAM` (avoids a blank flash on slow/WARP paints
+/// while keeping empty/static pages from timing out).
+const BLANK_AFTER_LOAD: Duration = Duration::from_millis(350);
+/// Consecutive non-fatal capture errors before exiting with `FAIL`.
+const MAX_CAPTURE_ERRORS: u32 = 30;
 /// Chromium switches: pages play sound and run timers at full speed without
 /// a click or a visible window (the window is outside every screen, which
 /// Chromium would otherwise treat as hidden and throttle).
@@ -111,6 +124,7 @@ const AUDIO_SHIM: &str = "if (window === window.top && window.chrome && window.c
 
 struct Args {
     url: String,
+    allow_file: bool,
     width: u32,
     height: u32,
     fps: u32,
@@ -127,12 +141,23 @@ fn parse_args() -> Result<Args, String> {
         .read_line(&mut first)
         .map_err(|e| format!("reading the page from stdin: {e}"))?;
     let (location, css) = protocol::parse_page_line(&first)?;
-    let url = match location {
-        protocol::Location::Url(url) => url,
-        protocol::Location::File(path) => file_url(Path::new(
-            &String::from_utf8(path).map_err(|_| "the page's path isn't UTF-8")?,
-        )),
+    let (url, allow_file) = match location {
+        protocol::Location::Url(url) => {
+            let is_file = url
+                .split_once(':')
+                .is_some_and(|(s, _)| s.eq_ignore_ascii_case("file"));
+            (url, is_file)
+        }
+        protocol::Location::File(path) => (
+            file_url(Path::new(
+                &String::from_utf8(path).map_err(|_| "the page's path isn't UTF-8")?,
+            )),
+            true,
+        ),
     };
+    if !allowed_navigation(&url, allow_file) {
+        return Err("unsupported page URL scheme (expected http, https, or file)".into());
+    }
     let mut args = std::env::args().skip(1);
     let (mut width, mut height, mut fps, mut audio, mut own) = (0, 0, 0, false, false);
     while let Some(arg) = args.next() {
@@ -155,6 +180,7 @@ fn parse_args() -> Result<Args, String> {
     }
     Ok(Args {
         url,
+        allow_file,
         width,
         height,
         fps,
@@ -164,70 +190,50 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-/// Writes records to stdout from its own thread; the message loop never
-/// blocks on isocastd.
-struct Out {
-    send: mpsc::SyncSender<Vec<u8>>,
-    /// Picture buffers back from the writer, reused (no 4-byte-per-pixel
-    /// allocation per frame).
-    spare: mpsc::Receiver<Vec<u8>>,
-}
-
-impl Out {
-    fn start() -> Self {
-        let (send, receive) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
-        let (give_back, spare) = mpsc::sync_channel::<Vec<u8>>(QUEUE + 1);
-        std::thread::Builder::new()
-            .name("isocast-browser-out".into())
-            .spawn(move || {
-                let mut stdout = std::io::stdout().lock();
-                for record in receive {
-                    if stdout
-                        .write_all(&record)
-                        .and_then(|_| stdout.flush())
-                        .is_err()
-                    {
-                        // isocastd is gone.
-                        std::process::exit(0);
-                    }
-                    if record.starts_with(protocol::FRAME)
-                        || record.starts_with(protocol::TIMED_FRAME)
-                    {
-                        let _ = give_back.try_send(record);
-                    }
-                }
-            })
-            .expect("the output thread starts");
-        Self { send, spare }
+/// Duplicate stdout into a private, non-inheritable `File` (bypassing `std`'s
+/// `LineWriter` newline scan on every frame) and redirect `STD_OUTPUT_HANDLE`
+/// to `NUL` so DLLs and WebView2 child processes neither write into nor
+/// inherit isocastd's record pipe.
+fn take_stdout() -> Result<std::fs::File, String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // (DWORD)-11
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetStdHandle(n_std_handle: u32, h_handle: *mut core::ffi::c_void) -> i32;
     }
-
-    /// A buffer for a picture record, reused when one is free.
-    fn buffer(&self) -> Vec<u8> {
-        self.spare.try_recv().unwrap_or_default()
+    let current = unsafe { GetCurrentProcess() };
+    let original = HANDLE(std::io::stdout().as_raw_handle());
+    let mut dup = HANDLE::default();
+    // SAFETY: `DuplicateHandle` with `bInheritHandle = false` creates an
+    // independent, non-inheritable handle owned solely by the returned `File`.
+    unsafe {
+        DuplicateHandle(
+            current,
+            original,
+            current,
+            &mut dup,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
     }
-
-    /// Queue a record; dropped if the queue is full (isocastd is behind).
-    /// Returns whether it was queued.
-    fn send(&self, record: Vec<u8>) -> bool {
-        self.send.try_send(record).is_ok()
+    .map_err(hr("duplicating stdout"))?;
+    // Clear inheritance on the original handle without closing it (UCRT may
+    // hold a cached copy in fd 1), and point `STD_OUTPUT_HANDLE` at `NUL`.
+    unsafe {
+        let _ = SetHandleInformation(original, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
     }
-
-    /// Queue a record, waiting for room (rare, small records).
-    fn send_wait(&self, record: Vec<u8>) {
-        let _ = self.send.send(record);
-    }
-
-    /// A sender of records waiting for room, for the page's handlers.
-    fn waiting_sender(&self) -> impl Fn(Vec<u8>) + use<> {
-        let send = self.send.clone();
-        move |record| {
-            let _ = send.send(record);
+    if let Ok(nul) = std::fs::OpenOptions::new().write(true).open("NUL") {
+        let nul_raw = nul.into_raw_handle();
+        // SAFETY: called single-threaded at startup before any child spawn.
+        unsafe {
+            if SetStdHandle(STD_OUTPUT_HANDLE, nul_raw) == 0 {
+                let _ = CloseHandle(HANDLE(nul_raw));
+            }
         }
     }
-
-    fn fail(&self, reason: &str) {
-        self.send_wait(protocol::fail(reason));
-    }
+    // SAFETY: `dup` is a freshly duplicated, uniquely owned handle.
+    Ok(unsafe { std::fs::File::from_raw_handle(dup.0) })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -251,8 +257,11 @@ fn decode_audio(message: &str) -> Option<DecodedAudio> {
     } else {
         (head.parse().ok()?, None)
     };
+    if !protocol::AUDIO_RATES.contains(&rate) {
+        return None;
+    }
     let second = rate as usize * 8;
-    if !protocol::AUDIO_RATES.contains(&rate) || data.len() > second.div_ceil(3) * 4 {
+    if data.len() > second.div_ceil(3) * 4 {
         return None;
     }
     let bytes = base64::engine::general_purpose::STANDARD
@@ -266,33 +275,80 @@ fn decode_audio(message: &str) -> Option<DecodedAudio> {
 }
 
 pub fn main() -> i32 {
-    let out = Out::start();
+    // The page's own background is transparent until it paints one; set
+    // before spawning threads or initializing COM/WebView2 to avoid a flash.
+    // SAFETY: the process is still single-threaded.
+    unsafe { std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0") };
+    let mut records = match take_stdout() {
+        Ok(file) => file,
+        Err(err) => {
+            eprintln!("{err}");
+            return 3;
+        }
+    };
     let args = match parse_args() {
         Ok(args) => args,
         Err(err) => {
-            out.fail(&err);
-            std::thread::sleep(Duration::from_millis(100));
+            let _ = records
+                .write_all(&protocol::fail(&err))
+                .and_then(|_| records.flush());
             return 2;
         }
     };
+    let main_thread = unsafe { GetCurrentThreadId() };
+    let out = Out::start(records, move || {
+        // isocastd closed stdout: wake the STA loop for clean shutdown, and
+        // terminate without concurrent DLL_PROCESS_DETACH if it is wedged.
+        unsafe {
+            let _ = PostThreadMessageW(main_thread, WM_APP, WPARAM(0), LPARAM(0));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
+    });
     match run(&args, &out) {
         Ok(code) => code,
         Err(err) => {
-            out.fail(&err);
-            std::thread::sleep(Duration::from_millis(200));
+            out.fail(protocol::fail(&err));
             3
         }
     }
 }
 
+/// Top-level navigation schemes allowed for a browser source (`about:blank`
+/// is used by `unload`; `file:` is restricted to file sources).
+fn allowed_navigation(uri: &str, allow_file: bool) -> bool {
+    if uri.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    let Some((scheme, _)) = uri.split_once(':') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || (allow_file && scheme.eq_ignore_ascii_case("file"))
+}
+
 /// `file:///C:/a%20b/page.html` for a local file.
 fn file_url(path: &Path) -> String {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = path.to_string_lossy().replace('\\', "/");
+    let raw = path.to_string_lossy();
+    let stripped = match raw.strip_prefix(r"\\?\") {
+        Some(rest) => match rest
+            .strip_prefix(r"UNC\")
+            .or_else(|| rest.strip_prefix(r"unc\"))
+        {
+            Some(unc) => format!(r"\\{unc}"),
+            None => rest.to_string(),
+        },
+        None => raw.into_owned(),
+    };
+    let text = stripped.replace('\\', "/");
     // A UNC path (//server/share) keeps its host; a drive path gets a slash.
     let (prefix, rest) = match text.strip_prefix("//") {
-        Some(rest) => ("file://", rest.to_string()),
-        None => ("file:///", text),
+        Some(rest) => ("file://", rest),
+        None => ("file:///", text.as_str()),
     };
     let mut url = String::from(prefix);
     for byte in rest.bytes() {
@@ -360,34 +416,140 @@ fn runtime_version() -> Result<String, String> {
     }
 }
 
-/// This helper's WebView2 profile: a private folder per process, so each
-/// page has its own browser processes (restarted with it, and counted in
-/// its job). Folders of helpers that have ended are removed.
-fn user_data_folder() -> Result<PathBuf, String> {
-    let root = std::env::temp_dir().join("isocast-browser");
-    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-    if let Ok(entries) = std::fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let alive = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-                .map(|handle| unsafe {
-                    let _ = windows::Win32::Foundation::CloseHandle(handle);
-                })
-                .is_ok();
-            if !alive {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
+/// Best-effort removal of this helper's profile directory on clean exit
+/// (killed helpers are cleaned up by the next helper's background sweep).
+struct ProfileFolder(PathBuf);
+
+impl Drop for ProfileFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn profile_nonce(attempt: u32) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    hasher.write_i64(qpc_100ns().unwrap_or(0));
+    hasher.write_u32(attempt);
+    hasher.finish()
+}
+
+/// Parse `<pid>` (legacy) or `<pid>-<hex>` profile directory names.
+fn parse_profile_pid(name: &str) -> Option<u32> {
+    let pid_part = match name.split_once('-') {
+        Some((pid, nonce)) if !nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            pid
+        }
+        Some(_) => return None,
+        None => name,
+    };
+    if pid_part.is_empty() || !pid_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid_part.parse::<u32>().ok()
+}
+
+fn is_live_helper(pid: u32, own_exe_name: Option<&str>) -> bool {
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut code = 0u32;
+    let active =
+        unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok() && code == STILL_ACTIVE.0 as u32;
+    let same_image = active && {
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .is_ok()
+        {
+            let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+            let file = Path::new(&path).file_name().and_then(|n| n.to_str());
+            let expected = own_exe_name.unwrap_or("isocast-browser.exe");
+            file.is_none_or(|name| name.eq_ignore_ascii_case(expected))
+        } else {
+            true
+        }
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    same_image
+}
+
+fn sweep_profiles(root: &Path, self_pid: u32, own_name: &str) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let own_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned));
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name == own_name {
+            continue;
+        }
+        let Some(pid) = parse_profile_pid(name) else {
+            continue;
+        };
+        let path = entry.path();
+        let is_real_dir = path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        if !is_real_dir {
+            continue;
+        }
+        // Any other folder carrying our own PID belongs to a dead predecessor.
+        if pid == self_pid || !is_live_helper(pid, own_exe.as_deref()) {
+            let _ = std::fs::remove_dir_all(path);
         }
     }
-    let folder = root.join(std::process::id().to_string());
-    std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    Ok(folder)
+}
+
+/// This helper's WebView2 profile: a unique `<pid>-<nonce>` folder per
+/// process (never reused on PID wrap), with orphaned folders swept in the
+/// background so startup isn't delayed before `REDY`.
+fn user_data_folder() -> Result<ProfileFolder, String> {
+    let root = std::env::temp_dir().join("isocast-browser");
+    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let self_pid = std::process::id();
+    let mut created = None;
+    for attempt in 0..8 {
+        let name = format!("{self_pid}-{:016x}", profile_nonce(attempt));
+        let folder = root.join(&name);
+        match std::fs::create_dir(&folder) {
+            Ok(()) => {
+                created = Some((folder, name));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("{}: {err}", folder.display())),
+        }
+    }
+    let (folder, own_name) = created.ok_or_else(|| {
+        format!(
+            "{}: could not create a unique profile folder",
+            root.display()
+        )
+    })?;
+    let _ = std::thread::Builder::new()
+        .name("isocast-browser-sweep".into())
+        .spawn(move || sweep_profiles(&root, self_pid, &own_name));
+    Ok(ProfileFolder(folder))
 }
 
 unsafe extern "system" fn window_proc(
@@ -506,10 +668,51 @@ fn create_device(
 struct PageState {
     /// A navigation is under way (nothing is sent until it completes).
     loading: Cell<bool>,
+    /// `Navigate` was called and its `NavigationStarting` has not fired yet,
+    /// so a stale `NavigationCompleted` from an older navigation is ignored.
+    awaiting_start: Cell<bool>,
+    /// `NavigationId` of the latest accepted `NavigationStarting`.
+    nav_id: Cell<Option<u64>>,
     /// When the current navigation started.
     load_started: Cell<Instant>,
+    /// When the latest matching `NavigationCompleted` fired.
+    completed_at: Cell<Option<Instant>>,
     /// The page's processes failed: the reason, and the helper ends.
     failed: RefCell<Option<String>>,
+}
+
+impl PageState {
+    fn begin_navigation(&self, now: Instant) {
+        self.loading.set(true);
+        self.awaiting_start.set(true);
+        self.nav_id.set(None);
+        self.load_started.set(now);
+        self.completed_at.set(None);
+    }
+}
+
+struct CaptureError {
+    code: HRESULT,
+    message: String,
+}
+
+impl CaptureError {
+    fn new(context: &str, err: windows::core::Error) -> Self {
+        Self {
+            code: err.code(),
+            message: format!("{context}: {err}"),
+        }
+    }
+
+    fn is_fatal(&self) -> bool {
+        matches!(
+            self.code,
+            DXGI_ERROR_DEVICE_REMOVED
+                | DXGI_ERROR_DEVICE_RESET
+                | DXGI_ERROR_DEVICE_HUNG
+                | RO_E_CLOSED
+        )
+    }
 }
 
 /// Current QPC time in 100-nanosecond units, matching WGC's `SystemRelativeTime`.
@@ -532,11 +735,18 @@ fn qpc_100ns() -> Option<i64> {
 
 /// The capture of the page's visual and its readback.
 struct Capture {
-    _item: GraphicsCaptureItem,
+    item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     ready: HANDLE,
     arrived_token: i64,
+    closed_token: i64,
+    closed: Arc<AtomicBool>,
+    /// Newest frame drained from the 3-slot pool while loading (held without
+    /// readback so static pages that paint before `NavigationCompleted` still
+    /// emit their picture once loading finishes).
+    pending: RefCell<Option<Direct3D11CaptureFrame>>,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
     width: u32,
@@ -613,19 +823,46 @@ impl Capture {
                 return Err(hr("FrameArrived")(err));
             }
         };
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_flag = closed.clone();
+        let closed_token = match item.Closed(&TypedEventHandler::<
+            GraphicsCaptureItem,
+            windows::core::IInspectable,
+        >::new(move |_, _| {
+            closed_flag.store(true, Ordering::Release);
+            Ok(())
+        })) {
+            Ok(token) => token,
+            Err(err) => {
+                let _ = pool.RemoveFrameArrived(arrived_token);
+                let _ = session.Close();
+                let _ = pool.Close();
+                unsafe {
+                    let _ = CloseHandle(ready);
+                }
+                return Err(hr("GraphicsCaptureItem::Closed")(err));
+            }
+        };
         if let Err(err) = session.StartCapture() {
             let _ = pool.RemoveFrameArrived(arrived_token);
+            let _ = item.RemoveClosed(closed_token);
+            let _ = session.Close();
+            let _ = pool.Close();
             unsafe {
                 let _ = CloseHandle(ready);
             }
             return Err(hr("StartCapture")(err));
         }
         Ok(Self {
-            _item: item,
+            item,
             pool,
             session,
             ready,
             arrived_token,
+            closed_token,
+            closed,
+            pending: RefCell::new(None),
+            device,
             context,
             staging,
             width,
@@ -633,92 +870,145 @@ impl Capture {
         })
     }
 
-    /// The newest picture since the last call, as a `FRMT` record in
-    /// `record`; false if the visual hasn't changed.
-    fn read(&self, record: &mut Vec<u8>) -> Result<bool, String> {
-        let mut newest = None;
+    /// Drain the WGC frame pool without readback, keeping only the newest
+    /// frame so the 3-slot pool never drops a newer paint while loading.
+    fn drain_pool(&self) -> Result<(), CaptureError> {
         loop {
             match self.pool.TryGetNextFrame() {
                 Ok(frame) => {
-                    if let Some(older) = newest.replace(frame) {
+                    let older = self.pending.borrow_mut().replace(frame);
+                    if let Some(older) = older {
                         let _ = older.Close();
                     }
                 }
                 // An empty pool is S_OK with no frame.
-                Err(err) if err.code().is_ok() => break,
-                Err(err) => return Err(format!("reading the page's picture: {err}")),
+                Err(err) if err.code().is_ok() => return Ok(()),
+                Err(err) => return Err(CaptureError::new("reading the page's picture", err)),
             }
         }
-        let Some(frame) = newest else {
-            return Ok(false);
+    }
+
+    /// Discard any retained or queued frames from an earlier page.
+    fn clear_pending(&self) {
+        let frame = self.pending.borrow_mut().take();
+        if let Some(frame) = frame {
+            let _ = frame.Close();
+        }
+        while let Ok(frame) = self.pool.TryGetNextFrame() {
+            let _ = frame.Close();
+        }
+    }
+
+    /// Fail if the capture item closed or the D3D11 device was removed/reset.
+    fn check_health(&self) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("the page's capture item closed".into());
+        }
+        unsafe { self.device.GetDeviceRemovedReason() }
+            .map_err(hr("the page's Direct3D 11 device was lost"))
+    }
+
+    /// The newest picture (including one retained while loading) as a `FRMT`
+    /// record in `record`; `Ok(None)` if the visual hasn't changed.
+    fn read(&self, record: &mut Vec<u8>) -> Result<Option<FrameTiming>, CaptureError> {
+        self.drain_pool()?;
+        let Some(frame) = self.pending.borrow_mut().take() else {
+            return Ok(None);
         };
         // Video reference point: WGC `Direct3D11CaptureFrame::SystemRelativeTime()`
         // QPC (DWM composition vblank), carried to `isocastd` as `FRMT` `age_us`
-        // relative to current QPC after D3D11 staging readback.
+        // (patched again in `Out` right before writing to include queue wait).
         let captured_100ns = frame.SystemRelativeTime().map(|t| t.Duration).ok();
         let copied = (|| -> windows::core::Result<(u32, u32)> {
             let content = frame.ContentSize()?;
-            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-            let source: ID3D11Texture2D = unsafe { access.GetInterface() }?;
             let (cw, ch) = (
                 (content.Width.max(0) as u32).min(self.width),
                 (content.Height.max(0) as u32).min(self.height),
             );
-            unsafe {
-                self.context.CopySubresourceRegion(
-                    &self.staging,
-                    0,
-                    0,
-                    0,
-                    0,
-                    &source,
-                    0,
-                    Some(&D3D11_BOX {
-                        left: 0,
-                        top: 0,
-                        front: 0,
-                        right: cw,
-                        bottom: ch,
-                        back: 1,
-                    }),
-                );
+            if cw > 0 && ch > 0 {
+                let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+                let source: ID3D11Texture2D = unsafe { access.GetInterface() }?;
+                unsafe {
+                    self.context.CopySubresourceRegion(
+                        &self.staging,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &source,
+                        0,
+                        Some(&D3D11_BOX {
+                            left: 0,
+                            top: 0,
+                            front: 0,
+                            right: cw,
+                            bottom: ch,
+                            back: 1,
+                        }),
+                    );
+                }
             }
             Ok((cw, ch))
         })();
         let _ = frame.Close();
-        let (cw, ch) = copied.map_err(|e| format!("copying the page's picture: {e}"))?;
+        let (cw, ch) = copied.map_err(|e| CaptureError::new("copying the page's picture", e))?;
         let pixels = protocol::timed_frame(record, self.width, self.height);
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe {
-            self.context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(hr("reading the page's picture back"))?;
-            let row = self.width as usize * 4;
-            let copy = cw as usize * 4;
-            for y in 0..ch as usize {
-                let source = std::slice::from_raw_parts(
-                    (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
-                    copy,
-                );
-                pixels[y * row..y * row + copy].copy_from_slice(source);
+        if cw == 0 || ch == 0 {
+            pixels.fill(0);
+        } else {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                self.context
+                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| CaptureError::new("reading the page's picture back", e))?;
+                let row = self.width as usize * 4;
+                let copy = cw as usize * 4;
+                let pitch = mapped.RowPitch as usize;
+                if cw == self.width && pitch == row {
+                    let bytes = ch as usize * row;
+                    let source = std::slice::from_raw_parts(mapped.pData as *const u8, bytes);
+                    pixels[..bytes].copy_from_slice(source);
+                } else {
+                    for y in 0..ch as usize {
+                        let source = std::slice::from_raw_parts(
+                            (mapped.pData as *const u8).add(y * pitch),
+                            copy,
+                        );
+                        let dst = &mut pixels[y * row..(y + 1) * row];
+                        dst[..copy].copy_from_slice(source);
+                        if copy < row {
+                            dst[copy..].fill(0);
+                        }
+                    }
+                }
+                if ch < self.height {
+                    pixels[ch as usize * row..].fill(0);
+                }
+                self.context.Unmap(&self.staging, 0);
             }
-            self.context.Unmap(&self.staging, 0);
+            // DWM composes premultiplied alpha.
+            protocol::unpremultiply(pixels);
         }
-        // DWM composes premultiplied alpha.
-        protocol::unpremultiply(pixels);
-        let age_us = captured_100ns
+        let captured = Instant::now();
+        let base_age_us = captured_100ns
             .zip(qpc_100ns())
-            .map(|(captured, now)| ((now - captured).max(0) / 10).min(500_000) as u32)
+            .map(|(ts, now)| (now.saturating_sub(ts).max(0) / 10).min(500_000) as u64)
             .unwrap_or(0);
-        protocol::set_frame_age(record, age_us);
-        Ok(true)
+        Ok(Some(FrameTiming {
+            captured,
+            base_age_us,
+        }))
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
         let _ = self.pool.RemoveFrameArrived(self.arrived_token);
+        let _ = self.item.RemoveClosed(self.closed_token);
         let _ = self.session.Close();
+        if let Some(frame) = self.pending.get_mut().take() {
+            let _ = frame.Close();
+        }
         let _ = self.pool.Close();
         unsafe {
             let _ = CloseHandle(self.ready);
@@ -735,7 +1025,8 @@ struct Pacer {
 
 impl Pacer {
     fn due(&self) -> Instant {
-        self.start + Duration::from_nanos((self.tick + 1) * 1_000_000_000 / u64::from(self.fps))
+        let ns = u128::from(self.tick.saturating_add(1)) * 1_000_000_000 / u128::from(self.fps);
+        self.start + Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
     }
 }
 
@@ -775,16 +1066,14 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
     .map_err(hr("sizing the page's visual"))?;
     target.SetRoot(&root).map_err(hr("SetRoot"))?;
 
-    // The page's own background is transparent until it paints one.
-    unsafe { std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0") };
-    let folder = user_data_folder()?;
+    let profile = user_data_folder()?;
     let options = CoreWebView2EnvironmentOptions::default();
     unsafe { options.set_additional_browser_arguments(BROWSER_ARGUMENTS.to_string()) };
     let options: ICoreWebView2EnvironmentOptions = options.into();
     let started = Instant::now();
     let environment = {
         let (send, receive) = mpsc::channel();
-        let folder = HSTRING::from(folder.as_os_str());
+        let folder = HSTRING::from(profile.0.as_os_str());
         CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
             Box::new(move |handler| unsafe {
                 CreateCoreWebView2EnvironmentWithOptions(
@@ -874,6 +1163,9 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
     unsafe {
         if let Ok(settings) = webview.Settings() {
             let _ = settings.SetAreDefaultContextMenusEnabled(false);
+            let _ = settings.SetAreDefaultScriptDialogsEnabled(false);
+            let _ = settings.SetAreHostObjectsAllowed(false);
+            let _ = settings.SetIsWebMessageEnabled(args.audio || args.own);
             let _ = settings.SetIsStatusBarEnabled(false);
             let _ = settings.SetIsZoomControlEnabled(false);
             let _ = settings.SetAreDevToolsEnabled(false);
@@ -882,9 +1174,14 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
 
     let state = Rc::new(PageState {
         loading: Cell::new(false),
+        awaiting_start: Cell::new(false),
+        nav_id: Cell::new(None),
         load_started: Cell::new(Instant::now()),
+        completed_at: Cell::new(None),
         failed: RefCell::new(None),
     });
+    let visual: Visual = root.cast().map_err(hr("the page's visual"))?;
+    let capture = Rc::new(Capture::start(&visual, width, height)?);
     let mut scripts = Vec::new();
     if !args.css.trim().is_empty() {
         scripts.push(css_script(&args.css));
@@ -907,9 +1204,63 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
     }
     let mut token = 0i64;
     unsafe {
+        // Deny popups, script dialogs, permissions (except autoplay),
+        // downloads and external URI launches so overlays stay headless.
+        let _ = webview.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(|_, event| {
+                if let Some(event) = event {
+                    let _ = event.SetHandled(true);
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+        let _ = webview.add_ScriptDialogOpening(
+            &ScriptDialogOpeningEventHandler::create(Box::new(|_, _| Ok(()))),
+            &mut token,
+        );
+        let _ = webview.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(|_, event| {
+                if let Some(event) = event {
+                    let mut kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+                    let _ = event.PermissionKind(&mut kind);
+                    let decision = if kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY {
+                        COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                    } else {
+                        COREWEBVIEW2_PERMISSION_STATE_DENY
+                    };
+                    let _ = event.SetState(decision);
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+        if let Ok(webview4) = webview.cast::<ICoreWebView2_4>() {
+            let _ = webview4.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(|_, event| {
+                    if let Some(event) = event {
+                        let _ = event.SetCancel(true);
+                        let _ = event.SetHandled(true);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        if let Ok(webview18) = webview.cast::<ICoreWebView2_18>() {
+            let _ = webview18.add_LaunchingExternalUriScheme(
+                &LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, event| {
+                    if let Some(event) = event {
+                        let _ = event.SetCancel(true);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
         if args.audio {
             // Each message is one chunk of the page's sound.
-            let send = out.waiting_sender();
+            let audio_out = out.clone();
             webview
                 .add_WebMessageReceived(
                     &WebMessageReceivedEventHandler::create(Box::new(move |_, message| {
@@ -931,7 +1282,7 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                                     }
                                     _ => protocol::audio(decoded.rate, &decoded.bytes),
                                 };
-                                send(record);
+                                audio_out.send_audio(record);
                             }
                         }
                         Ok(())
@@ -941,7 +1292,7 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                 .map_err(hr("listening to the page's sound"))?;
         }
         if args.own {
-            let send = out.waiting_sender();
+            let page_out = out.clone();
             webview
                 .add_WebMessageReceived(
                     &WebMessageReceivedEventHandler::create(Box::new(move |_, message| {
@@ -956,7 +1307,7 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                             if !text.starts_with("paint ")
                                 && let Some(record) = protocol::page(&text)
                             {
-                                send(record);
+                                page_out.send_page(record);
                             }
                         }
                         Ok(())
@@ -966,11 +1317,33 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                 .map_err(hr("listening to the page"))?;
         }
         let starting = state.clone();
+        let starting_capture = Rc::downgrade(&capture);
+        let allow_file = args.allow_file;
         webview
             .add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(move |_, _| {
-                    if !starting.loading.replace(true) {
-                        starting.load_started.set(Instant::now());
+                &NavigationStartingEventHandler::create(Box::new(move |_, event| {
+                    let mut nav_id = 0u64;
+                    let mut has_id = false;
+                    if let Some(event) = event {
+                        let mut uri = PWSTR::null();
+                        if event.Uri(&mut uri).is_ok() {
+                            let uri = CoTaskMemPWSTR::from(uri).to_string();
+                            if !allowed_navigation(&uri, allow_file) {
+                                let _ = event.SetCancel(true);
+                                return Ok(());
+                            }
+                        }
+                        has_id = event.NavigationId(&mut nav_id).is_ok();
+                    }
+                    starting.loading.set(true);
+                    starting.awaiting_start.set(false);
+                    starting.nav_id.set(has_id.then_some(nav_id));
+                    starting.load_started.set(Instant::now());
+                    starting.completed_at.set(None);
+                    // Drop frames from the previous document before the new
+                    // navigation commits (NavigationStarting is cancelable).
+                    if let Some(capture) = starting_capture.upgrade() {
+                        capture.clear_pending();
                     }
                     Ok(())
                 })),
@@ -980,8 +1353,21 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
         let completed = state.clone();
         webview
             .add_NavigationCompleted(
-                &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
-                    completed.loading.set(false);
+                &NavigationCompletedEventHandler::create(Box::new(move |_, event| {
+                    if completed.awaiting_start.get() {
+                        return Ok(());
+                    }
+                    let mut nav_id = 0u64;
+                    let has_id = event.is_some_and(|e| e.NavigationId(&mut nav_id).is_ok());
+                    if let Some(expected) = completed.nav_id.get()
+                        && has_id
+                        && nav_id != expected
+                    {
+                        return Ok(());
+                    }
+                    if completed.loading.replace(false) {
+                        completed.completed_at.set(Some(Instant::now()));
+                    }
                     Ok(())
                 })),
                 &mut token,
@@ -1005,8 +1391,12 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
                             Some("the page stopped responding")
                         }
-                        // Frames, GPU and utility processes are restarted by
-                        // WebView2 itself.
+                        // WebView2 does not auto-reload exited OOPIF renderers;
+                        // fail so the host restarts with backoff.
+                        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => {
+                            Some("a frame renderer in the page exited")
+                        }
+                        // GPU and utility processes are restarted by WebView2 itself.
                         _ => None,
                     };
                     if let Some(why) = why {
@@ -1022,13 +1412,10 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
             .map_err(hr("ProcessFailed"))?;
     }
 
-    let visual: Visual = root.cast().map_err(hr("the page's visual"))?;
-    let capture = Capture::start(&visual, width, height)?;
-
     let url = HSTRING::from(args.url.as_str());
-    state.loading.set(true);
+    state.begin_navigation(Instant::now());
     unsafe { webview.Navigate(&url) }.map_err(hr("opening the page"))?;
-    out.send_wait(protocol::record(protocol::READY, 0));
+    out.send_beat();
 
     // Commands from isocastd; the reader wakes this thread's message loop.
     let (send, commands) = mpsc::channel::<String>();
@@ -1070,8 +1457,10 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
     };
     let mut loaded = true;
     let mut cleared = false;
+    let mut has_picture = false;
     let mut warned = false;
-    let beat = protocol::record(protocol::READY, 0);
+    let mut capture_errors = 0u32;
+    let mut record = Vec::new();
     let mut last_sent = Instant::now();
     // Counted for the log, every 10 s: pictures sent, pictures isocastd was
     // too busy to take, and ticks where the page hadn't changed.
@@ -1080,54 +1469,23 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
     // When a tick found no new DWM frame yet, wake immediately on FrameArrived
     // and phase-align the pacer to DWM's vblank instead of adding another 1/fps.
     let mut waiting_for_frame = false;
+    let close_controller = || unsafe {
+        let _ = controller.Close();
+        if let Some(handle) = timer {
+            let _ = CloseHandle(handle);
+        }
+    };
     loop {
-        // Wait for the next tick (or FrameArrived when waiting), handling
-        // messages (WebView2's events and the input thread's wake-ups) meanwhile.
-        // While unloaded (after sending the one empty frame), park indefinitely
-        // on thread messages instead of arming the frame timer.
+        // Wait for the next tick (or FrameArrived when waiting), always
+        // pumping STA messages, commands and failure state BEFORE checking
+        // `!loaded` or `due` so a readback >= 1/fps cannot starve WebView2.
         let mut frame_woke = false;
         loop {
-            if !loaded && !cleared {
-                // Waiting for room: a dropped one would leave the last page
-                // picture showing while the page is unloaded.
-                cleared = true;
-                let mut record = out.buffer();
-                protocol::frame(&mut record, width, height);
-                out.send_wait(record);
-            }
-            let woke = if !loaded {
-                unsafe {
-                    MsgWaitForMultipleObjectsEx(None, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-                }
-            } else {
-                let now = Instant::now();
-                let due = pacer.due();
-                if now >= due {
-                    break;
-                }
-                let wait = due - now;
-                let mut handles = Vec::with_capacity(2);
-                if waiting_for_frame {
-                    handles.push(capture.ready);
-                }
-                if let Some(timer) = &timer {
-                    let relative = -((wait.as_nanos() / 100) as i64).max(1);
-                    unsafe {
-                        let _ = SetWaitableTimer(*timer, &relative, 0, None, None, false);
-                    }
-                    handles.push(*timer);
-                }
-                let millis = (wait.as_millis() as u32).saturating_add(1);
-                unsafe {
-                    MsgWaitForMultipleObjectsEx(
-                        Some(&handles),
-                        millis,
-                        QS_ALLINPUT,
-                        MWMO_INPUTAVAILABLE,
-                    )
-                }
-            };
             pump();
+            if out.is_closed() {
+                close_controller();
+                return Ok(0);
+            }
             while let Ok(command) = commands.try_recv() {
                 match command.trim() {
                     "reload" if loaded => unsafe {
@@ -1136,7 +1494,11 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                     "unload" if loaded => {
                         loaded = false;
                         cleared = false;
+                        has_picture = false;
                         waiting_for_frame = false;
+                        frame_woke = false;
+                        capture_errors = 0;
+                        capture.clear_pending();
                         unsafe {
                             let _ = controller.SetIsVisible(false);
                             let _ = webview.Navigate(w!("about:blank"));
@@ -1145,9 +1507,12 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                     "load" if !loaded => {
                         let now = Instant::now();
                         loaded = true;
+                        has_picture = false;
                         waiting_for_frame = false;
-                        state.loading.set(true);
-                        state.load_started.set(now);
+                        frame_woke = false;
+                        capture_errors = 0;
+                        capture.clear_pending();
+                        state.begin_navigation(now);
                         pacer.start = now;
                         pacer.tick = 0;
                         last_sent = now;
@@ -1158,22 +1523,77 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
                         }
                     }
                     "quit" => {
-                        unsafe {
-                            let _ = controller.Close();
-                        }
+                        close_controller();
                         return Ok(0);
                     }
                     _ => {}
                 }
             }
             if let Some(why) = state.failed.borrow().clone() {
-                out.fail(&why);
-                std::thread::sleep(Duration::from_millis(200));
+                out.fail(protocol::fail(&why));
+                close_controller();
                 return Ok(4);
             }
-            if loaded && waiting_for_frame && woke == WAIT_OBJECT_0 {
-                frame_woke = true;
+            if !loaded && !cleared {
+                // Overwrites any older unsent frame in the 1-slot video queue
+                // so the last page picture never stays shown while unloaded.
+                protocol::frame(&mut record, width, height);
+                if out.send_frame(std::mem::take(&mut record), None) == FrameOutcome::Closed {
+                    close_controller();
+                    return Ok(0);
+                }
+                record = out.buffer();
+                cleared = true;
+            }
+            if !loaded {
+                unsafe {
+                    MsgWaitForMultipleObjectsEx(None, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
+                continue;
+            }
+            let now = Instant::now();
+            let due = if waiting_for_frame && !state.loading.get() && capture_errors == 0 {
+                // Still page: sleep until the next beat, 10 s log, or pending
+                // blank fallback; `capture.ready` wakes immediately on change.
+                let mut next = (last_sent + BEAT).min(reported + Duration::from_secs(10));
+                if !has_picture && let Some(completed_at) = state.completed_at.get() {
+                    next = next.min(completed_at + BLANK_AFTER_LOAD);
+                }
+                next
+            } else {
+                pacer.due()
+            };
+            if frame_woke || now >= due {
                 break;
+            }
+            let wait = due - now;
+            let mut handles = [HANDLE::default(); 2];
+            let mut count = 0usize;
+            if waiting_for_frame {
+                handles[count] = capture.ready;
+                count += 1;
+            }
+            if let Some(handle) = timer {
+                let relative = -((wait.as_nanos() / 100) as i64).max(1);
+                unsafe {
+                    let _ = SetWaitableTimer(handle, &relative, 0, None, None, false);
+                }
+                handles[count] = handle;
+                count += 1;
+            }
+            let millis = u32::try_from(wait.as_millis())
+                .unwrap_or(u32::MAX - 2)
+                .saturating_add(1);
+            let woke = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    (count > 0).then_some(&handles[..count]),
+                    millis,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if waiting_for_frame && woke == WAIT_OBJECT_0 {
+                frame_woke = true;
             }
         }
         let now = Instant::now();
@@ -1182,22 +1602,26 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
             pacer.tick = 0;
         } else {
             pacer.tick += 1;
-            // Behind by more than a tick (a slow readback, a busy machine):
+            // Behind by a tick or more (a slow readback, a busy machine):
             // skip ahead rather than send a burst.
-            if now > pacer.due() {
+            if now >= pacer.due() {
                 let ticks = (now - pacer.start).as_nanos() * u128::from(pacer.fps) / 1_000_000_000;
-                pacer.tick = ticks as u64;
+                pacer.tick = u64::try_from(ticks).unwrap_or(u64::MAX - 1);
+                while now >= pacer.due() && pacer.tick < u64::MAX - 1 {
+                    pacer.tick += 1;
+                }
             }
         }
         // Nothing until the page has loaded (as on macOS): the first
         // picture a source shows is the page, not an empty view. A page
         // that never finishes loading fails.
-        if state.loading.get() && state.load_started.get().elapsed() > LOAD_TIMEOUT {
-            out.fail(&format!(
+        let loading = state.loading.get();
+        if loading && state.load_started.get().elapsed() > LOAD_TIMEOUT {
+            out.fail(protocol::fail(&format!(
                 "the page didn't finish loading within {} s",
                 LOAD_TIMEOUT.as_secs()
-            ));
-            std::thread::sleep(Duration::from_millis(200));
+            )));
+            close_controller();
             return Ok(5);
         }
         if reported.elapsed() >= Duration::from_secs(10) {
@@ -1207,42 +1631,90 @@ fn run(args: &Args, out: &Out) -> Result<i32, String> {
             );
             (pictures, behind, unchanged) = (0, 0, 0);
         }
-        let mut record = out.buffer();
-        let sent = match capture.read(&mut record) {
-            Ok(true) if !state.loading.get() => {
+        let step = if loading {
+            capture.drain_pool().map(|()| None)
+        } else {
+            capture.read(&mut record)
+        };
+        let (sent, errored) = match step {
+            Ok(Some(timing)) => {
+                capture_errors = 0;
                 waiting_for_frame = false;
-                if out.send(record) {
-                    pictures += 1;
-                } else {
-                    behind += 1;
+                has_picture = true;
+                match out.send_frame(std::mem::take(&mut record), Some(timing)) {
+                    FrameOutcome::Queued => pictures += 1,
+                    FrameOutcome::Replaced => behind += 1,
+                    FrameOutcome::Closed => {
+                        close_controller();
+                        return Ok(0);
+                    }
                 }
-                true
+                record = out.buffer();
+                (true, false)
             }
-            Ok(false) => {
-                unchanged += 1;
-                waiting_for_frame = !state.loading.get();
-                false
-            }
-            Ok(true) => {
+            Ok(None) if loading => {
                 waiting_for_frame = false;
-                false
+                (false, false)
+            }
+            Ok(None) => {
+                waiting_for_frame = true;
+                if !has_picture
+                    && capture_errors == 0
+                    && state
+                        .completed_at
+                        .get()
+                        .is_some_and(|at| at.elapsed() >= BLANK_AFTER_LOAD)
+                {
+                    protocol::frame(&mut record, width, height);
+                    match out.send_frame(std::mem::take(&mut record), None) {
+                        FrameOutcome::Queued => pictures += 1,
+                        FrameOutcome::Replaced => behind += 1,
+                        FrameOutcome::Closed => {
+                            close_controller();
+                            return Ok(0);
+                        }
+                    }
+                    record = out.buffer();
+                    has_picture = true;
+                    (true, false)
+                } else {
+                    unchanged += 1;
+                    (false, false)
+                }
             }
             Err(err) => {
                 waiting_for_frame = false;
+                capture_errors = capture_errors.saturating_add(1);
                 if !warned {
                     warned = true;
-                    eprintln!("{err}");
+                    eprintln!("{}", err.message);
                 }
-                false
+                if err.is_fatal() || capture_errors >= MAX_CAPTURE_ERRORS {
+                    out.fail(protocol::fail(&err.message));
+                    close_controller();
+                    return Ok(4);
+                }
+                if let Err(reason) = capture.check_health() {
+                    out.fail(protocol::fail(&reason));
+                    close_controller();
+                    return Ok(4);
+                }
+                (false, true)
             }
         };
         // A still page (the capture only makes pictures when it changes) or
-        // a loading one: isocastd hears it lives.
+        // a loading one: isocastd hears it lives. Suppress `REDY` on capture
+        // errors and verify device/item health before sending a beat.
         if sent {
             last_sent = Instant::now();
-        } else if last_sent.elapsed() >= BEAT {
+        } else if !errored && capture_errors == 0 && last_sent.elapsed() >= BEAT {
+            if let Err(reason) = capture.check_health() {
+                out.fail(protocol::fail(&reason));
+                close_controller();
+                return Ok(4);
+            }
             last_sent = Instant::now();
-            out.send(beat.clone());
+            out.send_beat();
         }
     }
 }
@@ -1272,6 +1744,128 @@ mod tests {
             file_url(Path::new(r"\\server\share\a.html")),
             "file://server/share/a.html"
         );
+        assert_eq!(
+            file_url(Path::new(r"\\?\C:\a b\page.html")),
+            "file:///C:/a%20b/page.html"
+        );
+        assert_eq!(
+            file_url(Path::new(r"\\?\UNC\server\share\a.html")),
+            "file://server/share/a.html"
+        );
+    }
+
+    #[test]
+    fn navigation_schemes_profile_names_and_fatal_hresults() {
+        assert!(allowed_navigation("https://example.test/", false));
+        assert!(allowed_navigation("HTTP://example.test/", false));
+        assert!(allowed_navigation("about:blank", false));
+        assert!(!allowed_navigation("file:///C:/a.html", false));
+        assert!(allowed_navigation("file:///C:/a.html", true));
+        assert!(!allowed_navigation("ms-settings:display", true));
+        assert!(!allowed_navigation("javascript:alert(1)", true));
+
+        assert_eq!(parse_profile_pid("1234"), Some(1234));
+        assert_eq!(parse_profile_pid("1234-00ffAB12"), Some(1234));
+        assert_eq!(parse_profile_pid("1234-"), None);
+        assert_eq!(parse_profile_pid("1234-xyz"), None);
+        assert_eq!(parse_profile_pid("+1234"), None);
+        assert_eq!(parse_profile_pid("other"), None);
+
+        for code in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_HUNG,
+            RO_E_CLOSED,
+        ] {
+            let err = CaptureError {
+                code,
+                message: String::new(),
+            };
+            assert!(err.is_fatal(), "{code:?}");
+        }
+        let other = CaptureError {
+            code: E_POINTER,
+            message: String::new(),
+        };
+        assert!(!other.is_fatal());
+    }
+
+    #[test]
+    fn out_keeps_audio_reset_on_overflow_and_notifies_on_broken_pipe() {
+        use std::sync::{Condvar, Mutex};
+        struct Gate {
+            open: bool,
+            entered: bool,
+            records: Vec<Vec<u8>>,
+        }
+        struct Sink(Arc<(Mutex<Gate>, Condvar)>);
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let (lock, cv) = &*self.0;
+                let mut gate = lock.lock().unwrap();
+                gate.entered = true;
+                cv.notify_all();
+                while !gate.open {
+                    gate = cv.wait(gate).unwrap();
+                }
+                gate.records.push(buf.to_vec());
+                cv.notify_all();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let shared = Arc::new((
+            Mutex::new(Gate {
+                open: false,
+                entered: false,
+                records: Vec::new(),
+            }),
+            Condvar::new(),
+        ));
+        let out = Out::start(Sink(shared.clone()), || {});
+        out.send_beat();
+        {
+            let (lock, cv) = &*shared;
+            let mut gate = lock.lock().unwrap();
+            while !gate.entered {
+                gate = cv.wait(gate).unwrap();
+            }
+        }
+        out.send_audio(protocol::audio(48_000, &[]));
+        for i in 0..140u8 {
+            out.send_audio(protocol::timed_audio(48_000, false, u64::from(i), &[i; 8]));
+        }
+        {
+            let (lock, cv) = &*shared;
+            let mut gate = lock.lock().unwrap();
+            gate.open = true;
+            cv.notify_all();
+            // 1 initial REDY + 128 bounded audio records (reset marker kept first).
+            while gate.records.len() < 129 {
+                gate = cv.wait(gate).unwrap();
+            }
+            assert_eq!(gate.records[1], protocol::audio(48_000, &[]));
+            assert_eq!(&gate.records[128][..4], protocol::TIMED_AUDIO);
+        }
+        // Broken pipe marks Out closed and runs on_closed without exiting.
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let broken = Out::start(Broken, move || {
+            let _ = tx.send(());
+        });
+        broken.send_beat();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(broken.is_closed());
     }
 
     #[test]

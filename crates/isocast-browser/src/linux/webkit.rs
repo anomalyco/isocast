@@ -18,6 +18,14 @@ glib::wrapper! {
     }
 }
 
+glib::wrapper! {
+    pub(super) struct NetworkSession(Object<wk::WebKitNetworkSession, wk::WebKitNetworkSessionClass>);
+
+    match fn {
+        type_ => || wk::webkit_network_session_get_type(),
+    }
+}
+
 impl WebView {
     pub(super) fn new(css: &str) -> Self {
         // Without an explicit autoplay policy, Web Audio stays interrupted
@@ -33,9 +41,31 @@ impl WebView {
         })
         .property("autoplay", autoplay)
         .build();
-        let view: Self = glib::Object::builder()
-            .property("website-policies", policies)
-            .build();
+        // Give each helper process an ephemeral network session so concurrent
+        // browser sources do not share cookies/storage or race on one store.
+        // SAFETY: GTK is initialized on this thread; WebKit transfers full
+        // ownership of the returned session when non-null.
+        let raw_session = unsafe { wk::webkit_network_session_new_ephemeral() };
+        let mut builder = glib::Object::builder::<Self>().property("website-policies", policies);
+        if !raw_session.is_null() {
+            // SAFETY: `raw_session` is a non-null, newly owned `WebKitNetworkSession`.
+            let session: NetworkSession = unsafe { from_glib_full(raw_session) };
+            builder = builder.property("network-session", session);
+        }
+        let view = builder.build();
+        // Dismiss JS dialogs and cancel HTTP auth prompts so a page cannot
+        // stall waiting on an invisible dialog on the headless display.
+        view.connect_local("script-dialog", false, |_| Some(true.to_value()));
+        view.connect_local("authenticate", false, |args| {
+            if let Some(request) = args.get(1).and_then(|v| v.get::<glib::Object>().ok()) {
+                // SAFETY: parameter 1 of `WebKitWebView::authenticate` is a
+                // live `WebKitAuthenticationRequest`.
+                unsafe {
+                    wk::webkit_authentication_request_cancel(request.as_ptr().cast());
+                }
+            }
+            Some(true.to_value())
+        });
         let transparent = gdk::RGBA::new(0.0, 0.0, 0.0, 0.0);
         // SAFETY: GTK is initialized on this thread. The view owns its
         // settings and content manager; WebKit copies the color and CSS,
@@ -81,7 +111,10 @@ impl WebView {
             &format!("script-message-received::{name}"),
             false,
             move |args| {
-                if let Ok(value) = args[1].get::<javascriptcore6::Value>() {
+                if let Some(arg) = args.get(1)
+                    && let Ok(value) = arg.get::<javascriptcore6::Value>()
+                    && value.is_string()
+                {
                     receive(&value.to_str());
                 }
                 None
@@ -117,7 +150,10 @@ impl WebView {
 
     pub(super) fn on_termination(&self, notify: impl Fn(&str) + 'static) {
         self.connect_local("web-process-terminated", false, move |args| {
-            let reason = glib::EnumValue::from_value(&args[1]).map(|(_, value)| value.value());
+            let reason = args
+                .get(1)
+                .and_then(glib::EnumValue::from_value)
+                .map(|(_, value)| value.value());
             notify(match reason {
                 Some(wk::WEBKIT_WEB_PROCESS_CRASHED) => "crashed",
                 Some(wk::WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT) => {
@@ -131,7 +167,9 @@ impl WebView {
 
     pub(super) fn on_load_started(&self, notify: impl Fn() + 'static) {
         self.connect_local("load-changed", false, move |args| {
-            if glib::EnumValue::from_value(&args[1])
+            if args
+                .get(1)
+                .and_then(glib::EnumValue::from_value)
                 .is_some_and(|(_, value)| value.value() == wk::WEBKIT_LOAD_STARTED)
             {
                 notify();
@@ -160,8 +198,8 @@ impl WebView {
         unsafe { from_glib(wk::webkit_web_view_is_loading(self.as_ptr())) }
     }
 
-    pub(super) fn snapshot<F: FnOnce(Result<gdk::Texture, glib::Error>) + 'static>(&self, done: F) {
-        unsafe extern "C" fn finish<F: FnOnce(Result<gdk::Texture, glib::Error>)>(
+    pub(super) fn snapshot<F: FnOnce(Result<gdk::Texture, String>) + 'static>(&self, done: F) {
+        unsafe extern "C" fn finish<F: FnOnce(Result<gdk::Texture, String>)>(
             source: *mut glib::gobject_ffi::GObject,
             result: *mut gio::ffi::GAsyncResult,
             data: glib::ffi::gpointer,
@@ -174,10 +212,16 @@ impl WebView {
                 let mut error = ptr::null_mut();
                 let texture =
                     wk::webkit_web_view_get_snapshot_finish(source.cast(), result, &mut error);
-                done(if error.is_null() {
-                    Ok(from_glib_full(texture))
+                done(if !error.is_null() {
+                    if !texture.is_null() {
+                        let _: gdk::Texture = from_glib_full(texture);
+                    }
+                    let err: glib::Error = from_glib_full(error);
+                    Err(err.to_string())
+                } else if texture.is_null() {
+                    Err("WebKit returned a null snapshot".to_string())
                 } else {
-                    Err(from_glib_full(error))
+                    Ok(from_glib_full(texture))
                 });
             }
         }

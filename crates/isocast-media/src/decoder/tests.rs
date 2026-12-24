@@ -713,3 +713,144 @@ fn a_live_recording_too_long_to_read_through_is_refused() {
         "{read:?}"
     );
 }
+
+#[test]
+fn segment_clipping_keeps_frame_zero_drops_past_stop_and_uses_running_time() {
+    init().unwrap();
+    let ms = gst::ClockTime::from_mseconds;
+    let mut seg = gst::FormattedSegment::<gst::ClockTime>::new();
+    seg.set_start(ms(0));
+    seg.set_stop(ms(1_000));
+    // Frame 0 with None or zero duration must not be dropped by clip(0, 0).
+    for dur in [None, Some(gst::ClockTime::ZERO)] {
+        assert_eq!(
+            clip_sample_time(Some(ms(0)), dur, Some(&seg)),
+            Some(SampleTime {
+                at: Some(Duration::ZERO),
+                trim_start_ns: 0,
+                trim_end_ns: 0,
+            })
+        );
+        // At or past stop is dropped, never stamped at 0.
+        assert_eq!(clip_sample_time(Some(ms(1_000)), dur, Some(&seg)), None);
+        assert_eq!(clip_sample_time(Some(ms(1_200)), dur, Some(&seg)), None);
+    }
+    assert_eq!(
+        clip_sample_time(Some(ms(1_200)), Some(ms(33)), Some(&seg)),
+        None
+    );
+    // Straddling start and stop with a non-zero segment.base (empty edit).
+    seg.set_start(ms(100));
+    seg.set_base(ms(200));
+    assert_eq!(
+        clip_sample_time(Some(ms(50)), Some(ms(40)), Some(&seg)),
+        None
+    );
+    assert_eq!(
+        clip_sample_time(Some(ms(90)), Some(ms(20)), Some(&seg)),
+        Some(SampleTime {
+            at: Some(Duration::from_millis(200)),
+            trim_start_ns: 10_000_000,
+            trim_end_ns: 0,
+        })
+    );
+    assert_eq!(
+        clip_sample_time(Some(ms(990)), Some(ms(20)), Some(&seg)),
+        Some(SampleTime {
+            at: Some(Duration::from_millis(1_090)),
+            trim_start_ns: 0,
+            trim_end_ns: 10_000_000,
+        })
+    );
+    // Saturating addition near ClockTime::MAX does not overflow.
+    let near_max = gst::ClockTime::MAX.saturating_sub(gst::ClockTime::from_nseconds(5));
+    assert_eq!(
+        clip_sample_time(Some(near_max), Some(ms(1)), Some(&seg)),
+        None
+    );
+}
+
+#[test]
+fn pcm_trim_drops_partial_frames_and_segment_edges() {
+    // 480 frames = 10 ms at 48 kHz, plus 4 trailing bytes (odd f32).
+    let mut raw = vec![0u8; 480 * 8 + 4];
+    for (i, frame) in raw.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        frame[0] = (i & 0xFF) as u8;
+    }
+    assert_eq!(trim_pcm(&raw, 0, 0).len(), 480 * 8);
+    // Trim 1 ms (48 frames) off the front and 2 ms (96 frames) off the back.
+    let trimmed = trim_pcm(&raw, 1_000_000, 2_000_000);
+    assert_eq!(trimmed.len(), (480 - 48 - 96) * 8);
+    assert_eq!(trimmed[0], 48);
+    // Fully trimmed or sub-frame buffers become empty.
+    assert!(trim_pcm(&raw, 6_000_000, 6_000_000).is_empty());
+    assert!(trim_pcm(&[0u8; 4], 0, 0).is_empty());
+}
+
+#[test]
+fn framed_records_match_protocol_and_audio_chunks_across_nexts() {
+    struct ShortWriter(Vec<u8>);
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(5);
+            self.0.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut wire = ShortWriter(Vec::new());
+    let pixels = [0x5Au8; 2 * 3 * 4];
+    let pcm = [0x11u8; 16];
+    write_video_record(&mut wire, 2, 3, &pixels, Duration::from_nanos(1234)).unwrap();
+    write_audio_record(&mut wire, &pcm, Duration::from_nanos(5678)).unwrap();
+    let mut input = wire.0.as_slice();
+    assert_eq!(
+        isocast_media_protocol::read_header(&mut input).unwrap(),
+        isocast_media_protocol::Header::Video {
+            ns: 1234,
+            w: 2,
+            h: 3,
+            bytes: pixels.len(),
+        }
+    );
+    assert_eq!(&input[..pixels.len()], pixels.as_slice());
+    input = &input[pixels.len()..];
+    assert_eq!(
+        isocast_media_protocol::read_header(&mut input).unwrap(),
+        isocast_media_protocol::Header::Audio {
+            ns: 5678,
+            bytes: pcm.len(),
+        }
+    );
+    assert_eq!(input, pcm.as_slice());
+
+    // Opened pipelines seal `Found` so late pads cannot claim a new AppSink.
+    let wav = fixture("mono.wav");
+    assert!(open(&wav, Want::Info).unwrap().found.sealed);
+
+    // Oversized audio buffers split across calls with contiguous timestamps.
+    let (expected, _) = sound(&wav);
+    let mut reader = open_media(&wav, MediaPart::Audio).unwrap();
+    let mut got = Vec::new();
+    let mut chunks = Vec::new();
+    while let Some((bytes, at)) = reader
+        .with_next_audio(64, |chunk, at| Ok((chunk.to_vec(), at)))
+        .unwrap()
+    {
+        assert!(!bytes.is_empty() && bytes.len() <= 64 && bytes.len().is_multiple_of(8));
+        chunks.push((at, bytes.len() / 8));
+        got.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b)),
+        );
+    }
+    assert!(chunks.len() > 100);
+    assert_contiguous(&chunks);
+    assert_eq!(got.len(), expected.len());
+    assert_eq!(got, expected);
+}

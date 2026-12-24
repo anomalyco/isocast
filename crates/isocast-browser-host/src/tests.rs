@@ -619,3 +619,90 @@ for line in sys.stdin:
     assert_eq!(capture.restarts(), 0, "a refresh isn't a hang");
     assert_eq!(fake.starts(), 1);
 }
+
+#[test]
+fn a_helper_that_lingers_after_fail_is_stopped() {
+    let fake = Fake::new(
+        "fail-linger",
+        r#"
+rec(b"FAIL", b"runtime broken")
+time.sleep(3600)
+"#,
+    );
+    let seen = Arc::new(Seen::default());
+    let started = Instant::now();
+    let err = start_fake(&fake, &seen, false)
+        .err()
+        .expect("it fails")
+        .to_string();
+    assert!(err.contains("runtime broken"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "lingering helper stalled start for {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_large_page_line_does_not_hang_when_stdin_is_unread() {
+    let fake = Fake::new("stalled-stdin", "");
+    // Overwrite the prelude so the helper never reads stdin.
+    std::fs::write(
+        fake.dir.join("helper.py"),
+        "import time\ntime.sleep(3600)\n",
+    )
+    .unwrap();
+    // 128 KiB CSS -> 256 KiB hex on stdin, larger than OS pipe buffers.
+    let css = "a".repeat(128 * 1024);
+    let big_page = BrowserPage {
+        location: PageLocation::Url("http://example.invalid/"),
+        width: 8,
+        height: 4,
+        fps: 30,
+        css: &css,
+        epoch: None,
+        own: None,
+    };
+    let mut fast = timing();
+    fast.start = Duration::from_millis(400);
+    let seen = Arc::new(Seen::default());
+    let (video, _) = sinks(&seen);
+    let started = Instant::now();
+    let err = start(fake.os(), fast, &big_page, pools(&seen, false), video, None)
+        .err()
+        .expect("stalled helper times out")
+        .to_string();
+    assert!(err.contains("didn't start the page"), "{err}");
+    // Must return from wait_ready's own kill, before start()'s +5 s fallback.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "stalled stdin blocked start for {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn backoff_wait_wakes_immediately_on_stop() {
+    let fake = Fake::new("wake", "");
+    let os = fake.os();
+    let shared = Arc::new(Shared {
+        last_frame: AtomicU64::new(0),
+        os,
+        stdin: Mutex::new(None),
+        loaded: AtomicBool::new(true),
+        stop: AtomicBool::new(false),
+        restarts: AtomicU64::new(0),
+        wake_lock: Mutex::new(0),
+        wake: Condvar::new(),
+    });
+    let stopper = shared.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        stopper.stop.store(true, Ordering::SeqCst);
+        stopper.notify();
+    });
+    let started = Instant::now();
+    assert!(!shared.wait(Duration::from_secs(30)));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    handle.join().unwrap();
+}
