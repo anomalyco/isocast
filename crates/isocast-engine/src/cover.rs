@@ -6,9 +6,8 @@
 //! because nothing but [`Cover::off`] opens the gate; and what comes back is
 //! simply what is on air by then. Reading it is one atomic load.
 
-use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use crate::Time;
@@ -33,10 +32,16 @@ pub struct Cover {
     muted_until: AtomicI64,
     /// When the microphones were last muted.
     muted_at: AtomicI64,
+    /// Monotonic count of microphone-mute engagements, bumped after
+    /// `muted_until` is set to `ON` so it never rewinds on out-of-order
+    /// timestamps.
+    mute_gen: AtomicI64,
     /// How many times it was turned on: what an output holding media from
     /// before compares.
     times: AtomicU64,
     outputs: Mutex<Vec<Weak<OutputState>>>,
+    /// Also serializes `on` and `off` so gate transitions and manifest
+    /// spans stay consistent; hot-path readers remain lock-free.
     spans: Mutex<Vec<(Time, Option<Time>)>>,
 }
 
@@ -46,6 +51,7 @@ impl Default for Cover {
             until: AtomicI64::new(NEVER),
             muted_until: AtomicI64::new(NEVER),
             muted_at: AtomicI64::new(NEVER),
+            mute_gen: AtomicI64::new(0),
             times: AtomicU64::new(0),
             outputs: Mutex::default(),
             spans: Mutex::default(),
@@ -58,38 +64,65 @@ impl Cover {
     /// microphones. Never waits for a frame or a caller's lock. False if it
     /// already was on (`mute` still applies).
     pub fn on(&self, now: Time, mute: bool) -> bool {
+        let mut spans = self.spans.lock().unwrap_or_else(|e| e.into_inner());
+        let was_on = self.until.load(Ordering::SeqCst) == ON;
+        let was_muting = self.muted_until.load(Ordering::SeqCst) == ON;
+        let floor = spans
+            .last()
+            .map_or(Time::from_nanos(NEVER), |&(start, end)| {
+                end.unwrap_or(start)
+            });
+        let now = Time::from_nanos(now.max(floor).as_nanos().min(ON - 1));
         // Sound first: a word is over before the next frame is.
-        let muted = mute && self.muted_until.swap(ON, Ordering::SeqCst) != ON;
+        let muted = mute && !was_muting;
         if muted {
             self.muted_at.store(now.as_nanos(), Ordering::SeqCst);
+            self.muted_until.store(ON, Ordering::SeqCst);
+            // After `muted_until`: a capture stamping the new generation
+            // always sees the closed gate.
+            self.mute_gen.fetch_add(1, Ordering::SeqCst);
         }
-        let changed = self.until.swap(ON, Ordering::SeqCst) != ON;
-        if changed || muted {
-            // After the gates: whoever sees the new count finds them shut.
-            self.times.fetch_add(1, Ordering::SeqCst);
-        }
+        let changed = !was_on;
         if changed {
-            let mut spans = self.spans.lock();
-            if spans.len() == MAX_SPANS {
+            if spans.len() >= MAX_SPANS {
                 spans.remove(0);
             }
             spans.push((now, None));
+            self.until.store(ON, Ordering::SeqCst);
+        }
+        if changed || muted {
+            // After the gates: whoever sees the new count finds them shut.
+            self.times.fetch_add(1, Ordering::SeqCst);
         }
         changed
     }
 
     /// Show what is on air again from `now` on. False if it wasn't on.
     pub fn off(&self, now: Time) -> bool {
-        let at = now.as_nanos();
+        let mut spans = self.spans.lock().unwrap_or_else(|e| e.into_inner());
+        if self.until.load(Ordering::SeqCst) != ON {
+            return false;
+        }
+        let mut end = now;
+        if let Some(&(start, _)) = spans.last() {
+            end = end.max(start);
+        }
+        if self.muted_until.load(Ordering::SeqCst) == ON {
+            end = end.max(Time::from_nanos(self.muted_at.load(Ordering::SeqCst)));
+        }
+        let at = end.as_nanos().min(ON - 1);
+        let end = Time::from_nanos(at);
         let changed = self
             .until
             .compare_exchange(ON, at, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok();
-        let _ = self
-            .muted_until
-            .compare_exchange(ON, at, Ordering::SeqCst, Ordering::SeqCst);
-        if changed && let Some((_, end)) = self.spans.lock().last_mut() {
-            *end = Some(now);
+        if changed {
+            let _ = self
+                .muted_until
+                .compare_exchange(ON, at, Ordering::SeqCst, Ordering::SeqCst);
+            if let Some((_, span_end)) = spans.last_mut() {
+                *span_end = Some(end);
+            }
         }
         changed
     }
@@ -144,7 +177,7 @@ impl Cover {
             shown: AtomicU64::new(IDLE),
             cancel,
         });
-        let mut outputs = self.outputs.lock();
+        let mut outputs = self.outputs.lock().unwrap_or_else(|e| e.into_inner());
         outputs.retain(|output| output.strong_count() > 0);
         outputs.push(Arc::downgrade(&state));
         CoverOutput {
@@ -161,7 +194,11 @@ impl Cover {
 
     /// A superseded request must not cancel a later cut's writers early.
     pub fn wait_outputs_for(&self, generation: u64, deadline: Instant, shown: &mut CoverShown) {
-        let mut outputs = self.outputs.lock().clone();
+        let mut outputs = self
+            .outputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         while self.is_on() && self.times() == generation {
             let expired = Instant::now() >= deadline;
             outputs.retain(|weak| {
@@ -202,13 +239,15 @@ impl Cover {
         }
     }
 
-    /// Remains changed after a quick on/off between playback callbacks.
+    /// Monotonic mute generation; remains changed after a quick on/off
+    /// between playback callbacks and never rewinds.
     pub(crate) fn last_mute(&self) -> i64 {
-        self.muted_at.load(Ordering::SeqCst)
+        self.mute_gen.load(Ordering::SeqCst)
     }
 
     /// When the microphones were muted, while they are.
-    pub(crate) fn muted_at(&self) -> Option<Time> {
+    #[cfg(test)]
+    fn muted_at(&self) -> Option<Time> {
         self.is_muting()
             .then(|| Time::from_nanos(self.muted_at.load(Ordering::SeqCst)))
     }
@@ -218,6 +257,7 @@ impl Cover {
     pub(crate) fn spans(&self, from: Time, until: Time) -> Vec<(Time, Option<Time>)> {
         self.spans
             .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|(start, end)| *start < until && end.is_none_or(|end| end > from))
             .map(|(start, end)| ((*start).max(from), end.filter(|end| *end < until)))
@@ -415,5 +455,80 @@ mod tests {
         // Covered past the take's end: open.
         assert_eq!(cover.spans(at(25), at(40)), [(at(30), None)]);
         assert_eq!(cover.spans(at(25), at(60)), [(at(30), Some(at(50)))]);
+    }
+
+    #[test]
+    fn concurrent_on_off_keeps_mute_and_spans_consistent() {
+        // Out-of-order timestamps never rewind `last_mute` or invert a span.
+        let ordered = Cover::default();
+        let g0 = ordered.last_mute();
+        assert!(ordered.on(at(200), true));
+        let g1 = ordered.last_mute();
+        assert!(ordered.off(at(210)));
+        assert!(ordered.on(at(100), true));
+        let g2 = ordered.last_mute();
+        assert!(ordered.off(at(150)));
+        assert!(g0 < g1 && g1 < g2);
+        assert!(ordered.mutes(at(209)));
+        assert_eq!(
+            ordered.spans(at(0), at(300)),
+            [(at(200), Some(at(210))), (at(210), Some(at(210)))]
+        );
+
+        let cover = Cover::default();
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            for worker in 0..4i64 {
+                let (cover, start) = (&cover, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for i in 0..2_000i64 {
+                        let stamp = at(i * 3 + (worker ^ (i & 3)));
+                        if worker % 2 == 0 {
+                            cover.on(stamp, true);
+                        } else {
+                            cover.off(stamp);
+                        }
+                    }
+                });
+            }
+            let (cover, start) = (&cover, &start);
+            scope.spawn(move || {
+                start.wait();
+                let mut prev = cover.last_mute();
+                for _ in 0..20_000 {
+                    // `mute_gen` increments before `until = ON`, so matching
+                    // `g1 == g2` with `on1 && on2` proves a single active
+                    // engagement spanned `is_muting()`.
+                    let g1 = cover.last_mute();
+                    let on1 = cover.is_on();
+                    let muting = cover.is_muting();
+                    let on2 = cover.is_on();
+                    let g2 = cover.last_mute();
+                    assert!(g1 >= prev && g2 >= g1, "last_mute rewound");
+                    prev = g2;
+                    if g1 == g2 && on1 && on2 {
+                        assert!(muting, "covered with microphones unmuted");
+                    }
+                }
+            });
+        });
+        let on = cover.is_on();
+        assert_eq!(on, cover.is_muting());
+        let spans = cover.spans.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(spans.len() <= MAX_SPANS);
+        let mut prev_end = Time::from_nanos(NEVER);
+        for (i, &(begin, end)) in spans.iter().enumerate() {
+            assert!(begin >= prev_end, "span {i} went backwards");
+            let is_last = i + 1 == spans.len();
+            match end {
+                Some(end) => {
+                    assert!(end >= begin, "span {i} inverted");
+                    assert!(!(is_last && on), "last span closed while on");
+                    prev_end = end;
+                }
+                None => assert!(is_last && on, "orphaned open span at {i}"),
+            }
+        }
     }
 }

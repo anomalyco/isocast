@@ -31,6 +31,7 @@ type Open = fn(&Path, &str) -> io::Result<Box<dyn Host>>;
 
 struct Slot {
     busy: Arc<AtomicBool>,
+    dead: Arc<AtomicBool>,
     tx: SyncSender<Job>,
 }
 
@@ -44,12 +45,39 @@ pub fn install_host(open: Open) {
         for _ in 0..WORKERS {
             let (tx, rx) = mpsc::sync_channel::<Job>(1);
             let busy = Arc::new(AtomicBool::new(false));
+            let dead = Arc::new(AtomicBool::new(false));
+            let worker_dead = dead.clone();
             if std::thread::Builder::new()
                 .name("VST2 audio".into())
-                .spawn(move || rx.into_iter().for_each(|job| job.run(open)))
+                .spawn(move || {
+                    struct MarkDead(Arc<AtomicBool>);
+                    impl Drop for MarkDead {
+                        fn drop(&mut self) {
+                            self.0.store(true, Ordering::Release);
+                        }
+                    }
+                    let _guard = MarkDead(worker_dead);
+                    for job in rx {
+                        let stats = job.stats.clone();
+                        let reports = job.reports.clone();
+                        let kind = job.entry.plugin.kind.clone();
+                        let permit = Arc::downgrade(&job.permit);
+                        if let Err(reason) =
+                            isocast_diagnostics::contain("VST2 audio", || job.run(open))
+                            && permit.strong_count() > 0
+                        {
+                            stats.failure(&reason);
+                            stats.state(PluginFilterState::Off, Some(reason.clone()));
+                            reports.warn(format!(
+                                "{} ({kind}): {reason}; passing dry audio",
+                                stats.path
+                            ));
+                        }
+                    }
+                })
                 .is_ok()
             {
-                slots.push(Slot { busy, tx });
+                slots.push(Slot { busy, dead, tx });
             }
         }
         slots
@@ -95,9 +123,17 @@ impl Job {
                 if !self.alive() {
                     break;
                 }
+                self.stats.state(
+                    PluginFilterState::Restarting,
+                    Some("starting VST2 helper".into()),
+                );
                 let mut host = open(&plugin.component, digest)?;
                 if !self.alive() {
                     break;
+                }
+                // Drop blocks that went stale while the helper was opening.
+                while let Ok(newer) = self.input.try_recv() {
+                    block = newer;
                 }
                 self.stats.state(PluginFilterState::Running, None);
                 let mut slow = 0;
@@ -112,10 +148,13 @@ impl Job {
                     {
                         return Err(io::Error::other("invalid VST2 output"));
                     }
+                    // The dry delay line and the helper's own I/O deadline
+                    // absorb brief scheduler jitter; kill only on sustained
+                    // overrun.
                     if elapsed >= Duration::from_millis(10) {
                         slow += 1;
-                        if slow >= 3 {
-                            return Err(io::Error::other("three slow VST2 blocks in a row"));
+                        if slow >= 10 {
+                            return Err(io::Error::other("ten slow VST2 blocks in a row"));
                         }
                     } else {
                         slow = 0;
@@ -164,31 +203,47 @@ impl Filter {
         reports: Arc<Reports>,
     ) -> Result<Box<Self>, &'static str> {
         let slots = SLOTS.get().ok_or("no local VST2 host")?;
-        let slot = slots
-            .iter()
-            .find(|slot| {
-                slot.busy
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            })
-            .ok_or("all VST2 workers are busy")?;
-        let (filter, input, output) = Self::connect(slot.busy.clone());
-        stats.state(
-            PluginFilterState::Restarting,
-            Some("starting VST2 helper".into()),
-        );
-        let job = Job {
-            entry,
-            stats,
-            reports,
-            permit: filter.permit.clone(),
-            input,
-            output,
-        };
-        if slot.tx.try_send(job).is_err() {
-            return Err("VST2 worker unavailable");
+        let mut saw_busy = false;
+        for slot in slots {
+            if slot.dead.load(Ordering::Acquire) {
+                continue;
+            }
+            if slot
+                .busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                saw_busy = true;
+                continue;
+            }
+            let (filter, input, output) = Self::connect(slot.busy.clone());
+            stats.state(
+                PluginFilterState::Restarting,
+                Some("starting VST2 helper".into()),
+            );
+            let job = Job {
+                entry: entry.clone(),
+                stats: stats.clone(),
+                reports: reports.clone(),
+                permit: filter.permit.clone(),
+                input,
+                output,
+            };
+            match slot.tx.try_send(job) {
+                Ok(()) => return Ok(filter),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    slot.dead.store(true, Ordering::Release);
+                }
+                Err(mpsc::TrySendError::Full(_)) => {
+                    saw_busy = true;
+                }
+            }
         }
-        Ok(filter)
+        Err(if saw_busy {
+            "all VST2 workers are busy"
+        } else {
+            "VST2 worker unavailable"
+        })
     }
 
     pub(super) fn connect(
