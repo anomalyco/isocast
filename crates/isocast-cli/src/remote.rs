@@ -110,9 +110,16 @@ pub fn run(args: RemoteArgs) -> Result<()> {
                     "pairing codes are read from stdin, never command-line arguments; use --code-stdin"
                 );
             }
-            use std::io::{BufRead, Read};
+            use std::io::{BufRead, IsTerminal, Read};
+            let stdin = std::io::stdin();
+            let echo = stdin.is_terminal().then(crate::EchoOff::new).transpose()?;
             let mut code = String::new();
-            std::io::stdin().lock().take(8).read_line(&mut code)?;
+            let read = stdin.lock().take(8).read_line(&mut code);
+            if echo.is_some() {
+                eprintln!();
+            }
+            drop(echo);
+            read?;
             let result = remote::pair(&host, code.trim(), name.as_deref());
             // No diagnostics contain the code; keep its lifetime within this call.
             code.clear();

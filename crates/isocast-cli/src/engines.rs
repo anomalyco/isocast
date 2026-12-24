@@ -8,12 +8,16 @@ use anyhow::{Context, Result, bail};
 use isocast_discovery::{Event, Found, Txt};
 use serde_json::{Value, json};
 
-pub fn run(_discover: bool, timeout: f64, json: bool) -> Result<ExitCode> {
+pub fn run(discover: bool, timeout: f64, json: bool) -> Result<ExitCode> {
     let paired = isocast_client::remote::engines()?;
-    if !(0.1..=60.0).contains(&timeout) {
-        bail!("--timeout: {timeout} s; use 0.1 to 60 seconds");
-    }
-    let found = isocast_discovery::browse(Duration::from_secs_f64(timeout))?;
+    let found = if discover {
+        if !(0.1..=60.0).contains(&timeout) {
+            bail!("--timeout: {timeout} s; use 0.1 to 60 seconds");
+        }
+        isocast_discovery::browse(Duration::from_secs_f64(timeout))?
+    } else {
+        Vec::new()
+    };
     if json {
         let discovered: Vec<Value> = found.iter().map(to_json).collect();
         println!(
@@ -35,6 +39,12 @@ pub fn run(_discover: bool, timeout: f64, json: bool) -> Result<ExitCode> {
                 peer.address.as_deref().unwrap_or("no saved address")
             );
         }
+    }
+    if !discover {
+        if paired.is_empty() {
+            println!("No paired engines. Pass --discover to search the local network.");
+        }
+        return Ok(ExitCode::SUCCESS);
     }
     if found.is_empty() {
         println!("No engines found on the local network within {timeout} s.");

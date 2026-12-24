@@ -12,7 +12,6 @@ use isocast_protocol::obs::Discovery;
 use isocast_protocol::optimize::{
     Goal, ObsDiscoverParams, OptimizeParams, Optimized, SpeedTest, SpeedTestParams, mbps,
 };
-use isocast_protocol::stream::StreamService;
 
 use crate::client::Client;
 
@@ -89,21 +88,11 @@ pub fn discover(folder: Option<PathBuf>, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub fn speed_test(
-    service: Option<StreamService>,
-    server: Option<String>,
-    seconds: Option<u32>,
-    json: bool,
-) -> Result<ExitCode> {
+pub fn speed_test(params: SpeedTestParams, json: bool) -> Result<ExitCode> {
     if !json {
         isocast_diagnostics::diagnostic!("Testing the upload…");
     }
-    let test: SpeedTest =
-        Client::connect_or_launch()?.call(Method::SpeedTest(Box::new(SpeedTestParams {
-            service,
-            server,
-            seconds,
-        })))?;
+    let test: SpeedTest = Client::connect_or_launch()?.call(Method::SpeedTest(Box::new(params)))?;
     if json {
         println!("{}", serde_json::to_string_pretty(&test)?);
         return Ok(ExitCode::SUCCESS);

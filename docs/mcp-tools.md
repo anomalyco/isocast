@@ -978,9 +978,12 @@ Measure the upload speed to a streaming service's ingest (the live setup's unles
 
 | Argument | Type | Description |
 |---|---|---|
+| `allow_live` | boolean | Allow publishing filler video to a `custom` server, which has no test mode and may go live if it relays to a live service (such as X). Refused from remote callers and plugins. |
+| `canvas` | CanvasId | Which canvas's stream: `main` (the default, `[stream]`), `vertical` (`[vertical.stream]`) or a `[[canvases]]` id. Each canvas keeps its own destinations and keys. |
+| `destination` | string (optional) | A destination of the live setup (`main`, or an id in `stream.destinations`): tests that destination with its own stored key. |
 | `seconds` | integer (optional) | How long to send for, 3 to 20 seconds; 8 if absent. |
-| `server` | string (optional) | Its ingest server (`rtmp://host/app`); the service's default, or the live setup's, if absent. Required for custom and Kick. |
-| `service` | StreamService | The service to test against; the live setup's stream service if absent. |
+| `server` | string (optional) | Its ingest server (`rtmp://host/app`); the service's default, or the chosen destination's, if absent. Required for custom and Kick. |
+| `service` | StreamService | The service to test against; the chosen destination's (or live setup's main) stream service if absent. |
 
 ## tune_encoders
 
