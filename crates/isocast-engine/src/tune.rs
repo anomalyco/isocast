@@ -33,6 +33,16 @@ const CONTENT_SECONDS: u32 = 3;
 const HEADROOM: f64 = 1.25;
 /// Under this the encoders fall behind, and a recording drops frames.
 const KEEPS_UP: f64 = 1.0;
+/// How long a benchmark stream may refuse the same frame before failing.
+const ACCEPT_STALL: Duration = Duration::from_secs(5);
+
+struct ScratchDir(PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 /// How much faster than the data rate a feasible disk must write.
 const DISK_MARGIN: f64 = 2.0;
 /// How long a feasible encoder's files must fit on the disk.
@@ -114,18 +124,18 @@ pub fn tune<P: Platform>(
     // This run's own folder, made new (never one already there, and never
     // through a link): the benchmark writes and then removes only what it
     // made, wherever the folder came from.
-    let scratch = crate::space::owned_temp_dir(&folder, ".isocast-tune")?;
+    let scratch = ScratchDir(crate::space::owned_temp_dir(&folder, ".isocast-tune")?);
     let tuner = Tuner {
         platform,
         setup,
-        scratch: scratch.clone(),
+        scratch: scratch.0.clone(),
         free: 0,
         reserve: setup.recording.keep_free_gb * 1e9,
         disk: 0.0,
         formats,
     };
     let result = tuner.run(&loads, &folder);
-    let _ = std::fs::remove_dir_all(&scratch);
+    drop(scratch);
     let (mut tuning, measured) = result?;
     // A source that can't be opened (a camera in another mode, unplugged)
     // doesn't stop the rest from being measured: it is named, with why.
@@ -618,8 +628,19 @@ impl<P: Platform> Tuner<'_, P> {
 
     fn run(mut self, loads: &[Load], folder: &Path) -> Result<(Tuning, Vec<(Workload, f64)>)> {
         let setup = self.setup;
-        let disk_before = space::write_speed(folder)?;
         self.free = self.platform.volume(folder)?.free_bytes;
+        let probe_needed = (self.reserve as u64).saturating_add(space::SPEED_TEST_BYTES as u64);
+        if self.free < probe_needed {
+            bail!(
+                "not enough free space in {} for the disk speed test ({} free, needs {} plus {} \
+                 kept free)",
+                folder.display(),
+                space::human(self.free as f64),
+                space::human(space::SPEED_TEST_BYTES as f64),
+                space::human(self.reserve),
+            );
+        }
+        let disk_before = space::write_speed(folder)?;
         let current = own_iso_encoder(setup);
         let programs: Vec<String> = setup
             .canvas_ids()
@@ -695,7 +716,15 @@ impl<P: Platform> Tuner<'_, P> {
         // A burst test reads low while something else writes to the disk
         // (like an earlier benchmark's files still being flushed); keep the
         // better of two readings.
-        let disk_after = space::write_speed(folder)?;
+        let disk_after = if self
+            .platform
+            .volume(folder)
+            .is_ok_and(|v| v.free_bytes >= probe_needed)
+        {
+            space::write_speed(folder)?
+        } else {
+            disk_before
+        };
         self.disk = disk_before.max(disk_after);
 
         let mut measured = Vec::new();
@@ -1067,7 +1096,10 @@ fn benchmark<P: Platform>(platform: &P, loads: &[Load], scratch: &Path) -> Resul
             .collect();
         threads
             .into_iter()
-            .map(|t| t.join().expect("benchmark thread panicked"))
+            .map(|t| {
+                t.join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("benchmark thread panicked")))
+            })
             .collect()
     });
     let mut slowest = Duration::ZERO;
@@ -1110,7 +1142,7 @@ fn encode_stream_to<P: Platform>(
 ) -> Result<(Duration, u64)> {
     let video = &spec.video;
     let (width, height) = (input.0 as usize, input.1 as usize);
-    let prepared = (|| -> Result<_> {
+    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
         let texture = Texture::new(width + TEXTURE_MARGIN, height + TEXTURE_MARGIN);
         let mut pool = platform.frame_pool(input.0, input.1)?;
         let writer = platform.create_writer(spec)?;
@@ -1125,7 +1157,8 @@ fn encode_stream_to<P: Platform>(
             cycle.push(frame);
         }
         Ok((writer, cycle))
-    })();
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("benchmark stream setup panicked")));
     // Every stream waits here, even one that failed, so none waits forever.
     barrier.wait();
     let (mut writer, cycle) = prepared?;
@@ -1142,7 +1175,15 @@ fn encode_stream_to<P: Platform>(
         if n == 0 {
             writer.start(pts)?;
         }
+        let stall = Instant::now() + ACCEPT_STALL;
         while !writer.append_video(frame, pts)? {
+            if Instant::now() >= stall {
+                writer.cancel();
+                bail!(
+                    "the encoder accepted no frame for {} s",
+                    ACCEPT_STALL.as_secs()
+                );
+            }
             thread::sleep(Duration::from_micros(500));
         }
     }

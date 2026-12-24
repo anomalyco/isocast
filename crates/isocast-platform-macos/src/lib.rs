@@ -374,6 +374,10 @@ impl Platform for MacPlatform {
         false
     }
 
+    fn prewarms_live_encoders(&self) -> bool {
+        true
+    }
+
     fn keep_awake(&self, reason: &str) -> Option<Box<dyn isocast_engine::AwakeGuard>> {
         // Re-apply when recording or streaming starts in case an output begins
         // before `run_main_queue` sets the activation policy, or macOS later
@@ -666,8 +670,16 @@ pub fn journal_barrier(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     // SAFETY: the borrowed File keeps this descriptor open for the call.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == -1 {
-        // Other filesystems may not implement barrier fsync.
-        return file.sync_all();
+        let err = std::io::Error::last_os_error();
+        // Other filesystems may not implement barrier fsync; propagate
+        // real I/O or descriptor errors instead of masking them.
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)
+        ) {
+            return file.sync_all();
+        }
+        return Err(err);
     }
     Ok(())
 }

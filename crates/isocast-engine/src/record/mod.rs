@@ -55,7 +55,7 @@ mod virtual_camera;
 pub use virtual_camera::{CameraSink, OnCameraChange, VirtualCamera};
 
 pub use engine::{Engine, EngineEvent, JpegFrame, OnEngineEvent, ProgramTap};
-pub(crate) use engine::{ProgramTapSource, canvas_off};
+pub(crate) use engine::{ProgramTapSource, any_recording, canvas_off};
 pub use engine::{compositor_canvas, compositor_worker, needed_source_ids};
 pub use frame_stream::{FeedRate, FrameFeed};
 pub use iso_frames::ProgramScaler;
@@ -168,46 +168,64 @@ pub struct RecordOptions<'a> {
     pub control: Option<Arc<SessionControl>>,
 }
 
+/// Non-poisoning `std::sync::Mutex` for hot recording locks, avoiding
+/// `parking_lot`'s priority-inversion wait path while preserving recovery
+/// after a contained panic.
+#[derive(Default)]
+pub(crate) struct Lock<T>(std::sync::Mutex<T>);
+
+impl<T> Lock<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Markers and scene switches for a running session, from another thread.
 /// Times are on the host clock; the manifest places them on the session
 /// timeline and is rewritten as they come in. Also gives other threads the
 /// session's newest frames.
 #[derive(Default)]
 pub struct SessionControl {
-    state: Mutex<ControlState>,
+    state: Lock<ControlState>,
     /// Final manifests waiting on external readers/permissions. Kept separate
     /// from live controls: retrying publication must never hold their lock.
-    metadata_pending: Mutex<BTreeMap<PathBuf, String>>,
+    metadata_pending: Lock<BTreeMap<PathBuf, String>>,
     #[cfg(windows)]
     metadata_shutdown: AtomicBool,
     #[cfg(windows)]
-    recording_wake: parking_lot::Condvar,
-    /// While a recording stops, complete mix blocks through its last frame
+    recording_wake: std::sync::Condvar,
+    /// While a recording stops or pauses, complete mix blocks through its
     /// boundary may bypass the live jitter delay. Zero keeps normal pacing.
     mix_drain_until: AtomicI64,
-    frames: Mutex<Frames>,
+    frames: Lock<Frames>,
     /// Each audio source's mix settings, which can change while recording,
     /// and whether it is a microphone.
-    audio: Mutex<BTreeMap<String, (AudioSettings, bool)>>,
+    audio: Lock<BTreeMap<String, (AudioSettings, bool)>>,
     /// Live Twitch outputs that reserved an archive track at stream start.
     pub(crate) vod_outputs: AtomicU32,
     pub(crate) vod_requested: AtomicBool,
     /// How balance pans sources, which can change while recording.
-    pan_law: Mutex<PanLaw>,
+    pan_law: Lock<PanLaw>,
     /// The browser sources' pages, by source id.
-    browsers: Mutex<BTreeMap<String, Arc<dyn BrowserControl>>>,
+    browsers: Lock<BTreeMap<String, Arc<dyn BrowserControl>>>,
     /// Each source's filters, which can change while recording.
     filters: SourceFilters,
     /// Each source's audio filters, which can change while recording.
     audio_filters: Arc<LiveAudioFilters>,
     /// How long each loaded stinger plays and whether it has sound, by file.
-    stingers: Mutex<HashMap<String, (Duration, bool)>>,
+    stingers: Lock<HashMap<String, (Duration, bool)>>,
     stinger_audio: Arc<Mutex<mix::StingerAudio>>,
     /// Stinger videos the setup gained that are still being loaded, by
     /// file: a switch to one waits a moment for it.
-    loading_stingers: Mutex<Vec<String>>,
+    loading_stingers: Lock<Vec<String>>,
     /// Why stinger videos of the setup couldn't be loaded, by file.
-    failed_stingers: Mutex<HashMap<String, String>>,
+    failed_stingers: Lock<HashMap<String, String>>,
     /// The highest rate anyone asked to see the program at since the
     /// program last looked (0: nobody): it is drawn at least that often
     /// while asked, and at every canvas frame while outputs take them.
@@ -289,7 +307,7 @@ pub(crate) fn wait_for_first_picture<F: Clone>(
 
 /// The filters of the sources that have any, by source id, shared with the
 /// program so changes show at once.
-pub(crate) type SourceFilters = Arc<Mutex<HashMap<String, Arc<[Filter]>>>>;
+pub(crate) type SourceFilters = Arc<Lock<HashMap<String, Arc<[Filter]>>>>;
 
 /// `setup`'s sources' filters.
 fn source_filters(setup: &Setup) -> HashMap<String, Arc<[Filter]>> {
@@ -477,17 +495,16 @@ impl SessionControl {
 
     #[cfg(windows)]
     fn wait_recording(&self, stop: &AtomicBool, observed_stop: bool) {
-        let mut state = self.state.lock();
+        let state = self.state.lock();
         let interval = Duration::from_millis(10);
         if observed_stop {
             // An early Stop still respects the minimum take duration. Don't
             // spin while waiting for that already-scheduled future boundary.
-            self.recording_wake.wait_for(&mut state, interval);
+            drop(self.recording_wake.wait_timeout(state, interval));
         } else {
-            self.recording_wake.wait_while_for(
-                &mut state,
-                |_| !stop.load(Ordering::SeqCst),
-                interval,
+            drop(
+                self.recording_wake
+                    .wait_timeout_while(state, interval, |_| !stop.load(Ordering::SeqCst)),
             );
         }
     }
@@ -519,6 +536,7 @@ impl SessionControl {
             .as_ref()
             .ok_or("recording: still starting; wait for its first take")?;
         let at = clock.change(paused, now, state.end)?;
+        state.manifest_error = None;
         state.changed = true;
         state.pause_generation += 1;
         Ok((at, state.pause_generation))
@@ -543,12 +561,21 @@ impl SessionControl {
     /// A pause reply waits for its manifest checkpoint as well as its cut.
     pub fn pause_saved(&self, generation: u64) -> Result<bool, String> {
         let state = self.state.lock();
+        if state.saved_pause_generation >= generation {
+            return Ok(true);
+        }
         if let Some(error) = &state.manifest_error {
             return Err(format!(
                 "recording.pauses: the cut was applied, but its manifest could not be saved: {error}"
             ));
         }
-        Ok(state.saved_pause_generation >= generation)
+        if state.finished {
+            return Err(
+                "recording.pauses: the recording stopped before its manifest checkpoint was saved"
+                    .into(),
+            );
+        }
+        Ok(false)
     }
 
     /// A split's handover is under way (see `LiveStatus::handover`).
@@ -636,6 +663,9 @@ impl SessionControl {
     pub fn marker(&self, at: Time, label: String) -> Result<Option<(u32, f64)>, (u32, f64)> {
         let mut state = self.state.lock();
         state.check_end(at)?;
+        if state.finished {
+            return Err(state.place(at).unwrap_or((1, 0.0)));
+        }
         state.markers.push((at, label));
         state.changed = true;
         Ok(state.place(at))
@@ -882,6 +912,7 @@ impl SessionControl {
     fn finish_recording(&self) {
         let mut state = self.state.lock();
         state.finished = true;
+        state.splitting = false;
         if let Some(reply) = state.split.take() {
             let _ = reply.send(Err(SplitRefused {
                 ending: true,
@@ -912,6 +943,7 @@ impl SessionControl {
                 ),
             );
         }
+        drop(audio);
         self.vod_requested
             .store(setup.wants_vod_audio(), Ordering::Release);
         *self.pan_law.lock() = setup.audio.pan_law;
@@ -999,7 +1031,13 @@ impl SessionControl {
         state.sealed_takes.clear();
         state.markers.clear();
         state.end = None;
-        state.split = None;
+        if let Some(reply) = state.split.take() {
+            let _ = reply.send(Err(SplitRefused {
+                ending: true,
+                busy: false,
+                message: "the recording changed before it could split".into(),
+            }));
+        }
         state.finished = false;
         state.clock = Some(clock);
         state.splitting = false;
@@ -1014,6 +1052,19 @@ impl SessionControl {
     /// the scene before still under way, if any.
     fn on_air(&self, at: Time) -> Option<OnAir> {
         let state = self.state.lock();
+        self.on_air_locked(&state, at)
+    }
+
+    /// [`Self::on_air`] at two instants under one lock acquisition.
+    fn on_air_pair(&self, at: Time, ahead: Time) -> (Option<OnAir>, Option<OnAir>) {
+        let state = self.state.lock();
+        (
+            self.on_air_locked(&state, at),
+            self.on_air_locked(&state, ahead),
+        )
+    }
+
+    fn on_air_locked(&self, state: &ControlState, at: Time) -> Option<OnAir> {
         let index = state
             .scenes
             .iter()
@@ -1063,8 +1114,8 @@ impl SessionControl {
     /// When the take running from `from` until `until` was covered, on its
     /// timeline.
     fn covers(&self, from: Time, until: Time) -> Vec<CoverSpan> {
-        let state = self.state.lock();
-        let cuts = state.clock.as_ref().map(|clock| clock.state.read());
+        let clock = self.state.lock().clock.clone();
+        let cuts = clock.as_ref().map(|clock| clock.state.read());
         let seconds = |at: Time| match &cuts {
             Some(cuts) => cuts.map(at).saturating_since(cuts.map(from)).as_secs_f64(),
             None => at.saturating_since(from).as_secs_f64(),
@@ -1082,8 +1133,8 @@ impl SessionControl {
     /// When screens were zoomed to the mouse in the take running from
     /// `from` until `until`, on its timeline.
     fn zoom_spans(&self, from: Time, until: Time) -> Vec<ZoomSpan> {
-        let state = self.state.lock();
-        let cuts = state.clock.as_ref().map(|clock| clock.state.read());
+        let clock = self.state.lock().clock.clone();
+        let cuts = clock.as_ref().map(|clock| clock.state.read());
         // Rounded as the pointer's path is: where the pointer was as a zoom
         // began must not read as after it.
         self.zooms.spans(from, until, |at| {
@@ -1490,7 +1541,18 @@ fn plan_take(setup: &Setup, formats: &Formats, folder: &Path, number: u32) -> Re
     let mut files = Vec::new();
     if iso.enabled {
         for id in &iso.sources {
-            let (width, height, fps) = formats.video[id];
+            let Some(&(width, height, fps)) = formats.video.get(id) else {
+                bail!(
+                    "recording.iso.sources: source {id:?} has no video track (or is no longer \
+                     running); remove it from recording.iso.sources"
+                );
+            };
+            if fps == 0 {
+                bail!(
+                    "recording.iso.sources: source {id:?} reported 0 fps; set a positive frame \
+                     rate or remove it from recording.iso.sources"
+                );
+            }
             files.push((
                 file_name(&iso.filename, id, &now),
                 id.clone(),
@@ -1547,7 +1609,7 @@ fn plan_take(setup: &Setup, formats: &Formats, folder: &Path, number: u32) -> Re
         .map(|(stem, _, _, _, encoder, _)| (stem.clone(), extension(encoder.container)))
         .collect();
     let (paths, manifest_path) =
-        unique_paths(folder, &names, &file_name("{date} {time}", "", &now));
+        unique_paths(folder, &names, &file_name("{date} {time}", "", &now))?;
     let plans = files
         .into_iter()
         .zip(paths)
@@ -1707,6 +1769,8 @@ fn create_writers<P: Platform>(
         }
     }
     for (plan, writer) in plans.iter().zip(&mut writers) {
+        plan.crash_safe
+            .store(writer.crash_safe(), Ordering::Release);
         plan.hardware_accelerated.store(
             writer.hardware_accelerated().map_or(-1, i64::from),
             Ordering::Relaxed,
@@ -2027,12 +2091,14 @@ fn take_manifest<P: Platform>(
     let mut manifest = SessionManifest {
         version: MANIFEST_VERSION,
         video_recovery: control.and_then(|control| {
-            let state = control.state.lock();
-            let clock = state.clock.as_ref()?;
+            let (clock, end) = {
+                let state = control.state.lock();
+                (state.clock.clone()?, state.end)
+            };
             let until = take
                 .end
                 .unwrap_or_else(|| platform.now())
-                .min(state.end.unwrap_or(Time::MAX));
+                .min(end.unwrap_or(Time::MAX));
             Some(
                 clock
                     .recovery
@@ -2084,8 +2150,8 @@ fn take_manifest<P: Platform>(
         }),
         pointer: take.pointer.clone(),
         pauses: control.map_or_else(Vec::new, |c| {
-            let state = c.state.lock();
-            state.clock.as_ref().map_or_else(Vec::new, |clock| {
+            let clock = c.state.lock().clock.clone();
+            clock.as_ref().map_or_else(Vec::new, |clock| {
                 clock
                     .state
                     .read()
@@ -2486,47 +2552,189 @@ fn write_manifest_durable(path: &Path, manifest: &SessionManifest) -> Result<()>
 }
 
 #[cfg(not(windows))]
-fn write_manifest_with(path: &Path, manifest: &SessionManifest, durable: bool) -> Result<()> {
-    use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-    let partial = path.with_extension("json.partial");
-    let json = serde_json::to_string_pretty(manifest)?;
-    // Remove a leftover entry, never follow it into a plugin's target.
-    if partial.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(&partial);
+const MAX_MANIFEST_BYTES: usize = 4 << 20;
+
+#[cfg(not(windows))]
+fn manifest_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(unix)]
+fn unsupported_errno(err: &std::io::Error) -> bool {
+    err.raw_os_error()
+        .is_some_and(|code| [libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code))
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &std::fs::File) -> std::io::Result<()> {
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        // exFAT and some SMB mounts reject fsync on directory descriptors.
+        Err(err) if unsupported_errno(&err) || err.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        Err(err) => Err(err),
     }
+}
+
+#[cfg(unix)]
+fn open_directory(folder: &Path) -> std::io::Result<std::fs::File> {
+    open_directory_with(folder, false)
+}
+
+#[cfg(unix)]
+fn open_directory_with(folder: &Path, nofollow: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_DIRECTORY | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 };
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(folder)
+}
+
+/// The path the OS currently associates with an open directory descriptor.
+#[cfg(target_vendor = "apple")]
+fn open_dir_path(dir: &std::fs::File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+    let mut path = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `dir` is open and `F_GETPATH` writes a NUL-terminated path of at
+    // most `PATH_MAX` bytes into `path`.
+    if unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    path.truncate(path.iter().position(|b| *b == 0)?);
+    Some(std::ffi::OsString::from_vec(path).into())
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn open_dir_path(dir: &std::fs::File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    // On Linux an unlinked directory's link ends in " (deleted)".
+    std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()
+}
+
+#[cfg(unix)]
+fn hard_links_possible_fd(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `file` remains open for the duration of the call.
+    !matches!(
+        unsafe { libc::fpathconf(file.as_raw_fd(), libc::_PC_LINK_MAX) },
+        0 | 1
+    )
+}
+
+#[cfg(unix)]
+fn write_manifest_in_dir(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+    display: &Path,
+    manifest: &SessionManifest,
+    durable: bool,
+) -> Result<()> {
+    use std::ffi::CString;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut bytes = serde_json::to_vec_pretty(manifest)?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        bail!("manifest {} exceeds 4 MiB", display.display());
+    }
+    let target = CString::new(name.as_bytes())
+        .map_err(|_| anyhow::anyhow!("manifest name contains NUL: {}", display.display()))?;
+    let temp = crate::space::owned_temp_name(Path::new(""), ".isocast-manifest");
+    let mut temp_name = temp
+        .file_name()
+        .context("temporary manifest name")?
+        .as_bytes()
+        .to_vec();
+    temp_name.extend_from_slice(b".partial");
+    let partial = CString::new(temp_name).expect("ASCII temporary name");
+    let dir_fd = dir.as_raw_fd();
     let write = || -> std::io::Result<()> {
-        #[cfg(unix)]
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&partial)?;
-        // create_new is atomic and refuses existing files, including links.
-        // On Windows std also sets FILE_FLAG_OPEN_REPARSE_POINT. Keep the
-        // Unix open flags and all durability/error handling unchanged.
-        #[cfg(not(unix))]
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&partial)?;
-        file.write_all((json + "\n").as_bytes())?;
-        if durable {
-            file.sync_all()?;
+        let flags = libc::O_WRONLY
+            | libc::O_CREAT
+            | libc::O_EXCL
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC;
+        // SAFETY: `dir` is open and `partial` is a NUL-terminated single component.
+        let fd = unsafe { libc::openat(dir_fd, partial.as_ptr(), flags, 0o666) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        drop(file);
-        std::fs::rename(&partial, path)?;
-        if durable && let Some(folder) = path.parent() {
-            std::fs::File::open(folder)?.sync_all()?;
+        // SAFETY: `openat` returned a fresh descriptor owned solely by `file`.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let finished = (|| -> std::io::Result<()> {
+            file.write_all(&bytes)?;
+            if durable {
+                file.sync_all()?;
+            }
+            drop(file);
+            // SAFETY: `dir` is open; `partial` and `target` are NUL-terminated leaf names.
+            if unsafe { libc::renameat(dir_fd, partial.as_ptr(), dir_fd, target.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        if finished.is_err() {
+            // SAFETY: `dir` is open and `partial` is the file created above.
+            unsafe {
+                libc::unlinkat(dir_fd, partial.as_ptr(), 0);
+            }
+            return finished;
+        }
+        if durable {
+            sync_dir(dir)?;
         }
         Ok(())
     };
-    write()
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&partial);
-        })
-        .with_context(|| format!("could not write {}", path.display()))
+    write().with_context(|| format!("could not write {}", display.display()))
+}
+
+#[cfg(not(windows))]
+fn write_manifest_with(path: &Path, manifest: &SessionManifest, durable: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let name = path.file_name().context("manifest has no file name")?;
+        let dir = open_directory(manifest_parent(path))
+            .with_context(|| format!("could not write {}", path.display()))?;
+        write_manifest_in_dir(&dir, name, path, manifest, durable)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let mut bytes = serde_json::to_vec_pretty(manifest)?;
+        bytes.push(b'\n');
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            bail!("manifest {} exceeds 4 MiB", path.display());
+        }
+        let parent = manifest_parent(path);
+        let partial =
+            crate::space::owned_temp_name(parent, ".isocast-manifest").with_extension("partial");
+        let write = || -> std::io::Result<()> {
+            let mut file = std::fs::File::create_new(&partial)?;
+            let finished = (|| -> std::io::Result<()> {
+                file.write_all(&bytes)?;
+                if durable {
+                    file.sync_all()?;
+                }
+                drop(file);
+                std::fs::rename(&partial, path)
+            })();
+            if finished.is_err() {
+                let _ = std::fs::remove_file(&partial);
+                return finished;
+            }
+            if durable {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        };
+        write().with_context(|| format!("could not write {}", path.display()))
+    }
 }
 
 /// The file recordings in a folder lock (shared) while they write there, so
@@ -2546,22 +2754,132 @@ const INTERRUPTED: &str = "the recording ended without finishing: the process re
 #[cfg(not(any(windows, target_os = "linux")))]
 const INTERRUPTED_RECOVERED: &str = "the recording ended without finishing: the process recording it (isocastd or `isocast \
      record`) was stopped or crashed. Its files were finished from the fragments that had \
-     reached the disk; the durations here are what was recovered, frame counts are unknown";
+     reached the disk; the durations here are what was recovered, and frame counts are \
+     included where recovered";
 
-/// A recording's hold on its folder's lock, released when dropped.
+/// A recording's pinned folder descriptor and shared lock, released when dropped.
 #[cfg(not(windows))]
 pub(crate) struct FolderLock {
-    _file: std::fs::File,
+    #[cfg(unix)]
+    dir: std::fs::File,
+    _file: Option<std::fs::File>,
 }
 
 #[cfg(not(windows))]
 impl FolderLock {
-    /// Hold `folder`'s lock alongside other recordings there; `None` if the
-    /// folder can't be locked (some network shares).
+    /// Pin `folder` and hold its lock alongside other recordings there.
+    /// Lockless filesystems (`ENOTSUP`/`EOPNOTSUPP`, such as some network
+    /// shares) still keep the pinned directory; returns `None` if the
+    /// folder cannot be opened or its lock stays held exclusively.
     pub(crate) fn hold(folder: &Path) -> Option<Self> {
-        let file = lock_file(folder)?;
-        file.lock_shared().ok()?;
-        Some(Self { _file: file })
+        Self::hold_with(folder, false)
+    }
+
+    /// Re-pin and re-lock a recreated `folder` after the previous directory
+    /// was unlinked, refusing a symlink planted at the final path component.
+    pub(crate) fn reopen(folder: &Path) -> Option<Self> {
+        Self::hold_with(folder, true)
+    }
+
+    fn hold_with(folder: &Path, nofollow: bool) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            let dir = open_directory_with(folder, nofollow).ok()?;
+            let file = open_lock_in(&dir, true).ok()?;
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            let locked = loop {
+                match file.try_lock_shared() {
+                    Ok(()) => break Some(file),
+                    Err(std::fs::TryLockError::WouldBlock)
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(std::fs::TryLockError::Error(err)) if unsupported_errno(&err) => {
+                        break None;
+                    }
+                    Err(_) => return None,
+                }
+            };
+            Some(Self { dir, _file: locked })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = nofollow;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(folder.join(FOLDER_LOCK))
+                .ok()?;
+            file.try_lock_shared().ok()?;
+            Some(Self { _file: Some(file) })
+        }
+    }
+
+    /// Whether the pinned directory was removed (for example while recording,
+    /// before a writer recreated the folder at its original path).
+    pub(crate) fn is_unlinked(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(open) = self.dir.metadata() else {
+                return false;
+            };
+            if open.nlink() == 0 {
+                return true;
+            }
+            // macOS APFS reports `st_nlink == 2` (synthesized `2 + children`)
+            // even after `rmdir`, while `openat(..., O_CREAT)` fails with
+            // `ENOENT`. Check whether the OS's current path for this fd still
+            // points to the same `(dev, ino)`: a renamed directory does, a
+            // deleted (or deleted-and-recreated) one does not.
+            let Some(current) = open_dir_path(&self.dir) else {
+                return false;
+            };
+            match current.symlink_metadata() {
+                Ok(there) => (there.dev(), there.ino()) != (open.dev(), open.ino()),
+                Err(err) => matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Write `manifest` inside the pinned directory so a renamed folder still
+    /// receives its checkpoints and final manifest; falls back to `path`
+    /// (without following a symlink leaf) only if the pinned directory was
+    /// unlinked.
+    pub(crate) fn write(
+        &self,
+        path: &Path,
+        manifest: &SessionManifest,
+        durable: bool,
+    ) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let name = path.file_name().context("manifest has no file name")?;
+            if !self.is_unlinked() {
+                match write_manifest_in_dir(&self.dir, name, path, manifest, durable) {
+                    // Creating a single-component leaf with `openat(..., O_CREAT)`
+                    // returns `ENOENT` only when `dir` itself was unlinked.
+                    Err(err) if is_not_found(&err) || self.is_unlinked() => {}
+                    result => return result,
+                }
+            }
+            let dir = open_directory_with(manifest_parent(path), true)
+                .with_context(|| format!("could not write {}", path.display()))?;
+            write_manifest_in_dir(&dir, name, path, manifest, durable)
+        }
+        #[cfg(not(unix))]
+        {
+            write_manifest_with(path, manifest, durable)
+        }
     }
 }
 
@@ -2678,14 +2996,66 @@ impl FolderLock {
     }
 }
 
-#[cfg(not(windows))]
-fn lock_file(folder: &Path) -> Option<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(folder.join(FOLDER_LOCK))
-        .ok()
+#[cfg(unix)]
+fn open_lock_in(dir: &std::fs::File, create: bool) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
+
+    let name = CString::new(FOLDER_LOCK).expect("no NUL in lock name");
+    let access = if create {
+        libc::O_RDWR | libc::O_CREAT
+    } else {
+        libc::O_RDONLY
+    };
+    let flags = access | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `dir` is open and `name` is a NUL-terminated single component.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o600) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a fresh descriptor owned solely by `file`.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() || (meta.nlink() != 1 && hard_links_possible_fd(&file)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "folder lock must be a regular file with one link",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn read_manifest_in_dir(dir: &std::fs::File, name: &std::ffi::OsStr) -> Result<SessionManifest> {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let leaf = CString::new(name.as_bytes()).context("manifest name contains NUL")?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `dir` is open and `leaf` is a NUL-terminated single component.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: `openat` returned a fresh descriptor owned solely by `file`.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("manifest is not a regular file");
+    }
+    if meta.len() > MAX_MANIFEST_BYTES as u64 {
+        bail!("manifest exceeds 4 MiB");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        bail!("manifest exceeds 4 MiB");
+    }
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Session manifests in `folder` that still say "recording" although
@@ -2695,18 +3065,47 @@ fn lock_file(folder: &Path) -> Option<std::fs::File> {
 /// saying so.
 #[cfg(any(windows, target_os = "linux"))]
 pub fn interrupted_sessions(folder: &Path, mark: bool) -> Vec<PathBuf> {
-    isocast_mux::recovery::interrupted_sessions(folder, mark).unwrap_or_default()
+    match isocast_mux::recovery::interrupted_sessions(folder, mark) {
+        Ok(found) => found,
+        Err(error) => {
+            if !error.chain().any(|e| {
+                e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::NotFound
+                    )
+                })
+            }) {
+                isocast_diagnostics::diagnostic!("warn"; "interrupted session scan: {}: {error:#}", folder.display());
+            }
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn interrupted_sessions(folder: &Path, mark: bool) -> Vec<PathBuf> {
-    let Some(lock) = lock_file(folder) else {
+    let Ok(dir) = open_directory(folder) else {
         return Vec::new();
     };
     // Exclusive while scanning, so no recording starts writing meanwhile.
-    if lock.try_lock().is_err() {
-        return Vec::new();
-    }
+    // Read-only scans (`!mark`) must not create `.isocast.lock`.
+    let _lock = match open_lock_in(&dir, mark) {
+        Ok(lock) => match lock.try_lock() {
+            Ok(()) => Some(lock),
+            Err(std::fs::TryLockError::WouldBlock) => return Vec::new(),
+            Err(std::fs::TryLockError::Error(err)) if unsupported_errno(&err) => None,
+            Err(std::fs::TryLockError::Error(err)) => {
+                isocast_diagnostics::diagnostic!("warn"; "interrupted session scan: {}: {err}", folder.display());
+                return Vec::new();
+            }
+        },
+        Err(err) if !mark && err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            isocast_diagnostics::diagnostic!("warn"; "interrupted session scan: {}: {err}", folder.display());
+            return Vec::new();
+        }
+    };
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -2718,8 +3117,8 @@ pub fn interrupted_sessions(folder: &Path, mark: bool) -> Vec<PathBuf> {
                 .is_some_and(|name| name.ends_with(".session.json") && !name.starts_with('.'))
         })
         .filter_map(|path| {
-            let json = std::fs::read_to_string(&path).ok()?;
-            let mut manifest: SessionManifest = serde_json::from_str(&json).ok()?;
+            let name = path.file_name()?;
+            let mut manifest = read_manifest_in_dir(&dir, name).ok()?;
             if manifest.status != SessionStatus::Recording {
                 return None;
             }
@@ -2727,7 +3126,9 @@ pub fn interrupted_sessions(folder: &Path, mark: bool) -> Vec<PathBuf> {
                 manifest.status = SessionStatus::Interrupted;
                 manifest.errors.push(INTERRUPTED.to_string());
                 annotate_interrupted_pauses(&mut manifest);
-                write_manifest(&path, &manifest).ok()?;
+                if let Err(err) = write_manifest_in_dir(&dir, name, &path, &manifest, true) {
+                    isocast_diagnostics::diagnostic!("warn"; "could not mark interrupted recording {}: {err:#}", path.display());
+                }
             }
             Some(path)
         })
@@ -2864,17 +3265,51 @@ pub fn recover_interrupted<P: Platform>(
     }
 }
 
+#[cfg(unix)]
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn manifest_sort_key(path: &Path) -> (String, u64) {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".session.json").unwrap_or(&name);
+    if let Some((base, suffix)) = stem.rsplit_once(' ')
+        && let Ok(number) = suffix.parse::<u64>()
+    {
+        return (base.to_string(), number);
+    }
+    (stem.to_string(), 1)
+}
+
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn recover_interrupted<P: Platform>(
     platform: &P,
     folder: &Path,
 ) -> Vec<isocast_protocol::manifest::InterruptedRecording> {
-    let Some(lock) = lock_file(folder) else {
+    let Ok(dir) = open_directory(folder) else {
         return Vec::new();
     };
-    if lock.try_lock().is_err() {
-        return Vec::new();
-    }
+    let _lock = match open_lock_in(&dir, true) {
+        Ok(lock) => match lock.try_lock() {
+            Ok(()) => Some(lock),
+            Err(std::fs::TryLockError::WouldBlock) => return Vec::new(),
+            Err(std::fs::TryLockError::Error(err)) => {
+                isocast_diagnostics::diagnostic!("warn"; "recording recovery: {}: {err}", folder.display());
+                return Vec::new();
+            }
+        },
+        Err(err) => {
+            isocast_diagnostics::diagnostic!("warn"; "recording recovery: {}: {err}", folder.display());
+            return Vec::new();
+        }
+    };
     let mut recovered = Vec::new();
     let mut paths = std::fs::read_dir(folder)
         .into_iter()
@@ -2887,18 +3322,15 @@ pub fn recover_interrupted<P: Platform>(
             })
         })
         .collect::<Vec<_>>();
-    paths.sort();
-    for path in paths.into_iter().rev().take(100) {
-        if !path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() <= (4 << 20))
-        {
+    paths.sort_by_key(|p| manifest_sort_key(p));
+    // Always inspect every `Recording` manifest even when more than 100
+    // manifests sit in one folder; cap only re-checks of older ended ones.
+    let mut ended_checked = 0usize;
+    for path in paths.into_iter().rev() {
+        let Some(manifest_name) = path.file_name() else {
             continue;
-        }
-        let Some(mut manifest) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<SessionManifest>(&s).ok())
-        else {
+        };
+        let Ok(mut manifest) = read_manifest_in_dir(&dir, manifest_name) else {
             continue;
         };
         // A manifest still saying "recording" is a crash; one saying
@@ -2907,14 +3339,20 @@ pub fn recover_interrupted<P: Platform>(
         // last time): every such file is finished from its fragments now.
         // Files that are movies already are left alone.
         let newly_detected = manifest.status == SessionStatus::Recording;
-        if !matches!(
-            manifest.status,
-            SessionStatus::Recording | SessionStatus::Interrupted | SessionStatus::Failed
-        ) {
-            continue;
+        if !newly_detected {
+            if !matches!(
+                manifest.status,
+                SessionStatus::Interrupted | SessionStatus::Failed
+            ) || ended_checked >= 100
+            {
+                continue;
+            }
+            ended_checked += 1;
         }
         let mut changed = newly_detected;
         let mut repaired = false;
+        let mut all_repaired = !manifest.files.is_empty();
+        let mut probed_changed = false;
         if newly_detected {
             manifest.status = SessionStatus::Interrupted;
             manifest.errors.push(INTERRUPTED.into());
@@ -2927,19 +3365,20 @@ pub fn recover_interrupted<P: Platform>(
             let relative = Path::new(&file.path);
             let mut components = relative.components();
             let Some(std::path::Component::Normal(name)) = components.next() else {
+                all_repaired = false;
                 continue;
             };
             if components.next().is_some() {
+                all_repaired = false;
                 continue;
             }
+            let missing_duration =
+                manifest.status == SessionStatus::Interrupted && file.duration_seconds.is_none();
             let full = folder.join(name);
             let recovered = platform.recover_file(folder, name);
             let probe = match recovered {
                 Ok(Some(recovered)) => {
                     repaired = true;
-                    if let Some(note) = manifest.errors.iter_mut().find(|e| *e == INTERRUPTED) {
-                        *note = INTERRUPTED_RECOVERED.into();
-                    }
                     // The movie's own contents replace counters that only
                     // described what the writer had accepted.
                     if let Some(frames) = recovered.frames {
@@ -2961,30 +3400,55 @@ pub fn recover_interrupted<P: Platform>(
                     });
                     true
                 }
-                Ok(None) => newly_detected,
+                Ok(None) => {
+                    all_repaired = false;
+                    newly_detected || missing_duration
+                }
                 Err(err) => {
-                    let note = format!(
-                        "{}: could not be finished from its fragments: {err:#}",
-                        file.path
-                    );
-                    if !manifest.errors.contains(&note) {
-                        manifest.errors.push(note);
-                        changed = true;
+                    all_repaired = false;
+                    if !newly_detected && is_not_found(&err) {
+                        false
+                    } else {
+                        let note = format!(
+                            "{}: could not be finished from its fragments: {err:#}",
+                            file.path
+                        );
+                        if !manifest.errors.contains(&note) {
+                            manifest.errors.push(note);
+                            changed = true;
+                        }
+                        newly_detected || missing_duration
                     }
-                    newly_detected
                 }
             };
             if probe {
                 match recorded_duration(platform, &full) {
-                    Ok(duration) => file.duration_seconds = Some(duration.as_secs_f64()),
-                    Err(err) => manifest.errors.push(format!(
-                        "{}: durable media could not be probed: {err:#}",
-                        file.path
-                    )),
+                    Ok(duration) => {
+                        let seconds = duration.as_secs_f64();
+                        if file.duration_seconds != Some(seconds) {
+                            file.duration_seconds = Some(seconds);
+                            probed_changed = true;
+                        }
+                    }
+                    Err(err) if !newly_detected && is_not_found(&err) => {}
+                    Err(err) => {
+                        let note =
+                            format!("{}: durable media could not be probed: {err:#}", file.path);
+                        if !manifest.errors.contains(&note) {
+                            manifest.errors.push(note);
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
-        if newly_detected || repaired {
+        if repaired
+            && all_repaired
+            && let Some(note) = manifest.errors.iter_mut().find(|e| *e == INTERRUPTED)
+        {
+            *note = INTERRUPTED_RECOVERED.into();
+        }
+        if newly_detected || repaired || probed_changed {
             manifest.duration_seconds = manifest
                 .files
                 .iter()
@@ -2994,8 +3458,8 @@ pub fn recover_interrupted<P: Platform>(
                 })
                 .reduce(f64::max);
         }
-        if (changed || repaired)
-            && let Err(err) = write_manifest(&path, &manifest)
+        if (changed || repaired || probed_changed)
+            && let Err(err) = write_manifest_in_dir(&dir, manifest_name, &path, &manifest, true)
         {
             manifest
                 .errors
@@ -3026,13 +3490,26 @@ pub fn mark_interrupted(report: &Report, why: &str) {
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn mark_interrupted(report: &Report, why: &str) {
     for path in &report.takes {
-        if let Some(mut manifest) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<SessionManifest>(&s).ok())
-        {
+        let result = (|| -> Result<()> {
+            let name = path.file_name().context("manifest has no file name")?;
+            let dir = open_directory(manifest_parent(path))?;
+            let lock = open_lock_in(&dir, true)?;
+            // Non-blocking: emergency shutdown must never hang on a busy lock.
+            let _lock = match lock.try_lock() {
+                Ok(()) => Some(lock),
+                Err(std::fs::TryLockError::Error(err)) if unsupported_errno(&err) => None,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    bail!("recording folder is locked by another writer");
+                }
+                Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+            };
+            let mut manifest = read_manifest_in_dir(&dir, name)?;
             manifest.status = SessionStatus::Interrupted;
             manifest.errors.push(why.into());
-            let _ = write_manifest(path, &manifest);
+            write_manifest_in_dir(&dir, name, path, &manifest, true)
+        })();
+        if let Err(error) = result {
+            isocast_diagnostics::diagnostic!("warn"; "could not mark emergency recording {}: {error:#}", path.display());
         }
     }
 }
@@ -3046,36 +3523,88 @@ fn file_name(template: &str, source: &str, now: &DateTime<Local>) -> String {
         .replace("{time}", &now.format("%H-%M-%S").to_string())
 }
 
-/// Paths for every file of a session and its manifest, numbered so none of
-/// them overwrites an existing file.
+fn validate_leaf(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.chars().any(|c| (c as u32) < 32)
+    {
+        bail!(
+            "recording filename {name:?} must be a single file name without '/', '\\', ':' or \
+             control characters"
+        );
+    }
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        bail!("recording filename {name:?} must be a single file name inside the recording folder");
+    }
+    Ok(())
+}
+
+/// Paths for every file of a session and its manifest, validated as single
+/// leaf names, deduplicated ignoring case, and numbered so none overwrites
+/// an existing entry. Only `NotFound` counts as free.
 fn unique_paths(
     folder: &Path,
     names: &[(String, &str)],
     manifest_stem: &str,
-) -> (Vec<PathBuf>, PathBuf) {
-    (1..)
-        .map(|n| {
-            let suffix = if n == 1 {
-                String::new()
-            } else {
-                format!(" {n}")
-            };
-            let files = names
-                .iter()
-                .map(|(stem, extension)| folder.join(format!("{stem}{suffix}.{extension}")))
-                .collect::<Vec<_>>();
-            let manifest = folder.join(format!("{manifest_stem}{suffix}.session.json"));
-            (files, manifest)
-        })
+) -> Result<(Vec<PathBuf>, PathBuf)> {
+    let mut seen = BTreeSet::new();
+    let mut deduped: Vec<(String, &str)> = Vec::with_capacity(names.len());
+    for (stem, extension) in names {
+        let mut candidate = stem.clone();
+        let mut copy = 2u32;
+        loop {
+            let leaf = format!("{candidate}.{extension}");
+            validate_leaf(&leaf)?;
+            if seen.insert(leaf.to_lowercase()) {
+                deduped.push((candidate, *extension));
+                break;
+            }
+            candidate = format!("{stem} ({copy})");
+            copy += 1;
+        }
+    }
+    validate_leaf(&format!("{manifest_stem}.session.json"))?;
+    for n in 1u32..=100_000 {
+        let suffix = if n == 1 {
+            String::new()
+        } else {
+            format!(" {n}")
+        };
+        let mut files = Vec::with_capacity(deduped.len());
+        for (stem, extension) in &deduped {
+            let leaf = format!("{stem}{suffix}.{extension}");
+            validate_leaf(&leaf)?;
+            files.push(folder.join(leaf));
+        }
+        let manifest_leaf = format!("{manifest_stem}{suffix}.session.json");
+        validate_leaf(&manifest_leaf)?;
+        let manifest = folder.join(manifest_leaf);
         // Any entry at a name takes it, a dangling link included (a link
         // followed would write the file wherever it points).
-        .find(|(files, manifest)| {
-            [manifest]
-                .into_iter()
-                .chain(files)
-                .all(|p| p.symlink_metadata().is_err())
-        })
-        .expect("some numbered name is free")
+        let mut free = true;
+        for path in std::iter::once(&manifest).chain(&files) {
+            match path.symlink_metadata() {
+                Ok(_) => {
+                    free = false;
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| format!("could not check {}", path.display()));
+                }
+            }
+        }
+        if free {
+            return Ok((files, manifest));
+        }
+    }
+    bail!(
+        "could not find a free recording file name in {}",
+        folder.display()
+    )
 }
 
 pub fn expand_home(folder: &str) -> PathBuf {
@@ -3562,6 +4091,211 @@ encoder = { codec = "hevc", quality = 70 }
             errors
                 .iter()
                 .any(|e| e.contains("from there until 19.000 s: second disconnect"))
+        );
+    }
+
+    #[test]
+    fn pause_saved_and_split_lifecycle_handle_finish_and_restart() {
+        let control = SessionControl::default();
+        let t = |s: i64| Time::from_nanos(s * 1_000_000_000);
+        let clock = |s: i64| Arc::new(pause::RecordingClock::new(t(s), [30].into_iter()));
+        control.begin_recording(t(10), clock(10));
+        let (at, g1) = control.set_paused(true, t(11), t(10)).unwrap();
+        assert_eq!(control.pause_saved(g1), Ok(false));
+        control.state.lock().manifest_error = Some("disk full".into());
+        assert!(control.pause_saved(g1).is_err());
+
+        let (_, g2) = control
+            .set_paused(false, at + Duration::from_secs(1), t(10))
+            .unwrap();
+        assert_eq!(control.pause_saved(g2), Ok(false));
+        control.state.lock().saved_pause_generation = g1;
+        assert_eq!(control.pause_saved(g1), Ok(true));
+
+        let split_rx = control.split();
+        assert!(control.handover(at + Duration::from_secs(2)));
+        control.finish_recording();
+        assert!(!control.handover(at + Duration::from_secs(2)));
+        assert!(split_rx.recv().unwrap().is_err());
+        assert!(control.pause_saved(g2).is_err());
+        assert_eq!(control.pause_saved(g1), Ok(true));
+        assert!(control.marker(t(12), "late".into()).is_err());
+
+        control.begin_recording(t(20), clock(20));
+        let pending = control.split();
+        control.begin_recording(t(30), clock(30));
+        assert!(pending.recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn unique_paths_validates_leaves_dedups_case_and_checks_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad in ["../evil", "..\\evil", "C:evil", "a\0b", "a\nb"] {
+            assert!(
+                unique_paths(
+                    dir.path(),
+                    &[(bad.to_string(), "mp4")],
+                    "2026-12-23 10-00-00"
+                )
+                .is_err(),
+                "accepted {bad:?}"
+            );
+        }
+        let names = vec![
+            ("Cam".to_string(), "mov"),
+            ("cam".to_string(), "mov"),
+            ("CAM".to_string(), "mov"),
+        ];
+        let (paths, manifest) = unique_paths(dir.path(), &names, "2026-12-23 10-00-00").unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                dir.path().join("Cam.mov"),
+                dir.path().join("cam (2).mov"),
+                dir.path().join("CAM (3).mov"),
+            ]
+        );
+        assert_eq!(
+            manifest,
+            dir.path().join("2026-12-23 10-00-00.session.json")
+        );
+
+        std::fs::write(&paths[0], b"x").unwrap();
+        let (next, next_manifest) = unique_paths(
+            dir.path(),
+            &[("Cam".to_string(), "mov")],
+            "2026-12-23 10-00-00",
+        )
+        .unwrap();
+        assert_eq!(next, vec![dir.path().join("Cam 2.mov")]);
+        assert_eq!(
+            next_manifest,
+            dir.path().join("2026-12-23 10-00-00 2.session.json")
+        );
+
+        #[cfg(unix)]
+        assert!(
+            unique_paths(
+                &paths[0],
+                &[("Cam".to_string(), "mov")],
+                "2026-12-23 10-00-00"
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_lock_writes_into_renamed_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let orig = root.path().join("orig");
+        let moved = root.path().join("moved");
+        std::fs::create_dir(&orig).unwrap();
+        let lock = FolderLock::hold(&orig).unwrap();
+        std::fs::rename(&orig, &moved).unwrap();
+        let manifest: SessionManifest = serde_json::from_value(serde_json::json!({
+            "version": MANIFEST_VERSION,
+            "setup": "t",
+            "status": "complete",
+            "started_at": "2026-12-23T00:00:00.000+00:00",
+            "host_time_ns": 0,
+            "duration_seconds": 1.0,
+            "files": [],
+            "errors": []
+        }))
+        .unwrap();
+        assert!(!lock.is_unlinked());
+        lock.write(&orig.join("take.session.json"), &manifest, true)
+            .unwrap();
+        assert!(moved.join("take.session.json").is_file());
+        assert!(!orig.exists());
+        // Even if a new directory appears at the old path, the renamed lock
+        // stays pinned to the moved directory.
+        std::fs::create_dir(&orig).unwrap();
+        assert!(!lock.is_unlinked());
+        lock.write(&orig.join("second.session.json"), &manifest, true)
+            .unwrap();
+        assert!(moved.join("second.session.json").is_file());
+        assert!(!orig.join("second.session.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_lock_recovers_after_remove_dir_all() {
+        let root = tempfile::tempdir().unwrap();
+        let rec = root.path().join("rec");
+        let dir = rec.join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = FolderLock::hold(&dir).unwrap();
+        assert!(!lock.is_unlinked());
+        let manifest: SessionManifest = serde_json::from_value(serde_json::json!({
+            "version": MANIFEST_VERSION,
+            "setup": "t",
+            "status": "recording",
+            "started_at": "2026-12-24T00:00:00.000+00:00",
+            "host_time_ns": 0,
+            "duration_seconds": null,
+            "files": [],
+            "errors": []
+        }))
+        .unwrap();
+
+        std::fs::remove_dir_all(&rec).unwrap();
+        assert!(lock.is_unlinked());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(lock.is_unlinked());
+        lock.write(&dir.join("take.session.json"), &manifest, true)
+            .unwrap();
+        assert!(dir.join("take.session.json").is_file());
+
+        let reopened = FolderLock::reopen(&dir).unwrap();
+        assert!(!reopened.is_unlinked());
+        assert!(dir.join(FOLDER_LOCK).is_file());
+        reopened
+            .write(&dir.join("take.session.json"), &manifest, true)
+            .unwrap();
+
+        // A symlink planted at the deleted directory path is refused.
+        let other = root.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(&other, &dir).unwrap();
+        assert!(FolderLock::reopen(&dir).is_none());
+        assert!(
+            reopened
+                .write(&dir.join("take.session.json"), &manifest, false)
+                .is_err()
+        );
+        assert!(!other.join("take.session.json").exists());
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    #[test]
+    fn interrupted_scan_is_read_only_and_skips_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("a.session.json");
+        let json = serde_json::json!({
+            "version": MANIFEST_VERSION,
+            "setup": "t",
+            "status": "recording",
+            "started_at": "2026-12-23T00:00:00.000+00:00",
+            "host_time_ns": 0,
+            "duration_seconds": null,
+            "files": [],
+            "errors": []
+        });
+        std::fs::write(&real, json.to_string()).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link.session.json")).unwrap();
+        assert_eq!(interrupted_sessions(dir.path(), false), vec![real]);
+        assert!(!dir.path().join(FOLDER_LOCK).exists());
+        assert!(
+            manifest_sort_key(Path::new("2026-12-23 10-00-00.session.json"))
+                < manifest_sort_key(Path::new("2026-12-23 10-00-00 2.session.json"))
+        );
+        assert!(
+            manifest_sort_key(Path::new("2026-12-23 10-00-00 2.session.json"))
+                < manifest_sort_key(Path::new("2026-12-23 10-00-00 10.session.json"))
         );
     }
 }

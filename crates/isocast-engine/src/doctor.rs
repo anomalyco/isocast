@@ -6,7 +6,7 @@ use isocast_protocol::api::{Check, CheckStatus, Doctor};
 use isocast_protocol::devices::{Permission, PermissionKind};
 use isocast_protocol::{Codec, FilterKind, Setup, SourceKind, TransitionKind};
 
-use crate::record::{expand_home, interrupted_note, interrupted_sessions};
+use crate::record::{any_recording, expand_home, interrupted_note, interrupted_sessions};
 use crate::{AudioTrackSpec, Platform, VideoTrackSpec, WriterSpec, space};
 
 /// Recording time a disk should hold before it gets a warning.
@@ -581,6 +581,7 @@ pub fn doctor_writing<P: Platform>(
                     Some("record to a local disk; a dropped connection can lose the files"),
                 ));
             }
+            let probe_needed = (reserve as u64).saturating_add(space::SPEED_TEST_BYTES as u64);
             if !may_write(&existing) {
                 checks.push(check(
                     &format!("{name} write speed"),
@@ -591,6 +592,27 @@ pub fn doctor_writing<P: Platform>(
                         existing.display()
                     ),
                     Some("run doctor on the engine's computer, or choose the folder there"),
+                ));
+            } else if any_recording() {
+                checks.push(check(
+                    &format!("{name} speed"),
+                    CheckStatus::Warning,
+                    "not tested while a recording is running, to avoid competing with its disk \
+                     writes"
+                        .into(),
+                    Some("run doctor again once the recording stops to measure write speed"),
+                ));
+            } else if volume.free_bytes < probe_needed {
+                checks.push(check(
+                    &format!("{name} speed"),
+                    CheckStatus::Warning,
+                    format!(
+                        "not tested: {} free, less than the {} speed test plus {} kept free",
+                        space::human(volume.free_bytes as f64),
+                        space::human(space::SPEED_TEST_BYTES as f64),
+                        space::human(reserve),
+                    ),
+                    Some("free space or lower recording.keep_free_gb to test write speed"),
                 ));
             } else {
                 match space::write_speed(&existing) {
@@ -636,10 +658,15 @@ pub fn doctor_writing<P: Platform>(
     }
     // Recordings there that a kill or crash left unfinished.
     // In it, and in its newest project folders.
-    let interrupted: Vec<_> = isocast_protocol::project::recording_folders(&folder, 5)
-        .iter()
-        .flat_map(|folder| interrupted_sessions(folder, false))
-        .collect();
+    let interrupted: Vec<_> = if may_write(&folder) {
+        isocast_protocol::project::recording_folders(&folder, 5)
+            .into_iter()
+            .filter(|dir| may_write(dir))
+            .flat_map(|dir| interrupted_sessions(&dir, false))
+            .collect()
+    } else {
+        Vec::new()
+    };
     if let Some(note) = interrupted_note(&interrupted, false) {
         checks.push(check(
             &format!("recordings: {}", folder.display()),
