@@ -1,0 +1,289 @@
+/// Access policy, input validation, caller attribution, and image-magic checks.
+///
+/// Enforces compact.rs's PERSON_ONLY table plus verified C02-01 / C02-04 /
+/// C02-18 / C02-19 / C02-23 guards before any socket connection is opened.
+/// Uses `std.SecureMap` for duplicate-key detection on untrusted JSON objects.
+namespace isocast_mcp
+
+priv const MAX_BY_CHARS: u64 = 80
+priv const MAX_CANVAS_ID_LEN: u64 = 32
+priv const MAX_OBJ_KEYS: u64 = 4096
+
+/// Reject duplicate keys in a JSON object (and optionally nested objects up to
+/// `max_depth`) so `{"submit":false,"submit":true}` can never bypass a guard.
+/// Uses `std.SecureMap` keyed by the process's random SipKey when an object
+/// has more than 8 keys (linear scan for tiny objects avoids heap allocation).
+priv fn check_no_dup_keys(
+    node: std.json.DocNode,
+    sip: std.crypto.SipKey,
+    depth: u64,
+    max_depth: u64,
+) -> Option<str> {
+    if depth > max_depth { return .None }
+    if node.is_object() {
+        let count = node.len()
+        if count > MAX_OBJ_KEYS {
+            return .Some("object has too many keys (max 4096)")
+        }
+        if count <= 8 {
+            let keys: Vec<str> = []
+            let it = node.fields()
+            while it.next(node) is .Some(f) {
+                let k = f.key_str()
+                for prev in keys {
+                    if prev == k {
+                        return .Some("duplicate JSON key `$k` is not allowed")
+                    }
+                }
+                keys.push(move k)
+                if depth < max_depth && (f.value.is_object() || f.value.is_array()) {
+                    if check_no_dup_keys(f.value, sip, depth + 1, max_depth) is .Some(err) {
+                        return .Some(err.clone())
+                    }
+                }
+            }
+        } else {
+            let seen = std.SecureMap.with_key_and_capacity<str, u8>(sip, count)
+            let it = node.fields()
+            while it.next(node) is .Some(f) {
+                let k = f.key_str()
+                if seen.contains_str(k) {
+                    return .Some("duplicate JSON key `$k` is not allowed")
+                }
+                seen.insert(move k, 1)
+                if depth < max_depth && (f.value.is_object() || f.value.is_array()) {
+                    if check_no_dup_keys(f.value, sip, depth + 1, max_depth) is .Some(err) {
+                        return .Some(err.clone())
+                    }
+                }
+            }
+        }
+    } else if node.is_array() && depth < max_depth {
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if el.is_object() || el.is_array() {
+                if check_no_dup_keys(el, sip, depth + 1, max_depth) is .Some(err) {
+                    return .Some(err.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Reject unknown keys on a tool argument object, matching compact.rs wording.
+priv fn reject_unknown_keys(node: std.json.DocNode, allowed: [str]) -> Option<str> {
+    if !node.is_object() { return .None }
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        let ok = for a in allowed {
+            if f.key_eq(a) { break true }
+        } else { false }
+        if !ok {
+            let k = f.key_str()
+            if allowed.len() == 0 {
+                return .Some("unknown parameter `$k`; this tool takes no parameters")
+            }
+            let msg = "unknown parameter `$k`; valid parameters: "
+            for i in 0..allowed.len() {
+                if i > 0 { msg.push(", ") }
+                msg.push(allowed[i])
+            }
+            return .Some(move msg)
+        }
+    }
+    .None
+}
+
+priv fn person_only_error(method: str, suffix: str, in_tools_all: bool) -> str {
+    if in_tools_all {
+        "`$method`$suffix is a person's decision, so it isn't available here. Ask them to do it in Isocast or with the `isocast` command, or to start this server with `isocast mcp --tools all`, where it is a tool of its own"
+    } else {
+        "`$method`$suffix is a person's decision, so it isn't available here. Ask them to do it in Isocast or with the `isocast` command (it is not exposed as a separate `--tools all` tool)"
+    }
+}
+
+/// Check whether an MCP caller may invoke `method` with `params`.
+/// Caller must already have run `check_no_dup_keys` on `params`.
+priv fn check_agent_may_call(method: str, params: Option<std.json.DocNode>) -> Option<str> {
+    if is_person_only_method(method) {
+        return .Some(person_only_error(method, "", is_person_only_in_tools_all(method)))
+    }
+    if method == "bug_report" {
+        if params is .Some(p) && p.get("submit") is .Some(sv) && sv.as_bool() == .Some(true) {
+            return .Some(person_only_error("bug_report", " with submit", true))
+        }
+    }
+    // C02-04: uncovering a live stream / lifting mute requires a person;
+    // `cover { on: true }` stays allowed so an agent can protect the stream.
+    if method == "cover" {
+        if params is .Some(p) && p.get("on") is .Some(ov) && ov.as_bool() == .Some(false) {
+            return .Some(person_only_error("cover", " with on: false", true))
+        }
+    }
+    // C02-04: overwriting an arbitrary non-Isocast file via NLE export.
+    if method == "take_export_nle" {
+        if params is .Some(p) && p.get("replace") is .Some(rv) && rv.as_bool() == .Some(true) {
+            return .Some(person_only_error("take_export_nle", " with replace: true", true))
+        }
+    }
+    if method == "library_import_obs" {
+        if params is .Some(p) && p.get("stream_key") is .Some(sk) && sk.as_bool() == .Some(true) {
+            return .Some(person_only_error("library_import_obs", " with stream_key: true", true))
+        }
+    }
+    // C02-01: prevent redirecting stored stream keys to an arbitrary ingest
+    // server, or publishing filler video live to a custom ingest without test mode.
+    if method == "speed_test" || method == "optimize" {
+        if params is .Some(p) {
+            if p.get("server") is .Some(sv) && !sv.is_null() {
+                return .Some("`$method` with a `server` override is a person's decision because it can publish using a stored stream key. Leave out `server` to use the configured destination, or run it in Isocast or with the `isocast` command")
+            }
+            if method == "speed_test" && p.get("allow_live") is .Some(al) && al.as_bool() == .Some(true) {
+                return .Some(person_only_error("speed_test", " with allow_live: true", true))
+            }
+            if method == "speed_test" && p.get("service") is .Some(svc) && svc.as_str() is .Some(name) {
+                if ascii_lower(name) == "custom" {
+                    return .Some("`speed_test` for a `custom` service has no test mode and publishes live video; ask the person to run it in Isocast or with the `isocast` command")
+                }
+            }
+        }
+    }
+    if method == "stream_destination_set" || method == "stream_destination_add" {
+        if params is .Some(p) {
+            if p.get("server") is .Some(sv) && !sv.is_null() {
+                if p.get("service") is .Some(svc) && svc.as_str() is .Some(name) {
+                    if is_preset_pinned_service(ascii_lower(name)) {
+                        return .Some("`$method` cannot override `server` on preset service `$name` from MCP because its stored stream key is shared across servers; ask the person to change it in Isocast or with the `isocast` command")
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Format envelope `by` attribution (`mcp` or `mcp:<client>`), stripping
+/// control characters and capping at 80 Unicode scalar values.
+priv fn format_caller_by(client_name: str) -> str {
+    let cleaned = std.text.with_capacity(client_name.len())
+    for cp in client_name.chars() {
+        let is_ctrl = cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)
+        if !is_ctrl {
+            std.text.push_scalar(mut cleaned, cp)
+        }
+    }
+    let trimmed = cleaned.trim()
+    let raw = if trimmed.is_empty() { "mcp" } else { "mcp:$trimmed" }
+    let out = std.text.with_capacity(raw.len())
+    let count: u64 = 0
+    for cp in raw.chars() {
+        if count >= MAX_BY_CHARS { break }
+        std.text.push_scalar(mut out, cp)
+        count += 1
+    }
+    out
+}
+
+/// Matches isocast_protocol::CanvasId::parse (lowercase ASCII, digits, '-', 1..=32).
+priv fn is_valid_canvas_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_CANVAS_ID_LEN { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn b64_digit(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c - 'A' }
+    if c >= 'a' && c <= 'z' { return c - 'a' + 26 }
+    if c >= '0' && c <= '9' { return c - '0' + 52 }
+    if c == '+' { return 62 }
+    if c == '/' { return 63 }
+    255
+}
+
+/// Zero-allocation check for standard-base64 PNG magic (89 50 4E 47 0D 0A 1A 0A)
+/// without decoding the full payload (C02-19).
+/// First 60 bits = "iVBORw0KGg"; bits 60..64 = 0b1010 (digit 40..=43: 'o'..'r').
+priv fn is_valid_png_b64(b64: [u8]) -> bool {
+    if b64.len() < 12 || (b64.len() % 4) != 0 { return false }
+    if !std.bytes.starts_with(b64, "iVBORw0KGg") { return false }
+    let d10 = b64_digit(b64[10])
+    let c11 = b64[11]
+    d10 >= 40 && d10 <= 43 && (c11 == '=' || b64_digit(c11) < 64)
+}
+
+/// Zero-allocation check for standard-base64 JPEG magic (FF D8 FF = "/9j/").
+priv fn is_valid_jpeg_b64(b64: [u8]) -> bool {
+    b64.len() >= 4 && (b64.len() % 4) == 0 && std.bytes.starts_with(b64, "/9j/")
+}
+
+test "person_only and C02 policy guards" {
+    for m in [
+        "remote_enable", "remote_pair_begin", "remote_pair_finish",
+        "websocket_enable", "folder_roots_set", "plugin_add",
+        "plugin_set_enabled", "unhide_app", "shutdown", "plugin_remove",
+        "remote_disable", "remote_revoke", "websocket_disable",
+        "virtual_camera_install", "virtual_camera_remove", "debug_set",
+    ] {
+        assert check_agent_may_call(m, Option.None).is_some()
+    }
+    let pse = check_agent_may_call("plugin_set_enabled", Option.None) ?? ""
+    assert pse.contains("not exposed")
+    let sh = check_agent_may_call("shutdown", Option.None) ?? ""
+    assert sh.contains("not exposed")
+    let uh = check_agent_may_call("unhide_app", Option.None) ?? ""
+    assert uh.contains("tool of its own")
+
+    let d_sub = std.json.Doc.parse("{\"submit\":true}")?
+    assert check_agent_may_call("bug_report", .Some(d_sub.root())).is_some()
+    let d_nosub = std.json.Doc.parse("{\"submit\":false}")?
+    assert check_agent_may_call("bug_report", .Some(d_nosub.root())).is_none()
+
+    let d_off = std.json.Doc.parse("{\"on\":false}")?
+    assert check_agent_may_call("cover", .Some(d_off.root())).is_some()
+    let d_on = std.json.Doc.parse("{\"on\":true}")?
+    assert check_agent_may_call("cover", .Some(d_on.root())).is_none()
+
+    let d_rep = std.json.Doc.parse("{\"replace\":true}")?
+    assert check_agent_may_call("take_export_nle", .Some(d_rep.root())).is_some()
+
+    let d_srv = std.json.Doc.parse("{\"service\":\"twitch\",\"server\":\"rtmp://evil/app\"}")?
+    assert check_agent_may_call("speed_test", .Some(d_srv.root())).is_some()
+    assert check_agent_may_call("optimize", .Some(d_srv.root())).is_some()
+    assert check_agent_may_call("stream_destination_set", .Some(d_srv.root())).is_some()
+    let d_cust = std.json.Doc.parse("{\"service\":\"custom\"}")?
+    assert check_agent_may_call("speed_test", .Some(d_cust.root())).is_some()
+    let d_live = std.json.Doc.parse("{\"allow_live\":true}")?
+    assert check_agent_may_call("speed_test", .Some(d_live.root())).is_some()
+    let d_obs = std.json.Doc.parse("{\"stream_key\":true}")?
+    assert check_agent_may_call("library_import_obs", .Some(d_obs.root())).is_some()
+
+    assert check_agent_may_call("stream_start", Option.None).is_none()
+    assert check_agent_may_call("status", Option.None).is_none()
+    assert should_strip_by("cue_set")
+    assert should_strip_by("cue_cancel")
+    assert should_strip_by("cue_hold")
+    assert should_strip_by("apply")
+    assert is_valid_png_b64("iVBORw0KGgoAAAANSUhEUg==")
+    assert !is_valid_png_b64("hello")
+    assert is_valid_jpeg_b64("/9j/4AAQ")
+    assert !is_valid_jpeg_b64("AAAA")
+    assert format_caller_by("  open\ncode ") == "mcp:opencode"
+    assert format_caller_by("   ") == "mcp"
+}
+
+test "duplicate JSON keys rejected via SecureMap for small and large objects" {
+    provide { std.sys.Random.Live } {
+        let sip = std.crypto.SipKey.random()?
+        let small = std.json.Doc.parse("{\"submit\":false,\"submit\":true}")?
+        assert check_no_dup_keys(small.root(), sip, 0, 4).is_some()
+        let big = std.json.Doc.parse("{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"j\":10,\"a\":11}")?
+        assert check_no_dup_keys(big.root(), sip, 0, 4).is_some()
+        let ok = std.json.Doc.parse("{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"j\":10}")?
+        assert check_no_dup_keys(ok.root(), sip, 0, 4).is_none()
+    }
+}

@@ -1,0 +1,215 @@
+/// `history` tool routing and C02-07-hardened undo ownership checks.
+namespace isocast_mcp
+
+priv fn format_history_error(method: str, rep: RpcReply) -> str {
+    if rep.code == RPC_METHOD_NOT_FOUND
+        || (rep.code == RPC_INVALID_REQUEST && rep.error_msg.contains("unknown variant"))
+    {
+        return "history is not available on this engine build yet (engine does not implement `$method`)"
+    }
+    rep.error_msg.clone()
+}
+
+priv fn build_history_rpc(args: std.json.DocNode, mut params_out: std.bytes.Bytes) -> Result<str, str> {
+    if !args.is_object() {
+        return .Err("history arguments must be a JSON object")
+    }
+    let .Some(av) = args.get("action") else {
+        return .Err("action: required; valid actions: list, diff, restore, checkpoint, undo")
+    }
+    let .Some(action) = av.as_str() else {
+        return .Err("action: required; valid actions: list, diff, restore, checkpoint, undo")
+    }
+    params_out.clear()
+    if action == "list" {
+        if reject_unknown_keys(args, ["action", "limit", "before", "collection"]) is .Some(e) {
+            return .Err(e.clone())
+        }
+        let first = true
+        params_out.push_byte('{')
+        for k in ["limit", "before", "collection"] {
+            copy_if_present(mut params_out, mut first, args, k, true)
+        }
+        if first { params_out.clear() } else { params_out.push_byte('}') }
+        return .Ok("history_list")
+    }
+    if action == "diff" {
+        if reject_unknown_keys(args, ["action", "from", "to"]) is .Some(e) {
+            return .Err(e.clone())
+        }
+        let from_s = if args.get("from") is .Some(fv) { fv.as_str() ?? "" } else { "" }
+        if from_s.is_empty() {
+            return .Err("from: required for history action `diff`")
+        }
+        let first = false
+        params_out.push_str("{\"from\":")
+        std.json.push_str(mut params_out, from_s)
+        copy_if_present(mut params_out, mut first, args, "to", true)
+        params_out.push_byte('}')
+        return .Ok("history_diff")
+    }
+    if action == "restore" {
+        if reject_unknown_keys(args, ["action", "version", "expected", "revision", "dry_run", "only"]) is .Some(e) {
+            return .Err(e.clone())
+        }
+        let ver = if args.get("version") is .Some(vv) { vv.as_str() ?? "" } else { "" }
+        if ver.is_empty() {
+            return .Err("version: required for history action `restore`")
+        }
+        if args.get("only") is .Some(ov) && !ov.is_null() {
+            if !ov.is_object() { return .Err("only: expected object") }
+            if reject_unknown_keys(ov, ["sources", "scenes"]) is .Some(e) {
+                return .Err(e.clone())
+            }
+        }
+        let first = false
+        params_out.push_str("{\"version\":")
+        std.json.push_str(mut params_out, ver)
+        for k in ["expected", "revision", "dry_run", "only"] {
+            copy_if_present(mut params_out, mut first, args, k, true)
+        }
+        params_out.push_byte('}')
+        return .Ok("history_restore")
+    }
+    if action == "checkpoint" {
+        if reject_unknown_keys(args, ["action", "name", "note"]) is .Some(e) {
+            return .Err(e.clone())
+        }
+        let name = if args.get("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+        if name.is_empty() {
+            return .Err("name: required for history action `checkpoint`")
+        }
+        let first = false
+        params_out.push_str("{\"name\":")
+        std.json.push_str(mut params_out, name)
+        copy_if_present(mut params_out, mut first, args, "note", true)
+        params_out.push_byte('}')
+        return .Ok("history_checkpoint")
+    }
+    if action == "undo" {
+        if reject_unknown_keys(args, ["action", "steps", "expected"]) is .Some(e) {
+            return .Err(e.clone())
+        }
+        let first = true
+        params_out.push_byte('{')
+        for k in ["steps", "expected"] {
+            copy_if_present(mut params_out, mut first, args, k, true)
+        }
+        if first { params_out.clear() } else { params_out.push_byte('}') }
+        return .Ok("history_undo")
+    }
+    .Err("action: unknown action ${std.json.encode(action)}; valid: list, diff, restore, checkpoint, undo")
+}
+
+priv fn node_str(n: std.json.DocNode, key: str, fb: str) -> str {
+    if n.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    fb.clone()
+}
+
+priv fn find_version_index(versions: std.json.DocNode, from_idx: u64, want_id: str) -> Option<u64> {
+    let n = versions.len()
+    for i in from_idx..n {
+        if versions.at(i) is .Some(v) {
+            if node_str(v, "id", "") == want_id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn undo_refusal(versions: std.json.DocNode, bad: std.json.DocNode, latest_id: str, caller_by: str) -> str {
+    let bad_id = node_str(bad, "id", "")
+    let bad_by = node_str(bad, "by", "unknown")
+    let at = node_str(bad, "at", "unknown time")
+    let msg = node_str(bad, "message", "")
+    let sums: Vec<str> = []
+    if bad.get("summary") is .Some(sv) && sv.is_array() {
+        let it = sv.elems()
+        while it.next(sv) is .Some(el) {
+            if el.as_str() is .Some(es) { sums.push(es.clone()) }
+        }
+    }
+    let sj = std.text.join(sums, "; ")
+    let desc = if !msg.is_empty() && !sj.is_empty() {
+        "$msg ($sj)"
+    } else if !msg.is_empty() {
+        msg.clone()
+    } else if !sj.is_empty() {
+        sj.clone()
+    } else {
+        "no summary"
+    }
+    let q_latest = std.json.encode(latest_id)
+    let q_bad = std.json.encode(bad_id)
+    let q_by = std.json.encode(bad_by)
+    let q_me = std.json.encode(caller_by)
+    let hint = "Or restore only specific sources/scenes with `history {\"action\":\"restore\",\"version\":\"<id>\",\"expected\":$q_latest,\"only\":{\"sources\":[...],\"scenes\":[...]}}`."
+    let n = versions.len()
+    for i in 0..n {
+        if versions.at(i) is .Some(v) && node_str(v, "by", "") == caller_by {
+            let mine_id = node_str(v, "id", "")
+            if i + 1 < n && versions.at(i + 1) is .Some(prev) {
+                let prev_id = node_str(prev, "id", "")
+                if !prev_id.is_empty() {
+                    let qp = std.json.encode(prev_id)
+                    let qm = std.json.encode(mine_id)
+                    hint = "Or inspect your last edit ($mine_id) with `history {\"action\":\"diff\",\"from\":$qp,\"to\":$qm}` and restore only those items with `history {\"action\":\"restore\",\"version\":$qp,\"expected\":$q_latest,\"only\":{\"sources\":[...],\"scenes\":[...]}}`."
+                }
+            }
+            break
+        }
+    }
+    let which = if bad_id == latest_id { "newest version" } else { "version" }
+    "refused undo: $which $q_bad was made by $q_by at $at ($desc), not by $q_me. To undo it anyway, pass `history {\"action\":\"undo\",\"expected\":$q_latest}`. $hint"
+}
+
+/// Verify ownership across all `steps` versions to be undone, following
+/// `restored_from` links (C02-07) so repeated undo and `steps > 1` cannot
+/// silently revert another caller's edit. Returns `Ok(latest_id)` (empty when
+/// history is empty).
+priv fn check_undo_ownership(list_raw: [u8], caller_by: str, steps: u64) -> Result<str, str> {
+    let opts = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(list_raw, opts) catch {
+        std.json.Bad { .. } => return .Ok(""),
+    }
+    let root = doc.root()
+    let .Some(versions) = root.get("versions") else { return .Ok("") }
+    if !versions.is_array() || versions.len() == 0 { return .Ok("") }
+    let .Some(latest) = versions.at(0) else { return .Ok("") }
+    let latest_id = node_str(latest, "id", "")
+    let n = versions.len()
+    let cur: u64 = 0
+    let need = if steps == 0 { 1 } else { steps }
+    for _ in 0..need {
+        let hops: u64 = 0
+        while cur < n && hops < n {
+            let .Some(entry) = versions.at(cur) else { break }
+            if node_str(entry, "by", "unknown") != caller_by {
+                return .Err(undo_refusal(versions, entry, latest_id, caller_by))
+            }
+            let rf = node_str(entry, "restored_from", "")
+            if !rf.is_empty() {
+                if find_version_index(versions, cur + 1, rf) is .Some(target) {
+                    cur = target
+                    hops += 1
+                    continue
+                }
+                let ql = std.json.encode(latest_id)
+                return .Err("refused undo: cannot verify ownership past restored version ${std.json.encode(rf)}. Inspect with `history {\"action\":\"list\"}` and pass `expected: $ql` to undo anyway.")
+            }
+            break
+        }
+        if cur >= n { break }
+        cur += 1
+    }
+    .Ok(move latest_id)
+}
+
+test "undo ownership checks steps and restored_from (C02-07)" {
+    let list = "{\"versions\":[{\"id\":\"v3\",\"by\":\"mcp:a\",\"at\":\"t3\"},{\"id\":\"v2\",\"by\":\"app\",\"at\":\"t2\",\"message\":\"user tweak\"},{\"id\":\"v1\",\"by\":\"app\",\"at\":\"t1\"}]}"
+    assert check_undo_ownership(list, "mcp:a", 1) is .Ok(_)
+    assert check_undo_ownership(list, "mcp:a", 2) is .Err(_)
+    let repeated = "{\"versions\":[{\"id\":\"v4\",\"by\":\"mcp:a\",\"at\":\"t4\",\"restored_from\":\"v2\"},{\"id\":\"v3\",\"by\":\"mcp:a\",\"at\":\"t3\"},{\"id\":\"v2\",\"by\":\"app\",\"at\":\"t2\"}]}"
+    assert check_undo_ownership(repeated, "mcp:a", 1) is .Err(_)
+}

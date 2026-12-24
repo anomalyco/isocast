@@ -1,0 +1,358 @@
+/// Bounded secret learning and error-text scrubbing for isocast-mcp.
+///
+/// Never logs raw params, stream keys, or chat text. Uses `std.SecureMap`
+/// (SipHash-seeded) for deduplicating untrusted learned secret strings and
+/// zeroizes stored secrets on shutdown.
+namespace isocast_mcp
+
+priv const MAX_LEARNED_SECRETS: u64 = 64
+priv const MIN_SECRET_LEN: u64 = 4
+priv const MAX_SECRET_LEN: u64 = 4096
+priv const REDACTED: str = "[redacted]"
+
+priv struct Scrubber {
+    pub seen: std.SecureMap<str, u8>,
+    pub list: Vec<str>,
+    pub pinned: u64,
+    pub evict_at: u64,
+}
+
+priv fn scrubber_new(key: std.crypto.SipKey) -> Scrubber {
+    Scrubber {
+        seen: std.SecureMap.with_key<str, u8>(key),
+        list: [],
+        pinned: 0,
+        evict_at: 0,
+    }
+}
+
+priv fn scrubber_seed_env(mut s: Scrubber) needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("ISOCAST_STREAM_KEY") is .Some(v) {
+        scrubber_learn(mut s, v)
+    }
+    if std.sys.Env.var_non_empty("ISOCAST_WEBSOCKET_PASSWORD") is .Some(v) {
+        scrubber_learn(mut s, v)
+    }
+    s.pinned = s.list.len()
+    s.evict_at = s.pinned
+}
+
+priv fn scrubber_clear(mut s: Scrubber) {
+    for elem in mut s.list {
+        std.text.zeroize(mut elem)
+    }
+    s.list.clear()
+    s.seen.clear()
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 128 {
+            let lb = ascii_lower_byte(b) & 127
+            std.text.push_byte(mut out, lb)
+        } else {
+            return s.clone()
+        }
+    }
+    out
+}
+
+/// Matches crates/isocast-diagnostics/src/redact.rs::sensitive.
+priv fn is_sensitive_key(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 128 { return false }
+    let k = ascii_lower(raw)
+    match k {
+        "key" | "sdp" | "token" | "password" | "passwd" | "secret"
+        | "authorization" | "cookie" | "credential" | "apikey"
+        | "accesstoken" | "refreshtoken" | "clientsecret" | "streamkey" => return true,
+        _ => {},
+    }
+    k.ends_with("_key") || k.ends_with("_token") || k.ends_with("_password")
+        || k.ends_with("_secret") || k.ends_with("_credential")
+        || k.ends_with("-key") || k.ends_with("-token") || k.ends_with("-password")
+        || k.ends_with("-secret") || k.ends_with(".key") || k.ends_with(".token")
+        || k.ends_with(".password") || k.ends_with(".secret")
+}
+
+priv fn scrubber_learn(mut s: Scrubber, val: str) {
+    if val.len() < MIN_SECRET_LEN || val.len() > MAX_SECRET_LEN { return }
+    if val == REDACTED { return }
+    if s.seen.contains_str(val) { return }
+    if s.list.len() >= MAX_LEARNED_SECRETS {
+        let slot = if s.evict_at < s.pinned || s.evict_at >= s.list.len() { s.pinned } else { s.evict_at }
+        let evicted = std.mem.replace(mut s.list[slot], val.clone())
+        let _ = s.seen.remove(evicted)
+        std.text.zeroize(mut evicted)
+        s.evict_at = slot + 1
+    } else {
+        s.list.push(val.clone())
+    }
+    s.seen.insert(val.clone(), 1)
+}
+
+/// Walk a parsed JSON node (bounded depth) and record values under sensitive
+/// keys. Returns true if any sensitive key was present so the caller can
+/// zeroize its raw request buffer afterward.
+priv fn scrubber_learn_json(mut s: Scrubber, node: std.json.DocNode, depth: u64) -> bool {
+    if depth > 16 { return false }
+    let found = false
+    if node.is_object() {
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            let ks = f.key_str()
+            if is_sensitive_key(ks) {
+                found = true
+                if f.value.as_str() is .Some(sv) {
+                    scrubber_learn(mut s, sv)
+                }
+            } else if f.value.is_object() || f.value.is_array() {
+                if scrubber_learn_json(mut s, f.value, depth + 1) {
+                    found = true
+                }
+            }
+        }
+    } else if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if el.is_object() || el.is_array() {
+                if scrubber_learn_json(mut s, el, depth + 1) {
+                    found = true
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn is_url_stop(b: u8) -> bool {
+    b <= ' ' || b == '"' || b == '\'' || b == '<' || b == '>' || b == ')' || b == ']' || b == ',' || b == ';'
+}
+
+priv fn is_scheme_char(b: u8, first: bool) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return true }
+    if first { return false }
+    (b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-'
+}
+
+priv fn is_private_url_scheme(s: str) -> bool {
+    let l = ascii_lower(s)
+    l == "http" || l == "https" || l == "rtmp" || l == "rtmps"
+}
+
+/// Strip userinfo, query, fragment, and http(s)/rtmp(s) paths from URLs.
+priv fn scrub_urls(text: str) -> str {
+    if !text.contains("://") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 3 <= n && text.byte(i) == ':' && text.byte(i + 1) == '/' && text.byte(i + 2) == '/' {
+            // Find scheme start inside already-copied ASCII tail.
+            let ss = i
+            while ss > 0 && is_scheme_char(text.byte(ss - 1), false) {
+                ss -= 1
+            }
+            if ss < i && is_scheme_char(text.byte(ss), true) {
+                let scheme: view str = text[ss..i]
+                let rest_start = i + 3
+                let end = rest_start
+                while end < n && !is_url_stop(text.byte(end)) {
+                    end += 1
+                }
+                // Split off ? and #
+                let q = rest_start
+                while q < end && text.byte(q) != '?' && text.byte(q) != '#' {
+                    q += 1
+                }
+                // Split authority / path
+                let slash = rest_start
+                while slash < q && text.byte(slash) != '/' {
+                    slash += 1
+                }
+                // Strip userinfo (last '@' before slash)
+                let auth_start = rest_start
+                let k = rest_start
+                while k < slash {
+                    if text.byte(k) == '@' { auth_start = k + 1 }
+                    k += 1
+                }
+                out.push_str("://")
+                out.push_str_range(text, auth_start, slash - auth_start)
+                if slash < q {
+                    out.push_byte('/')
+                    if slash + 1 < q {
+                        if is_private_url_scheme(scheme) {
+                            out.push_str(REDACTED)
+                        } else {
+                            out.push_str_range(text, slash + 1, q - (slash + 1))
+                        }
+                    }
+                }
+                i = end
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.'
+}
+
+priv fn is_alnum_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn skip_secret_rhs(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let i = start
+    if i >= n { return i }
+    let q = text.byte(i)
+    if q == '"' || q == '\'' {
+        i += 1
+        while i < n && text.byte(i) != q {
+            if text.byte(i) == '\\' && i + 1 < n { i += 2 } else { i += 1 }
+        }
+        if i < n { i += 1 }
+        return i
+    }
+    while i < n {
+        let b = text.byte(i)
+        if b <= ' ' || b == ',' || b == ';' || b == '}' || b == ')' || b == ']' { break }
+        i += 1
+    }
+    i
+}
+
+/// Scrub `key=...`, `token: ...`, `password=...`, `Bearer <tok>`, and
+/// Twitch-style `live_<digits>_<alnum>` tokens without regex bloat.
+priv fn scrub_tokens(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let at_word_start = i == 0 || !is_word_byte(text.byte(i - 1))
+        if at_word_start && is_alnum_byte(b) {
+            let we = i
+            while we < n && is_word_byte(text.byte(we)) { we += 1 }
+            let word: view str = text[i..we]
+            // Twitch-style stream key: live_<6+ digits>_<12+ alnum>
+            if word.starts_with("live_") && word.len() >= 24 {
+                let d = i + 5
+                while d < we && is_digit_byte(text.byte(d)) { d += 1 }
+                if d >= i + 11 && d < we && text.byte(d) == '_' && we - (d + 1) >= 12 {
+                    out.push_str(REDACTED)
+                    i = we
+                    continue
+                }
+            }
+            let wl = std.text.with_capacity(we - i)
+            for wk in i..we {
+                let lb = ascii_lower_byte(text.byte(wk)) & 127
+                std.text.push_byte(mut wl, lb)
+            }
+            if wl == "bearer" && we < n && (text.byte(we) == ' ' || text.byte(we) == '\t') {
+                let vs = we
+                while vs < n && (text.byte(vs) == ' ' || text.byte(vs) == '\t') { vs += 1 }
+                let ve = skip_secret_rhs(text, vs)
+                if ve > vs {
+                    out.push_str_range(text, i, vs - i)
+                    out.push_str(REDACTED)
+                    i = ve
+                    continue
+                }
+            }
+            if is_sensitive_key(wl) {
+                let p = we
+                if p < n && (text.byte(p) == '"' || text.byte(p) == '\'') { p += 1 }
+                while p < n && (text.byte(p) == ' ' || text.byte(p) == '\t') { p += 1 }
+                let has_sep = false
+                if p < n && (text.byte(p) == '=' || text.byte(p) == ':') {
+                    p += 1
+                    has_sep = true
+                }
+                if has_sep {
+                    while p < n && (text.byte(p) == ' ' || text.byte(p) == '\t') { p += 1 }
+                    let ve = skip_secret_rhs(text, p)
+                    if ve > p {
+                        // Do not redact field-error wording like `key: expected string`
+                        let first_rhs: view str = text[p..ve]
+                        let is_prose = first_rhs == "expected" || first_rhs == "required"
+                            || first_rhs == "missing" || first_rhs == "unknown"
+                            || first_rhs == "invalid" || first_rhs == "give"
+                            || first_rhs == "must" || first_rhs == "not"
+                            || first_rhs == "no" || first_rhs == REDACTED
+                        if !is_prose {
+                            out.push_str_range(text, i, p - i)
+                            out.push_str(REDACTED)
+                            i = ve
+                            continue
+                        }
+                    }
+                }
+            }
+            out.push_str_range(text, i, we - i)
+            i = we
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Scrub learned secrets (longest-first or in order), URLs, and inline tokens
+/// from an error or diagnostic message.
+priv fn scrubber_text(s: Scrubber, raw: str) -> str {
+    let cur = raw.clone()
+    for sec in s.list {
+        if sec.len() >= MIN_SECRET_LEN && cur.contains(sec) {
+            cur = cur.replace(sec, REDACTED)
+        }
+    }
+    if cur.contains("://") {
+        cur = scrub_urls(cur)
+    }
+    if cur.contains("=") || cur.contains(":") || cur.contains("live_")
+        || cur.contains("Bearer") || cur.contains("bearer")
+    {
+        cur = scrub_tokens(cur)
+    }
+    cur
+}
+
+test "scrubber redacts learned secrets, URLs, assignments, and live_ keys" {
+    provide { std.sys.Random.Live } {
+        let sip = std.crypto.SipKey.random()?
+        let sc = scrubber_new(sip)
+        let d = std.json.Doc.parse("{\"stream_key\":\"supersecret99\",\"sdp\":\"v=0 ice-pwd:xyz123\",\"ok\":\"hi\"}")?
+        assert scrubber_learn_json(mut sc, d.root(), 0)
+        let out = scrubber_text(sc, "failed supersecret99 at rtmps://u:p@ingest.example/app/k123?tok=9 and Bearer abc.def and password=hunter2 and live_12345678_abcdefABCDEF1234")
+        assert !out.contains("supersecret99")
+        assert !out.contains("u:p")
+        assert !out.contains("k123")
+        assert !out.contains("tok=9")
+        assert !out.contains("abc.def")
+        assert !out.contains("hunter2")
+        assert !out.contains("live_12345678")
+        assert out.contains("rtmps://ingest.example/[redacted]")
+        // Field-validation wording stays readable.
+        assert scrubber_text(sc, "key: expected string") == "key: expected string"
+        scrubber_clear(mut sc)
+    }
+}

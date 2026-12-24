@@ -1,0 +1,237 @@
+/// Lazy delegation to the full Rust `isocast` CLI for `run` (QuickJS-NG),
+/// `--tools all`, `--engine <non-local>`, and `install`/`uninstall`.
+namespace isocast_mcp
+
+priv const MAX_RUN_STDOUT: u64 = 16 * 1024 * 1024
+priv const NS_PER_MS: u64 = 1_000_000
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if st.kind is .Dir { return false }
+    (st.mode & 73) != 0
+}
+
+/// Locate the `isocast` CLI: `$ISOCAST_CLI`, sibling `isocast` next to this
+/// binary, then `$PATH`.
+priv fn find_isocast_cli() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var_non_empty("ISOCAST_CLI") is .Some(p) {
+        return .Some(p.clone())
+    }
+    if (try std.sys.Process.self_path()) is .Ok(self_p) {
+        if (try std.path.parent(self_p)) is .Ok(dir) {
+            let sib = std.path.join(dir, "isocast")
+            if is_executable_file(sib) {
+                return .Some(move sib)
+            }
+        }
+    }
+    if std.sys.Env.var_non_empty("PATH") is .Some(path_env) {
+        for entry in path_env.split(":") {
+            if entry.is_empty() { continue }
+            let cand = std.path.join(entry, "isocast")
+            if is_executable_file(cand) {
+                return .Some(move cand)
+            }
+        }
+    }
+    .None
+}
+
+/// Replace this process with `isocast [--engine E] mcp <args...>`.
+priv fn exec_delegate(engine: str, mcp_args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let .Some(cli) = find_isocast_cli() else {
+        std.sys.Stdio.eprintln("isocast-mcp: cannot find `isocast` CLI to delegate to (set ISOCAST_CLI or place `isocast` beside isocast-mcp)")
+        return 127
+    }
+    let argv: Vec<std.bytes.Bytes> = []
+    let b0 = std.bytes.Bytes.new()
+    b0.push_str(cli)
+    argv.push(move b0)
+    if !engine.is_empty() {
+        let be = std.bytes.Bytes.new()
+        be.push_str("--engine")
+        argv.push(move be)
+        let bv = std.bytes.Bytes.new()
+        bv.push_str(engine)
+        argv.push(move bv)
+    }
+    let bm = std.bytes.Bytes.new()
+    bm.push_str("mcp")
+    argv.push(move bm)
+    for a in mcp_args {
+        let ba = std.bytes.Bytes.new()
+        ba.push_str(a)
+        argv.push(move ba)
+    }
+    let cmd = std.sys.RawCommand { argv: move argv, cwd: "", env: .None }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let exit = std.sys.run_raw_inherit(cmd, opts) catch {
+        e => {
+            std.sys.Stdio.eprintln("isocast-mcp: failed to run `isocast`: ${e.kind.message()}")
+            return 127
+        },
+    }
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => if number <= 127 { 128 + number } else { 1 },
+        .Unknown => 1,
+    }
+}
+
+/// Extract the JSON-RPC `result` (raw bytes) for `id == 2` from one line, or
+/// return an error string when `id == 2` carried `error`.
+/// Returns: 0 = not id 2, 1 = ok (result in `out`), 2 = error (msg in `err_out`).
+priv fn parse_run_reply_line(line: [u8], mut out: std.bytes.Bytes, mut err_out: str) -> u8 {
+    let trimmed = std.bytes.trim_ascii(line)
+    if trimmed.len() == 0 { return 0 }
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(trimmed, opts) catch {
+        std.json.Bad { .. } => return 0,
+    }
+    let root = doc.root()
+    if !root.is_object() { return 0 }
+    let .Some(idv) = root.get("id") else { return 0 }
+    if idv.as_u64() != .Some(2) { return 0 }
+    if root.get("error") is .Some(ev) && !ev.is_null() {
+        err_out = if ev.get("message") is .Some(mv) { mv.as_str() ?? "run failed" } else { "run failed" }
+        return 2
+    }
+    if root.get("result") is .Some(rv) {
+        let rb = rv.raw_bytes()
+        out.clear()
+        out.reserve(rb.len())
+        out.push_bytes(rb)
+        return 1
+    }
+    err_out = "isocast mcp returned an empty `run` response"
+    2
+}
+
+priv fn build_run_wire(client_name: str, code: str, timeout_raw: [u8]) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.with_capacity(code.len() + 384)
+    let cname = if client_name.is_empty() { "mcp" } else { client_name }
+    w.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":")
+    std.json.push_str(mut w, cname)
+    w.push_str(",\"version\":\"1\"}}}\n")
+    w.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+    w.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":{\"code\":")
+    std.json.push_str(mut w, code)
+    if timeout_raw.len() > 0 {
+        w.push_str(",\"timeout_seconds\":")
+        w.push_bytes(timeout_raw)
+    }
+    w.push_str("}}}\n")
+    w
+}
+
+/// Forward a single `run` call to a short-lived `isocast mcp` child process.
+/// Keeps QuickJS-NG completely out of idle `isocast-mcp` processes.
+priv fn run_js_subprocess(
+    client_name: str,
+    code: str,
+    timeout_secs: f64,
+    timeout_raw: [u8],
+    mut result_out: std.bytes.Bytes,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(cli) = find_isocast_cli() else {
+        return .Some("`run` requires the `isocast` CLI (set ISOCAST_CLI or place `isocast` beside isocast-mcp)")
+    }
+    let budget_ms: u64 = ((timeout_secs + 5.0) * 1000.0).to_u64()
+    let budget_ns: u64 = budget_ms * NS_PER_MS
+    let cmd = std.sys.command(cli)
+    std.sys.arg(mut cmd, "mcp")
+    std.sys.timeout(mut cmd, budget_ns)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => return .Some("failed to start `isocast mcp` for `run`: ${e.kind.message()}"),
+    }
+    let wire = build_run_wire(client_name, code, timeout_raw)
+    let err = run_js_io(mut child, wire.view_of(), budget_ns, mut result_out)
+    child.close_stdin()
+    if err.is_some() {
+        child.abort()
+    } else {
+        let exited = match try child.wait_within(500 * NS_PER_MS) {
+            .Ok(opt) => opt.is_some(),
+            .Err(_) => false,
+        }
+        if exited {
+            let _ex = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+        } else {
+            child.abort()
+        }
+    }
+    err
+}
+
+priv fn run_js_io(
+    mut child: std.sys.IoChild,
+    wire: [u8],
+    budget_ns: u64,
+    mut result_out: std.bytes.Bytes,
+) -> Option<str> needs { std.sys.Clock } {
+    let wr = try child.write_all(wire)
+    if wr is .Err(e) {
+        return .Some("failed to send `run` request to `isocast mcp`: ${e.kind.message()}")
+    }
+    let start = std.sys.Clock.now()
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let scanned: u64 = 0
+    let err_msg = ""
+    loop {
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= start { now - start } else { 0 }
+        if elapsed >= budget_ns {
+            return .Some("`run` timed out waiting for `isocast mcp`")
+        }
+        let left = budget_ns - elapsed
+        let r = try child.read_stdout_within(mut buf, left)
+        match r {
+            .Err(e) => {
+                if e.kind.is_interrupted() { continue }
+                if e.kind is .TimedOut {
+                    return .Some("`run` timed out waiting for `isocast mcp`")
+                }
+                return .Some("lost connection to `isocast mcp` during `run`: ${e.kind.message()}")
+            },
+            .Ok(n) => {
+                if buf.len() > MAX_RUN_STDOUT {
+                    return .Some("`run` output exceeded 16 MiB limit")
+                }
+                loop {
+                    let v = buf.view_of()
+                    let nl = std.bytes.find_byte(v, scanned, v.len(), '\n')
+                    if nl >= v.len() { break }
+                    let st = parse_run_reply_line(v[scanned..nl], mut result_out, mut err_msg)
+                    scanned = nl + 1
+                    if st == 1 { return .None }
+                    if st == 2 { return .Some(err_msg.clone()) }
+                }
+                if scanned > 0 {
+                    buf.consume(scanned)
+                    scanned = 0
+                }
+                if n == 0 {
+                    return .Some("`isocast mcp` exited before replying to `run`")
+                }
+            },
+        }
+    }
+}

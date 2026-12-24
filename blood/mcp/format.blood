@@ -1,0 +1,456 @@
+/// Streaming JSON formatters for MCP tool results, compact `status`,
+/// `apply` scene-guide hints, `history_list` `mine` tags, and validated
+/// zero-DOM-clone image extraction (C02-16, C02-19).
+namespace isocast_mcp
+
+priv const MAX_EXTRACTED_IMAGES: u64 = 8
+priv const MAX_IMAGE_DEPTH: u64 = 4
+priv const GUIDE_NEXT_MSG: str = "Look at the scene before you say it's done (`snapshot` shows it larger). What makes one look good: `search {\"query\":\"scene design\"}`."
+
+priv fn write_tool_text(mut out: std.bytes.Bytes, text: [u8], is_error: bool) {
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str_bytes(mut out, text)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true}" } else { "false}" })
+}
+
+priv fn write_tool_text_str(mut out: std.bytes.Bytes, text: str, is_error: bool) {
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, text)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true}" } else { "false}" })
+}
+
+priv fn write_tool_two_texts(mut out: std.bytes.Bytes, first: [u8], second: str) {
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str_bytes(mut out, first)
+    out.push_str("},{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, second)
+    out.push_str("}],\"isError\":false}")
+}
+
+priv fn write_tool_structured(mut out: std.bytes.Bytes, raw_json: [u8]) {
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str_bytes(mut out, raw_json)
+    out.push_str("}],\"structuredContent\":")
+    out.push_bytes(raw_json)
+    out.push_str(",\"isError\":false}")
+}
+
+priv fn push_comma(mut out: std.bytes.Bytes, mut first: bool) {
+    if !first { out.push_byte(',') }
+    first = false
+}
+
+priv fn copy_field_raw(mut out: std.bytes.Bytes, mut first: bool, key: str, val: std.json.DocNode) {
+    push_comma(mut out, mut first)
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_bytes(val.raw_bytes())
+}
+
+priv fn copy_if_present(mut out: std.bytes.Bytes, mut first: bool, obj: std.json.DocNode, key: str, skip_null: bool) {
+    if obj.get(key) is .Some(v) {
+        if skip_null && v.is_null() { return }
+        copy_field_raw(mut out, mut first, key, v)
+    }
+}
+
+priv fn copy_if_nonzero_num(mut out: std.bytes.Bytes, mut first: bool, obj: std.json.DocNode, key: str) {
+    if obj.get(key) is .Some(v) {
+        if v.as_f64() is .Some(n) && n > 0.0 {
+            copy_field_raw(mut out, mut first, key, v)
+        }
+    }
+}
+
+priv fn copy_if_nonempty_arr(mut out: std.bytes.Bytes, mut first: bool, obj: std.json.DocNode, key: str) {
+    if obj.get(key) is .Some(v) && v.is_array() && v.len() > 0 {
+        copy_field_raw(mut out, mut first, key, v)
+    }
+}
+
+priv fn copy_or_null(mut out: std.bytes.Bytes, mut first: bool, obj: std.json.DocNode, key: str) {
+    push_comma(mut out, mut first)
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    if obj.get(key) is .Some(v) {
+        out.push_bytes(v.raw_bytes())
+    } else {
+        out.push_str("null")
+    }
+}
+
+/// Whether `apply` / `apply_checked` reply touched any `scenes*` path and was applied.
+priv fn needs_guide_point(root: std.json.DocNode) -> bool {
+    if !root.is_object() { return false }
+    if root.get("applied") is .Some(av) && av.as_bool() == .Some(false) {
+        return false
+    }
+    let .Some(changes) = root.get("changes") else { return false }
+    if !changes.is_array() { return false }
+    let it = changes.elems()
+    while it.next(changes) is .Some(ch) {
+        if ch.get("path") is .Some(pv) && pv.as_str() is .Some(ps) {
+            if ps.starts_with("scenes") { return true }
+        }
+    }
+    false
+}
+
+/// Emit JSON object `node` stripping specified top-level keys (e.g. `by`, `live`).
+priv fn write_obj_without(mut out: std.bytes.Bytes, node: std.json.DocNode, drop_a: str, drop_b: str) {
+    out.push_byte('{')
+    let first = true
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        if (!drop_a.is_empty() && f.key_eq(drop_a)) || (!drop_b.is_empty() && f.key_eq(drop_b)) {
+            continue
+        }
+        push_comma(mut out, mut first)
+        std.json.push_str_bytes(mut out, f.key())
+        out.push_byte(':')
+        out.push_bytes(f.value.raw_bytes())
+    }
+    out.push_byte('}')
+}
+
+/// Recursively serialize `node` into `text_out`, stripping validated
+/// `png_base64` / `jpeg_base64` blobs and appending their MCP image content
+/// blocks directly to `img_blocks` (each prefixed with `,`).
+priv fn strip_images_into(
+    node: std.json.DocNode,
+    depth: u64,
+    add_guide_next: bool,
+    mut img_count: u64,
+    mut text_out: std.bytes.Bytes,
+    mut img_blocks: std.bytes.Bytes,
+) {
+    if depth > MAX_IMAGE_DEPTH || (!node.is_object() && !node.is_array()) {
+        text_out.push_bytes(node.raw_bytes())
+        return
+    }
+    if node.is_array() {
+        text_out.push_byte('[')
+        let first = true
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            push_comma(mut text_out, mut first)
+            strip_images_into(el, depth + 1, false, mut img_count, mut text_out, mut img_blocks)
+        }
+        text_out.push_byte(']')
+        return
+    }
+    text_out.push_byte('{')
+    let first = true
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        if add_guide_next && f.key_eq("next") { continue }
+        if img_count < MAX_EXTRACTED_IMAGES && f.value.is_str() {
+            if f.key_eq("png_base64") {
+                if f.value.as_str_bytes() is .Some(b64) && is_valid_png_b64(b64) {
+                    img_blocks.push_str(",{\"type\":\"image\",\"data\":")
+                    std.json.push_str_bytes(mut img_blocks, b64)
+                    img_blocks.push_str(",\"mimeType\":\"image/png\"}")
+                    img_count += 1
+                    continue
+                }
+            } else if f.key_eq("jpeg_base64") {
+                if f.value.as_str_bytes() is .Some(b64) && is_valid_jpeg_b64(b64) {
+                    img_blocks.push_str(",{\"type\":\"image\",\"data\":")
+                    std.json.push_str_bytes(mut img_blocks, b64)
+                    img_blocks.push_str(",\"mimeType\":\"image/jpeg\"}")
+                    img_count += 1
+                    continue
+                }
+            }
+        }
+        push_comma(mut text_out, mut first)
+        std.json.push_str_bytes(mut text_out, f.key())
+        text_out.push_byte(':')
+        let recurse = f.value.is_object() || f.value.is_array()
+        if recurse && depth < MAX_IMAGE_DEPTH && img_count < MAX_EXTRACTED_IMAGES {
+            strip_images_into(f.value, depth + 1, false, mut img_count, mut text_out, mut img_blocks)
+        } else {
+            text_out.push_bytes(f.value.raw_bytes())
+        }
+    }
+    if add_guide_next {
+        push_comma(mut text_out, mut first)
+        text_out.push_str("\"next\":")
+        std.json.push_str(mut text_out, GUIDE_NEXT_MSG)
+    }
+    text_out.push_byte('}')
+}
+
+priv fn write_tool_value_with_images(mut out: std.bytes.Bytes, raw: [u8], check_guide: bool) {
+    // Fast path: no base64 image field and no guide annotation needed.
+    let has_img = std.bytes.find(raw, 0, raw.len(), "png_base64") < raw.len()
+        || std.bytes.find(raw, 0, raw.len(), "jpeg_base64") < raw.len()
+    if !has_img && !check_guide {
+        write_tool_text(mut out, raw, false)
+        return
+    }
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(raw, opts) catch {
+        std.json.Bad { .. } => {
+            write_tool_text(mut out, raw, false)
+            return
+        },
+    }
+    let root = doc.root()
+    let add_next = check_guide && needs_guide_point(root)
+    if !has_img && !add_next {
+        write_tool_text(mut out, raw, false)
+        return
+    }
+    let text_buf = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), 65536))
+    let img_buf = std.bytes.Bytes.new()
+    let count: u64 = 0
+    strip_images_into(root, 0, add_next, mut count, mut text_buf, mut img_buf)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str_bytes(mut out, text_buf.view_of())
+    out.push_byte('}')
+    if !img_buf.is_empty() {
+        out.push_bytes(img_buf.view_of())
+    }
+    out.push_str("],\"isError\":false}")
+}
+
+priv fn compact_streams_into(mut out: std.bytes.Bytes, mut first: bool, obj: std.json.DocNode, key: str) {
+    let .Some(list) = obj.get(key) else { return }
+    if !list.is_array() || list.len() == 0 { return }
+    push_comma(mut out, mut first)
+    std.json.push_str(mut out, key)
+    out.push_str(":[")
+    let af = true
+    let it = list.elems()
+    while it.next(list) is .Some(s) {
+        push_comma(mut out, mut af)
+        out.push_byte('{')
+        let sf = true
+        for k in ["id", "canvas", "service", "enabled", "state", "key_set", "last_error", "vod_warning"] {
+            copy_if_present(mut out, mut sf, s, k, true)
+        }
+        // C02-16: surface stream drops/outages/warnings only when unhealthy.
+        for k in ["dropped_frames", "outage_frames", "outage_seconds", "audio_dropouts", "reconnects", "congestion"] {
+            copy_if_nonzero_num(mut out, mut sf, s, k)
+        }
+        copy_if_present(mut out, mut sf, s, "bitrate_warning", true)
+        if s.get("vod_track") is .Some(vt) && !vt.is_null() && vt.as_bool() != .Some(false) {
+            copy_field_raw(mut out, mut sf, "vod_track", vt)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// Condense daemon `Status` matching `compact.rs::compact_status_value`, plus
+/// C02-16 unhealthy-only fields (stopped ISOs, dropouts, alerts, history_error).
+priv fn compact_status_into(raw: [u8], mut out: std.bytes.Bytes) {
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(raw, opts) catch {
+        std.json.Bad { .. } => { out.push_bytes(raw); return },
+    }
+    let obj = doc.root()
+    if !obj.is_object() {
+        out.push_bytes(raw)
+        return
+    }
+    out.push_byte('{')
+    let first = true
+    for k in [
+        "state", "finalizing", "scene", "preview", "session", "collection",
+        "profile", "revision", "last_error", "load_warning", "history_error", "chat",
+    ] {
+        copy_if_present(mut out, mut first, obj, k, true)
+    }
+    // C02-16: non-empty alerts and interrupted outputs.
+    copy_if_nonempty_arr(mut out, mut first, obj, "audio_alerts")
+    copy_if_nonempty_arr(mut out, mut first, obj, "interrupted")
+    copy_if_nonempty_arr(mut out, mut first, obj, "interrupted_streams")
+
+    if obj.get("cues") is .Some(cues) && cues.is_object() {
+        push_comma(mut out, mut first)
+        out.push_str("\"cues\":{")
+        let cf = true
+        let it = cues.fields()
+        while it.next(cues) is .Some(f) {
+            if f.key_eq("next") && f.value.is_object() {
+                push_comma(mut out, mut cf)
+                out.push_str("\"next\":{")
+                let nf = true
+                for nk in ["id", "words", "problem", "by"] {
+                    copy_if_present(mut out, mut nf, f.value, nk, false)
+                }
+                out.push_byte('}')
+            } else {
+                push_comma(mut out, mut cf)
+                std.json.push_str_bytes(mut out, f.key())
+                out.push_byte(':')
+                out.push_bytes(f.value.raw_bytes())
+            }
+        }
+        out.push_byte('}')
+    }
+    if obj.get("cover") is .Some(cov) && cov.is_object() {
+        if cov.get("on") is .Some(onv) && onv.as_bool() == .Some(true) {
+            push_comma(mut out, mut first)
+            out.push_str("\"cover\":{")
+            let cf = true
+            for ck in ["on", "since", "reason", "by", "scene", "muted", "note"] {
+                copy_if_present(mut out, mut cf, cov, ck, true)
+            }
+            out.push_byte('}')
+        }
+    }
+    copy_if_nonempty_arr(mut out, mut first, obj, "files")
+    if obj.get("live") is .Some(live) && live.is_object() {
+        push_comma(mut out, mut first)
+        out.push_str("\"live\":{")
+        let lf = true
+        for lk in ["elapsed_seconds", "paused", "paused_seconds"] {
+            copy_if_present(mut out, mut lf, live, lk, false)
+        }
+        if live.get("files") is .Some(lfiles) && lfiles.is_array() {
+            push_comma(mut out, mut lf)
+            out.push_str("\"files\":[")
+            let af = true
+            let it = lfiles.elems()
+            while it.next(lfiles) is .Some(fe) {
+                push_comma(mut out, mut af)
+                out.push_byte('{')
+                let ff = true
+                copy_or_null(mut out, mut ff, fe, "source")
+                copy_or_null(mut out, mut ff, fe, "frames")
+                copy_or_null(mut out, mut ff, fe, "dropped_frames")
+                if fe.get("output_active") is .Some(oa) && oa.as_bool() == .Some(false) {
+                    copy_field_raw(mut out, mut ff, "output_active", oa)
+                }
+                copy_if_nonzero_num(mut out, mut ff, fe, "audio_dropouts")
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    compact_streams_into(mut out, mut first, obj, "streams")
+    compact_streams_into(mut out, mut first, obj, "vertical_streams")
+    if obj.get("last") is .Some(last) && last.is_object() {
+        push_comma(mut out, mut first)
+        out.push_str("\"last\":{")
+        let lf = true
+        for lk in ["folder", "duration_seconds", "warnings", "errors"] {
+            copy_if_present(mut out, mut lf, last, lk, false)
+        }
+        if last.get("files") is .Some(lfiles) && lfiles.is_array() {
+            push_comma(mut out, mut lf)
+            out.push_str("\"files\":[")
+            let af = true
+            let it = lfiles.elems()
+            while it.next(lfiles) is .Some(fe) {
+                push_comma(mut out, mut af)
+                out.push_byte('{')
+                let ff = true
+                copy_or_null(mut out, mut ff, fe, "source")
+                copy_or_null(mut out, mut ff, fe, "path")
+                copy_or_null(mut out, mut ff, fe, "frames")
+                copy_or_null(mut out, mut ff, fe, "dropped_frames")
+                copy_if_nonzero_num(mut out, mut ff, fe, "audio_dropouts")
+                copy_if_nonzero_num(mut out, mut ff, fe, "audio_stops")
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    if obj.get("setup_file") is .Some(sf) && sf.is_object() {
+        let has_err = (sf.get("load_error") is .Some(a) && !a.is_null())
+            || (sf.get("save_error") is .Some(b) && !b.is_null())
+            || (sf.get("history_error") is .Some(c) && !c.is_null())
+        if has_err {
+            copy_field_raw(mut out, mut first, "setup_file", sf)
+        }
+    }
+    push_comma(mut out, mut first)
+    out.push_str("\"detail_available\":true}")
+}
+
+/// Annotate every entry in `history_list.versions` with `"mine": true|false`.
+priv fn mark_mine_into(raw: [u8], caller_by: str, mut out: std.bytes.Bytes) {
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(raw, opts) catch {
+        std.json.Bad { .. } => { out.push_bytes(raw); return },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        out.push_bytes(raw)
+        return
+    }
+    out.push_byte('{')
+    let first = true
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        push_comma(mut out, mut first)
+        std.json.push_str_bytes(mut out, f.key())
+        out.push_byte(':')
+        if f.key_eq("versions") && f.value.is_array() {
+            out.push_byte('[')
+            let af = true
+            let vit = f.value.elems()
+            while vit.next(f.value) is .Some(v) {
+                push_comma(mut out, mut af)
+                if v.is_object() {
+                    let is_mine = if v.get("by") is .Some(bv) {
+                        if bv.as_str() is .Some(bs) { bs == caller_by } else { false }
+                    } else { false }
+                    out.push_byte('{')
+                    let vf = true
+                    let fit = v.fields()
+                    while fit.next(v) is .Some(ef) {
+                        if ef.key_eq("mine") { continue }
+                        push_comma(mut out, mut vf)
+                        std.json.push_str_bytes(mut out, ef.key())
+                        out.push_byte(':')
+                        out.push_bytes(ef.value.raw_bytes())
+                    }
+                    push_comma(mut out, mut vf)
+                    out.push_str(if is_mine { "\"mine\":true}" } else { "\"mine\":false}" })
+                } else {
+                    out.push_bytes(v.raw_bytes())
+                }
+            }
+            out.push_byte(']')
+        } else {
+            out.push_bytes(f.value.raw_bytes())
+        }
+    }
+    out.push_byte('}')
+}
+
+test "compact_status surfaces unhealthy C02-16 fields and strips counters" {
+    let raw = "{\"state\":\"recording\",\"governor\":{\"huge\":1},\"live\":{\"elapsed_seconds\":5,\"files\":[{\"source\":\"cam\",\"frames\":10,\"dropped_frames\":0,\"output_active\":false,\"audio_dropouts\":2}]},\"setup_file\":{\"history_error\":\"disk full\"},\"audio_alerts\":[{\"source\":\"mic\"}]}"
+    let out = std.bytes.Bytes.new()
+    compact_status_into(raw, mut out)
+    let s = out.to_str()?
+    assert !s.contains("governor")
+    assert s.contains("\"output_active\":false")
+    assert s.contains("\"audio_dropouts\":2")
+    assert s.contains("disk full")
+    assert s.contains("audio_alerts")
+    assert s.contains("\"detail_available\":true")
+}
+
+test "image extraction validates PNG magic and ignores invalid strings" {
+    let bad = "{\"png_base64\":\"hello\"}"
+    let out = std.bytes.Bytes.new()
+    write_tool_value_with_images(mut out, bad, false)
+    let bs = out.to_str()?
+    assert !bs.contains("\"type\":\"image\"")
+    let good = "{\"result\":[{\"png_base64\":\"iVBORw0KGgoAAAANSUhEUg==\"},{\"jpeg_base64\":\"/9j/4AAQ\"}]}"
+    let out2 = std.bytes.Bytes.new()
+    write_tool_value_with_images(mut out2, good, false)
+    let gs = out2.to_str()?
+    assert gs.contains("\"mimeType\":\"image/png\"")
+    assert gs.contains("\"mimeType\":\"image/jpeg\"")
+}
