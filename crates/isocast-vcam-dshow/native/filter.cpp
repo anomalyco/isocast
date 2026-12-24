@@ -3,6 +3,10 @@
 #include <mutex>
 #include <strsafe.h>
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
 namespace {
 constexpr REFERENCE_TIME second = 10000000;
 struct Type {
@@ -236,7 +240,6 @@ class Filter final : public IBaseFilter, public IAMFilterMiscFlags, public Count
     bool fixed = false;
     wchar_t name[MAX_FILTER_NAME] = L"Isocast Camera";
     IFilterGraph *graph = nullptr; // graph owns the filter; no reference cycle
-    IMediaEventSink *events = nullptr; // same lifetime as graph
     ComPtr<IPin> peer;
     ComPtr<IMemInputPin> input;
     ComPtr<IMemAllocator> allocator;
@@ -248,7 +251,25 @@ class Filter final : public IBaseFilter, public IAMFilterMiscFlags, public Count
     // While the worker exists its pin, allocator, clock and type are immutable.
     // No filter mutex is held during GetBuffer, Receive, flush, or join.
     HRESULT deliver() {
-        const auto wallStart = GetTickCount64();
+        struct Timer {
+            HANDLE handle = nullptr;
+            Timer() {
+                handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                TIMER_ALL_ACCESS);
+                if (!handle)
+                    handle = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+            }
+            ~Timer() {
+                if (handle)
+                    CloseHandle(handle);
+            }
+            Timer(const Timer &) = delete;
+            Timer &operator=(const Timer &) = delete;
+        } timer;
+        LARGE_INTEGER qpcFreq{}, qpcStart{};
+        const bool useQpc = !runClock && QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0 &&
+                            QueryPerformanceCounter(&qpcStart);
+        const auto wallStart = useQpc ? 0ULL : GetTickCount64();
         uint64_t index = 0;
         while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT) {
             REFERENCE_TIME now{};
@@ -257,16 +278,43 @@ class Filter final : public IBaseFilter, public IAMFilterMiscFlags, public Count
                 if (FAILED(hr = runClock->GetTime(&now)))
                     return hr;
                 now -= origin;
-            } else
+            } else if (useQpc) {
+                LARGE_INTEGER counter{};
+                QueryPerformanceCounter(&counter);
+                const uint64_t elapsed =
+                    counter.QuadPart > qpcStart.QuadPart ? uint64_t(counter.QuadPart - qpcStart.QuadPart) : 0;
+                const uint64_t freq = uint64_t(qpcFreq.QuadPart);
+                // Split whole seconds and remainder to avoid 64-bit overflow on x64 and x86.
+                now = REFERENCE_TIME((elapsed / freq) * uint64_t(second) +
+                                     (elapsed % freq) * uint64_t(second) / freq);
+            } else {
                 now = REFERENCE_TIME(GetTickCount64() - wallStart) * 10000;
+            }
             const auto fps = type.mode.fps;
             auto at = [fps](uint64_t i) {
                 return REFERENCE_TIME(i / fps) * second + REFERENCE_TIME(i % fps) * second / fps;
             };
             auto start = at(index);
             if (start > now) {
-                auto ms = std::clamp<REFERENCE_TIME>((start - now + 9999) / 10000, 1, 1000);
-                WaitForSingleObject(stopEvent, DWORD(ms));
+                const REFERENCE_TIME wait = now < start - second ? second : start - now;
+                LARGE_INTEGER due{};
+                due.QuadPart = -wait; // negative = relative 100 ns interval
+                if (timer.handle && SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+                    const HANDLE handles[2] = {stopEvent, timer.handle};
+                    const DWORD status = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+                    if (status == WAIT_OBJECT_0)
+                        return S_OK;
+                    if (status == WAIT_FAILED) {
+                        const DWORD err = GetLastError();
+                        return err ? HRESULT_FROM_WIN32(err) : E_FAIL;
+                    }
+                    if (status != WAIT_OBJECT_0 + 1)
+                        return E_FAIL;
+                } else {
+                    auto ms = std::clamp<REFERENCE_TIME>((wait + 9999) / 10000, 1, 1000);
+                    if (WaitForSingleObject(stopEvent, DWORD(ms)) == WAIT_OBJECT_0)
+                        return S_OK;
+                }
                 continue;
             }
             bool discontinuity = index == 0;
@@ -306,10 +354,15 @@ class Filter final : public IBaseFilter, public IAMFilterMiscFlags, public Count
         auto &f = *static_cast<Filter *>(data);
         HRESULT hr = f.deliver();
         if (FAILED(hr)) {
-            std::lock_guard guard(f.lock);
-            // Stop/Pause intentionally flush Receive and decommit GetBuffer.
-            if (f.events && WaitForSingleObject(f.stopEvent, 0) == WAIT_TIMEOUT)
-                f.events->Notify(EC_ERRORABORT, hr, 0);
+            ComPtr<IMediaEventSink> sink;
+            {
+                std::lock_guard guard(f.lock);
+                // Stop/Pause intentionally flush Receive and decommit GetBuffer.
+                if (f.graph && WaitForSingleObject(f.stopEvent, 0) == WAIT_TIMEOUT)
+                    (void)f.graph->QueryInterface(IID_PPV_ARGS(&sink));
+            }
+            if (sink)
+                sink->Notify(EC_ERRORABORT, hr, 0);
         }
         if (SUCCEEDED(init))
             CoUninitialize();
@@ -322,8 +375,8 @@ class Filter final : public IBaseFilter, public IAMFilterMiscFlags, public Count
                 state = next;
                 return;
             }
+            SetEvent(stopEvent);
         }
-        SetEvent(stopEvent);
         peer->BeginFlush();
         allocator->Decommit();
         WaitForSingleObject(thread, INFINITE);
@@ -342,7 +395,12 @@ class Filter final : public IBaseFilter, public IAMFilterMiscFlags, public Count
   public:
     explicit Filter(const CameraApi &api) : api(api) {}
     REFCOUNT()
-    ~Filter() override { halt(State_Stopped); }
+    ~Filter() override {
+        // Prevent a 0 -> 1 -> 0 AddRef/Release bounce in BeginFlush/EndFlush
+        // from double-deleting this filter.
+        refs.store(1, std::memory_order_relaxed);
+        halt(State_Stopped);
+    }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
         if (!out)
             return E_POINTER;
@@ -449,11 +507,6 @@ class Filter final : public IBaseFilter, public IAMFilterMiscFlags, public Count
     }
     HRESULT STDMETHODCALLTYPE JoinFilterGraph(IFilterGraph *g, LPCWSTR n) override {
         std::lock_guard guard(lock);
-        // As with graph, retain a borrowed interface only until graph detach.
-        ComPtr<IMediaEventSink> sink;
-        if (g)
-            g->QueryInterface(IID_PPV_ARGS(&sink));
-        events = sink.Get();
         graph = g;
         StringCchCopyNW(name, MAX_FILTER_NAME, n ? n : camera_name, MAX_FILTER_NAME - 1);
         return S_OK;

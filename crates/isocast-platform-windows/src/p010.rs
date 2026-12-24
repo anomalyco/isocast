@@ -1,6 +1,8 @@
 //! GPU-only SDR Rec.709 RGB conversion or NV12 code expansion to P010.
 //! The caller owns frame leases, GPU ordering, completion and failure quarantine.
 
+use std::sync::OnceLock;
+
 use anyhow::{Context, Result, bail};
 use windows::Win32::Graphics::Direct3D::Fxc::{
     D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile,
@@ -85,17 +87,69 @@ pub(crate) struct P010Converter {
     input_format: DXGI_FORMAT,
 }
 
+/// Validated transient SRV/UAV bindings created before any GPU work is queued.
+pub(crate) struct P010Views {
+    input: [Option<ID3D11ShaderResourceView>; 2],
+    input_count: usize,
+    output: [Option<ID3D11UnorderedAccessView>; 2],
+    width: u32,
+    height: u32,
+}
+
+fn compile_shader(nv12: bool) -> Result<&'static [u8]> {
+    static RGB_DXBC: OnceLock<Vec<u8>> = OnceLock::new();
+    static NV12_DXBC: OnceLock<Vec<u8>> = OnceLock::new();
+    let (cache, source) = if nv12 {
+        (&NV12_DXBC, NV12_SHADER)
+    } else {
+        (&RGB_DXBC, SHADER)
+    };
+    if let Some(bytes) = cache.get() {
+        return Ok(bytes.as_slice());
+    }
+    let mut code = None;
+    let mut errors = None;
+    let result = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            s!("p010.hlsl"),
+            None,
+            None::<&ID3DInclude>,
+            s!("main"),
+            s!("cs_5_0"),
+            D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(error) = result {
+        let detail = errors
+            .map(|blob| unsafe {
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                ))
+                .into_owned()
+            })
+            .unwrap_or_default();
+        return Err(error).with_context(|| format!("compile P010 shader: {detail}"));
+    }
+    let code = code.context("D3DCompile returned no P010 shader bytecode")?;
+    let bytes = unsafe {
+        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+    }
+    .to_vec();
+    Ok(cache.get_or_init(|| bytes).as_slice())
+}
+
 impl P010Converter {
     pub(crate) fn new(device: &GraphicsDevice, input: PixelFormat) -> Result<Self> {
         let input_format = match input {
             PixelFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
             PixelFormat::Rgba10 => DXGI_FORMAT_R10G10B10A2_UNORM,
             PixelFormat::Nv12 => DXGI_FORMAT_NV12,
-        };
-        let source = if input == PixelFormat::Nv12 {
-            NV12_SHADER
-        } else {
-            SHADER
         };
         unsafe {
             let device: ID3D11Device3 =
@@ -107,36 +161,7 @@ impl P010Converter {
             if !multithread.GetMultithreadProtected().as_bool() {
                 bail!("P010 requires a multithread-protected immediate context");
             }
-            let mut code = None;
-            let mut errors = None;
-            let result = D3DCompile(
-                source.as_ptr().cast(),
-                source.len(),
-                s!("p010.hlsl"),
-                None,
-                None::<&ID3DInclude>,
-                s!("main"),
-                s!("cs_5_0"),
-                D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
-                0,
-                &mut code,
-                Some(&mut errors),
-            );
-            if let Err(error) = result {
-                let detail = errors
-                    .map(|blob| {
-                        String::from_utf8_lossy(std::slice::from_raw_parts(
-                            blob.GetBufferPointer().cast::<u8>(),
-                            blob.GetBufferSize(),
-                        ))
-                        .into_owned()
-                    })
-                    .unwrap_or_default();
-                return Err(error).with_context(|| format!("compile P010 shader: {detail}"));
-            }
-            let code = code.context("D3DCompile returned no P010 shader bytecode")?;
-            let bytes =
-                std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize());
+            let bytes = compile_shader(input == PixelFormat::Nv12)?;
             let mut shader = None;
             device
                 .CreateComputeShader(bytes, None, Some(&mut shader))
@@ -151,15 +176,15 @@ impl P010Converter {
         }
     }
 
-    /// Only queues work. Retain both textures (including the source frame's
-    /// pool lease) until the caller's fence completes, even after an error.
-    pub(crate) fn convert(
+    /// Validate both textures and create transient views without queueing GPU
+    /// work. Callers may fail and drop here without retaining or quarantining.
+    pub(crate) fn prepare(
         &self,
         source: &ID3D11Texture2D,
         target: &ID3D11Texture2D,
         width: u32,
         height: u32,
-    ) -> Result<()> {
+    ) -> Result<P010Views> {
         for (field, size) in [("width", width), ("height", height)] {
             if !(2..=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION).contains(&size)
                 || !size.is_multiple_of(2)
@@ -232,22 +257,41 @@ impl P010Converter {
                 Some(self.plane(target, DXGI_FORMAT_R16_UNORM, 0)?),
                 Some(self.plane(target, DXGI_FORMAT_R16G16_UNORM, 1)?),
             ];
+            Ok(P010Views {
+                input,
+                input_count,
+                output,
+                width,
+                height,
+            })
+        }
+    }
+
+    /// Infallibly queues the compute dispatch for views from `prepare`. Retain
+    /// both textures (including the source frame's pool lease) before calling
+    /// and until the caller's fence completes.
+    pub(crate) fn dispatch(&self, views: &P010Views) {
+        let clear_uav: [Option<ID3D11UnorderedAccessView>; 2] = [None, None];
+        let clear_srv: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+        unsafe {
             self.multithread.Enter();
             let _lock = ContextLock(&self.multithread);
             self.context.CSSetShader(&self.shader, None);
             self.context
-                .CSSetShaderResources(0, Some(&input[..input_count]));
+                .CSSetShaderResources(0, Some(&views.input[..views.input_count]));
             self.context
-                .CSSetUnorderedAccessViews(0, 2, Some(output.as_ptr()), None);
+                .CSSetUnorderedAccessViews(0, 2, Some(views.output.as_ptr()), None);
+            self.context.Dispatch(
+                (views.width / 2).div_ceil(8),
+                (views.height / 2).div_ceil(8),
+                1,
+            );
             self.context
-                .Dispatch((width / 2).div_ceil(8), (height / 2).div_ceil(8), 1);
+                .CSSetUnorderedAccessViews(0, 2, Some(clear_uav.as_ptr()), None);
             self.context
-                .CSSetUnorderedAccessViews(0, 2, Some([None, None].as_ptr()), None);
-            self.context
-                .CSSetShaderResources(0, Some(&[None, None][..input_count]));
+                .CSSetShaderResources(0, Some(&clear_srv[..views.input_count]));
             self.context.CSSetShader(None, None);
         }
-        Ok(())
     }
 
     fn input_plane(

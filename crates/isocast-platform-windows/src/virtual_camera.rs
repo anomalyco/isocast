@@ -2,12 +2,13 @@
 //! reader owns at most one in-flight CPU picture. Neither pipe I/O nor a
 //! downstream DXGI lease runs on the program/recording path.
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use isocast_engine::{Time, record::CameraSink};
 use isocast_ipc::{LocalListener, Stream};
 use isocast_vcam_wire::{Header, Mode};
@@ -100,18 +101,229 @@ struct Picture {
     nv12: Arc<Vec<u8>>,
 }
 
+/// Latest frame accepted while zero readers were connected, kept unconverted
+/// until a reader joins (or dropped on a newer `send`, `retire_video`, or stop).
+#[derive(Clone)]
+struct Deferred {
+    frame: Frame,
+    frame_seq: u64,
+    sequence: u64,
+    pts: Time,
+    published: Time,
+    repeated: bool,
+}
+
+pub(crate) struct FeedState {
+    picture: Option<Picture>,
+    deferred: Option<Deferred>,
+    /// Stored outside `Option<Picture>` so clearing the picture or skipping
+    /// readback at zero readers never resets the sequence back to 1.
+    next_sequence: u64,
+    last_pts: Option<Time>,
+    last_published: Option<Time>,
+    readers: Vec<(u64, Stream)>,
+    next_reader_id: u64,
+}
+
+impl FeedState {
+    pub(crate) fn new() -> Self {
+        Self {
+            picture: None,
+            deferred: None,
+            next_sequence: 1,
+            last_pts: None,
+            last_published: None,
+            readers: Vec::with_capacity(READERS),
+            next_reader_id: 1,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) -> Option<Arc<Vec<u8>>> {
+        self.deferred = None;
+        self.picture.take().map(|picture| picture.nv12)
+    }
+
+    pub(crate) fn is_stale(&self, pts: Time) -> bool {
+        self.last_pts.is_some_and(|prev| pts < prev)
+    }
+
+    /// Reserve the next monotonic `(sequence, published)` pair satisfying
+    /// `isocast_vcam_wire::Header::decode` (`source_ns <= delivery_ns` and
+    /// strictly increasing `sequence` and `delivery_ns`).
+    pub(crate) fn advance(&mut self, pts: Time, now: Time) -> Option<(u64, Time)> {
+        if self.is_stale(pts) {
+            return None;
+        }
+        let sequence = self.next_sequence;
+        let next = sequence.checked_add(1)?;
+        let mut published_ns = now.as_nanos().max(pts.as_nanos());
+        if let Some(prev) = self.last_published {
+            published_ns = published_ns.max(prev.as_nanos().checked_add(1)?);
+        }
+        let published = Time::from_nanos(published_ns);
+        self.next_sequence = next;
+        self.last_pts = Some(pts);
+        self.last_published = Some(published);
+        Some((sequence, published))
+    }
+}
+
+struct Readback {
+    platform: crate::WindowsPlatform,
+    converter: Option<Converter>,
+    staging: Option<((u32, u32), ID3D11Texture2D)>,
+    bgra: Vec<u8>,
+    spare_nv12: Vec<u8>,
+}
+
+impl Readback {
+    fn convert(&mut self, frame: &Frame, mode: Mode) -> Result<Option<Vec<u8>>> {
+        frame.generation().check()?;
+        let converter = match &mut self.converter {
+            Some(c) => c,
+            slot @ None => slot.insert(Converter::for_software(
+                &self.platform.graphics()?,
+                mode.width(),
+                mode.height(),
+                mode.fps(),
+                PixelFormat::Bgra8,
+                8,
+            )?),
+        };
+        let mut nv12 = std::mem::take(&mut self.spare_nv12);
+        let ready = match converter.camera_nv12(frame, &mut self.staging, &mut self.bgra, &mut nv12)
+        {
+            Ok(ready) => ready,
+            Err(error) => {
+                self.spare_nv12 = nv12;
+                return Err(error);
+            }
+        };
+        if ready {
+            Ok(Some(nv12))
+        } else {
+            self.spare_nv12 = nv12;
+            Ok(None)
+        }
+    }
+}
+
+/// Lock order: `readback` before `latest`. Never hold `latest` across GPU
+/// readback, pipe I/O, or `Stream::shutdown`.
 struct Feed {
-    latest: Mutex<Option<Picture>>,
+    readback: Mutex<Readback>,
+    latest: Mutex<FeedState>,
     changed: Condvar,
     stopped: AtomicBool,
     mode: Mode,
 }
 
+impl Feed {
+    fn stop(&self) {
+        let streams: Vec<Stream> = {
+            let mut state = self.latest.lock();
+            self.stopped.store(true, Ordering::Release);
+            state.deferred = None;
+            state.readers.drain(..).map(|(_, stream)| stream).collect()
+        };
+        self.changed.notify_all();
+        for stream in streams {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Convert the latest zero-reader frame on demand for a joining reader.
+    /// Returns `false` only when the frame is not yet GPU-ready.
+    fn materialize_deferred(&self) -> bool {
+        let mut readback = self.readback.lock();
+        let deferred = {
+            let state = self.latest.lock();
+            if self.stopped.load(Ordering::Acquire) || state.picture.is_some() {
+                return true;
+            }
+            let Some(deferred) = state.deferred.clone() else {
+                return true;
+            };
+            deferred
+        };
+        let frame_seq = deferred.frame_seq;
+        let converted = readback.convert(&deferred.frame, self.mode);
+        // Drop the frame lease before releasing `readback` so `retire_video`
+        // never returns while a reader thread still holds a deferred frame.
+        drop(deferred);
+        match converted {
+            Ok(Some(nv12)) => {
+                let unused = {
+                    let mut state = self.latest.lock();
+                    if !self.stopped.load(Ordering::Acquire)
+                        && state.picture.is_none()
+                        && state
+                            .deferred
+                            .as_ref()
+                            .is_some_and(|cur| cur.frame_seq == frame_seq)
+                    {
+                        let cur = state.deferred.take().expect("checked above");
+                        state.picture = Some(Picture {
+                            sequence: cur.sequence,
+                            pts: cur.pts,
+                            published: cur.published,
+                            repeated: cur.repeated,
+                            nv12: Arc::new(nv12),
+                        });
+                        None
+                    } else {
+                        Some(nv12)
+                    }
+                };
+                if let Some(buf) = unused {
+                    readback.spare_nv12 = buf;
+                } else {
+                    drop(readback);
+                    self.changed.notify_all();
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "virtual_camera: convert deferred frame: {error:#}"
+                );
+                let mut state = self.latest.lock();
+                if state
+                    .deferred
+                    .as_ref()
+                    .is_some_and(|cur| cur.frame_seq == frame_seq)
+                {
+                    state.deferred = None;
+                }
+                true
+            }
+        }
+    }
+}
+
+struct ReaderGuard {
+    feed: Arc<Feed>,
+    id: u64,
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        let removed = {
+            let mut state = self.feed.latest.lock();
+            state
+                .readers
+                .iter()
+                .position(|(id, _)| *id == self.id)
+                .map(|index| state.readers.swap_remove(index).1)
+        };
+        drop(removed);
+    }
+}
+
 struct Publisher {
     feed: Arc<Feed>,
-    platform: crate::WindowsPlatform,
-    converter: Option<Converter>,
-    staging: Option<((u32, u32), ID3D11Texture2D)>,
     listener: Option<JoinHandle<Result<()>>>,
 }
 
@@ -142,7 +354,14 @@ pub(crate) fn open(
     let listener =
         LocalListener::bind(&path).context("virtual_camera: bind owner-only publisher pipe")?;
     let feed = Arc::new(Feed {
-        latest: Mutex::new(None),
+        readback: Mutex::new(Readback {
+            platform: platform.clone(),
+            converter: Some(converter),
+            staging: None,
+            bgra: Vec::new(),
+            spare_nv12: Vec::new(),
+        }),
+        latest: Mutex::new(FeedState::new()),
         changed: Condvar::new(),
         stopped: AtomicBool::new(false),
         mode,
@@ -152,9 +371,6 @@ pub(crate) fn open(
         .name("camera pipe".into())
         .spawn(move || serve(listener, session, shared))?;
     Ok(Box::new(Publisher {
-        platform: platform.clone(),
-        converter: Some(converter),
-        staging: None,
         feed,
         listener: Some(worker),
     }))
@@ -207,48 +423,106 @@ fn serve(listener: LocalListener, session: u32, feed: Arc<Feed>) -> Result<()> {
             {
                 continue;
             }
-            let feed = Arc::clone(&feed);
-            readers.push(thread::Builder::new().name("camera reader".into()).spawn(move || {
-                // Closed clients and stalled writes end only this subscription.
-                if let Err(error) = deliver(client, &feed) {
-                    isocast_diagnostics::diagnostic!("debug"; "camera reader disconnected: {error}");
+            let Ok(cancel_stream) = client.try_clone() else {
+                continue;
+            };
+            let reader_id = {
+                let mut state = feed.latest.lock();
+                if feed.stopped.load(Ordering::Acquire) {
+                    break;
                 }
-            })?);
+                let id = state.next_reader_id;
+                state.next_reader_id = id.wrapping_add(1);
+                state.readers.push((id, cancel_stream));
+                id
+            };
+            let guard = ReaderGuard {
+                feed: Arc::clone(&feed),
+                id: reader_id,
+            };
+            let shared = Arc::clone(&feed);
+            readers.push(
+                thread::Builder::new()
+                    .name("camera reader".into())
+                    .spawn(move || {
+                        let _guard = guard;
+                        // Closed clients and stalled writes end only this subscription.
+                        if let Err(error) = deliver(client, &shared) {
+                            isocast_diagnostics::diagnostic!(
+                                "debug";
+                                "camera reader disconnected: {error}"
+                            );
+                        }
+                    })?,
+            );
         }
         Ok(())
     })();
-    feed.stopped.store(true, Ordering::Release);
-    feed.changed.notify_all();
+    feed.stop();
+    let mut panic_error = None;
     for reader in readers {
-        reader
-            .join()
-            .map_err(|_| anyhow::anyhow!("virtual_camera reader panicked"))?;
+        if reader.join().is_err() && panic_error.is_none() {
+            panic_error = Some(anyhow::anyhow!("virtual_camera reader panicked"));
+        }
     }
-    result
+    result?;
+    if let Some(error) = panic_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn next_picture(pipe: &Stream, feed: &Feed, seen: u64) -> Option<Picture> {
+    loop {
+        let need_convert = {
+            let mut state = feed.latest.lock();
+            loop {
+                if feed.stopped.load(Ordering::Acquire) {
+                    return None;
+                }
+                if let Some(picture) = &state.picture
+                    && picture.sequence != seen
+                {
+                    return Some(picture.clone());
+                }
+                if state.picture.is_none()
+                    && state
+                        .deferred
+                        .as_ref()
+                        .is_some_and(|deferred| deferred.sequence != seen)
+                {
+                    break true;
+                }
+                if feed.changed.wait_for(&mut state, IDLE).timed_out() {
+                    break false;
+                }
+            }
+        };
+        if !need_convert {
+            if pipe.hung_up() {
+                return None;
+            }
+            continue;
+        }
+        if !feed.materialize_deferred() {
+            if pipe.hung_up() {
+                return None;
+            }
+            let mut state = feed.latest.lock();
+            if feed.stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            if state.picture.is_none() && state.deferred.is_some() {
+                let _ = feed.changed.wait_for(&mut state, Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 fn deliver(mut pipe: Stream, feed: &Feed) -> io::Result<()> {
     pipe.set_write_timeout(Some(WRITE_LIMIT))?;
     let mut seen = 0;
-    loop {
-        let picture = {
-            let mut latest = feed.latest.lock();
-            while !feed.stopped.load(Ordering::Acquire)
-                && latest.as_ref().is_none_or(|p| p.sequence == seen)
-            {
-                if feed.changed.wait_for(&mut latest, IDLE).timed_out() {
-                    drop(latest);
-                    if pipe.hung_up() {
-                        return Ok(());
-                    }
-                    latest = feed.latest.lock();
-                }
-            }
-            if feed.stopped.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            latest.as_ref().expect("new picture above").clone()
-        };
+    while let Some(picture) = next_picture(&pipe, feed, seen) {
         // V1: 48 little-endian header bytes, followed by tightly packed
         // Rec.709 limited NV12, Y then interleaved UV. A new pipe = a new
         // sequence space. Even a late join during hold gets a complete picture.
@@ -263,46 +537,15 @@ fn deliver(mut pipe: Stream, feed: &Feed) -> io::Result<()> {
         pipe.write_all(&picture.nv12)?;
         seen = picture.sequence;
     }
-}
-
-impl Publisher {
-    fn publish(&self, live: Option<(Time, Vec<u8>)>) -> Result<bool> {
-        ensure!(
-            !self.feed.stopped.load(Ordering::Acquire),
-            "virtual_camera: publisher stopped"
-        );
-        let Some(mut latest) = self.feed.latest.try_lock() else {
-            return Ok(false);
-        };
-        let sequence = latest.as_ref().map_or(1, |p| p.sequence + 1);
-        let published = crate::now();
-        match (live, latest.as_mut()) {
-            (Some((pts, bytes)), _) => {
-                *latest = Some(Picture {
-                    sequence,
-                    pts,
-                    published,
-                    repeated: false,
-                    nv12: Arc::new(bytes),
-                })
-            }
-            (None, Some(p)) => {
-                p.sequence = sequence;
-                p.published = published;
-                p.repeated = true;
-            }
-            (None, None) => return Ok(false),
-        }
-        drop(latest);
-        self.feed.changed.notify_all();
-        Ok(true)
-    }
+    Ok(())
 }
 
 impl CameraSink<Frame> for Publisher {
     fn retire_video(&mut self) {
-        self.staging = None;
-        self.converter = None;
+        let mut readback = self.feed.readback.lock();
+        readback.staging = None;
+        readback.converter = None;
+        self.feed.latest.lock().deferred = None;
     }
     fn fits_canvas(&self) -> bool {
         // Server 2022 WARP can lose the recording device when re-importing
@@ -311,25 +554,114 @@ impl CameraSink<Frame> for Publisher {
         isocast_engine::governor::is_software_renderer()
     }
     fn send(&mut self, frame: &Frame, pts: Time) -> Result<bool> {
-        let mode = self.feed.mode;
-        let converter = match &mut self.converter {
-            Some(c) => c,
-            slot @ None => slot.insert(Converter::for_software(
-                &self.platform.graphics()?,
-                mode.width(),
-                mode.height(),
-                mode.fps(),
-                PixelFormat::Bgra8,
-                8,
-            )?),
+        frame.generation().check()?;
+        ensure!(
+            frame.pixel_format() == PixelFormat::Bgra8
+                && u64::from(frame.width()) * u64::from(frame.height()) <= 3840 * 2160,
+            "virtual_camera: expected a same-device BGRA canvas of at most 3840×2160 pixels"
+        );
+        let pts = Time::from_nanos(pts.as_nanos().max(0));
+        // With zero readers, skip BGRA readback and NV12 conversion while still
+        // clearing any stale/pre-Cover picture and advancing `next_sequence` in
+        // lockstep with `frames_sent`.
+        let deferred_old = {
+            let mut state = self.feed.latest.lock();
+            ensure!(
+                !self.feed.stopped.load(Ordering::Acquire),
+                "virtual_camera: publisher stopped"
+            );
+            if state.is_stale(pts) {
+                return Ok(false);
+            }
+            if state.readers.is_empty() {
+                let Some((sequence, published)) = state.advance(pts, crate::now()) else {
+                    return Ok(false);
+                };
+                let old = state.clear();
+                state.deferred = Some(Deferred {
+                    frame: frame.clone(),
+                    frame_seq: sequence,
+                    sequence,
+                    pts,
+                    published,
+                    repeated: false,
+                });
+                Some(old)
+            } else {
+                None
+            }
         };
-        let Some(nv12) = converter.camera_nv12(frame, &mut self.staging)? else {
+        if let Some(old) = deferred_old {
+            if let Some(buf) = old.and_then(Arc::into_inner)
+                && let Some(mut readback) = self.feed.readback.try_lock()
+            {
+                readback.spare_nv12 = buf;
+            }
+            return Ok(true);
+        }
+        let mut readback = self.feed.readback.lock();
+        let Some(nv12) = readback.convert(frame, self.feed.mode)? else {
             return Ok(false);
         };
-        self.publish(Some((pts, nv12)))
+        let old = {
+            let mut state = self.feed.latest.lock();
+            if self.feed.stopped.load(Ordering::Acquire) {
+                readback.spare_nv12 = nv12;
+                bail!("virtual_camera: publisher stopped");
+            }
+            let Some((sequence, published)) = state.advance(pts, crate::now()) else {
+                readback.spare_nv12 = nv12;
+                return Ok(false);
+            };
+            state.deferred = None;
+            state.picture.replace(Picture {
+                sequence,
+                pts,
+                published,
+                repeated: false,
+                nv12: Arc::new(nv12),
+            })
+        };
+        if let Some(buf) = old.and_then(|picture| Arc::into_inner(picture.nv12)) {
+            readback.spare_nv12 = buf;
+        }
+        drop(readback);
+        self.feed.changed.notify_all();
+        Ok(true)
     }
     fn repeat_last(&mut self) -> Result<bool> {
-        self.publish(None)
+        let notify = {
+            let mut state = self.feed.latest.lock();
+            ensure!(
+                !self.feed.stopped.load(Ordering::Acquire),
+                "virtual_camera: publisher stopped"
+            );
+            if let Some(pts) = state.picture.as_ref().map(|picture| picture.pts) {
+                let Some((sequence, published)) = state.advance(pts, crate::now()) else {
+                    return Ok(false);
+                };
+                let picture = state.picture.as_mut().expect("checked above");
+                picture.sequence = sequence;
+                picture.published = published;
+                picture.repeated = true;
+                true
+            } else if let Some(pts) = state.deferred.as_ref().map(|deferred| deferred.pts) {
+                let Some((sequence, published)) = state.advance(pts, crate::now()) else {
+                    return Ok(false);
+                };
+                let deferred = state.deferred.as_mut().expect("checked above");
+                deferred.sequence = sequence;
+                deferred.published = published;
+                deferred.repeated = true;
+                !state.readers.is_empty()
+            } else {
+                return Ok(false);
+            }
+        };
+        if notify {
+            self.feed.changed.notify_all();
+        }
+        Ok(true)
     }
     fn transport(&self) -> &'static str {
         "windows-directshow"
@@ -338,8 +670,7 @@ impl CameraSink<Frame> for Publisher {
         Some("Isocast Camera (DirectShow)")
     }
     fn close(&mut self) -> Result<()> {
-        self.feed.stopped.store(true, Ordering::Release);
-        self.feed.changed.notify_all();
+        self.feed.stop();
         if let Some(worker) = self.listener.take() {
             worker
                 .join()

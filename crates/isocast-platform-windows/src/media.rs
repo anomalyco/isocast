@@ -10,20 +10,27 @@
 //! resampler. Looping and restarts stay in the engine: it opens a reader
 //! for each play.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use isocast_engine::{MediaInfo, MediaPart, SAMPLE_RATE};
 use isocast_protocol::mp4_edits::{self, Edit, Edits};
 use parking_lot::Mutex;
-use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R10G10B10A2_UNORM,
+};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::core::{GUID, HSTRING, Interface};
+use windows::core::{GUID, HRESULT, HSTRING, Interface};
 
-use crate::frames::{MAX_POOL_FRAMES, TexturePool};
+use crate::frames::{MAX_POOL_FRAMES, TexturePool, check_d3d11_texture_size};
 use crate::mf::Runtime;
 use crate::{Frame, GraphicsDevice};
 
@@ -59,9 +66,30 @@ fn noun(part: MediaPart) -> &'static str {
     }
 }
 
+/// Holds the live `IMFSourceReader` so `reopen` can drop a wedged reader (and
+/// its DXVA/XVP pool) before creating its replacement.
+struct SourceReader(Option<IMFSourceReader>);
+
+impl SourceReader {
+    fn get(&self, shown: &str) -> Result<&IMFSourceReader> {
+        self.0
+            .as_ref()
+            .with_context(|| format!("could not read {shown}: the media reader is closed"))
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for SourceReader {
+    type Target = IMFSourceReader;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("open media reader")
+    }
+}
+
 /// A file being decoded, one part of it, from its start.
 pub struct Reader {
-    reader: IMFSourceReader,
+    reader: SourceReader,
     part: MediaPart,
     path: String,
     file: PathBuf,
@@ -115,17 +143,110 @@ struct Video {
     first: Option<(Frame, Duration)>,
 }
 
-/// Files whose GPU decoding failed in this process: they go straight to
-/// the CPU path on later plays (each loop opens a reader).
-static CPU_ONLY: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+/// Marks a format, decoder, or surface incompatibility on the GPU decode path
+/// while preserving the caller-facing error message.
+#[derive(Debug)]
+struct GpuDecodeUnsupported(anyhow::Error);
 
-fn decode_on_cpu(path: &Path) {
-    let mut paths = CPU_ONLY.lock();
-    let paths = paths.get_or_insert_with(HashSet::new);
-    if paths.len() >= 256 {
-        paths.clear();
+impl std::fmt::Display for GpuDecodeUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
     }
-    paths.insert(path.to_path_buf());
+}
+
+impl std::error::Error for GpuDecodeUnsupported {}
+
+pub(crate) type CpuOnlyKey = (PathBuf, u64, Option<SystemTime>, u64);
+pub(crate) const MAX_CPU_ONLY: usize = 256;
+
+/// Files whose GPU decoding hit a format/decoder/surface incompatibility on a
+/// healthy device, keyed by `(path, len, mtime, gpu_generation)` with bounded
+/// LRU eviction so transient errors, edits, and GPU resets do not stick.
+static CPU_ONLY: Mutex<Option<VecDeque<CpuOnlyKey>>> = Mutex::new(None);
+
+fn cpu_only_key(path: &Path, device: &GraphicsDevice) -> Option<CpuOnlyKey> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((
+        path.to_path_buf(),
+        metadata.len(),
+        metadata.modified().ok(),
+        device.generation().number(),
+    ))
+}
+
+pub(crate) fn record_cpu_only(cache: &mut VecDeque<CpuOnlyKey>, key: CpuOnlyKey) {
+    if let Some(index) = cache.iter().position(|entry| entry == &key) {
+        cache.remove(index);
+    } else if cache.len() >= MAX_CPU_ONLY {
+        cache.pop_front();
+    }
+    cache.push_back(key);
+}
+
+fn is_cpu_only(path: &Path, device: &GraphicsDevice) -> bool {
+    let Some(key) = cpu_only_key(path, device) else {
+        return false;
+    };
+    let mut cache = CPU_ONLY.lock();
+    let Some(cache) = cache.as_mut() else {
+        return false;
+    };
+    let Some(index) = cache.iter().position(|entry| entry == &key) else {
+        return false;
+    };
+    if let Some(entry) = cache.remove(index) {
+        cache.push_back(entry);
+    }
+    true
+}
+
+pub(crate) fn is_gpu_unsupported_code(code: HRESULT) -> bool {
+    matches!(
+        code,
+        MF_E_TOPO_CODEC_NOT_FOUND
+            | MF_E_INVALIDMEDIATYPE
+            | MF_E_INVALIDTYPE
+            | MF_E_NO_MORE_TYPES
+            | MF_E_UNSUPPORTED_FORMAT
+            | MF_E_UNSUPPORTED_D3D_TYPE
+            | MF_E_UNSUPPORTED_REPRESENTATION
+            | MF_E_UNSUPPORTED_SERVICE
+            | MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+            | MF_E_INVALID_FILE_FORMAT
+            | MF_E_INVALID_STREAM_DATA
+            | MF_E_TRANSFORM_TYPE_NOT_SET
+            | MF_E_TRANSFORM_NOT_POSSIBLE_FOR_CURRENT_MEDIATYPE_COMBINATION
+            | MF_E_TRANSFORM_NOT_POSSIBLE_FOR_CURRENT_INPUT_MEDIATYPE
+            | MF_E_TRANSFORM_NOT_POSSIBLE_FOR_CURRENT_OUTPUT_MEDIATYPE
+            | MF_E_TRANSFORM_PROFILE_MISSING
+            | MF_E_TRANSFORM_PROFILE_INVALID_OR_CORRUPT
+            | MF_E_DXGI_DEVICE_NOT_INITIALIZED
+            | DXGI_ERROR_UNSUPPORTED
+            | E_NOINTERFACE
+            | E_NOTIMPL
+    )
+}
+
+pub(crate) fn should_decode_on_cpu(error: &anyhow::Error) -> bool {
+    error.is::<GpuDecodeUnsupported>()
+        || error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<windows::core::Error>())
+            .any(|cause| is_gpu_unsupported_code(cause.code()))
+}
+
+fn note_gpu_decode_failure(path: &Path, device: &GraphicsDevice, error: &anyhow::Error) {
+    if !should_decode_on_cpu(error)
+        || device.generation().check().is_err()
+        || unsafe { device.raw().GetDeviceRemovedReason() }.is_err()
+    {
+        return;
+    }
+    let Some(key) = cpu_only_key(path, device) else {
+        return;
+    };
+    let mut cache = CPU_ONLY.lock();
+    record_cpu_only(cache.get_or_insert_with(VecDeque::new), key);
 }
 
 /// A file's edits, by path, size and modification time: each loop opens
@@ -281,7 +402,12 @@ fn set_output(
     }
     let index = stream(part);
     if let Err(error) = unsafe { reader.SetCurrentMediaType(index, None, &wanted) } {
-        return Err(no_decoder(shown, part, &native, &error));
+        let formatted = no_decoder(shown, part, &native, &error);
+        return Err(if gpu && is_gpu_unsupported_code(error.code()) {
+            GpuDecodeUnsupported(formatted).into()
+        } else {
+            formatted
+        });
     }
     if part == MediaPart::Video {
         keep_frame_rate(reader);
@@ -478,23 +604,29 @@ fn size(media_type: &IMFMediaType) -> Option<(u32, u32)> {
 }
 
 fn aperture(media_type: &IMFMediaType) -> Option<(u32, u32)> {
-    let mut area = MFVideoArea::default();
-    let mut length = 0;
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(
-            (&mut area as *mut MFVideoArea).cast::<u8>(),
-            size_of::<MFVideoArea>(),
-        )
-    };
-    unsafe { media_type.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, Some(&mut length)) }
-        .ok()?;
-    let (width, height) = (area.Area.cx, area.Area.cy);
-    (length as usize == size_of::<MFVideoArea>()
-        && area.OffsetX.value == 0
-        && area.OffsetY.value == 0
-        && width > 0
-        && height > 0)
-        .then_some((width as u32, height as u32))
+    for key in [&MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE] {
+        let mut area = MFVideoArea::default();
+        let mut length = 0;
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut area as *mut MFVideoArea).cast::<u8>(),
+                size_of::<MFVideoArea>(),
+            )
+        };
+        if unsafe { media_type.GetBlob(key, bytes, Some(&mut length)) }.is_err() {
+            continue;
+        }
+        let (width, height) = (area.Area.cx, area.Area.cy);
+        if length as usize == size_of::<MFVideoArea>()
+            && area.OffsetX.value == 0
+            && area.OffsetY.value == 0
+            && width > 0
+            && height > 0
+        {
+            return Some((width as u32, height as u32));
+        }
+    }
+    None
 }
 
 /// The decoded frame's size, and the picture's size within it as shown:
@@ -525,9 +657,9 @@ pub fn media_info(path: &Path) -> Result<MediaInfo> {
     if !path.exists() {
         bail!("{shown} does not exist");
     }
-    let attributes = attributes(1)?;
-    unsafe { attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1) }?;
-    let reader = source_reader(path, &shown, &attributes)?;
+    let attrs = attributes(1)?;
+    unsafe { attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1) }?;
+    let reader = source_reader(path, &shown, &attrs)?;
     let has = |part| match unsafe { reader.GetNativeMediaType(stream(part), 0) } {
         Ok(_) => Ok(true),
         Err(error) if error.code() == MF_E_INVALIDSTREAMNUMBER => Ok(false),
@@ -538,7 +670,25 @@ pub fn media_info(path: &Path) -> Result<MediaInfo> {
         )),
     };
     let video = if has(MediaPart::Video)? {
-        let (native, current) = set_output(&reader, MediaPart::Video, &shown, false)?;
+        let (native, current) = match set_output(&reader, MediaPart::Video, &shown, false) {
+            Ok(types) => types,
+            Err(cpu_error) => {
+                // Retry with hardware transforms enabled only when the CPU
+                // probe fails, without lazily opening a D3D11 device; keep the
+                // CPU error text when neither path can decode the stream.
+                let hw_types = (|| -> Result<(IMFMediaType, IMFMediaType)> {
+                    let hw_attrs = attributes(2)?;
+                    unsafe {
+                        hw_attrs
+                            .SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+                        hw_attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+                    }
+                    let hw_reader = source_reader(path, &shown, &hw_attrs)?;
+                    set_output(&hw_reader, MediaPart::Video, &shown, false)
+                })();
+                hw_types.map_err(|_| cpu_error)?
+            }
+        };
         Some(layout(&native, &current, &shown)?.1)
     } else {
         None
@@ -585,7 +735,7 @@ pub fn open(device: Option<GraphicsDevice>, path: &Path, part: MediaPart) -> Res
             set_output(&reader, part, &shown, false)?;
             let end = duration(&reader);
             Ok(Reader {
-                reader,
+                reader: SourceReader(Some(reader)),
                 part,
                 path: shown,
                 file: path.to_path_buf(),
@@ -605,11 +755,7 @@ pub fn open(device: Option<GraphicsDevice>, path: &Path, part: MediaPart) -> Res
         }
         MediaPart::Video => {
             let device = device.context("media.frame: no D3D11 device for decoded pictures")?;
-            let cpu_only = CPU_ONLY
-                .lock()
-                .as_ref()
-                .is_some_and(|paths| paths.contains(path));
-            if !cpu_only {
+            if !is_cpu_only(path, &device) {
                 match open_video(&device, path, &shown, true) {
                     Ok(reader) => return Ok(reader),
                     Err(gpu) => {
@@ -619,7 +765,7 @@ pub fn open(device: Option<GraphicsDevice>, path: &Path, part: MediaPart) -> Res
                         isocast_diagnostics::diagnostic!("info";
                             "media {shown}: GPU decoding unavailable ({gpu:#}); decoding on the CPU"
                         );
-                        decode_on_cpu(path);
+                        note_gpu_decode_failure(path, &device, &gpu);
                         return Ok(reader);
                     }
                 }
@@ -665,10 +811,11 @@ fn open_video(device: &GraphicsDevice, path: &Path, shown: &str, gpu: bool) -> R
     select(&reader, MediaPart::Video, shown)?;
     let (native, current) = set_output(&reader, MediaPart::Video, shown, gpu)?;
     let (frame, size) = layout(&native, &current, shown)?;
+    check_d3d11_texture_size(device.raw(), size.0, size.1)?;
     let stride = default_stride(&current, frame.0)?;
     let end = duration(&reader);
     let mut reader = Reader {
-        reader,
+        reader: SourceReader(Some(reader)),
         part: MediaPart::Video,
         path: shown.to_string(),
         file: path.to_path_buf(),
@@ -720,8 +867,9 @@ impl Reader {
         let mut flags = 0;
         let mut time = 0;
         let mut sample = None;
+        let reader = self.reader.get(&self.path)?;
         let read = unsafe {
-            self.reader.ReadSample(
+            reader.ReadSample(
                 stream(self.part),
                 0,
                 None,
@@ -739,12 +887,24 @@ impl Reader {
             // Not retried: after this error the Source Reader is wedged,
             // and every later ReadSample blocks even once all its samples
             // are back (traced on WARP: trace_sample_allocator). Pictures
-            // open the file again instead (read_video).
+            // open the file again instead (read_video), which clears `ended`.
             self.allocator_empty = error.code() == MF_E_SAMPLEALLOCATOR_EMPTY;
-            bail!("could not read {}: {}", self.path, reason(&error));
+            if self.allocator_empty {
+                self.ended = true;
+            }
+            let formatted = anyhow!("could not read {}: {}", self.path, reason(&error));
+            return Err(if is_gpu_unsupported_code(error.code()) {
+                GpuDecodeUnsupported(formatted).into()
+            } else {
+                formatted
+            });
         }
         if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-            bail!("could not read {}: the decoder failed", self.path);
+            return Err(GpuDecodeUnsupported(anyhow!(
+                "could not read {}: the decoder failed",
+                self.path
+            ))
+            .into());
         }
         if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             self.ended = true;
@@ -785,19 +945,24 @@ impl Reader {
                 }
             }
             let at = from_hns(time, &self.path)?;
+            if self.end.is_some_and(|end| at >= end) {
+                self.ended = true;
+                break;
+            }
             // Opened again, the file is decoded from a key frame up to
             // the last picture given: those aren't given twice.
-            if self.end.is_some_and(|end| at >= end)
-                || self.last_raw.is_some_and(|last| read.time <= last)
-            {
+            if self.last_raw.is_some_and(|last| read.time <= last) {
                 continue;
             }
             let video = self.video.as_mut().expect("video reader");
             let frame = if video.gpu {
-                video.copy(sample).inspect_err(|_| {
-                    // Plays after this one decode it on the CPU.
-                    decode_on_cpu(&self.file);
-                })?
+                let copied = video.copy(sample);
+                if let Err(error) = &copied {
+                    // Plays after this one decode on the CPU only for
+                    // format/decoder/surface errors on a healthy device.
+                    note_gpu_decode_failure(&self.file, &video.device, error);
+                }
+                copied?
             } else {
                 video.upload(&sample)?
             };
@@ -815,21 +980,33 @@ impl Reader {
         isocast_diagnostics::diagnostic!("warn";
             "media {}: the decoder's sample allocator ran dry; opening the file again after {:?} (100 ns)", self.path, self.last_raw
         );
-        let video = self.video.as_ref().expect("video reader");
-        let reader = source_reader(
-            &self.file,
-            &self.path,
-            &video_attributes(&video.device, video.gpu)?,
-        )?;
+        // Drop the wedged reader before opening its replacement so two
+        // DXVA/XVP pools do not stay live at once.
+        self.ended = true;
+        self.reader.0 = None;
+        let (device, gpu) = {
+            let video = self.video.as_ref().expect("video reader");
+            (video.device.clone(), video.gpu)
+        };
+        let reader = source_reader(&self.file, &self.path, &video_attributes(&device, gpu)?)?;
         select(&reader, MediaPart::Video, &self.path)?;
-        set_output(&reader, MediaPart::Video, &self.path, video.gpu)?;
-        if let Some(raw) = self.last_raw {
+        let (native, current) = set_output(&reader, MediaPart::Video, &self.path, gpu)?;
+        let (frame, size) = layout(&native, &current, &self.path)?;
+        check_d3d11_texture_size(device.raw(), size.0, size.1)?;
+        let stride = default_stride(&current, frame.0)?;
+        if let Some(raw) = self.last_raw
+            && raw > 0
+        {
             // Media Foundation's own time for that picture, as it gave it
-            // (not the presentation time, which edits move).
+            // (not the presentation time, which edits move). A fresh reader
+            // starts at the beginning, so skip non-positive positions.
             let position = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(raw);
             unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &position) }?;
         }
-        self.reader = reader;
+        let video = self.video.as_mut().expect("video reader");
+        video.size = size;
+        video.stride = stride;
+        self.reader = SourceReader(Some(reader));
         self.ended = false;
         Ok(())
     }
@@ -875,12 +1052,19 @@ impl Reader {
     /// The decoder changed the picture's size or layout mid-file.
     fn relayout(&mut self) -> Result<()> {
         let index = stream(self.part);
-        let current = unsafe { self.reader.GetCurrentMediaType(index) }?;
-        let native = unsafe { self.reader.GetNativeMediaType(index, 0) }?;
+        let reader = self.reader.get(&self.path)?;
+        let current = unsafe { reader.GetCurrentMediaType(index) }?;
+        let native = unsafe {
+            reader
+                .GetNativeMediaType(index, MF_SOURCE_READER_CURRENT_TYPE_INDEX.0 as u32)
+                .or_else(|_| reader.GetNativeMediaType(index, 0))
+        }?;
         let (frame, size) = layout(&native, &current, &self.path)?;
+        let stride = default_stride(&current, frame.0)?;
         let video = self.video.as_mut().expect("video reader");
+        check_d3d11_texture_size(video.device.raw(), size.0, size.1)?;
         video.size = size;
-        video.stride = default_stride(&current, frame.0)?;
+        video.stride = stride;
         Ok(())
     }
 
@@ -929,7 +1113,8 @@ impl Reader {
         while !self.ended {
             let read = self.read()?;
             if read.flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-                let current = unsafe { self.reader.GetCurrentMediaType(stream(self.part)) }?;
+                let reader = self.reader.get(&self.path)?;
+                let current = unsafe { reader.GetCurrentMediaType(stream(self.part)) }?;
                 check_audio(&current, &self.path)?;
             }
             let Some(sample) = read.sample else {
@@ -978,6 +1163,10 @@ impl Reader {
             }
             let at = from_hns(time, &self.path)?;
             if let Some(end) = self.end {
+                if at >= end {
+                    self.ended = true;
+                    break;
+                }
                 let frames =
                     end.saturating_sub(at).as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000;
                 samples.truncate(
@@ -986,7 +1175,8 @@ impl Reader {
                         .saturating_mul(2),
                 );
                 if samples.is_empty() {
-                    continue;
+                    self.ended = true;
+                    break;
                 }
             }
             return Ok(Some((samples, at)));
@@ -1010,11 +1200,38 @@ impl Video {
         };
         let mut raw = std::ptr::null_mut();
         unsafe { dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw) }?;
-        // SAFETY: GetResource returned an owned reference of that interface.
+        if raw.is_null() {
+            return Err(GpuDecodeUnsupported(anyhow!(
+                "media.frame: decoder returned a null D3D11 texture"
+            ))
+            .into());
+        }
+        // SAFETY: GetResource succeeded with a non-null owned reference of that interface.
         let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
         let subresource = unsafe { dxgi.GetSubresourceIndex() }?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
+        if !matches!(
+            desc.Format,
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_NV12
+        ) || desc.MipLevels != 1
+            || subresource >= desc.ArraySize
+            || desc.SampleDesc.Count != 1
+            || desc.SampleDesc.Quality != 0
+            || desc.Usage != D3D11_USAGE_DEFAULT
+            || desc.CPUAccessFlags != 0
+        {
+            return Err(GpuDecodeUnsupported(anyhow!(
+                "media.frame: decoder returned an unsupported D3D11 surface ({:?}, mips {}, slice {}/{}, samples {}, usage {:?})",
+                desc.Format,
+                desc.MipLevels,
+                subresource,
+                desc.ArraySize,
+                desc.SampleDesc.Count,
+                desc.Usage,
+            ))
+            .into());
+        }
         let (width, height) = (self.size.0.min(desc.Width), self.size.1.min(desc.Height));
         pooled(&mut self.pool, |pool| {
             pool.copy_subresource(&texture, subresource, width, height)
@@ -1025,15 +1242,28 @@ impl Video {
     /// that byte undefined).
     fn upload(&mut self, sample: &IMFSample) -> Result<Frame> {
         let (width, height) = self.size;
-        let row = width as usize * 4;
-        self.pixels.resize(row * height as usize, 0);
+        check_d3d11_texture_size(self.device.raw(), width, height)?;
+        let row = (width as usize)
+            .checked_mul(4)
+            .context("media.frame: BGRA row size overflow")?;
+        let len = row
+            .checked_mul(height as usize)
+            .filter(|len| *len <= isize::MAX as usize)
+            .context("media.frame: BGRA byte size overflow")?;
         let buffer = match unsafe { sample.GetBufferCount() }? {
             1 => unsafe { sample.GetBufferByIndex(0) }?,
             _ => unsafe { sample.ConvertToContiguousBuffer() }?,
         };
         // A 2D buffer says where its rows really are; a plain one is laid
-        // out by the type's stride.
+        // out by the type's stride. Lock and validate both edge rows before
+        // allocating (safe for negative-stride bottom-up buffers too).
         let lock = Locked::new(buffer, self.stride)?;
+        let _ = lock.row(0, row)?;
+        let _ = lock.row(height as usize - 1, row)?;
+        self.pixels
+            .try_reserve_exact(len.saturating_sub(self.pixels.len()))
+            .context("media.frame: could not allocate BGRA upload buffer")?;
+        self.pixels.resize(len, 0);
         for (y, out) in self.pixels.chunks_exact_mut(row).enumerate() {
             out.copy_from_slice(lock.row(y, row)?);
             for pixel in out.as_chunks_mut::<4>().0 {
