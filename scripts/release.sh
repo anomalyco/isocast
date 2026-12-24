@@ -317,15 +317,20 @@ build_version="${ISOCAST_BUILD_VERSION:-$(date +%s)}"
 [[ "$build_version" =~ ^[0-9]+$ ]] || die 'ISOCAST_BUILD_VERSION must be numeric'
 run mkdir -p "$output/work" "$dsym_dir" "$app/Contents/MacOS" "$app/Contents/Resources" \
     "$engine/Contents/MacOS" "$engine/Contents/Resources" "$engine/Contents/Library/SystemExtensions"
-# Pin the Apple-silicon baseline (M1: NEON, LSE atomics, FP16, dotprod) and
+# Pin the Apple-silicon baseline (M1: NEON, LSE atomics, FP16, dotprod),
 # export only _main from the shipped executables so ld omits unexported Rust/C
-# globals from LC_DYLD_EXPORTS_TRIE (strip -u -r does not shrink that trie).
+# globals from LC_DYLD_EXPORTS_TRIE (strip -u -r does not shrink that trie),
+# and pass -O2 to the cc linker driver so Apple's ld runs its identical-code
+# deduplication pass (rustc invokes cc without -O*, skipping it; -O2 is a
+# standard driver flag across Xcode versions and matches -Wl,-deduplicate).
 # With --target set, Cargo keeps these flags off host build scripts and
 # proc-macros, and the macOS build has no cdylib targets. Build only the three
-# shipped bins (skip the Linux-only isocast-vst2 stub), with isocast-rune in a
-# separate --no-default-features call to drop rune/tooling (headless dev flags
-# and loopback OTLP auto-enable) while keeping the daemon's and CLI's defaults.
-target_rustflags="-C target-cpu=apple-m1 -C link-arg=-Wl,-exported_symbol,_main${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+ $CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS}"
+# shipped bins (skip the Linux-only isocast-vst2 stub): isocast-rune with
+# --no-default-features to drop rune/tooling (headless dev flags and loopback
+# OTLP auto-enable), isocastd with --profile dist (panic = "unwind", ThinLTO),
+# and isocast with --profile dist-cli (panic = "abort", fat LTO, no daemon
+# feature unification).
+target_rustflags="-C target-cpu=apple-m1 -C link-arg=-O2 -C link-arg=-Wl,-exported_symbol,_main${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+ $CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS}"
 run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
     CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
     nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
@@ -333,9 +338,13 @@ run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD
 run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
     CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
     nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
-    -p isocast-daemon -p isocast-cli \
-    --bin isocastd --bin isocast
+    -p isocast-daemon --bin isocastd
+run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
+    nice -n 10 cargo build --locked --profile dist-cli --target aarch64-apple-darwin \
+    -p isocast-cli --bin isocast
 binary_dir="$target/aarch64-apple-darwin/dist"
+cli_binary_dir="$target/aarch64-apple-darwin/dist-cli"
 # Archive each .dSYM that rustc's dsymutil produced (split-debuginfo = "packed"
 # deletes .rcgu.o files afterwards, so re-running dsymutil would drop line
 # tables). Cargo uplifts <bin>.dSYM as a symlink into deps/ with a hashed inner
@@ -353,7 +362,7 @@ from pathlib import Path
 src,dest,dsym,name=Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4]
 src_dsym=Path(f"{src}.dSYM")
 if not src_dsym.is_dir():
-    sys.exit(f"missing {src_dsym}; expected dsymutil output from [profile.dist] split-debuginfo = packed")
+    sys.exit(f"missing {src_dsym}; expected dsymutil output from split-debuginfo = packed")
 shutil.copytree(src_dsym.resolve(strict=True),dsym,symlinks=False)
 dwarf_dir=dsym/"Contents/Resources/DWARF"
 if not dwarf_dir.is_dir():
@@ -391,7 +400,7 @@ print(f"archived {dsym} (UUID {u_dsym}, __debug_line {int(m.group(1),16)} bytes)
     fi
 }
 stage_binary "$binary_dir/$app_target" "$app/Contents/MacOS/$app_executable"
-stage_binary "$binary_dir/isocast" "$app/Contents/MacOS/isocast"
+stage_binary "$cli_binary_dir/isocast" "$app/Contents/MacOS/isocast"
 stage_binary "$binary_dir/isocastd" "$engine/Contents/MacOS/$engine_executable"
 # The CMIO camera extension (camera-extension/), embedded in the engine helper
 # that activates it (OSSystemExtensionRequest on the first Start).

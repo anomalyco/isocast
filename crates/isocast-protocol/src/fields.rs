@@ -154,14 +154,21 @@ macro_rules! keep_unknown_fields {
 
         impl<'de> serde::Deserialize<'de> for $type {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                // Keep the Value -> $type decode non-generic so it compiles once
+                // in isocast-protocol instead of per deserializer and caller crate.
+                #[inline(never)]
+                fn from_value(
+                    value: &serde_json::Value,
+                ) -> Result<$type, $crate::located::Located> {
+                    let mut read = $crate::located::read(value, |de| $type::deserialize(de))
+                        .map_err(|err| {
+                            $crate::located::kinded(err, value, $kinds::NAMES, $kinds::locate)
+                        })?;
+                    $crate::fields::keep_unknown(&mut read.unknown, read.$kind.fields());
+                    Ok(read)
+                }
                 let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-                let mut read =
-                    $crate::located::read(&value, |de| $type::deserialize(de)).map_err(|err| {
-                        $crate::located::kinded(err, &value, $kinds::NAMES, $kinds::locate)
-                            .into_error()
-                    })?;
-                $crate::fields::keep_unknown(&mut read.unknown, read.$kind.fields());
-                Ok(read)
+                from_value(&value).map_err($crate::located::Located::into_error)
             }
         }
     };
