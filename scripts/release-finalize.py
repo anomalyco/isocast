@@ -1088,7 +1088,7 @@ def main():
     require(metadata.get("schema") == 1 and metadata.get("signing") == "developer-id",
             "requires a prepared Developer ID release, not an old/ad-hoc artifact")
     require(re.fullmatch(r"\d+\.\d+\.\d+", metadata["version"]), "invalid saved version")
-    require(metadata["app_target"] in ("isocast-rune", "isocast-app"), "invalid saved UI target")
+    require(metadata["app_target"] == "isocast-rune", "invalid saved UI target")
     require(args.notarize or args.draft_release or args.verify_runtime, "choose a finalization operation")
     if args.draft_release:
         notes = release_notes(metadata["version"])  # Before notarizing: a draft needs them.

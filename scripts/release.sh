@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 root="$PWD"
-app_target="${ISOCAST_APP_TARGET:-isocast-rune}" # Native default; one-line UI switch.
+app_target="${ISOCAST_APP_TARGET:-isocast-rune}"
 identity="${ISOCAST_SIGN_IDENTITY:-Developer ID Application: Ryan Vogel (9G68SMNHEU)}"
 keychain="${ISOCAST_SIGN_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
 target="${CARGO_TARGET_DIR:-$root/target}"
@@ -72,7 +72,7 @@ Developer ID builds embed the virtual camera extension and need its two Develope
 provisioning profiles: ISOCAST_ENGINE_PROFILE (dev.isocast.isocastd, System Extension
 capability) and ISOCAST_CAMERA_PROFILE (dev.isocast.isocastd.camera); defaults
 ~/.config/isocast-release-secrets/isocast-{engine,camera}.provisionprofile.
-ISOCAST_APP_TARGET selects isocast-rune (default) or isocast-app (retired web app).
+ISOCAST_APP_TARGET selects the desktop app target (only isocast-rune).
 Notarization uses the login keychain profile isocast-notary. Waits report progress
 every 20s; submission ids are saved for safe resume. Never publishes or pushes git.
 CI: ISOCAST_SIGN_KEYCHAIN/ISOCAST_SIGN_IDENTITY select the temporary signing key;
@@ -131,8 +131,7 @@ while [ $# -gt 0 ]; do
 done
 case "$app_target" in
     isocast-rune) app_executable=isocast-ui ;;
-    isocast-app) app_executable=isocast-app ;;
-    *) die 'ISOCAST_APP_TARGET: choose isocast-rune or isocast-app' ;;
+    *) die "ISOCAST_APP_TARGET: only isocast-rune is supported, not $app_target" ;;
 esac
 [ "$build_only:$sign_only" != 1:1 ] || die 'choose --build-only or --sign-only, not both'
 if [ "$build_only:$sign_only" != 0:0 ]; then
@@ -318,15 +317,24 @@ build_version="${ISOCAST_BUILD_VERSION:-$(date +%s)}"
 [[ "$build_version" =~ ^[0-9]+$ ]] || die 'ISOCAST_BUILD_VERSION must be numeric'
 run mkdir -p "$output/work" "$dsym_dir" "$app/Contents/MacOS" "$app/Contents/Resources" \
     "$engine/Contents/MacOS" "$engine/Contents/Resources" "$engine/Contents/Library/SystemExtensions"
-# Pin the Apple-silicon baseline (M1: NEON, LSE atomics, FP16, dotprod) for the
-# target crates only, leaving host build scripts/proc-macros untouched. Build
-# only the three shipped bins (skip the Linux-only isocast-vst2 stub).
-target_rustflags="-C target-cpu=apple-m1${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+ $CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS}"
+# Pin the Apple-silicon baseline (M1: NEON, LSE atomics, FP16, dotprod) and
+# export only _main from the shipped executables so ld omits unexported Rust/C
+# globals from LC_DYLD_EXPORTS_TRIE (strip -u -r does not shrink that trie).
+# With --target set, Cargo keeps these flags off host build scripts and
+# proc-macros, and the macOS build has no cdylib targets. Build only the three
+# shipped bins (skip the Linux-only isocast-vst2 stub), with isocast-rune in a
+# separate --no-default-features call to drop rune/tooling (headless dev flags
+# and loopback OTLP auto-enable) while keeping the daemon's and CLI's defaults.
+target_rustflags="-C target-cpu=apple-m1 -C link-arg=-Wl,-exported_symbol,_main${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+ $CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS}"
 run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
     CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
     nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
-    -p "$app_target" -p isocast-daemon -p isocast-cli \
-    --bin "$app_target" --bin isocastd --bin isocast
+    -p "$app_target" --bin "$app_target" --no-default-features
+run_clean CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
+    nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
+    -p isocast-daemon -p isocast-cli \
+    --bin isocastd --bin isocast
 binary_dir="$target/aarch64-apple-darwin/dist"
 # Archive each .dSYM that rustc's dsymutil produced (split-debuginfo = "packed"
 # deletes .rcgu.o files afterwards, so re-running dsymutil would drop line
@@ -405,7 +413,7 @@ usage={"NSCameraUsageDescription":"Isocast records cameras and capture cards int
        # of docs/remote-engines.md), declared as Local Network privacy asks.
        "NSBonjourServices":["_isocast._tcp"]}
 for source,dest,identifier,name,binary in [
-    ("crates/isocast-rune/Info.plist" if executable=="isocast-ui" else "crates/isocast-app/bundle/Info.plist",app,bundle_id,"Isocast",executable),
+    ("crates/isocast-rune/Info.plist",app,bundle_id,"Isocast",executable),
     ("crates/isocast-daemon/Info.plist",engine,"dev.isocast.isocastd","Isocast Engine",engine_executable)]:
     p=plistlib.loads(Path(source).read_bytes())
     p.update(usage)
@@ -429,7 +437,7 @@ p=plistlib.loads(ext.read_bytes())
 p.update(CFBundleShortVersionString=version,CFBundleVersion=build_version)
 ext.write_bytes(plistlib.dumps(p))' "$app" "$engine" "$version" "$app_executable" "$build_version" "$bundle_id" "$feed_url" "$sparkle_key" \
     "$engine_executable" "${update_test:+${ISOCAST_UPDATE_TEST_ENV:-}}"
-run xcrun actool "$root/crates/isocast-app/bundle/Isocast.icon" --compile "$app/Contents/Resources" \
+run xcrun actool "$root/assets/Isocast.icon" --compile "$app/Contents/Resources" \
     --platform macosx --minimum-deployment-target 14.0 --app-icon Isocast \
     --output-partial-info-plist "$output/work/icon.plist"
 run ditto "$app/Contents/Resources" "$engine/Contents/Resources"
