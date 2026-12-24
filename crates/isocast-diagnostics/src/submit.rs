@@ -28,18 +28,46 @@ fn install_id() -> Result<String, String> {
         let _ = std::fs::create_dir_all(folder);
     }
     if let Ok(id) = std::fs::read_to_string(&path)
-        && id.trim().len() == 32
-        && id.trim().bytes().all(|b| b.is_ascii_hexdigit())
+        && let Some(valid) = valid_install_id(&id)
     {
-        return Ok(id.trim().to_ascii_lowercase());
+        return Ok(valid);
     }
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
     let id = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let _ = std::fs::remove_file(&path);
-    let mut file = crate::private_file(&path).map_err(|e| format!("install id: {e}"))?;
-    file.write_all(id.as_bytes()).map_err(|e| e.to_string())?;
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), &id[..8]));
+    let mut file = crate::private_file(&temp).map_err(|e| format!("install id: {e}"))?;
+    if let Err(err) = file.write_all(id.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&temp);
+        return Err(err.to_string());
+    }
+    drop(file);
+    if let Err(err) = std::fs::rename(&temp, &path) {
+        let _ = std::fs::remove_file(&temp);
+        if let Ok(existing) = std::fs::read_to_string(&path)
+            && let Some(valid) = valid_install_id(&existing)
+        {
+            return Ok(valid);
+        }
+        return Err(format!("install id: {err}"));
+    }
     Ok(id)
+}
+
+fn valid_install_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| trimmed.to_ascii_lowercase())
+}
+
+fn valid_issue_url(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
 }
 
 /// The issue title: the first line of the (redacted) description.
@@ -225,11 +253,14 @@ fn post(
         ));
     }
     match (body["issue_url"].as_str(), body["report_id"].as_str()) {
-        (Some(url), Some(id)) => Ok(SubmittedReport {
+        (Some(url), Some(id)) if valid_issue_url(url) => Ok(SubmittedReport {
             issue_url: url.into(),
             report_id: id.into(),
             deduplicated: body["deduplicated"].as_bool().unwrap_or(false),
         }),
+        (Some(_), Some(_)) => {
+            Err("the report service returned an invalid (non-HTTPS) issue URL".into())
+        }
         _ => Err("the report service's answer had no issue URL".into()),
     }
 }
@@ -284,6 +315,16 @@ mod tests {
             assert!(report_url(bad).is_err());
         }
         assert!(report_url("http://127.0.0.1:8080/reports").is_ok());
+        assert!(valid_issue_url(
+            "https://github.com/anomalyco/isocast/issues/1"
+        ));
+        assert!(!valid_issue_url(
+            "http://github.com/anomalyco/isocast/issues/1"
+        ));
+        assert!(!valid_issue_url("javascript:alert(1)"));
+        assert!(!valid_issue_url(
+            "https://u:p@github.com/anomalyco/isocast/issues/1"
+        ));
     }
 
     #[test]

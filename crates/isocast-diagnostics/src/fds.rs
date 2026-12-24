@@ -68,8 +68,13 @@ fn limits() -> Option<(u64, u64)> {
 /// How many descriptors are open now; `Err` with the OS error when even
 /// listing them failed (out of descriptors itself, often).
 fn open_count() -> std::io::Result<usize> {
-    // The listing's own descriptor is counted too; one more is close enough.
-    Ok(std::fs::read_dir("/dev/fd")?.count())
+    #[cfg(unix)]
+    {
+        // The listing's own descriptor is counted too; one more is close enough.
+        Ok(std::fs::read_dir("/dev/fd")?.count())
+    }
+    #[cfg(not(unix))]
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 /// Clear this thread's `errno`, so [`exhausted`] right after a call that
@@ -105,7 +110,7 @@ pub fn exhausted() -> Option<String> {
         }
         Err(_) => return None,
     };
-    (open + HEADROOM >= soft as usize).then(|| message(Some(open), soft))
+    (open.saturating_add(HEADROOM) >= soft as usize).then(|| message(Some(open), soft))
 }
 
 /// `EMFILE` (this process) or `ENFILE` (the whole system).
