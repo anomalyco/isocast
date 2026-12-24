@@ -176,6 +176,10 @@ pub fn dx12_instance() -> Result<wgpu::Instance> {
 pub(super) fn instance_and_compiler() -> Result<(wgpu::Instance, wgpu::Dx12Compiler)> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::DX12;
+    // Isocast issues no indirect draws or dispatches; skip compiling wgpu's
+    // indirect-call validation pipelines on device creation.
+    desc.flags
+        .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
     let compiler = selection()
         .lock()
         .unwrap()

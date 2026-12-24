@@ -35,17 +35,83 @@ pub const COMMIT: &str = env!("ISOCAST_CLIENT_COMMIT");
 
 /// How long a freshly launched daemon may take to start listening.
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a macOS LaunchServices launch waits for its completion handler.
+#[cfg(target_os = "macos")]
+const WORKSPACE_LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a running daemon may refuse connections before giving up.
-pub const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long a concurrent launcher waits for `launch.lock` (exceeds a holder's
+/// `connect_local` + LaunchServices attempt + `SPAWN_TIMEOUT`).
+const LAUNCH_LOCK_TIMEOUT: Duration = Duration::from_secs(35);
+/// How long to wait for `shutdown_if_idle` (graceful teardown runs before the
+/// daemon replies) and for the old endpoint to close afterward.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(45);
+/// Maximum JSON-RPC response line accepted from `isocastd` (64 MiB).
+const MAX_RESPONSE_LINE: usize = 64 << 20;
+/// Maximum `watch` event line accepted from `isocastd` (16 MiB).
+const MAX_EVENT_LINE: usize = 16 << 20;
 
 enum Handoff {
     Keep,
     Busy(String),
-    Replace,
+    Replace { stopped_by_us: bool },
 }
 
 fn same_local_build(build: &BuildIdentity) -> bool {
     build.version == env!("CARGO_PKG_VERSION") && build.commit == COMMIT
+}
+
+fn parse_semver(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.split('.');
+    let nums = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    parts.next().is_none().then_some(nums)
+}
+
+/// Compare this client's build against a running engine's: semver wins over the
+/// macOS numeric `CFBundleVersion`, which only breaks ties for equal (or
+/// unparseable) versions.
+fn compare_builds(
+    own_version: &str,
+    running_version: &str,
+    mac_order: Option<std::cmp::Ordering>,
+) -> Option<std::cmp::Ordering> {
+    let version_order = parse_semver(own_version)
+        .zip(parse_semver(running_version))
+        .map(|(own, running)| own.cmp(&running));
+    match version_order {
+        Some(std::cmp::Ordering::Equal) | None => mac_order.or(version_order),
+        Some(order) => Some(order),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProbeKey {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+struct CachedProbe {
+    key: ProbeKey,
+    version: String,
+    commit: String,
+}
+
+fn probe_key(path: &Path) -> Option<ProbeKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(ProbeKey {
+        path: path.to_path_buf(),
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(&meta),
+    })
 }
 
 /// No launch or shutdown of a live endpoint. A legacy executable may ignore
@@ -54,45 +120,72 @@ fn same_local_build(build: &BuildIdentity) -> bool {
 pub fn verify_installed_engine() -> Result<PathBuf> {
     use std::io::{Read, Seek};
     use std::process::{Command, Stdio};
+    static PROBE_CACHE: std::sync::Mutex<Option<CachedProbe>> = std::sync::Mutex::new(None);
+
     let path = daemon_path().map_err(|_| anyhow::anyhow!("The installed engine binary is missing or unavailable. Reinstall Isocast or use the app or CLI from the engine's installation."))?;
-    let mut output = tempfile::NamedTempFile::new()?;
-    let mut command = Command::new(&path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    }
-    let mut child = command
-        .arg("--build-identity")
-        .env("ISOCAST_SOCKET", output.path().join("probe.sock"))
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(output.as_file().try_clone()?)
-        .spawn()
-        .with_context(|| format!("could not identify {}", path.display()))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let key = probe_key(&path);
+    let cached = key.as_ref().and_then(|key| {
+        let guard = PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|entry| &entry.key == key)
+            .map(|entry| (entry.version.clone(), entry.commit.clone()))
+    });
+    let (version, commit) = if let Some(cached) = cached {
+        cached
+    } else {
+        let mut output = tempfile::NamedTempFile::new()?;
+        let mut command = Command::new(&path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         }
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            bail!("installed engine did not report its build");
+        let mut child = command
+            .arg("--build-identity")
+            .env_remove("ISOCAST_BOOTSTRAP_LOG")
+            .env("ISOCAST_SOCKET", output.path().join("probe.sock"))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(output.as_file().try_clone()?)
+            .spawn()
+            .with_context(|| format!("could not identify {}", path.display()))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                // On Windows `kill` can fail with access denied if the child
+                // just exited; still reap it before returning the timeout.
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("installed engine did not report its build");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        if !status.success() {
+            bail!("installed engine does not report its build");
         }
-        thread::sleep(Duration::from_millis(10));
+        output.rewind()?;
+        let build: BuildIdentity = serde_json::from_reader(output.take(4096))
+            .context("installed engine did not report a valid build")?;
+        if let Some(key) = key
+            && probe_key(&path).as_ref() == Some(&key)
+        {
+            *PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedProbe {
+                key,
+                version: build.version.clone(),
+                commit: build.commit.clone(),
+            });
+        }
+        (build.version, build.commit)
     };
-    if !status.success() {
-        bail!("installed engine does not report its build");
-    }
-    output.rewind()?;
-    let build: BuildIdentity = serde_json::from_reader(output.take(4096))
-        .context("installed engine did not report a valid build")?;
-    if !same_local_build(&build) {
+    if version != env!("CARGO_PKG_VERSION") || commit != COMMIT {
         bail!(
             "This client ({}) is out of date for the installed engine ({}). Reopen the updated app or CLI.",
             describe_build(env!("CARGO_PKG_VERSION"), COMMIT),
-            describe_build(&build.version, &build.commit)
+            describe_build(&version, &commit)
         );
     }
     Ok(path)
@@ -140,7 +233,9 @@ fn local_handoff(
         return Ok(Handoff::Keep);
     }
     match stop_if_idle() {
-        Ok(()) => Ok(Handoff::Replace),
+        Ok(()) => Ok(Handoff::Replace {
+            stopped_by_us: true,
+        }),
         Err(error) => {
             let Some(refusal) = error
                 .downcast_ref::<DaemonError>()
@@ -154,7 +249,9 @@ fn local_handoff(
                     | "the daemon is shutting down; wait for it to finish"
             ) {
                 // Another client won the race. Wait for this same connection to close.
-                return Ok(Handoff::Replace);
+                return Ok(Handoff::Replace {
+                    stopped_by_us: false,
+                });
             }
             let activity = refusal
                 .0
@@ -212,7 +309,9 @@ mod handoff_tests {
             };
             assert!(matches!(
                 local_handoff(&old, || Ok(())),
-                Ok(Handoff::Replace)
+                Ok(Handoff::Replace {
+                    stopped_by_us: true
+                })
             ));
         }
     }
@@ -256,9 +355,208 @@ mod handoff_tests {
             };
             assert!(matches!(
                 local_handoff(&old, shutting_down),
-                Ok(Handoff::Replace)
+                Ok(Handoff::Replace {
+                    stopped_by_us: false
+                })
             ));
         }
+    }
+
+    #[test]
+    fn semver_precedes_mac_build_number() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        assert_eq!(
+            compare_builds("0.0.17", "0.0.16", Some(Less)),
+            Some(Greater)
+        );
+        assert_eq!(
+            compare_builds("0.0.16", "0.0.17", Some(Greater)),
+            Some(Less)
+        );
+        assert_eq!(compare_builds("0.0.16", "0.0.16", Some(Less)), Some(Less));
+        assert_eq!(
+            compare_builds("0.0.16", "0.0.16", Some(Greater)),
+            Some(Greater)
+        );
+        assert_eq!(compare_builds("0.0.16", "0.0.16", None), Some(Equal));
+        assert_eq!(
+            compare_builds("dev", "0.0.16", Some(Greater)),
+            Some(Greater)
+        );
+        assert_eq!(compare_builds("dev", "0.0.16", None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_stream_keeps_partial_utf8_and_caps_lines() {
+        let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut stream = EventStream {
+            reader: BufReader::new(UnixStream::Local(ours)),
+            line: Vec::new(),
+        };
+        assert_eq!(stream.next_timeout(Duration::ZERO).unwrap(), None);
+
+        let payload = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"name\":\"café\"}}\n"
+            .as_bytes();
+        let split = payload.iter().position(|&b| b == 0xc3).unwrap() + 1;
+        peer.write_all(&payload[..split]).unwrap();
+        assert_eq!(
+            stream.next_timeout(Duration::from_millis(20)).unwrap(),
+            None
+        );
+        peer.write_all(&payload[split..]).unwrap();
+        assert_eq!(
+            stream.next_timeout(Duration::from_secs(1)).unwrap(),
+            Some(serde_json::json!({"name": "café"}))
+        );
+
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_line_bounded(&mut std::io::Cursor::new(b"abcde\n"), &mut buf, 6).unwrap(),
+            6
+        );
+        assert_eq!(buf, b"abcde\n");
+        buf.clear();
+        assert_eq!(
+            read_line_bounded(&mut std::io::Cursor::new(b"abcdef\n"), &mut buf, 6)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_until_records_peer_hangup_and_rejects_wrong_id() {
+        let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = Client::new(UnixStream::Local(ours)).unwrap();
+        let err = client
+            .call_value_until("status", None, Instant::now() + Duration::from_millis(30))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        assert!(client.broken);
+        assert!(!client.peer_hung_up());
+        assert!(client.writer.hung_up());
+        assert!(
+            client
+                .call_value("status", None)
+                .unwrap_err()
+                .to_string()
+                .contains("earlier error")
+        );
+        assert!(!client.peer_hung_up());
+        drop(peer);
+
+        let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = Client::new(UnixStream::Local(ours)).unwrap();
+        drop(peer);
+        assert!(client.call_value("status", None).is_err());
+        assert!(client.peer_hung_up());
+
+        let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = Client::new(UnixStream::Local(ours)).unwrap();
+        let wrong = Response::ok(999, serde_json::json!({}));
+        writeln!(peer, "{}", serde_json::to_string(&wrong).unwrap()).unwrap();
+        let err = client.call_value("status", None).unwrap_err();
+        assert!(err.to_string().contains("replied with id"), "{err}");
+        assert!(client.broken && !client.peer_hung_up());
+        drop(peer);
+
+        let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut client = Client::new(UnixStream::Local(ours)).unwrap();
+        let oversized = Response::err(
+            None,
+            RpcError {
+                code: RpcError::INVALID_REQUEST,
+                message: "too big".into(),
+            },
+        );
+        writeln!(peer, "{}", serde_json::to_string(&oversized).unwrap()).unwrap();
+        let err = client.call_value("status", None).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<DaemonError>().unwrap().code(),
+            RpcError::INVALID_REQUEST
+        );
+        drop(peer);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn private_file_options_sets_mode_and_refuses_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh.lock");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        private_file_options(&mut opts);
+        drop(opts.open(&fresh).unwrap());
+        assert_eq!(
+            std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        let link = dir.path().join("link.lock");
+        symlink(&fresh, &link).unwrap();
+        assert!(opts.open(&link).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn workspace_launch_helpers_filter_env_paths_and_bundle() {
+        for allowed in [
+            "ISOCAST_SOCKET",
+            "ISOCAST_LOG_DIR",
+            "ISOCAST_DEBUG_PICTURE_HOLD",
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "TZ",
+            "XDG_CONFIG_HOME",
+            "SSL_CERT_FILE",
+            "RUST_BACKTRACE",
+            "RUNE_VIDEO_LAYER",
+        ] {
+            assert!(forward_workspace_env(allowed), "{allowed}");
+        }
+        for blocked in [
+            "ISOCAST_BOOTSTRAP_LOG",
+            "XPC_SERVICE_NAME",
+            "__CFBundleIdentifier",
+            "DYLD_INSERT_LIBRARIES",
+            "SSH_AUTH_SOCK",
+            "EXAMPLE_API_TOKEN",
+        ] {
+            assert!(!forward_workspace_env(blocked), "{blocked}");
+        }
+
+        for var in [
+            "ISOCAST_LOG_DIR",
+            "ISOCAST_MACHINE_PROFILE",
+            "ISOCAST_STREAM_CA_FILE",
+            "ISOCAST_OBS_FOLDER",
+        ] {
+            assert!(has_relative_path_in([(var, "rel/path")]), "{var}");
+            assert!(!has_relative_path_in([(var, "/abs/path")]), "{var}");
+            assert!(!has_relative_path_in([(var, "")]), "{var}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Isocast Engine.app");
+        let macos = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(
+            bundle.join("Contents/Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>Isocast Engine</string></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(
+            app_bundle_root(&macos.join("Isocast Engine")),
+            Some(bundle.as_path())
+        );
+        assert_eq!(app_bundle_root(&macos.join("isocastd")), None);
     }
 }
 
@@ -461,6 +759,12 @@ pub struct Client {
     compatibility_error: Option<String>,
     handoff_warning: Option<String>,
     pending_update: Option<PendingEngineUpdate>,
+    /// Set once a transport, timeout, or framing error shuts down this stream
+    /// so no later call can consume a stale reply.
+    broken: bool,
+    /// Whether the peer had already closed before `request_until` called
+    /// `shutdown(Both)` (which otherwise makes `hung_up()` report `true`).
+    peer_hung_up: bool,
 }
 
 fn is_unknown_param_error(err: &anyhow::Error, fields: &[&str]) -> bool {
@@ -500,28 +804,33 @@ impl Client {
         if !Engine::selected()?.is_local() {
             bail!("shutdown_if_idle is local-only; change this on the engine machine");
         }
-        if let Some(mut client) = Self::connect()? {
-            client
-                .writer
-                .set_write_timeout(Some(Duration::from_secs(5)))?;
-            client
-                .reader
-                .get_ref()
-                .set_read_timeout(Some(Duration::from_secs(5)))?;
-            let _: Value = client.call(Method::ShutdownIfIdle)?;
-        } else {
+        let Some(mut client) = Self::connect()? else {
             return Ok(());
-        }
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if Self::connect()?.is_none() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
+        };
+        let reply_deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        client
+            .writer
+            .set_write_timeout(Some(Duration::from_secs(5)))?;
+        client
+            .reader
+            .get_ref()
+            .set_read_timeout(Some(SHUTDOWN_TIMEOUT))?;
+        let request =
+            Request::new(client.next_id(), Method::ShutdownIfIdle).with_by(client.by.clone());
+        // The daemon finishes graceful teardown before replying; match
+        // `use_installed_engine`'s 45 s deadline so we do not drop the socket
+        // mid-shutdown.
+        let _ = client.request_until(&request, Some(reply_deadline))?;
+        // Observe the original connection rather than reconnecting: another
+        // client may already have started a new daemon at the same endpoint.
+        let exit_deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        while !client.writer.hung_up() {
+            if Instant::now() >= exit_deadline {
                 bail!("isocastd did not stop after its idle shutdown was accepted");
             }
             thread::sleep(Duration::from_millis(50));
         }
+        Ok(())
     }
 
     pub fn clear_preview(&mut self) -> Result<isocast_protocol::api::Switched> {
@@ -602,15 +911,29 @@ impl Client {
 
     pub fn connect_local_or_launch() -> Result<Self> {
         if let Some(client) = Self::connect_local()? {
-            return client.use_installed_engine();
+            return client.reconcile_installed_engine(true);
         }
-        Self::launch_local()
+        let (client, spawned) = Self::launch_local()?;
+        if spawned {
+            Ok(client)
+        } else {
+            // Joined a daemon another client started concurrently; reconcile
+            // it now that `launch.lock` has been released.
+            client.reconcile_installed_engine(true)
+        }
     }
 
     /// Reconcile an existing connection with the local installation. `status`
-    /// uses this without waking an absent engine. Explicit test sockets and
-    /// helpers, remote connections and connect-only lifecycle probes stay put.
-    pub fn use_installed_engine(mut self) -> Result<Self> {
+    /// uses this without waking an absent engine: if the peer hangs up while
+    /// shutting down, this joins an already-running replacement but does not
+    /// launch a new daemon unless this call itself stopped the old idle one.
+    /// Explicit test sockets and helpers, remote connections and connect-only
+    /// lifecycle probes stay put.
+    pub fn use_installed_engine(self) -> Result<Self> {
+        self.reconcile_installed_engine(false)
+    }
+
+    fn reconcile_installed_engine(mut self, allow_launch: bool) -> Result<Self> {
         if self.is_remote()
             || std::env::var_os("ISOCAST_SOCKET").is_some()
             || std::env::var_os("ISOCAST_DAEMON").is_some()
@@ -631,10 +954,8 @@ impl Client {
                 return Ok(self);
             }
             // A concurrent handoff can close our endpoint before hello answers.
-            Err(error)
-                if error.downcast_ref::<DaemonError>().is_none() && self.writer.hung_up() =>
-            {
-                return Self::connect_replacement();
+            Err(error) if error.downcast_ref::<DaemonError>().is_none() && self.peer_hung_up() => {
+                return Self::connect_replacement(allow_launch)?.ok_or(error);
             }
             Err(error) => return Err(error),
         };
@@ -651,7 +972,11 @@ impl Client {
             };
             let status = match self.call::<Value>(Method::Status) {
                 Ok(status) => status,
-                Err(_) if self.writer.hung_up() => return Self::connect_replacement(),
+                Err(error)
+                    if error.downcast_ref::<DaemonError>().is_none() && self.peer_hung_up() =>
+                {
+                    return Self::connect_replacement(allow_launch)?.ok_or(error);
+                }
                 Err(error) => return Err(error),
             };
             let daemon = &status["daemon"];
@@ -660,26 +985,15 @@ impl Client {
                 .zip(daemon["build"].as_str().and_then(|n| n.parse::<u64>().ok()))
                 .map(|(own, running)| own.cmp(&running));
             automatic_in_app = mac_order == Some(std::cmp::Ordering::Greater);
-            let product = |v: &str| -> Option<[u64; 3]> {
-                let mut parts = v.split('.');
-                let nums = [
-                    parts.next()?.parse().ok()?,
-                    parts.next()?.parse().ok()?,
-                    parts.next()?.parse().ok()?,
-                ];
-                parts.next().is_none().then_some(nums)
-            };
-            let version_order = product(env!("CARGO_PKG_VERSION"))
-                .zip(product(&build.version))
-                .map(|(own, running)| own.cmp(&running));
-            if [version_order, mac_order].contains(&Some(std::cmp::Ordering::Less)) {
+            let order = compare_builds(env!("CARGO_PKG_VERSION"), &build.version, mac_order);
+            if order == Some(std::cmp::Ordering::Less) {
                 return self.keep_engine(format!("This client is out of date. Keeping the newer engine {}. Open the updated app or CLI.", describe_build(&build.version, &build.commit)));
             }
             // Two installations at the same version can have unrelated git
             // hashes. Don't evict another installed copy on a guess. After
             // a package upgrade the running executable is at the same path
             // (or no longer exists); a numbered Mac bundle also has an order.
-            if ![version_order, mac_order].contains(&Some(std::cmp::Ordering::Greater))
+            if order != Some(std::cmp::Ordering::Greater)
                 && let Some(other) = daemon["executable"]
                     .as_str()
                     .and_then(|s| Path::new(s).canonicalize().ok())
@@ -692,19 +1006,19 @@ impl Client {
             let request = Request::new(self.next_id(), Method::ShutdownIfIdle);
             // Older engines answer only *after* graceful teardown. Wait for
             // that same reply; never resend the stop on a transport timeout.
-            self.request_until(&request, Some(Instant::now() + Duration::from_secs(45)))
+            self.request_until(&request, Some(Instant::now() + SHUTDOWN_TIMEOUT))
                 .map(|_| ())
         });
         // The winning request can also exit the process before this request
         // receives a refusal. Reconnect and verify, never repeat a stop.
-        if decision
-            .as_ref()
-            .is_err_and(|error| error.downcast_ref::<DaemonError>().is_none())
-            && self.writer.hung_up()
-        {
-            return Self::connect_replacement();
-        }
-        match decision? {
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(error) if error.downcast_ref::<DaemonError>().is_none() && self.peer_hung_up() => {
+                return Self::connect_replacement(allow_launch)?.ok_or(error);
+            }
+            Err(error) => return Err(error),
+        };
+        match decision {
             Handoff::Keep => (),
             Handoff::Busy(activity) => {
                 // Versions, as people know them; the commits only tell
@@ -732,10 +1046,10 @@ impl Client {
                 self.pending_update = Some(pending);
                 return self.keep_engine(message);
             }
-            Handoff::Replace => {
+            Handoff::Replace { stopped_by_us } => {
                 // Observe the *old* endpoint. A different client can already
                 // have opened a matching daemon at the same socket/pipe name.
-                let deadline = Instant::now() + BUSY_TIMEOUT;
+                let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
                 while !self.writer.hung_up() {
                     if Instant::now() >= deadline {
                         bail!(
@@ -745,7 +1059,9 @@ impl Client {
                     thread::sleep(Duration::from_millis(50));
                 }
                 drop(self);
-                return Self::connect_replacement();
+                return Self::connect_replacement(allow_launch || stopped_by_us)?.ok_or_else(
+                    || anyhow::anyhow!("isocastd closed the connection while shutting down"),
+                );
             }
         }
         self.local_timeout(None)?;
@@ -765,14 +1081,25 @@ impl Client {
         Ok(self)
     }
 
-    fn connect_replacement() -> Result<Self> {
+    fn connect_replacement(allow_launch: bool) -> Result<Option<Self>> {
         let mut client = match Self::connect_local()? {
             Some(client) => client,
-            None => Self::launch_local()?,
+            None if allow_launch => Self::launch_local()?.0,
+            None => return Ok(None),
         };
         client.local_timeout(Some(BUSY_TIMEOUT))?;
         let actual = client.call::<Hello>(Method::Hello)?.build;
         if !same_local_build(&actual) {
+            if compare_builds(env!("CARGO_PKG_VERSION"), &actual.version, None)
+                == Some(std::cmp::Ordering::Less)
+            {
+                return client
+                    .keep_engine(format!(
+                        "This client is out of date. Keeping the newer engine {}. Open the updated app or CLI.",
+                        describe_build(&actual.version, &actual.commit)
+                    ))
+                    .map(Some);
+            }
             bail!(
                 "the replacement isocastd is {}; install the engine matching this client ({})",
                 describe_build(&actual.version, &actual.commit),
@@ -780,7 +1107,7 @@ impl Client {
             );
         }
         client.local_timeout(None)?;
-        Ok(client)
+        Ok(Some(client))
     }
 
     /// A busy older local engine remains fully usable (unlike a remote
@@ -793,7 +1120,9 @@ impl Client {
         self.pending_update.as_ref()
     }
 
-    fn launch_local() -> Result<Self> {
+    /// Returns `(client, spawned)` where `spawned` is `false` when this call
+    /// joined a daemon that was already running once `launch.lock` was acquired.
+    fn launch_local() -> Result<(Self, bool)> {
         // Several clients can all observe the old endpoint close. Serialize
         // spawning, not just binding: a redundant child waiting for the
         // daemon lock could otherwise take over on the *next* shutdown.
@@ -805,14 +1134,14 @@ impl Client {
         {
             std::fs::create_dir_all(dir)?;
         }
-        let guard = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let mut options = std::fs::File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        private_file_options(&mut options);
+        let guard = options
             .open(&path)
             .with_context(|| format!("could not open isocastd launch lock {}", path.display()))?;
-        let deadline = Instant::now() + BUSY_TIMEOUT;
+        let deadline = Instant::now() + LAUNCH_LOCK_TIMEOUT;
         loop {
             match guard.try_lock() {
                 Ok(()) => break,
@@ -826,13 +1155,13 @@ impl Client {
             }
         }
         if let Some(client) = Self::connect_local()? {
-            return Ok(client);
+            return Ok((client, false));
         }
         launch()?;
         let deadline = Instant::now() + SPAWN_TIMEOUT;
         loop {
             if let Some(client) = Self::connect_local()? {
-                return Ok(client);
+                return Ok((client, true));
             }
             if Instant::now() > deadline {
                 bail!(
@@ -856,7 +1185,17 @@ impl Client {
             compatibility_error: None,
             handoff_warning: None,
             pending_update: None,
+            broken: false,
+            peer_hung_up: false,
         })
+    }
+
+    fn peer_hung_up(&self) -> bool {
+        if self.broken {
+            self.peer_hung_up
+        } else {
+            self.writer.hung_up()
+        }
     }
 
     /// Stamp every request sent by this client (`call`, `call_value`,
@@ -944,8 +1283,10 @@ impl Client {
         if let Some(params) = params {
             request["params"] = params;
         }
+        self.writer.set_write_timeout(Some(left))?;
         self.reader.get_ref().set_read_timeout(Some(left))?;
         let res = self.request_until(&request, Some(deadline));
+        let _ = self.writer.set_write_timeout(None);
         let _ = self.reader.get_ref().set_read_timeout(None);
         res
     }
@@ -966,6 +1307,9 @@ impl Client {
         request: &impl Serialize,
         reply_deadline: Option<Instant>,
     ) -> Result<Value> {
+        if self.broken {
+            bail!("the connection to isocastd was closed after an earlier error");
+        }
         let started = Instant::now();
         let audit = serde_json::to_value(request)?;
         if let Some(message) = &self.compatibility_error
@@ -981,6 +1325,7 @@ impl Client {
             .into());
         }
         let method_name = audit["method"].as_str().unwrap_or_default();
+        let expected_id = audit["id"].as_u64();
         if self.writer.peer().is_some() {
             let default_timeout = remote_read_timeout(&audit);
             let read_timeout = match reply_deadline {
@@ -989,19 +1334,43 @@ impl Client {
                     .max(Duration::from_millis(1)),
                 None => default_timeout,
             };
+            let write_timeout = match reply_deadline {
+                Some(deadline) => deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(5))
+                    .max(Duration::from_millis(1)),
+                None => Duration::from_secs(5),
+            };
             self.reader.get_ref().set_read_timeout(Some(read_timeout))?;
-            self.writer
-                .set_write_timeout(Some(Duration::from_secs(5)))?;
+            self.writer.set_write_timeout(Some(write_timeout))?;
+        } else if let Some(deadline) = reply_deadline {
+            let read_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            self.reader.get_ref().set_read_timeout(Some(read_timeout))?;
         }
         // Learn credentials without persisting arbitrary client params/prose.
         let _ = isocast_diagnostics::redact::Redactor::default().value(&audit);
         let request = serde_json::to_string(request)?;
         let mut line = Vec::new();
+        let mut saw_eof = false;
         let received = (|| -> Result<Response> {
             writeln!(self.writer, "{request}").context("lost the connection to isocastd")?;
             loop {
-                match (self.reader.read_until(b'\n', &mut line), reply_deadline) {
-                    (Ok(_), _) => break,
+                match (
+                    read_line_bounded(&mut self.reader, &mut line, MAX_RESPONSE_LINE),
+                    reply_deadline,
+                ) {
+                    (Ok(0), _) => {
+                        saw_eof = true;
+                        break;
+                    }
+                    (Ok(_), _) => {
+                        if !line.ends_with(b"\n") {
+                            saw_eof = true;
+                        }
+                        break;
+                    }
                     (Err(err), Some(deadline))
                         if matches!(
                             err.kind(),
@@ -1028,15 +1397,30 @@ impl Client {
                 bail!("isocastd closed the connection");
             }
             isocast_diagnostics::daemon_answered();
-            serde_json::from_slice(&line).context("isocastd sent an unreadable response")
+            let response: Response =
+                serde_json::from_slice(&line).context("isocastd sent an unreadable response")?;
+            // Oversized-request errors are returned with `id: null` before the
+            // daemon closes the stream; every other reply must match our id.
+            let id_matches =
+                response.id == expected_id || (response.id.is_none() && response.error.is_some());
+            if !id_matches {
+                bail!(
+                    "isocastd replied with id {:?} to request {:?}",
+                    response.id,
+                    expected_id
+                );
+            }
+            Ok(response)
         })();
         let response = match received {
             Ok(response) => response,
             Err(error) => {
-                // A timed-out request may still receive a late reply. Never
-                // let another call on this serial client consume that reply
-                // as its own result: callers must reconnect and resnapshot.
-                if self.is_remote() {
+                // A timed-out or malformed request may still receive a late
+                // reply. Record whether the peer already closed, then shut
+                // down so no later call on this serial client consumes it.
+                if !self.broken {
+                    self.peer_hung_up = saw_eof || self.writer.hung_up();
+                    self.broken = true;
                     let _ = self.writer.shutdown(std::net::Shutdown::Both);
                 }
                 return Err(error);
@@ -1125,7 +1509,7 @@ impl Client {
                 .get_ref()
                 .set_read_timeout(Some(Duration::from_secs(6)))?;
         }
-        let events = self.reader.lines().map(|line| {
+        let events = bounded_lines(self.reader, MAX_EVENT_LINE).map(|line| {
             let line = line.context("lost the connection to isocastd")?;
             let notification: Notification = serde_json::from_str(&line)
                 .with_context(|| format!("isocastd sent an unreadable event: {line}"))?;
@@ -1153,7 +1537,7 @@ impl Client {
                 .get_ref()
                 .set_read_timeout(Some(Duration::from_secs(6)))?;
         }
-        let events = self.reader.lines().map(|line| {
+        let events = bounded_lines(self.reader, MAX_EVENT_LINE).map(|line| {
             let line = line.context("lost the connection to isocastd")?;
             let mut notification: Value = serde_json::from_str(&line)
                 .with_context(|| format!("isocastd sent an unreadable event: {line}"))?;
@@ -1174,10 +1558,91 @@ impl Client {
             live,
             EventStream {
                 reader: self.reader,
-                line: String::new(),
+                line: Vec::new(),
             },
         ))
     }
+}
+
+/// Append bytes from `reader` into `buf` up to and including `b'\n'`, capping
+/// the total line length at `max` bytes. Partial bytes (including split UTF-8)
+/// remain in `buf` on `TimedOut`/`WouldBlock` so callers can resume.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<usize> {
+    let mut total = 0;
+    loop {
+        if buf.len() > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("line exceeds {max} bytes"),
+            ));
+        }
+        let remaining = max - buf.len() + 1;
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let search = &available[..available.len().min(remaining)];
+        let (take, found) = match search.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (search.len(), false),
+        };
+        if buf.len() + take > max {
+            reader.consume(take);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("line exceeds {max} bytes"),
+            ));
+        }
+        buf.extend_from_slice(&search[..take]);
+        reader.consume(take);
+        total += take;
+        if found {
+            return Ok(total);
+        }
+    }
+}
+
+fn bounded_lines(
+    mut reader: BufReader<UnixStream>,
+    max: usize,
+) -> impl Iterator<Item = std::io::Result<String>> {
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let mut buf = Vec::new();
+        match read_line_bounded(&mut reader, &mut buf, max) {
+            Ok(0) => {
+                done = true;
+                None
+            }
+            Ok(_) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                    if buf.last() == Some(&b'\r') {
+                        buf.pop();
+                    }
+                }
+                Some(
+                    String::from_utf8(buf)
+                        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
+                )
+            }
+            Err(err) => {
+                done = true;
+                Some(Err(err))
+            }
+        }
+    })
 }
 
 /// Ends a client's connection (see [`Client::hang_up`]).
@@ -1192,27 +1657,46 @@ impl HangUp {
 /// Event-driven reader over a `watch` connection supporting bounded timeouts.
 pub struct EventStream {
     reader: BufReader<UnixStream>,
-    line: String,
+    line: Vec<u8>,
 }
 
 impl EventStream {
     /// Wait up to `timeout` for the next event. Returns `Ok(None)` on timeout
     /// so callers can check cancellation or an outer deadline cleanly.
     pub fn next_timeout(&mut self, timeout: Duration) -> Result<Option<Value>> {
-        self.reader.get_ref().set_read_timeout(Some(timeout))?;
-        self.line.clear();
-        match self.reader.read_line(&mut self.line) {
-            Ok(0) => bail!("lost the connection to isocastd"),
+        if timeout.is_zero()
+            && !self.reader.buffer().contains(&b'\n')
+            && !isocast_ipc::readable(self.reader.get_ref())
+                .context("lost the connection to isocastd")?
+        {
+            return Ok(None);
+        }
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))?;
+        match read_line_bounded(&mut self.reader, &mut self.line, MAX_EVENT_LINE) {
+            Ok(0) => {
+                self.line.clear();
+                bail!("lost the connection to isocastd");
+            }
             Ok(_) => {
-                let trimmed = self.line.trim_end_matches(['\r', '\n']);
-                let mut notification: Value = serde_json::from_str(trimmed)
-                    .with_context(|| format!("isocastd sent an unreadable event: {trimmed}"))?;
-                Ok(Some(
-                    notification
+                if !self.line.ends_with(b"\n") {
+                    self.line.clear();
+                    bail!("lost the connection to isocastd");
+                }
+                let result = (|| -> Result<Value> {
+                    let text = std::str::from_utf8(&self.line)
+                        .context("isocastd sent an unreadable event (invalid UTF-8)")?;
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    let mut notification: Value = serde_json::from_str(trimmed)
+                        .with_context(|| format!("isocastd sent an unreadable event: {trimmed}"))?;
+                    Ok(notification
                         .get_mut("params")
                         .map(Value::take)
-                        .unwrap_or_default(),
-                ))
+                        .unwrap_or_default())
+                })();
+                self.line.clear();
+                result.map(Some)
             }
             Err(err)
                 if matches!(
@@ -1222,7 +1706,10 @@ impl EventStream {
             {
                 Ok(None)
             }
-            Err(err) => Err(err).context("lost the connection to isocastd"),
+            Err(err) => {
+                self.line.clear();
+                Err(err).context("lost the connection to isocastd")
+            }
         }
     }
 }
@@ -1256,21 +1743,45 @@ fn spawn_daemon(daemon: &Path, log: &Path) -> std::io::Result<()> {
         && bundle.is_absolute()
         && log.is_absolute()
         && !has_relative_path_env()
-        && launch_via_workspace(bundle, log)
     {
-        return Ok(());
+        if launch_via_workspace(bundle, log) {
+            return Ok(());
+        }
+        // LaunchServices may already have started the helper even when its
+        // completion handler timed out or failed; avoid racing it with a
+        // lower-priority `posix_spawn` child.
+        if running_daemon().is_some() || UnixStream::connect(socket_path()).is_ok() {
+            isocast_diagnostics::diagnostic!(
+                "info";
+                "isocastd is already running after LaunchServices launch of {}; skipping posix_spawn fallback",
+                bundle.display()
+            );
+            return Ok(());
+        }
+        isocast_diagnostics::diagnostic!(
+            "warn";
+            "falling back to posix_spawn for {} after LaunchServices launch did not confirm",
+            daemon.display()
+        );
     }
     let pid = spawn_daemon_with(daemon, log, None)?;
     // Reap it if it exits while this process is still running.
-    std::thread::spawn(move || unsafe {
-        let mut status = 0;
-        libc::waitpid(pid, &mut status, 0);
-    });
+    let _ = std::thread::Builder::new()
+        .name("isocastd-reaper".into())
+        .spawn(move || {
+            let mut status = 0;
+            // SAFETY: `pid` is the direct child spawned above; retry on EINTR.
+            while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+            }
+        });
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn app_bundle_root(daemon: &Path) -> Option<&Path> {
+    let executable = daemon.file_name()?.to_str()?;
     let macos = daemon
         .parent()
         .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("MacOS")))?;
@@ -1278,27 +1789,71 @@ fn app_bundle_root(daemon: &Path) -> Option<&Path> {
         .parent()
         .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("Contents")))?;
     let bundle = contents.parent()?;
-    (bundle.extension() == Some(std::ffi::OsStr::new("app"))).then_some(bundle)
+    if bundle.extension() != Some(std::ffi::OsStr::new("app")) {
+        return None;
+    }
+    let plist = std::fs::read_to_string(contents.join("Info.plist")).ok()?;
+    (plist_string(&plist, "CFBundleExecutable").as_deref() == Some(executable)).then_some(bundle)
 }
 
 #[cfg(target_os = "macos")]
+const WORKSPACE_PATH_VARS: &[&str] = &[
+    "ISOCAST_SOCKET",
+    "ISOCAST_SETUP",
+    "ISOCAST_LOG_DIR",
+    "ISOCAST_PLUGINS",
+    "ISOCAST_DAEMON",
+    "ISOCAST_DEV_APP",
+    "ISOCAST_MACHINE_PROFILE",
+    "ISOCAST_STREAM_CA_FILE",
+    "ISOCAST_OBS_FOLDER",
+    "ISOCAST_TEST_SCREEN",
+    "ISOCAST_TEST_REPORT_CA",
+    "ISOCAST_VCAM_PROBE",
+    "ISOCAST_REMOTE_CLIENT",
+];
+
+#[cfg(target_os = "macos")]
 fn has_relative_path_env() -> bool {
-    const PATH_VARS: &[&str] = &[
-        "ISOCAST_SOCKET",
-        "ISOCAST_SETUP",
-        "ISOCAST_LOG_DIR",
-        "ISOCAST_PLUGINS",
-        "ISOCAST_DAEMON",
-        "ISOCAST_DEV_APP",
-        "ISOCAST_TEST_SCREEN",
-        "ISOCAST_TEST_REPORT_CA",
-        "ISOCAST_VCAM_PROBE",
-        "ISOCAST_REMOTE_CLIENT",
-    ];
-    PATH_VARS.iter().any(|name| {
-        std::env::var_os(name)
-            .is_some_and(|value| !value.is_empty() && !Path::new(&value).is_absolute())
+    has_relative_path_in(
+        WORKSPACE_PATH_VARS
+            .iter()
+            .filter_map(|name| std::env::var_os(name).map(|value| (*name, value))),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn has_relative_path_in<I, V>(vars: I) -> bool
+where
+    I: IntoIterator<Item = (&'static str, V)>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    vars.into_iter().any(|(name, value)| {
+        let value = value.as_ref();
+        WORKSPACE_PATH_VARS.contains(&name) && !value.is_empty() && !Path::new(value).is_absolute()
     })
+}
+
+/// Environment variables safe and expected to cross LaunchServices XPC into
+/// `isocastd`. Drops caller secrets, `XPC_*`, `__CFBundleIdentifier`, `DYLD_*`,
+/// and any inherited `ISOCAST_BOOTSTRAP_LOG` (set explicitly to `log`).
+#[cfg(target_os = "macos")]
+fn forward_workspace_env(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "TZ",
+        "RUST_BACKTRACE",
+    ];
+    const PREFIXES: &[&str] = &["ISOCAST_", "LC_", "XDG_", "SSL_", "RUNE_"];
+    if name == "ISOCAST_BOOTSTRAP_LOG" {
+        return false;
+    }
+    EXACT.contains(&name) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
 #[cfg(target_os = "macos")]
@@ -1306,9 +1861,8 @@ fn launch_via_workspace(bundle: &Path, log: &Path) -> bool {
     use block2::RcBlock;
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
-    use objc2_foundation::{NSError, NSMutableDictionary, NSProcessInfo, NSString, NSURL};
+    use objc2_foundation::{NSError, NSMutableDictionary, NSString, NSURL};
     use std::sync::mpsc;
-    use std::time::Duration;
 
     let (Some(path), Some(log_path)) = (bundle.to_str(), log.to_str()) else {
         return false;
@@ -1321,24 +1875,85 @@ fn launch_via_workspace(bundle: &Path, log: &Path) -> bool {
         config.setAddsToRecentItems(false);
         config.setCreatesNewApplicationInstance(true);
         config.setPromptsUserIfNeeded(false);
-        let env = NSMutableDictionary::dictionaryWithDictionary(
-            &NSProcessInfo::processInfo().environment(),
-        );
+        let env = NSMutableDictionary::<NSString, NSString>::new();
+        for (key, value) in std::env::vars_os() {
+            let Some(name) = key.to_str() else {
+                continue;
+            };
+            if !forward_workspace_env(name) {
+                continue;
+            }
+            let Some(val) = value.to_str() else {
+                if name.starts_with("ISOCAST_") {
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "skipping LaunchServices launch of {}: {name} is not UTF-8",
+                        bundle.display()
+                    );
+                    return false;
+                }
+                continue;
+            };
+            let key = NSString::from_str(name);
+            let val = NSString::from_str(val);
+            env.insert(&*key, &val);
+        }
         let key = NSString::from_str("ISOCAST_BOOTSTRAP_LOG");
         let val = NSString::from_str(log_path);
         env.insert(&*key, &val);
         config.setEnvironment(&env);
 
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), String>>(1);
         let handler = RcBlock::new(move |app: *mut NSRunningApplication, err: *mut NSError| {
-            let _ = tx.try_send(!app.is_null() && err.is_null());
+            // SAFETY: AppKit supplies either null or a valid `NSError` for the
+            // duration of the completion callback.
+            let outcome = if let Some(err) = unsafe { err.as_ref() } {
+                Err(format!(
+                    "{} code {}: {}",
+                    err.domain(),
+                    err.code(),
+                    err.localizedDescription()
+                ))
+            } else if app.is_null() {
+                Err("no running application and no NSError returned".to_owned())
+            } else {
+                Ok(())
+            };
+            let _ = tx.try_send(outcome);
         });
         NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
             &url,
             &config,
             Some(&handler),
         );
-        rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+        match rx.recv_timeout(WORKSPACE_LAUNCH_TIMEOUT) {
+            Ok(Ok(())) => true,
+            Ok(Err(reason)) => {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "LaunchServices could not start {}: {reason}",
+                    bundle.display()
+                );
+                false
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "LaunchServices timed out after {} s starting {}",
+                    WORKSPACE_LAUNCH_TIMEOUT.as_secs(),
+                    bundle.display()
+                );
+                false
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "LaunchServices dropped its completion handler while starting {}",
+                    bundle.display()
+                );
+                false
+            }
+        }
     })
 }
 
@@ -1378,20 +1993,25 @@ fn spawn_daemon_with(
         argv.push(c"--exit-on-stdin-close".as_ptr());
     }
     argv.push(ptr::null());
-    // Only the isolated path takes an environment snapshot. Normal launch
-    // still passes the process environment straight through _NSGetEnviron.
-    let environment = isolated
-        .map(|options| {
+    // Snapshot the environment only when overriding isolated-daemon vars or
+    // stripping an inherited `ISOCAST_BOOTSTRAP_LOG` (file actions below
+    // already attach stdout/stderr to `log`).
+    let overrides: &[(&'static str, PathBuf)] = match isolated {
+        Some(options) => options.env.as_slice(),
+        None => &[],
+    };
+    let rebuild_env = isolated.is_some() || std::env::var_os("ISOCAST_BOOTSTRAP_LOG").is_some();
+    let environment = rebuild_env
+        .then(|| {
             std::env::vars_os()
                 .filter(|(key, _)| {
-                    !options
-                        .env
-                        .iter()
-                        .any(|(name, _)| key.as_os_str() == std::ffi::OsStr::new(name))
+                    key.as_os_str() != std::ffi::OsStr::new("ISOCAST_BOOTSTRAP_LOG")
+                        && !overrides
+                            .iter()
+                            .any(|(name, _)| key.as_os_str() == std::ffi::OsStr::new(name))
                 })
                 .chain(
-                    options
-                        .env
+                    overrides
                         .iter()
                         .map(|(key, value)| ((*key).into(), value.as_os_str().to_owned())),
                 )
@@ -1415,13 +2035,23 @@ fn spawn_daemon_with(
         let mut attrs: libc::posix_spawnattr_t = ptr::null_mut();
         check(libc::posix_spawnattr_init(&mut attrs))?;
         let mut actions: libc::posix_spawn_file_actions_t = ptr::null_mut();
-        check(libc::posix_spawn_file_actions_init(&mut actions))?;
+        if let Err(error) = check(libc::posix_spawn_file_actions_init(&mut actions)) {
+            libc::posix_spawnattr_destroy(&mut attrs);
+            return Err(error);
+        }
         let result = (|| {
-            check(libc::posix_spawnattr_setflags(
-                &mut attrs,
-                (libc::POSIX_SPAWN_SETPGROUP | libc::POSIX_SPAWN_CLOEXEC_DEFAULT) as i16,
-            ))?;
+            let flags = libc::POSIX_SPAWN_SETPGROUP
+                | libc::POSIX_SPAWN_CLOEXEC_DEFAULT
+                | libc::POSIX_SPAWN_SETSIGDEF
+                | libc::POSIX_SPAWN_SETSIGMASK;
+            check(libc::posix_spawnattr_setflags(&mut attrs, flags as i16))?;
             check(libc::posix_spawnattr_setpgroup(&mut attrs, 0))?;
+            let mut all: libc::sigset_t = 0;
+            libc::sigfillset(&mut all);
+            check(libc::posix_spawnattr_setsigdefault(&mut attrs, &all))?;
+            let mut none: libc::sigset_t = 0;
+            libc::sigemptyset(&mut none);
+            check(libc::posix_spawnattr_setsigmask(&mut attrs, &none))?;
             check(responsibility_spawnattrs_setdisclaim(&mut attrs, 1))?;
             if let Some(options) = isolated {
                 let input = options.input.as_raw_fd();
@@ -1448,7 +2078,7 @@ fn spawn_daemon_with(
                 &mut actions,
                 1,
                 log.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW,
                 0o600,
             ))?;
             check(libc::posix_spawn_file_actions_adddup2(&mut actions, 1, 2))?;
@@ -1472,20 +2102,88 @@ fn spawn_daemon_with(
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn private_file_options(
+    options: &mut std::fs::OpenOptions,
+) -> &mut std::fs::OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_os = "macos")]
+    const NOFOLLOW: i32 = libc::O_NOFOLLOW;
+    // `libc` is a macOS-only dependency of `isocast-client`; use the Linux
+    // kernel ABI value for `O_NOFOLLOW` without adding a dependency.
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+        )
+    ))]
+    const NOFOLLOW: i32 = 0x8000;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc64",
+        )
+    ))]
+    const NOFOLLOW: i32 = 0x20000;
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc64",
+            )
+        )
+    )))]
+    const NOFOLLOW: i32 = 0;
+    options.mode(0o600).custom_flags(NOFOLLOW)
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 fn spawn_daemon(daemon: &Path, log: &Path) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log)?;
-    std::process::Command::new(daemon)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    private_file_options(&mut options);
+    let log = options.open(log)?;
+    let mut child = std::process::Command::new(daemon)
+        .env_remove("ISOCAST_BOOTSTRAP_LOG")
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .process_group(0)
-        .spawn()
-        .map(|_| ())
+        .spawn()?;
+    // Reap it if it exits while this process is still running.
+    let _ = std::thread::Builder::new()
+        .name("isocastd-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 #[cfg(windows)]

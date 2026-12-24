@@ -7,6 +7,8 @@
 //! build keeps its keys under a service of its own (its app identifier),
 //! so builds don't fight over one item (#63).
 
+use std::sync::Mutex;
+
 use anyhow::{Result, anyhow};
 use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
 use security_framework::os::macos::keychain::SecKeychain;
@@ -21,58 +23,84 @@ const NOT_OWNER: i32 = -25244;
 /// What reading another build's item gives once its prompt was refused.
 const AUTH_FAILED: i32 = -25293;
 
+/// `SecKeychain::disable_user_interaction` flips a process-global flag and
+/// re-enables it on drop without reference counting, so serialize every
+/// Keychain call and drop the interaction guard before releasing the mutex.
+static KEYCHAIN: Mutex<()> = Mutex::new(());
+
+fn with_keychain<T>(action: &str, service: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _guard = KEYCHAIN.lock().unwrap_or_else(|poison| poison.into_inner());
+    let _quiet = SecKeychain::disable_user_interaction()
+        .map_err(|err| keychain_error(action, service, &err))?;
+    f()
+}
+
 pub fn has_secret(service: &str, account: &str) -> Result<bool> {
-    let _quiet = SecKeychain::disable_user_interaction();
-    let result = ItemSearchOptions::new()
-        .class(ItemClass::generic_password())
-        .service(service)
-        .account(account)
-        .load_attributes(true)
-        .limit(Limit::Max(1))
-        .search();
-    match result {
-        Ok(items) => Ok(!items.is_empty()),
-        Err(err) if err.code() == NOT_FOUND => Ok(false),
-        Err(err) => Err(keychain_error("check", service, &err)),
-    }
+    with_keychain("check", service, || {
+        let result = ItemSearchOptions::new()
+            .class(ItemClass::generic_password())
+            .service(service)
+            .account(account)
+            .load_attributes(true)
+            .limit(Limit::Max(1))
+            .search();
+        match result {
+            Ok(items) => Ok(!items.is_empty()),
+            Err(err) if err.code() == NOT_FOUND => Ok(false),
+            Err(err) => Err(keychain_error("check", service, &err)),
+        }
+    })
 }
 
 pub fn secret(service: &str, account: &str) -> Result<Option<String>> {
-    let _quiet = SecKeychain::disable_user_interaction();
-    match passwords::get_generic_password(service, account) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|_| anyhow!("the Keychain item for {account} is not text")),
-        Err(err) if err.code() == NOT_FOUND => Ok(None),
-        Err(err) if [NEEDS_PERMISSION, AUTH_FAILED].contains(&err.code()) => Err(anyhow!(
-            "the stream key in the Keychain was stored by another build of Isocast, which this \
-             one may not read without asking; remove the \"{service}\" item in Keychain Access, \
-             then set the key again in Settings → Stream (or `isocast stream key set`)"
-        )),
-        Err(err) => Err(keychain_error("read", service, &err)),
-    }
+    with_keychain("read", service, || {
+        match passwords::get_generic_password(service, account) {
+            Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|err| {
+                let mut raw = err.into_bytes();
+                crate::wipe(&mut raw);
+                anyhow!("the Keychain item for {account} is not text")
+            }),
+            Err(err) if err.code() == NOT_FOUND => Ok(None),
+            Err(err) if [NEEDS_PERMISSION, AUTH_FAILED].contains(&err.code()) => Err(anyhow!(
+                "the stream key in the Keychain was stored by another build of Isocast, which this \
+                 one may not read without asking; remove the \"{service}\" item in Keychain Access, \
+                 then set the key again in Settings → Stream (or `isocast stream key set`)"
+            )),
+            Err(err) => Err(keychain_error("read", service, &err)),
+        }
+    })
 }
 
 pub fn set_secret(service: &str, account: &str, secret: &str) -> Result<()> {
-    let _quiet = SecKeychain::disable_user_interaction();
-    // Replace rather than update, so this build owns the item and can read
-    // it without a prompt.
-    match passwords::delete_generic_password(service, account) {
-        Ok(()) => {}
-        Err(err) if err.code() == NOT_FOUND => {}
-        Err(err) => return Err(keychain_error("replace", service, &err)),
-    }
-    passwords::set_generic_password(service, account, secret.as_bytes())
-        .map_err(|err| keychain_error("store", service, &err))
+    with_keychain("store", service, || {
+        // Add or update in place first so a failed write does not lose the
+        // existing item; delete and recreate only when another build's ACL
+        // refuses the update, so this build takes ownership.
+        match passwords::set_generic_password(service, account, secret.as_bytes()) {
+            Ok(()) => return Ok(()),
+            Err(err) if [NOT_OWNER, NEEDS_PERMISSION, AUTH_FAILED].contains(&err.code()) => {}
+            Err(err) => return Err(keychain_error("store", service, &err)),
+        }
+        match passwords::delete_generic_password(service, account) {
+            Ok(()) => {}
+            Err(err) if err.code() == NOT_FOUND => {}
+            Err(err) => return Err(keychain_error("replace", service, &err)),
+        }
+        passwords::set_generic_password(service, account, secret.as_bytes())
+            .map_err(|err| keychain_error("store", service, &err))
+    })
 }
 
 pub fn delete_secret(service: &str, account: &str) -> Result<bool> {
-    let _quiet = SecKeychain::disable_user_interaction();
-    match passwords::delete_generic_password(service, account) {
-        Ok(()) => Ok(true),
-        Err(err) if err.code() == NOT_FOUND => Ok(false),
-        Err(err) => Err(keychain_error("remove", service, &err)),
-    }
+    with_keychain(
+        "remove",
+        service,
+        || match passwords::delete_generic_password(service, account) {
+            Ok(()) => Ok(true),
+            Err(err) if err.code() == NOT_FOUND => Ok(false),
+            Err(err) => Err(keychain_error("remove", service, &err)),
+        },
+    )
 }
 
 fn keychain_error(

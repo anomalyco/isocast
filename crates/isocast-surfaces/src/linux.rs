@@ -43,6 +43,7 @@ struct Mapping {
     height: u32,
     writable: bool,
     id: u32,
+    write_lock: Mutex<()>,
 }
 
 // SAFETY: the mapping is plain shared memory owned by this value; writes
@@ -75,7 +76,23 @@ fn bytes_for(width: u32, height: u32) -> Result<usize> {
         (1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height),
         "a shared surface can't be {width}×{height} (each side 1 to {MAX_SIDE})"
     );
-    Ok(width as usize * height as usize * 4)
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .context("shared surface byte size overflow")
+}
+
+fn retry_eintr(mut call: impl FnMut() -> isize) -> std::io::Result<isize> {
+    loop {
+        let rc = call();
+        if rc >= 0 {
+            return Ok(rc);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
 }
 
 fn map(fd: OwnedFd, width: u32, height: u32, writable: bool) -> Result<Surface> {
@@ -109,6 +126,7 @@ fn map(fd: OwnedFd, width: u32, height: u32, writable: bool) -> Result<Surface> 
         height,
         writable,
         id: NEXT.fetch_add(1, Ordering::Relaxed),
+        write_lock: Mutex::new(()),
     })))
 }
 
@@ -127,12 +145,19 @@ impl Surface {
                     .context("could not make a shared surface (memfd_create)");
             }
             let fd = OwnedFd::from_raw_fd(raw);
-            if libc::ftruncate(raw, len as libc::off_t) != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("could not size a shared surface");
+            let size = libc::off_t::try_from(len).context("shared surface size overflow")?;
+            retry_eintr(|| libc::ftruncate(raw, size) as isize)
+                .context("could not size a shared surface")?;
+            // Back the pages now so shmem exhaustion returns an error instead
+            // of raising SIGBUS on the first write.
+            match retry_eintr(|| libc::fallocate(raw, 0, 0, size) as isize) {
+                Ok(_) => {}
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) => {
+                }
+                Err(err) => return Err(err).context("could not allocate a shared surface"),
             }
-            // Its size is fixed for good: a client's mapping can never run
-            // past the end of the file.
+            // Its size is fixed for good before mapping or sharing: a client's
+            // mapping can never run past the end of the file.
             let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
             if libc::fcntl(raw, libc::F_ADD_SEALS, seals) != 0 {
                 return Err(std::io::Error::last_os_error())
@@ -143,25 +168,27 @@ impl Surface {
     }
 
     /// A surface another process made and sent: mapped read-only once its
-    /// descriptor proves big enough and sealed against shrinking.
+    /// descriptor proves sealed against shrinking and big enough.
     fn received(fd: OwnedFd, width: u32, height: u32) -> Result<Self> {
         let len = bytes_for(width, height)?;
-        // SAFETY: fstat and fcntl on a descriptor this function owns.
+        let size = libc::off_t::try_from(len).context("shared surface size overflow")?;
+        // SAFETY: fcntl and fstat on a descriptor this function owns. Check
+        // seals before fstat so a peer cannot shrink between the two calls.
         unsafe {
+            let seals = libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS);
+            ensure!(
+                seals >= 0 && seals & libc::F_SEAL_SHRINK != 0,
+                "a shared surface isn't sealed against shrinking"
+            );
             let mut stat: libc::stat = std::mem::zeroed();
             if libc::fstat(fd.as_raw_fd(), &mut stat) != 0 {
                 return Err(std::io::Error::last_os_error())
                     .context("could not read a shared surface's size");
             }
             ensure!(
-                stat.st_size >= len as libc::off_t,
+                stat.st_size >= size,
                 "a shared surface is {} bytes, not the {len} a {width}×{height} picture needs",
                 stat.st_size
-            );
-            let seals = libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS);
-            ensure!(
-                seals >= 0 && seals & libc::F_SEAL_SHRINK != 0,
-                "a shared surface isn't sealed against shrinking"
             );
         }
         map(fd, width, height, false)
@@ -198,25 +225,38 @@ impl Surface {
         ensure!(self.0.writable, "this shared surface is read-only here");
         let row = self.0.width as usize * 4;
         let height = self.0.height as usize;
+        let needed = stride
+            .checked_mul(height - 1)
+            .and_then(|prefix| prefix.checked_add(row));
         ensure!(
-            stride >= row && rows.len() >= stride * (height - 1) + row,
+            stride >= row && needed.is_some_and(|needed| rows.len() >= needed),
             "a {}×{} picture needs {height} rows of {row} bytes",
             self.0.width,
             self.0.height
         );
+        let dst_start = self.0.ptr.addr();
+        let dst_end = dst_start.saturating_add(self.0.len);
+        let src_start = rows.as_ptr().addr();
+        let src_end = src_start.saturating_add(rows.len());
+        ensure!(
+            src_end <= dst_start || src_start >= dst_end,
+            "source rows overlap this shared surface's mapping"
+        );
+        let _write = self.0.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         for y in 0..height {
             let line = &rows[y * stride..y * stride + row];
-            // SAFETY: a row inside the mapping (`len` is height rows).
-            let out = unsafe { std::slice::from_raw_parts_mut(self.0.ptr.add(y * row), row) };
-            let pixels = out
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(line.as_chunks::<4>().0);
-            if bgra {
-                pixels.for_each(|(to, from)| *to = [from[2], from[1], from[0], 255]);
-            } else {
-                pixels.for_each(|(to, from)| *to = [from[0], from[1], from[2], 255]);
+            // SAFETY: `y * row + row <= self.0.len`.
+            let out = unsafe { self.0.ptr.add(y * row) };
+            for (x, from) in line.as_chunks::<4>().0.iter().enumerate() {
+                let pixel = if bgra {
+                    [from[2], from[1], from[0], 255]
+                } else {
+                    [from[0], from[1], from[2], 255]
+                };
+                // SAFETY: `x * 4 + 4 <= row`, `[u8; 4]` has alignment 1, and
+                // `rows` does not overlap the mapping. Write through a raw
+                // pointer instead of forming a `&mut [u8]` over `MAP_SHARED`.
+                unsafe { out.add(x * 4).cast::<[u8; 4]>().write(pixel) };
             }
         }
         Ok(())
@@ -284,25 +324,26 @@ impl Exporter {
                             continue;
                         }
                     };
+                    if !same_user(stream.as_raw_fd()).unwrap_or(false) {
+                        continue;
+                    }
                     if serving_now.fetch_add(1, Ordering::AcqRel) >= MAX_FETCHES {
                         serving_now.fetch_sub(1, Ordering::AcqRel);
                         continue;
                     }
+                    let guard = ActiveFetch(serving_now.clone());
                     let offers = serving.clone();
-                    let done = serving_now.clone();
                     // One short-lived thread per fetch: a client that
-                    // connects and says nothing stalls only itself.
-                    let spawned = std::thread::Builder::new()
+                    // connects and says nothing stalls only itself. Dropping
+                    // the closure on a failed spawn or panic releases `guard`.
+                    let _ = std::thread::Builder::new()
                         .name("shared surface fetch".into())
                         // A failed fetch is the client's to report: it gets
                         // no surfaces and says why.
                         .spawn(move || {
+                            let _guard = guard;
                             let _ = serve(stream, &offers);
-                            done.fetch_sub(1, Ordering::AcqRel);
                         });
-                    if spawned.is_err() {
-                        serving_now.fetch_sub(1, Ordering::AcqRel);
-                    }
                 }
             })
             .context("could not start the shared surface service")?;
@@ -317,8 +358,10 @@ impl Exporter {
         &self.service
     }
 
-    /// Offer `surfaces` to whoever brings the returned token, once.
+    /// Offer `surfaces` (at most [`MAX_SLOTS`]) to whoever brings the returned
+    /// token, once.
     pub fn offer(&self, surfaces: Vec<Surface>) -> Token {
+        assert!(surfaces.len() <= MAX_SLOTS, "too many surfaces in a ring");
         let token = Token::random();
         self.offers.lock().unwrap().insert(token.0, surfaces);
         token
@@ -330,11 +373,31 @@ impl Exporter {
     }
 }
 
+struct ActiveFetch(Arc<AtomicUsize>);
+
+impl Drop for ActiveFetch {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn reopen_readonly(fd: RawFd) -> Result<OwnedFd> {
+    let path = std::ffi::CString::new(format!("/proc/self/fd/{fd}"))?;
+    // SAFETY: `/proc/self/fd/N` is a kernel magic link to our own memfd; open
+    // a separate read-only file description so the receiver cannot write it.
+    let raw = retry_eintr(|| unsafe {
+        libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) as isize
+    })
+    .context("could not reopen a shared surface read-only")?;
+    // SAFETY: `open` returned a new owned file descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
+}
+
 fn serve(mut stream: UnixStream, offers: &Mutex<HashMap<[u8; 16], Vec<Surface>>>) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     ensure!(
-        peer_uid(stream.as_raw_fd())? == unsafe { libc::getuid() },
+        same_user(stream.as_raw_fd())?,
         "a process of another user asked for shared surfaces"
     );
     let mut token = [0u8; 16];
@@ -350,7 +413,11 @@ fn serve(mut stream: UnixStream, offers: &Mutex<HashMap<[u8; 16], Vec<Surface>>>
         header.extend_from_slice(&surface.width().to_le_bytes());
         header.extend_from_slice(&surface.height().to_le_bytes());
     }
-    let fds: Vec<RawFd> = surfaces.iter().map(|s| s.0.fd.as_raw_fd()).collect();
+    let readonly: Vec<OwnedFd> = surfaces
+        .iter()
+        .map(|s| reopen_readonly(s.0.fd.as_raw_fd()))
+        .collect::<Result<_>>()?;
+    let fds: Vec<RawFd> = readonly.iter().map(AsRawFd::as_raw_fd).collect();
     send_with_fds(stream.as_raw_fd(), &header, &fds)
 }
 
@@ -368,9 +435,18 @@ fn peer_uid(fd: RawFd) -> Result<libc::uid_t> {
         )
     };
     if result != 0 {
-        return Err(std::io::Error::last_os_error()).context("could not check the client's user");
+        return Err(std::io::Error::last_os_error()).context("could not check the peer's user");
     }
+    ensure!(
+        (len as usize) >= size_of::<libc::ucred>(),
+        "short SO_PEERCRED response from the kernel"
+    );
     Ok(cred.uid)
+}
+
+fn same_user(fd: RawFd) -> Result<bool> {
+    // SAFETY: `geteuid` has no preconditions.
+    Ok(peer_uid(fd)? == unsafe { libc::geteuid() })
 }
 
 /// The control-message space for `count` descriptors.
@@ -379,36 +455,42 @@ fn space_for(count: usize) -> usize {
     unsafe { libc::CMSG_SPACE((count * size_of::<RawFd>()) as u32) as usize }
 }
 
+/// Zeroed ancillary-data storage aligned for `libc::cmsghdr` (never align-1).
+fn control_buffer(bytes: usize) -> Vec<std::mem::MaybeUninit<libc::cmsghdr>> {
+    let words = bytes.div_ceil(size_of::<libc::cmsghdr>());
+    std::iter::repeat_with(std::mem::MaybeUninit::zeroed)
+        .take(words)
+        .collect()
+}
+
 fn send_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> Result<()> {
-    let mut control = vec![0u8; space_for(fds.len().max(1))];
+    let control_len = space_for(fds.len());
+    let mut control = control_buffer(space_for(fds.len().max(1)));
     let mut iov = libc::iovec {
         iov_base: data.as_ptr() as *mut libc::c_void,
         iov_len: data.len(),
     };
-    // SAFETY: a msghdr over live buffers; the control message holds exactly
-    // `fds.len()` descriptors.
+    // SAFETY: a msghdr over live, `cmsghdr`-aligned buffers; the control
+    // message holds exactly `fds.len()` descriptors.
     unsafe {
         let mut message: libc::msghdr = std::mem::zeroed();
         message.msg_iov = &mut iov;
         message.msg_iovlen = 1;
         if !fds.is_empty() {
             message.msg_control = control.as_mut_ptr().cast();
-            message.msg_controllen = space_for(fds.len()) as _;
+            message.msg_controllen = control_len as _;
             let header = libc::CMSG_FIRSTHDR(&message);
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
             (*header).cmsg_len = libc::CMSG_LEN(size_of_val(fds) as u32) as _;
             std::ptr::copy_nonoverlapping(
-                fds.as_ptr(),
-                libc::CMSG_DATA(header).cast::<RawFd>(),
-                fds.len(),
+                fds.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(header),
+                size_of_val(fds),
             );
         }
-        let sent = libc::sendmsg(fd, &message, libc::MSG_NOSIGNAL);
-        if sent < 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("could not send the shared surfaces");
-        }
+        let sent = retry_eintr(|| libc::sendmsg(fd, &message, libc::MSG_NOSIGNAL))
+            .context("could not send the shared surfaces")?;
         ensure!(
             sent as usize == data.len(),
             "sent part of the shared surfaces' description"
@@ -420,29 +502,32 @@ fn send_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> Result<()> {
 /// Receive one message of at most `data.len()` bytes and up to `MAX_SLOTS`
 /// descriptors (owned by the caller from here on).
 fn receive_with_fds(fd: RawFd, data: &mut [u8]) -> Result<(usize, Vec<OwnedFd>)> {
-    let mut control = vec![0u8; space_for(MAX_SLOTS)];
+    let control_len = space_for(MAX_SLOTS);
+    let mut control = control_buffer(control_len);
     let mut iov = libc::iovec {
         iov_base: data.as_mut_ptr().cast(),
         iov_len: data.len(),
     };
     let mut fds = Vec::new();
-    // SAFETY: a msghdr over live buffers; every received descriptor is
-    // taken into an OwnedFd at once (closed on any error below).
+    // SAFETY: a msghdr over live, `cmsghdr`-aligned buffers; every received
+    // descriptor is taken into an OwnedFd at once (closed on any error below).
     let read = unsafe {
         let mut message: libc::msghdr = std::mem::zeroed();
         message.msg_iov = &mut iov;
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = control.len() as _;
-        let read = libc::recvmsg(fd, &mut message, libc::MSG_CMSG_CLOEXEC);
-        if read < 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("could not receive the shared surfaces");
-        }
+        let read = retry_eintr(|| {
+            message.msg_controllen = control_len as _;
+            message.msg_flags = 0;
+            libc::recvmsg(fd, &mut message, libc::MSG_CMSG_CLOEXEC)
+        })
+        .context("could not receive the shared surfaces")?;
         let mut header = libc::CMSG_FIRSTHDR(&message);
         while !header.is_null() {
             if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
-                let bytes = (*header).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                #[allow(clippy::unnecessary_cast)]
+                let bytes =
+                    ((*header).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
                 let data = libc::CMSG_DATA(header).cast::<RawFd>();
                 for index in 0..bytes / size_of::<RawFd>() {
                     fds.push(OwnedFd::from_raw_fd(data.add(index).read_unaligned()));
@@ -459,7 +544,8 @@ fn receive_with_fds(fd: RawFd, data: &mut [u8]) -> Result<(usize, Vec<OwnedFd>)>
 }
 
 /// Fetch the surfaces of the ring `token` was offered for, from `service`
-/// (the daemon's reply), within `timeout`.
+/// (the daemon's reply), within `timeout`. Returns an empty vector when the
+/// offer was already used or withdrawn.
 pub fn fetch(service: &str, token: Token, timeout: Duration) -> Result<Vec<Surface>> {
     let name = service
         .strip_prefix('@')
@@ -467,6 +553,10 @@ pub fn fetch(service: &str, token: Token, timeout: Duration) -> Result<Vec<Surfa
     let address = SocketAddr::from_abstract_name(name.as_bytes())?;
     let mut stream = UnixStream::connect_addr(&address)
         .with_context(|| format!("could not reach the shared surface service {service}"))?;
+    ensure!(
+        same_user(stream.as_raw_fd())?,
+        "the shared surface service belongs to another user"
+    );
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     stream.write_all(&token.0)?;
@@ -474,10 +564,14 @@ pub fn fetch(service: &str, token: Token, timeout: Duration) -> Result<Vec<Surfa
     let (read, fds) = receive_with_fds(stream.as_raw_fd(), &mut header)?;
     ensure!(read >= 4, "the shared surface service answered nothing");
     let count = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-    ensure!(
-        count > 0,
-        "the shared surface service had no ring for that token"
-    );
+    if count == 0 {
+        ensure!(
+            fds.is_empty(),
+            "the shared surface service sent {} descriptors for an empty reply",
+            fds.len()
+        );
+        return Ok(Vec::new());
+    }
     ensure!(
         count <= MAX_SLOTS && read >= 4 + count * 8 && fds.len() == count,
         "the shared surface service sent {} descriptors for {count} surfaces",
@@ -520,10 +614,23 @@ mod tests {
             .collect();
         surfaces[1].write(&next, 16, false).unwrap();
         assert_eq!(fetched[1].pixels(), &next[..]);
-        // Read-only on the client's side; a token works once.
+        // Read-only on the client's side (including the received fd); a token
+        // works once, and a used or withdrawn token returns an empty ring.
         assert!(fetched[0].write(&picture, 16, false).is_err());
-        let again = fetch(exporter.service(), token, Duration::from_secs(2)).unwrap_err();
-        assert!(format!("{again:#}").contains("no ring"), "{again:#}");
+        let flags = unsafe { libc::fcntl(fetched[0].0.fd.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+        assert!(
+            fetch(exporter.service(), token, Duration::from_secs(2))
+                .unwrap()
+                .is_empty()
+        );
+        let withdrawn = exporter.offer(surfaces);
+        exporter.withdraw(withdrawn);
+        assert!(
+            fetch(exporter.service(), withdrawn, Duration::from_secs(2))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -543,6 +650,19 @@ mod tests {
         let bgra = [10, 20, 30, 255, 40, 50, 60, 255];
         surface.write(&[bgra, bgra].concat(), 8, true).unwrap();
         assert_eq!(&surface.pixels()[..8], &[30, 20, 10, 255, 60, 50, 40, 255]);
+        assert!(surface.write(&rows, usize::MAX, false).is_err());
+        assert!(surface.write(surface.pixels(), 8, false).is_err());
         assert!(Surface::rgba(0, 4).is_err());
+        let unsealed = unsafe {
+            let raw = libc::memfd_create(
+                c"isocast-unsealed".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            );
+            assert!(raw >= 0);
+            let fd = OwnedFd::from_raw_fd(raw);
+            assert_eq!(libc::ftruncate(raw, 16), 0);
+            fd
+        };
+        assert!(Surface::received(unsealed, 2, 2).is_err());
     }
 }

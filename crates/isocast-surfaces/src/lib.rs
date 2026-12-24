@@ -155,4 +155,68 @@ mod tests {
         let err = Token::parse("xyz").unwrap_err().to_string();
         assert!(err.contains("32 hex digits"), "{err}");
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mach_reply_validation_and_service_names() {
+        use crate::mac::{
+            REFUSED, REPLY, ReplyBuffer, parse_reply, reply_is_valid, send_retained_rights,
+            service_name,
+        };
+        use mach2::message::{
+            MACH_MSG_OOL_DESCRIPTOR, MACH_MSG_PORT_DESCRIPTOR, MACH_MSG_SUCCESS,
+            MACH_MSG_TYPE_MOVE_RECEIVE, MACH_MSG_TYPE_MOVE_SEND, MACH_MSGH_BITS_COMPLEX,
+            MACH_SEND_INTERRUPTED, MACH_SEND_INVALID_DEST, MACH_SEND_INVALID_RIGHT,
+            MACH_SEND_TIMED_OUT, mach_msg_body_t, mach_msg_header_t, mach_msg_port_descriptor_t,
+        };
+
+        let first = service_name();
+        let second = service_name();
+        assert_ne!(first, second);
+        assert!(first.len() < 128);
+
+        assert!(send_retained_rights(MACH_SEND_INVALID_DEST));
+        assert!(send_retained_rights(MACH_SEND_TIMED_OUT));
+        assert!(send_retained_rights(MACH_SEND_INTERRUPTED));
+        assert!(!send_retained_rights(MACH_SEND_INVALID_RIGHT));
+        assert!(!send_retained_rights(MACH_MSG_SUCCESS));
+
+        let min = size_of::<mach_msg_header_t>() + size_of::<mach_msg_body_t>();
+        let desc = size_of::<mach_msg_port_descriptor_t>();
+
+        let mut refused: ReplyBuffer = unsafe { std::mem::zeroed() };
+        refused.reply.header.msgh_id = REFUSED;
+        refused.reply.header.msgh_size = size_of::<mach_msg_header_t>() as u32;
+        assert!(parse_reply(&mut refused).unwrap().is_empty());
+
+        let mut buf: ReplyBuffer = unsafe { std::mem::zeroed() };
+        buf.reply.header.msgh_id = REPLY;
+        buf.reply.header.msgh_bits = MACH_MSGH_BITS_COMPLEX;
+        buf.reply.header.msgh_size = min as u32;
+        assert_eq!(reply_is_valid(&buf.reply), Some(0));
+        assert!(parse_reply(&mut buf).unwrap().is_empty());
+        let reply = &mut buf.reply;
+
+        reply.body.msgh_descriptor_count = 1;
+        reply.header.msgh_size = (min + desc) as u32;
+        reply.ports[0].type_ = MACH_MSG_PORT_DESCRIPTOR as u8;
+        reply.ports[0].disposition = MACH_MSG_TYPE_MOVE_SEND as u8;
+        assert_eq!(reply_is_valid(reply), Some(1));
+
+        // 16-byte OOL size mismatch, OOL descriptor type, and non-send disposition.
+        reply.header.msgh_size = (min + 16) as u32;
+        assert_eq!(reply_is_valid(reply), None);
+        reply.header.msgh_size = (min + desc) as u32;
+        reply.ports[0].type_ = MACH_MSG_OOL_DESCRIPTOR as u8;
+        assert_eq!(reply_is_valid(reply), None);
+        reply.ports[0].type_ = MACH_MSG_PORT_DESCRIPTOR as u8;
+        reply.ports[0].disposition = MACH_MSG_TYPE_MOVE_RECEIVE as u8;
+        assert_eq!(reply_is_valid(reply), None);
+        reply.ports[0].disposition = MACH_MSG_TYPE_MOVE_SEND as u8;
+        reply.header.msgh_voucher_port = 1;
+        assert_eq!(reply_is_valid(reply), None);
+        reply.header.msgh_voucher_port = 0;
+        reply.header.msgh_remote_port = 1;
+        assert_eq!(reply_is_valid(reply), None);
+    }
 }

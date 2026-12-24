@@ -8,11 +8,28 @@ use windows_sys::Win32::Globalization::{LCMAP_UPPERCASE, LCMapStringEx};
 
 use super::last_error;
 
+fn reject_unc(path: &Path) -> io::Result<()> {
+    use std::path::{Component, Prefix};
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pipe path must be a local disk path, not a UNC or device path",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn pipe_name(path: &Path, sid: &[u8]) -> io::Result<Vec<u16>> {
+    // Reject UNC and device-namespace paths before canonicalizing the parent,
+    // so a crafted endpoint cannot trigger an outbound SMB/NTLM probe or hang.
+    reject_unc(path)?;
     // Resolve relative paths, separators and dot components once. Resolve the
     // existing parent (junctions, symlinks, short names and verbatim prefixes),
     // not the logical socket itself: Windows never creates that file.
     let absolute = std::path::absolute(path)?;
+    reject_unc(&absolute)?;
     let file_name = absolute.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "pipe path needs a file name")
     })?;
@@ -20,6 +37,7 @@ pub(super) fn pipe_name(path: &Path, sid: &[u8]) -> io::Result<Vec<u16>> {
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pipe path needs a parent"))?;
     let normalized = parent.canonicalize()?.join(file_name);
+    reject_unc(&normalized)?;
     let wide: Vec<u16> = normalized.as_os_str().encode_wide().collect();
     if wide.contains(&0) {
         return Err(io::Error::new(
