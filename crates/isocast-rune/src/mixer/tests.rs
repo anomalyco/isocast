@@ -415,3 +415,177 @@ fn a_fast_second_press_on_mute_never_unmutes() {
     later();
     assert_eq!(press(&mut desk), Some(false));
 }
+
+#[test]
+fn leaving_monitor_only_mutes_and_muting_solo_keeps_others_muted() {
+    let mut desk = Desk::new();
+    desk.setup["sources"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "music", "name": "Music", "kind": "tone", "frequency": 220}));
+    desk.setup["sources"][3]["audio"] = json!({"monitor": "monitor_only"});
+    desk.changed("v1");
+    desk.calls.clear();
+
+    desk.click("mixer:monitor:mic");
+    let (id, params) = desk.asks("apply");
+    assert_eq!(
+        params["patch"],
+        json!({"sources": [{"id": "mic", "audio": {"monitor": "off", "muted": true}}]})
+    );
+    desk.setup["sources"][3]["audio"] = json!({"muted": true});
+    desk.revision += 1;
+    desk.answer(
+        id,
+        json!({"revision": desk.revision, "changes": [], "notes": []}),
+    );
+
+    desk.setup["sources"][3]["audio"] = json!({});
+    desk.changed("v2");
+    desk.calls.clear();
+    desk.click("mixer:S:music");
+    let (id, params) = desk.asks("apply");
+    assert_eq!(
+        params["patch"],
+        json!({"sources": [{"id": "mic", "audio": {"muted": true}}]})
+    );
+    desk.setup["sources"][3]["audio"] = json!({"muted": true});
+    desk.revision += 1;
+    desk.answer(
+        id,
+        json!({"revision": desk.revision, "changes": [], "notes": []}),
+    );
+
+    desk.calls.clear();
+    desk.click("mixer:M:music");
+    let (id, params) = desk.asks("apply");
+    assert_eq!(
+        params["patch"],
+        json!({"sources": [{"id": "music", "audio": {"muted": true}}]})
+    );
+    desk.setup["sources"][4]["audio"] = json!({"muted": true});
+    desk.revision += 1;
+    desk.answer(
+        id,
+        json!({"revision": desk.revision, "changes": [], "notes": []}),
+    );
+    desk.shows("End Solo");
+
+    desk.calls.clear();
+    desk.click("mixer:clear-solo");
+    let (_, params) = desk.asks("apply");
+    assert_eq!(
+        params["patch"],
+        json!({"sources": [
+            {"id": "mic", "audio": {"muted": false}},
+            {"id": "music", "audio": {"muted": false}},
+        ]})
+    );
+}
+
+#[test]
+fn a_stopped_iso_file_stays_visible_until_dismissed_or_the_next_take() {
+    use isocast_protocol::manifest::{
+        VideoFaultKind, VideoIncident, VideoRecovery, VideoRecoveryScope, VideoRecoveryState,
+    };
+
+    let mut desk = Desk::new();
+    let files = json!([
+        {"source": "program", "frames": 10, "dropped_frames": 0, "audio_dropouts": 0, "output_active": true},
+        {"source": "camera", "frames": 0, "dropped_frames": 0, "audio_dropouts": 0, "output_active": false},
+    ]);
+    desk.status = json!({
+        "state": "recording",
+        "session": "take-1",
+        "scene": "main",
+        "cover": {"on": false},
+        "live": {"elapsed_seconds": 2., "files": files},
+    });
+    desk.wait(4.);
+    // `output_active: false` alone happens before the first packet.
+    desk.hides("Camera file ended");
+
+    let recovery = VideoRecovery {
+        incident_count: 1,
+        history_limited: false,
+        incidents: vec![VideoIncident {
+            incident_id: 7,
+            scope: VideoRecoveryScope::Output,
+            owner_id: "camera".into(),
+            state: VideoRecoveryState::EndedEarly,
+            fault_kind: VideoFaultKind::WriterFailed,
+            attempts_started: 1,
+            reason: "disk stall".into(),
+            fps: 30,
+            first_lost_slot: 60,
+            end_slot_exclusive: 90,
+            lost_slots: 30,
+            rollover: None,
+        }],
+    };
+    desk.status["live"]["video_recovery"] = json!(recovery);
+    let live = desk.status["live"].clone();
+    desk.event(json!({"type": "status", "live": live}));
+    desk.shows("Camera file ended at");
+    desk.shows("disk stall");
+    desk.shows("Camera file ended early");
+    desk.wait(15.);
+    desk.shows("Camera file ended at");
+
+    desk.rt
+        .update(|s, _| s.open_dialog("controls:recording", ""));
+    desk.settle();
+    desk.shows("Ended early ·");
+    desk.rt.update(|s, _| s.close_dialog());
+    desk.settle();
+
+    desk.click("alert:ended:recording:file:camera:dismiss");
+    desk.wait(4.);
+    desk.hides("Camera file ended at");
+
+    desk.status["session"] = json!("take-2");
+    desk.event(json!({"type": "started", "files": [], "session": "take-2"}));
+    desk.shows("Camera file ended at");
+
+    desk.status["session"] = json!("take-3");
+    desk.status["live"]["video_recovery"] = Value::Null;
+    desk.event(json!({"type": "started", "files": [], "session": "take-3"}));
+    desk.hides("Camera file ended at");
+}
+
+#[test]
+fn ended_alerts_prefer_recording_and_newest_and_reopen_on_new_stop_kind() {
+    let mut desk = Desk::new();
+    desk.rt.update(|s, _| {
+        crate::alerts::ended(s, "stream:1", "Stream 1", "");
+        crate::alerts::ended(s, "stream:2", "Stream 2", "");
+        crate::alerts::ended(s, "stream:3", "Stream 3", "");
+        crate::alerts::ended(s, crate::alerts::RECORDING, "Your recording", "full");
+        crate::alerts::ended(s, "stream:4", "Stream 4", "");
+    });
+    desk.settle();
+    desk.shows("Your recording ended at");
+    desk.shows("Stream 4 ended at");
+    desk.shows("Stream 3 ended at");
+    desk.hides("Stream 2 ended at");
+    desk.hides("Stream 1 ended at");
+    desk.click("alert:ended:recording:dismiss");
+    desk.shows("Stream 2 ended at");
+
+    let mut desk = Desk::new();
+    desk.status["scene"] = json!("main");
+    desk.status["stream"] = json!({"id": "main", "service": "twitch",
+        "server": "rtmp://127.0.0.1/live", "state": "live", "enabled": true, "key_set": true});
+    desk.wait(4.);
+    desk.event(json!({"type": "source_changed", "status": {
+        "source": "camera", "state": "running",
+        "warning": isocast_protocol::api::STILL_HOLDING_PICTURE,
+    }}));
+    desk.shows("Camera is frozen");
+    desk.click("alert:stopped:camera:dismiss");
+    desk.hides("Camera is frozen");
+    desk.event(json!({"type": "source_changed", "status": {
+        "source": "camera", "state": "failed", "error": "it broke",
+    }}));
+    desk.shows("Camera stopped sending pictures. Trying again.");
+}

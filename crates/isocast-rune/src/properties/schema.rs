@@ -489,4 +489,130 @@ mod tests {
             &["linear", "ease_in", "ease_out", "ease_in_out"].map(|name| json!(name))
         );
     }
+
+    #[test]
+    fn defaults_keep_capture_targets_and_exclusions() {
+        for (kind, name) in [
+            ("display", "display"),
+            ("application", "display"),
+            ("window", "title"),
+            ("microphone", "device"),
+            ("camera", "device_name"),
+            ("camera", "device_model"),
+            ("microphone", "device_name"),
+            ("microphone", "device_model"),
+            ("system_audio", "exclude"),
+        ] {
+            let field = kind_fields("Source", kind)
+                .into_iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing {kind}.{name}"));
+            assert!(
+                !super::super::resettable(kind, &field),
+                "{kind}.{name} must not be cleared by Defaults"
+            );
+        }
+        assert!(
+            kind_fields("Source", "system_audio")
+                .iter()
+                .all(|f| !super::super::resettable("system_audio", f))
+        );
+    }
+
+    #[test]
+    fn hidden_answered_keeps_other_pending_draft_entries() {
+        use super::super::hidden;
+        let mut state = super::super::State {
+            original: json!({
+                "id": "d",
+                "kind": "display",
+                "hidden_apps": [{"id": "com.x", "name": "X"}],
+            }),
+            source: json!({
+                "id": "d",
+                "kind": "display",
+                "hidden_apps": [
+                    {"name": "A", "path": "/Applications/A.app"},
+                    {"name": "B", "path": "/Applications/B.app"},
+                ],
+            }),
+            ..Default::default()
+        };
+        let step = hidden::Step::Hide("/Applications/A.app".into());
+        hidden::answered(
+            &mut state,
+            "d",
+            Some(&step),
+            json!({
+                "revision": 2,
+                "sources": [{
+                    "source": "d",
+                    "hidden_apps": [
+                        {"id": "com.x", "name": "X"},
+                        {"id": "com.a", "name": "A"},
+                    ],
+                }],
+            }),
+        );
+        assert_eq!(
+            state.original["hidden_apps"],
+            json!([{"id": "com.x", "name": "X"}, {"id": "com.a", "name": "A"}])
+        );
+        assert_eq!(
+            state.source["hidden_apps"],
+            json!([
+                {"id": "com.a", "name": "A"},
+                {"name": "B", "path": "/Applications/B.app"},
+            ])
+        );
+    }
+
+    #[test]
+    fn browser_control_audio_syncs_routes_and_sidechains() {
+        let mut raw = serde_json::to_value(
+            isocast_protocol::Setup::from_toml(include_str!(
+                "../../../../scripts/screenshots/offscreen.toml"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        raw["sources"].as_array_mut().unwrap().push(json!({
+            "id": "web",
+            "kind": "browser",
+            "url": "https://example.com",
+            "control_audio": true,
+        }));
+        raw["sources"][3]["audio_filters"] =
+            json!([{"kind": "compressor", "sidechain_source": "web"}]);
+        raw["recording"]["program"]["audio"] = json!(["mic", "web"]);
+        raw["recording"]["iso"]["audio"] = json!(["mic", "web"]);
+        raw["recording"]["iso"]["source_audio"] = json!({
+            "web": ["web", "mic"],
+            "camera": ["web"],
+        });
+        let setup = isocast_protocol::Setup::from_value(raw).unwrap();
+        let mut patch = json!({});
+        let extra = super::super::sync_browser_audio(&setup, "web", false, &mut patch);
+        assert_eq!(patch["recording"]["program"]["audio"], json!(["mic"]));
+        assert_eq!(patch["recording"]["iso"]["audio"], json!(["mic"]));
+        assert_eq!(
+            patch["recording"]["iso"]["source_audio"],
+            json!({"web": ["mic"], "camera": []})
+        );
+        assert_eq!(
+            extra,
+            vec![
+                json!({"id": "mic", "audio_filters": [{"kind": "compressor", "sidechain_source": null}]})
+            ]
+        );
+
+        let mut on_setup = setup;
+        on_setup.recording.program.audio = vec!["mic".into()];
+        let mut on_patch = json!({});
+        assert!(super::super::sync_browser_audio(&on_setup, "web", true, &mut on_patch).is_empty());
+        assert_eq!(
+            on_patch["recording"]["program"]["audio"],
+            json!(["mic", "web"])
+        );
+    }
 }

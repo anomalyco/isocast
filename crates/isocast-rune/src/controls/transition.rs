@@ -66,6 +66,17 @@ fn patch(from: &Value, to: &Value) -> Value {
     let (Some(from), Some(to)) = (from.as_object(), to.as_object()) else {
         return to.clone();
     };
+    // `merge_patch` strips non-envelope keys when `kind` changes, so send the
+    // full target object to keep equal fields like `duration_ms` and `easing`.
+    if matches!(
+        (
+            from.get("kind").and_then(Value::as_str),
+            to.get("kind").and_then(Value::as_str),
+        ),
+        (Some(old), Some(new)) if old != new
+    ) {
+        return Value::Object(to.clone());
+    }
     let mut out = json!({});
     for key in from.keys().filter(|k| !to.contains_key(*k)) {
         out[key] = Value::Null;
@@ -79,11 +90,9 @@ fn patch(from: &Value, to: &Value) -> Value {
 }
 
 fn set_duration(s: &mut App, ms: u32) {
+    let ms = ms.clamp(1, MAX_TRANSITION_MS);
     if ready(s) && timed(s) && ms != duration(s) {
-        s.edit_live(
-            json!({"transition":{"duration_ms":ms.min(MAX_TRANSITION_MS)}}),
-            "transition-ms",
-        );
+        s.edit_live(json!({"transition":{"duration_ms":ms}}), "transition-ms");
     }
 }
 
@@ -95,8 +104,8 @@ fn commit_duration(s: &mut App) {
         return;
     }
     match input.trim().parse::<u32>() {
-        Ok(ms) if ms <= MAX_TRANSITION_MS => set_duration(s, ms),
-        _ => s.error("Enter a duration from 0 to 10,000 ms."),
+        Ok(ms) if (1..=MAX_TRANSITION_MS).contains(&ms) => set_duration(s, ms),
+        _ => s.error("Enter a duration from 1 to 10,000 ms."),
     }
 }
 
@@ -136,10 +145,10 @@ fn duration_row(s: &App) -> El {
                 ))
                 .child(enabled(
                     kit::icon("trans-shorter", "chevron-down", "Decrease by 50 ms", |s| {
-                        set_duration(s, duration(s).saturating_sub(50));
+                        set_duration(s, duration(s).saturating_sub(50).max(1));
                     })
                     .size(20., 15.),
-                    ms > 0,
+                    ms > 1,
                 )),
         );
     group = group.on_focus_within_change(|s: &mut App, focused, _| {
@@ -289,7 +298,7 @@ fn choose_preset(s: &mut App, label: &str) {
         && let Some(preset) = setup.transition_presets.get(label)
         && preset != &setup.transition
     {
-        let target = json!(preset);
+        let target = isocast_protocol::to_json(preset).unwrap_or_else(|_| json!(preset));
         select(s, target);
     } else {
         s.close_dialog();

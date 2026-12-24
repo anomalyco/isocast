@@ -457,9 +457,13 @@ fn offset(item: &mut Value, dx: i64, dy: i64) -> Option<()> {
     Some(())
 }
 
-// Siblings move as one edit. Their new parent occupies the frontmost
-// member's slot; rects are in parent pixels, not canvas coordinates.
-pub(super) fn group(s: &mut App, path: &str, into: Option<&str>) {
+pub(super) fn unlocked(s: &App, path: &str) -> bool {
+    current(s)
+        .and_then(|(_, scene)| model::item_chain(scene, path))
+        .is_some_and(|chain| chain.iter().all(|i| !i.locked))
+}
+
+fn group_members<'a>(s: &'a App, path: &'a str) -> Vec<&'a str> {
     let at = parent(path);
     let mut members = vec![path];
     if super::marks_active(s) && s.sources.marked.iter().any(|v| v == path) {
@@ -469,6 +473,24 @@ pub(super) fn group(s: &mut App, path: &str, into: Option<&str>) {
             }
         }
     }
+    members
+}
+
+pub(super) fn can_group(s: &App, path: &str, into: Option<&str>) -> bool {
+    let at = parent(path);
+    group_members(s, path).into_iter().all(|m| unlocked(s, m))
+        && into.is_none_or(|id| unlocked(s, &path_in(at, id)))
+}
+
+// Siblings move as one edit. Their new parent occupies the frontmost
+// member's slot; rects are in parent pixels, not canvas coordinates.
+pub(super) fn group(s: &mut App, path: &str, into: Option<&str>) {
+    if !can_group(s, path, into) {
+        s.error("Unlock the item and its group before grouping.");
+        return;
+    }
+    let at = parent(path);
+    let members = group_members(s, path);
     let id = into.map_or_else(|| model::new_id("Group", taken(s)), str::to_owned);
     let mut paths = members
         .iter()
@@ -543,16 +565,24 @@ pub(super) fn group(s: &mut App, path: &str, into: Option<&str>) {
 }
 
 pub(super) fn ungroup(s: &mut App, path: &str) {
+    if !unlocked(s, path) {
+        s.error("Unlock the group before ungrouping it.");
+        return;
+    }
     let change = change_list(s, parent(path), |items| {
         let i = index(items, path)?;
         let group = items.remove(i);
         if !group["source"].is_null() || !group["scene"].is_null() || !group["content"].is_null() {
             return None;
         }
+        let hidden = group["visible"] == false;
         let r = rect(&group)?;
         let mut children = group["children"].as_array()?.clone();
         for child in &mut children {
             offset(child, r.x.into(), r.y.into())?;
+            if hidden {
+                child["visible"] = json!(false);
+            }
         }
         items.splice(i..i, children);
         Some(())

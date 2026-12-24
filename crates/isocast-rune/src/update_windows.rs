@@ -29,6 +29,7 @@ const FEED: &str =
 const RELEASE_KEY: &str = include_str!("../../../scripts/sparkle/public-ed-key.txt");
 static API: OnceLock<Api> = OnceLock::new();
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
+static STOPPING: AtomicBool = AtomicBool::new(false);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 struct Configuration {
@@ -292,23 +293,36 @@ fn explain(error: String) {
     host::warning("Update waiting", error);
 }
 
+struct StopGuard;
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        STOPPING.store(false, Ordering::SeqCst);
+    }
+}
+
 extern "C" fn aborted() {
     INSTALLING.store(false, Ordering::SeqCst);
-    daemon::NO_LAUNCH.store(false, Ordering::SeqCst);
+    if !STOPPING.load(Ordering::SeqCst) {
+        daemon::NO_LAUNCH.store(false, Ordering::SeqCst);
+    }
 }
 
 extern "C" fn can_shutdown() -> i32 {
+    if STOPPING.swap(true, Ordering::SeqCst) {
+        return 0;
+    }
+    let _guard = StopGuard;
     std::panic::catch_unwind(|| {
-        if daemon::NO_LAUNCH.swap(true, Ordering::SeqCst) {
-            return 0;
-        }
+        daemon::NO_LAUNCH.store(true, Ordering::SeqCst);
         match Client::shutdown_if_idle() {
             Ok(()) => {
                 INSTALLING.store(true, Ordering::SeqCst);
                 1
             }
             Err(error) => {
-                aborted();
+                INSTALLING.store(false, Ordering::SeqCst);
+                daemon::NO_LAUNCH.store(false, Ordering::SeqCst);
                 explain(format!(
                     "The engine must be idle before updating: {error:#}"
                 ));
@@ -317,13 +331,16 @@ extern "C" fn can_shutdown() -> i32 {
         }
     })
     .unwrap_or_else(|_| {
-        aborted();
+        INSTALLING.store(false, Ordering::SeqCst);
+        daemon::NO_LAUNCH.store(false, Ordering::SeqCst);
         0
     })
 }
 
 extern "C" fn shutdown() {
-    host::quit();
+    if staged() {
+        host::quit();
+    }
 }
 
 fn locked_installer(path: &Path) -> Result<File> {

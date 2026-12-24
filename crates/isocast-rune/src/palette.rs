@@ -363,7 +363,7 @@ fn untyped(s: &App, mut all: Vec<Item>) -> Vec<Item> {
     all.retain(Item::ready);
     let used = |item: &Item| {
         let mut recent = s.palette.recent.iter().take(RECENT);
-        let at = recent.position(|used| !item.running && used == item.subject());
+        let at = recent.position(|used| !item.running && !item.careful && used == item.subject());
         at.unwrap_or(RECENT)
     };
     all.sort_by_cached_key(used);
@@ -422,8 +422,9 @@ fn answers(query: &mut find::Query, all: Vec<Item>) -> (Vec<Item>, bool) {
     // when nothing else answers it.
     let vague = query.one_word();
     let sure = found.first().is_some_and(|first| {
-        let meant = found.iter().find(|a| !a.item.ready());
-        let meant = meant.filter(|a| a.score.asked || a.score.named);
+        let meant = found
+            .iter()
+            .find(|a| !a.item.ready() && (a.score.asked || a.score.named));
         (first.score.asked || !first.item.careful || !vague)
             && (first.score.verb || !first.item.verb)
             && (!first.item.ready() || meant.is_none_or(|a| a.points <= first.points))
@@ -629,10 +630,8 @@ fn key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 pub fn is_shortcut(event: &KeyEvent) -> bool {
-    let mods = event.mods;
-    // Control-K cuts to the end of a line on the Mac.
-    let alone = !mods.shift && !mods.alt && !mods.logo && !(mods.ctrl && cfg!(target_os = "macos"));
-    event.is_command('k') && alone
+    // Control-K cuts to the end of a line on the Mac; `logo` is Command there.
+    !event.mods.shift && crate::desktop::plain_command(event.mods) && event.is_command('k')
 }
 
 /// Before anything that has focus: the shortcut, and what is left of an Enter

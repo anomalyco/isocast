@@ -132,13 +132,17 @@ fn recording(d: &Draft) -> Group {
             .map(|(q, _)| *q);
         let presets = choices("quality", selected, presets, |d, preset| {
             let q = EncoderQuality::Preset(preset);
-            d.setup.recording.program.encoder.quality = q;
-            let iso = &mut d.setup.recording.iso.encoder;
-            iso.quality = q;
-            // Incredible HEVC promotes an omitted depth to 10. Only the
-            // Mac engine captures screens at that depth.
-            if engine::os() != EngineOs::Macos && iso.bit_depth.is_none() && iso.depth() == 10 {
-                iso.bit_depth = Some(8);
+            if program_quality(&d.setup.recording) {
+                d.setup.recording.program.encoder.quality = q;
+            }
+            if iso_quality(&d.setup.recording) {
+                let iso = &mut d.setup.recording.iso.encoder;
+                iso.quality = q;
+                // Incredible HEVC promotes an omitted depth to 10. Only the
+                // Mac engine captures screens at that depth.
+                if engine::os() != EngineOs::Macos && iso.bit_depth.is_none() && iso.depth() == 10 {
+                    iso.bit_depth = Some(8);
+                }
             }
         });
         rows.push(at(
@@ -162,6 +166,9 @@ fn recording(d: &Draft) -> Group {
         r.keep_free_gb = b.keep_free_gb;
         r.program.encoder.quality = b.program.encoder.quality;
         r.iso.encoder.quality = b.iso.encoder.quality;
+        if engine::os() != EngineOs::Macos && b.iso.encoder.bit_depth.is_none() {
+            r.iso.encoder.bit_depth = None;
+        }
     });
     Group::new("Recording", rows)
         .action(reset)
@@ -346,12 +353,8 @@ fn encoder(d: &Draft, iso: bool) -> Vec<Row> {
         ),
     );
     rows.push(at(format_id, format));
-    let promoted =
-        !iso && rec.program.encoder.quality == EncoderQuality::Preset(QualityPreset::Incredible);
     let control = if codec == Codec::H264 {
         kit::muted("8-bit only")
-    } else if promoted {
-        kit::muted("10-bit at Incredible quality")
     } else if iso && os != EngineOs::Macos && depth == 8 {
         kit::muted("8-bit screen capture")
     } else {
@@ -366,7 +369,16 @@ fn encoder(d: &Draft, iso: bool) -> Vec<Row> {
                 if iso {
                     d.setup.recording.iso.encoder.bit_depth = Some(v);
                 } else {
-                    d.setup.recording.program.encoder.bit_depth = v;
+                    let encoder = &mut d.setup.recording.program.encoder;
+                    encoder.bit_depth = v;
+                    // `Preset(Incredible)` promotes 8-bit HEVC to 10-bit on
+                    // load; numeric 100 preserves an explicit 8-bit choice.
+                    if v == 8
+                        && encoder.codec == Codec::Hevc
+                        && encoder.quality == EncoderQuality::Preset(QualityPreset::Incredible)
+                    {
+                        encoder.quality = EncoderQuality::Value(100);
+                    }
                 }
             },
         )

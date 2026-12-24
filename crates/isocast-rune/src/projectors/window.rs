@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use isocast_client::Engine;
@@ -21,6 +21,8 @@ use crate::{App, engine};
 
 const OWNER: &str = "ISOCAST_PROJECTOR_ID";
 const PLACEMENT: rune::WakeKey = rune::WakeKey::new(u64::from_be_bytes(*b"isoprjpl"));
+const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+const FULLSCREEN_GRACE: f64 = 2.5;
 
 pub(super) struct Child {
     updates: Sender<Projectors>,
@@ -101,9 +103,24 @@ fn run(engine: &str, id: &str, target: &str, rx: Receiver<Projectors>) -> Result
         }
     }
     drop(input);
-    let status = child.wait()?;
+    let status = wait_or_kill(&mut child)?;
     ensure!(status.success(), "projector exited with {status}");
     Ok(())
+}
+
+fn wait_or_kill(child: &mut std::process::Child) -> io::Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + EXIT_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            return child.wait();
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(25)));
+    }
 }
 
 fn listen(id: String, waker: Option<Waker>) -> Receiver<Projectors> {
@@ -180,6 +197,7 @@ pub(super) struct Viewer {
     title: String,
     native: Option<WindowPlacement>,
     enter_on: Option<((i32, i32), (u32, u32))>,
+    pending_fullscreen: Option<f64>,
     report_at: Option<f64>,
 }
 
@@ -205,6 +223,7 @@ impl Viewer {
         let place = &self.projector.insert(p).placement;
         if moved {
             self.enter_on = None;
+            self.pending_fullscreen = None;
             if !place.fullscreen {
                 tx.set_full_screen(false);
                 if let Some(frame) = place.frame {
@@ -226,8 +245,8 @@ impl Viewer {
     }
 
     fn schedule_report(&mut self, tx: &mut Tx, entered: bool) {
-        // Give a native full-screen exit and move time to finish. Pin
-        // F/double-click immediately; only window drags need debouncing.
+        // Give a native full-screen exit, move or queued entry time to finish.
+        // Pin F/double-click immediately; only window drags need debouncing.
         let delay = if self.enter_on.is_some() {
             2.0
         } else if entered {
@@ -235,7 +254,10 @@ impl Viewer {
         } else {
             0.5
         };
-        let at = tx.clock() + delay;
+        let mut at = tx.clock() + delay;
+        if let Some(until) = self.pending_fullscreen {
+            at = at.max(until);
+        }
         self.report_at = Some(at);
         tx.wake_at_key(PLACEMENT, at);
     }
@@ -253,6 +275,9 @@ impl Viewer {
     // can take the old coordinates while the window is in flight.
     fn enter(&mut self, tx: &mut Tx) {
         let Some(id) = self.named_target() else {
+            if !self.native.is_some_and(|n| n.full_screen) {
+                self.pending_fullscreen = Some(tx.clock() + FULLSCREEN_GRACE);
+            }
             tx.set_full_screen(true);
             return;
         };
@@ -266,6 +291,9 @@ impl Viewer {
         let at = (d.position, d.size);
         if screens.len() == 1 || self.native.and_then(|n| n.display) == Some(at) {
             self.enter_on = None;
+            if !self.native.is_some_and(|n| n.full_screen) {
+                self.pending_fullscreen = Some(tx.clock() + FULLSCREEN_GRACE);
+            }
             tx.set_full_screen(true);
             return;
         }
@@ -493,6 +521,9 @@ pub fn placement(s: &mut App, native: WindowPlacement, tx: &mut Tx) -> bool {
     }
     let previous = v.native.replace(native);
     let was_full = previous.is_some_and(|p| p.full_screen);
+    if native.full_screen {
+        v.pending_fullscreen = None;
+    }
     if v.enter_on.is_some() {
         if !native.full_screen && (was_full || native.display == v.enter_on) {
             v.enter(tx);
@@ -567,6 +598,7 @@ pub(super) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 tx.quit();
                 return false;
             }
+            v.pending_fullscreen = None;
             v.report_at = None;
             let Some(placement) = v.measured(&p.placement) else {
                 tx.quit();

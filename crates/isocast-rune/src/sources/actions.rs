@@ -196,10 +196,10 @@ pub(super) fn menu(s: &App) -> El {
                 items::clip,
             ));
         }
-        if group(item) && !item.children.is_empty() && item.rect.is_some() {
+        if unlocked && group(item) && !item.children.is_empty() && item.rect.is_some() {
             commands.push(action("ungroup", "Ungroup", items::ungroup));
         }
-        if item.rect.is_some() {
+        if item.rect.is_some() && items::can_group(s, path, None) {
             let multiple = marks_active(s) && s.sources.marked.contains(path);
             commands.push(action(
                 "group",
@@ -212,7 +212,10 @@ pub(super) fn menu(s: &App) -> El {
             ));
             let parent = items::parent(path);
             let siblings = item_at(s, parent).map_or(&scene.items, |i| &i.children);
-            for sibling in siblings.iter().filter(|i| group(i) && i.rect.is_some()) {
+            for sibling in siblings
+                .iter()
+                .filter(|i| group(i) && i.rect.is_some() && !i.locked)
+            {
                 let Some(id) = sibling.key() else { continue };
                 let other = items::path_in(parent, id);
                 if other == *path || (multiple && s.sources.marked.contains(&other)) {

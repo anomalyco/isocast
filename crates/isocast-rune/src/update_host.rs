@@ -10,7 +10,7 @@ static MAIN: OnceLock<(mpsc::Sender<Action>, rune::Waker)> = OnceLock::new();
 pub struct Host {
     actions: Option<mpsc::Receiver<Action>>,
     #[cfg(target_os = "macos")]
-    next_check: f64,
+    armed: bool,
 }
 
 pub fn start(s: &mut App, wake: rune::Waker) {
@@ -43,14 +43,16 @@ pub fn poll(s: &mut App, _tx: &mut rune::Tx) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        BUSY.set(update::busy(&s.session));
-        if s.now >= s.updater.next_check {
-            s.updater.next_check = s.now + 1.;
-            update::tick(&s.session);
+        const WAKE: rune::WakeKey = rune::WakeKey::new(u64::from_be_bytes(*b"isoupd01"));
+        BUSY.set(update::check_busy(&s.session));
+        update::tick(&s.session);
+        if let Some(delay) = update::next_wake() {
+            s.updater.armed = true;
+            _tx.wake_at_key(WAKE, s.now + delay.as_secs_f64());
+        } else if s.updater.armed {
+            s.updater.armed = false;
+            _tx.cancel_wake(WAKE);
         }
-        _tx.wake_after(std::time::Duration::from_secs_f64(
-            s.updater.next_check - s.now,
-        ));
     }
     changed
 }

@@ -70,13 +70,50 @@ impl Entry {
     }
 
     fn pressed(&self, e: &KeyEvent) -> bool {
-        [self.keys, self.more_keys].into_iter().any(|keys| {
-            let bare = keys.strip_prefix("shift+");
-            let key = bare.unwrap_or(keys).chars().next();
-            key.is_some_and(|key| {
-                e.is_command(key) && (!key.is_alphabetic() || e.mods.shift == bare.is_some())
+        plain_command(e.mods)
+            && [self.keys, self.more_keys].into_iter().any(|keys| {
+                let bare = keys.strip_prefix("shift+");
+                let key = bare.unwrap_or(keys).chars().next();
+                key.is_some_and(|key| {
+                    e.is_command(key) && (!key.is_alphabetic() || e.mods.shift == bare.is_some())
+                })
             })
-        })
+    }
+}
+
+/// No modifier beyond the platform's command key (and optionally Shift) is
+/// held. On macOS `logo` is Command; elsewhere `ctrl` is.
+pub(crate) fn plain_command(mods: rune::Mods) -> bool {
+    let extra = if cfg!(target_os = "macos") {
+        mods.ctrl
+    } else {
+        mods.logo
+    };
+    !mods.alt && !extra
+}
+
+pub(super) fn expand_home(folder: &str) -> std::path::PathBuf {
+    #[cfg(windows)]
+    let home =
+        Some(isocast_protocol::api::home_folder()).filter(|home| !home.as_os_str().is_empty());
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(std::path::PathBuf::from);
+    match (folder.strip_prefix('~'), home) {
+        (Some(rest), Some(home))
+            if rest.is_empty()
+                || rest.starts_with('/')
+                || (cfg!(windows) && rest.starts_with('\\')) =>
+        {
+            let rest = rest.trim_start_matches(|c| c == '/' || (cfg!(windows) && c == '\\'));
+            if cfg!(windows) {
+                isocast_protocol::api::home_join(rest)
+            } else {
+                home.join(rest)
+            }
+        }
+        _ => std::path::PathBuf::from(folder),
     }
 }
 
@@ -86,12 +123,15 @@ fn recordings(s: &mut App) {
         s.toast("Set up a recording folder in Settings first.");
         return;
     };
-    let path = std::path::Path::new(&setup.recording.folder);
+    let folder = &setup.recording.folder;
     if !crate::engine::is_local() {
-        s.toast(format!("Recordings on the engine: {}", path.display()));
-    } else if !path.is_dir() {
+        s.toast(format!("Recordings on the engine: {folder}"));
+        return;
+    }
+    let path = expand_home(folder);
+    if !path.is_dir() {
         s.toast("The recording folder will be created when recording starts.");
-    } else if let Err(e) = rune::open_path(path) {
+    } else if let Err(e) = rune::open_path(path.as_path()) {
         s.error(format!("Couldn’t open the recording folder: {e}"));
     }
 }
@@ -336,7 +376,11 @@ pub(crate) fn menu_actions(s: &App, out: &mut Vec<Item>) {
 
 fn run(s: &mut App, action: fn(&mut App)) {
     s.menu = None;
-    if s.dialog.is_empty() && s.confirmation.is_none() && s.quit == super::Quit::Idle {
+    if s.dialog.is_empty()
+        && s.confirmation.is_none()
+        && s.quit == super::Quit::Idle
+        && !palette::is_open(s)
+    {
         action(s);
     }
 }
@@ -351,6 +395,11 @@ pub fn menus(mut app: rune::App<App>) -> rune::App<App> {
                 ..
             } in entries
             {
+                // Rune installs standard Undo/Redo in macOS Edit and routes
+                // clicks back as ⌘Z/⇧⌘Z; adding ours would duplicate them.
+                if cfg!(target_os = "macos") && menu == "Edit" && matches!(name, "Undo" | "Redo") {
+                    continue;
+                }
                 let mut item = MenuItem::with_action(name, move |s, _| run(s, action)).menu(menu);
                 // The standard Edit menu has its own Undo and Redo keys.
                 if menu != "Edit"
@@ -412,6 +461,7 @@ pub fn dropdown(index: usize, s: &App) -> El {
             ..
         } = entry;
         let checked = entry.switch.as_ref().is_some_and(|x| (x.on)(s));
+        let allowed = entry.needs.is_none_or(|ok| ok(s));
         let line = row()
             .key(format!("menu-{index}-{n}"))
             .w_full()
@@ -424,12 +474,17 @@ pub fn dropdown(index: usize, s: &App) -> El {
             .on_press(move |s: &mut App| run(s, action))
             .child(kit::label(label))
             .child(rune::el().grow(1.));
-        menu = menu.child(if checked {
+        let line = if checked {
             line.child(kit::label("✓"))
         } else if keys.is_empty() {
             line
         } else {
             line.child(kit::muted(hotkeys::app_keys(keys)))
+        };
+        menu = menu.child(if allowed {
+            line
+        } else {
+            line.disabled(true).inert().opacity(0.4)
         });
     }
     menu
@@ -437,16 +492,19 @@ pub fn dropdown(index: usize, s: &App) -> El {
 
 pub fn key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
     if projectors::active(s) {
-        if e.key == Key::Escape {
+        if e.key == Key::Escape && e.mods.is_empty() {
             tx.close_window();
             return true;
         }
         return false;
     }
+    if s.quit != super::Quit::Idle {
+        return false;
+    }
     if settings::key(s, e, tx) {
         return true;
     }
-    if s.confirmation.is_some() || s.quit != super::Quit::Idle || tx.text_focused() {
+    if s.confirmation.is_some() || tx.text_focused() {
         return false;
     }
     if !s.dialog.is_empty() || s.menu.is_some() {

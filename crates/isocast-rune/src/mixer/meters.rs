@@ -80,7 +80,9 @@ impl Bank {
             strips.insert(src.id.clone(), meter.clone());
             meter
         };
-        self.sample(s, src, &meter);
+        if !self.away.get() {
+            self.sample(s, src, &meter);
+        }
         meter
     }
 
@@ -149,11 +151,30 @@ const SILENT: Reading = Reading {
     hold: FLOOR,
 };
 
+/// Fastest rate for updating the accessible whole-dB readout (4 Hz). Visual
+/// bars still move on every display refresh.
+const A11Y_INTERVAL: f64 = 0.25;
+
+fn normalize_zero(v: f32) -> f32 {
+    if v == 0. { 0. } else { v }
+}
+
+fn clamp_db(v: f64) -> f32 {
+    let v = v as f32;
+    if v.is_nan() {
+        FLOOR
+    } else {
+        normalize_zero(v.clamp(FLOOR, 0.))
+    }
+}
+
 pub(super) struct Meter {
     current: Cell<Reading>,
     last: Cell<f64>,
     held_at: Cell<f64>,
     drawn: Cell<Reading>,
+    announced: Cell<f32>,
+    announced_at: Cell<f64>,
     rev: LiveRev,
     rms: Live<f32>,
 }
@@ -165,6 +186,8 @@ impl Default for Meter {
             last: Cell::default(),
             held_at: Cell::default(),
             drawn: Cell::new(SILENT),
+            announced: Cell::new(FLOOR),
+            announced_at: Cell::new(f64::NEG_INFINITY),
             rev: LiveRev::new(),
             rms: Live::new(FLOOR),
         }
@@ -175,7 +198,7 @@ impl Meter {
     /// Where the bar is now, and when it moves next. `snap`: at the sound, at once.
     fn step(&self, now: f64, target: Option<(f64, f64)>, snap: bool) -> f64 {
         let (rms, peak) = target.map_or((FLOOR, FLOOR), |(rms, peak)| {
-            ((rms as f32).max(FLOOR), (peak as f32).max(FLOOR))
+            (clamp_db(rms), clamp_db(peak))
         });
         let mut value = self.current.get();
         // The last packet may be followed by a single wake at its expiry.
@@ -206,13 +229,23 @@ impl Meter {
         let moved = |a: f32, b: f32| (a - b).abs() >= 0.1 || (a != b && (a == FLOOR || b == FLOOR));
         if moved(lit.rms, old.rms) || moved(lit.peak, old.peak) || moved(lit.hold, old.hold) {
             self.drawn.set(lit);
-            // Whole decibels are what is read out; each new one costs a pass over the
-            // window's accessible text.
-            self.rms.set(lit.rms.round());
             self.rev.bump();
         }
+        // Whole decibels are what is read out; each new one costs a pass over
+        // the window's accessible tree when a client is attached. Throttle only
+        // that readout and flush at rest so a newly attached reader stays
+        // current; `rev` above still repaints on every display refresh.
+        let moving = value.rms != rms || value.peak != peak;
+        let rounded = normalize_zero(lit.rms.round());
+        if rounded != self.announced.get()
+            && (snap || !moving || now >= self.announced_at.get() + A11Y_INTERVAL)
+        {
+            self.announced.set(rounded);
+            self.announced_at.set(now);
+            self.rms.set(rounded);
+        }
         // The next refresh, while a bar is on its way.
-        if value.rms != rms || value.peak != peak {
+        if moving {
             now + NEXT_REFRESH
         } else if value.hold > value.peak {
             self.held_at.get() + HOLD
@@ -230,7 +263,7 @@ impl Meter {
             .w_full()
             .h(height)
             .fill(kit::inset())
-            .clip_rounded(1.)
+            .radius(1.)
             .shape_with_live(&self.rev, move |[width, height], _, shape| {
                 paint(shape, meter.drawn.get(), muted, width, height)
             })
@@ -270,14 +303,16 @@ fn paint(shape: Shape, now: Reading, muted: bool, width: f32, height: f32) -> Sh
         }
     }
     match mark {
-        Some(color) => bar(shape, (x(now.hold) - 1.).max(0.), 1., color),
+        Some(color) => bar(shape, (x(now.hold) - 1.).max(0.), width.min(1.), color),
         None => shape.hidden(),
     }
 }
 
 pub(crate) fn master(s: &App, key: &'static str) -> El {
     let bank = &s.mixer.meters;
-    bank.sample_master(s);
+    if !bank.away.get() {
+        bank.sample_master(s);
+    }
     rune::memo(key, (), || {
         col()
             .key(key)
@@ -355,4 +390,34 @@ fn a_bar_moves_every_refresh_until_it_is_where_the_sound_is() {
     assert_eq!(boxes(FLOOR, FLOOR, FLOOR), 7);
     assert_eq!(boxes(-30., -18., -18.), 7);
     assert_eq!(boxes(0., 0., 0.), 7);
+}
+
+#[cfg(test)]
+#[test]
+fn a_bar_clamps_hot_and_non_finite_levels_and_throttles_readout() {
+    let meter = Meter::default();
+    meter.step(0., Some((24., 24.)), true);
+    let drawn = meter.drawn.get();
+    assert_eq!((drawn.rms, drawn.peak, drawn.hold), (0., 0., 0.));
+    assert_eq!(meter.current.get().rms, 0.);
+    // Silence decays right away from 0 dBFS instead of draining from +24 dB.
+    meter.step(0.05, None, false);
+    assert!(meter.drawn.get().rms < -1.0);
+    // The accessible readout is throttled while moving and flushes on snap/rest.
+    assert_eq!(meter.announced.get(), 0.);
+    meter.step(0.3, None, false);
+    assert!(meter.announced.get() < 0.);
+    meter.step(0.35, Some((-0.04, -0.04)), true);
+    assert_eq!(meter.announced.get().to_bits(), 0.0f32.to_bits());
+    // Non-finite samples never turn into NaN or keep waking the window.
+    let next = meter.step(1.0, Some((f64::INFINITY, f64::NAN)), true);
+    let drawn = meter.drawn.get();
+    assert_eq!((drawn.rms, drawn.peak), (0., FLOOR));
+    assert_eq!(next, f64::INFINITY);
+    let reading = Reading {
+        rms: -10.,
+        peak: -10.,
+        hold: -10.,
+    };
+    assert_eq!(paint(Shape::new(), reading, false, 0.5, 3.).ops.len(), 7);
 }

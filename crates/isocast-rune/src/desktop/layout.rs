@@ -41,6 +41,7 @@ pub struct Layout {
     pub locked: bool,
     pub status: bool,
     pub transport: bool,
+    pub(super) quit: super::quit::Attempt,
     widths: [f32; 5],
     start: [f32; 5],
     height: f32,
@@ -57,6 +58,7 @@ impl Default for Layout {
             start: DEFAULT,
             status: true,
             transport: true,
+            quit: super::quit::Attempt::default(),
         }
     }
 }

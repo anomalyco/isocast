@@ -286,7 +286,9 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 /// ⌘F goes to the search.
 pub fn key(s: &mut App, e: &KeyEvent, tx: &mut Tx) -> bool {
     let open = s.dialog == "settings" && s.settings.draft.is_some() && s.confirmation.is_none();
-    let find = open && (e.is_command('f') || crate::palette::is_shortcut(e));
+    let find = open
+        && ((e.is_command('f') && !e.mods.shift && crate::desktop::plain_command(e.mods))
+            || crate::palette::is_shortcut(e));
     if find {
         tx.focus("settings/search", true);
     }
@@ -409,10 +411,6 @@ fn apply(s: &mut App, close: bool) {
         }
         return;
     }
-    if !can_write(s) {
-        return;
-    }
-    let Some(d) = &s.settings.draft else { return };
     let preview = d.preview;
     let updates = d.updates;
     let apply_preferences = move |s: &mut App| {
@@ -421,18 +419,30 @@ fn apply(s: &mut App, close: bool) {
             crate::update::set_automatic(updates);
         }
     };
-    let patch = match patch::checked(d, &s.session) {
-        Ok(Some(patch)) => patch,
+    let checked = patch::checked(d, &s.session);
+    let patch = match checked {
+        Ok(Some(patch)) => {
+            if !can_write(s) {
+                return;
+            }
+            patch
+        }
         Ok(None) => {
             apply_preferences(s);
             if close {
                 cancel(s);
             } else {
-                s.settings.draft = s
-                    .session
-                    .setup
-                    .clone()
-                    .map(|base| Draft::new(base, preview));
+                if let Some(d) = s.settings.draft.as_mut() {
+                    d.original_preview = preview;
+                    d.original_updates = updates;
+                    if d.setup != *d.base
+                        && let Some(setup) = s.session.setup.clone()
+                    {
+                        d.setup = (*setup).clone();
+                        d.base = setup;
+                        d.broadcast.reconcile(&d.setup);
+                    }
+                }
                 s.settings.error.clear();
             }
             return;
@@ -447,10 +457,17 @@ fn apply(s: &mut App, close: bool) {
     s.settings.error.clear();
     s.session.last_refusal = None;
     s.edit_then(patch, move |s, ok| {
-        if !current(s, generation) {
+        if s.settings.generation != generation {
             return;
         }
         s.settings.applying = false;
+        if !current(s, generation) {
+            if ok {
+                apply_preferences(s);
+                s.refresh_status();
+            }
+            return;
+        }
         if !ok {
             s.settings.error = s.session.last_refusal.take().unwrap_or_else(|| {
                 "The engine couldn’t apply these settings. Your changes are still here.".into()

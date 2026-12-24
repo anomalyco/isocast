@@ -53,8 +53,13 @@ fn tiles<'a>(s: &'a App, p: &Projector, size: (f32, f32)) -> Vec<Tile<'a>> {
     } else {
         (0., 0., 0.)
     };
-    let top = if multi && s.projectors.chrome.get() {
-        pad.max(28.)
+    let top = if multi {
+        let base = if s.projectors.chrome.get() {
+            pad.max(28.)
+        } else {
+            pad
+        };
+        base + s.projectors.chrome_top.get()
     } else {
         pad
     };
@@ -157,15 +162,17 @@ fn choose(s: &mut App, id: &str) {
     }
 }
 
-fn key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.key_repeat() {
         // Keep a held Escape from falling through to the shell's close action.
         return event.key == Key::Escape;
     }
     let mods = event.mods;
-    if event.is_command('w')
-        || (mods.ctrl && matches!(&event.key, Key::Text(k) if k.eq_ignore_ascii_case("w")))
-    {
+    let close = event.is_command('w')
+        || (!cfg!(target_os = "macos")
+            && mods.ctrl
+            && matches!(&event.key, Key::Text(k) if k.eq_ignore_ascii_case("w")));
+    if close && !mods.shift && crate::desktop::plain_command(mods) {
         tx.quit();
         return true;
     }
@@ -173,19 +180,29 @@ fn key(s: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     match &event.key {
-        Key::Escape => tx.set_full_screen(false),
+        Key::Escape if !mods.shift && s.projectors.full_screen.get() => tx.set_full_screen(false),
         Key::Text(k) if k.eq_ignore_ascii_case("f") => tx.toggle_full_screen(),
         Key::Text(k) if matches!(k.as_bytes(), [b'1'..=b'9']) => {
-            let index = usize::from(k.as_bytes()[0] - b'1');
-            if let Some(scene) = s
-                .session
-                .setup
+            let Some(p) = s
+                .projectors
+                .viewer
                 .as_ref()
-                .and_then(|setup| setup.scenes.get(index))
-            {
-                let id = scene.id.clone();
-                choose(s, &id);
-            }
+                .and_then(|v| v.projector.as_ref())
+                .filter(|p| p.view == ProjectorView::Multiview)
+            else {
+                return false;
+            };
+            let number = usize::from(k.as_bytes()[0] - b'0');
+            let Some(id) = tiles(s, p, (s.width, s.height))
+                .into_iter()
+                .find_map(|tile| match tile.role {
+                    Role::Scene(n, scene) if n == number => Some(scene.id.clone()),
+                    _ => None,
+                })
+            else {
+                return false;
+            };
+            choose(s, &id);
         }
         _ => return false,
     }
@@ -398,6 +415,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.projectors
         .chrome
         .set(insets.leading > 0. || insets.trailing > 0.);
+    s.projectors.chrome_top.set(insets.top.max(0.));
+    s.projectors.full_screen.set(cx.is_full_screen());
     let size = cx.window_size();
     let mut root = el()
         .key("projector")
