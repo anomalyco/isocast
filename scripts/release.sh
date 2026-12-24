@@ -31,9 +31,10 @@ Usage: scripts/release.sh [--dry-run] [--ad-hoc] [--output DIRECTORY]
        scripts/release.sh --notarize [--draft-release] [--dry-run] --output DIRECTORY
        scripts/release.sh --draft-release [--dry-run] --output DIRECTORY
 
-Default: build arm64 release binaries, package Isocast.app, sign inside out with
-Developer ID, make/sign a DMG and write its SHA-256 file. No notarization or
-upload. Output must be new; default: $CARGO_TARGET_DIR/dist/VERSION.
+Default: build arm64 dist binaries, save .dSYM bundles in OUTPUT/dSYMs/, strip
+and package Isocast.app, sign inside out with Developer ID, make/sign a DMG and
+write its SHA-256 file. No notarization or upload. Output must be new; default:
+$CARGO_TARGET_DIR/dist/VERSION.
 
 --dry-run        Print every step without building, signing, writing or uploading.
 --ad-hoc         Local testing only; no Developer ID, notarization or Gatekeeper claim.
@@ -135,6 +136,7 @@ app_entitlements="$root/scripts/release-app-entitlements.plist"
 camera_id=dev.isocast.isocastd.camera
 extension="$engine/Contents/Library/SystemExtensions/$camera_id.systemextension"
 camera_work="$output/work/camera"
+dsym_dir="$output/dSYMs"
 
 verify_app() {
     run codesign --verify --deep --strict --verbose=2 "$app"
@@ -156,6 +158,29 @@ verify_app() {
         /usr/libexec/PlistBuddy -c 'Print :NSBonjourServices' "$bundle/Contents/Info.plist" 2>/dev/null | grep -qx '[[:space:]]*_isocast._tcp' ||
             die "$bundle doesn't declare _isocast._tcp in NSBonjourServices; finding remote engines would fail"
     done
+    # The CLI runs no engine, Wasmtime or capture devices in-process (record
+    # launches Isocast Engine.app via IsolatedDaemon and disclaims TCC
+    # responsibility), so it keeps the hardened runtime with no entitlements.
+    local cli="$app/Contents/MacOS/isocast" cli_info cli_entitlements
+    cli_info="$(codesign -dvv "$cli" 2>&1)" ||
+        die "could not inspect signature on $cli"
+    printf '%s\n' "$cli_info" | grep -E 'flags=0x[0-9a-f]+\([^)]*runtime[^)]*\)' >/dev/null ||
+        die "$cli is missing the hardened runtime flag"
+    cli_entitlements="$(codesign -d --entitlements - --xml "$cli" 2>/dev/null)" ||
+        die "could not inspect entitlements on $cli"
+    case "$cli_entitlements" in
+        *'<key>'*) die "$cli must not carry hardened-runtime entitlements: $cli_entitlements" ;;
+    esac
+    # Every stripped, signed Rust binary must keep its saved .dSYM's LC_UUID so
+    # crash reports remain symbolicatable.
+    local bin dsym bin_uuid dsym_uuid
+    for bin in "$app/Contents/MacOS/$app_executable" "$app/Contents/MacOS/isocast" "$engine/Contents/MacOS/$engine_executable"; do
+        dsym="$dsym_dir/$(basename "$bin").dSYM/Contents/Resources/DWARF/$(basename "$bin")"
+        bin_uuid="$(xcrun dwarfdump --uuid "$bin" | awk '$1 == "UUID:" && $3 == "(arm64)" {print toupper($2)}')"
+        dsym_uuid="$(xcrun dwarfdump --uuid "$dsym" | awk '$1 == "UUID:" && $3 == "(arm64)" {print toupper($2)}')"
+        { [ -n "$bin_uuid" ] && [ "$bin_uuid" = "$dsym_uuid" ]; } ||
+            die "LC_UUID mismatch after strip/sign: $bin ($bin_uuid) vs $dsym ($dsym_uuid)"
+    done
     # The virtual camera (#67): extension present, signed, and (Developer ID)
     # each bundle's profile matching its team, app id, expiry, certificate
     # and signed entitlements. Ad-hoc builds carry it without profiles.
@@ -169,10 +194,13 @@ verify_dmg() {
 
 if [ "$dry_run" = 0 ]; then
     [ ! -e "$output" ] || die "output exists: $output; choose a new --output (existing artifacts are never overwritten)"
-    for tool in cargo python3 codesign security xcrun hdiutil ditto shasum; do
+    for tool in cargo python3 codesign security xcrun hdiutil ditto shasum dsymutil; do
         command -v "$tool" >/dev/null || die "missing tool: $tool"
     done
     xcrun --find actool >/dev/null || die 'Xcode actool is required (no app is launched to render an icon)'
+    for xtool in dsymutil strip dwarfdump otool; do
+        xcrun --find "$xtool" >/dev/null || die "Xcode $xtool is required to archive .dSYM bundles and strip binaries"
+    done
     scripts/dmg/make-dmg.sh --check >/dev/null || die 'pinned dmgbuild is required for the installer DMG (see scripts/dmg/requirements.txt)'
     if [ "$ad_hoc" = 0 ]; then
         security find-identity -v -p codesigning "$keychain" | grep -Fq "$identity" || die "missing signing identity: $identity"
@@ -227,15 +255,75 @@ else
 fi
 build_version="${ISOCAST_BUILD_VERSION:-$(date +%s)}"
 [[ "$build_version" =~ ^[0-9]+$ ]] || die 'ISOCAST_BUILD_VERSION must be numeric'
-run mkdir -p "$output/work" "$app/Contents/MacOS" "$app/Contents/Resources" \
+run mkdir -p "$output/work" "$dsym_dir" "$app/Contents/MacOS" "$app/Contents/Resources" \
     "$engine/Contents/MacOS" "$engine/Contents/Resources" "$engine/Contents/Library/SystemExtensions"
+# Pin the Apple-silicon baseline (M1: NEON, LSE atomics, FP16, dotprod) for the
+# target crates only, leaving host build scripts/proc-macros untouched. Build
+# only the three shipped bins (skip the Linux-only isocast-vst2 stub).
+target_rustflags="-C target-cpu=apple-m1${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+ $CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS}"
 run env CARGO_TARGET_DIR="$target" MACOSX_DEPLOYMENT_TARGET=14.0 ISOCAST_BUILD_VERSION="$build_version" \
-    nice -n 10 cargo build --locked --release --target aarch64-apple-darwin \
-    -p "$app_target" -p isocast-daemon -p isocast-cli
-binary_dir="$target/aarch64-apple-darwin/release"
-run cp "$binary_dir/$app_target" "$app/Contents/MacOS/$app_executable"
-run cp "$binary_dir/isocast" "$app/Contents/MacOS/isocast"
-run cp "$binary_dir/isocastd" "$engine/Contents/MacOS/$engine_executable"
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$target_rustflags" \
+    nice -n 10 cargo build --locked --profile dist --target aarch64-apple-darwin \
+    -p "$app_target" -p isocast-daemon -p isocast-cli \
+    --bin "$app_target" --bin isocastd --bin isocast
+binary_dir="$target/aarch64-apple-darwin/dist"
+# Archive each .dSYM that rustc's dsymutil produced (split-debuginfo = "packed"
+# deletes .rcgu.o files afterwards, so re-running dsymutil would drop line
+# tables). Cargo uplifts <bin>.dSYM as a symlink into deps/ with a hashed inner
+# DWARF filename (rust-lang/cargo#13365), so copy the resolved bundle and rename
+# the DWARF file to the shipped executable name, then strip the copy with
+# Apple's strip before codesign (-u -r keeps undefined imports and dynamically
+# referenced symbols, preserving LC_UUID, unwind tables and ObjC metadata).
+stage_binary() {
+    local src="$1" dest="$2" name dsym
+    name="$(basename "$dest")"
+    dsym="$dsym_dir/$name.dSYM"
+    run cp "$src" "$dest"
+    run python3 -c 'import plistlib,re,shutil,subprocess,sys
+from pathlib import Path
+src,dest,dsym,name=Path(sys.argv[1]),Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4]
+src_dsym=Path(f"{src}.dSYM")
+if not src_dsym.is_dir():
+    sys.exit(f"missing {src_dsym}; expected dsymutil output from [profile.dist] split-debuginfo = packed")
+shutil.copytree(src_dsym.resolve(strict=True),dsym,symlinks=False)
+dwarf_dir=dsym/"Contents/Resources/DWARF"
+if not dwarf_dir.is_dir():
+    sys.exit(f"missing DWARF directory in {dsym}")
+entries=[p for p in dwarf_dir.iterdir() if p.is_file()]
+if len(entries)!=1:
+    sys.exit(f"expected one DWARF file in {dwarf_dir}, found {[p.name for p in entries]}")
+dwarf=dwarf_dir/name
+if entries[0]!=dwarf:
+    entries[0].rename(dwarf)
+info=dsym/"Contents/Info.plist"
+if info.is_file():
+    p=plistlib.loads(info.read_bytes())
+    p["CFBundleIdentifier"]="com.apple.xcode.dsym."+re.sub(r"[^A-Za-z0-9.-]+","-",name)
+    info.write_bytes(plistlib.dumps(p))
+load=subprocess.check_output(["xcrun","otool","-l",str(dwarf)],text=True)
+m=re.search(r"^\s*sectname __debug_line\n\s*segname __DWARF\n\s*addr 0x[0-9a-fA-F]+\n\s*size 0x([0-9a-fA-F]+)",load,re.M)
+if not m or int(m.group(1),16)==0:
+    sys.exit(f"{dwarf} has no non-empty __DWARF.__debug_line section")
+def uuid(path):
+    out=subprocess.check_output(["xcrun","dwarfdump","--uuid",str(path)],text=True)
+    found=re.findall(r"^UUID:\s+([0-9A-Fa-f-]+)\s+\(arm64\)\s",out,re.M)
+    if len(found)!=1:
+        sys.exit(f"expected one arm64 LC_UUID for {path}, got: {out.strip()}")
+    return found[0].upper()
+u_bin,u_dsym=uuid(dest),uuid(dwarf)
+if u_bin!=u_dsym:
+    sys.exit(f"LC_UUID mismatch before strip: {dest} ({u_bin}) vs {dwarf} ({u_dsym})")
+print(f"archived {dsym} (UUID {u_dsym}, __debug_line {int(m.group(1),16)} bytes)")' \
+        "$src" "$dest" "$dsym" "$name"
+    run xcrun strip -u -r -no_code_signature_warning "$dest"
+    if [ "$dry_run" = 0 ]; then
+        printf 'release: stripped %s: %s -> %s bytes\n' \
+            "$name" "$(wc -c <"$src" | tr -d '[:space:]')" "$(wc -c <"$dest" | tr -d '[:space:]')"
+    fi
+}
+stage_binary "$binary_dir/$app_target" "$app/Contents/MacOS/$app_executable"
+stage_binary "$binary_dir/isocast" "$app/Contents/MacOS/isocast"
+stage_binary "$binary_dir/isocastd" "$engine/Contents/MacOS/$engine_executable"
 # The CMIO camera extension (camera-extension/), embedded in the engine helper
 # that activates it (OSSystemExtensionRequest on the first Start).
 run env MACOSX_DEPLOYMENT_TARGET=14.0 sh scripts/build-camera-extension.sh "$camera_work"
@@ -316,8 +404,11 @@ if [ "$ad_hoc" = 1 ]; then
 else
     sign_args=(--force --sign "$identity" --keychain "$keychain" --timestamp --options runtime)
 fi
-# Inside out. CLI record runs the engine in-process, so it needs the same
-# three as isocastd. The app gets camera and audio-input only: macOS
+# Inside out. The CLI gets hardened runtime with no entitlements: `isocast
+# record` launches an isolated Isocast Engine.app with TCC responsibility
+# disclaimed (no in-process engine, Wasmtime or capture devices), QuickJS-NG is
+# an interpreter with no JIT, and remote client keys use the file-based login
+# Keychain with no access group. The app gets camera and audio-input only: macOS
 # attributes the bundled engine's device access to Isocast.app, and denies it
 # silently (no prompt) if the app lacks them (0.0.2, GitHub #50).
 # Sparkle's helpers as its docs sign them: hardened runtime, no entitlements,
@@ -341,7 +432,7 @@ if [ "$ad_hoc" = 0 ]; then
 fi
 sign "${sign_args[@]}" --entitlements "$output/work/camera.entitlements" "$extension"
 sign "${sign_args[@]}" --entitlements "$output/work/engine.entitlements" "$engine"
-sign "${sign_args[@]}" --entitlements "$entitlements" "$app/Contents/MacOS/isocast"
+sign "${sign_args[@]}" "$app/Contents/MacOS/isocast"
 sign "${sign_args[@]}" --entitlements "$app_entitlements" "$app"
 run codesign --verify --deep --strict --verbose=2 "$app"
 
