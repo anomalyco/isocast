@@ -1,0 +1,786 @@
+/// `deck-blood`: single-threaded, zero-idle-wakeup, Seatbelt-sandboxed native
+/// replacement for `examples/plugins/deck/deck.py`.
+///
+/// One `std.sys.Poll` queue (kqueue on macOS, epoll on Linux) multiplexes the
+/// loopback HTTP listener, active HTTP clients, and the filtered `isocastd`
+/// `watch` Unix socket. Zero background threads, zero mutexes, zero polling.
+namespace deck_blood
+
+pub const DEFAULT_PORT: u16 = 7650
+priv const MAX_CLIENTS: u64 = 64
+priv const CLIENT_TIMEOUT_NS: u64 = 10_000_000_000
+priv const TOK_LISTENER: u64 = 0x4000_0000_0000_0000
+priv const TOK_WATCH: u64 = 0x4000_0000_0000_0001
+priv const NS_PER_MS: u64 = 1_000_000
+
+pub extern service Posix {
+    fn getppid() -> i32 = "getppid"
+}
+
+pub struct SceneItem {
+    pub id: str,
+    pub name: str,
+}
+
+pub struct DeckState {
+    pub rpc: isocast_sdk.Client,
+    pub sip: std.crypto.SipKey,
+    pub scenes: Vec<SceneItem>,
+    pub has_scene: bool,
+    pub scene: str,
+    pub recording: bool,
+    pub connected: bool,
+    pub message: str,
+}
+
+pub fn DeckState.new(socket_path: str, sip: std.crypto.SipKey) -> DeckState {
+    DeckState {
+        rpc: isocast_sdk.Client.new(socket_path),
+        sip,
+        scenes: [],
+        has_scene: false,
+        scene: "",
+        recording: false,
+        connected: false,
+        message: "",
+    }
+}
+
+priv fn log_line(msg: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(msg.len() + 8)
+    b.push_str("deck: ")
+    b.push_str(msg)
+    b.push_byte('\n')
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(b.view_of()) ?? false
+}
+
+pub fn apply_get_and_status(mut d: DeckState, get_json: [u8], status_json: [u8]) -> Result<(), str> {
+    let gd = std.json.Doc.parse_bytes_with(get_json, isocast_sdk.strict_json_options()) catch {
+        std.json.Bad { .. } => return .Err("unreadable get response"),
+    }
+    let sd = std.json.Doc.parse_bytes_with(status_json, isocast_sdk.strict_json_options()) catch {
+        std.json.Bad { .. } => return .Err("unreadable status response"),
+    }
+    let gr = gd.root()
+    let sr = sd.root()
+    if !gr.is_object() || !sr.is_object() {
+        return .Err("unexpected get/status shape")
+    }
+    let next_scenes: Vec<SceneItem> = []
+    if gr.get("setup") is .Some(setup) && setup.is_object() {
+        if setup.get("scenes") is .Some(arr) && arr.is_array() {
+            let it = arr.elems()
+            loop {
+                let .Some(sc) = it.next(arr) else { break }
+                if !sc.is_object() { continue }
+                let .Some(iv) = sc.get("id") else { continue }
+                let .Some(id) = iv.as_str() else { continue }
+                let raw_name = if sc.get("name") is .Some(nv) && !nv.is_null() {
+                    nv.as_str() ?? ""
+                } else {
+                    ""
+                }
+                let name = if raw_name.is_empty() { id.clone() } else { raw_name }
+                next_scenes.push(SceneItem { id, name })
+            }
+        }
+    }
+    d.scenes = move next_scenes
+    if sr.get("scene") is .Some(sv) && !sv.is_null() {
+        if sv.as_str() is .Some(s) {
+            d.scene = s
+            d.has_scene = true
+        } else {
+            d.scene = ""
+            d.has_scene = false
+        }
+    } else {
+        d.scene = ""
+        d.has_scene = false
+    }
+    let st = if sr.get("state") is .Some(v) { v.as_str() ?? "" } else { "" }
+    d.recording = st == "starting" || st == "recording"
+    .Ok(())
+}
+
+priv fn deck_refresh(mut d: DeckState) -> Result<(), str> needs { std.sys.Unix, std.sys.Net } {
+    let live = d.rpc.call_empty("get")
+    if !live.ok { return .Err(live.message) }
+    let status = d.rpc.call_empty("status")
+    if !status.ok { return .Err(status.message) }
+    apply_get_and_status(mut d, live.result_json.view_of(), status.result_json.view_of())
+}
+
+priv fn deck_on_event(mut d: DeckState, ev: isocast_sdk.Event) -> Result<(), str>
+    needs { std.sys.Unix, std.sys.Net }
+{
+    if ev.kind == "setup_changed" {
+        return deck_refresh(mut d)
+    }
+    if ev.kind == "scene_changed" {
+        let doc = std.json.Doc.parse_bytes_with(ev.params_json.view_of(), isocast_sdk.strict_json_options()) catch {
+            std.json.Bad { .. } => return .Err("unreadable scene_changed event"),
+        }
+        let root = doc.root()
+        if root.get("scene") is .Some(sv) && !sv.is_null() {
+            if sv.as_str() is .Some(s) {
+                d.scene = s
+                d.has_scene = true
+            }
+        } else {
+            d.scene = ""
+            d.has_scene = false
+        }
+        return .Ok(())
+    }
+    if ev.kind == "started" {
+        d.recording = true
+        return .Ok(())
+    }
+    if ev.kind == "stopped" {
+        d.recording = false
+        return .Ok(())
+    }
+    .Ok(())
+}
+
+pub fn encode_state_json(d: DeckState, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_str("{\"scenes\":[")
+    for i in 0..d.scenes.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, d.scenes[i].id)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, d.scenes[i].name)
+        out.push_byte('}')
+    }
+    out.push_str("],\"scene\":")
+    if d.has_scene {
+        std.json.push_str(mut out, d.scene)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"recording\":")
+    out.push_str(if d.recording { "true" } else { "false" })
+    out.push_str(",\"connected\":")
+    out.push_str(if d.connected { "true" } else { "false" })
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, d.message)
+    out.push_byte('}')
+}
+
+priv fn push_two_digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48 + (v / 10) % 10).to_u8())
+    out.push_byte((48 + v % 10).to_u8())
+}
+
+priv fn marker_label() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let dt = std.time.local(now) catch {
+        std.sys.IoError { .. } => std.time.utc(now),
+    }
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_str("deck ")
+    push_two_digits(mut b, dt.time.hour.to_u64())
+    b.push_byte(':')
+    push_two_digits(mut b, dt.time.minute.to_u64())
+    b.push_byte(':')
+    push_two_digits(mut b, dt.time.second.to_u64())
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn deck_press(mut d: DeckState, has_action: bool, action: str, has_scene: bool, scene: str, mut out: std.bytes.Bytes) -> u16
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock }
+{
+    let err = ""
+    if has_action && action == "scene" {
+        let p = std.bytes.Bytes.new()
+        p.push_str("{\"scene\":")
+        if has_scene { std.json.push_str(mut p, scene) } else { p.push_str("null") }
+        p.push_byte('}')
+        let r = d.rpc.call_raw("switch_scene", p.view_of(), false)
+        if r.ok {
+            let chosen = scene.clone()
+            let got_scene = has_scene
+            if (try std.json.Doc.parse_bytes_with(r.result_json.view_of(), isocast_sdk.strict_json_options())) is .Ok(doc) {
+                if doc.root().get("scene") is .Some(sv) {
+                    if sv.as_str() is .Some(s) {
+                        chosen = s
+                        got_scene = true
+                    }
+                }
+            }
+            d.scene = chosen
+            d.has_scene = got_scene
+        } else {
+            err = r.message
+        }
+    } else if has_action && action == "record" {
+        if d.recording {
+            let r = d.rpc.call_empty("stop")
+            if r.ok { d.recording = false } else { err = r.message }
+        } else {
+            let r = d.rpc.call("start", "{}")
+            if r.ok { d.recording = true } else { err = r.message }
+        }
+    } else if has_action && action == "marker" {
+        let p = std.bytes.Bytes.new()
+        p.push_str("{\"label\":")
+        std.json.push_str(mut p, marker_label())
+        p.push_byte('}')
+        let r = d.rpc.call_raw("marker", p.view_of(), false)
+        if !r.ok { err = r.message }
+    } else if has_action && action == "split" {
+        let r = d.rpc.call_empty("split")
+        if !r.ok { err = r.message }
+    } else if has_action {
+        err = "no button '$action'"
+    } else {
+        err = "no button None"
+    }
+    d.message = err.clone()
+    out.clear()
+    if err.is_empty() {
+        out.push_str("{\"ok\":true,\"error\":null}")
+        200
+    } else {
+        out.push_str("{\"ok\":false,\"error\":")
+        std.json.push_str(mut out, err)
+        out.push_byte('}')
+        409
+    }
+}
+
+priv fn handle_http(mut d: DeckState, req: HttpRequest, body: [u8], host_ip: str, host_name: str, mut resp: std.bytes.Bytes)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock }
+{
+    let local = req.host == host_ip || req.host == host_name
+    if req.method == "GET" {
+        if !local {
+            write_json_error(mut resp, 403, "forbidden")
+            return
+        }
+        if req.path == "/" {
+            write_http_response(mut resp, 200, "text/html; charset=utf-8", PAGE_HTML)
+        } else if req.path == "/state" {
+            let js = std.bytes.Bytes.new()
+            encode_state_json(d, mut js)
+            write_http_response(mut resp, 200, "application/json", js.view_of())
+        } else {
+            write_json_error(mut resp, 404, "not found")
+        }
+        return
+    }
+    if req.method == "POST" {
+        if !local || req.x_deck != "1" {
+            write_json_error(mut resp, 403, "forbidden")
+            return
+        }
+        if req.path != "/press" {
+            write_json_error(mut resp, 404, "not found")
+            return
+        }
+        let has_action = false
+        let action = ""
+        let has_scene = false
+        let scene = ""
+        if body.len() > 0 {
+            let doc = std.json.Doc.parse_bytes_with(body, isocast_sdk.strict_json_options()) catch {
+                std.json.Bad { .. } => {
+                    write_json_error(mut resp, 400, "not JSON")
+                    return
+                },
+            }
+            let root = doc.root()
+            if !root.is_object() || isocast_sdk.has_duplicate_keys(root, d.sip) {
+                write_json_error(mut resp, 400, "not JSON")
+                return
+            }
+            if root.get("action") is .Some(av) && !av.is_null() {
+                if av.as_str() is .Some(s) {
+                    has_action = true
+                    action = s
+                }
+            }
+            if root.get("scene") is .Some(sv) && !sv.is_null() {
+                if sv.as_str() is .Some(s) {
+                    has_scene = true
+                    scene = s
+                }
+            }
+        }
+        let js = std.bytes.Bytes.new()
+        let code = deck_press(mut d, has_action, action, has_scene, scene, mut js)
+        write_http_response(mut resp, code, "application/json", js.view_of())
+        return
+    }
+    write_json_error(mut resp, 405, "method not allowed")
+}
+
+priv struct HttpConn {
+    fd: i32,
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    out_off: u64,
+    writing: bool,
+    deadline_ns: u64,
+}
+
+priv fn poll_set(mut poll: std.sys.Poller, fd: i32, tok: u64, want_write: bool) -> bool
+    needs { std.sys.Poll }
+{
+    let token = std.sys.Token { raw: tok }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    if (try std.sys.Poll.modify(mut poll, fd, token, interest)) is .Ok(_) {
+        return true
+    }
+    (try std.sys.Poll.register(mut poll, fd, token, interest)) is .Ok(_)
+}
+
+priv fn poll_del(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+}
+
+priv fn bind_loopback(preferred: u16) -> Result<(i32, u16), str> needs { std.sys.Net } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }
+    let first = try std.sys.Net.listen(std.sys.SocketAddr.localhost(preferred), opts)
+    let fd = match first {
+        .Ok(f) => f,
+        .Err(_) => {
+            if preferred == 0 {
+                return .Err("cannot bind 127.0.0.1")
+            }
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0), opts) catch {
+                e => return .Err("cannot bind 127.0.0.1: ${e.kind.message()}"),
+            }
+        },
+    }
+    let port = std.sys.Net.local_port(fd) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("local_port failed: ${e.kind.message()}")
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("set_nonblocking failed: ${e.kind.message()}")
+    }
+    .Ok((std.os.into_raw(move fd), port))
+}
+
+priv fn watch_kinds() -> [str; 4] {
+    ["setup_changed", "scene_changed", "started", "stopped"]
+}
+
+priv fn try_open_watch(
+    mut poll: std.sys.Poller,
+    mut ws: isocast_sdk.WatchStream,
+    mut backoff: isocast_sdk.Backoff,
+    mut reconnect_at_ns: u64,
+    now_ns: u64,
+) needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let kinds = watch_kinds()
+    match ws.open_nonblocking(kinds) {
+        .Ok(fd) => {
+            if !poll_set(mut poll, fd, TOK_WATCH, ws.wants_write()) {
+                ws.close()
+                log_line("lost isocastd (poll register failed); trying again")
+                reconnect_at_ns = now_ns + backoff.next_ms() * NS_PER_MS
+            }
+        },
+        .Err(em) => {
+            log_line("lost isocastd ($em); trying again")
+            reconnect_at_ns = now_ns + backoff.next_ms() * NS_PER_MS
+        },
+    }
+}
+
+priv fn drop_watch(
+    mut poll: std.sys.Poller,
+    mut ws: isocast_sdk.WatchStream,
+    mut d: DeckState,
+    mut backoff: isocast_sdk.Backoff,
+    mut reconnect_at_ns: u64,
+    old_fd: i32,
+    reason: str,
+    now_ns: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    if old_fd >= 0 { poll_del(mut poll, old_fd) }
+    ws.close()
+    d.rpc.close()
+    d.connected = false
+    log_line("lost isocastd ($reason); trying again")
+    reconnect_at_ns = now_ns + backoff.next_ms() * NS_PER_MS
+}
+
+priv fn find_client(clients: [HttpConn], fd: i32) -> Option<u64> {
+    for i in 0..clients.len() {
+        if clients[i].fd == fd { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remove_client(mut clients: Vec<HttpConn>, mut poll: std.sys.Poller, idx: u64)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let fd = clients[idx].fd
+    poll_del(mut poll, fd)
+    isocast_sdk.close_raw_fd(fd)
+    let last = clients.len() - 1
+    if idx < last {
+        let tail = clients.pop() catch { std.NotFound {} => return }
+        let _ = std.mem.replace(mut clients[idx], move tail)
+    } else {
+        let _ = clients.pop() catch { std.NotFound {} => return }
+    }
+}
+
+priv fn flush_client(mut poll: std.sys.Poller, mut c: HttpConn) -> bool
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let st = isocast_sdk.flush_nonblocking(c.fd, mut c.outbox, mut c.out_off, false)
+    match st {
+        .Blocked => poll_set(mut poll, c.fd, c.fd.to_u64() + 1, true),
+        // Connection: close once the full response has been written (or on error).
+        _ => false,
+    }
+}
+
+priv fn step_client(
+    mut d: DeckState,
+    mut poll: std.sys.Poller,
+    mut c: HttpConn,
+    ev: std.sys.PollEvent,
+    host_ip: str,
+    host_name: str,
+) -> bool needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if ev.error { return false }
+    if c.writing {
+        if ev.hangup && !ev.writable { return false }
+        return flush_client(mut poll, mut c)
+    }
+    let cap = MAX_HEADER_BYTES + MAX_BODY_BYTES + 4
+    let cur = c.inbox.len()
+    if cur >= cap {
+        write_json_error(mut c.outbox, 413, "body too large")
+        c.writing = true
+        return flush_client(mut poll, mut c)
+    }
+    let want = std.num.min(8192, cap - cur)
+    let fd = std.os.from_raw(c.fd)
+    let r = try std.sys.Net.recv_upto(fd, mut c.inbox, want)
+    let _ = std.os.into_raw(move fd)
+    let got_eof = match r {
+        .Ok(n) => n == 0,
+        .Err(e) => {
+            if e.kind is .WouldBlock || e.kind.is_interrupted() {
+                return !ev.hangup
+            }
+            return false
+        },
+    }
+    match parse_http_request(c.inbox.view_of()) {
+        .NeedMore => !got_eof,
+        .Reject { status, msg } => {
+            write_json_error(mut c.outbox, status, msg)
+            c.writing = true
+            c.out_off = 0
+            flush_client(mut poll, mut c)
+        },
+        .Ready(req) => {
+            let body = c.inbox.view_range(req.body_off, req.body_off + req.body_len)
+            handle_http(mut d, req, body, host_ip, host_name, mut c.outbox)
+            c.inbox.clear()
+            c.writing = true
+            c.out_off = 0
+            flush_client(mut poll, mut c)
+        },
+    }
+}
+
+priv fn parse_port_arg(args: [str]) -> Result<u16, str> {
+    let port = DEFAULT_PORT
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--port" {
+            if i + 1 >= args.len() { return .Err("--port requires a number (0..65535)") }
+            let n = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => return .Err("invalid --port"),
+                std.Overflow {} => return .Err("invalid --port"),
+            }
+            if n > 65535 { return .Err("--port must be 0..65535") }
+            port = n.to_u16()
+            i += 2
+        } else {
+            return .Err("unknown argument: $a")
+        }
+    }
+    .Ok(port)
+}
+
+priv fn run_loop(socket_path: str, preferred_port: u16, initial_ppid: i32) -> u8
+    needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, Posix }
+{
+    let sip = match isocast_sdk.random_sip_key() {
+        .Ok(k) => k,
+        .Err(em) => {
+            std.sys.Stdio.eprintln("deck: $em")
+            return 1
+        },
+    }
+    let poll = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("deck: poll open failed: ${e.kind.message()}")
+            return 1
+        },
+    }
+    let d = DeckState.new(socket_path, sip)
+    let ws = isocast_sdk.WatchStream.new(socket_path, isocast_sdk.DEFAULT_MAX_LINE)
+    let backoff = isocast_sdk.Backoff.new(500, 5000)
+    let reconnect_at_ns: u64 = 0
+
+    // Send the initial `watch` RPC immediately for minimal startup-to-first-RPC.
+    let start_ns = std.sys.Clock.now()
+    try_open_watch(mut poll, mut ws, mut backoff, mut reconnect_at_ns, start_ns)
+
+    let (listener_fd, port) = match bind_loopback(preferred_port) {
+        .Ok(pair) => pair,
+        .Err(em) => {
+            ws.close()
+            std.sys.Poll.close(mut poll) ?? ()
+            std.sys.Stdio.eprintln("deck: $em")
+            return 1
+        },
+    }
+    if !poll_set(mut poll, listener_fd, TOK_LISTENER, false) {
+        isocast_sdk.close_raw_fd(listener_fd)
+        ws.close()
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Stdio.eprintln("deck: failed to register listener")
+        return 1
+    }
+    let host_ip = "127.0.0.1:$port"
+    let host_name = "localhost:$port"
+    log_line("open http://$host_ip/")
+
+    let clients: Vec<HttpConn> = []
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let exit_code: u8 = 0
+
+    loop {
+        let now = std.sys.Clock.now()
+        // Expire stalled HTTP clients (only when any exist).
+        let ci: u64 = 0
+        while ci < clients.len() {
+            if now >= clients[ci].deadline_ns {
+                remove_client(mut clients, mut poll, ci)
+            } else {
+                ci += 1
+            }
+        }
+        // Reconnect watch when its backoff deadline arrives.
+        if !ws.is_open() && now >= reconnect_at_ns {
+            if initial_ppid != 1 && Posix.getppid() == 1 {
+                log_line("isocastd has gone; exiting")
+                break
+            }
+            try_open_watch(mut poll, mut ws, mut backoff, mut reconnect_at_ns, now)
+        }
+
+        // Compute exact next deadline; `.None` when connected and idle (0 wakeups/s).
+        let has_deadline = false
+        let next_ns: u64 = 0
+        if !ws.is_open() {
+            has_deadline = true
+            next_ns = reconnect_at_ns
+        }
+        for i in 0..clients.len() {
+            let dl = clients[i].deadline_ns
+            if !has_deadline || dl < next_ns {
+                has_deadline = true
+                next_ns = dl
+            }
+        }
+        let timeout: Option<u64> = if has_deadline {
+            .Some(if next_ns > now { next_ns - now } else { 0 })
+        } else {
+            .None
+        }
+
+        ready.clear()
+        let wr = try std.sys.Poll.wait(mut poll, mut ready, timeout)
+        if wr is .Err(e) {
+            if e.kind.is_interrupted() { continue }
+            std.sys.Stdio.eprintln("deck: poll wait failed: ${e.kind.message()}")
+            exit_code = 1
+            break
+        }
+
+        let ev_now = std.sys.Clock.now()
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == TOK_LISTENER {
+                loop {
+                    let lf = std.os.from_raw(listener_fd)
+                    let acc = try std.sys.Net.accept_nonblocking(lf)
+                    let _ = std.os.into_raw(move lf)
+                    let .Ok(cfd) = acc else { break }
+                    let raw = std.os.into_raw(move cfd)
+                    if clients.len() >= MAX_CLIENTS || !poll_set(mut poll, raw, raw.to_u64() + 1, false) {
+                        isocast_sdk.close_raw_fd(raw)
+                    } else {
+                        clients.push(HttpConn {
+                            fd: raw,
+                            inbox: std.bytes.Bytes.new(),
+                            outbox: std.bytes.Bytes.new(),
+                            out_off: 0,
+                            writing: false,
+                            deadline_ns: ev_now + CLIENT_TIMEOUT_NS,
+                        })
+                    }
+                }
+            } else if ev.token.raw == TOK_WATCH {
+                let old_fd = ws.raw_fd
+                if old_fd < 0 { continue }
+                if ev.writable && ws.wants_write() {
+                    if !ws.on_writable() {
+                        drop_watch(mut poll, mut ws, mut d, mut backoff, mut reconnect_at_ns, old_fd, "watch write failed", ev_now)
+                        continue
+                    }
+                    if !ws.wants_write() {
+                        let _ = poll_set(mut poll, old_fd, TOK_WATCH, false)
+                    }
+                }
+                if ev.readable || ev.hangup || ev.error {
+                    loop {
+                        match ws.poll_frame() {
+                            .NeedMore => {
+                                if ev.error || (ev.hangup && !ev.readable) {
+                                    drop_watch(mut poll, mut ws, mut d, mut backoff, mut reconnect_at_ns, old_fd, "isocastd closed the connection", ev_now)
+                                }
+                                break
+                            },
+                            .Subscribed => {
+                                match deck_refresh(mut d) {
+                                    .Ok(_) => {
+                                        d.connected = true
+                                        backoff.reset()
+                                    },
+                                    .Err(em) => {
+                                        drop_watch(mut poll, mut ws, mut d, mut backoff, mut reconnect_at_ns, old_fd, em, ev_now)
+                                        break
+                                    },
+                                }
+                            },
+                            .Event(wev) => {
+                                if deck_on_event(mut d, wev) is .Err(em) {
+                                    drop_watch(mut poll, mut ws, mut d, mut backoff, mut reconnect_at_ns, old_fd, em, ev_now)
+                                    break
+                                }
+                            },
+                            .Closed(reason) => {
+                                drop_watch(mut poll, mut ws, mut d, mut backoff, mut reconnect_at_ns, old_fd, reason, ev_now)
+                                break
+                            },
+                        }
+                    }
+                    if !ws.is_open() && initial_ppid != 1 && Posix.getppid() == 1 {
+                        log_line("isocastd has gone; exiting")
+                        exit_code = 0
+                        while !clients.is_empty() { remove_client(mut clients, mut poll, 0) }
+                        isocast_sdk.close_raw_fd(listener_fd)
+                        d.rpc.close()
+                        std.sys.Poll.close(mut poll) ?? ()
+                        return exit_code
+                    }
+                }
+            } else {
+                let cfd = (ev.token.raw - 1).to_i32()
+                if find_client(clients.view_of(), cfd) is .Some(idx) {
+                    let keep = step_client(mut d, mut poll, mut clients[idx], ev, host_ip, host_name)
+                    if !keep {
+                        remove_client(mut clients, mut poll, idx)
+                    }
+                }
+            }
+        }
+    }
+
+    while !clients.is_empty() { remove_client(mut clients, mut poll, 0) }
+    if ws.raw_fd >= 0 { poll_del(mut poll, ws.raw_fd) }
+    ws.close()
+    d.rpc.close()
+    poll_del(mut poll, listener_fd)
+    isocast_sdk.close_raw_fd(listener_fd)
+    std.sys.Poll.close(mut poll) ?? ()
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Poll.Live,
+        Posix,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+            let msg = "usage: deck-blood [--port N]\nReads ISOCAST_SOCKET; serves Deck on 127.0.0.1 (default port 7650, fallback 0).\n"
+            return if (try std.sys.Stdio.write_out_or_broken_pipe(msg)) is .Ok(_) { 0 } else { 1 }
+        }
+        let port = match parse_port_arg(args.view_of()) {
+            .Ok(p) => p,
+            .Err(em) => {
+                std.sys.Stdio.eprintln("deck: $em")
+                return 2
+            },
+        }
+        let env = isocast_sdk.plugin_env()
+        if env.socket.is_empty() {
+            std.sys.Stdio.eprintln("deck: ISOCAST_SOCKET isn't set; isocastd runs this plugin")
+            return 1
+        }
+        let ppid = Posix.getppid()
+        run_loop(env.socket, port, ppid)
+    }
+}
+
+test "HTTP parser validates Host, X-Deck, Content-Length, and rejects smuggling" {
+    let ok = parse_http_request("POST /press HTTP/1.1\r\nHost: 127.0.0.1:7650\r\nX-Deck: 1\r\nContent-Length: 19\r\n\r\n{\"action\":\"marker\"}")
+    if ok is .Ready(r) {
+        assert r.method == "POST" && r.path == "/press" && r.host == "127.0.0.1:7650" && r.x_deck == "1" && r.body_len == 19
+    } else {
+        assert false
+    }
+    assert parse_http_request("GET / HTTP/1.1\r\nHost: a\r\n") is .NeedMore
+    assert parse_http_request("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n") is .Reject { .. }
+    assert parse_http_request("POST /press HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") is .Reject { .. }
+    assert parse_http_request("POST /press HTTP/1.1\r\nHost: a\r\nContent-Length: 999999\r\n\r\n") is .Reject { status: 413, .. }
+}
+
+test "DeckState applies get/status and encodes /state JSON matching deck.py" {
+    let sip = std.crypto.SipKey.from_bytes([9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6])
+    let d = DeckState.new("", sip)
+    let res = apply_get_and_status(
+        mut d,
+        "{\"setup\":{\"scenes\":[{\"id\":\"intro\",\"name\":\"Intro\"},{\"id\":\"cam\"}]}}",
+        "{\"state\":\"starting\",\"scene\":\"intro\"}",
+    )
+    assert res is .Ok(_)
+    d.connected = true
+    let out = std.bytes.Bytes.new()
+    encode_state_json(d, mut out)
+    assert out.to_str()? == "{\"scenes\":[{\"id\":\"intro\",\"name\":\"Intro\"},{\"id\":\"cam\",\"name\":\"cam\"}],\"scene\":\"intro\",\"recording\":true,\"connected\":true,\"message\":\"\"}"
+}

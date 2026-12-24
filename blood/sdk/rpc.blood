@@ -1,0 +1,288 @@
+/// JSON-RPC 2.0 framing, bounded line buffers, socket discovery, backoff,
+/// duplicate-key validation (`std.SecureMap`), and a lazy reconnecting client
+/// for `isocastd`'s local Unix socket (`ISOCAST_SOCKET`).
+namespace isocast_sdk
+
+pub const DEFAULT_MAX_LINE: u64 = 8 * 1024 * 1024
+pub const MAX_CHAT_LINE: u64 = 2 * 1024 * 1024
+pub const SHRINK_THRESHOLD: u64 = 256 * 1024
+pub const READ_CHUNK: u64 = 16 * 1024
+pub const MAX_JSON_DEPTH: u64 = 128
+
+pub const RPC_PARSE_ERROR: i64 = -32700
+pub const RPC_INVALID_REQUEST: i64 = -32600
+pub const RPC_METHOD_NOT_FOUND: i64 = -32601
+pub const RPC_INVALID_PARAMS: i64 = -32602
+pub const RPC_TRANSPORT_ERROR: i64 = -32000
+pub const RPC_NOT_PERMITTED: i64 = -32002
+
+/// Environment variables passed by `isocastd` to a supervised process plugin.
+pub struct PluginEnv {
+    pub socket: str,
+    pub id: str,
+    pub dir: str,
+    pub data: str,
+}
+
+/// Read the plugin environment variables without touching the filesystem.
+pub fn plugin_env() -> PluginEnv needs { std.sys.Env } {
+    PluginEnv {
+        socket: std.sys.Env.var_non_empty("ISOCAST_SOCKET") ?? "",
+        id: std.sys.Env.var_non_empty("ISOCAST_PLUGIN_ID") ?? "",
+        dir: std.sys.Env.var_non_empty("ISOCAST_PLUGIN_DIR") ?? "",
+        data: std.sys.Env.var_non_empty("ISOCAST_PLUGIN_DATA") ?? "",
+    }
+}
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind is .Dir
+}
+
+/// Resolve `isocastd`'s Unix socket path, matching `isocast_protocol::api::socket_path()`.
+pub fn resolve_socket_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("ISOCAST_SOCKET") is .Some(p) {
+        return p.clone()
+    }
+    let home = std.sys.home_dir() ?? ""
+    if std.os.macos() {
+        return std.path.join(home, "Library/Application Support/Isocast/isocastd.sock")
+    }
+    if std.os.linux() {
+        if std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") is .Some(rt) {
+            if rt.starts_with("/") && is_dir_path(rt) {
+                return std.path.join(std.path.join(rt, "isocast"), "isocastd.sock")
+            }
+        }
+        let legacy = std.path.join(home, ".isocast")
+        if is_dir_path(legacy) {
+            return std.path.join(legacy, "isocastd.sock")
+        }
+        if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(dh) {
+            if dh.starts_with("/") {
+                return std.path.join(std.path.join(dh, "isocast"), "isocastd.sock")
+            }
+        }
+        return std.path.join(home, ".local/share/isocast/isocastd.sock")
+    }
+    std.path.join(home, ".isocast/isocastd.sock")
+}
+
+/// Generate a fresh per-process SipHash key for `std.SecureMap` over untrusted keys.
+pub fn random_sip_key() -> Result<std.crypto.SipKey, str> needs { std.sys.Random } {
+    let r = try std.crypto.SipKey.random()
+    if r is .Ok(k) {
+        .Ok(k)
+    } else {
+        .Err("failed to read OS entropy for SipKey")
+    }
+}
+
+/// Strict JSON parse options (bounded depth, lone surrogates rejected).
+pub fn strict_json_options() -> std.json.ParseOptions {
+    std.json.ParseOptions { max_depth: MAX_JSON_DEPTH, surrogates: .Reject }
+}
+
+/// Return true if `node` or any nested JSON object repeats a key name.
+/// Uses `std.SecureMap` keyed by `sip` so attacker-chosen keys cannot HashDoS.
+pub fn has_duplicate_keys(node: std.json.DocNode, sip: std.crypto.SipKey) -> bool {
+    if node.is_object() {
+        let seen = std.SecureMap.with_key<str, u8>(sip)
+        let it = node.fields()
+        loop {
+            let .Some(f) = it.next(node) else { break }
+            let k = f.key_str()
+            if seen.contains_str(k) {
+                return true
+            }
+            seen.insert(move k, 1)
+            if has_duplicate_keys(f.value, sip) {
+                return true
+            }
+        }
+        return false
+    }
+    if node.is_array() {
+        let it = node.elems()
+        loop {
+            let .Some(el) = it.next(node) else { break }
+            if has_duplicate_keys(el, sip) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Bounded exponential reconnect backoff in milliseconds (no timer of its own).
+@derive(Copy, Eq)
+pub struct Backoff {
+    pub initial_ms: u64,
+    pub max_ms: u64,
+    pub current_ms: u64,
+}
+
+pub fn Backoff.new(initial_ms: u64, max_ms: u64) -> Backoff {
+    let lo = std.num.max(initial_ms, 10)
+    let hi = std.num.max(max_ms, lo)
+    Backoff { initial_ms: lo, max_ms: hi, current_ms: lo }
+}
+
+pub fn Backoff.reset(mut b: Backoff) {
+    b.current_ms = b.initial_ms
+}
+
+pub fn Backoff.next_ms(mut b: Backoff) -> u64 {
+    let wait = b.current_ms
+    let doubled = if wait > b.max_ms / 2 { b.max_ms } else { wait * 2 }
+    b.current_ms = std.num.min(doubled, b.max_ms)
+    wait
+}
+
+/// Outcome of one non-blocking socket read or write.
+@derive(Copy, Eq)
+pub enum IoStep {
+    Moved { n: u64 },
+    Blocked,
+    Eof,
+    TooLong,
+    Failed,
+}
+
+/// Bounded newline-delimited receive buffer with optional zeroize-on-clear.
+pub struct LineBuf {
+    pub buf: std.bytes.Bytes,
+    pub max_line: u64,
+    pub sensitive: bool,
+}
+
+pub fn LineBuf.new(max_line: u64, sensitive: bool) -> LineBuf {
+    LineBuf {
+        buf: std.bytes.Bytes.new(),
+        max_line: std.num.max(max_line, 64),
+        sensitive,
+    }
+}
+
+pub fn LineBuf.clear(mut lb: LineBuf) {
+    if lb.sensitive {
+        lb.buf.zeroize()
+    }
+    lb.buf.clear()
+}
+
+pub fn LineBuf.shrink(mut lb: LineBuf) {
+    if lb.buf.is_empty() && lb.buf.cap() > SHRINK_THRESHOLD {
+        if lb.sensitive {
+            lb.buf.zeroize()
+        }
+        lb.buf = std.bytes.Bytes.new()
+    }
+}
+
+/// Read up to `READ_CHUNK` bytes from raw socket `fd` without exceeding `max_line`.
+pub fn LineBuf.recv_once(mut lb: LineBuf, raw_fd: i32) -> IoStep needs { std.sys.Net } {
+    let cur = lb.buf.len()
+    if cur >= lb.max_line {
+        return .TooLong
+    }
+    let want = std.num.min(READ_CHUNK, lb.max_line - cur)
+    let fd = std.os.from_raw(raw_fd)
+    let r = try std.sys.Net.recv_upto(fd, mut lb.buf, want)
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(n) => if n == 0 { .Eof } else { .Moved(n) },
+        .Err(e) => {
+            if e.kind is .WouldBlock || e.kind.is_interrupted() {
+                .Blocked
+            } else {
+                .Failed
+            }
+        },
+    }
+}
+
+/// Pop one complete `\n`-terminated line (without trailing `\n` or `\r\n`) into `out`.
+/// Returns `1` if a line was popped, `0` if incomplete, `-1` if `max_line` was hit without `\n`.
+pub fn LineBuf.pop_line(mut lb: LineBuf, mut out: std.bytes.Bytes) -> i32 {
+    if lb.sensitive {
+        out.zeroize()
+    }
+    out.clear()
+    let len = lb.buf.len()
+    if len == 0 {
+        return 0
+    }
+    let nl = std.bytes.find_byte(lb.buf.view_of(), 0, len, '\n')
+    if nl >= len {
+        if len >= lb.max_line {
+            return -1
+        }
+        return 0
+    }
+    let end = if nl > 0 && lb.buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+    out.reserve(end)
+    out.push_bytes(lb.buf.view_range(0, end))
+    if lb.sensitive {
+        if nl + 1 == len {
+            lb.buf.zeroize()
+            lb.buf.clear()
+        } else {
+            let rem = len - (nl + 1)
+            lb.buf.copy_within(0, nl + 1, rem)
+            lb.buf.truncate_zeroize(rem)
+        }
+    } else {
+        lb.buf.consume(nl + 1)
+    }
+    1
+}
+
+/// Close a raw socket descriptor quietly.
+pub fn close_raw_fd(raw_fd: i32) needs { std.sys.Net } {
+    if raw_fd >= 0 {
+        let fd = std.os.from_raw(raw_fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Encode a single JSON-RPC 2.0 request line (with trailing `\n`) into `out`.
+/// `params_raw` is empty to omit `params`, else one valid JSON value.
+pub fn encode_request(
+    mut out: std.bytes.Bytes,
+    id: u64,
+    method: str,
+    params_raw: [u8],
+    caller_by: str,
+) {
+    out.clear()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":")
+    std.json.push_str(mut out, method)
+    if !caller_by.is_empty() {
+        out.push_str(",\"by\":")
+        std.json.push_str(mut out, caller_by)
+    }
+    if params_raw.len() > 0 {
+        out.push_str(",\"params\":")
+        out.push_bytes(params_raw)
+    }
+    out.push_str("}\n")
+}
+
+/// Encode a filtered `watch` subscription request line into `out`.
+pub fn encode_watch(mut out: std.bytes.Bytes, id: u64, kinds: [str]) {
+    let params = std.bytes.Bytes.new()
+    if kinds.len() > 0 {
+        params.push_str("{\"kinds\":[")
+        for i in 0..kinds.len() {
+            if i > 0 { params.push_byte(',') }
+            std.json.push_str(mut params, kinds[i])
+        }
+        params.push_str("]}")
+    }
+    encode_request(mut out, id, "watch", params.view_of(), "")
+}

@@ -1,0 +1,332 @@
+/// ISOBMFF `fLaC` + `dfLa` inspector and frame-level verifier (RFC 9639 §10.3).
+/// Supports multi-chunk `stsc` + `stco`/`co64` and `stsz` (both `isocast-flac`
+/// and `ffmpeg -c:a copy` MP4 files) without loading `mdat` into memory.
+namespace isocast_flac
+
+@derive(Copy, Eq, Show)
+priv struct BoxSpan {
+    body_off: u64
+    body_end: u64
+    tag: [u8; 4]
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Mp4CheckReport {
+    pub ok: bool
+    pub path: str
+    pub sample_entry_bytes: u64
+    pub dfla_box_bytes: u64
+    pub dfla_payload_bytes: u64
+    pub entry_channels: u16
+    pub entry_sample_size: u16
+    pub entry_sample_rate: u32
+    pub sample_rate: u32
+    pub channels: u8
+    pub bits_per_sample: u8
+    pub declared_samples: u64
+    pub decoded_samples: u64
+    pub frame_count: u64
+    pub decoded: bool
+    pub streaminfo_md5: str
+    pub md5_verified: bool
+}
+
+priv fn read_box_at(fd: std.os.Fd, off: u64, limit: u64) -> BoxSpan needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    if limit - off < 8u64 { fail err("mp4", "truncated box header at offset $off") }
+    let h = std.sys.Fs.read_exact_at(fd, off, 8u64)?
+    let sz32 = std.bytes.load_u32_be(h.view_of(), 0).to_u64()
+    let tag: [u8; 4] = [h[4], h[5], h[6], h[7]]
+    let hdr_len = 8u64
+    let total = if sz32 == 1u64 {
+        if limit - off < 16u64 { fail err("mp4", "truncated 64-bit box header at offset $off") }
+        let ext = std.sys.Fs.read_exact_at(fd, off + 8u64, 8u64)?
+        hdr_len = 16u64
+        std.bytes.load_u64_be(ext.view_of(), 0)
+    } else if sz32 == 0u64 {
+        limit - off
+    } else {
+        sz32
+    }
+    if total < hdr_len || total > limit - off {
+        fail err("mp4", "invalid box size $total at offset $off")
+    }
+    BoxSpan { body_off: off + hdr_len, body_end: off + total, tag }
+}
+
+priv fn find_child_slice(buf: [u8], want: [u8]) -> Option<(u64, u64)> {
+    let off = 0u64
+    while buf.len() - off >= 8u64 {
+        let sz32 = std.bytes.load_u32_be(buf, off).to_u64()
+        let hdr = 8u64
+        let total = if sz32 == 1u64 {
+            if buf.len() - off < 16u64 { return .None }
+            hdr = 16u64
+            std.bytes.load_u64_be(buf, off + 8u64)
+        } else if sz32 == 0u64 {
+            buf.len() - off
+        } else {
+            sz32
+        }
+        if total < hdr || total > buf.len() - off { return .None }
+        if std.bytes.eq(buf[off + 4u64..off + 8u64], want) {
+            return .Some((off + hdr, off + total))
+        }
+        off += total
+    }
+    .None
+}
+
+priv fn find_flac_stbl(moov: [u8]) -> Option<(u64, u64)> {
+    let off = 0u64
+    while moov.len() - off >= 8u64 {
+        let sz = std.bytes.load_u32_be(moov, off).to_u64()
+        if sz < 8u64 || sz > moov.len() - off { return .None }
+        if std.bytes.eq(moov[off + 4u64..off + 8u64], b"trak") {
+            let trak = moov[off + 8u64..off + sz]
+            if find_child_slice(trak, b"mdia") is .Some((m0, m1)) {
+                let mdia = trak[m0..m1]
+                if find_child_slice(mdia, b"minf") is .Some((n0, n1)) {
+                    let minf = mdia[n0..n1]
+                    if find_child_slice(minf, b"stbl") is .Some((s0, s1)) {
+                        let stbl = minf[s0..s1]
+                        if find_child_slice(stbl, b"stsd") is .Some((d0, d1)) {
+                            let stsd = stbl[d0..d1]
+                            if stsd.len() >= 16u64 && std.bytes.eq(stsd[12..16], b"fLaC") {
+                                let base = off + 8u64 + m0 + n0
+                                return .Some((base + s0, base + s1))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        off += sz
+    }
+    .None
+}
+
+priv fn parse_u32_table(buf: [u8], off: u64, count: u64, name: str) -> Vec<u32> fails { CliError } {
+    if count > (buf.len() - off) / 4u64 { fail err(name, "truncated table ($count entries)") }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count { out.push(std.bytes.load_u32_be(buf, off + i * 4u64)) }
+    out
+}
+
+/// Inspect and optionally decode-verify the first `fLaC` audio track in an MP4.
+pub fn check_mp4_file(path: str, do_decode: bool, max_md5_bytes: u64) -> Mp4CheckReport needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_len = std.sys.Fs.size(fd)?
+
+    let moov_span: Option<BoxSpan> = .None
+    let off = 0u64
+    while off < file_len {
+        let sp = read_box_at(fd, off, file_len)?
+        if std.bytes.eq(sp.tag, b"moov") {
+            moov_span = .Some(sp)
+            break
+        }
+        off = sp.body_end
+    }
+    let .Some(ms) = moov_span else { fail err("mp4.moov", "missing moov box") }
+    let moov_len = ms.body_end - ms.body_off
+    if moov_len > 64u64 * 1024u64 * 1024u64 {
+        fail err("mp4.moov", "moov box exceeds 64 MiB limit ($moov_len bytes)")
+    }
+    let moov = std.sys.Fs.read_exact_at(fd, ms.body_off, moov_len)?
+    let .Some((sb0, sb1)) = find_flac_stbl(moov.view_of()) else {
+        fail err("mp4.stsd", "no track with an fLaC sample entry found")
+    }
+    let stbl = moov.view_of()[sb0..sb1]
+    let .Some((sd0, sd1)) = find_child_slice(stbl, b"stsd") else {
+        fail err("mp4.stsd", "missing stsd box")
+    }
+    let stsd = stbl[sd0..sd1]
+    if stsd.len() < 8u64 + 36u64 { fail err("mp4.stsd.fLaC", "truncated fLaC sample entry") }
+    let entry_sz = std.bytes.load_u32_be(stsd, 8).to_u64()
+    if entry_sz < 36u64 || entry_sz > stsd.len() - 8u64 {
+        fail err("mp4.stsd.fLaC", "invalid fLaC sample entry size $entry_sz")
+    }
+    let entry = stsd[8u64..8u64 + entry_sz]
+    let entry_ch = std.bytes.load_u16_be(entry, 24)
+    let entry_bps = std.bytes.load_u16_be(entry, 26)
+    let entry_sr = std.bytes.load_u32_be(entry, 32) >> 16
+    let .Some((df0, df1)) = find_child_slice(entry[36..entry_sz], b"dfLa") else {
+        fail err("mp4.stsd.fLaC.dfLa", "missing dfLa box inside fLaC sample entry")
+    }
+    let dfla = entry[36u64 + df0..36u64 + df1]
+    let dfla_payload_bytes = dfla.len()
+    let dec = try {
+        flac.Decoder.from_dfla(dfla)?
+    } catch {
+        e => fail err("mp4.stsd.fLaC.dfLa", "invalid dfLa payload: $e"),
+    }
+    let info = dec.info()
+    let si_md5_slice = dfla[26..42] // 4 (ver/flags) + 4 (meta hdr) + 18 (STREAMINFO offset)
+    let has_md5 = false
+    for b in si_md5_slice { if b != 0u8 { has_md5 = true } }
+    let md5_hex = hex_lower(si_md5_slice)
+
+    if entry_ch != info.format.channels.to_u16() {
+        fail err("mp4.stsd.fLaC.channelcount", "entry says $entry_ch, dfLa says ${info.format.channels}")
+    }
+    if info.format.sample_rate <= 65_535u32 && entry_sr != info.format.sample_rate {
+        fail err("mp4.stsd.fLaC.samplerate", "entry says $entry_sr, dfLa says ${info.format.sample_rate}")
+    }
+
+    let .Some((sz0, sz1)) = find_child_slice(stbl, b"stsz") else { fail err("mp4.stsz", "missing stsz") }
+    let stsz = stbl[sz0..sz1]
+    if stsz.len() < 12u64 { fail err("mp4.stsz", "truncated stsz") }
+    let const_sz = std.bytes.load_u32_be(stsz, 4)
+    let sample_count = std.bytes.load_u32_be(stsz, 8).to_u64()
+    let sizes: Vec<u32> = if const_sz == 0u32 {
+        parse_u32_table(stsz, 12u64, sample_count, "mp4.stsz")?
+    } else {
+        if sample_count > file_len / const_sz.to_u64() {
+            fail err("mp4.stsz", "constant-size sample_count $sample_count exceeds file size")
+        }
+        Vec.filled(sample_count, const_sz)
+    }
+
+    let decoded_samples = 0u64
+    let md5_verified = false
+    if do_decode {
+        let (ds, mv) = decode_mp4_samples(fd, file_len, stbl, sizes.view_of(), mut dec, si_md5_slice, has_md5, max_md5_bytes)?
+        decoded_samples = ds
+        md5_verified = mv
+    }
+
+    Mp4CheckReport {
+        ok: true,
+        path: path.clone(),
+        sample_entry_bytes: entry_sz,
+        dfla_box_bytes: dfla_payload_bytes + 8u64,
+        dfla_payload_bytes,
+        entry_channels: entry_ch,
+        entry_sample_size: entry_bps,
+        entry_sample_rate: entry_sr,
+        sample_rate: info.format.sample_rate,
+        channels: info.format.channels,
+        bits_per_sample: info.format.bits_per_sample,
+        declared_samples: info.samples_per_channel,
+        decoded_samples,
+        frame_count: sample_count,
+        decoded: do_decode,
+        streaminfo_md5: md5_hex,
+        md5_verified,
+    }
+}
+
+@derive(Copy)
+priv struct StscEntry {
+    first_chunk: u64
+    samples_per_chunk: u64
+}
+
+priv fn decode_mp4_samples(
+    fd: std.os.Fd,
+    file_len: u64,
+    stbl: [u8],
+    sizes: [u32],
+    mut dec: flac.Decoder,
+    want_md5: [u8],
+    has_md5: bool,
+    max_md5_bytes: u64,
+) -> (u64, bool) needs { std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let .Some((sc0, sc1)) = find_child_slice(stbl, b"stsc") else { fail err("mp4.stsc", "missing stsc") }
+    let stsc = stbl[sc0..sc1]
+    if stsc.len() < 8u64 { fail err("mp4.stsc", "truncated stsc") }
+    let sc_cnt = std.bytes.load_u32_be(stsc, 4).to_u64()
+    if sc_cnt == 0u64 || sc_cnt > (stsc.len() - 8u64) / 12u64 {
+        fail err("mp4.stsc", "invalid stsc entry count $sc_cnt")
+    }
+    let runs: Vec<StscEntry> = Vec.with_capacity(sc_cnt)
+    for i in 0..sc_cnt {
+        let base = 8u64 + i * 12u64
+        let fc = std.bytes.load_u32_be(stsc, base).to_u64()
+        let spc = std.bytes.load_u32_be(stsc, base + 4u64).to_u64()
+        if fc == 0u64 || spc == 0u64 { fail err("mp4.stsc", "zero first_chunk or samples_per_chunk") }
+        runs.push(StscEntry { first_chunk: fc, samples_per_chunk: spc })
+    }
+
+    let chunks: Vec<u64> = if find_child_slice(stbl, b"stco") is .Some((c0, c1)) {
+        let b = stbl[c0..c1]
+        if b.len() < 8u64 { fail err("mp4.stco", "truncated stco") }
+        let n = std.bytes.load_u32_be(b, 4).to_u64()
+        if n > (b.len() - 8u64) / 4u64 { fail err("mp4.stco", "truncated stco table") }
+        let v: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n { v.push(std.bytes.load_u32_be(b, 8u64 + i * 4u64).to_u64()) }
+        v
+    } else if find_child_slice(stbl, b"co64") is .Some((c0, c1)) {
+        let b = stbl[c0..c1]
+        if b.len() < 8u64 { fail err("mp4.co64", "truncated co64") }
+        let n = std.bytes.load_u32_be(b, 4).to_u64()
+        if n > (b.len() - 8u64) / 8u64 { fail err("mp4.co64", "truncated co64 table") }
+        let v: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n { v.push(std.bytes.load_u64_be(b, 8u64 + i * 8u64)) }
+        v
+    } else {
+        fail err("mp4.stco", "missing stco/co64 box")
+    }
+
+    let info = dec.info()
+    let stride = info.format.channels.to_u64() * ((info.format.bits_per_sample.to_u64() + 7u64) / 8u64)
+    let est_pcm = if info.samples_per_channel > 0u64 {
+        info.samples_per_channel * stride
+    } else {
+        sizes.len() * dec.max_frame_bytes()
+    }
+    let check_md5 = has_md5 && est_pcm <= max_md5_bytes
+    let all_pcm: Vec<u8> = if check_md5 { Vec.with_capacity_u8(est_pcm) } else { [] }
+    let pkt_buf = std.bytes.Bytes.with_capacity(dec.max_frame_bytes() + 1024u64)
+    let pcm_buf = Vec.with_capacity_u8(dec.max_frame_bytes())
+
+    let si = 0u64
+    let ri = 0u64
+    let decoded_samples = 0u64
+    for ci in 0..chunks.len() {
+        let chunk_num = ci + 1u64
+        while ri + 1u64 < runs.len() && runs[ri + 1u64].first_chunk <= chunk_num {
+            ri += 1u64
+        }
+        let spc = runs[ri].samples_per_chunk
+        let cur = chunks[ci]
+        for _ in 0..spc {
+            if si >= sizes.len() { fail err("mp4.stsc", "stsc maps more samples than stsz (${sizes.len()})") }
+            let sz = sizes[si].to_u64()
+            if cur > file_len || sz > file_len - cur {
+                fail err("mp4.mdat", "sample $si out of file bounds (off=$cur len=$sz)")
+            }
+            read_chunk_exact(fd, cur, sz, mut pkt_buf)?
+            let fi = try {
+                dec.decode_frame_into(pkt_buf.view_of(), mut pcm_buf)?
+            } catch {
+                e => fail err("mp4.sample[$si]", "FLAC frame decode failed: $e"),
+            }
+            decoded_samples += fi.samples_per_channel
+            if check_md5 {
+                if all_pcm.len() + pcm_buf.len() <= max_md5_bytes {
+                    all_pcm.push_bytes(pcm_buf.view_of())
+                } else {
+                    check_md5 = false
+                    all_pcm.clear()
+                }
+            }
+            cur += sz
+            si += 1u64
+        }
+    }
+    if si != sizes.len() {
+        fail err("mp4.stsc", "stsc mapped $si of ${sizes.len()} stsz samples")
+    }
+    if info.samples_per_channel != 0u64 && decoded_samples != info.samples_per_channel {
+        fail err("mp4.dfLa", "decoded $decoded_samples samples, dfLa declared ${info.samples_per_channel}")
+    }
+    if check_md5 {
+        let got = std.crypto.md5(all_pcm.view_of())
+        if !std.bytes.eq(got, want_md5) {
+            fail err("mp4.dfLa.md5", "decoded PCM MD5 ${hex_lower(got)} != STREAMINFO ${hex_lower(want_md5)}")
+        }
+    }
+    (decoded_samples, check_md5)
+}

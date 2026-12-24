@@ -202,9 +202,14 @@ async function loadVariant(variant, options) {
  * Selects and boots either the slim WebGPU build (`app.js`) or the WebGL2 fallback build
  * (`app-webgl.js`). In the WebGPU happy path, the WebGL2 bundle is never fetched. If loading
  * or initializing the auto-selected WebGPU build throws, gracefully falls back to WebGL2.
+ * Pass `options.selection` from an earlier `selectGpuVariant()` call to avoid probing
+ * `requestAdapter()` twice or losing a consumed one-shot fallback marker.
  */
 export async function bootRune(options = {}) {
-    const selection = await selectGpuVariant(options);
+    const preselected = options.selection;
+    const selection = preselected && (preselected.variant === 'webgpu' || preselected.variant === 'webgl')
+        ? preselected
+        : await selectGpuVariant(options);
     const storage = safeSessionStorage(options.storage);
     const allowFallback = selection.variant === 'webgpu'
         && selection.reason !== 'query-override'
@@ -248,6 +253,8 @@ export async function bootRune(options = {}) {
         if (!allowFallback) {
             throw primaryError;
         }
+        fallbackTriggered = true;
+        options.onFallback?.();
         const paths = await loadVariant('webgl', options);
         return { variant: 'webgl', reason: 'webgpu-init-error', error: primaryError, paths };
     }

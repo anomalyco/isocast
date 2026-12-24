@@ -1,11 +1,13 @@
 //! Global hotkeys through the desktop's GlobalShortcuts portal. The desktop
 //! picks the keys; each binding's chord is only the preferred trigger.
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
+use ashpd::desktop::global_shortcuts::{Activated, Deactivated, GlobalShortcuts, NewShortcut};
 use ashpd::desktop::{ResponseError, Session};
 use futures_util::StreamExt;
 use isocast_engine::hotkeys::{Edge, Key, OnKey};
@@ -21,6 +23,11 @@ const APP_ID: &str = "dev.isocast.Isocast";
 const ANSWER: Duration = Duration::from_secs(5);
 const CLOSE: Duration = Duration::from_secs(2);
 const REGISTRY: &str = "org.freedesktop.host.portal.Registry";
+const DBUS: &str = "org.freedesktop.DBus";
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const SHORTCUTS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
+const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 
 pub const WAITING: &str =
     "waiting for the desktop's GlobalShortcuts portal; focused input works meanwhile";
@@ -76,6 +83,7 @@ pub type OnRegistered = Box<dyn FnOnce(Vec<Registration>) + Send>;
 struct Running {
     session: Session<GlobalShortcuts>,
     listener: tokio::task::JoinHandle<()>,
+    dead: Arc<AtomicBool>,
 }
 
 /// A registration in flight. Dropping `cancel` asks it to stop and close
@@ -121,16 +129,22 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-fn runtime() -> Result<&'static tokio::runtime::Runtime> {
-    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+fn runtime() -> Result<&'static tokio::runtime::Handle> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Handle, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .thread_name("linux-hotkeys")
+            // Dedicated current-thread runtime: avoids relying on transitive
+            // `rt-multi-thread` feature unification.
+            let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            let handle = rt.handle().clone();
+            std::thread::Builder::new()
+                .name("linux-hotkeys".into())
+                .spawn(move || rt.block_on(std::future::pending::<()>()))
+                .map_err(|error| error.to_string())?;
+            Ok(handle)
         })
         .as_ref()
         .map_err(|error| anyhow::anyhow!("hotkey runtime: {error}"))
@@ -288,6 +302,9 @@ impl LinuxHotkeys {
             if let Some(previous) = previous {
                 previous.close().await;
             }
+            if lock(&shared).turn != turn {
+                return;
+            }
             if keys.is_empty() {
                 return done(Vec::new());
             }
@@ -298,28 +315,61 @@ impl LinuxHotkeys {
                         .preferred_trigger(trigger(&key.chord).as_str())
                 })
                 .collect();
-            let result = match register(shortcuts, generation, on_key, &mut cancelled).await {
+            let result = match register(
+                shortcuts,
+                generation,
+                on_key,
+                &mut cancelled,
+                shared.clone(),
+                turn,
+            )
+            .await
+            {
                 Ok((running, assigned)) => {
-                    let replaced = {
+                    enum Install {
+                        Ok,
+                        Replaced(Running),
+                        Closed(Running),
+                    }
+                    let install = {
                         let mut state = lock(&shared);
-                        if state.turn == turn {
-                            state.running = Some(running);
-                            None
+                        if state.turn != turn {
+                            Install::Replaced(running)
+                        } else if running.dead.load(Ordering::Acquire) {
+                            Install::Closed(running)
                         } else {
-                            Some(running)
+                            state.running = Some(running);
+                            Install::Ok
                         }
                     };
-                    if let Some(running) = replaced {
-                        running.close().await;
-                        return;
+                    match install {
+                        Install::Ok => registrations(keys, &assigned),
+                        Install::Replaced(running) => {
+                            running.close().await;
+                            return;
+                        }
+                        Install::Closed(running) => {
+                            running.close().await;
+                            if lock(&shared).turn != turn {
+                                return;
+                            }
+                            unavailable(
+                                &keys,
+                                &anyhow::anyhow!("portal closed the shortcut session"),
+                            )
+                        }
                     }
-                    registrations(keys, &assigned)
                 }
                 Err(error) if error.is::<Cancelled>() => return,
-                Err(error) => match error.downcast_ref::<Dialog>() {
-                    Some(dialog) => focused(&keys, dialog.warning()),
-                    None => unavailable(&keys, &error),
-                },
+                Err(error) => {
+                    if lock(&shared).turn != turn {
+                        return;
+                    }
+                    match error.downcast_ref::<Dialog>() {
+                        Some(dialog) => focused(&keys, dialog.warning()),
+                        None => unavailable(&keys, &error),
+                    }
+                }
             };
             done(result);
         });
@@ -363,55 +413,210 @@ fn unregistered(error: anyhow::Error, registered: bool) -> anyhow::Error {
     }
 }
 
+/// Tracks currently pressed bindings so closing the session, restarting the
+/// portal, or aborting the listener synthesizes `Phase::Release` and never
+/// leaves push-to-talk/push-to-mute stuck.
+struct HeldKeys {
+    bindings: BTreeSet<String>,
+    generation: u64,
+    on_key: OnKey,
+}
+
+impl HeldKeys {
+    fn new(generation: u64, on_key: OnKey) -> Self {
+        Self {
+            bindings: BTreeSet::new(),
+            generation,
+            on_key,
+        }
+    }
+
+    fn push(&mut self, binding: String, phase: Phase) {
+        match phase {
+            Phase::Press => {
+                self.bindings.insert(binding.clone());
+            }
+            Phase::Release => {
+                self.bindings.remove(&binding);
+            }
+        }
+        (self.on_key)(Edge {
+            binding,
+            generation: self.generation,
+            phase,
+        });
+    }
+
+    fn release_all(&mut self) {
+        for binding in std::mem::take(&mut self.bindings) {
+            (self.on_key)(Edge {
+                binding,
+                generation: self.generation,
+                phase: Phase::Release,
+            });
+        }
+    }
+}
+
+impl Drop for HeldKeys {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+#[derive(Debug)]
+enum Signal {
+    Edge(String, String, Phase),
+    Other,
+    Broken,
+}
+
+fn decode_shortcut_signal(message: &zbus::Message) -> Signal {
+    let header = message.header();
+    match header.member().map(|m| m.as_str()) {
+        Some("Activated") => match message.body().deserialize::<Activated>() {
+            Ok(event) => Signal::Edge(
+                event.session_handle().to_string(),
+                event.shortcut_id().to_string(),
+                Phase::Press,
+            ),
+            Err(_) => Signal::Other,
+        },
+        Some("Deactivated") => match message.body().deserialize::<Deactivated>() {
+            Ok(event) => Signal::Edge(
+                event.session_handle().to_string(),
+                event.shortcut_id().to_string(),
+                Phase::Release,
+            ),
+            Err(_) => Signal::Other,
+        },
+        _ => Signal::Other,
+    }
+}
+
+async fn run_listener<S, C, O>(
+    path: &str,
+    owner: &str,
+    mut signals: S,
+    mut closed: C,
+    mut owners: O,
+    mut held: HeldKeys,
+) -> &'static str
+where
+    S: futures_util::Stream<Item = Signal> + Unpin,
+    C: futures_util::Stream<Item = ()> + Unpin,
+    O: futures_util::Stream<Item = Option<String>> + Unpin,
+{
+    let reason = loop {
+        tokio::select! {
+            biased;
+            _ = closed.next() => break "portal closed the shortcut session",
+            changed = owners.next() => match changed {
+                Some(Some(old)) if old == owner => break "desktop portal exited or restarted",
+                Some(Some(_)) => {}
+                Some(None) | None => break "session D-Bus connection closed",
+            },
+            signal = signals.next() => match signal {
+                Some(Signal::Edge(handle, binding, phase)) => {
+                    if handle == path {
+                        held.push(binding, phase);
+                    }
+                }
+                Some(Signal::Other) => {}
+                Some(Signal::Broken) | None => break "shortcut signal stream ended",
+            },
+        }
+    };
+    held.release_all();
+    reason
+}
+
 async fn register(
     shortcuts: Vec<NewShortcut>,
     generation: u64,
     on_key: OnKey,
     cancelled: &mut oneshot::Receiver<()>,
+    shared: Arc<Mutex<State>>,
+    turn: u64,
 ) -> Result<(Running, Vec<(String, String)>)> {
     let open = tokio::time::timeout(ANSWER, async {
         // A dedicated connection: Register must come before its first portal
         // call, and ASHPD's process-global one would outlive this session.
         let connection = zbus::Connection::session().await?;
-        let registered = match ashpd::register_host_app_with_connection(
-            connection.clone(),
-            ashpd::AppID::try_from(APP_ID)?,
-        )
-        .await
-        {
-            Ok(()) => true,
-            // The portal then takes the app id from the process, if it can.
-            Err(error) if registry_missing(&error) => false,
-            Err(error) => {
-                return Err(anyhow::Error::new(error).context(format!(
-                    "register app id {APP_ID}: install its desktop entry with \
-                     packaging/linux/install.sh, or scripts/linux-dev-install.sh for a \
-                     development build"
-                )));
+        let registered = if ashpd::is_sandboxed() {
+            true
+        } else {
+            match ashpd::register_host_app_with_connection(
+                connection.clone(),
+                ashpd::AppID::try_from(APP_ID)?,
+            )
+            .await
+            {
+                Ok(()) => true,
+                // The portal then takes the app id from the process, if it can.
+                Err(error) if registry_missing(&error) => false,
+                Err(error) => {
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "register app id {APP_ID}: install its desktop entry with \
+                         packaging/linux/install.sh, or scripts/linux-dev-install.sh for a \
+                         development build"
+                    )));
+                }
             }
         };
         let opened = async {
-            let portal = GlobalShortcuts::with_connection(connection).await?;
+            let portal = GlobalShortcuts::with_connection(connection.clone()).await?;
+            let owner_rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender(DBUS)?
+                .interface(DBUS)?
+                .path("/org/freedesktop/DBus")?
+                .member("NameOwnerChanged")?
+                .arg(0, PORTAL)?
+                .build();
+            let owners =
+                zbus::MessageStream::for_match_rule(owner_rule, &connection, Some(16)).await?;
             let session = portal.create_session(Default::default()).await?;
-            let pressed = portal.receive_activated().await?.map(|event| {
-                (
-                    event.session_handle().to_string(),
-                    event.shortcut_id().to_string(),
-                    Phase::Press,
+            let owner: String = connection
+                .call_method(
+                    Some(DBUS),
+                    "/org/freedesktop/DBus",
+                    Some(DBUS),
+                    "GetNameOwner",
+                    &(PORTAL,),
                 )
-            });
-            let released = portal.receive_deactivated().await?.map(|event| {
-                (
-                    event.session_handle().to_string(),
-                    event.shortcut_id().to_string(),
-                    Phase::Release,
-                )
-            });
-            anyhow::Ok((
-                portal,
-                session,
-                futures_util::stream::select(pressed, released),
-            ))
+                .await?
+                .body()
+                .deserialize()?;
+            // Session serializes as its object path (ASHPD keeps `path` private).
+            let path = serde_json::to_value(&session)?
+                .as_str()
+                .context("portal session path")?
+                .to_string();
+            // Subscribe via MessageStream so the stream is `'static` (ashpd's
+            // `Session::receive_closed` borrows `&session`) and active before
+            // `bind_shortcuts`.
+            let closed_rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender(owner.as_str())?
+                .interface(SESSION_IFACE)?
+                .path(path.as_str())?
+                .member("Closed")?
+                .build();
+            let closed =
+                zbus::MessageStream::for_match_rule(closed_rule, &connection, Some(4)).await?;
+            // Read Activated and Deactivated from ONE MessageStream to keep
+            // D-Bus wire order; `stream::select` alternates and can deliver a
+            // queued Release before its Press on a fast tap.
+            let shortcuts_rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender(owner.as_str())?
+                .interface(SHORTCUTS_IFACE)?
+                .path(PORTAL_PATH)?
+                .build();
+            let signals =
+                zbus::MessageStream::for_match_rule(shortcuts_rule, &connection, Some(256)).await?;
+            anyhow::Ok((portal, session, owner, path, signals, closed, owners))
         }
         .await
         .map_err(|error| unregistered(error, registered))?;
@@ -423,7 +628,7 @@ async fn register(
         opened = open => opened,
         _ = &mut *cancelled => return Err(Cancelled.into()),
     };
-    let ((portal, session, mut edges), registered) = opened
+    let ((portal, session, owner, path, signals, closed, owners), registered) = opened
         .map_err(|_| anyhow::anyhow!("it did not answer within {} s", ANSWER.as_secs()))??;
     let bound = tokio::select! {
         bound = portal.bind_shortcuts(&session, &shortcuts, None, Default::default()) => {
@@ -449,25 +654,49 @@ async fn register(
         .iter()
         .map(|s| (s.id().to_string(), s.trigger_description().to_string()))
         .collect();
-    // Session serializes as its object path (ASHPD keeps `path` private).
-    let path = serde_json::to_value(&session)?
-        .as_str()
-        .context("portal session path")?
-        .to_string();
+    let dead = Arc::new(AtomicBool::new(false));
+    let listener_dead = dead.clone();
     let listener = tokio::spawn(async move {
         // Keeps the connection's portal proxy alive with its subscriptions.
         let _portal = portal;
-        while let Some((handle, binding, phase)) = edges.next().await {
-            if handle == path {
-                on_key(Edge {
-                    binding,
-                    generation,
-                    phase,
-                });
+        let signals = signals.map(|msg| match msg {
+            Ok(message) => decode_shortcut_signal(&message),
+            Err(_) => Signal::Broken,
+        });
+        let closed = closed.map(|_| ());
+        let owners = owners.map(|msg| {
+            msg.ok()
+                .and_then(|m| m.body().deserialize::<(String, String, String)>().ok())
+                .map(|(_, old, _)| old)
+        });
+        let held = HeldKeys::new(generation, on_key);
+        let reason = run_listener(&path, &owner, signals, closed, owners, held).await;
+        let stale = {
+            let mut state = lock(&shared);
+            listener_dead.store(true, Ordering::Release);
+            if state.turn == turn {
+                state.running.take()
+            } else {
+                None
             }
+        };
+        if stale.is_some() {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "GlobalShortcuts stopped ({reason}); released held keys, focused input still works until hotkeys are re-registered"
+            );
         }
+        // No `.await` after dropping `stale`: its Drop calls `listener.abort()`.
+        drop(stale);
     });
-    Ok((Running { session, listener }, assigned))
+    Ok((
+        Running {
+            session,
+            listener,
+            dead,
+        },
+        assigned,
+    ))
 }
 
 #[cfg(test)]
@@ -602,5 +831,104 @@ mod tests {
         );
         let error = anyhow::Error::from(Dialog::Ended);
         assert_eq!(error.downcast_ref::<Dialog>(), Some(&Dialog::Ended));
+    }
+
+    fn channel_stream<T>(
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<T>,
+    ) -> impl futures_util::Stream<Item = T> + Unpin {
+        futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+    }
+
+    #[tokio::test]
+    async fn listener_keeps_wire_order_and_releases_held_keys_on_close_or_restart() {
+        let path = "/org/freedesktop/portal/desktop/session/1";
+        let owner = ":1.42";
+        let record = || {
+            let seen: Arc<Mutex<Vec<(String, Phase)>>> = Arc::default();
+            let sink = seen.clone();
+            let on_key: OnKey = Arc::new(move |edge| {
+                sink.lock().unwrap().push((edge.binding, edge.phase));
+            });
+            (seen, on_key)
+        };
+
+        // Fast tap queued together after an idle Pending poll stays Press -> Release.
+        let (seen, on_key) = record();
+        let (sig_tx, sig_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cls_tx, cls_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_own_tx, own_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut fut = Box::pin(run_listener(
+            path,
+            owner,
+            channel_stream(sig_rx),
+            channel_stream(cls_rx),
+            channel_stream(own_rx),
+            HeldKeys::new(7, on_key),
+        ));
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        sig_tx
+            .send(Signal::Edge(path.into(), "ptt".into(), Phase::Press))
+            .unwrap();
+        sig_tx
+            .send(Signal::Edge(path.into(), "ptt".into(), Phase::Release))
+            .unwrap();
+        sig_tx
+            .send(Signal::Edge(path.into(), "hold".into(), Phase::Press))
+            .unwrap();
+        sig_tx
+            .send(Signal::Edge(
+                "/other".into(),
+                "ignored".into(),
+                Phase::Press,
+            ))
+            .unwrap();
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        cls_tx.send(()).unwrap();
+        let reason = fut.await;
+        assert_eq!(reason, "portal closed the shortcut session");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("ptt".into(), Phase::Press),
+                ("ptt".into(), Phase::Release),
+                ("hold".into(), Phase::Press),
+                ("hold".into(), Phase::Release),
+            ]
+        );
+
+        // NameOwnerChanged ignores initial activation (old == "") and stops on owner loss.
+        let (seen, on_key) = record();
+        let (sig_tx, sig_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_cls_tx, cls_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (own_tx, own_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut fut = Box::pin(run_listener(
+            path,
+            owner,
+            channel_stream(sig_rx),
+            channel_stream(cls_rx),
+            channel_stream(own_rx),
+            HeldKeys::new(8, on_key),
+        ));
+        own_tx.send(Some(String::new())).unwrap();
+        sig_tx
+            .send(Signal::Edge(path.into(), "ptt".into(), Phase::Press))
+            .unwrap();
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        own_tx.send(Some(owner.into())).unwrap();
+        assert_eq!(fut.await, "desktop portal exited or restarted");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("ptt".into(), Phase::Press), ("ptt".into(), Phase::Release),]
+        );
+
+        // Dropping HeldKeys (e.g. task abort) also releases held bindings.
+        let (seen, on_key) = record();
+        let mut held = HeldKeys::new(9, on_key);
+        held.push("ptt".into(), Phase::Press);
+        drop(held);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("ptt".into(), Phase::Press), ("ptt".into(), Phase::Release),]
+        );
     }
 }

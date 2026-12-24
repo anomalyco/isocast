@@ -1,0 +1,490 @@
+/// Standalone libSystem-only sync-stdio MCP server for Isocast.
+///
+/// Single-threaded, blocking `read(2)` on stdin (0 wakeups/s when idle),
+/// lazy Unix-socket connection to `isocastd`, and zero QuickJS in idle memory.
+namespace isocast_mcp
+
+priv const MAX_STDIN_LINE: u64 = 4 * 1024 * 1024
+priv const STDIN_READ_STEP: u64 = 4096
+priv const MAX_ID_BYTES: u64 = 256
+priv const MAX_REQ_DEPTH: u64 = 64
+priv const OUT_SHRINK_CAP: u64 = 65536
+priv const MCP_LATEST: str = "2025-11-25"
+
+priv fn negotiate_protocol(requested: str) -> str {
+    match requested {
+        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" => requested.clone(),
+        _ => MCP_LATEST.clone(),
+    }
+}
+
+priv fn write_rpc_error(mut out: std.bytes.Bytes, id_raw: [u8], code: i64, msg: str) {
+    out.clear()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    if id_raw.len() == 0 { out.push_str("null") } else { out.push_bytes(id_raw) }
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, msg)
+    out.push_str("}}\n")
+}
+
+priv fn write_rpc_result_str(mut out: std.bytes.Bytes, id_raw: [u8], result_json: str) {
+    out.clear()
+    out.reserve(result_json.len() + id_raw.len() + 40)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_bytes(id_raw)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_str("}\n")
+}
+
+priv fn write_initialize(mut srv: Server, params: Option<std.json.DocNode>, id_raw: [u8], mut out: std.bytes.Bytes) {
+    let req_ver = ""
+    if params is .Some(p) {
+        if !p.is_object() {
+            write_rpc_error(mut out, id_raw, RPC_INVALID_PARAMS, "initialize params must be an object")
+            return
+        }
+        if p.get("protocolVersion") is .Some(pv) {
+            if pv.as_str() is .Some(vs) { req_ver = vs.clone() }
+        }
+        if p.get("clientInfo") is .Some(ci) && ci.is_object() {
+            if ci.get("name") is .Some(nv) && nv.as_str() is .Some(ns) {
+                server_set_client(mut srv, ns)
+            }
+        }
+    }
+    let ver = negotiate_protocol(req_ver)
+    out.clear()
+    out.reserve(2048)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_bytes(id_raw)
+    out.push_str(",\"result\":{\"protocolVersion\":")
+    std.json.push_str(mut out, ver)
+    if srv.mode is .Chat {
+        out.push_str(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"isocast\",\"version\":")
+        std.json.push_str(mut out, SERVER_VERSION)
+        out.push_str("},\"instructions\":")
+        std.json.push_str(mut out, CHAT_INSTRUCTIONS)
+    } else {
+        out.push_str(",\"capabilities\":{\"resources\":{},\"tools\":{}},\"serverInfo\":{\"name\":\"isocast\",\"version\":")
+        std.json.push_str(mut out, SERVER_VERSION)
+        out.push_str("},\"instructions\":")
+        std.json.push_str(mut out, COMPACT_INSTRUCTIONS)
+    }
+    out.push_str("}}\n")
+}
+
+priv fn write_resource_read(srv: Server, params: Option<std.json.DocNode>, id_raw: [u8], mut out: std.bytes.Bytes) {
+    let uri = ""
+    let has_uri = false
+    if params is .Some(p) && p.is_object() {
+        if p.get("uri") is .Some(uv) && uv.as_str() is .Some(us) {
+            uri = us.clone()
+            has_uri = true
+        }
+    }
+    if !has_uri {
+        write_rpc_error(mut out, id_raw, RPC_INVALID_PARAMS, "uri: required string")
+        return
+    }
+    if srv.mode is .Chat || uri != GUIDE_URI {
+        let q = std.json.encode(uri)
+        let msg = if srv.mode is .Chat {
+            "no resource $q"
+        } else {
+            "no resource $q; there is: $GUIDE_URI"
+        }
+        write_rpc_error(mut out, id_raw, RPC_RESOURCE_NOT_FOUND, scrubber_text(srv.scrub, msg))
+        return
+    }
+    out.clear()
+    out.reserve(SCENE_DESIGN_GUIDE.len() + 256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_bytes(id_raw)
+    out.push_str(",\"result\":{\"contents\":[{\"uri\":")
+    std.json.push_str(mut out, GUIDE_URI)
+    out.push_str(",\"mimeType\":\"text/markdown\",\"text\":")
+    std.json.push_str(mut out, SCENE_DESIGN_GUIDE)
+    out.push_str("}]}}\n")
+}
+
+/// Process one trimmed stdin line into `out` (empty `out` means notification /
+/// no response). Returns true if the request contained sensitive fields.
+priv fn handle_line(
+    mut srv: Server,
+    line: [u8],
+    empty_obj: std.json.DocNode,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    out.clear()
+    let utf8_ok = try std.bytes.validate_utf8(line)
+    if utf8_ok is .Err(_) {
+        write_rpc_error(mut out, "", RPC_PARSE_ERROR, "invalid UTF-8 in JSON-RPC request")
+        return false
+    }
+    let opts = std.json.ParseOptions { max_depth: MAX_REQ_DEPTH, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line, opts) catch {
+        std.json.Bad { .. } => {
+            write_rpc_error(mut out, "", RPC_PARSE_ERROR, "parse error: malformed JSON")
+            return false
+        },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        write_rpc_error(mut out, "", RPC_INVALID_REQUEST, "invalid request: expected a JSON-RPC 2.0 object")
+        return false
+    }
+    let id_opt = root.get("id")
+    let has_id = id_opt.is_some()
+    let id_buf = std.bytes.Bytes.new()
+    if id_opt is .Some(idv) {
+        let valid_id = (idv.is_str() || idv.is_number() || idv.is_null()) && idv.raw_bytes().len() <= MAX_ID_BYTES
+        if !valid_id {
+            write_rpc_error(mut out, "", RPC_INVALID_REQUEST, "invalid request: `id` must be a string, number, or null")
+            return false
+        }
+        id_buf.push_bytes(idv.raw_bytes())
+    }
+    let id_raw = id_buf.view_of()
+    // Reject duplicate keys on envelope and nested params (up to depth 16).
+    if check_no_dup_keys(root, srv.sip, 0, 16) is .Some(dup_err) {
+        if has_id {
+            write_rpc_error(mut out, id_raw, RPC_INVALID_REQUEST, scrubber_text(srv.scrub, dup_err))
+        }
+        return false
+    }
+    let ver_ok = if root.get("jsonrpc") is .Some(jv) {
+        if jv.as_str() is .Some(js) { js == "2.0" } else { false }
+    } else { false }
+    if !ver_ok {
+        write_rpc_error(mut out, id_raw, RPC_INVALID_REQUEST, "invalid request: `jsonrpc` must be \"2.0\"")
+        return false
+    }
+    let .Some(mv) = root.get("method") else {
+        if has_id {
+            write_rpc_error(mut out, id_raw, RPC_INVALID_REQUEST, "invalid request: missing `method`")
+        }
+        return false
+    }
+    let .Some(method) = mv.as_str() else {
+        if has_id {
+            write_rpc_error(mut out, id_raw, RPC_INVALID_REQUEST, "invalid request: `method` must be a string")
+        }
+        return false
+    }
+    // Notifications (no `id`) never receive a JSON-RPC reply.
+    if !has_id {
+        return false
+    }
+    let params = root.get("params")
+    if params is .Some(pv) && !pv.is_object() && !pv.is_null() {
+        write_rpc_error(mut out, id_raw, RPC_INVALID_PARAMS, "params must be an object")
+        return false
+    }
+    let eff_params: Option<std.json.DocNode> = if params is .Some(pv) && !pv.is_null() { params } else { Option.None }
+    match method {
+        "initialize" => {
+            write_initialize(mut srv, eff_params, id_raw, mut out)
+            false
+        },
+        "ping" => {
+            write_rpc_result_str(mut out, id_raw, "{}")
+            false
+        },
+        "tools/list" => {
+            if srv.mode is .Chat {
+                write_rpc_result_str(mut out, id_raw, CHAT_TOOLS_JSON)
+            } else {
+                write_rpc_result_str(mut out, id_raw, COMPACT_TOOLS_JSON)
+            }
+            false
+        },
+        "resources/list" => {
+            if srv.mode is .Chat {
+                write_rpc_result_str(mut out, id_raw, "{\"resources\":[]}")
+            } else {
+                write_rpc_result_str(mut out, id_raw, RESOURCES_LIST_JSON)
+            }
+            false
+        },
+        "resources/read" => {
+            write_resource_read(srv, eff_params, id_raw, mut out)
+            false
+        },
+        "tools/call" => handle_tools_call(mut srv, eff_params, empty_obj, id_raw, mut out),
+        _ => {
+            write_rpc_error(mut out, id_raw, RPC_METHOD_NOT_FOUND, scrubber_text(srv.scrub, method))
+            false
+        },
+    }
+}
+
+priv fn handle_tools_call(
+    mut srv: Server,
+    params: Option<std.json.DocNode>,
+    empty_obj: std.json.DocNode,
+    id_raw: [u8],
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let .Some(p) = params else {
+        write_rpc_error(mut out, id_raw, RPC_INVALID_PARAMS, "tools/call requires params object")
+        return false
+    }
+    let .Some(nv) = p.get("name") else {
+        write_rpc_error(mut out, id_raw, RPC_INVALID_PARAMS, "tools/call missing `name`")
+        return false
+    }
+    let .Some(name) = nv.as_str() else {
+        write_rpc_error(mut out, id_raw, RPC_INVALID_PARAMS, "tools/call `name` must be a string")
+        return false
+    }
+    let args = empty_obj
+    if p.get("arguments") is .Some(av) && !av.is_null() {
+        if !av.is_object() {
+            write_rpc_error(mut out, id_raw, RPC_INVALID_PARAMS, "tools/call `arguments` must be an object")
+            return false
+        }
+        args = av
+    }
+    let sens = scrubber_learn_json(mut srv.scrub, args, 0)
+    let body = std.bytes.Bytes.new()
+    if dispatch_tool(mut srv, name, args, sens, mut body) is .Some(rpc_err_msg) {
+        write_rpc_error(mut out, id_raw, RPC_INVALID_PARAMS, scrubber_text(srv.scrub, rpc_err_msg))
+        return sens
+    }
+    out.clear()
+    out.reserve(body.len() + id_raw.len() + 40)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_bytes(id_raw)
+    out.push_str(",\"result\":")
+    out.push_bytes(body.view_of())
+    out.push_str("}\n")
+    sens
+}
+
+priv fn flush_out(out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    if out.is_empty() { return true }
+    std.sys.Stdio.write_out_or_broken_pipe(out.view_of()) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn serve_stdio(mode: ToolMode) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    std.sys.Process.ignore_sigpipe()
+    let sip = std.crypto.SipKey.random() catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("isocast-mcp: OS randomness unavailable")
+            return 1
+        },
+    }
+    let empty_doc = std.json.Doc.parse("{}") catch {
+        std.json.Bad { .. } => return 1,
+    }
+    let empty_obj = empty_doc.root()
+    let srv = server_new(mode, sip)
+    scrubber_seed_env(mut srv.scrub)
+
+    let in_buf = std.bytes.Bytes.new()
+    let out_buf = std.bytes.Bytes.new()
+    let discarding = false
+    let exit_code: u8 = 0
+    let running = true
+
+    while running {
+        // Drain any complete lines already buffered before blocking on stdin.
+        let consumed: u64 = 0
+        let had_sens = false
+        loop {
+            let v = in_buf.view_of()
+            let nl = std.bytes.find_byte(v, consumed, v.len(), '\n')
+            if nl >= v.len() { break }
+            if discarding {
+                discarding = false
+                consumed = nl + 1
+                write_rpc_error(mut out_buf, "", RPC_INVALID_REQUEST, "invalid request: line exceeds 4 MiB limit")
+                if !flush_out(out_buf) { running = false; break }
+                out_buf.clear()
+                continue
+            }
+            if nl - consumed > MAX_STDIN_LINE {
+                consumed = nl + 1
+                write_rpc_error(mut out_buf, "", RPC_INVALID_REQUEST, "invalid request: line exceeds 4 MiB limit")
+                if !flush_out(out_buf) { running = false; break }
+                out_buf.clear()
+                continue
+            }
+            let line = std.bytes.trim_ascii(v[consumed..nl])
+            consumed = nl + 1
+            if line.len() == 0 { continue }
+            if handle_line(mut srv, line, empty_obj, mut out_buf) {
+                had_sens = true
+            }
+            if !flush_out(out_buf) {
+                running = false
+                break
+            }
+            let big_out = out_buf.cap() > OUT_SHRINK_CAP
+            if big_out {
+                out_buf = std.bytes.Bytes.new()
+            } else {
+                out_buf.clear()
+            }
+            if daemon_shrink(mut srv.conn) || big_out {
+                let _ = std.mem.trim_heap()
+            }
+        }
+        if consumed > 0 {
+            if had_sens && consumed == in_buf.len() {
+                in_buf.zeroize()
+                in_buf.clear()
+            } else {
+                in_buf.consume(consumed)
+            }
+            if in_buf.is_empty() && in_buf.cap() > OUT_SHRINK_CAP {
+                in_buf = std.bytes.Bytes.new()
+                let _ = std.mem.trim_heap()
+            }
+        }
+        if !running { break }
+
+        if discarding {
+            in_buf.clear()
+        } else if in_buf.len() > MAX_STDIN_LINE {
+            in_buf.clear()
+            discarding = true
+        }
+
+        // Single blocking read(2) on fd 0: zero polling, 0 wakeups/s when idle.
+        let r = try std.sys.Stdio.read_in_max(mut in_buf, STDIN_READ_STEP)
+        match r {
+            .Err(e) => {
+                if e.kind.is_interrupted() { continue }
+                exit_code = 1
+                break
+            },
+            .Ok(n) => {
+                if n == 0 {
+                    // Handle a final unterminated line at EOF if non-empty.
+                    if discarding {
+                        write_rpc_error(mut out_buf, "", RPC_INVALID_REQUEST, "invalid request: line exceeds 4 MiB limit")
+                        let _ = flush_out(out_buf)
+                    } else {
+                        let tail = std.bytes.trim_ascii(in_buf.view_of())
+                        if tail.len() > 0 {
+                            let s = handle_line(mut srv, tail, empty_obj, mut out_buf)
+                            let _ = flush_out(out_buf)
+                            if s { in_buf.zeroize() }
+                        }
+                    }
+                    break
+                }
+            },
+        }
+    }
+
+    daemon_disconnect(mut srv.conn)
+    scrubber_clear(mut srv.scrub)
+    exit_code
+}
+
+priv fn write_text_exit(msg: str) -> u8 needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(msg) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+priv fn print_help() -> u8 needs { std.sys.Stdio } {
+    let msg = "Usage: isocast-mcp [--tools compact|chat|all] [--engine NAME]\n\nStandalone sync-stdio MCP server for Isocast.\n  --tools compact   Default 7-tool surface (overview, apply, snapshot, history, search, call, run)\n  --tools chat      Only read_chat, for unattended chat readers\n  --tools all       Delegate to `isocast mcp --tools all`\n  --engine NAME     Engine name (`local` runs here; any other delegates to `isocast`)\n  -h, --help        Print this help\n  -V, --version     Print version\n"
+    write_text_exit(msg)
+}
+
+/// Program entry point.
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+{
+    let args = std.os.args()
+    let mode = ToolMode.Compact
+    let engine = ""
+    let delegate = false
+    let mcp_args: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return print_help()
+        } else if a == "-V" || a == "--version" {
+            return write_text_exit("isocast-mcp $SERVER_VERSION\n")
+        } else if a == "--tools" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("isocast-mcp: --tools requires compact, chat, or all")
+                return 2
+            }
+            let val = args[i + 1]
+            i += 2
+            if val == "compact" {
+                mode = .Compact
+            } else if val == "chat" {
+                mode = .Chat
+            } else if val == "all" {
+                delegate = true
+            } else {
+                std.sys.Stdio.eprintln("isocast-mcp: invalid --tools value (expected compact, chat, or all)")
+                return 2
+            }
+            mcp_args.push("--tools")
+            mcp_args.push(val.clone())
+        } else if a.starts_with("--tools=") {
+            let val: view str = a[8..a.len()]
+            i += 1
+            if val == "compact" {
+                mode = .Compact
+            } else if val == "chat" {
+                mode = .Chat
+            } else if val == "all" {
+                delegate = true
+            } else {
+                std.sys.Stdio.eprintln("isocast-mcp: invalid --tools value (expected compact, chat, or all)")
+                return 2
+            }
+            mcp_args.push(a.clone())
+        } else if a == "--engine" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("isocast-mcp: --engine requires a name")
+                return 2
+            }
+            engine = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--engine=") {
+            engine = a[9..a.len()].clone()
+            i += 1
+        } else if a == "install" || a == "uninstall" {
+            delegate = true
+            while i < args.len() {
+                mcp_args.push(args[i].clone())
+                i += 1
+            }
+        } else if a == "mcp" && i == 0 {
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("isocast-mcp: unknown argument (run with --help)")
+            return 2
+        }
+    }
+    let eff_engine = if !engine.is_empty() {
+        engine.clone()
+    } else {
+        std.sys.Env.var_non_empty("ISOCAST_ENGINE") ?? "local"
+    }
+    if eff_engine != "local" {
+        delegate = true
+    }
+    if delegate {
+        return exec_delegate(engine, mcp_args)
+    }
+    serve_stdio(mode)
+}

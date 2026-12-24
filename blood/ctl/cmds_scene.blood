@@ -1,0 +1,313 @@
+/// `scene [list|switch|preview|take]` and compact-JSON framing helper.
+namespace isocast_ctl
+
+/// Copy already-validated JSON bytes without whitespace outside strings so a
+/// multi-line JSON file/argument never splits a newline-delimited RPC frame.
+priv fn push_compact_json(src: [u8], mut out: std.bytes.Bytes) {
+    let n = src.len()
+    let in_str = false
+    let i: u64 = 0
+    while i < n {
+        let b = src[i]
+        if in_str {
+            out.push_byte(b)
+            if b == '\\' && i + 1 < n {
+                out.push_byte(src[i + 1])
+                i += 2
+                continue
+            }
+            if b == '"' { in_str = false }
+        } else if b == '"' {
+            in_str = true
+            out.push_byte(b)
+        } else if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+}
+
+priv fn build_transition_json(cut: bool, has_fade: bool, fade_ms: u64, spec: str, has_dur: bool, dur_ms: u64) -> Result<str, str> {
+    if cut { return .Ok("{\"kind\":\"cut\"}") }
+    if has_fade { return .Ok("{\"kind\":\"fade\",\"duration_ms\":$fade_ms}") }
+    if spec.is_empty() {
+        if has_dur { return .Err("--duration requires --transition") }
+        return .Ok("")
+    }
+    let ts = spec.trim()
+    if ts.starts_with("{") {
+        let opts = std.json.ParseOptions { max_depth: 16, surrogates: .Reject }
+        let doc = std.json.Doc.parse_with(ts, opts) catch {
+            std.json.Bad { .. } => return .Err("--transition: invalid JSON object"),
+        }
+        let root = doc.root()
+        if !root.is_object() { return .Err("--transition: expected a JSON object") }
+        let b = std.bytes.Bytes.new()
+        b.push_byte('{')
+        let first = true
+        let it = root.fields()
+        while it.next(root) is .Some(f) {
+            let ks = f.key_str()
+            if has_dur && ks == "duration_ms" { continue }
+            if !first { b.push_byte(',') }
+            first = false
+            std.json.push_str(mut b, ks)
+            b.push_byte(':')
+            push_compact_json(f.value.raw_bytes(), mut b)
+        }
+        if has_dur {
+            if !first { b.push_byte(',') }
+            b.push_str("\"duration_ms\":")
+            b.push_u64(dur_ms)
+        }
+        b.push_byte('}')
+        return .Ok(b.into_str_lossy())
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"kind\":")
+    std.json.push_str(mut b, ts)
+    if has_dur {
+        b.push_str(",\"duration_ms\":")
+        b.push_u64(dur_ms)
+    }
+    b.push_byte('}')
+    .Ok(b.into_str_lossy())
+}
+
+priv fn scene_list(mut ctx: Ctx, canvas: str) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let gr = call_no_params(mut ctx, "get")
+    if !gr.ok { return emit_rpc_err(mut ctx, gr) }
+    let sr = call_no_params(mut ctx, "status")
+    if !sr.ok { return emit_rpc_err(mut ctx, sr) }
+    let gd = match parse_doc(gr.result.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let sd = match parse_doc(sr.result.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let active = if canvas == "main" { j_str(sd.root(), "scene") }
+        else if canvas == "vertical" { j_str(sd.root(), "vertical_scene") }
+        else { "" }
+    let prev = if canvas == "main" { j_str(sd.root(), "preview") }
+        else if canvas == "vertical" { j_str(sd.root(), "vertical_preview") }
+        else { "" }
+    if canvas != "main" && canvas != "vertical" {
+        if sd.root().get("canvases") is .Some(cs) && cs.is_array() {
+            let it = cs.elems()
+            while it.next(cs) is .Some(c) {
+                if j_str(c, "id") == canvas {
+                    active = j_str(c, "scene")
+                    prev = j_str(c, "preview")
+                }
+            }
+        }
+    }
+    let jb = std.bytes.Bytes.new()
+    let tb = std.text.with_capacity(128)
+    jb.push_str("{\"canvas\":")
+    std.json.push_str(mut jb, canvas)
+    jb.push_str(",\"scene\":")
+    if active.is_empty() { jb.push_str("null") } else { std.json.push_str(mut jb, active) }
+    jb.push_str(",\"preview\":")
+    if prev.is_empty() { jb.push_str("null") } else { std.json.push_str(mut jb, prev) }
+    jb.push_str(",\"scenes\":[")
+    let first = true
+    if gd.root().get("setup") is .Some(su) && su.is_object() {
+        if su.get("scenes") is .Some(sv) && sv.is_array() {
+            let it = sv.elems()
+            while it.next(sv) is .Some(sc) {
+                let id = j_str(sc, "id")
+                let name = j_str(sc, "name")
+                let is_act = id == active && !active.is_empty()
+                let is_prv = id == prev && !prev.is_empty()
+                if !first { jb.push_byte(',') }
+                first = false
+                jb.push_str("{\"id\":")
+                std.json.push_str(mut jb, id)
+                if !name.is_empty() {
+                    jb.push_str(",\"name\":")
+                    std.json.push_str(mut jb, name)
+                }
+                jb.push_str(if is_act { ",\"active\":true" } else { ",\"active\":false" })
+                jb.push_str(if is_prv { ",\"preview\":true}" } else { ",\"preview\":false}" })
+                let mark = if is_act { "*" } else if is_prv { ">" } else { " " }
+                tb.push("$mark $id")
+                if !name.is_empty() && name != id { tb.push(" ($name)") }
+                tb.push("\n")
+            }
+        }
+    }
+    jb.push_str("]}")
+    if ctx.g.json { return emit_json(mut ctx, jb.view_of(), false) }
+    if tb.is_empty() { return stdout_str("No scenes.\n") }
+    emit_text(mut ctx, tb)
+}
+
+priv fn parse_u64_flag(flag: str, val: str) -> Result<u64, str> {
+    let v = std.num.parse_u64(val) catch {
+        std.Malformed { .. } => return .Err("$flag: \"$val\" is not an unsigned integer"),
+        std.Overflow { .. } => return .Err("$flag: \"$val\" overflows u64"),
+    }
+    .Ok(v)
+}
+
+priv fn cmd_scene(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let sub = "list"
+    let start: u64 = 0
+    if args.len() > 0 && !args[0].starts_with("-") {
+        let a0 = args[0]
+        if a0 == "list" || a0 == "switch" || a0 == "preview" || a0 == "take" {
+            sub = a0.clone()
+            start = 1
+        } else {
+            // Shorthand matching `isocast scene <ID>`.
+            sub = "switch"
+            start = 0
+        }
+    }
+    let target = ""
+    let canvas = "main"
+    let clear = false
+    let cut = false
+    let has_fade = false
+    let fade_ms: u64 = 0
+    let tr_spec = ""
+    let has_dur = false
+    let dur_ms: u64 = 0
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "--canvas" {
+            if i + 1 >= args.len() { return usage_err("scene $sub: --canvas requires an id") }
+            canvas = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--canvas=") {
+            canvas = a[9..a.len()].clone()
+            i += 1
+        } else if a == "--clear" && sub == "preview" {
+            clear = true
+            i += 1
+        } else if a == "--cut" && (sub == "switch" || sub == "take") {
+            cut = true
+            i += 1
+        } else if (a == "--fade" || a.starts_with("--fade=")) && (sub == "switch" || sub == "take") {
+            let fv = if a == "--fade" {
+                if i + 1 >= args.len() { return usage_err("scene $sub: --fade requires ms") }
+                i += 2
+                args[i - 1].clone()
+            } else {
+                i += 1
+                a[7..a.len()].clone()
+            }
+            fade_ms = match parse_u64_flag("--fade", fv) {
+                .Ok(v) => v,
+                .Err(e) => return usage_err(e),
+            }
+            has_fade = true
+        } else if a == "--transition" && (sub == "switch" || sub == "take") {
+            if i + 1 >= args.len() { return usage_err("scene $sub: --transition requires KIND or JSON") }
+            tr_spec = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--transition=") && (sub == "switch" || sub == "take") {
+            tr_spec = a[13..a.len()].clone()
+            i += 1
+        } else if (a == "--duration" || a.starts_with("--duration=")) && (sub == "switch" || sub == "take") {
+            let dv = if a == "--duration" {
+                if i + 1 >= args.len() { return usage_err("scene $sub: --duration requires ms") }
+                i += 2
+                args[i - 1].clone()
+            } else {
+                i += 1
+                a[11..a.len()].clone()
+            }
+            dur_ms = match parse_u64_flag("--duration", dv) {
+                .Ok(v) => v,
+                .Err(e) => return usage_err(e),
+            }
+            has_dur = true
+        } else if !a.starts_with("-") && (sub == "switch" || sub == "preview") && target.is_empty() {
+            target = a.clone()
+            i += 1
+        } else {
+            return usage_err("scene $sub: unexpected argument \"$a\" (subcommands: list, switch, preview, take)")
+        }
+    }
+    if !valid_canvas(canvas) {
+        return usage_err("scene --canvas: \"$canvas\" must match [a-z0-9-]{1,32}")
+    }
+    if sub == "list" { return scene_list(mut ctx, canvas) }
+    let tr_count: u64 = (if cut { 1 } else { 0 }) + (if has_fade { 1 } else { 0 }) + (if !tr_spec.is_empty() { 1 } else { 0 })
+    if tr_count > 1 { return usage_err("scene $sub: choose only one of --cut, --fade, or --transition") }
+    let tr = match build_transition_json(cut, has_fade, fade_ms, tr_spec, has_dur, dur_ms) {
+        .Ok(s) => s,
+        .Err(e) => return usage_err("scene $sub: $e"),
+    }
+    let p = std.bytes.Bytes.new()
+    let r = if sub == "switch" {
+        if target.is_empty() { return usage_err("scene switch: missing SCENE id") }
+        p.push_str("{\"scene\":")
+        std.json.push_str(mut p, target)
+        if canvas != "main" {
+            p.push_str(",\"canvas\":")
+            std.json.push_str(mut p, canvas)
+        }
+        if !tr.is_empty() {
+            p.push_str(",\"transition\":")
+            p.push_str(tr)
+        }
+        p.push_byte('}')
+        call_params(mut ctx, "switch_scene", p.view_of(), false)
+    } else if sub == "preview" {
+        if clear {
+            if !target.is_empty() { return usage_err("scene preview: --clear cannot be combined with a SCENE id") }
+            if canvas == "main" {
+                call_no_params(mut ctx, "clear_preview")
+            } else {
+                p.push_str("{\"canvas\":")
+                std.json.push_str(mut p, canvas)
+                p.push_byte('}')
+                call_params(mut ctx, "clear_canvas_preview", p.view_of(), false)
+            }
+        } else {
+            if target.is_empty() { return usage_err("scene preview: missing SCENE id (or pass --clear)") }
+            p.push_str("{\"scene\":")
+            std.json.push_str(mut p, target)
+            if canvas != "main" {
+                p.push_str(",\"canvas\":")
+                std.json.push_str(mut p, canvas)
+            }
+            p.push_byte('}')
+            call_params(mut ctx, "preview", p.view_of(), false)
+        }
+    } else {
+        p.push_byte('{')
+        let first = true
+        if canvas != "main" {
+            p.push_str("\"canvas\":")
+            std.json.push_str(mut p, canvas)
+            first = false
+        }
+        if !tr.is_empty() {
+            if !first { p.push_byte(',') }
+            p.push_str("\"transition\":")
+            p.push_str(tr)
+        }
+        p.push_byte('}')
+        call_params(mut ctx, "take", p.view_of(), false)
+    }
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    if ctx.g.json { return emit_json(mut ctx, r.result.view_of(), false) }
+    let doc = match parse_doc(r.result.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let out = std.text.with_capacity(96)
+    push_switched_text(mut out, doc.root())
+    emit_text(mut ctx, out)
+}

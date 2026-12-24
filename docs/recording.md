@@ -51,7 +51,8 @@ On a base M2 (macOS 27.0, 2026-10-13) the synthetic flagship
 
 ## Will this Mac keep up? (`isocast tune`)
 
-`isocast tune` (MCP `tune_encoders`) encodes hard, noisy content for every
+`isocast tune` (MCP: `call` with `method: "tune"`, or `tune_encoders` under
+`--tools all`) encodes hard, noisy content for every
 file of the setup at once, as fast as the hardware encoders take it, and
 judges the speed:
 
@@ -85,7 +86,8 @@ it helps the disk, not the encoders.
 ## A quick answer without benchmarking (`isocast capacity`)
 
 `isocast capacity [SETUP] [--stream|--no-stream] [--add-iso SOURCE] [--json]`
-(MCP `estimate_capacity`, method `estimate_capacity`) predicts instantly
+(MCP: `call` with `method: "estimate_capacity"`, or `estimate_capacity` under
+`--tools all`) predicts instantly
 from per-chip data (`crates/isocast-engine/src/media_engines.json`): each
 H.264/HEVC encoder (program, stream, every ISO file) runs on one of the
 chip's encode engines for its whole life, the largest first on the least
@@ -172,8 +174,9 @@ screen files: a setup that leaves depth out records 8 bits (10 at `incredible` H
 Setups saved before have `bit_depth = 8` (or 10) set and keep it: a set
 depth always wins, 8 at `incredible` included.
 
-The same change through the CLI or MCP (`plan_change`, then
-`apply_change` with the same `patch`):
+The same change through the CLI or MCP (default `apply` with `patch`, adding
+`dry_run: true` or using `call` with `method: "plan"` to preview; under
+`--tools all`, `plan_change` then `apply_change` with the same `patch`):
 
 ```sh
 # Every ISO file 10-bit (Settings → Recording → ISO Recording → Color depth):
@@ -274,32 +277,45 @@ the separately reproduced, intermittent raw-ISO video stalls under contention.
 
 ## Codecs and containers
 
-- `hevc`: hardware HEVC, 8-bit Main or 10-bit Main 10; the default.
-- `h264`: hardware H.264, 8-bit only. The quality names select the same
-  numeric values; the HEVC depth promotion does not apply.
+- `hevc`: hardware HEVC, 8-bit Main or 10-bit Main 10; the default on macOS
+  and Windows (Linux recording supports `h264` only).
+- `h264`: H.264, 8-bit only (the default and only recording codec on Linux,
+  using NVENC when available or OpenH264 software encoding otherwise;
+  hardware-only on macOS). The quality names select the same numeric values;
+  the HEVC depth promotion does not apply.
 - `prores422_proxy`, `prores422_lt`, `prores422`, `prores422_hq`,
   `prores4444`: ProRes quality is selected by the codec; `quality` is ignored.
   ProRes uses substantially more disk bandwidth.
 
 `container` is `mov` (default) or `mp4`. Video is tagged SDR Rec.709.
-Files use 2-second movie fragments so completed fragments survive a crash
-or kill of the recording process (the last seconds are lost; see
-[Getting started](getting-started.md) for the limits). Power loss is not
-covered: the writer doesn't force data to the disk, so it can lose more
-than the last fragment.
-H.264 and HEVC require the hardware encoder instead of falling back to a
-CPU-heavy software encoder under contention. All recording outputs use
-AVAssetWriter's asynchronous encoding path. The earlier direct HEVC ISO path
-was removed: synchronous `VTCompressionSessionCompleteFrames` calls could
-stall an ISO file's audio and video together on the M4 Max.
-Independent bounded video/audio queues let ready audio pass stalled video.
-Capture pixel buffers are retained, not copied; constant-quality settings,
-the shared clock and movie-fragment policy are unchanged.
+Files use 500 ms movie fragments by default so completed fragments survive a
+crash or kill of the recording process and are repaired on the next launch
+(see [crash-safe takes](crash-safe-takes.md) and
+[Getting started](getting-started.md) for the limits). On macOS, the default
+`CrashSafeWriter` encodes video directly with `VTCompressionSession` and
+AAC-LC audio in constant-bitrate mode (128 kb/s per channel) via AudioToolbox,
+and flushes to the drive with `sync_data` (`F_FULLFSYNC`) on pause and Stop.
+`ISOCAST_CRASH_SAFE_INTERVAL_MS` sets the fragment length (default 500), and
+`ISOCAST_CRASH_SAFE_FSYNC_SECONDS` adds periodic flushes (default 0: only on
+pause/commit and Stop). Power loss and kernel panics are still not covered
+between flushes: while periodic flushing is off during an active recording,
+anything the OS still holds in memory can be lost, so more than the last
+fragment may be lost. Windows and Linux write fragmented MOV/MP4 files through
+`isocast-mux` (also 500 ms fragments by default, calling `sync_data` on
+pause/commit and Stop; Linux also syncs every second).
+
+On macOS, H.264 and HEVC require the hardware encoder instead of falling back
+to a CPU-heavy software encoder under contention. On Linux, recording opens
+NVENC when available and otherwise falls back to OpenH264 software H.264
+(never switching mid-file). Setting `ISOCAST_CRASH_SAFE=0` on macOS still
+selects the legacy `AVAssetWriter` path (2-second fragments, no flush on
+pause, independent bounded video/audio queues). Capture pixel buffers are
+retained, not copied.
 
 The M4 Max synthetic flagship is not yet qualified for zero-drop recording:
-video-input back-pressure can still fill these queues when recording two
+video-input back-pressure can still fill writer queues when recording two
 4K60 outputs and a 1080p60 ISO together. The original M5 Max qualification
-predates the direct-path removal and needs a new hardware run.
+predates `CrashSafeWriter` and needs a new hardware run.
 The calibration tables are representative measurements, not promised rates.
 
 The recording disk check is a capacity/speed budget, not a prediction of
@@ -473,7 +489,9 @@ isocast replay status
 isocast replay stop
 ```
 
-MCP has `start_replay`, `save_replay`, `replay_status` and `stop_replay`;
+In MCP, use `call` with `replay_start`, `replay_save`, `replay_status` and
+`replay_stop` (under `--tools all`: `start_replay`, `save_replay`,
+`replay_status` and `stop_replay`);
 hotkey actions are `replay.start`, `replay.stop`, `replay.toggle` and
 `replay.save` (suggested: ctrl+alt+cmd+Y saves).
 

@@ -1,0 +1,70 @@
+/// End-to-end in-memory (`MemFs`) tests for `isocast-flac`.
+namespace isocast_flac
+
+priv fn make_sine_pcm(samples: u64, ch: u8, bps: u8) -> Vec<u8> {
+    let w = bps.to_u64() / 8u64
+    let out = Vec.with_capacity_u8(samples * ch.to_u64() * w)
+    for i in 0..samples {
+        for c in 0..ch.to_u64() {
+            let v = std.f64.sin(i.to_f64() * (0.05 + 0.01 * c.to_f64())) * 0.5
+            if bps == 16u8 {
+                let q = (v * 32767.0).to_i32()
+                out.push_u16_le((q & 0xffffi32).to_u16())
+            } else {
+                let q = (v * 8388607.0).to_i32()
+                out.push_u24_le((q & 0xff_ffffi32).to_u32())
+            }
+        }
+    }
+    out
+}
+
+test "encode, verify, decode, dfla, mux-mp4, and check-mp4 round-trip 24-bit stereo and 4ch WAV" {
+    provide { std.sys.MemFs } {
+        for ch in [2u8, 4u8] {
+            let fmt = flac.Format { sample_rate: 48_000u32, channels: ch, bits_per_sample: 24u8 }
+            let pcm = make_sine_pcm(4096u64 + 511u64, ch, 24u8)
+            let wav = build_wav_header(fmt, pcm.len())?
+            wav.push_bytes(pcm.view_of())
+            std.sys.Fs.write("/in.wav", wav)?
+
+            let er = run_encode("/in.wav", "/out.flac", "wav", 48_000u32, 2u32, false, .Some("/out.dfla"))?
+            assert er.ok && er.frames == 2u64 && er.samples_per_channel == 4607u64
+            assert er.encode_heap_allocs == 0u64
+
+            let vr = run_decode_or_verify("/out.flac", .Some("/dec.wav"), "wav", DEFAULT_MAX_BYTES)?
+            assert vr.ok && vr.md5 == er.md5 && vr.pcm_bytes == pcm.len()
+            let dec_wav = std.sys.Fs.read("/dec.wav")?
+            assert std.bytes.eq(dec_wav.view_of(), wav.view_of())
+
+            let dr = run_dfla("/out.flac", .Payload, .None)?
+            assert dr.bytes == 42u64 && dr.md5 == er.md5
+            let dfile = std.sys.Fs.read("/out.dfla")?
+            assert dfile.len() == 42u64 && hex_lower(dfile.view_of()) == dr.hex
+            let dbox = run_dfla("/out.flac", .Box, .None)?
+            assert dbox.bytes == 50u64
+            let dentry = run_dfla("/out.flac", .SampleEntry, .None)?
+            assert dentry.bytes == 86u64
+
+            let mr = run_encode("/in.wav", "/out.mp4", "wav", 48_000u32, 2u32, true, .None)?
+            assert mr.ok && mr.container == "mp4" && mr.encode_heap_allocs == 0u64
+            let cr = check_mp4_file("/out.mp4", true, DEFAULT_MAX_BYTES)?
+            assert cr.ok && cr.sample_entry_bytes == 86u64 && cr.dfla_box_bytes == 50u64
+            assert cr.dfla_payload_bytes == 42u64 && cr.decoded_samples == 4607u64
+            assert cr.md5_verified && cr.streaminfo_md5 == er.md5
+        }
+    }
+}
+
+test "dispatch prints valid JSON and agent-friendly errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let pcm = make_sine_pcm(1000u64, 1u8, 16u8)
+        std.sys.Fs.write("/raw.pcm", pcm)?
+        assert dispatch(["encode", "/raw.pcm", "-o", "/r.flac", "--format", "s16le", "--rate", "48000", "--channels", "1", "--json"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"ok\": true") && out.contains("\"encode_heap_allocs\": 0")
+        assert dispatch(["bogus"]) == 1u8
+        let err_s = std.sys.Stdio.Capture.stderr_text()?
+        assert err_s.contains("error: command:") && err_s.contains("check-mp4")
+    }
+}

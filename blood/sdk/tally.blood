@@ -1,0 +1,227 @@
+/// Recording, streaming, scene, and revision-monotonic Cover tally state,
+/// updated from `status` replies and filtered `watch` events.
+namespace isocast_sdk
+
+@derive(Copy, Eq)
+pub enum StreamState {
+    Offline,
+    Connecting,
+    Live,
+    Reconnecting,
+    Failed,
+}
+
+pub fn StreamState.parse(s: str) -> StreamState {
+    match s {
+        "live" => .Live,
+        "connecting" => .Connecting,
+        "reconnecting" => .Reconnecting,
+        "failed" => .Failed,
+        _ => .Offline,
+    }
+}
+
+priv fn stream_rank(s: StreamState) -> u8 {
+    match s {
+        .Live => 4,
+        .Reconnecting => 3,
+        .Connecting => 2,
+        .Failed => 1,
+        .Offline => 0,
+    }
+}
+
+/// Live tally snapshot. Multi-destination stream states are keyed in a
+/// `std.SecureMap` so untrusted destination ids/canvases cannot HashDoS.
+pub struct TallyState {
+    pub connected: bool,
+    pub recording: bool,
+    pub starting: bool,
+    pub paused: bool,
+    pub finalizing: bool,
+    pub stream: StreamState,
+    pub cover_on: bool,
+    pub cover_revision: u64,
+    pub has_cover_rev: bool,
+    pub scene: str,
+    priv streams: std.SecureMap<str, StreamState>,
+}
+
+pub fn TallyState.new(sip: std.crypto.SipKey) -> TallyState {
+    TallyState {
+        connected: false,
+        recording: false,
+        starting: false,
+        paused: false,
+        finalizing: false,
+        stream: .Offline,
+        cover_on: false,
+        cover_revision: 0,
+        has_cover_rev: false,
+        scene: "",
+        streams: std.SecureMap.with_key<str, StreamState>(sip),
+    }
+}
+
+/// Reset per-daemon state on disconnect (a restarted daemon restarts `cover.revision`).
+pub fn TallyState.on_disconnect(mut t: TallyState) {
+    t.connected = false
+    t.has_cover_rev = false
+    t.cover_revision = 0
+    t.streams.clear()
+}
+
+priv fn recompute_stream(mut t: TallyState) {
+    let best = StreamState.Offline
+    let vals = t.streams.values_view()
+    for i in 0..vals.len() {
+        let v = vals[i]
+        if stream_rank(v) > stream_rank(best) {
+            best = v
+        }
+    }
+    t.stream = best
+}
+
+priv fn stream_key(node: std.json.DocNode, fallback: str) -> str {
+    let canvas = if node.get("canvas") is .Some(cv) { cv.as_str() ?? "main" } else { "main" }
+    let id = if node.get("id") is .Some(iv) { iv.as_str() ?? fallback } else { fallback.clone() }
+    "${canvas.len()}:$canvas:$id"
+}
+
+priv fn apply_cover_node(mut t: TallyState, node: std.json.DocNode) {
+    if !node.is_object() { return }
+    let rev = if node.get("revision") is .Some(rv) { rv.as_u64() ?? 0 } else { 0 }
+    if t.has_cover_rev && rev < t.cover_revision {
+        return
+    }
+    t.has_cover_rev = true
+    t.cover_revision = rev
+    if node.get("on") is .Some(ov) {
+        if ov.as_bool() is .Some(on) {
+            t.cover_on = on
+        }
+    }
+}
+
+priv fn insert_stream_list(mut t: TallyState, arr: std.json.DocNode, prefix: str) {
+    if !arr.is_array() { return }
+    let it = arr.elems()
+    let idx: u64 = 0
+    loop {
+        let .Some(el) = it.next(arr) else { break }
+        if el.is_object() {
+            let st_s = if el.get("state") is .Some(sv) { sv.as_str() ?? "offline" } else { "offline" }
+            let k = stream_key(el, "$prefix$idx")
+            t.streams.insert(move k, StreamState.parse(st_s))
+        }
+        idx += 1
+        if idx >= 64 { break }
+    }
+}
+
+/// Apply a `status` RPC result JSON object. Returns true on valid JSON object.
+pub fn TallyState.apply_status(mut t: TallyState, result_json: [u8]) -> bool {
+    let doc = std.json.Doc.parse_bytes_with(result_json, strict_json_options()) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let state = if root.get("state") is .Some(sv) { sv.as_str() ?? "idle" } else { "idle" }
+    t.starting = state == "starting"
+    t.recording = state == "recording" || t.starting
+    t.finalizing = if root.get("finalizing") is .Some(fv) { fv.as_bool() ?? false } else { false }
+    t.paused = false
+    if root.get("live") is .Some(lv) && lv.is_object() {
+        if lv.get("paused") is .Some(pv) {
+            t.paused = pv.as_bool() ?? false
+        }
+    }
+    if root.get("scene") is .Some(sc) && !sc.is_null() {
+        t.scene = sanitize_text(sc.as_str() ?? "", 64)
+    } else {
+        t.scene = ""
+    }
+    t.streams.clear()
+    let had_list = false
+    if root.get("streams") is .Some(sl) && sl.is_array() && sl.len() > 0 {
+        insert_stream_list(mut t, sl, "m")
+        had_list = true
+    }
+    if root.get("vertical_streams") is .Some(vl) && vl.is_array() && vl.len() > 0 {
+        insert_stream_list(mut t, vl, "v")
+        had_list = true
+    }
+    if !had_list {
+        if root.get("stream") is .Some(sm) && sm.is_object() {
+            let st_s = if sm.get("state") is .Some(sv) { sv.as_str() ?? "offline" } else { "offline" }
+            let k = stream_key(sm, "main")
+            t.streams.insert(move k, StreamState.parse(st_s))
+        }
+    }
+    recompute_stream(mut t)
+    if root.get("cover") is .Some(cv) && cv.is_object() {
+        apply_cover_node(mut t, cv)
+    }
+    t.connected = true
+    true
+}
+
+/// Apply one `watch` event (`started`, `stopped`, `recording_paused`, `stream`,
+/// `cover_changed`, `scene_changed`). Returns true if tally may have changed.
+pub fn TallyState.apply_event(mut t: TallyState, kind: str, params_json: [u8]) -> bool {
+    if kind == "started" {
+        t.starting = false
+        t.recording = true
+        t.paused = false
+        t.finalizing = false
+        return true
+    }
+    if kind == "stopped" {
+        t.starting = false
+        t.recording = false
+        t.paused = false
+        t.finalizing = false
+        return true
+    }
+    if kind != "recording_paused" && kind != "stream" && kind != "cover_changed" && kind != "scene_changed" {
+        return false
+    }
+    let doc = std.json.Doc.parse_bytes_with(params_json, strict_json_options()) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    if kind == "recording_paused" {
+        if root.get("recording") is .Some(rv) && rv.is_object() {
+            if rv.get("paused") is .Some(pv) {
+                t.paused = pv.as_bool() ?? t.paused
+            }
+        }
+        return true
+    }
+    if kind == "stream" {
+        if root.get("stream") is .Some(sm) && sm.is_object() {
+            let st_s = if sm.get("state") is .Some(sv) { sv.as_str() ?? "offline" } else { "offline" }
+            let k = stream_key(sm, "main")
+            if t.streams.len() < 128 || t.streams.contains_str(k) {
+                t.streams.insert(move k, StreamState.parse(st_s))
+            }
+            recompute_stream(mut t)
+        }
+        return true
+    }
+    if kind == "cover_changed" {
+        if root.get("cover") is .Some(cv) && cv.is_object() {
+            apply_cover_node(mut t, cv)
+        }
+        return true
+    }
+    if kind == "scene_changed" {
+        if root.get("scene") is .Some(sc) && !sc.is_null() {
+            t.scene = sanitize_text(sc.as_str() ?? "", 64)
+        }
+        return true
+    }
+    false
+}

@@ -1,0 +1,234 @@
+/// Manifest-vs-MP4 cross-checks and ISO-vs-program A/V alignment.
+namespace isocast_take_qa
+
+priv fn cross_check_file(
+    ir: InspectReport, f: str, status: str, mw: u64, mh: u64, mfps: u32,
+    part_vdur: Option<f64>, exp_ch: [u32], has_audio_stop: bool,
+    rec: RecoveryInfo, errs0: u64, warns0: u64,
+    mut fr: TakeFileReport, mut src_idx: std.SecureMap<str, u64>,
+    mut spans: Vec<SourceSpan>, mut max_end: Option<f64>,
+    mut min_comm: Option<f64>, mut log: IssueLog,
+) {
+    fr.state = ir.state.clone()
+    fr.brand = ir.brand.clone()
+    fr.measured_duration_seconds = .Some(ir.duration_seconds)
+    fr.measured_committed_seconds = .Some(ir.committed_seconds)
+    if ir.av_drift is .Some(d) {
+        fr.av_start_drift_ms = .Some(d.start_drift_ms)
+        fr.av_end_drift_ms = .Some(d.end_drift_ms)
+    }
+    for iss in ir.issues {
+        let nf = "$f.${iss.field}"
+        if iss.severity == "error" { push_err(mut log, iss.code, nf, iss.message) }
+        else { push_warn(mut log, iss.code, nf, iss.message) }
+    }
+    if status == "complete" && ir.state != "complete" {
+        push_err(mut log, "status_mismatch", "$f.state",
+            "manifest status is 'complete' but '${fr.path}' is '${ir.state}'")
+    }
+    if status == "complete" && fr.start_offset_seconds.is_none() {
+        push_err(mut log, "missing_start_offset", "$f.start_offset_seconds",
+            "complete file '${fr.path}' is missing start_offset_seconds")
+    }
+    let vid_idx: Option<u64> = .None
+    let aud_indices: Vec<u64> = []
+    for ti in 0..ir.tracks.len() {
+        if ir.tracks[ti].kind == "video" {
+            fr.video_tracks += 1u64
+            if vid_idx.is_none() { vid_idx = .Some(ti) }
+        } else if ir.tracks[ti].kind == "audio" {
+            fr.audio_tracks += 1u64
+            aud_indices.push(ti)
+        }
+    }
+    let has_tracks = ir.state != "placeholder" && ir.state != "corrupt"
+    if has_tracks {
+        if mw > 0u64 && mh > 0u64 && fr.video_tracks != 1u64 {
+            if fr.ended_early || status != "complete" {
+                push_warn(mut log, "video_track_count", "$f.tracks",
+                    "expected 1 video track, found ${fr.video_tracks}")
+            } else {
+                push_err(mut log, "video_track_count", "$f.tracks",
+                    "expected 1 video track, found ${fr.video_tracks}")
+            }
+        }
+        if fr.audio_tracks != exp_ch.len() {
+            if has_audio_stop || fr.ended_early || status != "complete" {
+                push_warn(mut log, "audio_track_count", "$f.audio",
+                    "expected ${exp_ch.len()} audio track(s), found ${fr.audio_tracks}")
+            } else {
+                push_err(mut log, "audio_track_count", "$f.audio",
+                    "expected ${exp_ch.len()} audio track(s), found ${fr.audio_tracks}")
+            }
+        } else {
+            for ai in 0..aud_indices.len() {
+                let got_ch = ir.tracks[aud_indices[ai]].channels
+                if exp_ch[ai] > 0u32 && got_ch != exp_ch[ai] {
+                    push_err(mut log, "audio_channel_mismatch", "$f.audio[$ai].channels",
+                        "manifest=${exp_ch[ai]} != media=$got_ch")
+                }
+            }
+        }
+    }
+    let tol = if mfps > 0u32 { std.f64.max(2.0 / mfps.to_f64(), 0.05) } else { 0.05 }
+    if vid_idx is .Some(vi) {
+        let vt = ir.tracks[vi]
+        fr.measured_fps = vt.nominal_fps
+        fr.measured_frames = .Some(vt.sample_count)
+        fr.stts_dropped_slots = vt.dropped_slots
+        if mw > 0u64 && mh > 0u64 && (vt.width.to_u64() != mw || vt.height.to_u64() != mh) {
+            push_err(mut log, "dimension_mismatch", f,
+                "manifest=${mw}x${mh} != media=${vt.width}x${vt.height}")
+        }
+        if mfps > 0u32 {
+            if vt.nominal_fps is .Some(gfps) {
+                let want = mfps.to_f64()
+                if std.f64.abs(gfps - want) > want * 0.02 {
+                    push_err(mut log, "fps_mismatch", "$f.fps",
+                        "manifest=$mfps != media nominal ${fmt_sec(gfps)}")
+                }
+            }
+        }
+        if ir.state == "complete" {
+            if fr.manifest_frames is .Some(mf) {
+                if mf != vt.sample_count {
+                    push_err(mut log, "frame_count_mismatch", "$f.frames",
+                        "manifest=$mf != media=${vt.sample_count}")
+                }
+            }
+        }
+        if part_vdur is .Some(pvd) {
+            if std.f64.abs(vt.duration_seconds - pvd) > tol {
+                push_warn(mut log, "part_video_duration_mismatch", "$f.part.video_duration_seconds",
+                    "manifest=${fmt_sec(pvd)}s != video=${fmt_sec(vt.duration_seconds)}s")
+            }
+        }
+        let resumed = rec.resumed_slots.get_cloned_str(fr.source) ?? 0u64
+        if fr.dropped_frames is .Some(df) {
+            if df < fr.ended_early_slots {
+                push_err(mut log, "ended_early_drops_mismatch", "$f.dropped_frames",
+                    "dropped_frames ($df) < ended_early lost_slots (${fr.ended_early_slots})")
+            } else {
+                let non_tail = df - fr.ended_early_slots
+                if vt.dropped_slots > non_tail + 1u64 {
+                    push_warn(mut log, "unreported_stts_gaps", "$f.dropped_frames",
+                        "stts shows ${vt.dropped_slots} dropped slot(s), manifest non-tail dropped_frames=$non_tail")
+                }
+            }
+            if fr.part_number.is_none() && resumed > 0u64 && df < resumed {
+                push_warn(mut log, "recovery_drops_mismatch", "$f.dropped_frames",
+                    "dropped_frames ($df) < video_recovery lost_slots ($resumed)")
+            }
+        }
+    }
+    if fr.manifest_duration_seconds is .Some(md) {
+        if ir.state == "complete" && std.f64.abs(ir.duration_seconds - md) > tol {
+            push_err(mut log, "duration_mismatch", "$f.duration_seconds",
+                "manifest=${fmt_sec(md)}s != media=${fmt_sec(ir.duration_seconds)}s")
+        }
+    }
+    if fr.manifest_committed_seconds is .Some(mc) {
+        if ir.committed_seconds + tol < mc {
+            push_err(mut log, "committed_shortfall", "$f.committed_seconds",
+                "manifest committed=${fmt_sec(mc)}s > media=${fmt_sec(ir.committed_seconds)}s")
+        }
+    }
+    let off = fr.start_offset_seconds ?? 0.0
+    if has_tracks {
+        let fend = off + ir.duration_seconds
+        max_end = max_opt_f64(max_end, .Some(fend))
+        let fc = off + ir.committed_seconds
+        min_comm = match min_comm {
+            .Some(prev) => .Some(if fc < prev { fc } else { prev }),
+            .None => .Some(fc),
+        }
+        let ee_fps = rec.ended_fps.get_cloned_str(fr.source) ?? mfps
+        let ee_sec = if ee_fps > 0u32 { fr.ended_early_slots.to_f64() / ee_fps.to_f64() } else { 0.0 }
+        let idx = if src_idx.get_cloned_str(fr.source) is .Some(k) { k } else {
+            let k = spans.len()
+            src_idx.insert(fr.source.clone(), k)
+            spans.push(SourceSpan {
+                source: fr.source.clone(), parts: 0u64, fps: mfps,
+                ended_early: fr.ended_early, ended_sec: ee_sec,
+                has_inc: rec.has_incident.contains_str(fr.source),
+                has_vid: false, v_start: 0.0, v_end: 0.0,
+                has_aud: false, a_start: 0.0, a_end: 0.0,
+            })
+            k
+        }
+        spans[idx].parts += 1u64
+        if vid_idx is .Some(vi) {
+            let vt = ir.tracks[vi]
+            if vt.sample_count > 0u64 {
+                let vs = off + vt.start_seconds; let ve = off + vt.end_seconds
+                if !spans[idx].has_vid { spans[idx].has_vid = true; spans[idx].v_start = vs; spans[idx].v_end = ve }
+                else {
+                    if vs < spans[idx].v_start { spans[idx].v_start = vs }
+                    if ve > spans[idx].v_end { spans[idx].v_end = ve }
+                }
+            }
+        }
+        if !aud_indices.is_empty() {
+            let at = ir.tracks[aud_indices[0u64]]
+            if at.sample_count > 0u64 {
+                let as_ = off + at.start_seconds; let ae = off + at.end_seconds
+                if !spans[idx].has_aud { spans[idx].has_aud = true; spans[idx].a_start = as_; spans[idx].a_end = ae }
+                else {
+                    if as_ < spans[idx].a_start { spans[idx].a_start = as_ }
+                    if ae > spans[idx].a_end { spans[idx].a_end = ae }
+                }
+            }
+        }
+    }
+    fr.error_count = log.errors - errs0
+    fr.warning_count = log.warnings - warns0
+}
+
+priv fn compute_iso_alignment(spans: [SourceSpan], status: str, mut log: IssueLog) -> Vec<IsoAlignment> {
+    let out: Vec<IsoAlignment> = []
+    let prog_i: Option<u64> = .None
+    for i in 0..spans.len() {
+        if spans[i].source == "program" { prog_i = .Some(i); break }
+    }
+    let .Some(pi) = prog_i else { return out }
+    let pg = spans[pi]
+    for i in 0..spans.len() {
+        if i == pi { continue }
+        let s = spans[i]
+        let vsd: Option<f64> = if pg.has_vid && s.has_vid { finite_opt((s.v_start - pg.v_start) * 1000.0) } else { .None }
+        let ved: Option<f64> = if pg.has_vid && s.has_vid { finite_opt((s.v_end - pg.v_end) * 1000.0) } else { .None }
+        let adj: Option<f64> = if pg.has_vid && s.has_vid {
+            finite_opt((s.v_end + s.ended_sec - pg.v_end) * 1000.0)
+        } else { .None }
+        let asd: Option<f64> = if pg.has_aud && s.has_aud { finite_opt((s.a_start - pg.a_start) * 1000.0) } else { .None }
+        let aed: Option<f64> = if pg.has_aud && s.has_aud { finite_opt((s.a_end - pg.a_end) * 1000.0) } else { .None }
+        let min_fps = if s.fps > 0u32 && (pg.fps == 0u32 || s.fps < pg.fps) { s.fps } else { pg.fps }
+        let end_tol = if min_fps > 0u32 { std.f64.max(100.0, 2000.0 / min_fps.to_f64()) } else { 100.0 }
+        if status == "complete" {
+            if vsd is .Some(d) {
+                if std.f64.abs(d) > 250.0 && !s.has_inc {
+                    push_warn(mut log, "iso_start_skew", "alignment.${s.source}",
+                        "ISO '${s.source}' video starts ${fmt_ms(d)} ms from program")
+                }
+            }
+            if adj is .Some(d) {
+                if std.f64.abs(d) > end_tol && !s.has_inc {
+                    push_warn(mut log, "iso_end_drift", "alignment.${s.source}",
+                        "ISO '${s.source}' video ends ${fmt_ms(d)} ms from program")
+                }
+            }
+            if aed is .Some(d) {
+                if std.f64.abs(d) > end_tol && !s.ended_early && !s.has_inc {
+                    push_warn(mut log, "iso_audio_end_drift", "alignment.${s.source}",
+                        "ISO '${s.source}' audio ends ${fmt_ms(d)} ms from program")
+                }
+            }
+        }
+        out.push(IsoAlignment {
+            source: s.source.clone(), parts: s.parts, ended_early: s.ended_early,
+            video_start_delta_ms: vsd, video_end_delta_ms: ved,
+            adjusted_end_delta_ms: adj, audio_start_delta_ms: asd, audio_end_delta_ms: aed,
+        })
+    }
+    out
+}

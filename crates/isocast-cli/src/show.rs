@@ -229,10 +229,10 @@ fn print_summary(s: &ShowSummary) {
 }
 
 pub fn run(args: ShowArgs) -> Result<ExitCode> {
-    let mut client = Client::connect_or_launch()?;
     match args.command {
         ShowCommand::List { limit } => {
-            let list: ShowList = client.call(Method::ShowList(Some(ShowListParams { limit })))?;
+            let list: ShowList = Client::connect_or_launch()?
+                .call(Method::ShowList(Some(ShowListParams { limit })))?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else if list.shows.is_empty() {
@@ -273,7 +273,7 @@ pub fn run(args: ShowArgs) -> Result<ExitCode> {
         }
         ShowCommand::Get { show } => {
             let summary: ShowSummary =
-                client.call(Method::ShowGet(Some(ShowGetParams { show })))?;
+                Client::connect_or_launch()?.call(Method::ShowGet(Some(ShowGetParams { show })))?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
@@ -287,13 +287,14 @@ pub fn run(args: ShowArgs) -> Result<ExitCode> {
             min_seconds,
         } => {
             let include = parse_include(include)?;
-            let chapters: ShowChapters =
-                client.call(Method::ShowChapters(Some(ShowChaptersParams {
+            let chapters: ShowChapters = Client::connect_or_launch()?.call(
+                Method::ShowChapters(Some(ShowChaptersParams {
                     show,
                     clock,
                     include,
                     min_seconds,
-                })))?;
+                })),
+            )?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&chapters)?);
             } else if chapters.text.is_empty() {

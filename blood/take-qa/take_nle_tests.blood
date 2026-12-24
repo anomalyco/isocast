@@ -1,0 +1,103 @@
+/// Inline tests: `check-take`, `check-nle` (FCPXML, XMEML, OTIO), XML safety,
+/// `std.SecureMap` duplicate-key/attr checks, and CLI `dispatch` exit codes.
+namespace isocast_take_qa
+
+priv fn write_s(path: str, s: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(s))?
+}
+
+test "check-take validates manifest, path confinement, ended_early, and ISO alignment" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/take")?
+        let prog = tb_simple_mp4(b"mp42isom", b"avc1", b"avcC", 640u16, 360u16, 30u32, 60u32, 1u32, false)
+        let iso = tb_simple_mp4(b"mp42isom", b"avc1", b"avcC", 640u16, 360u16, 30u32, 30u32, 1u32, false)
+        std.sys.Fs.write("/take/prog.mp4", prog)?
+        std.sys.Fs.write("/take/iso.mp4", iso)?
+        let man = "{\"version\":1,\"setup\":\"demo\",\"status\":\"complete\",\"started_at\":\"2026-12-24T00:00:00Z\",\"host_time_ns\":100,\"duration_seconds\":2.0,\"errors\":[],\"markers\":[{\"time_seconds\":1.0,\"label\":\"hi\"}],\"video_recovery\":{\"incident_count\":1,\"history_limited\":false,\"incidents\":[{\"incident_id\":1,\"scope\":\"output\",\"owner_id\":\"cam\",\"state\":\"ended_early\",\"fault_kind\":\"capture_stopped\",\"attempts_started\":0,\"reason\":\"unplugged\",\"fps\":30,\"first_lost_slot\":30,\"end_slot_exclusive\":60,\"lost_slots\":30}]},\"files\":[{\"path\":\"prog.mp4\",\"source\":\"program\",\"kind\":\"program\",\"width\":640,\"height\":360,\"fps\":30,\"audio\":[],\"start_offset_seconds\":0.0,\"duration_seconds\":2.0,\"committed_seconds\":2.0,\"frames\":60,\"dropped_frames\":0},{\"path\":\"iso.mp4\",\"source\":\"cam\",\"kind\":\"camera\",\"width\":640,\"height\":360,\"fps\":30,\"audio\":[],\"start_offset_seconds\":0.0,\"duration_seconds\":1.0,\"frames\":30,\"dropped_frames\":30}]}"
+        write_s("/take/t.session.json", man)?
+        let r = check_take_path("/take", true)?
+        assert r.ok && r.files.len() == 2u64 && r.ended_early_count == 1u64
+        assert r.alignment.len() == 1u64 && r.alignment[0u64].ended_early
+        assert std.f64.abs(r.alignment[0u64].adjusted_end_delta_ms ?? 999.0) < 1.0
+
+        // Path traversal, duplicate JSON key (>8 keys -> SecureMap), depth bomb, committed shortfall.
+        let esc = "{\"version\":1,\"setup\":\"d\",\"status\":\"complete\",\"started_at\":\"t\",\"host_time_ns\":0,\"duration_seconds\":1.0,\"errors\":[],\"files\":[{\"path\":\"../secret.mp4\",\"source\":\"program\",\"kind\":\"program\",\"width\":640,\"height\":360,\"fps\":30,\"audio\":[],\"start_offset_seconds\":0.0}]}"
+        write_s("/esc.session.json", esc)?
+        assert !check_take_path("/esc.session.json", false)?.ok
+
+        let dup = "{\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k1\":10}"
+        write_s("/dup.session.json", dup)?
+        assert !check_take_path("/dup.session.json", false)?.ok
+
+        let deep = std.text.repeat("[", 40u64)
+        deep.push(std.text.repeat("]", 40u64))
+        write_s("/deep.session.json", deep)?
+        assert !check_take_path("/deep.session.json", false)?.ok
+
+        let short = "{\"version\":1,\"setup\":\"d\",\"status\":\"complete\",\"started_at\":\"t\",\"host_time_ns\":0,\"duration_seconds\":2.0,\"errors\":[],\"files\":[{\"path\":\"prog.mp4\",\"source\":\"program\",\"kind\":\"program\",\"width\":640,\"height\":360,\"fps\":30,\"audio\":[],\"start_offset_seconds\":0.0,\"duration_seconds\":2.0,\"committed_seconds\":5.0,\"frames\":60}]}"
+        write_s("/take/short.session.json", short)?
+        assert !check_take_path("/take/short.session.json", false)?.ok
+        // Two manifests in /take -> usage/IO error.
+        let two_failed = try { let _ = check_take_path("/take", false)?; false } catch { CliError { .. } => true, std.sys.IoError { .. } => true }
+        assert two_failed
+    }
+}
+
+test "check-nle validates FCPXML, XMEML (Resolve split), OTIO, XXE, overlaps, and dup audio" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/take")?
+        let prog = tb_simple_mp4(b"mp42isom", b"avc1", b"avcC", 640u16, 360u16, 30u32, 60u32, 1u32, false)
+        std.sys.Fs.write("/take/my clip.mp4", prog)?
+
+        let fcp = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.10\"><resources><format id=\"r1\" frameDuration=\"1/30s\" width=\"640\" height=\"360\"/><asset id=\"a1\" start=\"0s\" duration=\"2s\" hasVideo=\"1\" hasAudio=\"1\" format=\"r1\"><media-rep kind=\"original-media\" src=\"file:///take/my%20clip.mp4\"/></asset></resources><library><event name=\"E\"><project name=\"P\"><sequence format=\"r1\" duration=\"2s\" tcStart=\"0s\"><spine><gap name=\"g\" offset=\"0s\" start=\"0s\" duration=\"2s\"><asset-clip ref=\"a1\" lane=\"1\" offset=\"0s\" start=\"0s\" duration=\"2s\" srcEnable=\"video\"/><asset-clip ref=\"a1\" lane=\"-1\" offset=\"0s\" start=\"0s\" duration=\"2s\" srcEnable=\"audio\"/></gap></spine></sequence></project></event></library></fcpxml>"
+        write_s("/ok.fcpxml", fcp)?
+        let rf = check_nle_path("/ok.fcpxml", .Some("/take"), true)?
+        assert rf.ok && rf.media_checked == 1u64 && rf.clip_count == 2u64
+
+        // Duplicate audio ref + overlapping lane + clip exceeding media.
+        let fcp_bad = fcp.replace("srcEnable=\"audio\"/>", "srcEnable=\"audio\"/><asset-clip ref=\"a1\" lane=\"-2\" offset=\"1/2s\" start=\"0s\" duration=\"1s\" srcEnable=\"audio\"/><asset-clip ref=\"a1\" lane=\"1\" offset=\"1s\" start=\"1s\" duration=\"2s\" srcEnable=\"video\"/>")
+        write_s("/bad.fcpxml", fcp_bad)?
+        let rfb = check_nle_path("/bad.fcpxml", .Some("/take"), false)?
+        assert !rfb.ok && rfb.duplicate_audio_refs == 1u64 && rfb.overlap_count == 1u64
+
+        // XXE internal subset, >8 duplicate attr, and outside-take path rejected.
+        write_s("/xxe.fcpxml", "<!DOCTYPE fcpxml [<!ENTITY x \"y\">]><fcpxml/>")?
+        assert !check_nle_path("/xxe.fcpxml", .None, false)?.ok
+        write_s("/da.fcpxml", "<fcpxml a1=\"1\" a2=\"2\" a3=\"3\" a4=\"4\" a5=\"5\" a6=\"6\" a7=\"7\" a8=\"8\" a9=\"9\" a2=\"x\"/>")?
+        assert !check_nle_path("/da.fcpxml", .None, false)?.ok
+        write_s("/out.fcpxml", fcp.replace("file:///take/my%20clip.mp4", "file:///etc/passwd"))?
+        assert !check_nle_path("/out.fcpxml", .Some("/take"), false)?.ok
+
+        // XMEML: Resolve 2 mono tracks with distinct trackindex 1 & 2 passes; same trackindex fails.
+        let xm = "<?xml version=\"1.0\"?><!DOCTYPE xmeml><xmeml version=\"5\"><sequence><duration>60</duration><rate><timebase>30</timebase><ntsc>FALSE</ntsc></rate><media><video><track><clipitem id=\"v1\"><start>0</start><end>60</end><in>0</in><out>60</out><file id=\"f1\"><pathurl>file://localhost/take/my%20clip.mp4</pathurl><rate><timebase>30</timebase><ntsc>FALSE</ntsc></rate><duration>60</duration></file></clipitem></track></video><audio><track><clipitem id=\"a1\"><start>0</start><end>60</end><in>0</in><out>60</out><file id=\"f1\"/><sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack></clipitem></track><track><clipitem id=\"a2\"><start>0</start><end>60</end><in>0</in><out>60</out><file id=\"f1\"/><sourcetrack><mediatype>audio</mediatype><trackindex>2</trackindex></sourcetrack></clipitem></track></audio></media><marker><in>10</in><out>-1</out></marker></sequence></xmeml>"
+        write_s("/ok.xml", xm)?
+        let rx = check_nle_path("/ok.xml", .Some("/take"), true)?
+        assert rx.ok && rx.audio_tracks == 2u64 && rx.marker_count == 1u64
+        write_s("/dup.xml", xm.replace("<trackindex>2</trackindex>", "<trackindex>1</trackindex>"))?
+        assert check_nle_path("/dup.xml", .None, false)?.duplicate_audio_refs == 1u64
+
+        // OTIO: distinct audio_track passes; duplicate audio_track fails.
+        let ot = "{\"OTIO_SCHEMA\":\"Timeline.1\",\"tracks\":{\"OTIO_SCHEMA\":\"Stack.1\",\"children\":[{\"OTIO_SCHEMA\":\"Track.1\",\"kind\":\"Audio\",\"children\":[{\"OTIO_SCHEMA\":\"Clip.2\",\"metadata\":{\"isocast\":{\"audio_track\":0}},\"source_range\":{\"start_time\":{\"rate\":30,\"value\":0},\"duration\":{\"rate\":30,\"value\":60}},\"media_references\":{\"DEFAULT_MEDIA\":{\"OTIO_SCHEMA\":\"ExternalReference.1\",\"target_url\":\"/take/my clip.mp4\",\"available_range\":{\"start_time\":{\"rate\":30,\"value\":0},\"duration\":{\"rate\":30,\"value\":60}}}},\"active_media_reference_key\":\"DEFAULT_MEDIA\"}]},{\"OTIO_SCHEMA\":\"Track.1\",\"kind\":\"Audio\",\"children\":[{\"OTIO_SCHEMA\":\"Clip.2\",\"metadata\":{\"isocast\":{\"audio_track\":1}},\"source_range\":{\"start_time\":{\"rate\":30,\"value\":0},\"duration\":{\"rate\":30,\"value\":60}},\"media_references\":{\"DEFAULT_MEDIA\":{\"OTIO_SCHEMA\":\"ExternalReference.1\",\"target_url\":\"/take/my clip.mp4\"}},\"active_media_reference_key\":\"DEFAULT_MEDIA\"}]}]}}"
+        write_s("/ok.otio", ot)?
+        assert check_nle_path("/ok.otio", .Some("/take"), true)?.ok
+        write_s("/dup.otio", ot.replace("\"audio_track\":1", "\"audio_track\":0"))?
+        assert check_nle_path("/dup.otio", .None, false)?.duplicate_audio_refs == 1u64
+    }
+}
+
+test "CLI dispatch returns exit codes 0, 1, 2 and valid JSON" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        let mp4 = tb_simple_mp4(b"mp42isom", b"avc1", b"avcC", 320u16, 180u16, 30u32, 10u32, 1u32, false)
+        std.sys.Fs.write("/a.mp4", mp4)?
+        std.sys.Fs.write("/bad.mp4", [0u8, 1u8, 2u8])?
+        assert dispatch(["--version"]) == 0u8
+        assert dispatch(["inspect", "--json", "--strict", "/a.mp4"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"state\":\"complete\"")
+        assert dispatch(["inspect", "--json", "/bad.mp4"]) == 1u8
+        assert dispatch(["boxes", "--depth", "1", "--json", "/a.mp4"]) == 0u8
+        assert dispatch(["inspect", "/missing.mp4"]) == 2u8
+        assert dispatch(["bogus"]) == 2u8
+        assert dispatch(["boxes", "--depth", "99", "/a.mp4"]) == 2u8
+    }
+}

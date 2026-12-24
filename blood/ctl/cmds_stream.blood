@@ -1,0 +1,229 @@
+/// `stream [start|stop|status]` and `replay [start|stop|save|status]`.
+namespace isocast_ctl
+
+priv fn streaming_has_failed(node: std.json.DocNode) -> bool {
+    if j_str(node, "state") == "failed" { return true }
+    if node.get("destinations") is .Some(dv) && dv.is_array() {
+        let it = dv.elems()
+        while it.next(dv) is .Some(el) {
+            if j_str(el, "state") == "failed" { return true }
+        }
+    }
+    false
+}
+
+priv fn emit_streaming(mut ctx: Ctx, raw: [u8]) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Random }
+{
+    let d = match parse_doc(raw) {
+        .Ok(x) => x,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let failed = streaming_has_failed(d.root())
+    if ctx.g.json {
+        let rc = emit_json(mut ctx, raw, true)
+        return if rc == EXIT_OK && failed { EXIT_ERR } else { rc }
+    }
+    let out = std.text.with_capacity(256)
+    let root = d.root()
+    if root.get("destinations") is .Some(dv) && dv.is_array() && dv.len() > 0 {
+        let it = dv.elems()
+        while it.next(dv) is .Some(el) { push_stream_line(mut out, el) }
+    } else {
+        push_stream_line(mut out, root)
+    }
+    if root.get("notes") is .Some(nv) && nv.is_array() {
+        let it = nv.elems()
+        while it.next(nv) is .Some(el) { out.push("note: ${el.as_str() ?? ""}\n") }
+    }
+    let rc = emit_text(mut ctx, out)
+    if rc == EXIT_OK && failed { EXIT_ERR } else { rc }
+}
+
+priv fn build_streaming_json(first_node: std.json.DocNode, dests_raw: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    let first = true
+    let it = first_node.fields()
+    while it.next(first_node) is .Some(f) {
+        let ks = f.key_str()
+        if ks == "destinations" { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str(mut out, ks)
+        out.push_byte(':')
+        out.push_bytes(f.value.raw_bytes())
+    }
+    if !first { out.push_byte(',') }
+    out.push_str("\"destinations\":")
+    out.push_bytes(dests_raw)
+    out.push_byte('}')
+}
+
+priv fn cmd_stream(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let sub = if args.len() == 0 || args[0].starts_with("-") { "status" } else { args[0] }
+    if sub != "start" && sub != "stop" && sub != "status" {
+        // Delegate `stream key`, `stream destination`, `stream speed-test`, etc.
+        return delegate_exec(ctx.g, false, false)
+    }
+    let canvas = "main"
+    let only: Vec<str> = []
+    let i: u64 = if args.len() > 0 && !args[0].starts_with("-") { 1 } else { 0 }
+    while i < args.len() {
+        let a = args[i]
+        if a == "--canvas" {
+            if i + 1 >= args.len() { return usage_err("stream $sub: --canvas requires an id") }
+            canvas = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--canvas=") {
+            canvas = a[9..a.len()].clone()
+            i += 1
+        } else if a == "--only" && sub != "status" {
+            if i + 1 >= args.len() { return usage_err("stream $sub: --only requires a destination id") }
+            only.push(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("--only=") && sub != "status" {
+            only.push(a[7..a.len()].clone())
+            i += 1
+        } else {
+            return usage_err("stream $sub: unknown argument \"$a\" (valid: --canvas ID, --only ID, --json)")
+        }
+    }
+    if !valid_canvas(canvas) {
+        return usage_err("stream --canvas: \"$canvas\" must match [a-z0-9-]{1,32}")
+    }
+    if sub == "status" {
+        let r = call_no_params(mut ctx, "status")
+        if !r.ok {
+            if r.not_running {
+                return stdout_str(if ctx.g.json { "null\n" } else { "Not streaming: isocastd isn't running\n" })
+            }
+            return emit_rpc_err(mut ctx, r)
+        }
+        let d = match parse_doc(r.result.view_of()) {
+            .Ok(x) => x,
+            .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+        }
+        let root = d.root()
+        let out = std.bytes.Bytes.new()
+        let found = false
+        if canvas == "main" {
+            if root.get("stream") is .Some(st) && st.is_object() {
+                if root.get("streams") is .Some(sv) && sv.is_array() {
+                    build_streaming_json(st, sv.raw_bytes(), mut out)
+                } else {
+                    let eb = std.bytes.Bytes.new()
+                    eb.push_str("[]")
+                    build_streaming_json(st, eb.view_of(), mut out)
+                }
+                found = true
+            }
+        } else if canvas == "vertical" {
+            if root.get("vertical_streams") is .Some(vs) && vs.is_array() && vs.len() > 0 {
+                if vs.at(0) is .Some(f0) && f0.is_object() {
+                    build_streaming_json(f0, vs.raw_bytes(), mut out)
+                    found = true
+                }
+            }
+        } else if root.get("canvases") is .Some(cs) && cs.is_array() {
+            let it = cs.elems()
+            while it.next(cs) is .Some(c) {
+                if j_str(c, "id") == canvas {
+                    if c.get("streams") is .Some(vs) && vs.is_array() && vs.len() > 0 {
+                        if vs.at(0) is .Some(f0) && f0.is_object() {
+                            build_streaming_json(f0, vs.raw_bytes(), mut out)
+                            found = true
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            return stdout_str(if ctx.g.json { "null\n" } else { "Not set up for streaming (canvas $canvas).\n" })
+        }
+        return emit_streaming(mut ctx, out.view_of())
+    }
+    let p = std.bytes.Bytes.new()
+    p.push_byte('{')
+    let first = true
+    if canvas != "main" {
+        p.push_str("\"canvas\":")
+        std.json.push_str(mut p, canvas)
+        first = false
+    }
+    if !only.is_empty() {
+        if !first { p.push_byte(',') }
+        p.push_str("\"only\":[")
+        for k in 0..only.len() {
+            if k > 0 { p.push_byte(',') }
+            std.json.push_str(mut p, only[k])
+        }
+        p.push_byte(']')
+    }
+    p.push_byte('}')
+    let method = if sub == "start" { "stream_start" } else { "stream_stop" }
+    let r = call_params(mut ctx, method, p.view_of(), false)
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    emit_streaming(mut ctx, r.result.view_of())
+}
+
+priv fn cmd_replay(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let sub = if args.len() == 0 || args[0].starts_with("-") { "status" } else { args[0] }
+    let method = match sub {
+        "start" => "replay_start",
+        "stop" => "replay_stop",
+        "save" => "replay_save",
+        "status" => "replay_status",
+        _ => return usage_err("replay: unknown subcommand \"$sub\" (valid: start, stop, save, status)"),
+    }
+    let canvas = "main"
+    let i: u64 = if args.len() > 0 && !args[0].starts_with("-") { 1 } else { 0 }
+    while i < args.len() {
+        let a = args[i]
+        if a == "--canvas" {
+            if i + 1 >= args.len() { return usage_err("replay $sub: --canvas requires an id") }
+            canvas = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--canvas=") {
+            canvas = a[9..a.len()].clone()
+            i += 1
+        } else {
+            return usage_err("replay $sub: unknown argument \"$a\" (valid: --canvas ID, --json)")
+        }
+    }
+    if !valid_canvas(canvas) {
+        return usage_err("replay --canvas: \"$canvas\" must match [a-z0-9-]{1,32}")
+    }
+    let r = if canvas == "main" {
+        call_no_params(mut ctx, method)
+    } else {
+        let p = std.bytes.Bytes.new()
+        p.push_str("{\"canvas\":")
+        std.json.push_str(mut p, canvas)
+        p.push_byte('}')
+        call_params(mut ctx, method, p.view_of(), false)
+    }
+    if !r.ok {
+        if sub == "status" && r.not_running {
+            return stdout_str(if ctx.g.json { "null\n" } else { "Replay buffer off: isocastd isn't running\n" })
+        }
+        return emit_rpc_err(mut ctx, r)
+    }
+    if ctx.g.json { return emit_json(mut ctx, r.result.view_of(), false) }
+    let d = match parse_doc(r.result.view_of()) {
+        .Ok(x) => x,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    if sub == "save" {
+        let path = j_str(d.root(), "path")
+        let secs = fmt_f1(j_f64(d.root(), "seconds", 0.0))
+        let frames = j_u64(d.root(), "frames", 0)
+        return emit_text(mut ctx, "$path ($secs s, $frames frames)\n")
+    }
+    let out = std.text.with_capacity(128)
+    push_replay_text(mut out, d.root())
+    emit_text(mut ctx, out)
+}

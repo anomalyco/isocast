@@ -1,0 +1,284 @@
+/// Shared types, rational-time helpers, overlap & duplicate-audio-ref checks,
+/// and `--take`-confined media verification for `check-nle`.
+namespace isocast_take_qa
+
+pub const MAX_OTIO_DEPTH: u64 = 64u64
+pub const MAX_NLE_CLIPS: u64 = 65_536u64
+
+@derive(Show, std.Json)
+pub struct NleReport {
+    pub ok: bool
+    pub strict: bool
+    pub path: str
+    pub format: str
+    pub take_dir: Option<str>
+    pub duration_seconds: Option<f64>
+    pub video_tracks: u64
+    pub audio_tracks: u64
+    pub clip_count: u64
+    pub marker_count: u64
+    pub media_refs: u64
+    pub media_checked: u64
+    pub overlap_count: u64
+    pub duplicate_audio_refs: u64
+    pub error_count: u64
+    pub warning_count: u64
+    pub issues: Vec<Issue>
+}
+
+@derive(Show)
+priv struct NleSpan {
+    pub start: f64
+    pub end: f64
+    pub label: str
+}
+
+@derive(Show)
+priv struct NleClipRef {
+    pub media_path: str
+    pub source_in: f64
+    pub duration: f64
+    pub fps_hint: f64
+    pub is_audio: bool
+    pub field: str
+}
+
+@derive(Copy, Show)
+priv struct CachedMedia {
+    pub ok: bool
+    pub duration: f64
+    pub audio_duration: f64
+    pub has_audio: bool
+}
+
+priv fn nle_report_new(path: str, fmt: str, take_dir: Option<str>, strict: bool) -> NleReport {
+    NleReport {
+        ok: false, strict, path: path.clone(), format: fmt.clone(), take_dir: take_dir.clone(),
+        duration_seconds: .None, video_tracks: 0u64, audio_tracks: 0u64,
+        clip_count: 0u64, marker_count: 0u64, media_refs: 0u64,
+        media_checked: 0u64, overlap_count: 0u64, duplicate_audio_refs: 0u64,
+        error_count: 0u64, warning_count: 0u64, issues: [],
+    }
+}
+
+priv fn finish_nle(move r: NleReport, move log: IssueLog) -> NleReport {
+    r.error_count = log.errors
+    r.warning_count = log.warnings
+    r.ok = is_ok(log.errors, log.warnings, r.strict)
+    r.issues = move log.items
+    r
+}
+
+/// Parse FCPXML rational time (`0s`, `5s`, `1001/60000s`). Rejects missing `s`,
+/// zero denominator, negative values (when `allow_neg == false`), and overflow.
+priv fn parse_fcp_time(raw: str, allow_neg: bool) -> Option<f64> {
+    let s = raw.trim()
+    if s.len() < 2u64 || s.byte(s.len() - 1u64) != 's' { return .None }
+    let body = s[0u64..s.len() - 1u64].clone()
+    let slash: Option<u64> = try { .Some(body.find("/")?) } catch { NotFound { .. } => .None }
+    if slash is .Some(k) {
+        if k == 0u64 || k + 1u64 >= body.len() { return .None }
+        let ns = body[0u64..k].clone()
+        let ds = body[k + 1u64..body.len()].clone()
+        let num = try { std.num.parse_i64(ns)? } catch {
+            std.Malformed { .. } => return .None, std.Overflow { .. } => return .None,
+        }
+        let den = try { std.num.parse_u64(ds)? } catch {
+            std.Malformed { .. } => return .None, std.Overflow { .. } => return .None,
+        }
+        if den == 0u64 || (!allow_neg && num < 0i64) { return .None }
+        let v = num.to_f64() / den.to_f64()
+        if std.f64.is_finite(v) { .Some(v) } else { .None }
+    } else {
+        let num = try { std.num.parse_i64(body)? } catch {
+            std.Malformed { .. } => return .None, std.Overflow { .. } => return .None,
+        }
+        if !allow_neg && num < 0i64 { return .None }
+        let v = num.to_f64()
+        if std.f64.is_finite(v) { .Some(v) } else { .None }
+    }
+}
+
+/// Decode `file://localhost/...`, `file:///...`, or plain path (OTIO).
+priv fn decode_media_url(raw: str, allow_plain: bool) -> std.Result<str, str> {
+    if raw.is_empty() { return .Err("empty media URL") }
+    let is_file_url = raw.starts_with("file://")
+    let rest = if raw.starts_with("file://localhost/") {
+        raw[16u64..raw.len()].clone()
+    } else if raw.starts_with("file:///") {
+        raw[7u64..raw.len()].clone()
+    } else if is_file_url {
+        return .Err("unsupported non-local file:// URL")
+    } else if allow_plain {
+        if has_nul(raw) { return .Err("media path contains NUL") }
+        if has_dotdot_segment(raw) { return .Err("media path contains '..'") }
+        return .Ok(raw.clone())
+    } else {
+        return .Err("expected file:// URL")
+    }
+    let bs = std.bytes.of_str(rest)
+    let dec = try {
+        std.enc.percent_decode_bytes(bs.view_of())?
+    } catch {
+        _ => return .Err("invalid percent-encoding in media URL"),
+    }
+    let s = try {
+        std.text.from_utf8(dec)?
+    } catch {
+        _ => return .Err("decoded media URL is not valid UTF-8"),
+    }
+    if has_nul(s) { return .Err("decoded media URL contains NUL") }
+    if has_dotdot_segment(s) { return .Err("decoded media URL contains '..'") }
+    .Ok(s)
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Sort spans by start and flag overlaps (`cur.start + 1e-6 < prev_end`).
+priv fn check_spans_no_overlap(
+    mut spans: Vec<NleSpan>, code: str, field: str, what: str, mut log: IssueLog,
+) -> u64 {
+    if spans.len() < 2u64 { return 0u64 }
+    spans.sort_by { a, b =>
+        let c = cmp_f64(a.start, b.start)
+        if c is .Equal { cmp_f64(a.end, b.end) } else { c }
+    }
+    let hits = 0u64
+    let prev_end = spans[0u64].end
+    let prev_lbl = spans[0u64].label.clone()
+    for i in 1u64..spans.len() {
+        let s = spans[i]
+        if s.start + 1.0e-6 < prev_end {
+            hits += 1u64
+            push_err(mut log, code, field,
+                "$what: '${s.label}' starts at ${fmt_sec(s.start)}s before '$prev_lbl' ends at ${fmt_sec(prev_end)}s")
+        }
+        if s.end > prev_end {
+            prev_end = s.end
+            prev_lbl = s.label.clone()
+        }
+    }
+    hits
+}
+
+priv fn strip_dir_prefix(path: str, dir: str) -> Option<str> {
+    let d = if dir.len() > 1u64 && dir.byte(dir.len() - 1u64) == '/' {
+        dir[0u64..dir.len() - 1u64].clone()
+    } else { dir.clone() }
+    if d == "/" {
+        if path.len() > 1u64 && path.byte(0u64) == '/' {
+            return .Some(path[1u64..path.len()].clone())
+        }
+        return .None
+    }
+    if path.len() > d.len() + 1u64 && path.starts_with(d) && path.byte(d.len()) == '/' {
+        return .Some(path[d.len() + 1u64..path.len()].clone())
+    }
+    .None
+}
+
+priv fn confine_nle_media(mp: str, take_norm: str, take_real: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    if mp.is_empty() || has_nul(mp) || has_dotdot_segment(mp) { return .None }
+    if mp.byte(0u64) != '/' && !std.path.has_win_prefix(mp) {
+        return if validate_rel_path(mp).is_none() { .Some(mp.clone()) } else { .None }
+    }
+    let dn = std.path.normalize(mp)
+    if strip_dir_prefix(dn, take_norm) is .Some(r) { return .Some(r) }
+    if strip_dir_prefix(dn, take_real) is .Some(r) { return .Some(r) }
+    // Handle symlinked ancestor such as /tmp -> /private/tmp without opening target.
+    let par = path_parent_or_dot(dn)
+    let base = path_basename(dn)
+    if !base.is_empty() {
+        if (try std.sys.Fs.resolve(par)) is .Ok(pr) {
+            if pr == take_real { return .Some(base) }
+            if strip_dir_prefix(pr, take_real) is .Some(sub) {
+                return .Some(std.path.join(sub, base))
+            }
+        }
+    }
+    .None
+}
+
+priv struct TakeRoot {
+    pub dir: str
+    pub norm: str
+    pub real: str
+}
+
+priv fn verify_nle_media(
+    take_dir: str, clips: [NleClipRef], sip: std.crypto.SipKey,
+    mut rep: NleReport, mut log: IssueLog,
+) needs { std.sys.Fs } {
+    let norm = std.path.normalize(take_dir)
+    let real = std.sys.Fs.resolve(take_dir) ?? norm.clone()
+    let tr = TakeRoot { dir: take_dir.clone(), norm: move norm, real: move real }
+    let cache_idx = std.SecureMap.with_key<str, u64>(sip)
+    let cache: Vec<CachedMedia> = []
+    for c in clips {
+        if c.media_path.is_empty() { continue }
+        let ci = if cache_idx.get_cloned_str(c.media_path) is .Some(k) { k } else {
+            let k = cache.len()
+            cache_idx.insert(c.media_path.clone(), k)
+            let cm = inspect_nle_media_one(tr, c.media_path, c.field, mut log)
+            if cm.ok { rep.media_checked += 1u64 }
+            cache.push(cm)
+            k
+        }
+        let cm = cache[ci]
+        if !cm.ok { continue }
+        let end = c.source_in + c.duration
+        let md = if c.is_audio && cm.has_audio { std.f64.max(cm.duration, cm.audio_duration) } else { cm.duration }
+        let half_frame = if c.fps_hint > 0.0 { 0.5 / c.fps_hint } else { 0.0 }
+        if end > md + half_frame + 0.002 {
+            push_err(mut log, "clip_exceeds_media", c.field,
+                "source_in+duration (${fmt_sec(end)}s) exceeds media duration (${fmt_sec(md)}s)")
+        } else if end > md + 0.002 {
+            push_warn(mut log, "clip_rounding_exceeds_media", c.field,
+                "source_in+duration (${fmt_sec(end)}s) exceeds media (${fmt_sec(md)}s) within 0.5 frame")
+        }
+    }
+}
+
+priv fn inspect_nle_media_one(
+    tr: TakeRoot, mp: str, field: str, mut log: IssueLog,
+) -> CachedMedia needs { std.sys.Fs } {
+    let bad = CachedMedia { ok: false, duration: 0.0, audio_duration: 0.0, has_audio: false }
+    let .Some(rel) = confine_nle_media(mp, tr.norm, tr.real) else {
+        push_err(mut log, "media_outside_take", field, "media path '$mp' is outside --take folder")
+        return bad
+    }
+    let ir = try {
+        let (fd, len, full) = open_confined_ro(tr.dir, rel)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if len == 0u64 {
+            push_err(mut log, "empty_media", field, "media file '$rel' is 0 bytes")
+            return bad
+        }
+        inspect_fd(fd, len, full, false)?
+    } catch {
+        CliError { message, .. } => {
+            push_err(mut log, "missing_media", field, "cannot open media '$rel': $message")
+            return bad
+        },
+        std.sys.IoError { kind, .. } => {
+            push_err(mut log, "missing_media", field, "cannot open media '$rel': ${kind.message()}")
+            return bad
+        },
+    }
+    if ir.state == "corrupt" || ir.state == "placeholder" {
+        push_err(mut log, "invalid_media", field, "media file '$rel' has state '${ir.state}'")
+        return bad
+    }
+    let ad = 0.0; let ha = false
+    for t in ir.tracks {
+        if t.kind == "audio" && t.sample_count > 0u64 {
+            ha = true
+            if t.end_seconds > ad { ad = t.end_seconds }
+        }
+    }
+    CachedMedia { ok: true, duration: ir.duration_seconds, audio_duration: ad, has_audio: ha }
+}

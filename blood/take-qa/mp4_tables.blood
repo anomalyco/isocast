@@ -1,0 +1,268 @@
+/// Zero-allocation `stss`, `stsz`, `elst`, and RFC 9639 `dfLa` `STREAMINFO`
+/// parsers (companion to `mp4_parse.blood`).
+namespace isocast_take_qa
+
+@derive(Copy, Eq, Show)
+pub struct StssAcc {
+    pub count: u64
+    pub first: u64
+    pub prev: u64
+    pub max_gop: u64
+    pub bad_order: bool
+    pub out_of_range: bool
+}
+
+pub fn stss_acc_new() -> StssAcc {
+    StssAcc { count: 0u64, first: 0u64, prev: 0u64, max_gop: 0u64, bad_order: false, out_of_range: false }
+}
+
+/// Feed `entries` 4-byte 1-based sync sample numbers from `buf`.
+pub fn scan_stss_chunk(mut acc: StssAcc, buf: [u8], entries: u64, sample_count: u64) -> bool {
+    if entries > buf.len() / 4u64 { return false }
+    let i = 0u64
+    while i < entries {
+        let s = std.bytes.load_u32_be(buf, i * 4u64).to_u64()
+        if s == 0u64 || s > sample_count {
+            acc.out_of_range = true
+        } else if acc.count > 0u64 && s <= acc.prev {
+            acc.bad_order = true
+        } else {
+            if acc.count == 0u64 {
+                acc.first = s
+            } else {
+                let gop = s - acc.prev
+                if gop > acc.max_gop { acc.max_gop = gop }
+            }
+            acc.prev = s
+        }
+        acc.count += 1u64
+        i += 1u64
+    }
+    true
+}
+
+pub fn stss_finish(mut acc: StssAcc, sample_count: u64) {
+    if acc.count > 0u64 && acc.prev > 0u64 && acc.prev <= sample_count {
+        let tail = sample_count - acc.prev + 1u64
+        if tail > acc.max_gop { acc.max_gop = tail }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StszAcc {
+    pub sum: u64
+    pub min_size: u32
+    pub max_size: u32
+    pub zero_count: u64
+    pub overflow: bool
+}
+
+pub fn stsz_acc_new() -> StszAcc {
+    StszAcc { sum: 0u64, min_size: std.u32.MAX, max_size: 0u32, zero_count: 0u64, overflow: false }
+}
+
+/// Sum `entries` 4-byte sample sizes from `buf` into `acc` and return the
+/// chunk's byte sum (zero heap allocations, checked 64-bit addition).
+pub fn scan_stsz_chunk(mut acc: StszAcc, buf: [u8], entries: u64) -> Option<u64> {
+    if entries > buf.len() / 4u64 { return .None }
+    let chunk_sum = 0u64
+    let i = 0u64
+    while i < entries {
+        let sz = std.bytes.load_u32_be(buf, i * 4u64)
+        let sz64 = sz.to_u64()
+        if sz64 > MAX_FILE_OFFSET - chunk_sum {
+            acc.overflow = true
+            return .None
+        }
+        chunk_sum += sz64
+        if sz == 0u32 { acc.zero_count += 1u64 }
+        if sz < acc.min_size { acc.min_size = sz }
+        if sz > acc.max_size { acc.max_size = sz }
+        i += 1u64
+    }
+    if chunk_sum > std.u64.MAX - acc.sum {
+        acc.overflow = true
+        return .None
+    }
+    acc.sum += chunk_sum
+    .Some(chunk_sum)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ElstAcc {
+    pub entries: u64
+    pub leading_empty_ticks: u64
+    pub total_ticks: u64
+    pub active_ticks: u64
+    pub priming_ticks: u64
+    pub seen_media: bool
+    pub implicit_end: bool
+    pub non_unit_rate: bool
+    pub bad_media_time: bool
+    pub overflow: bool
+}
+
+pub fn elst_acc_new() -> ElstAcc {
+    ElstAcc {
+        entries: 0u64, leading_empty_ticks: 0u64, total_ticks: 0u64,
+        active_ticks: 0u64, priming_ticks: 0u64, seen_media: false,
+        implicit_end: false, non_unit_rate: false, bad_media_time: false,
+        overflow: false,
+    }
+}
+
+/// Feed `count` `elst` entries (v0 = 12 B, v1 = 20 B) from `buf` (zero-alloc).
+pub fn scan_elst_chunk(mut acc: ElstAcc, buf: [u8], count: u64, v1: bool) -> bool {
+    let stride = if v1 { 20u64 } else { 12u64 }
+    if count > buf.len() / stride { return false }
+    let i = 0u64
+    while i < count {
+        let p = i * stride
+        let seg = if v1 {
+            std.bytes.load_u64_be(buf, p)
+        } else {
+            std.bytes.load_u32_be(buf, p).to_u64()
+        }
+        let mt = if v1 {
+            std.bytes.load_i64_be(buf, p + 8u64)
+        } else {
+            std.bytes.load_i32_be(buf, p + 4u64).to_i64()
+        }
+        let rate_off = if v1 { p + 16u64 } else { p + 8u64 }
+        let rate_int = std.bytes.load_i16_be(buf, rate_off)
+        let rate_frac = std.bytes.load_i16_be(buf, rate_off + 2u64)
+        if rate_int != 1i16 || rate_frac != 0i16 { acc.non_unit_rate = true }
+        if seg > std.u64.MAX - acc.total_ticks {
+            acc.overflow = true
+            return false
+        }
+        acc.total_ticks += seg
+        if mt == -1i64 {
+            if !acc.seen_media {
+                acc.leading_empty_ticks = std.u64.saturating_add(acc.leading_empty_ticks, seg)
+            }
+        } else if mt < -1i64 {
+            acc.bad_media_time = true
+        } else {
+            if !acc.seen_media {
+                acc.priming_ticks = mt.to_u64()
+                acc.seen_media = true
+            }
+            if seg == 0u64 { acc.implicit_end = true }
+            acc.active_ticks = std.u64.saturating_add(acc.active_ticks, seg)
+        }
+        acc.entries += 1u64
+        i += 1u64
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum DflaErr {
+    TooShort,
+    BadVersionFlags,
+    FirstNotStreaminfo,
+    BadStreaminfoLen,
+    TruncatedBlock,
+    InvalidBlockType,
+    DuplicateStreaminfo,
+    MissingLastFlag,
+    TrailingBytes,
+    BadBlockSize,
+    BadFrameSize,
+    ZeroSampleRate,
+    BadBitsPerSample,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DflaInfo {
+    pub min_block_size: u16
+    pub max_block_size: u16
+    pub min_frame_size: u32
+    pub max_frame_size: u32
+    pub sample_rate: u32
+    pub channels: u8
+    pub bits_per_sample: u8
+    pub total_samples: u64
+    pub block_count: u32
+    pub has_md5: bool
+    pub md5: [u8; 16]
+}
+
+priv fn dfla_err_msg(e: DflaErr) -> str {
+    match e {
+        .TooShort => "dfLa body shorter than 42 bytes",
+        .BadVersionFlags => "dfLa version and flags must be 0",
+        .FirstNotStreaminfo => "first dfLa metadata block must be STREAMINFO (type 0)",
+        .BadStreaminfoLen => "dfLa STREAMINFO block length must be 34 bytes",
+        .TruncatedBlock => "dfLa metadata block extends past dfLa box",
+        .InvalidBlockType => "dfLa contains forbidden metadata block type 127",
+        .DuplicateStreaminfo => "dfLa contains more than one STREAMINFO block",
+        .MissingLastFlag => "final dfLa metadata block is missing the last-metadata-block flag",
+        .TrailingBytes => "dfLa has trailing bytes after last-metadata-block",
+        .BadBlockSize => "STREAMINFO block size invalid (need 16 <= min <= max)",
+        .BadFrameSize => "STREAMINFO min_frame_size exceeds max_frame_size",
+        .ZeroSampleRate => "STREAMINFO sample_rate is 0",
+        .BadBitsPerSample => "STREAMINFO bits_per_sample out of range (4..=32)",
+    }
+}
+
+/// Validate an RFC 9639 §10.3 `dfLa` FullBox payload (after the 8-byte box
+/// header) and decode its `STREAMINFO` block (zero heap allocations).
+pub fn parse_dfla(body: [u8]) -> std.Result<DflaInfo, DflaErr> {
+    if body.len() < 42u64 { return .Err(.TooShort) }
+    if std.bytes.load_u32_be(body, 0u64) != 0u32 { return .Err(.BadVersionFlags) }
+    let pos = 4u64
+    let blocks = 0u32
+    let saw_last = false
+    while pos < body.len() {
+        if saw_last { return .Err(.TrailingBytes) }
+        if body.len() - pos < 4u64 { return .Err(.TruncatedBlock) }
+        let h0 = body[pos]
+        let is_last = (h0 & 0x80u8) != 0u8
+        let btype = h0 & 0x7fu8
+        let blen = std.bytes.load_u24_be(body, pos + 1u64).to_u64()
+        if btype == 127u8 { return .Err(.InvalidBlockType) }
+        if blocks == 0u32 {
+            if btype != 0u8 { return .Err(.FirstNotStreaminfo) }
+            if blen != 34u64 { return .Err(.BadStreaminfoLen) }
+        } else if btype == 0u8 {
+            return .Err(.DuplicateStreaminfo)
+        }
+        if blen > body.len() - (pos + 4u64) { return .Err(.TruncatedBlock) }
+        pos += 4u64 + blen
+        blocks += 1u32
+        if is_last { saw_last = true }
+    }
+    if !saw_last { return .Err(.MissingLastFlag) }
+    let si = body[8u64..42u64]
+    let min_bs = std.bytes.load_u16_be(si, 0u64)
+    let max_bs = std.bytes.load_u16_be(si, 2u64)
+    if min_bs < 16u16 || max_bs < min_bs { return .Err(.BadBlockSize) }
+    let min_fs = std.bytes.load_u24_be(si, 4u64)
+    let max_fs = std.bytes.load_u24_be(si, 7u64)
+    if min_fs > 0u32 && max_fs > 0u32 && min_fs > max_fs { return .Err(.BadFrameSize) }
+    let b10 = si[10u64].to_u32()
+    let b11 = si[11u64].to_u32()
+    let b12 = si[12u64].to_u32()
+    let b13 = si[13u64].to_u32()
+    let sr = (b10 << 12) | (b11 << 4) | (b12 >> 4)
+    if sr == 0u32 { return .Err(.ZeroSampleRate) }
+    let ch = (((b12 >> 1) & 0x07u32) + 1u32).to_u8()
+    let bps = ((((b12 & 1u32) << 4) | (b13 >> 4)) + 1u32).to_u8()
+    if bps < 4u8 || bps > 32u8 { return .Err(.BadBitsPerSample) }
+    let total = ((b13 & 0x0fu32).to_u64() << 32) | std.bytes.load_u32_be(si, 14u64).to_u64()
+    let md5: [u8; 16] = [0u8; 16]
+    let has_md5 = false
+    for i in 0u64..16u64 {
+        let v = si[18u64 + i]
+        md5[i] = v
+        if v != 0u8 { has_md5 = true }
+    }
+    .Ok(DflaInfo {
+        min_block_size: min_bs, max_block_size: max_bs,
+        min_frame_size: min_fs, max_frame_size: max_fs,
+        sample_rate: sr, channels: ch, bits_per_sample: bps,
+        total_samples: total, block_count: blocks, has_md5, md5,
+    })
+}

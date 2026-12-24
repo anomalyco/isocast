@@ -2674,7 +2674,70 @@ fn capacity_check(setup: &Setup) -> Option<isocast_protocol::api::Check> {
                 return not_checked(format!("isocastd could not estimate capacity: {error}"));
             }
         };
-    isocast_engine::estimate::check(&estimate)
+    estimate_check(&estimate)
+}
+
+/// Mirrors `isocast_engine::estimate::ISO_THINNING_NOTE` so the CLI does not
+/// depend on `isocast-engine`; can move into `isocast-protocol` later.
+const ISO_THINNING_NOTE: &str = "Allowing ISO frame thinning (Settings › Advanced › \
+     Automatic Quality, `governor.allow_iso_thinning`) is your choice, off by default: it lets \
+     automatic quality skip ISO pictures under pressure, lost from those files for good, and \
+     isn't counted as making these files fit";
+
+/// Mirrors `isocast_engine::estimate::check` (deduplicate into
+/// `isocast-protocol` later).
+fn estimate_check(estimate: &CapacityEstimate) -> Option<isocast_protocol::api::Check> {
+    use isocast_protocol::api::{Check, OutputKind, SOFTWARE_RENDERER_RESOURCE};
+    if estimate.outputs.is_empty() {
+        return None;
+    }
+    let status = match estimate.capacity {
+        Capacity::Fits => CheckStatus::Ok,
+        _ => CheckStatus::Warning,
+    };
+    let mut detail = estimate.summary.clone();
+    if estimate.streaming {
+        detail.push_str(" (including configured streams)");
+    }
+    let software = estimate
+        .resources
+        .iter()
+        .any(|r| r.resource == SOFTWARE_RENDERER_RESOURCE);
+    if software {
+        // No engine count to show: the CPU composites and converts.
+        detail.push_str(&format!(
+            " [{}, software graphics adapter; assumed advisory reference, not measured]",
+            estimate.chip
+        ));
+    } else {
+        detail.push_str(&format!(
+            " [{}, {}; {}]",
+            estimate.chip,
+            counted(estimate.encode_engines, "engine"),
+            estimate.basis.split(':').next().unwrap_or("")
+        ));
+    }
+    if !software
+        && estimate.capacity != Capacity::Fits
+        && estimate.outputs.iter().any(|o| o.kind == OutputKind::Iso)
+    {
+        detail.push_str(&format!(". {ISO_THINNING_NOTE}"));
+    }
+    let fix = estimate.suggestions.first().map(|s| match &s.change {
+        Some(change) => format!("{}: isocast plan --patch '{change}'", s.description),
+        None => s.description.clone(),
+    });
+    Some(Check {
+        name: if software {
+            "software graphics capacity"
+        } else {
+            "encoder capacity"
+        }
+        .into(),
+        status,
+        detail,
+        fix,
+    })
 }
 
 fn import_obs(
@@ -2989,7 +3052,7 @@ fn record(
     }
     let root = std::path::absolute(match folder {
         Some(folder) => client::expand_local_home(&folder),
-        None => isocast_engine::record::expand_home(&setup.recording.folder),
+        None => client::expand_home(&setup.recording.folder),
     })?;
     let (report, cleanup) = record::run(setup, root, seconds, json)?;
     let code = print_report(&report, json)?;
@@ -4046,8 +4109,13 @@ fn capacity(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Mirrors `isocast_engine::space::human` (deduplicate into `isocast-protocol` later).
 fn human(bytes: f64) -> String {
-    isocast_engine::space::human(bytes)
+    if bytes >= 1e9 {
+        format!("{:.1} GB", bytes / 1e9)
+    } else {
+        format!("{:.0} MB", bytes / 1e6)
+    }
 }
 
 fn run_doctor(
@@ -6368,7 +6436,34 @@ mod offline_report_tests {
         let rel = engine_path_for(Path::new("relative-dir"), true).unwrap();
         assert!(rel.is_absolute(), "{rel:?}");
         let expected_home =
-            std::path::absolute(isocast_engine::record::expand_home("~/isocast-test")).unwrap();
+            std::path::absolute(crate::client::expand_home("~/isocast-test")).unwrap();
+        #[cfg(not(windows))]
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_eq!(
+                expected_home,
+                std::path::absolute(PathBuf::from(&home).join("isocast-test")).unwrap()
+            );
+            assert_eq!(crate::client::expand_home("~"), PathBuf::from(&home));
+            assert_eq!(
+                crate::client::expand_home("~//isocast-test"),
+                PathBuf::from(home).join("isocast-test")
+            );
+        }
+        #[cfg(windows)]
+        if !isocast_protocol::api::home_folder().as_os_str().is_empty() {
+            assert_eq!(
+                expected_home,
+                std::path::absolute(isocast_protocol::api::home_join("isocast-test")).unwrap()
+            );
+            assert_eq!(
+                crate::client::expand_home(r"~\isocast-test"),
+                isocast_protocol::api::home_join("isocast-test")
+            );
+        }
+        assert_eq!(
+            crate::client::expand_home("~other/dir"),
+            PathBuf::from("~other/dir")
+        );
         assert_eq!(
             engine_path_for(Path::new("~/isocast-test"), true).unwrap(),
             expected_home
@@ -6381,5 +6476,101 @@ mod offline_report_tests {
             obs_path_for("~/isocast-test".into(), true).unwrap(),
             expected_home.display().to_string()
         );
+    }
+
+    #[test]
+    fn estimate_check_and_human_match_engine_format() {
+        use isocast_protocol::api::{
+            Capacity, CapacityEstimate, CapacitySuggestion, CheckStatus, EstimatedOutput,
+            OutputKind, ResourceEstimate, SOFTWARE_RENDERER_RESOURCE,
+        };
+
+        assert_eq!(super::human(0.0), "0 MB");
+        assert_eq!(super::human(512_000_000.0), "512 MB");
+        assert_eq!(super::human(1_000_000_000.0), "1.0 GB");
+        assert_eq!(super::human(2_560_000_000.0), "2.6 GB");
+
+        let mut estimate = CapacityEstimate {
+            chip: "TestChip".into(),
+            encode_engines: 1,
+            engine_pixels_per_second: 1.0,
+            basis: "measured: local".into(),
+            outputs: vec![],
+            resources: vec![],
+            load: 0.5,
+            capacity: Capacity::Fits,
+            streaming: false,
+            iso_drop_percent: 0.0,
+            summary: "Fits".into(),
+            suggestions: vec![],
+            admission: None,
+            measured: None,
+            workload_key: "k".into(),
+        };
+        assert!(super::estimate_check(&estimate).is_none());
+
+        estimate.outputs.push(EstimatedOutput {
+            output: "cam".into(),
+            kind: OutputKind::Iso,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec: isocast_protocol::Codec::H264,
+            protected: false,
+            pixels_per_second: 1.0,
+            assumed: false,
+        });
+        estimate.streaming = true;
+        let ok = super::estimate_check(&estimate).unwrap();
+        assert_eq!(ok.name, "encoder capacity");
+        assert_eq!(ok.status, CheckStatus::Ok);
+        assert_eq!(
+            ok.detail,
+            "Fits (including configured streams) [TestChip, 1 engine; measured]"
+        );
+        assert_eq!(ok.fix, None);
+
+        estimate.capacity = Capacity::CannotKeepUp;
+        estimate.encode_engines = 2;
+        estimate.streaming = false;
+        estimate.summary = "Over".into();
+        estimate.suggestions.push(CapacitySuggestion {
+            description: "lower fps".into(),
+            change: Some(serde_json::json!({"fps": 30})),
+            method: None,
+            load: 0.7,
+            capacity: Capacity::Fits,
+            after_take: false,
+        });
+        let warn = super::estimate_check(&estimate).unwrap();
+        assert_eq!(warn.status, CheckStatus::Warning);
+        assert_eq!(
+            warn.detail,
+            format!(
+                "Over [TestChip, 2 engines; measured]. {}",
+                super::ISO_THINNING_NOTE
+            )
+        );
+        assert_eq!(
+            warn.fix.as_deref(),
+            Some("lower fps: isocast plan --patch '{\"fps\":30}'")
+        );
+
+        estimate.suggestions[0].change = None;
+        estimate.resources.push(ResourceEstimate {
+            resource: SOFTWARE_RENDERER_RESOURCE.into(),
+            unit: "pixels_per_second".into(),
+            demand: 1.0,
+            capacity: None,
+            load: None,
+            basis: "advisory".into(),
+        });
+        let sw = super::estimate_check(&estimate).unwrap();
+        assert_eq!(sw.name, "software graphics capacity");
+        assert_eq!(
+            sw.detail,
+            "Over [TestChip, software graphics adapter; assumed advisory reference, not measured]"
+        );
+        assert_eq!(sw.fix.as_deref(), Some("lower fps"));
     }
 }

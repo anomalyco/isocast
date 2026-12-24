@@ -1,0 +1,148 @@
+/// Strict, bounded HTTP/1.0 & HTTP/1.1 request parser and response encoder for
+/// `deck-blood`'s loopback-only server (no keep-alive, DNS-rebinding `Host`
+/// check, `X-Deck: 1` CSRF header check, duplicate-header rejection).
+namespace deck_blood
+
+pub const MAX_HEADER_BYTES: u64 = 16 * 1024
+pub const MAX_BODY_BYTES: u64 = 64 * 1024
+
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub host: str,
+    pub x_deck: str,
+    pub body_off: u64,
+    pub body_len: u64,
+}
+
+pub enum ParseHttp {
+    NeedMore,
+    Ready { req: HttpRequest },
+    Reject { status: u16, msg: str },
+}
+
+priv fn parse_content_length(val: str) -> Option<u64> {
+    if val.is_empty() || val.len() > 12 { return .None }
+    let acc: u64 = 0
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parse one HTTP request from `buf`. Rejects duplicate `Host` or
+/// `Content-Length`, any `Transfer-Encoding`, oversized headers/bodies, and
+/// non-UTF-8 headers.
+pub fn parse_http_request(buf: [u8]) -> ParseHttp {
+    let n = buf.len()
+    let hdr_end = std.bytes.find(buf, 0, n, "\r\n\r\n")
+    if hdr_end >= n {
+        if n > MAX_HEADER_BYTES {
+            return .Reject { status: 431, msg: "headers too large" }
+        }
+        return .NeedMore
+    }
+    if hdr_end > MAX_HEADER_BYTES {
+        return .Reject { status: 431, msg: "headers too large" }
+    }
+    let hdr_str = std.text.from_utf8_slice(buf[0..hdr_end]) catch {
+        std.Malformed { .. } => return .Reject { status: 400, msg: "bad request" },
+    }
+    let lines = hdr_str.split("\r\n")
+    if lines.is_empty() {
+        return .Reject { status: 400, msg: "bad request" }
+    }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() != 3 {
+        return .Reject { status: 400, msg: "bad request" }
+    }
+    let method = req_parts[0].clone()
+    let path = req_parts[1].clone()
+    let ver = req_parts[2]
+    if ver != "HTTP/1.1" && ver != "HTTP/1.0" {
+        return .Reject { status: 400, msg: "bad request" }
+    }
+    if method.is_empty() || !path.starts_with("/") {
+        return .Reject { status: 400, msg: "bad request" }
+    }
+
+    let host = ""
+    let has_host = false
+    let x_deck = ""
+    let has_cl = false
+    let content_len: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let ci = std.text.find_byte_in(line, 0, line.len(), ':')
+        if ci >= line.len() { return .Reject { status: 400, msg: "bad header" } }
+        let name = line[0..ci].trim()
+        let val = line[ci + 1..line.len()].trim()
+        if name.is_empty() || name.len() != ci {
+            return .Reject { status: 400, msg: "bad header" }
+        }
+        if std.text.eq_ignore_ascii_case(name, "host") {
+            if has_host { return .Reject { status: 400, msg: "duplicate host" } }
+            has_host = true
+            host = val
+        } else if std.text.eq_ignore_ascii_case(name, "x-deck") {
+            x_deck = val
+        } else if std.text.eq_ignore_ascii_case(name, "content-length") {
+            if has_cl { return .Reject { status: 400, msg: "duplicate content-length" } }
+            let .Some(cl) = parse_content_length(val) else {
+                return .Reject { status: 400, msg: "bad content-length" }
+            }
+            has_cl = true
+            content_len = cl
+        } else if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
+            return .Reject { status: 400, msg: "unsupported transfer-encoding" }
+        }
+    }
+    if content_len > MAX_BODY_BYTES {
+        return .Reject { status: 413, msg: "body too large" }
+    }
+    let body_off = hdr_end + 4
+    if n - body_off < content_len {
+        return .NeedMore
+    }
+    .Ready(HttpRequest { method, path, host, x_deck, body_off, body_len: content_len })
+}
+
+priv fn reason_phrase(code: u16) -> str {
+    match code {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        _ => "Error",
+    }
+}
+
+pub fn write_http_response(mut out: std.bytes.Bytes, code: u16, content_type: str, body: [u8]) {
+    out.clear()
+    out.reserve(160 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(code.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason_phrase(code))
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+}
+
+pub fn write_json_error(mut out: std.bytes.Bytes, code: u16, msg: str) {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"error\":")
+    std.json.push_str(mut body, msg)
+    body.push_byte('}')
+    write_http_response(mut out, code, "application/json", body.view_of())
+}

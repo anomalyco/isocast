@@ -1,0 +1,257 @@
+/// Shared constants, errors, bounded issue log, checked 64/128-bit math,
+/// formatting, and safe relative-path helpers for `isocast-take-qa`.
+namespace isocast_take_qa
+
+pub const VERSION: str = "0.0.16"
+pub const MAX_ISSUES: u64 = 128u64
+pub const MAX_FILE_OFFSET: u64 = 9_223_372_036_854_775_807u64 // i64::MAX
+pub const MAX_MANIFEST_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_NLE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_JSON_KEYS: u64 = 8192u64
+
+/// Usage or I/O error (maps to exit code 2).
+@derive(Eq, Show)
+pub struct CliError {
+    pub field: str
+    pub message: str
+}
+
+priv fn cli_err(field: str, message: str) -> CliError {
+    CliError { field: field.clone(), message: message.clone() }
+}
+
+/// One validation finding in an inspection or check report.
+@derive(Eq, Show, std.Json)
+pub struct Issue {
+    pub severity: str
+    pub code: str
+    pub field: str
+    pub message: str
+}
+
+/// Bounded accumulator of errors and warnings; keeps exact totals even after
+/// `items` hits `MAX_ISSUES` so hostile inputs cannot exhaust memory.
+priv struct IssueLog {
+    pub items: Vec<Issue>
+    pub errors: u64
+    pub warnings: u64
+}
+
+priv fn issues_new() -> IssueLog {
+    IssueLog { items: [], errors: 0u64, warnings: 0u64 }
+}
+
+priv fn push_err(mut log: IssueLog, code: str, field: str, message: str) {
+    log.errors = std.u64.saturating_add(log.errors, 1u64)
+    if log.items.len() < MAX_ISSUES {
+        log.items.push(Issue {
+            severity: "error",
+            code: code.clone(),
+            field: field.clone(),
+            message: message.clone(),
+        })
+    }
+}
+
+priv fn push_warn(mut log: IssueLog, code: str, field: str, message: str) {
+    log.warnings = std.u64.saturating_add(log.warnings, 1u64)
+    if log.items.len() < MAX_ISSUES {
+        log.items.push(Issue {
+            severity: "warning",
+            code: code.clone(),
+            field: field.clone(),
+            message: message.clone(),
+        })
+    }
+}
+
+priv fn is_ok(errors: u64, warnings: u64, strict: bool) -> bool {
+    errors == 0u64 && (!strict || warnings == 0u64)
+}
+
+/// Exact unsigned 128-bit integer (zero-alloc, built on `std.u64` intrinsics).
+@derive(Copy, Eq, Show)
+priv struct U128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+priv fn u128_mul_u64(a: u64, b: u64) -> U128 {
+    let w = std.u64.mul_wide(a, b)
+    U128 { hi: w.hi, lo: w.lo }
+}
+
+priv fn u128_add_checked(a: U128, b: U128) -> Option<U128> {
+    let (lo, c0) = std.u64.add_carry(a.lo, b.lo, 0u64)
+    let (hi, c1) = std.u64.add_carry(a.hi, b.hi, c0)
+    if c1 != 0u64 { return .None }
+    .Some(U128 { hi, lo })
+}
+
+/// Compute `floor(a * b / d)` without intermediate 64-bit overflow.
+priv fn mul_div_u64(a: u64, b: u64, d: u64) -> Option<u64> {
+    if d == 0u64 { return .None }
+    let w = std.u64.mul_wide(a, b)
+    if w.hi >= d { return .None }
+    try {
+        let (q, _) = std.u64.div_rem_wide(w, d)?
+        .Some(q)
+    } catch {
+        std.DivByZero { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn add_off(a: u64, b: u64) -> Option<u64> {
+    if a > MAX_FILE_OFFSET || b > MAX_FILE_OFFSET - a { .None } else { .Some(a + b) }
+}
+
+priv fn mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 { return .Some(0u64) }
+    if b > std.u64.MAX / a { .None } else { .Some(a * b) }
+}
+
+priv fn add_signed_u64(base: u64, delta: i64) -> Option<u64> {
+    if delta >= 0i64 {
+        add_off(base, delta.to_u64())
+    } else {
+        let mag = if delta == std.i64.MIN {
+            9_223_372_036_854_775_808u64
+        } else {
+            (-delta).to_u64()
+        }
+        if mag > base { .None } else { .Some(base - mag) }
+    }
+}
+
+priv fn finite_opt(x: f64) -> Option<f64> {
+    if std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+
+priv fn finite_or_zero(x: f64) -> f64 {
+    if std.f64.is_finite(x) { x } else { 0.0 }
+}
+
+priv fn ticks_to_sec(ticks: u64, timescale: u32) -> f64 {
+    if timescale == 0u32 { return 0.0 }
+    finite_or_zero(ticks.to_f64() / timescale.to_f64())
+}
+
+priv fn fmt_sec(x: f64) -> str {
+    if !std.f64.is_finite(x) { return "n/a" }
+    std.text.fmt_f64_fixed(x, 3u64)
+}
+
+priv fn fmt_ms(x: f64) -> str {
+    if !std.f64.is_finite(x) { return "n/a" }
+    std.text.fmt_f64_fixed(x, 2u64)
+}
+
+priv fn fmt_opt_sec(x: Option<f64>) -> str {
+    if x is .Some(v) { "${fmt_sec(v)}s" } else { "n/a" }
+}
+
+priv fn fourcc_str(fcc: u32) -> str {
+    let bs: [u8; 4] = [
+        ((fcc >> 24) & 0xffu32).to_u8(),
+        ((fcc >> 16) & 0xffu32).to_u8(),
+        ((fcc >> 8) & 0xffu32).to_u8(),
+        (fcc & 0xffu32).to_u8(),
+    ]
+    let out = std.text.with_capacity(16u64)
+    for b in bs {
+        if b >= 0x20u8 && b <= 0x7eu8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            out.push("\\x")
+            std.text.push_byte(mut out, std.enc.hex_digit_lower((b >> 4).to_u64()) & 0x7fu8)
+            std.text.push_byte(mut out, std.enc.hex_digit_lower((b & 0x0fu8).to_u64()) & 0x7fu8)
+        }
+    }
+    out
+}
+
+priv fn has_nul(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+/// Reject empty, NUL, absolute, backslash, Windows-drive, `.` or `..` paths.
+priv fn validate_rel_path(p: str) -> Option<str> {
+    let n = p.len()
+    if n == 0u64 { return .Some("path is empty") }
+    if has_nul(p) { return .Some("path contains NUL byte") }
+    if p.byte(0u64) == '/' { return .Some("path must be relative, not absolute") }
+    if std.path.has_win_prefix(p) { return .Some("path must not carry a drive or UNC prefix") }
+    let seg_start = 0u64
+    let i = 0u64
+    while i <= n {
+        let at_end = i == n
+        let b = if at_end { 0u8 } else { p.byte(i) }
+        if !at_end && b == '\\' {
+            return .Some("path must not contain backslash")
+        }
+        if at_end || b == '/' {
+            let slen = i - seg_start
+            if slen == 0u64 {
+                return .Some("path contains empty segment or trailing slash")
+            }
+            if slen == 1u64 && p.byte(seg_start) == '.' {
+                return .Some("path contains '.' segment")
+            }
+            if slen == 2u64 && p.byte(seg_start) == '.' && p.byte(seg_start + 1u64) == '.' {
+                return .Some("path contains '..' parent traversal")
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn has_dotdot_segment(p: str) -> bool {
+    let n = p.len()
+    let seg_start = 0u64
+    let i = 0u64
+    while i <= n {
+        let at_end = i == n
+        let b = if at_end { 0u8 } else { p.byte(i) }
+        if at_end || b == '/' || b == '\\' {
+            if i - seg_start == 2u64 && p.byte(seg_start) == '.' && p.byte(seg_start + 1u64) == '.' {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn path_parent_or_dot(p: str) -> str {
+    std.path.parent(p) ?? "."
+}
+
+priv fn path_basename(p: str) -> str {
+    let n = p.len()
+    let i = n
+    while i > 0u64 {
+        let b = p.byte(i - 1u64)
+        if b == '/' { break }
+        i -= 1u64
+    }
+    p[i..n].clone()
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if std.text.ascii_lower(s.byte(off + i)) != std.text.ascii_lower(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}

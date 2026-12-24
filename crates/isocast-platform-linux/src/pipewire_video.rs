@@ -2,9 +2,9 @@
 //! frames. All PipeWire objects and callbacks stay on one owned thread.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Cursor;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use isocast_engine::{CaptureFormat, FramePool as _, Time, VideoSink};
-use pipewire::{self as pw, properties::properties, spa};
+use pipewire::{self as pw, properties::properties, proxy::ProxyT, spa};
 use spa::buffer::meta::{MetaHeader, MetaHeaderFlags};
 use spa::param::video::{VideoFlags, VideoFormat, VideoInfoRaw};
 use spa::pod::{ChoiceValue, Object, Pod, Property, Value};
@@ -26,20 +26,67 @@ use crate::frames::{Frame, FramePool};
 use crate::tiled;
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
-const LOOP_WAIT: Duration = Duration::from_millis(20);
+const MAX_FPS: u32 = 240;
+/// Upper bound for the lower-priority fallback offer when a producer only
+/// exposes a fixed or higher refresh rate (e.g. 144/360/480 Hz).
+const FALLBACK_MAX_FPS: u32 = 1000;
+const MAX_DRAIN: u64 = 64;
+const DMA_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
+const DMA_SYNC_END_CANCEL_TIMEOUT: Duration = Duration::from_millis(200);
+const MAX_TIMESTAMP_AGE_NS: i64 = 10_000_000_000;
+const MAX_TIMESTAMP_FUTURE_NS: i64 = 1_000_000;
+const DROP_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_DIMENSION: u32 = 8192;
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
+struct Stop {
+    cancelled: AtomicBool,
+    wake: OwnedFd,
+}
+
+impl Stop {
+    fn new() -> Result<Self> {
+        // SAFETY: creates a close-on-exec, non-blocking eventfd with no pointers.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("creating PipeWire wakeup eventfd");
+        }
+        Ok(Self {
+            cancelled: AtomicBool::new(false),
+            // SAFETY: eventfd succeeded and returned a fresh owned descriptor.
+            wake: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
+    fn request(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: wake is a live non-blocking eventfd; 8 bytes is its exact write size.
+        unsafe { libc::write(self.wake.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+    }
+
+    fn is_set(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 8];
+        // SAFETY: wake is a live non-blocking eventfd; 8 bytes is its exact read size.
+        unsafe { libc::read(self.wake.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    }
+}
+
 pub struct Capture {
-    cancel: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        self.stop.request();
         if let Some(thread) = self.thread.take() {
-            // The loop polls cancellation even when the producer is silent.
+            // The eventfd wakes the loop even when the producer is silent.
             // Joining also guarantees no sink callbacks survive this handle.
             let _ = thread.join();
         }
@@ -58,12 +105,12 @@ pub fn start(
         "PipeWire video node: an explicit portal node is required"
     );
     ensure!(
-        (1..=240).contains(&fps),
-        "PipeWire video fps: expected 1..=240"
+        (1..=MAX_FPS).contains(&fps),
+        "PipeWire video fps: expected 1..={MAX_FPS}"
     );
-    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(Stop::new()?);
     let (ready, receive) = mpsc::sync_channel(1);
-    let worker_cancel = cancel.clone();
+    let worker_stop = stop.clone();
     let thread = thread::Builder::new()
         .name("pipewire-video".into())
         .spawn(move || {
@@ -74,13 +121,13 @@ pub fn start(
                 node,
                 fps,
                 sink.clone(),
-                worker_cancel.clone(),
+                worker_stop.clone(),
                 started.clone(),
                 ready.clone(),
             );
             let reason = match result {
                 Ok(End::Cancelled) => return,
-                _ if worker_cancel.load(Ordering::Acquire) => return,
+                _ if worker_stop.is_set() => return,
                 Ok(End::NodeRemoved) => node_removed(),
                 Err(error) => format!("PipeWire video: {error:#}"),
             };
@@ -92,7 +139,7 @@ pub fn start(
         })
         .context("starting PipeWire video thread")?;
     let capture = Capture {
-        cancel,
+        stop,
         thread: Some(thread),
     };
     // On either error the local handle drops, cancels, and joins. The portal
@@ -114,15 +161,20 @@ struct State {
     gpu: Option<(tiled::Importer, tiled::Identity)>,
     images: HashMap<*const spa::sys::spa_data, Arc<tiled::Imported>>,
     fallback: Vec<Vec<u8>>,
+    shm_fallback: Vec<Vec<u8>>,
+    allow_linear: bool,
     fallback_deadline: Rc<Cell<Option<Instant>>>,
     /// Keyed by the first spa_data's address, not its recyclable fd number.
     mappings: HashMap<*const spa::sys::spa_data, DmaMapping>,
+    scale_columns: ScaleColumns,
     warned_mismatch: bool,
     warned_stride: bool,
+    warned_undated: bool,
+    drops: DropStats,
     wait_stats: Option<WaitStats>,
     pool: Option<FramePool>,
     sink: Arc<VideoSink<Frame>>,
-    cancel: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     started: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<CaptureFormat>>,
     failure: Rc<RefCell<Option<String>>>,
@@ -184,6 +236,147 @@ pub(super) fn timed<T>(elapsed: &mut Option<Duration>, f: impl FnOnce() -> T) ->
     result
 }
 
+struct DropStats {
+    pool: u64,
+    skipped: u64,
+    reported: (u64, u64),
+    report_at: Instant,
+}
+
+impl DropStats {
+    fn new() -> Self {
+        Self {
+            pool: 0,
+            skipped: 0,
+            reported: (0, 0),
+            report_at: Instant::now(),
+        }
+    }
+
+    fn report(&mut self) {
+        let current = (self.pool, self.skipped);
+        if current != self.reported {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "PipeWire screen capture dropped frames: pool={}, skipped={}",
+                self.pool,
+                self.skipped
+            );
+            self.reported = current;
+            self.report_at = Instant::now();
+        }
+    }
+
+    fn maybe_report(&mut self) {
+        if (self.pool, self.skipped) != self.reported
+            && self.report_at.elapsed() >= DROP_REPORT_INTERVAL
+        {
+            self.report();
+        }
+    }
+}
+
+impl Drop for DropStats {
+    fn drop(&mut self) {
+        self.report();
+    }
+}
+
+#[derive(Default)]
+struct ScaleColumns {
+    in_width: usize,
+    out_width: usize,
+    indices: Vec<usize>,
+}
+
+impl ScaleColumns {
+    fn get(&mut self, in_width: usize, out_width: usize) -> &[usize] {
+        if self.in_width != in_width || self.out_width != out_width {
+            self.indices.clear();
+            self.indices
+                .extend((0..out_width).map(|x| x * in_width / out_width));
+            self.in_width = in_width;
+            self.out_width = out_width;
+        }
+        &self.indices
+    }
+}
+
+fn iterate_until(mainloop: &WorkerLoop, deadline: Option<Instant>) -> Result<()> {
+    match deadline {
+        Some(at) => {
+            let wait = at.saturating_duration_since(Instant::now());
+            // Round sub-millisecond waits up to 1 ms so we never busy-poll
+            // right before a deadline, and stay inside PipeWire's c_int ms.
+            let ms = wait.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as u64;
+            mainloop.iterate(Duration::from_millis(ms))
+        }
+        None => {
+            // SAFETY: WorkerLoop enters its loop in `new` and leaves in `Drop`
+            // on this thread; the attached eventfd wakes it on stop.
+            let result = unsafe {
+                mainloop
+                    .main_loop()
+                    .loop_()
+                    .iterate_unguarded(pw::loop_::Timeout::Infinite)
+            };
+            ensure!(
+                result >= 0 || result == -libc::EINTR,
+                "PipeWire loop failed: {result}"
+            );
+            Ok(())
+        }
+    }
+}
+
+fn is_probe_error(id: u32, probe_proxies: &BTreeSet<u32>) -> bool {
+    id != pw::core::PW_ID_CORE && probe_proxies.contains(&id)
+}
+
+fn record_device_id(seen: &RefCell<Result<Vec<u64>>>, pod: Option<&Pod>) {
+    let Some(pod) = pod else { return };
+    let mut result = seen.borrow_mut();
+    if let Ok(ids) = &mut *result {
+        match tiled::device_id(pod) {
+            Ok(Some(id)) if !ids.contains(&id) => ids.push(id),
+            Ok(_) => (),
+            Err(error) => *result = Err(error),
+        }
+    }
+}
+
+fn sync_until(
+    core: &pw::core::CoreRc,
+    worker: &WorkerLoop,
+    deadline: Instant,
+    stop: &Stop,
+    node_removed: &Cell<bool>,
+) -> Result<()> {
+    let done = Rc::new(Cell::new(false));
+    let flag = done.clone();
+    let seq = core.sync(0)?;
+    let _barrier = core
+        .add_listener_local()
+        .done(move |id, s| {
+            if id == pw::core::PW_ID_CORE && s == seq {
+                flag.set(true);
+            }
+        })
+        .register();
+    while !done.get() {
+        ensure!(
+            !stop.is_set() && !node_removed.get(),
+            "portal node format query interrupted"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "portal node format query timed out"
+        );
+        iterate_until(worker, Some(deadline))?;
+    }
+    Ok(())
+}
+
 /// Older portals do not report DRM device IDs. On hybrid systems this means
 /// we cannot safely propose any tiled format before seeing a buffer.
 fn advertised_devices(
@@ -191,72 +384,77 @@ fn advertised_devices(
     registry: &pw::registry::RegistryRc,
     worker: &WorkerLoop,
     target: u32,
+    probe_proxies: &Rc<RefCell<BTreeSet<u32>>>,
+    stop: &Stop,
+    node_removed: &Cell<bool>,
 ) -> Result<Vec<u64>> {
     let ids = Rc::new(RefCell::new(Ok(Vec::new())));
     let found = ids.clone();
-    let keep = Rc::new(RefCell::new(None));
-    let bound = keep.clone();
+    let keep_node = Rc::new(RefCell::new(None));
+    let bound_node = keep_node.clone();
+    let keep_ports = Rc::new(RefCell::new(Vec::new()));
+    let bound_ports = keep_ports.clone();
+    let proxies = probe_proxies.clone();
     let weak = registry.downgrade();
     let _globals = registry
         .add_listener_local()
         .global(move |global| {
-            if global.id != target
-                || global.type_ != pw::types::ObjectType::Node
-                || !global
-                    .permissions
-                    .contains(pw::permissions::PermissionFlags::X)
+            if !global
+                .permissions
+                .contains(pw::permissions::PermissionFlags::X)
             {
                 return;
             }
-            let Some(node) = weak
-                .upgrade()
-                .and_then(|r| r.bind::<pw::node::Node, _>(global).ok())
-            else {
+            let Some(registry) = weak.upgrade() else {
                 return;
             };
-            let seen = found.clone();
-            let l = node
-                .add_listener_local()
-                .param(move |_, _, _, _, pod| {
-                    let Some(pod) = pod else { return };
-                    let mut result = seen.borrow_mut();
-                    if let Ok(ids) = &mut *result {
-                        match tiled::device_id(pod) {
-                            Ok(Some(id)) => ids.push(id),
-                            Ok(None) => (),
-                            Err(error) => *result = Err(error),
-                        }
-                    }
+            if global.id == target && global.type_ == pw::types::ObjectType::Node {
+                let Ok(node) = registry.bind::<pw::node::Node, _>(global) else {
+                    return;
+                };
+                proxies.borrow_mut().insert(node.upcast_ref().id());
+                let seen = found.clone();
+                let l = node
+                    .add_listener_local()
+                    .param(move |_, _, _, _, pod| record_device_id(&seen, pod))
+                    .register();
+                node.enum_params(0, Some(spa::param::ParamType::EnumFormat), 0, 256);
+                *bound_node.borrow_mut() = Some((l, node));
+            } else if global.type_ == pw::types::ObjectType::Port
+                && global.props.is_some_and(|props| {
+                    props.get("node.id").and_then(|v| v.parse::<u32>().ok()) == Some(target)
+                        && props.get("port.direction") == Some("out")
                 })
-                .register();
-            node.enum_params(0, Some(spa::param::ParamType::EnumFormat), 0, 256);
-            *bound.borrow_mut() = Some((l, node));
+            {
+                let Ok(port) = registry.bind::<pw::port::Port, _>(global) else {
+                    return;
+                };
+                proxies.borrow_mut().insert(port.upcast_ref().id());
+                let seen = found.clone();
+                let l = port
+                    .add_listener_local()
+                    .param(move |_, _, _, _, pod| record_device_id(&seen, pod))
+                    .register();
+                bound_ports.borrow_mut().push((l, port));
+            }
         })
         .register();
-    // First discover the node, then wait for the format queries it sent.
+    // First discover the node and its output ports, then wait for the node's
+    // EnumFormat replies. Some producers publish EnumFormat only on the output
+    // port, so query bound output ports as a fallback when the node gives none.
     let deadline = Instant::now() + Duration::from_secs(1);
-    for _ in 0..2 {
-        let done = Rc::new(Cell::new(false));
-        let flag = done.clone();
-        let seq = core.sync(0)?;
-        let _barrier = core
-            .add_listener_local()
-            .done(move |id, s| {
-                if id == pw::core::PW_ID_CORE && s == seq {
-                    flag.set(true);
-                }
-            })
-            .register();
-        while !done.get() {
-            ensure!(
-                Instant::now() < deadline,
-                "portal node format query timed out"
-            );
-            worker.iterate(LOOP_WAIT)?;
+    sync_until(core, worker, deadline, stop, node_removed)?;
+    if keep_node.borrow().is_some() {
+        sync_until(core, worker, deadline, stop, node_removed)?;
+    }
+    if ids.borrow().as_ref().is_ok_and(Vec::is_empty) && !keep_ports.borrow().is_empty() {
+        for (_, port) in keep_ports.borrow().iter() {
+            port.enum_params(0, Some(spa::param::ParamType::EnumFormat), 0, 256);
         }
+        sync_until(core, worker, deadline, stop, node_removed)?;
     }
     ensure!(
-        keep.borrow().is_some(),
+        keep_node.borrow().is_some() || !keep_ports.borrow().is_empty(),
         "portal node unavailable for format probe"
     );
     ids.replace(Ok(Vec::new()))
@@ -267,13 +465,19 @@ fn run(
     node: u32,
     fps: u32,
     sink: Arc<VideoSink<Frame>>,
-    cancel: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     started: Arc<AtomicBool>,
     ready: mpsc::SyncSender<Result<CaptureFormat>>,
 ) -> Result<End> {
     pw::sys::require_supported().map_err(anyhow::Error::msg)?;
     pw::init();
     let mainloop = WorkerLoop::new()?;
+    let wake_stop = stop.clone();
+    let _wake = mainloop.main_loop().loop_().add_io(
+        stop.wake.as_raw_fd(),
+        spa::support::system::IoFlags::IN,
+        move |_| wake_stop.drain(),
+    );
     let context = pw::context::ContextRc::new(mainloop.main_loop(), None)?;
     // PipeWire takes ownership and closes the fd on both connect failure and
     // disconnect. No raw-fd duplicate or second owner is retained here.
@@ -282,21 +486,36 @@ fn run(
     let startup = Rc::new(RefCell::new("no format or buffers received".into()));
     let deadline = Instant::now() + START_TIMEOUT - Duration::from_millis(100);
     let core_failure = failure.clone();
-    let probing = Rc::new(Cell::new(false));
+    // Retain probe proxy IDs until a post-destroy core.sync completes so a
+    // late refused EnumFormat after a probe timeout cannot kill SHM capture.
+    // stream.connect runs before the next iterate, while dropped probe proxies
+    // are still zombies awaiting remove_id, so their IDs cannot collide.
+    let probe_proxies = Rc::new(RefCell::new(BTreeSet::new()));
     let probe_error = Rc::new(Cell::new(false));
-    let (querying, query_failed) = (probing.clone(), probe_error.clone());
+    let probe_drain = Rc::new(RefCell::new(None));
+    let (error_proxies, query_failed) = (probe_proxies.clone(), probe_error.clone());
+    let (drain_proxies, drain_seq) = (probe_proxies.clone(), probe_drain.clone());
     let _core_listener = core
         .add_listener_local()
         .error(move |id, _, code, message| {
             // Discovering the optional GPU identity must not break SHM on a
             // portal that permits linking to a node but refuses EnumFormat.
-            if querying.get() && id != pw::core::PW_ID_CORE {
+            if is_probe_error(id, &error_proxies.borrow()) {
                 query_failed.set(true);
                 return;
             }
             core_failure
                 .borrow_mut()
                 .get_or_insert_with(|| format!("remote error on object {id} ({code}): {message}"));
+        })
+        .done(move |id, seq| {
+            if id == pw::core::PW_ID_CORE {
+                let mut pending = drain_seq.borrow_mut();
+                if pending.as_ref() == Some(&seq) {
+                    *pending = None;
+                    drain_proxies.borrow_mut().clear();
+                }
+            }
         })
         .register();
     // A vanished portal node (the portal restarted, or dropped the stream
@@ -329,9 +548,20 @@ fn run(
         },
     )?);
     let gpu = tiled::Importer::probe().and_then(|gpu| {
-        probing.set(true);
-        let ids = advertised_devices(&core, &registry, &mainloop, node);
-        probing.set(false);
+        let ids = advertised_devices(
+            &core,
+            &registry,
+            &mainloop,
+            node,
+            &probe_proxies,
+            &stop,
+            &node_removed,
+        );
+        if !probe_proxies.borrow().is_empty()
+            && let Ok(seq) = core.sync(0)
+        {
+            *probe_drain.borrow_mut() = Some(seq);
+        }
         if probe_error.get() {
             return None;
         }
@@ -342,19 +572,28 @@ fn run(
         };
         Some((gpu, identity))
     });
+    if stop.is_set() {
+        return Ok(End::Cancelled);
+    }
+    if node_removed.get() {
+        return Ok(End::NodeRemoved);
+    }
+    let shm_fallback = shm_offers(fps)?;
     let fallback = fallback_offers(fps)?;
     // No driver's tiled implementation has passed the hardware A/B gate.
     // SHM, then LINEAR, remain preferred even when Vulkan can import tiles.
     let mut offers = fallback.clone();
     if let Some((gpu, id)) = &gpu {
-        for pixels in [
-            VideoFormat::BGRA,
-            VideoFormat::BGRx,
-            VideoFormat::RGBA,
-            VideoFormat::RGBx,
-        ] {
-            if let Some(offer) = tiled_offer(fps, pixels, gpu.modifiers(pixels), *id) {
-                offers.push(serialize(offer)?);
+        for capped in [true, false] {
+            for pixels in [
+                VideoFormat::BGRA,
+                VideoFormat::BGRx,
+                VideoFormat::RGBA,
+                VideoFormat::RGBx,
+            ] {
+                for offer in tiled_offers(fps, pixels, gpu.modifiers(pixels), *id, capped) {
+                    offers.push(serialize(offer)?);
+                }
             }
         }
     }
@@ -367,15 +606,20 @@ fn run(
         gpu,
         images: HashMap::new(),
         fallback,
+        shm_fallback,
+        allow_linear: true,
         fallback_deadline: fallback_deadline.clone(),
         mappings: HashMap::new(),
+        scale_columns: ScaleColumns::default(),
         warned_mismatch: false,
         warned_stride: false,
+        warned_undated: false,
+        drops: DropStats::new(),
         wait_stats: (std::env::var("ISOCAST_CAPTURE_WAIT_TIMINGS").as_deref() == Ok("1"))
             .then(WaitStats::default),
         pool: None,
         sink,
-        cancel: cancel.clone(),
+        stop: stop.clone(),
         started: started.clone(),
         ready,
         failure: failure.clone(),
@@ -421,7 +665,7 @@ fn run(
             }
         })
         .process(|stream, state| {
-            if state.cancel.load(Ordering::Acquire) || state.failure.borrow().is_some() {
+            if state.stop.is_set() || state.failure.borrow().is_some() {
                 return;
             }
             if let Err(error) = catch_unwind(AssertUnwindSafe(|| process(stream, state)))
@@ -442,25 +686,29 @@ fn run(
             | pw::stream::StreamFlags::DONT_RECONNECT,
         &mut pods(&offers)?,
     )?;
-    while !cancel.load(Ordering::Acquire) {
+    while !stop.is_set() {
         if node_removed.get() {
             return Ok(End::NodeRemoved);
         }
+        let is_started = started.load(Ordering::Acquire);
         ensure!(
-            started.load(Ordering::Acquire) || Instant::now() < deadline,
+            is_started || Instant::now() < deadline,
             "no valid screen frame: {}",
             startup.borrow()
         );
         if let Some(reason) = failure.borrow_mut().take() {
             bail!(reason);
         }
+        let fb_deadline = fallback_deadline.get();
         ensure!(
-            !fallback_deadline
-                .get()
-                .is_some_and(|at| Instant::now() >= at),
-            "producer did not deliver a fallback screen frame within 5 seconds"
+            !fb_deadline.is_some_and(|at| Instant::now() >= at),
+            "producer did not renegotiate a fallback screen format within 5 seconds"
         );
-        mainloop.iterate(LOOP_WAIT)?;
+        let next_deadline = match ((!is_started).then_some(deadline), fb_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        iterate_until(&mainloop, next_deadline)?;
     }
     // Locals drop in reverse order; the stream disconnects and flushes its
     // queued callbacks on this thread.
@@ -504,9 +752,21 @@ fn configure(stream: &pw::stream::Stream, state: &mut State, pod: &Pod, fps: u32
         size.width,
         size.height
     );
+    if stale_fallback_format(
+        dma,
+        raw.modifier(),
+        state.gpu.is_some(),
+        state.allow_linear,
+        state.fallback_deadline.get().is_some(),
+    ) {
+        return Ok(());
+    }
     let transport = match (dma, raw.modifier()) {
         (false, _) => Transport::Shm,
-        (true, DRM_FORMAT_MOD_LINEAR) => Transport::Linear,
+        (true, DRM_FORMAT_MOD_LINEAR) => {
+            ensure!(state.allow_linear, "unexpected LINEAR DMA-BUF format");
+            Transport::Linear
+        }
         (true, m) => {
             let (gpu, identity) = state.gpu.as_ref().context("unexpected tiled format")?;
             let selected = match tiled::device_id(pod) {
@@ -616,6 +876,9 @@ fn configure(stream: &pw::stream::Stream, state: &mut State, pod: &Pod, fps: u32
         Pod::from_bytes(&header).context("invalid metadata pod")?,
     ])?;
     state.transport = Some(transport);
+    // Renegotiation succeeded; a static or minimized screen may not emit a
+    // new frame right away, and startup still has START_TIMEOUT.
+    state.fallback_deadline.set(None);
     Ok(())
 }
 
@@ -657,13 +920,51 @@ fn fits((width, height): (u32, u32), format: CaptureFormat) -> bool {
         && (format.height..=format.height + 1).contains(&height)
 }
 
+fn buffer_has_picture(buffer: &mut pw::buffer::Buffer<'_>) -> bool {
+    if buffer.find_meta::<MetaHeader>().is_some_and(|header| {
+        header
+            .flags()
+            .intersects(MetaHeaderFlags::CORRUPTED | MetaHeaderFlags::GAP)
+    }) {
+        return false;
+    }
+    let datas = buffer.datas_mut();
+    if datas.len() != 1 {
+        return false;
+    }
+    // SAFETY: PipeWire owns the dequeued buffer and its chunk until requeue.
+    let Some(chunk) = (unsafe { datas[0].as_raw().chunk.as_ref() }) else {
+        return false;
+    };
+    chunk.flags & 3 == 0
+}
+
 fn process(stream: &pw::stream::Stream, state: &mut State) -> Result<()> {
     let Some(mut buffer) = stream.dequeue_buffer() else {
         return Ok(());
     };
+    let mut has_picture = buffer_has_picture(&mut buffer);
+    let mut skipped = 0u64;
+    for _ in 0..MAX_DRAIN {
+        let Some(mut newer) = stream.dequeue_buffer() else {
+            break;
+        };
+        let newer_ok = buffer_has_picture(&mut newer);
+        if has_picture && !newer_ok {
+            drop(newer);
+            continue;
+        }
+        if has_picture {
+            skipped += 1;
+        }
+        drop(buffer);
+        buffer = newer;
+        has_picture = newer_ok;
+    }
     let (Some(format), Some(transport)) = (state.format, state.transport) else {
         return Ok(());
     };
+    state.drops.skipped += skipped;
     // Keep the requeue-on-Drop guard *outside* the unwind boundary. A
     // panicking backend may have submitted the copy without returning a fence.
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -688,10 +989,16 @@ fn process(stream: &pw::stream::Stream, state: &mut State) -> Result<()> {
         };
     }
     drop(buffer);
+    if state.stop.is_set() {
+        return Ok(());
+    }
     let frame = match result {
         Ok(Ok(frame)) => frame,
         Ok(Err(error)) if matches!(transport, Transport::Tiled(_)) => {
             return fallback(stream, state, &format!("{error:#}"));
+        }
+        Ok(Err(error)) if matches!(transport, Transport::Linear) => {
+            return fallback_to_shm(stream, state, &format!("{error:#}"));
         }
         Ok(Err(error)) => return Err(error),
         Err(_) if matches!(transport, Transport::Tiled(_)) => {
@@ -704,15 +1011,16 @@ fn process(stream: &pw::stream::Stream, state: &mut State) -> Result<()> {
         }
         Err(_) => bail!("screen frame callback panicked"),
     };
+    state.drops.maybe_report();
     if let Some((frame, timestamp)) = frame {
         state.fallback_deadline.set(None);
-        if state.cancel.load(Ordering::Acquire) {
+        if state.stop.is_set() {
             return Ok(());
         }
         if !state.started.load(Ordering::Acquire) {
             state.started.store(true, Ordering::Release);
             if state.ready.try_send(Ok(format)).is_err() {
-                state.cancel.store(true, Ordering::Release);
+                state.stop.request();
                 return Ok(());
             }
         }
@@ -801,91 +1109,108 @@ fn read_frame(
         state.stream
     };
     let pixels = state.pixels;
-    let pool = state
-        .pool
-        .as_mut()
-        .context("missing negotiated frame pool")?;
-    let mut draw = |source: &[u8], layout: &Layout| {
-        pool.draw(&mut |target, _| {
-            if direct {
-                copy_bgra(source, target, layout, pixels);
-            } else {
-                scale_bgra(
-                    source,
-                    target,
-                    layout,
-                    pixels,
-                    (format.width, format.height),
-                );
-            }
-        })
+    let stream_size = state.stream;
+    let State {
+        pool,
+        gpu: gpu_slot,
+        images,
+        mappings,
+        scale_columns,
+        warned_mismatch,
+        stop,
+        ..
+    } = state;
+    let pool = pool.as_mut().context("missing negotiated frame pool")?;
+    let cancel = &stop.cancelled;
+    let mut blit = |source: &[u8], target: &mut [u8], layout: &Layout| {
+        if direct {
+            copy_bgra(source, target, layout, pixels);
+        } else {
+            scale_bgra(
+                source,
+                target,
+                layout,
+                pixels,
+                (format.width, format.height),
+                scale_columns,
+            );
+        }
     };
+    // Acquire a pooled frame before waiting on fences, mapping, or running a
+    // GPU readback so a full pool skips the readback completely.
     let frame = if dma && data.type_ == spa::sys::SPA_DATA_DmaBuf {
         let fd = i32::try_from(data.fd).context("invalid DMA-BUF fd")?;
         ensure!(fd >= 0, "missing DMA-BUF fd");
         // SAFETY: PipeWire owns this fd until the borrowed buffer is requeued.
         let fd = unsafe { BorrowedFd::borrow_raw(fd) };
         let offset = usize::try_from(u64::from(data.mapoffset) + u64::from(chunk.offset))?;
+        let key = std::ptr::from_ref(data);
+        let dynamic = data.flags & spa::sys::SPA_DATA_FLAG_DYNAMIC != 0;
         if let Transport::Tiled(modifier) = transport {
-            timed(&mut waited, || tiled::wait_writer(fd))
-                .context("DMA-BUF acquire fence unavailable")?;
-            let (gpu, identity) = state.gpu.as_mut().context("no tiled importer")?;
-            let key = std::ptr::from_ref(data);
             let plane = tiled::Plane {
                 fd: fd.as_raw_fd(),
                 modifier,
                 offset: offset as u64,
                 stride: u64::try_from(stride).context("negative tiled row stride")?,
             };
-            let dynamic = data.flags & spa::sys::SPA_DATA_FLAG_DYNAMIC != 0;
-            if dynamic
-                || state
-                    .images
-                    .get(&key)
-                    .is_none_or(|image| image.plane != plane)
-            {
-                ensure!(
-                    gpu.matches_fd(fd, *identity),
-                    "DMA-BUF exporter does not match the compositor GPU"
-                );
-                let image = gpu.import(fd, plane, pixels, state.stream)?;
-                state.images.insert(key, Arc::new(image));
-            }
-            let layout = Layout::packed(0, (state.stream.0 * 4) as i32, width, height, pixels)
+            let layout = Layout::packed(0, (stream_size.0 * 4) as i32, width, height, pixels)
                 .context("invalid tiled readback size")?;
-            let frame = gpu.read(&state.images[&key], state.stream, &mut waited, |bytes| {
-                draw(bytes, &layout)
-            })??;
-            if dynamic {
-                state.images.remove(&key);
-            }
+            let mut read_result = Ok(());
+            let frame = pool.draw(&mut |target, _| {
+                read_result = (|| -> Result<()> {
+                    timed(&mut waited, || tiled::wait_writer(fd))
+                        .context("DMA-BUF acquire fence unavailable")?;
+                    let (gpu, identity) = gpu_slot.as_mut().context("no tiled importer")?;
+                    if dynamic || images.get(&key).is_none_or(|image| image.plane != plane) {
+                        ensure!(
+                            gpu.matches_fd(fd, *identity),
+                            "DMA-BUF exporter does not match the compositor GPU"
+                        );
+                        let image = gpu.import(fd, plane, pixels, stream_size)?;
+                        images.insert(key, Arc::new(image));
+                    }
+                    gpu.read(&images[&key], stream_size, &mut waited, |bytes| {
+                        blit(bytes, target, &layout);
+                    })?;
+                    if dynamic {
+                        images.remove(&key);
+                    }
+                    Ok(())
+                })();
+            })?;
+            read_result?;
             frame
         } else {
             let Some(layout) = Layout::packed(offset, stride, width, height, pixels) else {
                 return Ok(None);
             };
-            let key = std::ptr::from_ref(data);
-            // A dynamic plane may replace the allocation even with the same fd
-            // number. Never retain a mapping of that plane across dequeues.
-            let transient;
-            let mapping = if data.flags & spa::sys::SPA_DATA_FLAG_DYNAMIC != 0 {
-                state.mappings.remove(&key);
-                transient = DmaMapping::map(fd, layout.end)?;
-                &transient
-            } else {
-                if state
-                    .mappings
-                    .get(&key)
-                    .is_none_or(|m| m.fd != fd.as_raw_fd() || m.len < layout.end)
-                {
-                    state.mappings.insert(key, DmaMapping::map(fd, layout.end)?);
-                }
-                &state.mappings[&key]
-            };
-            let mut read = timed(&mut waited, || mapping.begin_read(fd))?;
-            let frame = draw(read.bytes(), &layout);
-            timed(&mut waited, || read.end())?;
-            frame?
+            let mut read_result = Ok(());
+            let frame = pool.draw(&mut |target, _| {
+                read_result = (|| -> Result<()> {
+                    // A dynamic plane may replace the allocation even with the same fd
+                    // number. Never retain a mapping of that plane across dequeues.
+                    let transient;
+                    let mapping = if dynamic {
+                        mappings.remove(&key);
+                        transient = DmaMapping::map(fd, layout.end)?;
+                        &transient
+                    } else {
+                        if mappings
+                            .get(&key)
+                            .is_none_or(|m| m.fd != fd.as_raw_fd() || m.len < layout.end)
+                        {
+                            mappings.insert(key, DmaMapping::map(fd, layout.end)?);
+                        }
+                        &mappings[&key]
+                    };
+                    let mut read = timed(&mut waited, || mapping.begin_read(fd, cancel))?;
+                    blit(read.bytes(), target, &layout);
+                    timed(&mut waited, || read.end())?;
+                    Ok(())
+                })();
+            })?;
+            read_result?;
+            frame
         }
     } else if !dma
         && matches!(
@@ -907,27 +1232,31 @@ fn read_frame(
             return Ok(None);
         };
         // SAFETY: The checked rows fit within the mapped SHM chunk.
-        draw(
-            unsafe { std::slice::from_raw_parts(data.data.cast::<u8>(), layout.end) },
-            &layout,
-        )?
+        let source = unsafe { std::slice::from_raw_parts(data.data.cast::<u8>(), layout.end) };
+        pool.draw(&mut |target, _| blit(source, target, &layout))?
     } else {
-        if !std::mem::replace(&mut state.warned_mismatch, true) {
+        if !std::mem::replace(warned_mismatch, true) {
             isocast_diagnostics::diagnostic!("warn"; "screen capture: dropping buffer of type {} (mapped={}) after negotiating {}", data.type_, !data.data.is_null(), if dma { "DMA-BUF" } else { "SHM" });
         }
         return Ok(None);
     };
-    if frame.is_some()
-        && let (Some(stats), Some(waited)) = (&mut state.wait_stats, waited)
-    {
+    let Some(mut frame) = frame else {
+        state.drops.pool += 1;
+        return Ok(None);
+    };
+    if let (Some(stats), Some(waited)) = (&mut state.wait_stats, waited) {
         stats.record(transport, waited);
     }
-    Ok(frame.map(|mut frame| {
-        if !confirmed {
-            frame.mark_estimated_time();
+    if !confirmed {
+        if !std::mem::replace(&mut state.warned_undated, true) {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "screen capture: producer omitted a monotonic capture timestamp; using estimated timing (Cover stays held after uncover until a confirmed frame arrives)"
+            );
         }
-        (frame, timestamp)
-    }))
+        frame.mark_estimated_time();
+    }
+    Ok(Some((frame, timestamp)))
 }
 
 // Offset is the start of the valid memory chunk, not the first logical scan
@@ -1037,13 +1366,15 @@ impl DmaMapping {
         })
     }
 
-    fn begin_read<'a>(&'a self, fd: BorrowedFd<'a>) -> Result<DmaRead<'a>> {
+    fn begin_read<'a>(&'a self, fd: BorrowedFd<'a>, cancel: &'a AtomicBool) -> Result<DmaRead<'a>> {
         let mut read = DmaRead {
             mapping: self,
             fd,
+            cancel,
             active: false,
         };
-        read.sync(1).context("DMA_BUF_SYNC_START | READ")?;
+        read.sync(1, DMA_SYNC_TIMEOUT, Some(cancel))
+            .context("DMA_BUF_SYNC_START | READ")?;
         read.active = true;
         Ok(read)
     }
@@ -1059,13 +1390,53 @@ impl Drop for DmaMapping {
 struct DmaRead<'a> {
     mapping: &'a DmaMapping,
     fd: BorrowedFd<'a>,
+    cancel: &'a AtomicBool,
     active: bool,
 }
 
+fn retry_dma_sync(
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    mut call: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_micros(50);
+    loop {
+        match call() {
+            Ok(()) => return Ok(()),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "DMA-BUF sync cancelled",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("DMA-BUF sync timed out after {timeout:?}: {err}"),
+                    ));
+                }
+                if err.raw_os_error() == Some(libc::EAGAIN) {
+                    thread::sleep(backoff.min(remaining));
+                    backoff = (backoff * 2).min(Duration::from_millis(2));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 impl DmaRead<'_> {
-    fn sync(&self, flags: u64) -> std::io::Result<()> {
+    fn sync(
+        &self,
+        flags: u64,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> std::io::Result<()> {
         // linux/dma-buf.h: _IOW('b', 0, struct dma_buf_sync { __u64 flags; })
-        loop {
+        retry_dma_sync(timeout, cancel, || {
             // SAFETY: fd lives through the ioctl, whose only input is one u64.
             if unsafe {
                 libc::ioctl(
@@ -1075,13 +1446,11 @@ impl DmaRead<'_> {
                 )
             } == 0
             {
-                return Ok(());
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
             }
-            let err = std::io::Error::last_os_error();
-            if !matches!(err.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) {
-                return Err(err);
-            }
-        }
+        })
     }
 
     fn bytes(&self) -> &[u8] {
@@ -1091,7 +1460,13 @@ impl DmaRead<'_> {
 
     fn end(&mut self) -> Result<()> {
         self.active = false;
-        self.sync(1 | 4).context("DMA_BUF_SYNC_END | READ")
+        let timeout = if self.cancel.load(Ordering::Acquire) {
+            DMA_SYNC_END_CANCEL_TIMEOUT
+        } else {
+            DMA_SYNC_TIMEOUT
+        };
+        self.sync(1 | 4, timeout, None)
+            .context("DMA_BUF_SYNC_END | READ")
     }
 }
 
@@ -1100,26 +1475,6 @@ impl Drop for DmaRead<'_> {
         if self.active {
             let _ = self.end();
         }
-    }
-}
-
-/// Turns one pixel of `format` into BGRA.
-fn to_bgra(format: VideoFormat) -> impl Fn(&[u8]) -> [u8; 4] {
-    let swap = matches!(
-        format,
-        VideoFormat::RGBA | VideoFormat::RGBx | VideoFormat::RGB
-    );
-    let opaque = matches!(
-        format,
-        VideoFormat::BGRx | VideoFormat::RGBx | VideoFormat::RGB | VideoFormat::BGR
-    );
-    move |src| {
-        [
-            src[if swap { 2 } else { 0 }],
-            src[1],
-            src[if swap { 0 } else { 2 }],
-            if opaque { 255 } else { src[3] },
-        ]
     }
 }
 
@@ -1133,25 +1488,128 @@ fn row_start(layout: &Layout, y: usize) -> usize {
     layout.offset + y * layout.stride
 }
 
+fn convert_bgra(input: &[u8], output: &mut [u8], format: VideoFormat) {
+    match format {
+        VideoFormat::BGRA => output.copy_from_slice(input),
+        VideoFormat::BGRx => {
+            for (src, dst) in input
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(output.as_chunks_mut::<4>().0)
+            {
+                *dst = [src[0], src[1], src[2], 255];
+            }
+        }
+        VideoFormat::RGBA => {
+            for (src, dst) in input
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(output.as_chunks_mut::<4>().0)
+            {
+                *dst = [src[2], src[1], src[0], src[3]];
+            }
+        }
+        VideoFormat::RGBx => {
+            for (src, dst) in input
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(output.as_chunks_mut::<4>().0)
+            {
+                *dst = [src[2], src[1], src[0], 255];
+            }
+        }
+        VideoFormat::RGB => {
+            for (src, dst) in input
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(output.as_chunks_mut::<4>().0)
+            {
+                *dst = [src[2], src[1], src[0], 255];
+            }
+        }
+        VideoFormat::BGR => {
+            for (src, dst) in input
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(output.as_chunks_mut::<4>().0)
+            {
+                *dst = [src[0], src[1], src[2], 255];
+            }
+        }
+        _ => unreachable!("configure rejects unsupported pixel formats"),
+    }
+}
+
 fn copy_bgra(source: &[u8], target: &mut [u8], layout: &Layout, format: VideoFormat) {
-    let convert = to_bgra(format);
+    if !layout.bottom_up && layout.stride == layout.row {
+        let in_len = layout.row * layout.height;
+        let out_len = layout.output_row * layout.height;
+        convert_bgra(
+            &source[layout.offset..layout.offset + in_len],
+            &mut target[..out_len],
+            format,
+        );
+        return;
+    }
     for (y, output) in target
         .chunks_exact_mut(layout.output_row)
         .take(layout.height)
         .enumerate()
     {
         let start = row_start(layout, y);
-        let input = &source[start..start + layout.row];
-        if format == VideoFormat::BGRA {
-            output.copy_from_slice(input);
-        } else {
-            for (src, dst) in input
-                .chunks_exact(layout.pixel_bytes)
-                .zip(output.as_chunks_mut::<4>().0)
-            {
-                *dst = convert(src);
+        convert_bgra(&source[start..start + layout.row], output, format);
+    }
+}
+
+fn scale_row(input: &[u8], output: &mut [[u8; 4]], columns: &[usize], format: VideoFormat) {
+    match format {
+        VideoFormat::BGRA => {
+            let src = input.as_chunks::<4>().0;
+            for (dst, &ix) in output.iter_mut().zip(columns) {
+                *dst = src[ix];
             }
         }
+        VideoFormat::BGRx => {
+            let src = input.as_chunks::<4>().0;
+            for (dst, &ix) in output.iter_mut().zip(columns) {
+                let p = src[ix];
+                *dst = [p[0], p[1], p[2], 255];
+            }
+        }
+        VideoFormat::RGBA => {
+            let src = input.as_chunks::<4>().0;
+            for (dst, &ix) in output.iter_mut().zip(columns) {
+                let p = src[ix];
+                *dst = [p[2], p[1], p[0], p[3]];
+            }
+        }
+        VideoFormat::RGBx => {
+            let src = input.as_chunks::<4>().0;
+            for (dst, &ix) in output.iter_mut().zip(columns) {
+                let p = src[ix];
+                *dst = [p[2], p[1], p[0], 255];
+            }
+        }
+        VideoFormat::RGB => {
+            let src = input.as_chunks::<3>().0;
+            for (dst, &ix) in output.iter_mut().zip(columns) {
+                let p = src[ix];
+                *dst = [p[2], p[1], p[0], 255];
+            }
+        }
+        VideoFormat::BGR => {
+            let src = input.as_chunks::<3>().0;
+            for (dst, &ix) in output.iter_mut().zip(columns) {
+                let p = src[ix];
+                *dst = [p[0], p[1], p[2], 255];
+            }
+        }
+        _ => unreachable!("configure rejects unsupported pixel formats"),
     }
 }
 
@@ -1163,8 +1621,9 @@ fn scale_bgra(
     layout: &Layout,
     format: VideoFormat,
     size: (u32, u32),
+    cache: &mut ScaleColumns,
 ) {
-    let convert = to_bgra(format);
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
     let (in_width, in_height) = (layout.row / layout.pixel_bytes, layout.height);
     let (out_width, out_height) = (size.0 as usize, size.1 as usize);
     let (width, height) = if in_width * out_height >= in_height * out_width {
@@ -1179,25 +1638,22 @@ fn scale_bgra(
         )
     };
     let (left, top) = ((out_width - width) / 2, (out_height - height) / 2);
-    // Byte offset in an input row of each output column.
-    let columns: Vec<usize> = (0..width)
-        .map(|x| x * in_width / width * layout.pixel_bytes)
-        .collect();
+    let columns = cache.get(in_width, width);
     for (y, output) in target
         .chunks_exact_mut(out_width * 4)
         .take(out_height)
         .enumerate()
     {
         let output = output.as_chunks_mut::<4>().0;
-        output.fill([0, 0, 0, 255]);
         if !(top..top + height).contains(&y) {
+            output.fill(BLACK);
             continue;
         }
+        output[..left].fill(BLACK);
+        output[left + width..].fill(BLACK);
         let start = row_start(layout, (y - top) * in_height / height);
         let input = &source[start..start + layout.row];
-        for (dst, &at) in output[left..left + width].iter_mut().zip(&columns) {
-            *dst = convert(&input[at..at + layout.pixel_bytes]);
-        }
+        scale_row(input, &mut output[left..left + width], columns, format);
     }
 }
 
@@ -1226,14 +1682,17 @@ fn map_time(engine: Time, native: i64, pts: Option<i64>, stream_now: Option<i64>
     // Some producers use a stream-relative PTS or SPA_TIME_INVALID. In that
     // case use the graph cycle's documented CLOCK_MONOTONIC timestamp, not an
     // invented offset from the first received frame (which includes latency).
-    let valid = |time: &i64| *time > 0 && time.abs_diff(native) <= 10_000_000_000;
+    let valid = |time: &i64| {
+        *time > 0
+            && *time <= native.saturating_add(MAX_TIMESTAMP_FUTURE_NS)
+            && native.saturating_sub(*time) <= MAX_TIMESTAMP_AGE_NS
+    };
     let pts = pts.filter(valid);
     let timestamp = pts.or_else(|| stream_now.filter(valid)).unwrap_or(native);
-    let at = Time::from_nanos(
-        engine
-            .as_nanos()
-            .saturating_add(timestamp.saturating_sub(native)),
-    );
+    // Clamp sub-millisecond future jitter to `engine` so future timestamps
+    // cannot fill FrameSlot ahead of the render limit.
+    let age = native.saturating_sub(timestamp).max(0);
+    let at = Time::from_nanos(engine.as_nanos().saturating_sub(age));
     // Neither a graph/receipt time nor a future presentation time proves
     // this picture was captured after a privacy cut.
     (at, pts.is_some_and(|t| t <= native))
@@ -1249,15 +1708,51 @@ fn serialize(object: Object) -> Result<Vec<u8>> {
     .into_inner())
 }
 
+fn stale_fallback_format(
+    dma: bool,
+    modifier: u64,
+    has_gpu: bool,
+    allow_linear: bool,
+    falling_back: bool,
+) -> bool {
+    falling_back
+        && dma
+        && if modifier == DRM_FORMAT_MOD_LINEAR {
+            !allow_linear
+        } else {
+            !has_gpu
+        }
+}
+
 fn fallback(stream: &pw::stream::Stream, state: &mut State, why: &str) -> Result<()> {
     state
         .fallback_deadline
         .set(Some(Instant::now() + Duration::from_secs(5)));
     state.transport = None;
     state.images.clear();
+    state.mappings.clear();
     state.gpu = None;
-    isocast_diagnostics::diagnostic!("info"; "tiled screen capture unavailable: {why}; re-offering SHM and LINEAR");
-    stream.update_params(&mut pods(&state.fallback)?)?;
+    let (label, offers) = if state.allow_linear {
+        ("SHM and LINEAR", &state.fallback)
+    } else {
+        ("SHM only", &state.shm_fallback)
+    };
+    isocast_diagnostics::diagnostic!("info"; "tiled screen capture unavailable: {why}; re-offering {label}");
+    stream.update_params(&mut pods(offers)?)?;
+    Ok(())
+}
+
+fn fallback_to_shm(stream: &pw::stream::Stream, state: &mut State, why: &str) -> Result<()> {
+    state
+        .fallback_deadline
+        .set(Some(Instant::now() + Duration::from_secs(5)));
+    state.transport = None;
+    state.allow_linear = false;
+    state.images.clear();
+    state.mappings.clear();
+    state.gpu = None;
+    isocast_diagnostics::diagnostic!("info"; "LINEAR DMA-BUF screen capture unavailable: {why}; re-offering SHM only");
+    stream.update_params(&mut pods(&state.shm_fallback)?)?;
     Ok(())
 }
 
@@ -1274,80 +1769,111 @@ fn modifier_prop(m: u64) -> Property {
         value: Value::Long(m as i64),
     }
 }
-fn fallback_offers(fps: u32) -> Result<Vec<Vec<u8>>> {
-    let mut linear = format_offer(fps);
-    linear.properties.push(modifier_prop(DRM_FORMAT_MOD_LINEAR));
-    Ok(vec![serialize(format_offer(fps))?, serialize(linear)?])
+fn shm_offers(fps: u32) -> Result<Vec<Vec<u8>>> {
+    Ok(vec![
+        serialize(format_offer(fps, true))?,
+        serialize(format_offer(fps, false))?,
+    ])
 }
 
-fn tiled_offer(
+fn fallback_offers(fps: u32) -> Result<Vec<Vec<u8>>> {
+    let mut offers = Vec::with_capacity(4);
+    for capped in [true, false] {
+        let shm = format_offer(fps, capped);
+        let mut linear = shm.clone();
+        linear.properties.push(modifier_prop(DRM_FORMAT_MOD_LINEAR));
+        offers.push(serialize(shm)?);
+        offers.push(serialize(linear)?);
+    }
+    Ok(offers)
+}
+
+/// Group modifiers by their clamped maximum extent (dropping zero extents) so
+/// one small-extent modifier neither caps larger ones nor gets offered above
+/// its own supported size.
+fn tiled_offers(
     fps: u32,
     pixels: VideoFormat,
     modifiers: &[tiled::Modifier],
     identity: tiled::Identity,
-) -> Option<Object> {
+    capped: bool,
+) -> Vec<Object> {
     use spa::utils::Rectangle;
-    let first = modifiers.first()?;
-    let mut offer = format_offer(fps);
-    for p in &mut offer.properties {
-        if p.key == spa::sys::SPA_FORMAT_VIDEO_format {
-            p.value = Value::Id(spa::utils::Id(pixels.as_raw()));
+    let mut groups: Vec<((u32, u32), Vec<u64>)> = Vec::new();
+    for m in modifiers {
+        if m.width == 0 || m.height == 0 {
+            continue;
         }
-        if p.key == spa::sys::SPA_FORMAT_VIDEO_size {
-            let max = Rectangle {
-                width: modifiers
-                    .iter()
-                    .map(|m| m.width)
-                    .fold(MAX_DIMENSION, u32::min),
-                height: modifiers
-                    .iter()
-                    .map(|m| m.height)
-                    .fold(MAX_DIMENSION, u32::min),
-            };
-            p.value = Value::Choice(ChoiceValue::Rectangle(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Range {
-                    default: Rectangle {
-                        width: 1920.min(max.width),
-                        height: 1080.min(max.height),
-                    },
-                    min: Rectangle {
-                        width: 1,
-                        height: 1,
-                    },
-                    max,
-                },
-            )));
+        let extent = (m.width.min(MAX_DIMENSION), m.height.min(MAX_DIMENSION));
+        if let Some((_, values)) = groups.iter_mut().find(|(e, _)| *e == extent) {
+            values.push(m.value);
+        } else {
+            groups.push((extent, vec![m.value]));
         }
     }
-    // Pass the allocator the actual intersection as a choice, not a series
-    // of pre-fixated guesses. It will announce the modifier it allocated.
-    offer.properties.push(Property {
-        key: spa::sys::SPA_FORMAT_VIDEO_modifier,
-        flags: spa::pod::PropertyFlags::MANDATORY | spa::pod::PropertyFlags::DONT_FIXATE,
-        value: Value::Choice(ChoiceValue::Long(Choice(
-            ChoiceFlags::empty(),
-            ChoiceEnum::Enum {
-                default: first.value as i64,
-                alternatives: modifiers.iter().map(|m| m.value as i64).collect(),
-            },
-        ))),
+    groups.sort_by(|(a, _), (b, _)| {
+        (u64::from(b.0) * u64::from(b.1), b).cmp(&(u64::from(a.0) * u64::from(a.1), a))
     });
-    if let tiled::Identity::Matched(id) = identity {
-        offer.properties.push(Property {
-            key: tiled::DEVICE_ID,
-            flags: spa::pod::PropertyFlags::MANDATORY,
-            value: Value::Bytes(id.to_ne_bytes().to_vec()),
-        });
-    }
-    Some(offer)
+    groups
+        .into_iter()
+        .map(|((max_w, max_h), values)| {
+            let mut offer = format_offer(fps, capped);
+            for p in &mut offer.properties {
+                if p.key == spa::sys::SPA_FORMAT_VIDEO_format {
+                    p.value = Value::Id(spa::utils::Id(pixels.as_raw()));
+                }
+                if p.key == spa::sys::SPA_FORMAT_VIDEO_size {
+                    let max = Rectangle {
+                        width: max_w,
+                        height: max_h,
+                    };
+                    p.value = Value::Choice(ChoiceValue::Rectangle(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::Range {
+                            default: Rectangle {
+                                width: 1920.min(max.width),
+                                height: 1080.min(max.height),
+                            },
+                            min: Rectangle {
+                                width: 1,
+                                height: 1,
+                            },
+                            max,
+                        },
+                    )));
+                }
+            }
+            // Pass the allocator the actual intersection as a choice, not a series
+            // of pre-fixated guesses. It will announce the modifier it allocated.
+            offer.properties.push(Property {
+                key: spa::sys::SPA_FORMAT_VIDEO_modifier,
+                flags: spa::pod::PropertyFlags::MANDATORY | spa::pod::PropertyFlags::DONT_FIXATE,
+                value: Value::Choice(ChoiceValue::Long(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Enum {
+                        default: values[0] as i64,
+                        alternatives: values.into_iter().map(|v| v as i64).collect(),
+                    },
+                ))),
+            });
+            if let tiled::Identity::Matched(id) = identity {
+                offer.properties.push(Property {
+                    key: tiled::DEVICE_ID,
+                    flags: spa::pod::PropertyFlags::MANDATORY,
+                    value: Value::Bytes(id.to_ne_bytes().to_vec()),
+                });
+            }
+            offer
+        })
+        .collect()
 }
 
-fn format_offer(fps: u32) -> Object {
+fn format_offer(fps: u32, capped: bool) -> Object {
     use spa::param::format::{FormatProperties as F, MediaSubtype, MediaType};
     use spa::pod::{object, property};
     use spa::utils::{Fraction, Rectangle, SpaTypes};
-    object!(
+    let max_fps = if capped { fps } else { FALLBACK_MAX_FPS };
+    let mut offer = object!(
         SpaTypes::ObjectParamFormat,
         spa::param::ParamType::EnumFormat,
         property!(F::MediaType, Id, MediaType::Video),
@@ -1392,14 +1918,29 @@ fn format_offer(fps: u32) -> Object {
             Fraction,
             Fraction { num: fps, denom: 1 },
             Fraction { num: 0, denom: 1 },
-            Fraction { num: fps, denom: 1 }
+            Fraction {
+                num: max_fps,
+                denom: 1
+            }
         ),
         property!(
             F::VideoMaxFramerate,
+            Choice,
+            Range,
             Fraction,
+            Fraction { num: fps, denom: 1 },
+            Fraction { num: 1, denom: 1 },
             Fraction { num: fps, denom: 1 }
         ),
-    )
+    );
+    if !capped {
+        // Let fixed high-refresh (144/360/480 Hz) or 0/1 maxFramerate
+        // producers negotiate on the lower-priority fallback offer.
+        offer
+            .properties
+            .retain(|p| p.key != spa::sys::SPA_FORMAT_VIDEO_maxFramerate);
+    }
+    offer
 }
 
 #[cfg(test)]
@@ -1416,12 +1957,15 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        let offer = tiled_offer(
+        let offer = tiled_offers(
             60,
             VideoFormat::BGRx,
             &[modifier],
             tiled::Identity::Matched(id),
+            true,
         )
+        .into_iter()
+        .next()
         .unwrap();
         let mut producer = offer.clone();
         for p in &mut producer.properties {
@@ -1505,14 +2049,16 @@ mod tests {
             value: modifier.value + 1,
             ..modifier
         };
-        assert!(tiled_offer(60, VideoFormat::BGRx, &[], tiled::Identity::Single).is_none());
-        let offer = tiled_offer(
+        assert!(tiled_offers(60, VideoFormat::BGRx, &[], tiled::Identity::Single, true).is_empty());
+        let mut offers = tiled_offers(
             60,
             VideoFormat::BGRx,
             &[modifier, other],
             tiled::Identity::Matched(13),
-        )
-        .unwrap();
+            true,
+        );
+        assert_eq!(offers.len(), 1);
+        let offer = offers.pop().unwrap();
         let prop = offer
             .properties
             .iter()
@@ -1623,7 +2169,26 @@ mod tests {
             );
         }
         assert_eq!(map_time(engine, native, None, None), (engine, false));
-        assert!(!map_time(engine, native, Some(native + 5_000_000), None).1);
+        // Future PTS beyond 1 ms is rejected and falls back to stream_now/engine.
+        for ahead in [5_000_000, 100_000_000, 5_000_000_000] {
+            assert_eq!(
+                map_time(engine, native, Some(native + ahead), Some(cycle)),
+                (Time::from_nanos(2_990_000_000), false)
+            );
+            assert_eq!(
+                map_time(engine, native, Some(native + ahead), None),
+                (engine, false)
+            );
+        }
+        // Future stream_now is rejected too; sub-1 ms jitter clamps to engine.
+        assert_eq!(
+            map_time(engine, native, None, Some(native + 5_000_000_000)),
+            (engine, false)
+        );
+        assert_eq!(
+            map_time(engine, native, Some(native + 500_000), Some(cycle)),
+            (engine, false)
+        );
     }
 
     #[test]
@@ -1687,7 +2252,25 @@ mod tests {
         let source = [1, 1, 1, 0, 2, 2, 2, 0];
         let layout = Layout::new(8, 0, 8, 8, 2, 1, VideoFormat::BGRx).unwrap();
         let mut target = [0; 64];
-        scale_bgra(&source, &mut target, &layout, VideoFormat::BGRx, (4, 4));
+        let mut columns = ScaleColumns::default();
+        scale_bgra(
+            &source,
+            &mut target,
+            &layout,
+            VideoFormat::BGRx,
+            (4, 4),
+            &mut columns,
+        );
+        let cached_ptr = columns.indices.as_ptr();
+        scale_bgra(
+            &source,
+            &mut target,
+            &layout,
+            VideoFormat::BGRx,
+            (4, 4),
+            &mut columns,
+        );
+        assert_eq!(columns.indices.as_ptr(), cached_ptr);
         let one = [1, 1, 1, 255];
         let two = [2, 2, 2, 255];
         let row = [one, one, two, two];
@@ -1702,7 +2285,14 @@ mod tests {
         let source = [7, 7, 7, 0, 9, 9, 9, 0];
         let layout = Layout::new(8, 0, 8, -4, 1, 2, VideoFormat::BGRx).unwrap();
         let mut target = [0; 32];
-        scale_bgra(&source, &mut target, &layout, VideoFormat::BGRx, (4, 2));
+        scale_bgra(
+            &source,
+            &mut target,
+            &layout,
+            VideoFormat::BGRx,
+            (4, 2),
+            &mut columns,
+        );
         let nine = [9, 9, 9, 255];
         let seven = [7, 7, 7, 255];
         assert_eq!(target.as_chunks::<4>().0, [B, nine, B, B, B, seven, B, B]);
@@ -1778,5 +2368,198 @@ mod tests {
         }
         assert!(Layout::new(8, 8, 8, 4, 1, 2, VideoFormat::BGRA).is_some());
         assert!(Layout::new(8, 0, 8, 4, 1, 2, VideoFormat::NV12).is_none());
+    }
+
+    fn matches_offer(producer: &Object, consumer_bytes: &[u8]) -> bool {
+        let p_bytes = serialize(producer.clone()).unwrap();
+        let p = Pod::from_bytes(&p_bytes).unwrap();
+        let c = Pod::from_bytes(consumer_bytes).unwrap();
+        let mut storage = vec![0u8; 2048];
+        let builder = spa::pod::builder::Builder::new(&mut storage);
+        let mut filtered = std::ptr::null_mut();
+        // SAFETY: inputs and builder backing store live across filter and fixate.
+        unsafe {
+            spa::sys::spa_pod_filter(
+                builder.as_raw_ptr(),
+                &mut filtered,
+                p.as_raw_ptr(),
+                c.as_raw_ptr(),
+            ) == 0
+                && !filtered.is_null()
+                && spa::sys::spa_pod_fixate(filtered) == 0
+        }
+    }
+
+    #[test]
+    fn framerate_offers_negotiate_fractional_slower_and_fixed_rates() -> Result<()> {
+        use spa::param::format::{FormatProperties as F, MediaSubtype, MediaType};
+        use spa::pod::{object, property};
+        use spa::utils::{Fraction, Rectangle, SpaTypes};
+        let frac = |num, denom| Fraction { num, denom };
+        let producer_range = |max: Fraction| {
+            object!(
+                SpaTypes::ObjectParamFormat,
+                spa::param::ParamType::EnumFormat,
+                property!(F::MediaType, Id, MediaType::Video),
+                property!(F::MediaSubtype, Id, MediaSubtype::Raw),
+                property!(F::VideoFormat, Id, VideoFormat::BGRx),
+                property!(
+                    F::VideoSize,
+                    Rectangle,
+                    Rectangle {
+                        width: 1920,
+                        height: 1080
+                    }
+                ),
+                property!(F::VideoFramerate, Fraction, frac(0, 1)),
+                property!(
+                    F::VideoMaxFramerate,
+                    Choice,
+                    Range,
+                    Fraction,
+                    max,
+                    frac(1, 1),
+                    max
+                ),
+            )
+        };
+        let producer_fixed = |rate: Fraction, max: Fraction| {
+            object!(
+                SpaTypes::ObjectParamFormat,
+                spa::param::ParamType::EnumFormat,
+                property!(F::MediaType, Id, MediaType::Video),
+                property!(F::MediaSubtype, Id, MediaSubtype::Raw),
+                property!(F::VideoFormat, Id, VideoFormat::BGRx),
+                property!(
+                    F::VideoSize,
+                    Rectangle,
+                    Rectangle {
+                        width: 1920,
+                        height: 1080
+                    }
+                ),
+                property!(F::VideoFramerate, Fraction, rate),
+                property!(F::VideoMaxFramerate, Fraction, max),
+            )
+        };
+        let shm60 = shm_offers(60)?;
+        assert_eq!(shm60.len(), 2);
+        for bytes in &shm60 {
+            let mut raw = VideoInfoRaw::new();
+            raw.parse(Pod::from_bytes(bytes).unwrap())?;
+            assert!(!raw.flags().contains(VideoFlags::MODIFIER));
+        }
+        assert!(matches_offer(&producer_range(frac(60000, 1001)), &shm60[0]));
+        assert!(matches_offer(&producer_range(frac(30, 1)), &shm60[0]));
+        for fixed in [
+            producer_fixed(frac(0, 1), frac(144, 1)),
+            producer_fixed(frac(360, 1), frac(360, 1)),
+            producer_fixed(frac(0, 1), frac(0, 1)),
+        ] {
+            assert!(!matches_offer(&fixed, &shm60[0]));
+            assert!(matches_offer(&fixed, &shm60[1]));
+        }
+        let shm30 = shm_offers(30)?;
+        let fixed60 = producer_fixed(frac(60, 1), frac(60, 1));
+        assert!(!matches_offer(&fixed60, &shm30[0]));
+        assert!(matches_offer(&fixed60, &shm30[1]));
+        assert_eq!(fallback_offers(60)?.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_offers_drop_zero_extents_and_group_by_size() {
+        let m = |value, width, height| tiled::Modifier {
+            value,
+            width,
+            height,
+        };
+        let mods = [
+            m(1, 0, 1080),
+            m(2, 1920, 0),
+            m(3, 1024, 1024),
+            m(4, 16384, 16384),
+            m(5, 8192, 8192),
+        ];
+        let offers = tiled_offers(60, VideoFormat::BGRx, &mods, tiled::Identity::Single, true);
+        assert_eq!(offers.len(), 2);
+        let inspect = |offer: &Object| {
+            let size = offer
+                .properties
+                .iter()
+                .find(|p| p.key == spa::sys::SPA_FORMAT_VIDEO_size)
+                .unwrap();
+            let max = match &size.value {
+                Value::Choice(ChoiceValue::Rectangle(Choice(_, ChoiceEnum::Range { max, .. }))) => {
+                    (max.width, max.height)
+                }
+                _ => panic!("expected rectangle range"),
+            };
+            let modifier = offer
+                .properties
+                .iter()
+                .find(|p| p.key == spa::sys::SPA_FORMAT_VIDEO_modifier)
+                .unwrap();
+            let alts = match &modifier.value {
+                Value::Choice(ChoiceValue::Long(Choice(
+                    _,
+                    ChoiceEnum::Enum { alternatives, .. },
+                ))) => alternatives.clone(),
+                _ => panic!("expected modifier enum"),
+            };
+            (max, alts)
+        };
+        assert_eq!(inspect(&offers[0]), ((8192, 8192), vec![4, 5]));
+        assert_eq!(inspect(&offers[1]), ((1024, 1024), vec![3]));
+        assert!(
+            tiled_offers(
+                60,
+                VideoFormat::BGRx,
+                &mods[..2],
+                tiled::Identity::Single,
+                true
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn dma_sync_retry_bounds_eagain_and_honors_cancel() {
+        let eagain = || Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+        let start = Instant::now();
+        let err = retry_dma_sync(Duration::from_millis(15), None, eagain).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        let cancel = AtomicBool::new(true);
+        let mut calls = 0;
+        let err = retry_dma_sync(Duration::from_secs(5), Some(&cancel), || {
+            calls += 1;
+            eagain()
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(calls, 1);
+
+        let mut attempts = 0;
+        retry_dma_sync(Duration::from_secs(1), None, || {
+            attempts += 1;
+            if attempts < 3 { eagain() } else { Ok(()) }
+        })
+        .unwrap();
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn fallback_and_probe_error_guards() {
+        assert!(stale_fallback_format(true, 9, false, true, true));
+        assert!(!stale_fallback_format(true, 0, false, true, true));
+        assert!(stale_fallback_format(true, 0, false, false, true));
+        assert!(!stale_fallback_format(false, 0, false, false, true));
+        assert!(!stale_fallback_format(true, 9, false, true, false));
+        let proxies = BTreeSet::from([pw::core::PW_ID_CORE, 7]);
+        assert!(!is_probe_error(pw::core::PW_ID_CORE, &proxies));
+        assert!(is_probe_error(7, &proxies));
+        assert!(!is_probe_error(8, &proxies));
     }
 }

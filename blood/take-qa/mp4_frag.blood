@@ -1,0 +1,160 @@
+/// Streaming `icmt` SHA-256 commit-trailer verifier and atomic `moof`/`traf`/
+/// `trun` parser (O(1) memory, never reads `mdat` payload).
+namespace isocast_take_qa
+
+@derive(Eq, Show)
+priv struct FragTrack {
+    pub samples: u64
+    pub bytes: u64
+    pub zero_sizes: u64
+    pub has_time: bool
+    pub first_dts: u64
+    pub last_dts: u64
+    pub last_end: u64
+    pub min_delta: u32
+    pub max_delta: u32
+    pub first_delta: u32
+    pub keyframes: u64
+    pub first_kf: bool
+    pub last_kf_idx: u64
+    pub max_gop: u64
+    pub has_nonsync: bool
+}
+
+priv fn frag_track_new() -> FragTrack {
+    FragTrack {
+        samples: 0u64, bytes: 0u64, zero_sizes: 0u64, has_time: false,
+        first_dts: 0u64, last_dts: 0u64, last_end: 0u64,
+        min_delta: std.u32.MAX, max_delta: 0u32, first_delta: 0u32,
+        keyframes: 0u64, first_kf: false, last_kf_idx: 0u64,
+        max_gop: 0u64, has_nonsync: false,
+    }
+}
+
+priv fn frag_track_push(mut ft: FragTrack, dts: u64, dur: u32, sz: u32, sync: bool) -> bool {
+    let .Some(end_t) = add_off(dts, dur.to_u64()) else { return false }
+    if !ft.has_time {
+        ft.has_time = true; ft.first_dts = dts; ft.first_delta = dur
+    }
+    ft.last_dts = dts; ft.last_end = end_t
+    if dur < ft.min_delta { ft.min_delta = dur }
+    if dur > ft.max_delta { ft.max_delta = dur }
+    if sz == 0u32 { ft.zero_sizes += 1u64 }
+    ft.bytes = std.u64.saturating_add(ft.bytes, sz.to_u64())
+    let idx = ft.samples + 1u64
+    if sync {
+        if ft.keyframes == 0u64 {
+            ft.first_kf = idx == 1u64
+        } else {
+            let g = idx - ft.last_kf_idx
+            if g > ft.max_gop { ft.max_gop = g }
+        }
+        ft.last_kf_idx = idx
+        ft.keyframes += 1u64
+    } else {
+        ft.has_nonsync = true
+    }
+    ft.samples = idx
+    true
+}
+
+/// Verify an `isw2` 64-byte `icmt` v1 box at `data_end` against the SHA-256 of
+/// `[moof_off, moof_off + moof_size)` with bytes `4..8` canonicalized to `moof`.
+priv fn verify_icmt(
+    fd: std.os.Fd, moof_off: u64, moof_size: u64, data_end: u64, seq: u32,
+    mut buf: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if moof_size < 8u64 { return false }
+    if !read_exact_into(fd, data_end, ICMT_LEN, mut buf)? { return false }
+    let c = buf.view_of()
+    if std.bytes.load_u32_be(c, 0u64) != 64u32 { return false }
+    if std.bytes.load_u32_be(c, 4u64) != FCC_ICMT { return false }
+    if std.bytes.load_u32_be(c, 8u64) != 0x0100_0000u32 { return false }
+    if std.bytes.load_u32_be(c, 12u64) != seq { return false }
+    if std.bytes.load_u64_be(c, 16u64) != moof_off { return false }
+    if std.bytes.load_u64_be(c, 24u64) != data_end { return false }
+    let want: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { want[i] = c[32u64 + i] }
+
+    let h = std.crypto.Sha256.new()
+    let hdr: [u8; 8] = [
+        ((moof_size >> 24) & 0xffu64).to_u8(),
+        ((moof_size >> 16) & 0xffu64).to_u8(),
+        ((moof_size >> 8) & 0xffu64).to_u8(),
+        (moof_size & 0xffu64).to_u8(),
+        0x6du8, 0x6fu8, 0x6fu8, 0x66u8, // "moof"
+    ]
+    h.update(hdr)
+    let done = 8u64
+    while done < moof_size {
+        let rem = moof_size - done
+        let step = if rem < WIN_CAP { rem } else { WIN_CAP }
+        if !read_exact_into(fd, moof_off + done, step, mut buf)? { return false }
+        h.update(buf.view_of())
+        done += step
+    }
+    let got = h.finish()
+    std.crypto.ct_eq(got, want)
+}
+
+priv fn find_track_idx(tracks: [TrackReport], id: u32) -> Option<u64> {
+    for i in 0..tracks.len() {
+        if tracks[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Parse one `moof` into `stage` (a copy of current committed `FragTrack`s).
+/// Returns `(ok, trun_count, sample_count)`. Caller commits `stage` iff `ok`.
+priv fn parse_moof_staged(
+    mut w: FileWin, fd: std.os.Fd, moof_off: u64, moof_hdr: u64, moof_size: u64,
+    data_start: u64, data_end: u64, mp: MoovParsed, strict_isw2: bool,
+    expect_seq: u32, mut stage: Vec<FragTrack>, mut box_count: u64,
+) -> (bool, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = moof_off + moof_size
+    let pos = moof_off + moof_hdr
+    let has_mfhd = false
+    let truns = 0u64; let total_samples = 0u64
+    let expected_off = data_start
+    let prev_run_end = 0u64; let prev_run_start = 0u64; let has_prev_run = false
+    let prev_ti: Option<u64> = .None
+    while pos < end {
+        if box_count >= MAX_BOX_COUNT { return (false, truns, 0u64) }
+        box_count += 1u64
+        let .Ok(ch) = read_hdr_win(mut w, fd, pos, end, end)? else { return (false, truns, 0u64) }
+        if ch.kind == FCC_MFHD {
+            if has_mfhd || box_body_len(ch) < 8u64 { return (false, truns, 0u64) }
+            if !win_ensure(mut w, fd, box_body_off(ch), 8u64, end)? { return (false, truns, 0u64) }
+            let vf = win_u32_be(w, box_body_off(ch))
+            let seq = win_u32_be(w, box_body_off(ch) + 4u64)
+            if strict_isw2 && (box_body_len(ch) != 8u64 || vf != 0u32 || seq != expect_seq) {
+                return (false, truns, 0u64)
+            }
+            has_mfhd = true
+        } else if ch.kind == FCC_TRAF {
+            let (ok, ti, tc, sc, rs, re) = parse_traf_staged(
+                mut w, fd, ch, moof_off, end, data_start, data_end, mp,
+                strict_isw2, expected_off, mut stage, mut box_count,
+            )?
+            if !ok { return (false, truns, 0u64) }
+            if strict_isw2 {
+                if prev_ti is .Some(p) { if ti <= p { return (false, truns, 0u64) } }
+                prev_ti = .Some(ti)
+                expected_off = re
+            } else if sc > 0u64 {
+                if has_prev_run && rs >= prev_run_start && rs < prev_run_end {
+                    return (false, truns, 0u64)
+                }
+                prev_run_start = rs; prev_run_end = re; has_prev_run = true
+            }
+            truns += tc; total_samples += sc
+        } else if strict_isw2 {
+            return (false, truns, 0u64)
+        }
+        pos = box_end(ch)
+    }
+    if strict_isw2 && (!has_mfhd || total_samples == 0u64 || expected_off != data_end) {
+        return (false, truns, 0u64)
+    }
+    (true, truns, total_samples)
+}

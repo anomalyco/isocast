@@ -82,7 +82,8 @@ existing `isocast-notary` notarytool profile. First use of the signing key
 may prompt its owner; approve it yourself, then retry if the 90-second
 signing timeout was reached. Passwords are never read or written by the script.
 
-Only the engine and CLI get hardened-runtime exceptions:
+The engine helper gets these hardened-runtime exceptions
+(`scripts/release-entitlements.plist`):
 
 - `device.camera`: AVFoundation camera/capture-card recording.
 - `device.audio-input`: microphone and audio-interface recording.
@@ -92,7 +93,14 @@ Only the engine and CLI get hardened-runtime exceptions:
   here, so it is not added. There is no library-validation bypass, debugger
   entitlement, sandbox, or separate screen-capture entitlement.
 
-The UI has hardened runtime without exceptions. Camera/microphone usage
+`isocast record` does not run the engine in-process; it launches a private
+engine instance via `IsolatedDaemon`, so the CLI itself opens no capture
+devices or Wasmtime plugins (see `scripts/release.sh` for the CLI's signing
+flags). The UI bundle (`Isocast.app`) carries only `device.camera` and
+`device.audio-input` (`scripts/release-app-entitlements.plist`) because macOS
+attributes the bundled engine's device access to `Isocast.app`; the UI itself
+opens no devices and has no `cs.allow-unsigned-executable-memory` exception.
+Camera/microphone usage
 strings and screen-capture guidance are included in both app plists. The
 production UI has ID `dev.isocast.release`. The helper retains the engine's
 canonical `dev.isocast.isocastd` ID so the virtual-camera extension recognizes

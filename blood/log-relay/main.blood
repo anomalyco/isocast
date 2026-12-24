@@ -1,0 +1,481 @@
+/// Standalone libSystem-only native stderr relay for Isocast.
+///
+/// Drop-in replacement for `isocastd --native-log-relay`. Ignores SIGTERM,
+/// SIGINT, SIGHUP, and SIGPIPE until stdin hits EOF so crash-time native
+/// stderr is never lost (D07-05). Blocks in `poll(..., -1)` for 0 wakeups/s
+/// when quiet, and disables fd 3 on POLLHUP/POLLERR/POLLNVAL/EOF/ECONNRESET.
+namespace isocast_log_relay
+
+priv const SEED_FD: i32 = 3
+priv const STDIN_FD: i32 = 0
+priv const STDOUT_FD: i32 = 1
+priv const STDERR_FD: i32 = 2
+priv const READ_BUF_CAP: u64 = 32768
+priv const POLLNVAL: i16 = 32
+priv const FD_CLOEXEC: i32 = 1
+
+priv fn ignore_shutdown_signals() needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_IGN)
+    let _ = std.sys.ProcSys.signal(std.os.SIGINT, std.os.SIG_IGN)
+    let _ = std.sys.ProcSys.signal(std.os.SIGHUP, std.os.SIG_IGN)
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+}
+
+priv fn configure_seed_fd(fd: i32) -> Result<(), std.os.Errno> needs { std.os.Libc } {
+    let fl = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) catch {
+        e => return .Err(e),
+    }
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFL, fl | std.os.O_NONBLOCK) catch {
+        e => return .Err(e),
+    }
+    let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, FD_CLOEXEC) catch {
+        std.os.Errno { .. } => 0,
+    }
+    .Ok(())
+}
+
+/// Drain all queued seed datagrams from fd 3 without blocking. Closes and
+/// disables `sr` on EOF (0 bytes), ECONNRESET, or any fatal error (D07-05).
+priv fn seed_drain(mut sr: SeedReader, mut store: SecretStore) needs { std.os.Libc } {
+    if !sr.open { return }
+    loop {
+        let f = std.os.from_raw(sr.fd)
+        let pkt = std.mem.replace(mut sr.pkt, std.bytes.Bytes.new())
+        let got = try std.os.recv(f, mut pkt.slice_mut(0, SEED_PKT_CAP))
+        let _ = std.os.into_raw(move f)
+        match got {
+            .Ok(n) => {
+                if n == 0 {
+                    sr.pkt = move pkt
+                    seed_close(mut sr)
+                    return
+                }
+                let hdr = pkt.byte(0)
+                if n > 1 {
+                    seed_feed_packet(mut sr, hdr, pkt.view_range(1, n), mut store)
+                } else {
+                    seed_feed_packet(mut sr, hdr, pkt.view_range(0, 0), mut store)
+                }
+                pkt.zeroize()
+                pkt.resize(SEED_PKT_CAP, 0)
+                sr.pkt = move pkt
+            },
+            .Err(e) => {
+                sr.pkt = move pkt
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN { return }
+                seed_close(mut sr)
+                return
+            },
+        }
+    }
+}
+
+priv struct RelayState {
+    pub cfg: RelayConfig,
+    pub tc: TimeCache,
+    pub red: Redactor,
+    pub seeds: SeedReader,
+    pub writer: SegmentWriter,
+    pub pending: std.bytes.Bytes,
+    pub overlong: bool,
+    pub closed: bool,
+    pub overlong_msg: std.bytes.Bytes,
+}
+
+/// Returns 1 for pending marker, 2 for ready marker, 0 for ordinary text.
+priv fn classify_marker(cfg: RelayConfig, line: [u8]) -> u8 {
+    if line.len() > 0 && line[0] == 0x1e {
+        if is_marker(line, cfg.pending_marker) { return 1 }
+        if is_marker(line, cfg.ready_marker) { return 2 }
+    }
+    0
+}
+
+priv fn handle_line(mut st: RelayState, line: [u8]) -> Result<(), std.os.Errno>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random }
+{
+    if line.len() == 1 && line[0] == '\n' { return .Ok(()) }
+    let mk = classify_marker(st.cfg, line)
+    if mk == 1 {
+        seed_drain(mut st.seeds, mut st.red.secrets)
+        st.closed = true
+        return .Ok(())
+    }
+    if mk == 2 {
+        seed_drain(mut st.seeds, mut st.red.secrets)
+        st.closed = false
+        return .Ok(())
+    }
+    let ts = std.sys.Clock.wall()
+    format_record(st.cfg, mut st.tc, mut st.red, ts, st.closed, line, mut st.writer.rec)
+    writer_commit_rec(mut st.writer)
+}
+
+priv fn emit_overlong(mut st: RelayState) -> Result<(), std.os.Errno>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random }
+{
+    let msg = std.mem.replace(mut st.overlong_msg, std.bytes.Bytes.new())
+    let res = handle_line(mut st, msg.view_of())
+    st.overlong_msg = move msg
+    res
+}
+
+priv fn feed_chunk(mut st: RelayState, chunk: [u8]) -> Result<(), std.os.Errno>
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random }
+{
+    let n = chunk.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(chunk, pos, n, '\n')
+        if nl < n {
+            let seg_len = nl - pos
+            if st.overlong {
+                st.overlong = false
+                if emit_overlong(mut st) is .Err(e) { return .Err(e) }
+            } else if st.pending.is_empty() {
+                if seg_len > MAX_LINE_BYTES {
+                    if emit_overlong(mut st) is .Err(e) { return .Err(e) }
+                } else {
+                    if handle_line(mut st, chunk[pos..nl + 1]) is .Err(e) { return .Err(e) }
+                }
+            } else if st.pending.len() + seg_len > MAX_LINE_BYTES {
+                st.pending.zeroize()
+                st.pending.clear()
+                if emit_overlong(mut st) is .Err(e) { return .Err(e) }
+            } else {
+                st.pending.push_bytes(chunk[pos..nl + 1])
+                let p = std.mem.replace(mut st.pending, std.bytes.Bytes.new())
+                let res = handle_line(mut st, p.view_of())
+                p.clear()
+                st.pending = move p
+                if res is .Err(e) { return .Err(e) }
+            }
+            pos = nl + 1
+        } else {
+            let rem = n - pos
+            if !st.overlong {
+                if st.pending.len() + rem > MAX_LINE_BYTES {
+                    st.pending.zeroize()
+                    st.pending.clear()
+                    st.overlong = true
+                } else {
+                    st.pending.push_bytes(chunk[pos..n])
+                }
+            }
+            break
+        }
+    }
+    .Ok(())
+}
+
+priv fn write_str_fd(fd: i32, s: str) -> u8 needs { std.os.Libc } {
+    let b = bytes_from_str(s)
+    match write_all_raw(fd, b.view_of()) {
+        .Ok(_) => 0,
+        .Err(e) => if e.code == std.os.EPIPE { 0 } else { 1 },
+    }
+}
+
+priv fn relay_cleanup(mut st: RelayState, mut rbuf: std.bytes.Bytes) -> bool
+    needs { std.os.Libc }
+{
+    let ok = writer_finish(mut st.writer) is .Ok(_)
+    seed_close(mut st.seeds)
+    redactor_clear(mut st.red)
+    st.pending.zeroize()
+    st.pending.clear()
+    rbuf.zeroize()
+    ok
+}
+
+priv fn run_relay() -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Random }
+{
+    ignore_shutdown_signals()
+    let .Some(raw_cfg) = std.sys.Env.var("ISOCAST_NATIVE_RELAY") else { return 1 }
+    let pid_i = std.sys.FsSys.getpid()
+    let relay_pid: u32 = if pid_i > 0 { pid_i.to_u32() } else { 0 }
+    let cfg = match parse_relay_config(raw_cfg, relay_pid) {
+        .Ok(c) => c,
+        .Err(_) => return 1,
+    }
+    // Validate and configure fd 3 before opening the log file so a missing
+    // seed socket can never be shadowed by the newly opened log descriptor.
+    if configure_seed_fd(SEED_FD) is .Err(_) { return 1 }
+    let sip = match try std.crypto.SipKey.random() {
+        .Ok(k) => k,
+        .Err(_) => return 1,
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let writer = match writer_open(cfg.folder, cfg.prefix, SEGMENT_BYTES, MAX_RETAINED_SEGMENTS) {
+        .Ok(w) => w,
+        .Err(_) => return 1,
+    }
+    let boot_closed = cfg.boot_pending
+    let st = RelayState {
+        cfg: move cfg,
+        tc: time_cache_new(),
+        red: redactor_new(sip, home),
+        seeds: seed_reader_new(SEED_FD),
+        writer: move writer,
+        pending: std.bytes.Bytes.with_capacity(1024),
+        overlong: false,
+        closed: boot_closed,
+        overlong_msg: bytes_from_str(MSG_OVERLONG),
+    }
+    let rbuf = std.bytes.Bytes.with_capacity(READ_BUF_CAP)
+    rbuf.resize(READ_BUF_CAP, 0)
+    let fds = std.os.poll_batch(-1, 0)
+    let nfds = std.ffi.CNfds.from_u64(2)
+    let failed = false
+    loop {
+        fds.items[0] = std.os.PollFd {
+            fd: if st.seeds.open { st.seeds.fd } else { -1 },
+            events: std.os.POLLIN,
+            revents: 0,
+        }
+        fds.items[1] = std.os.PollFd {
+            fd: STDIN_FD,
+            events: std.os.POLLIN,
+            revents: 0,
+        }
+        let pr = try std.os.Libc.poll(mut fds, nfds, -1)
+        if pr is .Err(e) {
+            if e.code == std.os.EINTR { continue }
+            failed = true
+            break
+        }
+        let r0 = fds.items[0].revents
+        let r1 = fds.items[1].revents
+        if r0 != 0 && st.seeds.open {
+            seed_drain(mut st.seeds, mut st.red.secrets)
+            if (r0 & (std.os.POLLHUP | std.os.POLLERR | POLLNVAL)) != 0 {
+                seed_close(mut st.seeds)
+            }
+        }
+        if r1 == 0 { continue }
+        if (r1 & POLLNVAL) != 0 {
+            failed = true
+            break
+        }
+        let rr = try std.os.Libc.read(STDIN_FD, mut rbuf.slice_mut(0, READ_BUF_CAP))
+        let n: u64 = match rr {
+            .Ok(got) => {
+                if got == 0 { break }
+                got.to_u64()
+            },
+            .Err(e) => {
+                if e.code == std.os.EINTR || e.code == std.os.EAGAIN { continue }
+                if e.code == std.os.ECONNRESET { break }
+                failed = true
+                break
+            },
+        }
+        // Any seed sent before the producer wrote these bytes is already
+        // queued on fd 3; drain once per batch (and again on READY/PENDING).
+        if st.seeds.open {
+            seed_drain(mut st.seeds, mut st.red.secrets)
+        }
+        if feed_chunk(mut st, rbuf.view_range(0, n)) is .Err(_) {
+            failed = true
+            break
+        }
+        if writer_flush(mut st.writer) is .Err(_) {
+            failed = true
+            break
+        }
+    }
+    if !failed {
+        if st.seeds.open {
+            seed_drain(mut st.seeds, mut st.red.secrets)
+        }
+        if !st.pending.is_empty() {
+            let p = std.mem.replace(mut st.pending, std.bytes.Bytes.new())
+            if handle_line(mut st, p.view_of()) is .Err(_) { failed = true }
+            p.zeroize()
+            st.pending = move p
+        }
+        if !failed && st.overlong {
+            if emit_overlong(mut st) is .Err(_) { failed = true }
+        }
+    }
+    let synced = relay_cleanup(mut st, mut rbuf)
+    if failed || !synced { 1 } else { 0 }
+}
+
+/// Program entry point.
+pub fn main() -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Random }
+{
+    let a0 = std.sys.Env.arg(0)
+    let a1 = std.sys.Env.arg(1)
+    if a0 is .Some(arg) {
+        if a1.is_some() {
+            let _ = write_str_fd(STDERR_FD, "isocast-log-relay: unexpected extra argument (try --help)\n")
+            return 2
+        }
+        if arg == "-V" || arg == "--version" {
+            return write_str_fd(STDOUT_FD, "isocast-log-relay $RELAY_VERSION\n")
+        }
+        if arg == "-h" || arg == "--help" {
+            return write_str_fd(STDOUT_FD, "Usage: isocast-log-relay [--native-log-relay | -h | -V]\n\nDrop-in replacement for `isocastd --native-log-relay`.\nReads ISOCAST_NATIVE_RELAY, native stderr on fd 0, and seed datagrams on fd 3.\n")
+        }
+        if arg != "--native-log-relay" {
+            let _ = write_str_fd(STDERR_FD, "isocast-log-relay: unknown argument (expected --native-log-relay, --help, or --version)\n")
+            return 2
+        }
+    }
+    run_relay()
+}
+
+test "config validation, RFC 3339 formatting, and UTF-8 lossy trim" {
+    assert parse_relay_config("{\"folder\":\"/tmp/x\",\"launch\":\"../bad\"}", 9).is_err()
+    assert parse_relay_config("{\"folder\":\"/tmp/x\",\"launch\":\"a/b\"}", 9).is_err()
+    assert parse_relay_config("{\"folder\":\"/tmp/x\",\"launch\":\"..\"}", 9).is_err()
+    let cfg = match parse_relay_config("{\"folder\":\"/tmp/x\",\"launch\":\"20261223T000000Z-1-isocastd\",\"process\":\"isocastd\",\"pid\":42,\"generation\":3,\"boot_pending\":true}", 99) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cfg.prefix == "20261223T000000Z-1-isocastd-native-0003"
+    assert cfg.boot_pending
+    assert segment_path(cfg.folder, cfg.prefix, 7) == "/tmp/x/20261223T000000Z-1-isocastd-native-0003-0007.jsonl"
+
+    let tc = time_cache_new()
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_rfc3339_utc(mut tc, std.time.Timestamp { ns: 0 }, mut out)
+    assert out.to_str()? == "1970-01-01T00:00:00+00:00"
+    out.clear()
+    push_rfc3339_utc(mut tc, std.time.Timestamp { ns: 123_456_000 }, mut out)
+    assert out.to_str()? == "1970-01-01T00:00:00.123456+00:00"
+    out.clear()
+    push_rfc3339_utc(mut tc, std.time.Timestamp { ns: 123_000_000 }, mut out)
+    assert out.to_str()? == "1970-01-01T00:00:00.123+00:00"
+    out.clear()
+    push_rfc3339_utc(mut tc, std.time.Timestamp { ns: 123_456_789 }, mut out)
+    assert out.to_str()? == "1970-01-01T00:00:00.123456789+00:00"
+
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(0xc2)
+    bad.push_byte(0xa0) // NBSP
+    bad.push_str("hi")
+    bad.push_byte(0xff)
+    bad.push_str("ok ")
+    let clean = std.bytes.Bytes.new()
+    utf8_lossy_trim_into(bad.view_of(), mut clean)
+    assert clean.to_str()? == "hi\u{fffd}ok"
+}
+
+test "seed datagram fragmentation, owned tuple, and overflow bound" {
+    provide { std.sys.Random.Live } {
+        let store = secrets_new(std.crypto.SipKey.random()?)
+        let sr = seed_reader_new(-1)
+        let p1 = bytes_from_str("[\"svc\",\"acc\",")
+        let p2 = bytes_from_str("\"frag_secret_99\"]")
+        seed_feed_packet(mut sr, 2, p1.view_of(), mut store)
+        seed_feed_packet(mut sr, 3, p2.view_of(), mut store)
+        let big = std.bytes.Bytes.with_capacity(1024)
+        big.resize(1024, 'A')
+        for _ in 0..70 {
+            seed_feed_packet(mut sr, 0, big.view_of(), mut store)
+        }
+        assert sr.overflow && sr.acc.is_empty()
+        seed_feed_packet(mut sr, 1, big.view_of(), mut store)
+        assert !sr.overflow
+        let l1 = bytes_from_str("after_ovf_77")
+        seed_feed_packet(mut sr, 1, l1.view_of(), mut store)
+        let src = bytes_from_str("x frag_secret_99 y after_ovf_77")
+        let dst = std.bytes.Bytes.new()
+        assert secrets_replace_into(store, src.view_of(), mut dst)
+        assert dst.to_str()? == "x [redacted] y [redacted]"
+        secrets_clear(mut store)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn format_steady_noalloc(
+    cfg: RelayConfig,
+    mut tc: TimeCache,
+    mut red: Redactor,
+    ts: std.time.Timestamp,
+    line: [u8],
+    mut rec: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    format_record(cfg, mut tc, mut red, ts, false, line, mut rec)
+}
+
+test "steady-state format_record makes zero heap allocations" {
+    provide { std.sys.Random.Live } {
+        let cfg = match parse_relay_config("{\"folder\":\"/tmp/x\",\"launch\":\"20261223T000000Z-1-isocastd\",\"process\":\"isocastd\",\"pid\":7}", 8) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let tc = time_cache_new()
+        let red = redactor_new(std.crypto.SipKey.random()?, "/home/tester")
+        secrets_remember(mut red.secrets, "svc", "main", "super_secret_key_12345")
+        let rec = std.bytes.Bytes.with_capacity(4096)
+        let l1 = bytes_from_str("VideoToolbox: encoded frame 42 pts=123456\n")
+        let l2 = bytes_from_str("err super_secret_key_12345 at rtmps://u:p@h/app/k password=pw /home/tester/a\n")
+        let ts = std.time.Timestamp { ns: 1_700_000_000_123_456_000 }
+        // Warm timestamp cache once, then assert 0 heap allocations on both
+        // clean and heavily-redacted lines.
+        format_record(cfg, mut tc, mut red, ts, false, l1.view_of(), mut rec)
+        format_steady_noalloc(cfg, mut tc, mut red, ts, l1.view_of(), mut rec)
+        assert rec.len() > 80
+        format_steady_noalloc(cfg, mut tc, mut red, ts, l2.view_of(), mut rec)
+        let s = rec.to_str()?
+        assert !s.contains("super_secret_key_12345") && !s.contains("u:p") && s.contains("~/a")
+        redactor_clear(mut red)
+    }
+}
+
+test "nonce-tagged seed markers reject spoofed untagged and wrong-nonce lines" {
+    let untagged_p = bytes_from_str("\x1eisocast-seed-pending\n")
+    let untagged_r = bytes_from_str("\x1eisocast-seed-ready\n")
+    let tagged_p = bytes_from_str("\x1eisocast-seed-pending:0123456789abcdef\n")
+    let tagged_r = bytes_from_str("\x1eisocast-seed-ready:0123456789abcdef\n")
+    let wrong_r = bytes_from_str("\x1eisocast-seed-ready:fedcba9876543210\n")
+    let no_nl = bytes_from_str("\x1eisocast-seed-ready:0123456789abcdef")
+    let extra = bytes_from_str("\x1eisocast-seed-ready:0123456789abcdef0\n")
+
+    let .Ok(cfg_none) = parse_relay_config("{\"folder\":\"/tmp/x\",\"launch\":\"20261224T000000Z-1-isocastd\"}", 1) else {
+        assert false
+        return
+    }
+    assert cfg_none.pending_marker == MARKER_PENDING && cfg_none.ready_marker == MARKER_READY
+    assert classify_marker(cfg_none, untagged_p.view_of()) == 1
+    assert classify_marker(cfg_none, untagged_r.view_of()) == 2
+    assert classify_marker(cfg_none, tagged_r.view_of()) == 0
+
+    let .Ok(cfg_empty) = parse_relay_config("{\"folder\":\"/tmp/x\",\"launch\":\"20261224T000000Z-1-isocastd\",\"marker\":\"\"}", 1) else {
+        assert false
+        return
+    }
+    assert cfg_empty.pending_marker == MARKER_PENDING && cfg_empty.ready_marker == MARKER_READY
+
+    let .Ok(cfg_null) = parse_relay_config("{\"folder\":\"/tmp/x\",\"launch\":\"20261224T000000Z-1-isocastd\",\"marker\":null}", 1) else {
+        assert false
+        return
+    }
+    assert cfg_null.pending_marker == MARKER_PENDING && cfg_null.ready_marker == MARKER_READY
+
+    let .Ok(cfg_tag) = parse_relay_config("{\"folder\":\"/tmp/x\",\"launch\":\"20261224T000000Z-1-isocastd\",\"boot_pending\":true,\"marker\":\"0123456789abcdef\"}", 1) else {
+        assert false
+        return
+    }
+    assert cfg_tag.pending_marker == "\x1eisocast-seed-pending:0123456789abcdef\n"
+    assert cfg_tag.ready_marker == "\x1eisocast-seed-ready:0123456789abcdef\n"
+    assert classify_marker(cfg_tag, untagged_p.view_of()) == 0
+    assert classify_marker(cfg_tag, untagged_r.view_of()) == 0
+    assert classify_marker(cfg_tag, wrong_r.view_of()) == 0
+    assert classify_marker(cfg_tag, no_nl.view_of()) == 0
+    assert classify_marker(cfg_tag, extra.view_of()) == 0
+    assert classify_marker(cfg_tag, tagged_p.view_of()) == 1
+    assert classify_marker(cfg_tag, tagged_r.view_of()) == 2
+}

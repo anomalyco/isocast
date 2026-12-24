@@ -1,0 +1,249 @@
+/// Report structs and bounded JSON manifest parser for `check-take`.
+namespace isocast_take_qa
+
+pub const MAX_MANIFEST_DEPTH: u64 = 32u64
+pub const MAX_MANIFEST_FILES: u64 = 256u64
+pub const MAX_MANIFEST_INCIDENTS: u64 = 4096u64
+pub const MAX_MANIFEST_MARKERS: u64 = 65_536u64
+
+@derive(Show, std.Json)
+pub struct TakeFileReport {
+    pub path: str
+    pub source: str
+    pub kind: str
+    pub part_number: Option<u32>
+    pub exists: bool
+    pub size_bytes: u64
+    pub state: str
+    pub brand: str
+    pub ended_early: bool
+    pub ended_early_slots: u64
+    pub manifest_fps: u32
+    pub measured_fps: Option<f64>
+    pub manifest_duration_seconds: Option<f64>
+    pub measured_duration_seconds: Option<f64>
+    pub manifest_committed_seconds: Option<f64>
+    pub measured_committed_seconds: Option<f64>
+    pub start_offset_seconds: Option<f64>
+    pub manifest_frames: Option<u64>
+    pub measured_frames: Option<u64>
+    pub dropped_frames: Option<u64>
+    pub stts_dropped_slots: u64
+    pub video_tracks: u64
+    pub audio_tracks: u64
+    pub expected_audio_tracks: u64
+    pub av_start_drift_ms: Option<f64>
+    pub av_end_drift_ms: Option<f64>
+    pub error_count: u64
+    pub warning_count: u64
+}
+
+@derive(Show, std.Json)
+pub struct IsoAlignment {
+    pub source: str
+    pub parts: u64
+    pub ended_early: bool
+    pub video_start_delta_ms: Option<f64>
+    pub video_end_delta_ms: Option<f64>
+    pub adjusted_end_delta_ms: Option<f64>
+    pub audio_start_delta_ms: Option<f64>
+    pub audio_end_delta_ms: Option<f64>
+}
+
+@derive(Show, std.Json)
+pub struct TakeReport {
+    pub ok: bool
+    pub strict: bool
+    pub manifest: str
+    pub folder: str
+    pub version: u64
+    pub setup: str
+    pub status: str
+    pub started_at: str
+    pub duration_seconds: Option<f64>
+    pub measured_duration_seconds: Option<f64>
+    pub min_committed_seconds: Option<f64>
+    pub marker_count: u64
+    pub pause_count: u64
+    pub incident_count: u64
+    pub history_limited: bool
+    pub ended_early_count: u64
+    pub manifest_error_count: u64
+    pub manifest_warning_count: u64
+    pub files: Vec<TakeFileReport>
+    pub alignment: Vec<IsoAlignment>
+    pub error_count: u64
+    pub warning_count: u64
+    pub issues: Vec<Issue>
+}
+
+priv struct RolloverRef {
+    pub state: str
+    pub path: str
+    pub field: str
+}
+
+priv struct RecoveryInfo {
+    pub incident_count: u64
+    pub history_limited: bool
+    pub ended_early_count: u64
+    pub ended_slots: std.SecureMap<str, u64>
+    pub ended_fps: std.SecureMap<str, u32>
+    pub resumed_slots: std.SecureMap<str, u64>
+    pub has_incident: std.SecureMap<str, u8>
+    pub rollovers: Vec<RolloverRef>
+}
+
+priv fn j_req_str(n: std.json.DocNode, key: str, field: str, mut log: IssueLog) -> str {
+    if n.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+        push_err(mut log, "bad_type", "$field.$key", "expected string"); return ""
+    }
+    push_err(mut log, "missing_field", "$field.$key", "missing required field '$key'")
+    ""
+}
+
+priv fn j_opt_str(n: std.json.DocNode, key: str, field: str, mut log: IssueLog) -> Option<str> {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_str() is .Some(s) { return .Some(s) }
+    push_err(mut log, "bad_type", "$field.$key", "expected string or null")
+    .None
+}
+
+priv fn j_req_u64(n: std.json.DocNode, key: str, field: str, mut log: IssueLog) -> u64 {
+    if n.get(key) is .Some(v) {
+        if v.as_u64() is .Some(x) { return x }
+        push_err(mut log, "bad_type", "$field.$key", "expected non-negative integer"); return 0u64
+    }
+    push_err(mut log, "missing_field", "$field.$key", "missing required field '$key'")
+    0u64
+}
+
+priv fn j_opt_u64(n: std.json.DocNode, key: str, field: str, mut log: IssueLog) -> Option<u64> {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_u64() is .Some(x) { return .Some(x) }
+    push_err(mut log, "bad_type", "$field.$key", "expected non-negative integer or null")
+    .None
+}
+
+priv fn j_opt_nonneg_f64(n: std.json.DocNode, key: str, field: str, mut log: IssueLog) -> Option<f64> {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_f64() is .Some(x) {
+        if !std.f64.is_finite(x) || x < 0.0 {
+            push_err(mut log, "bad_number", "$field.$key", "expected finite non-negative number")
+            return .None
+        }
+        return .Some(x)
+    }
+    push_err(mut log, "bad_type", "$field.$key", "expected number or null")
+    .None
+}
+
+priv fn map_add_u64(mut m: std.SecureMap<str, u64>, key: str, add: u64) {
+    let prev = m.get_cloned_str(key) ?? 0u64
+    m.insert(key.clone(), std.u64.saturating_add(prev, add))
+}
+
+priv fn parse_video_recovery(
+    vr: std.json.DocNode, sip: std.crypto.SipKey, mut log: IssueLog,
+) -> RecoveryInfo {
+    let info = RecoveryInfo {
+        incident_count: 0u64, history_limited: false, ended_early_count: 0u64,
+        ended_slots: std.SecureMap.with_key<str, u64>(sip),
+        ended_fps: std.SecureMap.with_key<str, u32>(sip),
+        resumed_slots: std.SecureMap.with_key<str, u64>(sip),
+        has_incident: std.SecureMap.with_key<str, u8>(sip),
+        rollovers: [],
+    }
+    if !vr.is_object() {
+        push_err(mut log, "bad_type", "video_recovery", "expected object"); return info
+    }
+    info.incident_count = j_req_u64(vr, "incident_count", "video_recovery", mut log)
+    if vr.get("history_limited") is .Some(hl) {
+        if hl.as_bool() is .Some(b) { info.history_limited = b }
+        else { push_err(mut log, "bad_type", "video_recovery.history_limited", "expected bool") }
+    } else {
+        push_err(mut log, "missing_field", "video_recovery.history_limited", "missing history_limited")
+    }
+    let .Some(arr) = vr.get("incidents") else {
+        push_err(mut log, "missing_field", "video_recovery.incidents", "missing incidents")
+        return info
+    }
+    if !arr.is_array() {
+        push_err(mut log, "bad_type", "video_recovery.incidents", "expected array"); return info
+    }
+    let n = arr.len()
+    if n > MAX_MANIFEST_INCIDENTS {
+        push_err(mut log, "too_many_incidents", "video_recovery.incidents", "$n exceeds $MAX_MANIFEST_INCIDENTS")
+        return info
+    }
+    if info.incident_count < n || (!info.history_limited && info.incident_count != n) {
+        push_err(mut log, "incident_count_mismatch", "video_recovery.incident_count",
+            "incident_count=${info.incident_count} disagrees with ${n} incidents (history_limited=${info.history_limited})")
+    }
+    if info.history_limited {
+        push_warn(mut log, "recovery_history_limited", "video_recovery",
+            "video_recovery history_limited=true; incident list is a lower bound")
+    }
+    let it = arr.elems(); let idx = 0u64
+    while it.next(arr) is .Some(inc) {
+        let f = "video_recovery.incidents[$idx]"
+        if !inc.is_object() {
+            push_err(mut log, "bad_type", f, "expected object"); idx += 1u64; continue
+        }
+        let _ = j_req_u64(inc, "incident_id", f, mut log)
+        let scope = j_req_str(inc, "scope", f, mut log)
+        if scope != "source" && scope != "output" && !scope.is_empty() {
+            push_warn(mut log, "unknown_recovery_scope", "$f.scope", "unknown scope '$scope'")
+        }
+        let owner = j_req_str(inc, "owner_id", f, mut log)
+        let state = j_req_str(inc, "state", f, mut log)
+        let _ = j_req_str(inc, "fault_kind", f, mut log)
+        let fps64 = j_req_u64(inc, "fps", f, mut log)
+        let first = j_req_u64(inc, "first_lost_slot", f, mut log)
+        let end_ex = j_req_u64(inc, "end_slot_exclusive", f, mut log)
+        let lost = j_req_u64(inc, "lost_slots", f, mut log)
+        if end_ex < first {
+            push_err(mut log, "bad_incident_range", f, "end_slot_exclusive ($end_ex) < first_lost_slot ($first)")
+        } else if lost > end_ex - first {
+            push_err(mut log, "bad_incident_lost", f, "lost_slots ($lost) > span (${end_ex - first})")
+        }
+        if !owner.is_empty() {
+            info.has_incident.insert(owner.clone(), 1u8)
+            if state == "ended_early" {
+                info.ended_early_count += 1u64
+                map_add_u64(mut info.ended_slots, owner, lost)
+                if fps64 > 0u64 && fps64 <= std.u32.MAX_U64 {
+                    info.ended_fps.insert(owner.clone(), fps64.to_u32())
+                }
+            } else if state == "resumed" || state == "interrupted" || state == "recovering" || state == "stopped" {
+                if scope == "output" { map_add_u64(mut info.resumed_slots, owner, lost) }
+            } else if !state.is_empty() {
+                push_warn(mut log, "unknown_recovery_state", "$f.state", "unknown state '$state'")
+                if scope == "output" { map_add_u64(mut info.resumed_slots, owner, lost) }
+            }
+        }
+        if inc.get("rollover") is .Some(ro) {
+            if !ro.is_null() {
+                if !ro.is_object() {
+                    push_err(mut log, "bad_type", "$f.rollover", "expected object")
+                } else {
+                    let rs = j_req_str(ro, "state", "$f.rollover", mut log)
+                    let rp = j_req_str(ro, "path", "$f.rollover", mut log)
+                    let _ = j_req_u64(ro, "part", "$f.rollover", mut log)
+                    let _ = j_req_u64(ro, "take_offset_ns", "$f.rollover", mut log)
+                    if validate_rel_path(rp) is .Some(why) {
+                        push_err(mut log, "unsafe_path", "$f.rollover.path", "unsafe path '$rp': $why")
+                    } else {
+                        info.rollovers.push(RolloverRef { state: move rs, path: move rp, field: "$f.rollover" })
+                    }
+                }
+            }
+        }
+        idx += 1u64
+    }
+    info
+}

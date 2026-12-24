@@ -1,0 +1,278 @@
+/// Blocking reconnecting `Client` and non-blocking single-in-flight `AsyncRpc`
+/// over `isocastd`'s local Unix socket.
+namespace isocast_sdk
+
+/// Result of one JSON-RPC 2.0 call.
+pub struct RpcReply {
+    pub ok: bool,
+    pub not_running: bool,
+    pub code: i64,
+    pub message: str,
+    pub result_json: std.bytes.Bytes,
+}
+
+pub fn RpcReply.err(code: i64, message: str, not_running: bool) -> RpcReply {
+    RpcReply {
+        ok: false,
+        not_running,
+        code,
+        message: message.clone(),
+        result_json: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn RpcReply.zeroize(mut r: RpcReply) {
+    r.result_json.zeroize()
+    r.result_json.clear()
+}
+
+/// Parse one JSON-RPC 2.0 response line against `expected_id`.
+/// When `redact_error` is true (e.g. `chat_read`), error messages are replaced
+/// with a fixed string so viewer/payload bytes can never enter error logs.
+pub fn parse_response(line: [u8], expected_id: u64, redact_error: bool) -> RpcReply {
+    let doc = std.json.Doc.parse_bytes_with(line, strict_json_options()) catch {
+        std.json.Bad { .. } => return RpcReply.err(RPC_PARSE_ERROR, "unreadable JSON-RPC response", false),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return RpcReply.err(RPC_INVALID_REQUEST, "JSON-RPC response is not an object", false)
+    }
+    if root.get("id") is .Some(rid) {
+        if rid.as_u64() != .Some(expected_id) {
+            return RpcReply.err(RPC_INVALID_REQUEST, "mismatched JSON-RPC response id", false)
+        }
+    } else {
+        return RpcReply.err(RPC_INVALID_REQUEST, "missing JSON-RPC response id", false)
+    }
+    if root.get("error") is .Some(ev) && !ev.is_null() {
+        let code = if ev.get("code") is .Some(cv) { cv.as_i64() ?? RPC_TRANSPORT_ERROR } else { RPC_TRANSPORT_ERROR }
+        let msg = if redact_error {
+            "engine returned an RPC error"
+        } else if ev.get("message") is .Some(mv) {
+            mv.as_str() ?? "engine error"
+        } else {
+            "engine error"
+        }
+        return RpcReply.err(code, msg, false)
+    }
+    let out = std.bytes.Bytes.new()
+    if root.get("result") is .Some(rv) {
+        let rb = rv.raw_bytes()
+        out.reserve(rb.len())
+        out.push_bytes(rb)
+    } else {
+        out.push_str("null")
+    }
+    RpcReply { ok: true, not_running: false, code: 0, message: "", result_json: move out }
+}
+
+/// Read-only methods safe to retry once after an idle-connection EOF.
+pub fn is_safe_retry_method(method: str) -> bool {
+    match method {
+        "overview" | "status" | "get" | "devices" | "plan" | "hello" | "engine"
+        | "doctor" | "permissions" | "snapshot" | "frame" | "history_list"
+        | "history_diff" | "library" | "library_get" | "plugin_list" | "data_get"
+        | "logs" | "hotkeys_get" | "hotkeys_actions" | "template_list"
+        | "show_list" | "show_get" | "show_chapters" | "cue_list" | "folder_roots"
+        | "files_roots" | "files_list" | "replay_status" | "websocket_status"
+        | "remote_status" | "remote_clients" | "virtual_camera_status"
+        | "debug_status" | "machine_profile" | "encoder_options" | "gpu_adapter"
+        | "list_projects" | "estimate_capacity" | "obs_discover"
+        | "projector_list" | "chat_read" => true,
+        _ => false,
+    }
+}
+
+/// Probe whether an idle blocking socket is still open and has no stray bytes.
+priv fn socket_alive(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let probe = std.bytes.Bytes.new()
+    let alive = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let got = try std.sys.Net.recv_upto(fd, mut probe, 1)
+        std.sys.Net.set_nonblocking(fd, false)?
+        match got {
+            .Err(e) => e.kind is .WouldBlock || e.kind.is_interrupted(),
+            .Ok(_) => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = std.os.into_raw(move fd)
+    alive
+}
+
+/// Lazy, reconnecting blocking JSON-RPC 2.0 client (one open fd, `-1` when closed).
+pub struct Client {
+    pub raw_fd: i32,
+    pub next_id: u64,
+    pub socket_path: str,
+    pub max_line: u64,
+    pub caller_by: str,
+    priv tx: std.bytes.Bytes,
+    priv rx: std.bytes.Bytes,
+}
+
+pub fn Client.new(socket_path: str) -> Client {
+    Client {
+        raw_fd: -1,
+        next_id: 1,
+        socket_path: socket_path.clone(),
+        max_line: DEFAULT_MAX_LINE,
+        caller_by: "",
+        tx: std.bytes.Bytes.new(),
+        rx: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Client.with_max_line(socket_path: str, max_line: u64) -> Client {
+    let c = Client.new(socket_path)
+    c.max_line = std.num.max(max_line, 256)
+    c
+}
+
+pub fn Client.close(mut c: Client) needs { std.sys.Net } {
+    if c.raw_fd >= 0 {
+        let raw = c.raw_fd
+        c.raw_fd = -1
+        close_raw_fd(raw)
+    }
+    c.rx.clear()
+}
+
+pub fn Client.shrink(mut c: Client) {
+    if c.tx.cap() > SHRINK_THRESHOLD {
+        c.tx = std.bytes.Bytes.new()
+    }
+    if c.rx.cap() > SHRINK_THRESHOLD && c.rx.is_empty() {
+        c.rx = std.bytes.Bytes.new()
+    }
+}
+
+priv fn client_ensure(mut c: Client) -> Result<bool, str> needs { std.sys.Unix, std.sys.Net } {
+    if c.raw_fd >= 0 {
+        if c.rx.is_empty() && socket_alive(c.raw_fd) {
+            return .Ok(true)
+        }
+        c.close()
+    }
+    if c.socket_path.is_empty() {
+        return .Err("ISOCAST_SOCKET is empty")
+    }
+    let fd = std.sys.Unix.connect(c.socket_path) catch {
+        e => return .Err("cannot connect to isocastd (${e.kind.message()})"),
+    }
+    c.raw_fd = std.os.into_raw(move fd)
+    .Ok(false)
+}
+
+/// 0 = ok, 1 = send_failed, 2 = eof_empty, 3 = io_or_too_long.
+priv fn client_exchange(mut c: Client, mut nl_out: u64, mut err_out: str) -> u8 needs { std.sys.Net } {
+    let fd = std.os.from_raw(c.raw_fd)
+    let sr = try std.sys.Net.send(fd, c.tx.view_of())
+    if sr is .Err(se) {
+        let _ = std.os.into_raw(move fd)
+        err_out = "lost connection to isocastd: ${se.kind.message()}"
+        return 1
+    }
+    c.rx.clear()
+    let status: u8 = 0
+    loop {
+        let prev = c.rx.len()
+        if prev >= c.max_line {
+            err_out = "isocastd response exceeded line limit"
+            status = 3
+            break
+        }
+        let want = std.num.min(READ_CHUNK, c.max_line - prev)
+        let r = try std.sys.Net.recv_upto(fd, mut c.rx, want)
+        match r {
+            .Err(re) => {
+                if re.kind.is_interrupted() { continue }
+                err_out = "lost connection to isocastd: ${re.kind.message()}"
+                status = if prev == 0 { 2 } else { 3 }
+                break
+            },
+            .Ok(n) => {
+                if n == 0 {
+                    err_out = "isocastd closed the connection"
+                    status = if prev == 0 { 2 } else { 3 }
+                    break
+                }
+                let view = c.rx.view_of()
+                let pos = std.bytes.find_byte(view, prev, view.len(), '\n')
+                if pos < view.len() {
+                    nl_out = if pos > 0 && view[pos - 1] == '\r' { pos - 1 } else { pos }
+                    status = 0
+                    break
+                }
+            },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    status
+}
+
+/// Call one JSON-RPC 2.0 method. `params_raw` is empty to omit `params`.
+/// When `sensitive` is true, `tx`/`rx` buffers are zeroized and RPC error text is redacted.
+pub fn Client.call_raw(
+    mut c: Client,
+    method: str,
+    params_raw: [u8],
+    sensitive: bool,
+) -> RpcReply needs { std.sys.Unix, std.sys.Net } {
+    let id = c.next_id
+    c.next_id += 1
+    encode_request(mut c.tx, id, method, params_raw, c.caller_by)
+
+    let attempt: u64 = 0
+    let nl: u64 = 0
+    let err_msg = ""
+    let ok_line = false
+    let not_running = false
+    while attempt < 2 {
+        let reused = match client_ensure(mut c) {
+            .Ok(r) => r,
+            .Err(em) => {
+                err_msg = em.clone()
+                not_running = true
+                break
+            },
+        }
+        let st = client_exchange(mut c, mut nl, mut err_msg)
+        if st == 0 {
+            ok_line = true
+            break
+        }
+        if sensitive { c.rx.zeroize() }
+        c.close()
+        let retry = attempt == 0 && reused && (st == 1 || (st == 2 && is_safe_retry_method(method)))
+        if !retry { break }
+        attempt += 1
+    }
+    if sensitive { c.tx.zeroize() }
+    c.tx.clear()
+    if !ok_line {
+        return RpcReply.err(RPC_TRANSPORT_ERROR, err_msg, not_running)
+    }
+    let reply = parse_response(c.rx.view_range(0, nl), id, sensitive)
+    if sensitive { c.rx.zeroize() }
+    c.rx.clear()
+    if !reply.ok && (reply.code == RPC_PARSE_ERROR || reply.code == RPC_INVALID_REQUEST) {
+        c.close()
+    }
+    c.shrink()
+    reply
+}
+
+pub fn Client.call(mut c: Client, method: str, params_json: str) -> RpcReply
+    needs { std.sys.Unix, std.sys.Net }
+{
+    c.call_raw(method, params_json, false)
+}
+
+pub fn Client.call_empty(mut c: Client, method: str) -> RpcReply
+    needs { std.sys.Unix, std.sys.Net }
+{
+    c.call_raw(method, "", false)
+}

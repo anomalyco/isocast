@@ -1,0 +1,435 @@
+/// Core analysis passes for `isocast-audio-qa` (1–2 ch via `audio.analyze_qa_loop`,
+/// 3–8 ch via `audio.k_weight_stage1/2` + pairwise `audio.measure_lufs` true peak).
+namespace isocast_audio_qa
+
+priv struct ScanStats {
+    sums: [f64; 8]
+    sum_sq: f64
+    peak: f64
+    click_count: u64
+    max_step: f64
+    max_step_frame: u64
+    clicks: Vec<ClickEventJson>
+    gap_count: u64
+    dropout_count: u64
+    gap_frames: u64
+    silent_frames: u64
+    gaps: Vec<SilenceGapJson>
+    seam_delta: f64
+    slope_sq: f64
+}
+
+priv fn scan_hygiene(
+    samples: [f32],
+    frames: u64,
+    channels: u64,
+    layout_stride: u64,
+    sr: u32,
+    opts: QaOptions,
+) -> ScanStats {
+    let sr_f = sr.to_f64()
+    let sil_lin = if opts.silence_db <= -180.0 { 0.0 } else { std.f64.pow(10.0, opts.silence_db / 20.0) }
+    let min_sil_f = opts.min_silence_ms * sr_f / 1000.0
+    let min_sil_frames = if min_sil_f <= 1.0 { 1u64 } else { (min_sil_f + 0.999999).to_u64() }
+    let ratio_sq = opts.click_ratio * opts.click_ratio
+
+    let sums: [f64; 8] = [0.0; 8]
+    let sum_sq = 0.0
+    let peak = 0.0
+    let slope_sq = INITIAL_SLOPE_SQ
+    let click_count = 0u64
+    let max_step = 0.0
+    let max_step_frame = 0u64
+    let clicks: Vec<ClickEventJson> = []
+    let gap_count = 0u64
+    let dropout_count = 0u64
+    let gap_frames = 0u64
+    let silent_frames = 0u64
+    let gaps: Vec<SilenceGapJson> = []
+    let in_sil = false
+    let sil_start = 0u64
+
+    for fi in 0..frames {
+        let base = fi * layout_stride
+        let f_abs = 0.0
+        let f_step = 0.0
+        let f_step_ch = 0u16
+        for c in 0..channels {
+            let x = samples[base + c].to_f64()
+            sums[c] += x
+            sum_sq += x * x
+            let ax = std.f64.abs(x)
+            if ax > f_abs { f_abs = ax }
+            if fi > 0u64 {
+                let prev = samples[base - layout_stride + c].to_f64()
+                let d = std.f64.abs(x - prev)
+                if d > f_step { f_step = d; f_step_ch = c.to_u16() }
+            }
+        }
+        if f_abs > peak { peak = f_abs }
+        if fi > 0u64 {
+            if f_step > max_step { max_step = f_step; max_step_frame = fi }
+            if f_step > opts.click_threshold && f_step * f_step > ratio_sq * slope_sq {
+                click_count += 1u64
+                if clicks.len() < opts.max_events {
+                    clicks.push(ClickEventJson {
+                        frame: fi,
+                        time_ms: fmt_f64(fi.to_f64() * 1000.0 / sr_f, 3u32),
+                        channel: f_step_ch,
+                        step: fmt_f64(f_step, 5u32),
+                    })
+                }
+            }
+            slope_sq = slope_sq * 0.985 + f_step * f_step * 0.015
+        }
+        if f_abs <= sil_lin {
+            silent_frames += 1u64
+            if !in_sil { in_sil = true; sil_start = fi }
+        } else if in_sil {
+            record_gap(sil_start, fi, frames, min_sil_frames, sr_f, opts.max_events, mut gap_count, mut dropout_count, mut gap_frames, mut gaps)
+            in_sil = false
+        }
+    }
+    if in_sil {
+        record_gap(sil_start, frames, frames, min_sil_frames, sr_f, opts.max_events, mut gap_count, mut dropout_count, mut gap_frames, mut gaps)
+    }
+
+    let seam_delta = 0.0
+    if frames >= 2u64 {
+        let last = (frames - 1u64) * layout_stride
+        for c in 0..channels {
+            let d = std.f64.abs(samples[c].to_f64() - samples[last + c].to_f64())
+            if d > seam_delta { seam_delta = d }
+        }
+    }
+    ScanStats {
+        sums, sum_sq, peak, click_count, max_step, max_step_frame, clicks,
+        gap_count, dropout_count, gap_frames, silent_frames, gaps, seam_delta, slope_sq,
+    }
+}
+
+priv fn short_term_stereo(samples: [f32], frames: u64, sr: u32) -> Option<f64> {
+    let meter = audio.KWeightHopMeter.new(sr, frames)
+    for fi in 0..frames {
+        let e = meter.frame(samples[fi * 2u64].to_f64(), samples[fi * 2u64 + 1u64].to_f64())
+        meter.push(e, 1u64)
+    }
+    max_short_term_from_hops(meter.hop_e.view_of())
+}
+
+/// BS.1770-4 gated loudness (I, max S, max M, LRA) and 4x true peak for 3..=8 ch.
+priv fn measure_multichannel(samples: [f32], frames: u64, channels: u16, sr: u32) -> (f64, Option<f64>, f64, f64, f64) {
+    let ch = channels.to_u64()
+    let s1: Vec<audio.KWeightBiquad> = Vec.with_capacity(ch)
+    let s2: Vec<audio.KWeightBiquad> = Vec.with_capacity(ch)
+    let wt: [f64; 8] = [0.0; 8]
+    for c in 0..ch {
+        s1.push(audio.k_weight_stage1(sr))
+        s2.push(audio.k_weight_stage2(sr))
+        wt[c] = channel_weight(channels, c)
+    }
+    let hop_len = if sr >= 10u32 { (sr / 10u32).to_u64() } else { 1u64 }
+    let hops: Vec<f64> = Vec.with_capacity(frames / hop_len + 2u64)
+    let cur_sum = 0.0
+    let cur_n = 0u64
+    for fi in 0..frames {
+        let base = fi * ch
+        let e = 0.0
+        for c in 0..ch {
+            let w = wt[c]
+            if w > 0.0 {
+                let y1 = s1[c].step(samples[base + c].to_f64())
+                let y2 = s2[c].step(y1)
+                e += w * y2 * y2
+            }
+        }
+        cur_sum += e
+        cur_n += 1u64
+        if cur_n >= hop_len {
+            hops.push(cur_sum / cur_n.to_f64())
+            cur_sum = 0.0
+            cur_n = 0u64
+        }
+    }
+    let blocks: Vec<f64> = []
+    if hops.len() >= 4u64 {
+        for i in 0..(hops.len() - 3u64) {
+            blocks.push((hops[i] + hops[i + 1u64] + hops[i + 2u64] + hops[i + 3u64]) * 0.25)
+        }
+    } else if !hops.is_empty() {
+        let s = 0.0
+        for h in hops { s += h }
+        blocks.push(s / hops.len().to_f64())
+    } else if cur_n > 0u64 {
+        blocks.push(cur_sum / cur_n.to_f64())
+    }
+    let abs_t = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    let abs_sum = 0.0
+    let abs_cnt = 0u64
+    let max_m = 0.0
+    for z in blocks {
+        if z > max_m { max_m = z }
+        if z > abs_t { abs_sum += z; abs_cnt += 1u64 }
+    }
+    let int_lufs = -120.0
+    if abs_cnt > 0u64 {
+        let rel_t = (abs_sum / abs_cnt.to_f64()) * 0.1
+        let rs = 0.0
+        let rc = 0u64
+        for z in blocks {
+            if z > abs_t && z > rel_t { rs += z; rc += 1u64 }
+        }
+        if rc > 0u64 { int_lufs = energy_lufs(rs / rc.to_f64()) }
+    }
+    let max_st = max_short_term_from_hops(hops.view_of())
+    let lra = 0.0
+    let st_blocks: Vec<f64> = []
+    if hops.len() >= 30u64 {
+        for i in 0..=(hops.len() - 30u64) {
+            let s = 0.0
+            for k in 0..30u64 { s += hops[i + k] }
+            st_blocks.push(s / 30.0)
+        }
+    } else {
+        for z in blocks { st_blocks.push(z) }
+    }
+    let sas = 0.0
+    let sac = 0u64
+    for z in st_blocks { if z > abs_t { sas += z; sac += 1u64 } }
+    if sac > 0u64 {
+        let lra_rel = (sas / sac.to_f64()) * 0.01
+        let uvals: Vec<u64> = []
+        for z in st_blocks {
+            if z > abs_t && z > lra_rel {
+                let v = (energy_lufs(z) * 1000.0).to_i64() + 200_000i64
+                uvals.push(if v < 0i64 { 0u64 } else { v.to_u64() })
+            }
+        }
+        if uvals.len() >= 2u64 {
+            uvals.sort_u64()
+            let i10 = (uvals.len() * 10u64) / 100u64
+            let i95 = std.num.min<u64>((uvals.len() * 95u64) / 100u64, uvals.len() - 1u64)
+            lra = (uvals[i95].to_f64() - uvals[i10].to_f64()) * 0.001
+        }
+    }
+    // Reuse pkg/audio's 4x 12-tap polyphase FIR true-peak meter on channel pairs.
+    let pair = Vec.filled(frames * 2u64, 0.0f32)
+    let tp = -120.0
+    let c0 = 0u64
+    while c0 < ch {
+        let has_r = c0 + 1u64 < ch
+        for fi in 0..frames {
+            let base = fi * ch
+            pair[fi * 2u64] = samples[base + c0]
+            pair[fi * 2u64 + 1u64] = if has_r { samples[base + c0 + 1u64] } else { 0.0 }
+        }
+        let st = audio.measure_lufs(pair.view_of(), sr)
+        let p = st.true_peak_dbtp.to_f64()
+        if p > tp { tp = p }
+        c0 += 2u64
+    }
+    (int_lufs, max_st, energy_lufs(max_m), lra, tp)
+}
+
+priv fn adjust_mono_band(db: f32) -> f64 {
+    let v = db.to_f64()
+    if !std.f64.is_finite(v) || v <= -119.5 { v } else { v + MONO_BAND_OFFSET_DB }
+}
+
+priv fn unmeasurable_report(path: str, dec: DecodedAudio, reason: str) -> AudioQaReport {
+    let sr_f = dec.sample_rate.to_f64()
+    let ch = dec.channels.to_u64()
+    let zeros: [f64; 8] = [0.0; 8]
+    let is_empty = dec.frames == 0u64
+    let lvl = if is_empty { "-120.00" } else { "null" }
+    let val = if is_empty { "0.00" } else { "null" }
+    AudioQaReport {
+        passed: false,
+        failures: [reason.clone()],
+        path: path.clone(),
+        format: dec.format_label.clone(),
+        sample_rate: dec.sample_rate,
+        channels: dec.channels,
+        bits_per_sample: dec.bits_per_sample,
+        frames: dec.frames,
+        duration_ms: fmt_f64(dec.frames.to_f64() * 1000.0 / sr_f, 3u32),
+        integrated_lufs: lvl.clone(),
+        max_short_term_lufs: "null",
+        max_momentary_lufs: lvl.clone(),
+        lra_lu: val.clone(),
+        true_peak_dbtp: lvl.clone(),
+        peak_dbfs: lvl.clone(),
+        rms_dbfs: lvl.clone(),
+        crest_factor_db: val,
+        stereo_correlation: "null",
+        dc_offset: if is_empty { "0.000000" } else { "null" },
+        dc_offset_per_channel: fmt_dc_array(zeros, ch, is_empty),
+        clipped_samples: dec.clipped_samples,
+        clipped_runs: dec.clipped_runs,
+        non_finite_samples: dec.non_finite_samples,
+        click_count: 0u64,
+        verify_click_count: .None,
+        max_step: if is_empty { "0.00000" } else { "null" },
+        max_step_frame: 0u64,
+        seam_delta: if is_empty { "0.00000" } else { "null" },
+        seam_ok: false,
+        wrap_clicks: .None,
+        clicks: [],
+        silence_gap_count: 0u64,
+        dropout_count: 0u64,
+        total_silence_ms: "0.000",
+        silent_fraction: "0.000000",
+        silence_gaps: [],
+        spectral_bands_db: .None,
+    }
+}
+
+/// Analyze decoded PCM using `pkg/audio/verify` (1–2 ch) or BS.1770-4
+/// multi-channel K-weighting + pairwise `audio.measure_lufs` (3–8 ch).
+pub fn analyze_audio(path: str, move dec: DecodedAudio, opts: QaOptions) -> AudioQaReport {
+    if dec.frames == 0u64 { return unmeasurable_report(path, dec, "empty") }
+    if dec.non_finite_samples > 0u64 { return unmeasurable_report(path, dec, "non_finite") }
+
+    let sr = dec.sample_rate
+    let sr_f = sr.to_f64()
+    let ch_u16 = dec.channels
+    let ch = ch_u16.to_u64()
+    let bps = dec.bits_per_sample
+    let frames = dec.frames
+    let fmt_label = dec.format_label.clone()
+    let clipped = dec.clipped_samples
+    let clipped_runs = dec.clipped_runs
+    let layout_stride = if ch == 1u64 { 2u64 } else { ch }
+
+    let scan = scan_hygiene(dec.samples.view_of(), frames, ch, layout_stride, sr, opts)
+    let means: [f64; 8] = [0.0; 8]
+    let dc_off = 0.0
+    let inv_n = 1.0 / frames.to_f64()
+    for c in 0..ch {
+        let m = scan.sums[c] * inv_n
+        means[c] = m
+        let am = std.f64.abs(m)
+        if am > dc_off { dc_off = am }
+    }
+    let rms_db = lin_db(std.f64.sqrt(scan.sum_sq / (frames * ch).to_f64()))
+    let peak_db = lin_db(scan.peak)
+    let crest_db = if rms_db <= -119.0 { 0.0 } else { peak_db - rms_db }
+
+    let int_lufs = -120.0
+    let max_st: Option<f64> = .None
+    let max_mom = -120.0
+    let lra = 0.0
+    let tp_dbtp = -120.0
+    let corr: Option<f64> = .None
+    let verify_clicks: Option<u64> = .None
+    let wrap_clicks: Option<u64> = .None
+    let seam_delta = scan.seam_delta
+    let seam_ok = true
+    let spec: Option<SpectralJson> = .None
+
+    if ch <= 2u64 {
+        let buf = audio.Buffer { sample_rate: sr, samples: move dec.samples }
+        let tgt = (opts.target_lufs ?? -14.0).to_f32()
+        let seam_lim: Option<f32> = match opts.max_seam_delta {
+            .Some(v) => .Some(v.to_f32()),
+            .None => .None,
+        }
+        let rep = audio.analyze_qa_loop(buf, tgt, opts.lufs_tol.to_f32(), opts.max_dbtp.to_f32(), seam_lim)
+        int_lufs = rep.integrated_lufs.to_f64()
+        max_mom = rep.max_momentary_lufs.to_f64()
+        lra = rep.lra_lu.to_f64()
+        tp_dbtp = rep.true_peak_dbtp.to_f64()
+        max_st = short_term_stereo(buf.samples.view_of(), frames, sr)
+        verify_clicks = .Some(rep.click_count)
+        wrap_clicks = .Some(buf.stitched_wrap_clicks())
+        seam_delta = rep.seam_delta.to_f64()
+        seam_ok = if opts.max_seam_delta is .Some(lim) {
+            frames >= 2u64 && seam_delta <= lim
+        } else {
+            true
+        }
+        if ch == 2u64 {
+            corr = .Some(rep.stereo_correlation.to_f64())
+            spec = .Some(SpectralJson {
+                sub_20_80hz: fmt_f64(rep.sub_db.to_f64(), 2u32),
+                low_80_250hz: fmt_f64(rep.low_db.to_f64(), 2u32),
+                mid_250_4000hz: fmt_f64(rep.mid_db.to_f64(), 2u32),
+                high_4000_20000hz: fmt_f64(rep.high_db.to_f64(), 2u32),
+                sub_side_below_120hz: fmt_f64(rep.sub_side_db.to_f64(), 2u32),
+            })
+        } else {
+            spec = .Some(SpectralJson {
+                sub_20_80hz: fmt_f64(adjust_mono_band(rep.sub_db), 2u32),
+                low_80_250hz: fmt_f64(adjust_mono_band(rep.low_db), 2u32),
+                mid_250_4000hz: fmt_f64(adjust_mono_band(rep.mid_db), 2u32),
+                high_4000_20000hz: fmt_f64(adjust_mono_band(rep.high_db), 2u32),
+                sub_side_below_120hz: "-120.00",
+            })
+        }
+    } else {
+        let (il, ms, mm, lr, tp) = measure_multichannel(dec.samples.view_of(), frames, ch_u16, sr)
+        int_lufs = il; max_st = ms; max_mom = mm; lra = lr; tp_dbtp = tp
+        seam_ok = if opts.max_seam_delta is .Some(lim) {
+            frames >= 2u64 && seam_delta <= lim
+        } else {
+            true
+        }
+    }
+
+    let click_count = scan.click_count
+    let max_step = scan.max_step
+    let max_step_frame = scan.max_step_frame
+    if opts.max_seam_delta.is_some() {
+        if seam_delta > max_step { max_step = seam_delta; max_step_frame = 0u64 }
+        let rsq = opts.click_ratio * opts.click_ratio
+        if seam_delta > opts.click_threshold && seam_delta * seam_delta > rsq * scan.slope_sq {
+            click_count += 1u64
+        }
+    }
+
+    let failures = eval_failures(
+        frames, 0u64, int_lufs, tp_dbtp, dc_off, clipped,
+        click_count, scan.dropout_count, seam_ok, opts,
+    )
+    let passed = failures.is_empty()
+
+    AudioQaReport {
+        passed,
+        failures,
+        path: path.clone(),
+        format: fmt_label,
+        sample_rate: sr,
+        channels: ch_u16,
+        bits_per_sample: bps,
+        frames,
+        duration_ms: fmt_f64(frames.to_f64() * 1000.0 / sr_f, 3u32),
+        integrated_lufs: fmt_f64(int_lufs, 2u32),
+        max_short_term_lufs: fmt_opt_f64(max_st, 2u32),
+        max_momentary_lufs: fmt_f64(max_mom, 2u32),
+        lra_lu: fmt_f64(lra, 2u32),
+        true_peak_dbtp: fmt_f64(tp_dbtp, 2u32),
+        peak_dbfs: fmt_f64(peak_db, 2u32),
+        rms_dbfs: fmt_f64(rms_db, 2u32),
+        crest_factor_db: fmt_f64(crest_db, 2u32),
+        stereo_correlation: fmt_opt_f64(corr, 4u32),
+        dc_offset: fmt_f64(dc_off, 6u32),
+        dc_offset_per_channel: fmt_dc_array(means, ch, true),
+        clipped_samples: clipped,
+        clipped_runs,
+        non_finite_samples: 0u64,
+        click_count,
+        verify_click_count: verify_clicks,
+        max_step: fmt_f64(max_step, 5u32),
+        max_step_frame,
+        seam_delta: fmt_f64(seam_delta, 5u32),
+        seam_ok,
+        wrap_clicks,
+        clicks: scan.clicks,
+        silence_gap_count: scan.gap_count,
+        dropout_count: scan.dropout_count,
+        total_silence_ms: fmt_f64(scan.gap_frames.to_f64() * 1000.0 / sr_f, 3u32),
+        silent_fraction: fmt_f64(scan.silent_frames.to_f64() * inv_n, 6u32),
+        silence_gaps: scan.gaps,
+        spectral_bands_db: spec,
+    }
+}

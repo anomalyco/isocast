@@ -1,0 +1,172 @@
+/// Streaming `moov` / `trak` / `mdia` / `minf` / `stbl` parser (O(1) memory,
+/// never loads the whole `moov` into RAM).
+namespace isocast_take_qa
+
+priv fn moov_has_mvex(
+    mut w: FileWin, fd: std.os.Fd, mh: BoxHeader,
+) -> Option<bool>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let pos = box_body_off(mh)
+    let end = box_end(mh)
+    let seen = 0u64
+    while pos < end {
+        if seen >= 1024u64 { return .None }
+        let .Ok(ch) = read_hdr_win(mut w, fd, pos, end, end)? else { return .None }
+        if ch.kind == FCC_MVEX { return .Some(true) }
+        pos = box_end(ch)
+        seen += 1u64
+    }
+    .Some(false)
+}
+
+priv fn parse_moov(
+    fd: std.os.Fd, file_len: u64, mh: BoxHeader, mdats: [MdatSpan],
+    is_isoc: bool, is_isw2: bool, check_bounds: bool,
+    mut box_count: u64, mut log: IssueLog,
+) -> MoovParsed
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let out = MoovParsed {
+        timescale: 0u32, duration_ticks: 0u64, has_mvex: false,
+        has_isfn: false, isfn_fragment_end: 0u64, tracks: [],
+        frag_skips: [], frag_shifts: [], is_video: [], codec_fccs: [], valid: false,
+    }
+    if mh.size > MAX_INDEX_BYTES {
+        push_err(mut log, "moov_too_large", "moov", "moov is ${mh.size} bytes (max $MAX_INDEX_BYTES)")
+        return out
+    }
+    let end = box_end(mh)
+    let w = win_new(file_len, if mh.size < WIN_CAP { mh.size } else { WIN_CAP })
+    let has_mvhd = false
+    let traks: Vec<BoxHeader> = []
+    let pos = box_body_off(mh)
+    let errs_before = log.errors
+    while pos < end {
+        if !bump_box(mut box_count, mut log, "moov") { return out }
+        match read_hdr_win(mut w, fd, pos, end, end)? {
+            .Err(e) => {
+                push_err(mut log, box_err_code(e), "moov", "invalid child box at offset $pos")
+                return out
+            },
+            .Ok(ch) => {
+                let bo = box_body_off(ch)
+                let bl = box_body_len(ch)
+                if ch.kind == FCC_MVHD {
+                    if has_mvhd {
+                        push_err(mut log, "duplicate_box", "moov.mvhd", "duplicate mvhd")
+                    } else {
+                        has_mvhd = true
+                        let (ts, dur) = parse_mvhd(mut w, fd, bo, bl, end, mut log)?
+                        out.timescale = ts; out.duration_ticks = dur
+                    }
+                } else if ch.kind == FCC_MVEX {
+                    if out.has_mvex {
+                        push_err(mut log, "duplicate_box", "moov.mvex", "duplicate mvex")
+                    }
+                    out.has_mvex = true
+                } else if ch.kind == FCC_TRAK {
+                    if traks.len() >= MAX_TRACKS {
+                        push_err(mut log, "too_many_tracks", "moov.trak", "more than $MAX_TRACKS tracks")
+                        return out
+                    }
+                    traks.push(ch)
+                } else if ch.kind == FCC_ISFN {
+                    if out.has_isfn {
+                        push_err(mut log, "duplicate_box", "moov.isfn", "duplicate isfn")
+                    } else if ch.size != ISFN_LEN || bl != 20u64 || !win_ensure(mut w, fd, bo, 20u64, end)? {
+                        push_err(mut log, "invalid_isfn", "moov.isfn", "isfn must be 28 bytes")
+                    } else {
+                        let vf = win_u32_be(w, bo)
+                        let msz = win_u64_be(w, bo + 4u64)
+                        let fend = win_u64_be(w, bo + 12u64)
+                        if vf != 0x0100_0000u32 || msz != mh.size || fend > mh.off || box_end(ch) != end {
+                            push_err(mut log, "invalid_isfn", "moov.isfn",
+                                "isfn mismatch (size=$msz want=${mh.size}, frag_end=$fend, moov_off=${mh.off})")
+                        } else {
+                            out.has_isfn = true
+                            out.isfn_fragment_end = fend
+                        }
+                    }
+                }
+                pos = box_end(ch)
+            },
+        }
+    }
+    if !has_mvhd { push_err(mut log, "missing_mvhd", "moov", "moov missing mvhd") }
+    if traks.is_empty() { push_err(mut log, "no_tracks", "moov", "moov contains no trak boxes") }
+    if is_isw2 && !out.has_mvex && !out.has_isfn {
+        push_warn(mut log, "missing_isfn", "moov.isfn", "isw2 final moov has no isfn v1 footer")
+    }
+    let seen_ids: Vec<u32> = Vec.with_capacity(traks.len())
+    let has_audio = false
+    for i in 0..traks.len() {
+        let (tr, fcc, skip, shift, is_vid) = parse_trak(
+            mut w, fd, file_len, traks[i], end, out.timescale,
+            mdats, check_bounds && !out.has_mvex, i, mut box_count, mut log,
+        )?
+        for prev in seen_ids {
+            if prev == tr.id {
+                push_err(mut log, "duplicate_track_id", "moov.trak[$i].tkhd", "duplicate track id ${tr.id}")
+            }
+        }
+        seen_ids.push(tr.id)
+        if tr.kind == "audio" { has_audio = true }
+        out.tracks.push(move tr)
+        out.codec_fccs.push(fcc)
+        out.frag_skips.push(skip)
+        out.frag_shifts.push(shift)
+        out.is_video.push(is_vid)
+    }
+    // `isoc` stores no `isct`: AAC tracks skip 2112 priming samples, and video
+    // fragment `tfdt` is delayed by `2112 * timescale / 48000` when audio exists.
+    if is_isoc && out.has_mvex {
+        for i in 0..out.tracks.len() {
+            if out.is_video[i] && has_audio {
+                out.frag_shifts[i] = mul_div_u64(
+                    AAC_PRIMING, out.tracks[i].timescale.to_u64(), MOVIE_TIMESCALE_DEFAULT,
+                ) ?? 0u64
+            } else if out.codec_fccs[i] == FCC_MP4A {
+                out.frag_skips[i] = AAC_PRIMING
+            }
+        }
+    }
+    out.valid = log.errors == errs_before
+    out
+}
+
+priv fn parse_mvhd(
+    mut w: FileWin, fd: std.os.Fd, bo: u64, bl: u64, end: u64, mut log: IssueLog,
+) -> (u32, u64)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if bl < 20u64 || !win_ensure(mut w, fd, bo, 4u64, end)? {
+        push_err(mut log, "truncated_mvhd", "moov.mvhd", "mvhd too short"); return (0u32, 0u64)
+    }
+    let ver = win_byte(w, bo)
+    if ver == 0u8 {
+        if bl < 100u64 || !win_ensure(mut w, fd, bo, 20u64, end)? {
+            push_err(mut log, "truncated_mvhd", "moov.mvhd", "mvhd v0 shorter than 100 bytes")
+            return (0u32, 0u64)
+        }
+        let ts = win_u32_be(w, bo + 12u64)
+        let dur = win_u32_be(w, bo + 16u64).to_u64()
+        if ts == 0u32 { push_err(mut log, "zero_timescale", "moov.mvhd", "movie timescale is 0") }
+        (ts, dur)
+    } else if ver == 1u8 {
+        if bl < 112u64 || !win_ensure(mut w, fd, bo, 32u64, end)? {
+            push_err(mut log, "truncated_mvhd", "moov.mvhd", "mvhd v1 shorter than 112 bytes")
+            return (0u32, 0u64)
+        }
+        let ts = win_u32_be(w, bo + 20u64)
+        let dur = win_u64_be(w, bo + 24u64)
+        if ts == 0u32 { push_err(mut log, "zero_timescale", "moov.mvhd", "movie timescale is 0") }
+        (ts, dur)
+    } else {
+        push_err(mut log, "bad_mvhd_version", "moov.mvhd", "unsupported mvhd version $ver")
+        (0u32, 0u64)
+    }
+}

@@ -8,9 +8,9 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use ashpd::desktop::{
@@ -27,6 +27,7 @@ use crate::{frames::Frame, pipewire_video, x11, x11_session::x11_session};
 
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+static NEXT_SAVED: AtomicU64 = AtomicU64::new(0);
 /// Held while a source start or a pick talks to the portal, so at most one
 /// sharing dialog is open at a time: the dialog doesn't say which source
 /// it is for, and the person answers them one after another.
@@ -36,15 +37,29 @@ const MAX_SETTINGS: u64 = 64 * 1024;
 /// `MAX_SETTINGS`.
 const MAX_SAVED: usize = 128;
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
     token: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    generation: u64,
     // X11 picks are live-only. Keep any portal grant for a portal session,
     // but never use that unrelated grant to reopen this choice on X11.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     x11: bool,
     width: u32,
     height: u32,
+}
+
+/// Identifies one saved portal grant so an older share closing cannot erase a
+/// newer pick's restore token under the same key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Grant {
+    generation: u64,
+    token: Option<String>,
 }
 
 fn settings() -> std::path::PathBuf {
@@ -71,18 +86,34 @@ fn load(path: &Path) -> Result<BTreeMap<String, Saved>> {
         .with_context(|| format!("invalid Linux capture settings: {}", path.display()))
 }
 
-fn save(key: &str, mut saved: Saved) -> Result<()> {
+fn save(key: &str, saved: Saved) -> Result<Grant> {
+    save_at(&settings(), key, saved)
+}
+
+fn save_at(path: &Path, key: &str, mut saved: Saved) -> Result<Grant> {
     let _lock = SETTINGS_LOCK
         .lock()
         .map_err(|_| anyhow::anyhow!("capture settings lock poisoned"))?;
-    let path = settings();
-    let mut all = load(&path)?;
+    let mut all = load(path)?;
     check_room(&all, key)?;
+    let old = all.remove(key);
+    let prev_gen = old.as_ref().map_or(0, |entry| entry.generation);
     if saved.x11 {
-        saved.token = all.remove(key).and_then(|old| old.token);
+        saved.token = old.and_then(|entry| entry.token);
     }
+    let generation = prev_gen
+        .max(NEXT_SAVED.load(Ordering::Relaxed))
+        .wrapping_add(1)
+        .max(1);
+    NEXT_SAVED.store(generation, Ordering::Relaxed);
+    saved.generation = generation;
+    let grant = Grant {
+        generation,
+        token: saved.token.clone(),
+    };
     all.insert(key.to_owned(), saved);
-    write(&path, &all)
+    write(path, &all)?;
+    Ok(grant)
 }
 
 /// Refuse a new choice once `MAX_SAVED` are kept.
@@ -90,36 +121,63 @@ fn check_room(all: &BTreeMap<String, Saved>, key: &str) -> Result<()> {
     ensure!(
         all.contains_key(key) || all.len() < MAX_SAVED,
         "Linux keeps at most {MAX_SAVED} screen and window choices, and has that many; remove \
-         window sources you no longer use, in any scene collection"
+         screen or window sources you no longer use, in any scene collection"
     );
     Ok(())
 }
 
-/// Forget the windows chosen for window sources not in `sources`.
-pub fn keep_windows(sources: &std::collections::BTreeSet<String>) -> Result<()> {
-    let _lock = SETTINGS_LOCK
-        .lock()
-        .map_err(|_| anyhow::anyhow!("capture settings lock poisoned"))?;
-    let path = settings();
-    let mut all = load(&path)?;
-    let before = all.len();
-    all.retain(|key, _| {
-        key.strip_prefix(WINDOW_KEY)
-            .is_none_or(|source| sources.contains(source))
-    });
-    if all.len() != before {
-        write(&path, &all)?;
-    }
-    Ok(())
+fn keep_window_key(key: &str, sources: &std::collections::BTreeSet<String>) -> bool {
+    key.strip_prefix(WINDOW_KEY)
+        .is_none_or(|source| sources.contains(source))
 }
 
-/// Forget the choice saved under `key`, so its source waits for a pick.
-fn forget(path: &Path, key: &str) -> Result<()> {
+/// Forget the windows chosen for window sources not in `sources`, including
+/// any live share still waiting in `HANDOFF`. Display keys stay untouched
+/// because `sources` contains only window source ids.
+pub fn keep_windows(sources: &std::collections::BTreeSet<String>) -> Result<()> {
+    keep_windows_at(&settings(), sources)
+}
+
+fn keep_windows_at(path: &Path, sources: &std::collections::BTreeSet<String>) -> Result<()> {
+    let removed: Vec<_> = {
+        let mut shares = handoff();
+        let keys: Vec<String> = shares
+            .keys()
+            .filter(|key| !keep_window_key(key, sources))
+            .cloned()
+            .collect();
+        keys.into_iter().filter_map(|k| shares.remove(&k)).collect()
+    };
+    // Drop removed shares outside both locks: Share::drop waits for close.
+    drop(removed);
+    VIDEO_FAILURE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|key, _| keep_window_key(key, sources));
     let _lock = SETTINGS_LOCK
         .lock()
         .map_err(|_| anyhow::anyhow!("capture settings lock poisoned"))?;
     let mut all = load(path)?;
-    if all.remove(key).is_some() {
+    let before = all.len();
+    all.retain(|key, _| keep_window_key(key, sources));
+    if all.len() != before {
+        write(path, &all)?;
+    }
+    Ok(())
+}
+
+/// Forget the choice saved under `key` only if it still holds `expected`, so
+/// a closing older share never erases a newer pick's restore token.
+fn forget_if(path: &Path, key: &str, expected: &Grant) -> Result<()> {
+    let _lock = SETTINGS_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("capture settings lock poisoned"))?;
+    let mut all = load(path)?;
+    let matches = all.get(key).is_some_and(|saved| {
+        !saved.x11 && saved.generation == expected.generation && saved.token == expected.token
+    });
+    if matches {
+        all.remove(key);
         write(path, &all)?;
     }
     Ok(())
@@ -195,7 +253,7 @@ pub fn doctor_check() -> isocast_protocol::api::Check {
             .build()?;
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(3), async {
-                let portal = screencast().await?;
+                let portal = screencast(Duration::from_secs(1)).await?;
                 ensure!(
                     portal
                         .available_source_types()
@@ -253,9 +311,39 @@ pub fn doctor_check() -> isocast_protocol::api::Check {
     }
 }
 
+struct PortalRuntime {
+    handle: tokio::runtime::Handle,
+    thread_id: ThreadId,
+}
+
+/// One shared current-thread Tokio runtime for portal share watchers and
+/// handoff expiry timers. Each share still opens its own D-Bus connection so
+/// host-app `Register` stays scoped to that share.
+fn portal_runtime() -> Result<&'static PortalRuntime> {
+    static RUNTIME: OnceLock<Result<PortalRuntime, String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            let handle = rt.handle().clone();
+            let thread = std::thread::Builder::new()
+                .name("linux-portal".into())
+                .spawn(move || rt.block_on(std::future::pending::<()>()))
+                .map_err(|error| error.to_string())?;
+            Ok(PortalRuntime {
+                handle,
+                thread_id: thread.thread().id(),
+            })
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("portal runtime: {error}"))
+}
+
 /// One open portal share: its PipeWire remote and what was chosen, and
-/// the thread that keeps its session open until the share is dropped or
-/// the portal closes it.
+/// the task on [`portal_runtime`] that keeps its session open until the
+/// share is dropped or the portal closes it.
 struct Share {
     /// Taken by the capture that starts PipeWire on it.
     remote: Option<OwnedFd>,
@@ -268,7 +356,8 @@ struct Share {
     closed: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    thread: Option<JoinHandle<()>>,
+    done: Option<mpsc::Receiver<()>>,
+    runtime_thread: Option<ThreadId>,
 }
 
 impl Drop for Share {
@@ -278,8 +367,12 @@ impl Drop for Share {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        // Handoff expiry drops unclaimed shares on the portal runtime thread;
+        // never block that thread waiting on its own task.
+        if let Some(done) = self.done.take()
+            && self.runtime_thread != Some(std::thread::current().id())
+        {
+            let _ = done.recv_timeout(Duration::from_secs(3));
         }
     }
 }
@@ -314,11 +407,20 @@ impl Choice {
         }
     }
 }
-static HANDOFF: Mutex<BTreeMap<String, (u64, Choice)>> = Mutex::new(BTreeMap::new());
+struct Expiry(tokio::task::AbortHandle);
+
+impl Drop for Expiry {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+type HandoffEntry = (u64, Choice, Option<Expiry>);
+static HANDOFF: Mutex<BTreeMap<String, HandoffEntry>> = Mutex::new(BTreeMap::new());
 const HANDOFF_FOR: Duration = Duration::from_secs(15);
 static NEXT_HANDOFF: AtomicU64 = AtomicU64::new(0);
 
-fn handoff() -> std::sync::MutexGuard<'static, BTreeMap<String, (u64, Choice)>> {
+fn handoff() -> std::sync::MutexGuard<'static, BTreeMap<String, HandoffEntry>> {
     HANDOFF.lock().unwrap_or_else(|error| error.into_inner())
 }
 
@@ -464,9 +566,9 @@ pub fn saved_size(target: &ScreenTarget<'_>) -> Option<(u32, u32)> {
 
 type Session = ashpd::desktop::Session<Screencast>;
 
-async fn screencast() -> Result<Screencast> {
+async fn screencast(register_timeout: Duration) -> Result<Screencast> {
     // Registration is per D-Bus unique name. Doctor and every new share
-    // use their own connection (and runtime), even in the same process.
+    // use their own connection, even in the same process.
     const APP_ID: &str = "dev.isocast.Isocast";
     static FALLBACK_LOG: std::sync::Once = std::sync::Once::new();
     let connection = zbus::Connection::session().await?;
@@ -477,7 +579,7 @@ async fn screencast() -> Result<Screencast> {
     } else {
         let register =
             ashpd::register_host_app_with_connection(connection.clone(), APP_ID.try_into()?);
-        if let Err(error) = tokio::time::timeout(Duration::from_secs(1), register)
+        if let Err(error) = tokio::time::timeout(register_timeout, register)
             .await
             .context("Registry timed out")
             .and_then(|result| Ok(result?))
@@ -495,7 +597,7 @@ async fn connect() -> Result<(Screencast, Session)> {
     // A dedicated connection belongs to the caller's runtime. ASHPD's
     // process-global connection would outlive the first runtime.
     tokio::time::timeout(Duration::from_secs(10), async {
-        let portal = screencast().await?;
+        let portal = screencast(Duration::from_secs(5)).await?;
         let session = portal.create_session(Default::default()).await?;
         Ok::<_, anyhow::Error>((portal, session))
     })
@@ -510,6 +612,7 @@ struct Selected {
     height: u32,
     /// The portal gave a restore token: later starts reopen it silently.
     remembered: bool,
+    grant: Grant,
 }
 
 /// Ask the portal for one screen or window of `kind`, which `token` may
@@ -523,7 +626,7 @@ async fn select(
     kind: Kind,
     asked: Asked,
     cursor: Option<CursorMode>,
-    token: Option<&str>,
+    prior: Option<&Grant>,
 ) -> Result<Selected> {
     check_offered(kind, portal.available_source_types().await?)
         .context(BackendUnavailable("unsupported source kind"))?;
@@ -532,7 +635,7 @@ async fn select(
         .set_multiple(false)
         .set_cursor_mode(cursor)
         .set_persist_mode(PersistMode::ExplicitlyRevoked)
-        .set_restore_token(token);
+        .set_restore_token(prior.and_then(|grant| grant.token.as_deref()));
     portal.select_sources(session, options).await?.response()?;
     let response = portal
         .start(session, None, Default::default())
@@ -547,29 +650,32 @@ async fn select(
         // A start spent the saved token on the wrong kind; forget it so the
         // source waits for a pick. A pick used no token, so the earlier
         // choice stays.
-        if let Asked::Start = asked {
-            let _ = forget(&settings(), key);
+        if let (Asked::Start, Some(prior)) = (asked, prior) {
+            let _ = forget_if(&settings(), key, prior);
         }
         return Err(error);
     }
     let (width, height) = stream.size().unwrap_or((0, 0));
+    let (width, height) = (width.max(0) as u32, height.max(0) as u32);
     let token = response.restore_token().map(str::to_owned);
-    let selected = Selected {
-        node: stream.pipe_wire_node_id(),
-        width: width.max(0) as u32,
-        height: height.max(0) as u32,
-        remembered: token.is_some(),
-    };
-    save(
+    let remembered = token.is_some();
+    let grant = save(
         key,
         Saved {
             token,
+            generation: 0,
             x11: false,
-            width: selected.width,
-            height: selected.height,
+            width,
+            height,
         },
     )?;
-    Ok(selected)
+    Ok(Selected {
+        node: stream.pipe_wire_node_id(),
+        width,
+        height,
+        remembered,
+        grant,
+    })
 }
 
 /// A restore token is single-use. Read it only after any earlier dialog
@@ -579,121 +685,180 @@ async fn begin_dialog(
     key: &str,
     kind: Kind,
     asked: Asked,
-) -> Result<(tokio::sync::MutexGuard<'static, ()>, Option<String>)> {
-    let guard = tokio::time::timeout(Duration::from_secs(10), DIALOG.lock())
+    wait: Duration,
+) -> Result<(tokio::sync::MutexGuard<'static, ()>, Option<Grant>)> {
+    let guard = tokio::time::timeout(wait, DIALOG.lock())
         .await
         .context("another source's sharing dialog is open; answer it first")?;
     let _lock = SETTINGS_LOCK
         .lock()
         .map_err(|_| anyhow::anyhow!("capture settings lock poisoned"))?;
     let mut all = load(path)?;
-    let token = match asked {
-        Asked::Start => Some(
-            all.remove(key)
+    let grant = match asked {
+        Asked::Start => {
+            let saved = all
+                .remove(key)
                 .filter(|saved| !saved.x11 || !x11_session())
-                .and_then(|saved| saved.token)
-                .ok_or(NotChosen { what: kind.noun() })?,
-        ),
+                .filter(|saved| saved.token.is_some())
+                .ok_or(NotChosen { what: kind.noun() })?;
+            Some(Grant {
+                generation: saved.generation,
+                token: saved.token,
+            })
+        }
         Asked::Pick => {
             check_room(&all, key)?;
             None
         }
     };
-    Ok((guard, token))
+    Ok((guard, grant))
 }
 
 /// Open a portal share for `key`. A start restores its token where the
 /// portal can, else the portal shows its sharing dialog; a pick always
-/// shows it. Waits for the person up to 70 s for a start, 3 minutes for a
-/// pick; fails if another dialog of ours stays open past 10 s.
+/// shows it. Waiting for an earlier dialog and answering this one share one
+/// budget (up to 75 s queued / 70 s answer within 95 s for a start, 180 s
+/// within 205 s for a pick) so sources can be answered one after another.
 fn open(key: String, kind: Kind, asked: Asked, cursor: bool) -> Result<Share> {
     // Before asking the desktop for consent. An explicit X11 pick can still
     // fall back without PipeWire, and a picked native X11 stream bypasses open.
     pipewire::sys::require_supported().map_err(BackendUnavailable)?;
-    let answer = Duration::from_secs(match asked {
-        Asked::Start => 70,
-        Asked::Pick => 180,
-    });
+    let (answer, dialog_wait) = match asked {
+        Asked::Start => (Duration::from_secs(70), Duration::from_secs(75)),
+        Asked::Pick => (Duration::from_secs(180), Duration::from_secs(180)),
+    };
+    // Leaves >= 20 s after dialog_wait for 10 s connect + 5 s subscription +
+    // opening, and 5 s spare before recv_timeout (100 s for Start; + 15 s
+    // PipeWire fits the 120 s open budget).
+    let open_budget = answer + Duration::from_secs(25);
+    let runtime = portal_runtime()?;
     let on_closed: Arc<Mutex<Option<OnClosed>>> = Arc::default();
     let closed = Arc::new(AtomicBool::new(false));
     let stopping = Arc::new(AtomicBool::new(false));
     let (thread_closed, thread_on_closed, thread_stopping) =
         (closed.clone(), on_closed.clone(), stopping.clone());
     let (send, receive) = mpsc::sync_channel(1);
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
-    let thread = std::thread::Builder::new().name("linux-screen-portal".into()).spawn(move || {
-        let result = (|| -> Result<()> {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-            runtime.block_on(async {
-                let path = settings();
-                let (dialog, token) = tokio::select! {
-                    _ = &mut stopped => return Ok(()),
-                    result = begin_dialog(&path, &key, kind, asked) => result?,
+    let task = runtime.handle.spawn(async move {
+        let _done = done_tx;
+        let result: Result<()> = async {
+            let deadline = Instant::now() + open_budget;
+            let path = settings();
+            let (dialog, prior) = tokio::select! {
+                _ = &mut stopped => return Ok(()),
+                result = begin_dialog(&path, &key, kind, asked, dialog_wait) => result?,
+            };
+            let (portal, session) = tokio::select! {
+                _ = &mut stopped => return Ok(()),
+                result = connect() => result.context(BackendUnavailable("ScreenCast connection failed"))?,
+            };
+            let mut closed = tokio::time::timeout(Duration::from_secs(5), session.receive_closed())
+                .await
+                .context("desktop portal signal subscription timed out")??;
+            let answer_wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(answer);
+            let opening = async {
+                let available = portal.available_cursor_modes().await?;
+                let requested = if cursor {
+                    CursorMode::Embedded
+                } else {
+                    CursorMode::Hidden
                 };
-                let (portal, session) = tokio::select! {
-                    _ = &mut stopped => return Ok(()),
-                    result = connect() => result.context(BackendUnavailable("ScreenCast connection failed"))?,
-                };
-                let mut closed = tokio::time::timeout(Duration::from_secs(5), session.receive_closed())
-                    .await.context("desktop portal signal subscription timed out")??;
-                let opening = async {
-                    let available = portal.available_cursor_modes().await?;
-                    let requested = if cursor { CursorMode::Embedded } else { CursorMode::Hidden };
-                    if !available.contains(requested) { bail!(BackendUnavailable("desktop portal cannot provide the requested cursor mode")); }
-                    let selected = select(&portal, &session, &key, kind, asked, Some(requested), token.as_deref()).await?;
-                    let fd = portal.open_pipe_wire_remote(&session, Default::default()).await.context(BackendUnavailable("portal PipeWire connection failed"))?;
-                    Ok::<_, anyhow::Error>((fd, selected))
-                };
-                let opened = tokio::select! {
-                    _ = &mut stopped => Err(anyhow::anyhow!("screen sharing cancelled")),
-                    result = tokio::time::timeout(answer, opening) => result
-                        .with_context(|| format!(
-                            "nothing was chosen in the desktop's sharing dialog within {} s",
-                            answer.as_secs()
-                        ))
-                        .and_then(|result| result),
-                };
-                // The portal couldn't restore a start's saved choice, and its
-                // dialog was cancelled or left: forget the spent token, so the
-                // source waits for a pick instead of showing the dialog again.
-                // A pick used no token, so the earlier choice stays.
-                if let Asked::Start = asked
-                    && let Err(error) = &opened
-                    && (error.is::<tokio::time::error::Elapsed>() || error.chain().any(|cause| matches!(cause.downcast_ref::<ashpd::Error>(), Some(ashpd::Error::Response(_))))) {
-                        let _ = forget(&path, &key);
+                if !available.contains(requested) {
+                    bail!(BackendUnavailable(
+                        "desktop portal cannot provide the requested cursor mode"
+                    ));
                 }
-                drop(dialog);
-                let succeeded = opened.is_ok();
-                if send.send(opened).is_ok() && succeeded {
-                    tokio::select! {
-                        biased;
-                        _ = stopped => {},
-                        _ = closed.next() => {
-                            if !thread_stopping.load(Ordering::Acquire) {
-                                end_share(&path, &key, &thread_closed);
-                                let on_closed = thread_on_closed.lock().unwrap_or_else(|error| error.into_inner()).take();
-                                if let Some(on_closed) = on_closed {
-                                    on_closed();
-                                }
+                let selected = select(
+                    &portal,
+                    &session,
+                    &key,
+                    kind,
+                    asked,
+                    Some(requested),
+                    prior.as_ref(),
+                )
+                .await?;
+                let fd = portal
+                    .open_pipe_wire_remote(&session, Default::default())
+                    .await
+                    .context(BackendUnavailable("portal PipeWire connection failed"))?;
+                Ok::<_, anyhow::Error>((fd, selected))
+            };
+            let opened = tokio::select! {
+                _ = &mut stopped => Err(anyhow::anyhow!("screen sharing cancelled")),
+                result = tokio::time::timeout(answer_wait, opening) => result
+                    .with_context(|| format!(
+                        "nothing was chosen in the desktop's sharing dialog within {} s",
+                        answer_wait.as_secs().max(1)
+                    ))
+                    .and_then(|result| result),
+            };
+            // The portal couldn't restore a start's saved choice, and its
+            // dialog was cancelled or left: forget the spent token, so the
+            // source waits for a pick instead of showing the dialog again.
+            // A pick used no token, so the earlier choice stays.
+            if let (Asked::Start, Some(prior), Err(error)) = (asked, &prior, &opened)
+                && (error.is::<tokio::time::error::Elapsed>()
+                    || error.chain().any(|cause| {
+                        matches!(
+                            cause.downcast_ref::<ashpd::Error>(),
+                            Some(ashpd::Error::Response(_))
+                        )
+                    }))
+            {
+                let _ = forget_if(&path, &key, prior);
+            }
+            drop(dialog);
+            let saved_grant = opened.as_ref().ok().map(|(_, s)| s.grant.clone());
+            if send.try_send(opened).is_ok()
+                && let Some(grant) = saved_grant
+            {
+                tokio::select! {
+                    biased;
+                    _ = stopped => {},
+                    event = closed.next() => {
+                        if !thread_stopping.load(Ordering::Acquire) {
+                            if event.is_some() {
+                                end_share(&path, &key, &thread_closed, &grant);
+                            } else {
+                                // D-Bus disconnect is not a Session::Closed
+                                // revocation: stop capture, keep the token.
+                                thread_closed.store(true, Ordering::Release);
                             }
-                        },
-                    }
+                            let on_closed = thread_on_closed
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .take();
+                            if let Some(on_closed) = on_closed {
+                                on_closed();
+                            }
+                        }
+                    },
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
-                Ok(())
-            })
-        })();
-        if let Err(error) = result { let _ = send.send(Err(error)); }
-    })?;
-    // 10 s connect + 5 s subscription + 10 s for another dialog + the answer,
-    // and 5 s to spare. For a start that is 100 s; with 15 s for PipeWire it
-    // fits the 120 s open budget.
+            }
+            drop(closed);
+            let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            let _ = send.try_send(Err(error));
+        }
+    });
     let (remote, selected) = match receive.recv_timeout(answer + Duration::from_secs(30)) {
         Ok(Ok(opened)) => opened,
         result => {
             stopping.store(true, Ordering::Release);
             let _ = stop.send(());
-            let _ = thread.join();
+            if matches!(
+                done_rx.recv_timeout(Duration::from_secs(3)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                task.abort();
+            }
             return Err(match result {
                 Ok(Err(error)) => error,
                 _ => anyhow::anyhow!("desktop portal did not respond"),
@@ -708,7 +873,8 @@ fn open(key: String, kind: Kind, asked: Asked, cursor: bool) -> Result<Share> {
         closed,
         stopping,
         stop: Some(stop),
-        thread: Some(thread),
+        done: Some(done_rx),
+        runtime_thread: Some(runtime.thread_id),
     })
 }
 
@@ -803,6 +969,7 @@ pub fn pick(target: &ScreenTarget<'_>, cursor: bool) -> Result<PickedScreen> {
                 &key,
                 Saved {
                     token: None,
+                    generation: 0,
                     x11: true,
                     width,
                     height,
@@ -821,21 +988,24 @@ pub fn pick(target: &ScreenTarget<'_>, cursor: bool) -> Result<PickedScreen> {
     };
     let number = NEXT_HANDOFF.fetch_add(1, Ordering::Relaxed);
     // The expiry starts first: a share is never kept without one.
+    let runtime = portal_runtime()?;
     let expiring = key.clone();
-    std::thread::Builder::new()
-        .name("linux-screen-handoff".into())
-        .spawn(move || {
-            std::thread::sleep(HANDOFF_FOR);
+    let expiry = runtime
+        .handle
+        .spawn(async move {
+            tokio::time::sleep(HANDOFF_FOR).await;
             let mut shares = handoff();
             let expired = match shares.get(&expiring) {
-                Some((kept, _)) if *kept == number => shares.remove(&expiring),
+                Some((kept, _, _)) if *kept == number => shares.remove(&expiring),
                 _ => None,
             };
-            // Drop the share after unlocking: its Drop joins the portal thread.
+            // Drop the share after unlocking; Share::drop avoids blocking when
+            // running on the portal runtime thread.
             drop(shares);
             drop(expired);
-        })?;
-    let replaced = handoff().insert(key, (number, share));
+        })
+        .abort_handle();
+    let replaced = handoff().insert(key, (number, share, Some(Expiry(expiry))));
     drop(replaced);
     Ok(picked)
 }
@@ -857,16 +1027,16 @@ pub fn capture(
     let picked = {
         let mut shares = handoff();
         match shares.get(&key) {
-            Some((_, share)) if share.cursor() == cursor => shares.remove(&key),
+            Some((_, share, _)) if share.cursor() == cursor => shares.remove(&key),
             _ => None,
         }
     };
     let mut share = match picked {
-        Some((_, Choice::X11(share))) if x11_session() => {
+        Some((_, Choice::X11(share), _)) if x11_session() => {
             let (capture, format) = x11::start(share, fps, sink)?;
             return Ok((crate::platform::Capture::X11(capture), format));
         }
-        Some((_, Choice::Portal(share))) => share,
+        Some((_, Choice::Portal(share), _)) => share,
         _ => open(key.clone(), kind, Asked::Start, cursor)?,
     };
     let on_stopped: Arc<dyn Fn(String) + Send + Sync> = Arc::from(sink.stopped);
@@ -887,6 +1057,7 @@ pub fn capture(
         .take()
         .context("desktop portal share has no remote")?;
     let closed = share.closed.clone();
+    let grant = share.selected.grant.clone();
     let reason = closed_reason(&target);
     let picked_key = key.clone();
     let (video, format) = pipewire_video::start(
@@ -894,7 +1065,7 @@ pub fn capture(
         share.selected.node,
         fps,
         move || {
-            end_share(&settings(), &key, &closed);
+            end_share(&settings(), &key, &closed, &grant);
             reason
         },
         VideoSink {
@@ -926,11 +1097,11 @@ pub fn capture(
     ))
 }
 
-/// Both `Closed` and node removal can arrive for the same share. Never
-/// erase a later pick on the second notification.
-fn end_share(path: &Path, key: &str, closed: &AtomicBool) {
+/// Both `Closed` and node removal can arrive for the same share, and another
+/// pick or share may already have replaced the saved entry under `key`.
+fn end_share(path: &Path, key: &str, closed: &AtomicBool, grant: &Grant) {
     if !closed.swap(true, Ordering::AcqRel)
-        && let Err(error) = forget(path, key)
+        && let Err(error) = forget_if(path, key, grant)
     {
         isocast_diagnostics::diagnostic!("warn"; "could not forget the ended share {key:?}: {error:#}");
     }
@@ -1040,6 +1211,7 @@ mod tests {
                 let key = format!("{n:0>width$}", width = MAX_KEY);
                 let saved = Saved {
                     token: Some("f".repeat(64)),
+                    generation: u64::MAX,
                     x11: true,
                     width: u32::MAX,
                     height: u32::MAX,
@@ -1108,8 +1280,12 @@ mod tests {
         let path = saved_choices();
         let (key, kind) = target_key(&window("terminal")).unwrap();
         let closed = AtomicBool::new(false);
-        end_share(&path, &key, &closed);
-        let err = begin_dialog(&path, &key, kind, Asked::Start)
+        let grant = Grant {
+            generation: 0,
+            token: Some("first".into()),
+        };
+        end_share(&path, &key, &closed, &grant);
+        let err = begin_dialog(&path, &key, kind, Asked::Start, Duration::from_secs(10))
             .await
             .unwrap_err();
         assert_eq!(err.downcast_ref::<NotChosen>().unwrap().what, "window");
@@ -1118,25 +1294,123 @@ mod tests {
         // A late Closed for the same share must not forget a fresh pick.
         choices.insert(key.clone(), Saved::default());
         write(&path, &choices).unwrap();
-        end_share(&path, &key, &closed);
+        end_share(&path, &key, &closed, &grant);
         assert!(load(&path).unwrap().contains_key(&key));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn ending_an_older_share_keeps_a_newer_picks_restore_token() {
+        let path = saved_choices();
+        let grant_a = save_at(
+            &path,
+            "main",
+            Saved {
+                token: Some("token-a".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let grant_b = save_at(
+            &path,
+            "main",
+            Saved {
+                token: Some("token-b".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(grant_a.generation, grant_b.generation);
+        end_share(&path, "main", &AtomicBool::new(false), &grant_a);
+        assert_eq!(
+            load(&path)
+                .unwrap()
+                .get("main")
+                .and_then(|s| s.token.as_deref()),
+            Some("token-b")
+        );
+        end_share(&path, "main", &AtomicBool::new(false), &grant_b);
+        assert!(!load(&path).unwrap().contains_key("main"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn keep_windows_prunes_removed_handoffs_and_preserves_displays() {
+        let path = saved_choices();
+        save_at(&path, "secondary", Saved::default()).unwrap();
+        save_at(&path, "window:kept", Saved::default()).unwrap();
+        let dummy = || {
+            Choice::Portal(Share {
+                remote: None,
+                selected: Selected {
+                    node: 1,
+                    width: 0,
+                    height: 0,
+                    remembered: false,
+                    grant: Grant {
+                        generation: 1,
+                        token: None,
+                    },
+                },
+                cursor: false,
+                on_closed: Arc::default(),
+                closed: Arc::new(AtomicBool::new(false)),
+                stopping: Arc::new(AtomicBool::new(false)),
+                stop: None,
+                done: None,
+                runtime_thread: None,
+            })
+        };
+        {
+            let mut shares = handoff();
+            shares.insert("window:terminal".into(), (1, dummy(), None));
+            shares.insert("window:kept".into(), (2, dummy(), None));
+            shares.insert("main".into(), (3, dummy(), None));
+        }
+        let kept = std::collections::BTreeSet::from(["kept".to_owned()]);
+        keep_windows_at(&path, &kept).unwrap();
+        let saved = load(&path).unwrap();
+        assert!(!saved.contains_key("window:terminal"));
+        assert!(saved.contains_key("window:kept"));
+        assert!(saved.contains_key("main"));
+        assert!(saved.contains_key("secondary"));
+        {
+            let mut shares = handoff();
+            assert!(!shares.contains_key("window:terminal"));
+            assert!(shares.remove("window:kept").is_some());
+            assert!(shares.remove("main").is_some());
+        }
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]
     async fn two_starts_on_one_display_use_successive_restore_tokens() {
         let path = saved_choices();
-        let start = || begin_dialog(&path, "main", Kind::Screen, Asked::Start);
-        let (first, token) = start().await.unwrap();
-        assert_eq!(token.as_deref(), Some("first"));
+        let start = || {
+            begin_dialog(
+                &path,
+                "main",
+                Kind::Screen,
+                Asked::Start,
+                Duration::from_secs(10),
+            )
+        };
+        let (first, grant) = start().await.unwrap();
+        assert_eq!(
+            grant.as_ref().and_then(|g| g.token.as_deref()),
+            Some("first")
+        );
         let mut second = Box::pin(start());
         assert!(futures_util::poll!(&mut second).is_pending());
         let mut choices = load(&path).unwrap();
         choices.get_mut("main").unwrap().token = Some("renewed".into());
         write(&path, &choices).unwrap();
         drop(first);
-        let (_second, token) = second.await.unwrap();
-        assert_eq!(token.as_deref(), Some("renewed"));
+        let (_second, grant) = second.await.unwrap();
+        assert_eq!(
+            grant.as_ref().and_then(|g| g.token.as_deref()),
+            Some("renewed")
+        );
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

@@ -1,0 +1,190 @@
+/// Main loop for the bounded XML 1.0 parser (companion to `xml.blood`).
+namespace isocast_take_qa
+
+priv fn xml_parse(src: [u8], sip: std.crypto.SipKey) -> std.Result<XmlDoc, str> {
+    if src.len() > MAX_NLE_BYTES { return .Err("XML exceeds $MAX_NLE_BYTES-byte limit") }
+    if (try std.bytes.validate_utf8(src)).is_err() { return .Err("XML is not valid UTF-8") }
+    let p = 0u64
+    if src.len() >= 3u64 && src[0u64] == 0xEFu8 && src[1u64] == 0xBBu8 && src[2u64] == 0xBFu8 {
+        p = 3u64
+    }
+    let start_pos = p
+    let doc = XmlDoc { elems: [], attrs: [], root: XML_NONE }
+    let stack: Vec<u64> = []
+    let saw_doctype = false
+    let n = src.len()
+    while p < n {
+        if src[p] != '<' {
+            let lt = std.bytes.find_byte(src, p, n, '<')
+            if stack.is_empty() {
+                if xml_skip_ws(src, p) < lt {
+                    return .Err("unexpected text outside root element at byte $p")
+                }
+            } else {
+                let txt = match xml_unescape_safe(src, p, lt, false) {
+                    .Ok(s) => s, .Err(e) => return .Err(e),
+                }
+                let top = stack[stack.len() - 1u64]
+                // Ignore pure-whitespace indentation once element has children.
+                if doc.elems[top].first_child == XML_NONE || !txt.trim().is_empty() {
+                    doc.elems[top].text.push(txt)
+                }
+            }
+            p = lt
+            continue
+        }
+        if p + 1u64 >= n { return .Err("unterminated '<' at EOF") }
+        let c1 = src[p + 1u64]
+        if c1 == '?' {
+            let is_decl = p + 5u64 <= n && std.bytes.eq(src[p + 2u64..p + 5u64], b"xml")
+                && (p + 5u64 == n || is_xml_ws(src[p + 5u64]) || src[p + 5u64] == '?')
+            if is_decl && p != start_pos {
+                return .Err("XML declaration must appear at start of document")
+            }
+            let end = std.bytes.find(src, p + 2u64, n, b"?>")
+            if end >= n { return .Err("unterminated processing instruction at byte $p") }
+            p = end + 2u64
+        } else if c1 == '!' {
+            if p + 4u64 <= n && src[p + 2u64] == '-' && src[p + 3u64] == '-' {
+                let dd = std.bytes.find(src, p + 4u64, n, b"--")
+                if dd + 2u64 >= n || src[dd + 2u64] != '>' {
+                    return .Err("unterminated comment or '--' inside comment at byte $p")
+                }
+                p = dd + 3u64
+            } else if p + 9u64 <= n && std.bytes.eq(src[p + 2u64..p + 9u64], b"[CDATA[") {
+                if stack.is_empty() { return .Err("CDATA outside root element at byte $p") }
+                let ce = std.bytes.find(src, p + 9u64, n, b"]]>")
+                if ce >= n { return .Err("unterminated CDATA section at byte $p") }
+                for k in (p + 9u64)..ce {
+                    if src[k] == 0u8 { return .Err("NUL byte in CDATA at byte $k") }
+                }
+                let cs = std.text.from_utf8_slice(src[p + 9u64..ce]) ?? ""
+                let top = stack[stack.len() - 1u64]
+                doc.elems[top].text.push(cs)
+                p = ce + 3u64
+            } else if p + 9u64 <= n && std.bytes.eq(src[p + 2u64..p + 9u64], b"DOCTYPE") {
+                // Allow only bare `<!DOCTYPE name>` (no internal subset / ENTITY / SYSTEM / PUBLIC).
+                if !stack.is_empty() || doc.root != XML_NONE || saw_doctype {
+                    return .Err("misplaced or duplicate DOCTYPE at byte $p")
+                }
+                let q = xml_skip_ws(src, p + 9u64)
+                let ne = xml_scan_name(src, q)
+                if ne == q { return .Err("invalid DOCTYPE name at byte $p") }
+                let r = xml_skip_ws(src, ne)
+                if r >= n || src[r] != '>' {
+                    return .Err("DOCTYPE internal subsets and external IDs are forbidden (at byte $p)")
+                }
+                saw_doctype = true
+                p = r + 1u64
+            } else {
+                return .Err("forbidden or malformed XML declaration at byte $p")
+            }
+        } else if c1 == '/' {
+            let ne = xml_scan_name(src, p + 2u64)
+            if ne == p + 2u64 { return .Err("invalid closing tag name at byte $p") }
+            let cname = std.text.from_utf8_slice(src[p + 2u64..ne]) ?? ""
+            let r = xml_skip_ws(src, ne)
+            if r >= n || src[r] != '>' { return .Err("malformed closing tag </$cname> at byte $p") }
+            if stack.is_empty() { return .Err("unexpected closing tag </$cname> at byte $p") }
+            let top = stack.pop() ?? XML_NONE
+            if doc.elems[top].name != cname {
+                return .Err("mismatched closing tag </$cname>, expected </${doc.elems[top].name}>")
+            }
+            p = r + 1u64
+        } else {
+            if stack.is_empty() && doc.root != XML_NONE {
+                return .Err("multiple root elements at byte $p")
+            }
+            if stack.len() >= MAX_XML_DEPTH {
+                return .Err("XML nesting exceeds max depth $MAX_XML_DEPTH")
+            }
+            if doc.elems.len() >= MAX_XML_NODES {
+                return .Err("XML exceeds max element count $MAX_XML_NODES")
+            }
+            let ne = xml_scan_name(src, p + 1u64)
+            if ne == p + 1u64 { return .Err("invalid element name at byte $p") }
+            let ename = std.text.from_utf8_slice(src[p + 1u64..ne]) ?? ""
+            let a_start = doc.attrs.len()
+            let (q, self_close, aerr) = xml_parse_attrs(src, ne, sip, mut doc.attrs)
+            if aerr is .Some(msg) { return .Err(msg) }
+            let a_count = doc.attrs.len() - a_start
+            let ei = doc.elems.len()
+            doc.elems.push(XmlElem {
+                name: move ename, attr_start: a_start, attr_count: a_count,
+                first_child: XML_NONE, last_child: XML_NONE, next_sib: XML_NONE, text: "",
+            })
+            if stack.is_empty() {
+                doc.root = ei
+            } else {
+                let par = stack[stack.len() - 1u64]
+                if doc.elems[par].first_child == XML_NONE {
+                    doc.elems[par].first_child = ei
+                } else {
+                    let prev = doc.elems[par].last_child
+                    doc.elems[prev].next_sib = ei
+                }
+                doc.elems[par].last_child = ei
+            }
+            if !self_close { stack.push(ei) }
+            p = q
+        }
+    }
+    if !stack.is_empty() {
+        let top = stack[stack.len() - 1u64]
+        return .Err("unclosed element <${doc.elems[top].name}> at EOF")
+    }
+    if doc.root == XML_NONE { return .Err("XML document has no root element") }
+    .Ok(doc)
+}
+
+priv fn xml_parse_attrs(
+    src: [u8], start: u64, sip: std.crypto.SipKey, mut attrs: Vec<XmlAttr>,
+) -> (u64, bool, Option<str>) {
+    let n = src.len(); let p = start; let base = attrs.len()
+    let seen_map = std.SecureMap.with_key<str, u8>(sip)
+    while p < n {
+        let ws = xml_skip_ws(src, p)
+        let had_ws = ws > p
+        p = ws
+        if p >= n { return (p, false, .Some("unterminated start tag")) }
+        if src[p] == '>' { return (p + 1u64, false, .None) }
+        if src[p] == '/' {
+            if p + 1u64 < n && src[p + 1u64] == '>' { return (p + 2u64, true, .None) }
+            return (p, false, .Some("expected '>' after '/' at byte $p"))
+        }
+        if !had_ws { return (p, false, .Some("missing whitespace before attribute at byte $p")) }
+        let cnt = attrs.len() - base
+        if cnt >= MAX_ATTRS_PER_ELEM || attrs.len() >= MAX_XML_ATTRS {
+            return (p, false, .Some("XML attribute limit exceeded at byte $p"))
+        }
+        let ne = xml_scan_name(src, p)
+        if ne == p { return (p, false, .Some("invalid attribute name at byte $p")) }
+        let aname = std.text.from_utf8_slice(src[p..ne]) ?? ""
+        let eq = xml_skip_ws(src, ne)
+        if eq >= n || src[eq] != '=' { return (p, false, .Some("expected '=' after attribute '$aname'")) }
+        let qp = xml_skip_ws(src, eq + 1u64)
+        if qp >= n || (src[qp] != '"' && src[qp] != '\'') {
+            return (p, false, .Some("unquoted attribute '$aname' at byte $qp"))
+        }
+        let quote = src[qp]
+        let qe = std.bytes.find_byte(src, qp + 1u64, n, quote)
+        if qe >= n { return (p, false, .Some("unterminated attribute '$aname'")) }
+        let aval = match xml_unescape_safe(src, qp + 1u64, qe, true) {
+            .Ok(s) => s, .Err(e) => return (p, false, .Some(e)),
+        }
+        if cnt == 8u64 {
+            for k in base..attrs.len() { seen_map.insert(attrs[k].name.clone(), 1u8) }
+        }
+        if cnt >= 8u64 {
+            if seen_map.contains_str(aname) { return (p, false, .Some("duplicate attribute '$aname'")) }
+            seen_map.insert(aname.clone(), 1u8)
+        } else {
+            for k in base..attrs.len() {
+                if attrs[k].name == aname { return (p, false, .Some("duplicate attribute '$aname'")) }
+            }
+        }
+        attrs.push(XmlAttr { name: move aname, value: move aval })
+        p = qe + 1u64
+    }
+    (p, false, .Some("unterminated start tag at EOF"))
+}

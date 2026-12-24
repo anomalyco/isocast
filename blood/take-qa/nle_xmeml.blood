@@ -1,0 +1,222 @@
+/// XMEML (FCP7 XML v5, Premiere & Resolve) bounded structural validator.
+namespace isocast_take_qa
+
+priv struct XmFile {
+    pub path: str
+    pub fps: f64
+    pub duration_frames: Option<i64>
+    pub has_def: bool
+}
+
+priv fn xm_rate_fps(doc: XmlDoc, parent: u64, field: str, mut log: IssueLog) -> f64 {
+    let .Some(ri) = xml_child(doc, parent, "rate") else { return 0.0 }
+    let tb_s = xml_child_text(doc, ri, "timebase") ?? ""
+    let tb = std.num.parse_u64(tb_s) ?? 0u64
+    if tb == 0u64 {
+        push_err(mut log, "bad_rate", "$field.rate.timebase", "invalid timebase '$tb_s'")
+        return 0.0
+    }
+    let ntsc_s = std.text.ascii_lower_str(xml_child_text(doc, ri, "ntsc") ?? "false")
+    if ntsc_s == "true" { tb.to_f64() * 1000.0 / 1001.0 } else { tb.to_f64() }
+}
+
+priv fn xm_i64(doc: XmlDoc, parent: u64, tag: str, field: str, mut log: IssueLog) -> Option<i64> {
+    let .Some(s) = xml_child_text(doc, parent, tag) else { return .None }
+    try { .Some(std.num.parse_i64(s)?) } catch {
+        std.Malformed { .. } => { push_err(mut log, "bad_number", "$field.$tag", "invalid integer '$s'"); .None },
+        std.Overflow { .. } => { push_err(mut log, "bad_number", "$field.$tag", "integer overflow '$s'"); .None },
+    }
+}
+
+priv fn check_xmeml(
+    doc: XmlDoc, sip: std.crypto.SipKey,
+    mut rep: NleReport, mut clips: Vec<NleClipRef>, mut log: IssueLog,
+) {
+    let root = doc.root
+    if doc.elems[root].name != "xmeml" {
+        push_err(mut log, "bad_root", "xmeml", "expected <xmeml> root, got <${doc.elems[root].name}>")
+        return
+    }
+    let .Some(seq) = find_descendant(doc, root, "sequence") else {
+        push_err(mut log, "missing_sequence", "xmeml", "missing <sequence>"); return
+    }
+    let seq_fps = xm_rate_fps(doc, seq, "sequence", mut log)
+    if seq_fps <= 0.0 {
+        push_err(mut log, "missing_rate", "sequence.rate", "sequence requires valid positive rate")
+    }
+    if xm_i64(doc, seq, "duration", "sequence", mut log) is .Some(d) {
+        if d < 0i64 { push_err(mut log, "bad_duration", "sequence.duration", "negative duration $d") }
+        else if seq_fps > 0.0 { rep.duration_seconds = finite_opt(d.to_f64() / seq_fps) }
+    }
+    let sc = doc.elems[seq].first_child; let mi = 0u64
+    while sc != XML_NONE {
+        if doc.elems[sc].name == "marker" {
+            rep.marker_count += 1u64
+            let mf = "sequence.marker[$mi]"
+            if xm_i64(doc, sc, "in", mf, mut log) is .Some(mv) {
+                if mv < 0i64 { push_err(mut log, "bad_offset", "$mf.in", "negative marker in $mv") }
+            }
+            if xm_i64(doc, sc, "out", mf, mut log) is .Some(mo) {
+                if mo < -1i64 { push_err(mut log, "bad_offset", "$mf.out", "invalid marker out $mo") }
+            }
+            mi += 1u64
+        }
+        sc = doc.elems[sc].next_sib
+    }
+    let .Some(media) = xml_child(doc, seq, "media") else {
+        push_err(mut log, "missing_media", "sequence", "missing <media>"); return
+    }
+    let file_idx = std.SecureMap.with_key<str, u64>(sip)
+    let files: Vec<XmFile> = []
+    let clip_ids = std.SecureMap.with_key<str, u8>(sip)
+    let link_refs: Vec<(str, str)> = []
+    let aud_idx = std.SecureMap.with_key<str, u64>(sip)
+    let aud_spans: Vec<Vec<NleSpan>> = []
+    if xml_child(doc, media, "video") is .Some(vi) {
+        xm_scan_tracks(doc, vi, false, seq_fps, mut file_idx, mut files,
+            mut clip_ids, mut link_refs, mut aud_idx, mut aud_spans, mut rep, mut clips, mut log)
+    }
+    if xml_child(doc, media, "audio") is .Some(ai) {
+        xm_scan_tracks(doc, ai, true, seq_fps, mut file_idx, mut files,
+            mut clip_ids, mut link_refs, mut aud_idx, mut aud_spans, mut rep, mut clips, mut log)
+    }
+    for (lr, lf) in link_refs {
+        if !clip_ids.contains_str(lr) {
+            push_err(mut log, "broken_link", lf, "linkclipref '$lr' does not match any clipitem id")
+        }
+    }
+    let akeys = aud_idx.keys()
+    for ak in akeys {
+        if aud_idx.get_cloned_str(ak) is .Some(k) {
+            let v = std.mem.replace(mut aud_spans[k], [])
+            rep.duplicate_audio_refs += check_spans_no_overlap(
+                mut v, "duplicate_audio_ref", "audio[$ak]", "duplicate audio ref '$ak'", mut log,
+            )
+        }
+    }
+}
+
+priv fn xm_scan_tracks(
+    doc: XmlDoc, group: u64, is_audio: bool, seq_fps: f64,
+    mut file_idx: std.SecureMap<str, u64>, mut files: Vec<XmFile>,
+    mut clip_ids: std.SecureMap<str, u8>, mut link_refs: Vec<(str, str)>,
+    mut aud_idx: std.SecureMap<str, u64>, mut aud_spans: Vec<Vec<NleSpan>>,
+    mut rep: NleReport, mut clips: Vec<NleClipRef>, mut log: IssueLog,
+) {
+    let kind = if is_audio { "audio" } else { "video" }
+    let tc = doc.elems[group].first_child; let ti = 0u64
+    while tc != XML_NONE {
+        if doc.elems[tc].name == "track" {
+            if is_audio { rep.audio_tracks += 1u64 } else { rep.video_tracks += 1u64 }
+            let tf = "$kind.track[$ti]"
+            let spans: Vec<NleSpan> = []
+            let cc = doc.elems[tc].first_child; let ci = 0u64
+            while cc != XML_NONE {
+                if doc.elems[cc].name == "clipitem" {
+                    rep.clip_count += 1u64
+                    let cf = "$tf.clipitem[$ci]"
+                    let cid = xml_attr(doc, cc, "id") ?? ""
+                    if !cid.is_empty() {
+                        if clip_ids.contains_str(cid) {
+                            push_err(mut log, "duplicate_id", "$cf.id", "duplicate clipitem id '$cid'")
+                        } else { clip_ids.insert(cid.clone(), 1u8) }
+                    }
+                    let cfps = xm_rate_fps(doc, cc, cf, mut log)
+                    let st = xm_i64(doc, cc, "start", cf, mut log) ?? -1i64
+                    let en = xm_i64(doc, cc, "end", cf, mut log) ?? -1i64
+                    let inp = xm_i64(doc, cc, "in", cf, mut log) ?? -1i64
+                    let outp = xm_i64(doc, cc, "out", cf, mut log) ?? -1i64
+                    if st < 0i64 { push_err(mut log, "bad_offset", "$cf.start", "invalid/negative start") }
+                    if en < st { push_err(mut log, "bad_duration", "$cf.end", "end ($en) < start ($st)") }
+                    if inp < 0i64 { push_err(mut log, "bad_offset", "$cf.in", "invalid/negative in") }
+                    if outp < inp { push_err(mut log, "bad_duration", "$cf.out", "out ($outp) < in ($inp)") }
+                    let r_seq = if seq_fps > 0.0 { seq_fps } else { 1.0 }
+                    let lbl = if !cid.is_empty() { cid } else { xml_child_text(doc, cc, "name") ?? cf.clone() }
+                    if st >= 0i64 && en >= st {
+                        spans.push(NleSpan { start: st.to_f64() / r_seq, end: en.to_f64() / r_seq, label: lbl.clone() })
+                    }
+                    let fid = xm_resolve_file(doc, cc, cf, mut file_idx, mut files, mut rep, mut log)
+                    let src_ti = if xml_child(doc, cc, "sourcetrack") is .Some(sti) {
+                        xml_child_text(doc, sti, "trackindex") ?? "1"
+                    } else { "1" }
+                    if is_audio && !fid.is_empty() && st >= 0i64 && en >= st {
+                        let akey = "$fid#$src_ti"
+                        push_bucket(mut aud_idx, mut aud_spans, akey,
+                            NleSpan { start: st.to_f64() / r_seq, end: en.to_f64() / r_seq, label: lbl })
+                    }
+                    if !fid.is_empty() {
+                        if file_idx.get_cloned_str(fid) is .Some(fk) {
+                            let xf = files[fk]
+                            let mfps = if cfps > 0.0 { cfps } else if xf.fps > 0.0 { xf.fps } else { seq_fps }
+                            if xf.duration_frames is .Some(fdur) {
+                                if outp > fdur {
+                                    push_err(mut log, "clip_exceeds_asset", "$cf.out",
+                                        "out ($outp) > file '$fid' duration ($fdur)")
+                                }
+                            }
+                            if mfps > 0.0 && inp >= 0i64 && outp >= inp && clips.len() < MAX_NLE_CLIPS {
+                                clips.push(NleClipRef {
+                                    media_path: xf.path.clone(),
+                                    source_in: inp.to_f64() / mfps,
+                                    duration: (outp - inp).to_f64() / mfps,
+                                    fps_hint: mfps, is_audio, field: cf.clone(),
+                                })
+                            }
+                        }
+                    }
+                    let lc = doc.elems[cc].first_child
+                    while lc != XML_NONE {
+                        if doc.elems[lc].name == "link" {
+                            if xml_child_text(doc, lc, "linkclipref") is .Some(lr) {
+                                if link_refs.len() < MAX_NLE_CLIPS { link_refs.push((move lr, "$cf.link")) }
+                            }
+                        }
+                        lc = doc.elems[lc].next_sib
+                    }
+                    ci += 1u64
+                }
+                cc = doc.elems[cc].next_sib
+            }
+            rep.overlap_count += check_spans_no_overlap(mut spans, "clip_overlap", tf, "overlapping clips on $tf", mut log)
+            ti += 1u64
+        }
+        tc = doc.elems[tc].next_sib
+    }
+}
+
+priv fn xm_resolve_file(
+    doc: XmlDoc, clip: u64, cf: str,
+    mut file_idx: std.SecureMap<str, u64>, mut files: Vec<XmFile>,
+    mut rep: NleReport, mut log: IssueLog,
+) -> str {
+    let .Some(fi) = xml_child(doc, clip, "file") else {
+        push_err(mut log, "missing_file", cf, "clipitem missing <file>"); return ""
+    }
+    let fid = xml_attr(doc, fi, "id") ?? ""
+    if fid.is_empty() { push_err(mut log, "missing_id", "$cf.file", "file missing id"); return "" }
+    let has_url = xml_child(doc, fi, "pathurl").is_some()
+    if file_idx.get_cloned_str(fid) is .Some(k) {
+        if has_url && files[k].has_def {
+            push_warn(mut log, "duplicate_file_def", "$cf.file", "file id '$fid' redefined")
+        }
+        return fid
+    }
+    if !has_url {
+        push_err(mut log, "unknown_ref", "$cf.file", "file ref '$fid' used before definition")
+        return ""
+    }
+    let url = xml_child_text(doc, fi, "pathurl") ?? ""
+    let mp = match decode_media_url(url, false) {
+        .Ok(p) => { rep.media_refs += 1u64; p },
+        .Err(e) => { push_err(mut log, "bad_media_url", "$cf.file.pathurl", e); "" },
+    }
+    let fps = xm_rate_fps(doc, fi, "$cf.file", mut log)
+    let df = xm_i64(doc, fi, "duration", "$cf.file", mut log)
+    if df is .Some(d) {
+        if d < 0i64 { push_err(mut log, "bad_duration", "$cf.file.duration", "negative duration $d") }
+    }
+    let k = files.len()
+    file_idx.insert(fid.clone(), k)
+    files.push(XmFile { path: move mp, fps, duration_frames: df, has_def: true })
+    fid
+}

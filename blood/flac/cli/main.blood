@@ -1,0 +1,201 @@
+/// `isocast-flac` CLI entry point. Every data-printing subcommand supports `--json`
+/// (2-space pretty JSON matching `isocast-cli`).
+namespace isocast_flac
+
+priv const USAGE: str = """
+usage: isocast-flac <command> [options]
+
+commands:
+  encode <in> -o <out.flac>   Stream-encode WAV or raw PCM (s16le/s24le) to .flac
+  decode <in.flac> -o <out>   Decode and verify .flac to WAV or raw PCM
+  verify <in.flac>            Verify .flac CRCs, sample count, and STREAMINFO MD5
+  dfla <in.flac>              Emit/validate 42 B dfLa payload, 50 B box, or 86 B fLaC entry
+  mux-mp4 <in> -o <out.mp4>   Stream-encode WAV/raw PCM into an ISOBMFF fLaC+dfLa MP4
+  check-mp4 <in.mp4>          Validate fLaC+dfLa sample entry and decode every frame
+
+options:
+  -o, --output PATH           Output file path
+  --format FMT                encode/mux-mp4: wav|s16le|s24le (default: wav)
+                              decode: wav|raw (default: wav)
+  --rate HZ                   Raw PCM sample rate (default: 48000)
+  --channels N                Raw PCM channels 1..=8 (default: 2)
+  --dfla PATH                 encode/mux-mp4: also write 42 B dfLa payload to PATH
+  --box                       dfla: emit 50 B dfLa box (with 8 B header)
+  --sample-entry              dfla: emit 86 B fLaC AudioSampleEntry v0 box
+  --no-decode                 check-mp4: validate headers/dfLa without decoding frames
+  --max-bytes N               Max decoded PCM bytes for decode/verify/MD5 (default: 536870912)
+  --json                      Print pretty JSON to stdout
+  -h, --help                  Show this help
+"""
+
+priv struct Args {
+    cmd: str
+    input: Option<str>
+    output: Option<str>
+    format: str
+    rate: u32
+    channels: u32
+    dfla_out: Option<str>
+    as_box: bool
+    as_entry: bool
+    no_decode: bool
+    max_bytes: u64
+    json: bool
+    help: bool
+}
+
+priv fn need_val(argv: [str], i: u64, flag: str) -> str fails { CliError } {
+    if i + 1u64 >= argv.len() { fail err(flag, "missing value for $flag") }
+    argv[i + 1u64].clone()
+}
+
+priv fn parse_u64_flag(flag: str, raw: str) -> u64 fails { CliError } {
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        _ => fail err(flag, "invalid unsigned integer '$raw'"),
+    }
+}
+
+priv fn parse_args(argv: [str]) -> Args fails { CliError } {
+    let a = Args {
+        cmd: "", input: .None, output: .None, format: "wav",
+        rate: 48_000u32, channels: 2u32, dfla_out: .None,
+        as_box: false, as_entry: false, no_decode: false,
+        max_bytes: DEFAULT_MAX_BYTES, json: false, help: false,
+    }
+    if argv.is_empty() { a.help = true; return a }
+    let first = argv[0]
+    if first == "-h" || first == "--help" || first == "help" { a.help = true; return a }
+    a.cmd = first.clone()
+    let i = 1u64
+    while i < argv.len() {
+        let tok = argv[i]
+        if tok == "-h" || tok == "--help" {
+            a.help = true
+            return a
+        } else if tok == "--json" {
+            a.json = true
+        } else if tok == "--box" {
+            a.as_box = true
+        } else if tok == "--sample-entry" {
+            a.as_entry = true
+        } else if tok == "--no-decode" {
+            a.no_decode = true
+        } else if tok == "-o" || tok == "--output" {
+            a.output = .Some(need_val(argv, i, tok)?)
+            i += 1u64
+        } else if tok == "--format" {
+            a.format = need_val(argv, i, tok)?
+            i += 1u64
+        } else if tok == "--dfla" {
+            a.dfla_out = .Some(need_val(argv, i, tok)?)
+            i += 1u64
+        } else if tok == "--rate" {
+            let v = parse_u64_flag(tok, need_val(argv, i, tok)?)?
+            if v > std.u32.MAX.to_u64() { fail err("--rate", "sample rate out of range: $v") }
+            a.rate = v.to_u32()
+            i += 1u64
+        } else if tok == "--channels" {
+            let v = parse_u64_flag(tok, need_val(argv, i, tok)?)?
+            if v > 8u64 { fail err("--channels", "invalid channel count $v (valid: 1..=8)") }
+            a.channels = v.to_u32()
+            i += 1u64
+        } else if tok == "--max-bytes" {
+            a.max_bytes = parse_u64_flag(tok, need_val(argv, i, tok)?)?
+            i += 1u64
+        } else if tok.starts_with("-") {
+            fail err(tok, "unknown flag '$tok' (run with --help for valid options)")
+        } else if a.input.is_none() {
+            a.input = .Some(tok.clone())
+        } else {
+            fail err("args", "unexpected extra positional argument '$tok'")
+        }
+        i += 1u64
+    }
+    a
+}
+
+priv fn emit_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+pub fn dispatch(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = parse_args(argv)?
+        if a.help {
+            std.sys.Stdio.write_out(USAGE)?
+            return 0u8
+        }
+        if a.cmd != "encode" && a.cmd != "decode" && a.cmd != "verify" && a.cmd != "dfla" && a.cmd != "mux-mp4" && a.cmd != "check-mp4" {
+            fail err("command", "unknown command '${a.cmd}' (valid: encode, decode, verify, dfla, mux-mp4, check-mp4)")
+        }
+        let .Some(inp) = a.input else {
+            fail err("input", "missing required input path for '${a.cmd}'")
+        }
+        if a.cmd == "encode" || a.cmd == "mux-mp4" {
+            let .Some(outp) = a.output else {
+                fail err("--output", "missing required -o/--output path for '${a.cmd}'")
+            }
+            let rep = run_encode(inp, outp, a.format, a.rate, a.channels, a.cmd == "mux-mp4", a.dfla_out)?
+            if a.json {
+                emit_line(std.json.encode_pretty(rep))?
+            } else {
+                emit_line("${rep.container}: ${rep.output} (${rep.sample_rate} Hz, ${rep.channels} ch, ${rep.bits_per_sample}-bit, ${rep.samples_per_channel} samples, ${rep.frames} frames, ${rep.pcm_bytes} -> ${rep.output_bytes} B, ratio ${rep.ratio} / ${rep.compression_x}x, md5 ${rep.md5}, allocs ${rep.encode_heap_allocs})")?
+            }
+        } else if a.cmd == "decode" {
+            let .Some(outp) = a.output else {
+                fail err("--output", "missing required -o/--output path for 'decode'")
+            }
+            let rep = run_decode_or_verify(inp, .Some(outp), a.format, a.max_bytes)?
+            if a.json {
+                emit_line(std.json.encode_pretty(rep))?
+            } else {
+                emit_line("decoded: ${rep.path} (${rep.sample_rate} Hz, ${rep.channels} ch, ${rep.bits_per_sample}-bit, ${rep.samples_per_channel} samples, ${rep.pcm_bytes} B, md5 ${rep.md5})")?
+            }
+        } else if a.cmd == "verify" {
+            let rep = run_decode_or_verify(inp, .None, "raw", a.max_bytes)?
+            if a.json {
+                emit_line(std.json.encode_pretty(rep))?
+            } else {
+                emit_line("ok: ${rep.path} (${rep.sample_rate} Hz, ${rep.channels} ch, ${rep.bits_per_sample}-bit, ${rep.samples_per_channel} samples, md5 ${rep.md5})")?
+            }
+        } else if a.cmd == "dfla" {
+            if a.as_box && a.as_entry {
+                fail err("--box", "pass at most one of --box or --sample-entry")
+            }
+            let mode = if a.as_entry { DflaKind.SampleEntry } else if a.as_box { DflaKind.Box } else { DflaKind.Payload }
+            let rep = run_dfla(inp, mode, a.output)?
+            if a.json {
+                emit_line(std.json.encode_pretty(rep))?
+            } else {
+                emit_line("${rep.kind} (${rep.bytes} B, ${rep.sample_rate} Hz, ${rep.channels} ch, ${rep.bits_per_sample}-bit, ${rep.samples_per_channel} samples, md5 ${rep.md5}): ${rep.hex}")?
+            }
+        } else if a.cmd == "check-mp4" {
+            let rep = check_mp4_file(inp, !a.no_decode, a.max_bytes)?
+            if a.json {
+                emit_line(std.json.encode_pretty(rep))?
+            } else {
+                emit_line("ok: ${rep.path} (fLaC ${rep.sample_entry_bytes} B, dfLa ${rep.dfla_box_bytes} B / ${rep.dfla_payload_bytes} B payload, ${rep.sample_rate} Hz, ${rep.channels} ch, ${rep.bits_per_sample}-bit, ${rep.frame_count} frames, decoded ${rep.decoded_samples}, md5_verified=${rep.md5_verified})")?
+            }
+        } else {
+            fail err("command", "unknown command '${a.cmd}' (valid: encode, decode, verify, dfla, mux-mp4, check-mp4)")
+        }
+        0u8
+    } catch {
+        CliError { field, message } => {
+            std.sys.Stdio.eprintln("error: $field: $message")
+            1u8
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: io: $path: ${kind.message()}")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    dispatch(args.view_of())
+}

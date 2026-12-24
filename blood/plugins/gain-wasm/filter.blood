@@ -1,0 +1,322 @@
+/// Flat C-ABI / WASM32 audio filter: gain (dB) -> Cytomic TPT SVF (bypass,
+/// lowpass, highpass, bandpass) -> C1-continuous soft-knee limiter.
+///
+/// Pure polynomial/rational math (no libm imports on `wasm32-unknown-unknown`),
+/// NaN/Inf/denormal-safe, 1..=8 interleaved channels, zero heap allocations in
+/// `configure`, `process`, and `reset`.
+namespace gain_wasm
+
+pub const ABI_VERSION: u32 = 1
+pub const MAX_CHANNELS: u32 = 8
+pub const STATE_FLOATS: u64 = 32
+
+pub const SVF_BYPASS: u32 = 0
+pub const SVF_LOWPASS: u32 = 1
+pub const SVF_HIGHPASS: u32 = 2
+pub const SVF_BANDPASS: u32 = 3
+
+// State layout (32 x f32 = 128 bytes):
+// [0]  magic (1.0 when configured)
+// [1]  channels (1..8)
+// [2]  gain_lin
+// [3]  svf_mode (0..3)
+// [4]  a1
+// [5]  a2
+// [6]  a3
+// [7]  k
+// [8]  ceiling_lin (<= 0.0 disables limiter)
+// [9]  knee_lin (0.5 * ceiling_lin)
+// [10..15] reserved
+// [16..23] ic1eq[0..8]
+// [24..31] ic2eq[0..8]
+
+priv extern service StateSlot {
+    fn ptr() -> std.ffi.MutPtr<f32> = "isogain_state_slot"
+}
+
+/// Accurate range-reduced `exp2(x)` for `x` in `[-120, 120]`, no libm import.
+priv fn fast_exp2(x: f64) -> f64 {
+    let xc = std.f64.clamp(x, -120.0, 120.0)
+    let k_f = std.f64.floor(xc + 0.5)
+    let f = xc - k_f // [-0.5, 0.5]
+    // 2^f = exp(f * ln 2), degree-6 Taylor (max rel err < 2e-7 on [-0.5, 0.5]).
+    let r = f * 0.693_147_180_559_945_3
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_666_666_666_66
+        + r * (0.041_666_666_666_666_664 + r * (0.008_333_333_333_333_333
+        + r * 0.001_388_888_888_888_889)))))
+    let ki = k_f.to_i64()
+    let bits = ((ki + 1023).to_u64()) << 52
+    p * std.f64.from_bits(bits)
+}
+
+/// Convert dB to linear amplitude (`10^(db/20) = 2^(db * log2(10)/20)`).
+pub fn db_to_linear(db: f32) -> f32 {
+    fast_exp2(db.to_f64() * 0.166_096_404_744_368_13).to_f32()
+}
+
+/// Accurate `tan(x)` for `x` in `[0, pi * 0.49]`, no libm import.
+/// Uses `[5/4]` Padé / double-angle reduction via `x <= pi/4`.
+priv fn tan_small(x: f64) -> f64 {
+    // Valid on [0, pi/4]: max rel err < 1e-7.
+    let x2 = x * x
+    let num = x * (945.0 - x2 * (105.0 - x2))
+    let den = 945.0 - x2 * (420.0 - x2 * 15.0)
+    num / den
+}
+
+priv fn fast_tan_pos(x: f64) -> f64 {
+    let q = std.f64.PI * 0.25
+    if x <= q {
+        tan_small(x)
+    } else {
+        let t = tan_small(std.f64.HALF_PI - x)
+        if t < 1.0e-12 { 1.0e12 } else { 1.0 / t }
+    }
+}
+
+priv fn flush_tiny(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || std.f32.abs(x) < 1.0e-20 { 0.0 } else { x }
+}
+
+/// C1-continuous soft-knee limiter: exact identity for `|x| <= knee`,
+/// smooth hyperbolic saturation approaching `ceiling` asymptotically above `knee`.
+priv fn soft_limit(x: f32, knee: f32, ceiling: f32) -> f32 {
+    let ax = std.f32.abs(x)
+    if ax <= knee { return x }
+    let span = ceiling - knee
+    let over = ax - knee
+    let y = knee + (span * over) / (span + over)
+    let clamped = if y > ceiling { ceiling } else { y }
+    if x < 0.0 { -clamped } else { clamped }
+}
+
+/// Configure a caller-supplied 32-float state slice.
+/// Returns `0` on success, `-1` on bad state buffer, `-2` on invalid params.
+/// `ceiling_db > 0.0` disables the soft-limiter; otherwise clamped to `[-24, 0]`.
+pub fn impl_configure(
+    mut st: [f32],
+    sample_rate: u32,
+    channels: u32,
+    gain_db: f32,
+    svf_mode: u32,
+    cutoff_hz: f32,
+    q: f32,
+    ceiling_db: f32,
+) -> i32 {
+    if st.len() < STATE_FLOATS { return -1 }
+    if sample_rate < 8000 || sample_rate > 384_000 { return -2 }
+    if channels == 0 || channels > MAX_CHANNELS { return -2 }
+    if svf_mode > SVF_BANDPASS { return -2 }
+    if !std.f32.is_finite(gain_db) || !std.f32.is_finite(ceiling_db) { return -2 }
+
+    let g_db = std.f32.clamp(gain_db, -60.0, 30.0)
+    let gain_lin = db_to_linear(g_db)
+
+    let a1: f32 = 0.0
+    let a2: f32 = 0.0
+    let a3: f32 = 0.0
+    let k: f32 = 1.414_213_5
+    if svf_mode != SVF_BYPASS {
+        if !std.f32.is_finite(cutoff_hz) || !std.f32.is_finite(q) { return -2 }
+        let sr = sample_rate.to_f64()
+        let fc = std.f64.clamp(cutoff_hz.to_f64(), 10.0, sr * 0.45)
+        let qv = std.f64.clamp(q.to_f64(), 0.25, 16.0)
+        let g = fast_tan_pos(std.f64.PI * fc / sr)
+        let kd = 1.0 / qv
+        let a1d = 1.0 / (1.0 + g * (g + kd))
+        let a2d = g * a1d
+        let a3d = g * a2d
+        a1 = a1d.to_f32()
+        a2 = a2d.to_f32()
+        a3 = a3d.to_f32()
+        k = kd.to_f32()
+    }
+
+    let ceil_lin: f32 = if ceiling_db > 0.0 {
+        0.0
+    } else {
+        db_to_linear(std.f32.clamp(ceiling_db, -24.0, 0.0))
+    }
+
+    let prev_ch = st[1]
+    let prev_mode = st[3]
+    st[0] = 1.0
+    st[1] = channels.to_f32()
+    st[2] = gain_lin
+    st[3] = svf_mode.to_f32()
+    st[4] = a1
+    st[5] = a2
+    st[6] = a3
+    st[7] = k
+    st[8] = ceil_lin
+    st[9] = ceil_lin * 0.5
+    if prev_ch != st[1] || prev_mode != st[3] {
+        for i in 16..32 { st[i] = 0.0 }
+    }
+    0
+}
+
+pub fn impl_reset(mut st: [f32]) {
+    if st.len() < STATE_FLOATS { return }
+    for i in 16..32 { st[i] = 0.0 }
+}
+
+/// Process interleaved `f32` samples in place. Zero heap allocations.
+pub fn impl_process(mut st: [f32], mut samples: [f32]) -> i32 {
+    if st.len() < STATE_FLOATS { return -1 }
+    if st[0] != 1.0 { return -3 }
+    let ch = st[1].to_u64()
+    if ch == 0 || ch > MAX_CHANNELS.to_u64() { return -3 }
+    let n = samples.len()
+    let gain = st[2]
+    let mode = st[3].to_u32()
+    let a1 = st[4]
+    let a2 = st[5]
+    let a3 = st[6]
+    let k = st[7]
+    let ceil_lin = st[8]
+    let knee_lin = st[9]
+
+    let c: u64 = 0
+    for i in 0..n {
+        let raw = samples[i]
+        let x = if std.f32.is_finite(raw) { raw * gain } else { 0.0 }
+        let y = if mode == SVF_BYPASS {
+            x
+        } else {
+            let ic1 = st[16 + c]
+            let ic2 = st[24 + c]
+            let v3 = x - ic2
+            let v1 = a1 * ic1 + a2 * v3
+            let v2 = ic2 + a2 * ic1 + a3 * v3
+            st[16 + c] = flush_tiny(2.0 * v1 - ic1)
+            st[24 + c] = flush_tiny(2.0 * v2 - ic2)
+            if mode == SVF_LOWPASS {
+                v2
+            } else if mode == SVF_HIGHPASS {
+                x - k * v1 - v2
+            } else {
+                k * v1
+            }
+        }
+        let out = if ceil_lin > 0.0 { soft_limit(y, knee_lin, ceil_lin) } else { y }
+        samples[i] = flush_tiny(out)
+        c += 1
+        if c == ch { c = 0 }
+    }
+    0
+}
+
+@export("abi_version")
+pub fn c_abi_version() -> u32 { ABI_VERSION }
+
+@export("latency")
+pub fn c_latency() -> u32 { 0 }
+
+@export("state_floats")
+pub fn c_state_floats() -> u32 { STATE_FLOATS.to_u32() }
+
+/// Multi-instance exports (caller-owned `state` slice, zero `std.Unsafe`).
+@export("configure_state")
+pub fn c_configure_state(
+    mut state: [f32],
+    sample_rate: u32,
+    channels: u32,
+    gain_db: f32,
+    svf_mode: u32,
+    cutoff_hz: f32,
+    q: f32,
+    ceiling_db: f32,
+) -> i32 {
+    impl_configure(mut state, sample_rate, channels, gain_db, svf_mode, cutoff_hz, q, ceiling_db)
+}
+
+@export("process_state")
+pub fn c_process_state(mut state: [f32], mut samples: [f32]) -> i32 {
+    impl_process(mut state, mut samples)
+}
+
+@export("reset_state")
+pub fn c_reset_state(mut state: [f32]) {
+    impl_reset(mut state)
+}
+
+/// Single-instance flat-WASM exports: `configure(...)`, `process(ptr, len)`, `reset()`.
+@export("configure")
+pub fn c_configure(
+    sample_rate: u32,
+    channels: u32,
+    gain_db: f32,
+    svf_mode: u32,
+    cutoff_hz: f32,
+    q: f32,
+    ceiling_db: f32,
+) -> i32 {
+    provide { StateSlot, std.Unsafe } {
+        let p = StateSlot.ptr()
+        let st: [f32; 32] = [0.0; 32]
+        for i in 0..32 { st[i] = p.read_at(i) }
+        let rc = impl_configure(mut st, sample_rate, channels, gain_db, svf_mode, cutoff_hz, q, ceiling_db)
+        for i in 0..32 { p.write_at(i, st[i]) }
+        rc
+    }
+}
+
+@export("process")
+pub fn c_process(mut samples: [f32]) -> i32 {
+    provide { StateSlot, std.Unsafe } {
+        let p = StateSlot.ptr()
+        let st: [f32; 32] = [0.0; 32]
+        for i in 0..32 { st[i] = p.read_at(i) }
+        let rc = impl_process(mut st, mut samples)
+        for i in 16..32 { p.write_at(i, st[i]) }
+        rc
+    }
+}
+
+@export("reset")
+pub fn c_reset() {
+    provide { StateSlot, std.Unsafe } {
+        let p = StateSlot.ptr()
+        for i in 16..32 { p.write_at(i, 0.0) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn process_noalloc(mut st: [f32], mut buf: [f32]) -> i32 {
+    impl_process(mut st, mut buf)
+}
+
+test "gain, SVF lowpass, soft-limiter, NaN safety, and zero heap allocs" {
+    let st: [f32; 32] = [0.0; 32]
+    // -6 dB gain, bypass SVF, limiter off.
+    assert impl_configure(mut st, 48_000, 2, -6.0, SVF_BYPASS, 1000.0, 0.707, 1.0) == 0
+    let buf: [f32; 4] = [1.0, -0.5, std.f32.NAN, std.f32.INFINITY]
+    let a0 = std.perf.heap_allocs()
+    assert process_noalloc(mut st, mut buf) == 0
+    assert std.perf.heap_allocs() == a0
+    assert std.f32.abs(buf[0] - 0.501_187) < 0.000_1
+    assert std.f32.abs(buf[1] + 0.250_594) < 0.000_1
+    assert buf[2] == 0.0 && buf[3] == 0.0
+
+    // Soft-limiter at 0 dBFS: +24 dB never exceeds 1.0, small signal untouched.
+    assert impl_configure(mut st, 48_000, 1, 0.0, SVF_BYPASS, 1000.0, 0.707, 0.0) == 0
+    let lim: [f32; 4] = [0.25, -0.25, 10.0, -10.0]
+    assert process_noalloc(mut st, mut lim) == 0
+    assert std.f32.abs(lim[0] - 0.25) < 1.0e-6
+    assert lim[2] > 0.5 && lim[2] <= 1.0
+    assert lim[3] < -0.5 && lim[3] >= -1.0
+
+    // Lowpass at 1 kHz attenuates Nyquist-alternating signal strongly.
+    assert impl_configure(mut st, 48_000, 1, 0.0, SVF_LOWPASS, 1000.0, 0.707, 1.0) == 0
+    let hi: [f32; 64] = [0.0; 64]
+    for i in 0..64 { hi[i] = if i % 2 == 0 { 1.0 } else { -1.0 } }
+    assert process_noalloc(mut st, mut hi) == 0
+    assert std.f32.abs(hi[63]) < 0.05
+    impl_reset(mut st)
+    assert st[16] == 0.0 && st[24] == 0.0
+
+    // Invalid params rejected.
+    assert impl_configure(mut st, 0, 2, 0.0, 0, 1000.0, 0.7, 0.0) == -2
+    assert impl_configure(mut st, 48_000, 9, 0.0, 0, 1000.0, 0.7, 0.0) == -2
+}

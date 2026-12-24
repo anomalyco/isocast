@@ -1,0 +1,372 @@
+/// `status`, `overview`, `get`, `apply`, and `cover` subcommands.
+namespace isocast_ctl
+
+priv const IDLE_STATUS_JSON: str = "{\"state\":\"idle\",\"finalizing\":false,\"files\":[],\"streams\":[],\"interrupted\":[],\"interrupted_streams\":[],\"canvases\":[],\"audio_alerts\":[],\"vertical_streams\":[],\"zoomed\":[],\"daemon\":null}"
+
+priv fn cmd_status(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    if args.len() > 0 { return usage_err("status: unexpected argument \"${args[0]}\"") }
+    let r = call_no_params(mut ctx, "status")
+    if !r.ok {
+        if r.not_running {
+            if ctx.g.json {
+                let b = std.bytes.Bytes.new()
+                b.push_str(IDLE_STATUS_JSON)
+                return emit_json(mut ctx, b.view_of(), false)
+            }
+            let p = ctx.conn.path.clone()
+            return stdout_str("State: idle (isocastd is not running at $p)\n")
+        }
+        return emit_rpc_err(mut ctx, r)
+    }
+    if ctx.g.json { return emit_json(mut ctx, r.result.view_of(), false) }
+    let doc = match parse_doc(r.result.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let s = doc.root()
+    let out = std.text.with_capacity(256)
+    let state = j_str(s, "state")
+    let sc = j_str(s, "scene")
+    let pr = j_str(s, "preview")
+    out.push("State: $state")
+    if j_bool(s, "finalizing", false) { out.push(" (finalizing)") }
+    if !sc.is_empty() { out.push("  Scene: $sc") }
+    if !pr.is_empty() { out.push("  Preview: $pr") }
+    out.push("\n")
+    if s.get("cover") is .Some(cv) && cv.is_object() && j_bool(cv, "on", false) {
+        push_cover_text(mut out, cv)
+    }
+    let sess = j_str(s, "session")
+    if !sess.is_empty() { out.push("Session: $sess\n") }
+    if s.get("streams") is .Some(sv) && sv.is_array() && sv.len() > 0 {
+        let it = sv.elems()
+        while it.next(sv) is .Some(el) { push_stream_line(mut out, el) }
+    } else if s.get("stream") is .Some(st) && st.is_object() {
+        push_stream_line(mut out, st)
+    }
+    if s.get("replay") is .Some(rv) && rv.is_object() && j_str(rv, "state") != "off" {
+        push_replay_text(mut out, rv)
+    }
+    let lerr = j_str(s, "last_error")
+    if !lerr.is_empty() { out.push("Last error: $lerr\n") }
+    emit_text(mut ctx, out)
+}
+
+priv fn cmd_overview(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    if args.len() > 0 { return usage_err("overview: unexpected argument \"${args[0]}\"") }
+    let r = call_no_params(mut ctx, "overview")
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    if ctx.g.json { return emit_json(mut ctx, r.result.view_of(), false) }
+    let doc = match parse_doc(r.result.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let ov = doc.root()
+    let out = std.text.with_capacity(512)
+    let rev = j_u64(ov, "revision", 0)
+    let state = j_str(ov, "state")
+    let eng = if j_bool(ov, "engine_running", false) { "running" } else { "idle" }
+    let sc = j_str(ov, "scene")
+    let sc_s = if sc.is_empty() { "none" } else { sc }
+    out.push("Revision: $rev  State: $state  Engine: $eng  Scene: $sc_s\n")
+    if ov.get("cover") is .Some(cv) && cv.is_object() { push_cover_text(mut out, cv) }
+    if ov.get("canvas") is .Some(ca) && ca.is_object() {
+        out.push("Canvas: ${j_u64(ca, "width", 0)}x${j_u64(ca, "height", 0)} @ ${j_u64(ca, "fps", 0)} fps\n")
+    }
+    if ov.get("scenes") is .Some(sv) && sv.is_array() {
+        out.push("Scenes (${sv.len()}): ")
+        let first = true
+        let it = sv.elems()
+        while it.next(sv) is .Some(el) {
+            if !first { out.push(", ") }
+            first = false
+            out.push(j_str(el, "id"))
+        }
+        out.push("\n")
+    }
+    if ov.get("sources") is .Some(srcv) && srcv.is_array() {
+        let it = srcv.elems()
+        while it.next(srcv) is .Some(el) {
+            let st = j_str(el, "state")
+            let sts = if st.is_empty() { "idle" } else { st }
+            out.push("  source ${j_str(el, "id")} (${j_str(el, "kind")}) [$sts]\n")
+        }
+    }
+    if ov.get("problems") is .Some(pv) && pv.is_array() {
+        let it = pv.elems()
+        while it.next(pv) is .Some(el) {
+            out.push("  problem: ${j_str(el, "what")}\n")
+        }
+    }
+    emit_text(mut ctx, out)
+}
+
+priv fn cmd_get(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let resolved = false
+    let canvas = "main"
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--resolved" {
+            resolved = true
+            i += 1
+        } else if a == "--canvas" {
+            if i + 1 >= args.len() { return usage_err("get: --canvas requires a canvas id") }
+            canvas = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--canvas=") {
+            canvas = a[9..a.len()].clone()
+            i += 1
+        } else {
+            return usage_err("get: unknown argument \"$a\" (valid: --resolved, --canvas ID, --json)")
+        }
+    }
+    if !valid_canvas(canvas) {
+        return usage_err("get --canvas: \"$canvas\" must match [a-z0-9-]{1,32}")
+    }
+    if !resolved && canvas != "main" {
+        return usage_err("get --canvas: requires --resolved (the setup itself is always returned whole)")
+    }
+    let r = if resolved {
+        let p = std.bytes.Bytes.new()
+        p.push_str("{\"resolved\":true,\"canvas\":")
+        std.json.push_str(mut p, canvas)
+        p.push_byte('}')
+        call_params(mut ctx, "get", p.view_of(), false)
+    } else {
+        call_no_params(mut ctx, "get")
+    }
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    if ctx.g.json { return emit_json(mut ctx, r.result.view_of(), false) }
+    // Human output: pretty-printed scrubbed JSON (no TOML serializer in ctl).
+    match emit_json_raw(mut ctx, r.result.view_of(), false, true) {
+        .Ok(_) => EXIT_OK,
+        .Err(m) => emit_err(mut ctx, m, EXIT_ERR),
+    }
+}
+
+priv fn cmd_apply(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let file = ""
+    let has_patch = false
+    let patch_arg = ""
+    let has_rev = false
+    let rev: u64 = 0
+    let live = false
+    let has_msg = false
+    let msg = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--checked" || a == "--dry-run" || a == "--no-pictures"
+            || a == "--wait-seconds" || a.starts_with("--wait-seconds=")
+            || a == "--contact-sheet" || a.starts_with("--contact-sheet=")
+        {
+            return delegate_exec(ctx.g, false, false)
+        } else if a == "--live" {
+            live = true
+            i += 1
+        } else if a == "--patch" {
+            if i + 1 >= args.len() { return usage_err("apply: --patch requires JSON or -") }
+            has_patch = true
+            patch_arg = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--patch=") {
+            has_patch = true
+            patch_arg = a[8..a.len()].clone()
+            i += 1
+        } else if a == "--revision" || a.starts_with("--revision=") {
+            let rv = if a == "--revision" {
+                if i + 1 >= args.len() { return usage_err("apply: --revision requires an integer") }
+                i += 2
+                args[i - 1].clone()
+            } else {
+                i += 1
+                a[11..a.len()].clone()
+            }
+            rev = std.num.parse_u64(rv) catch {
+                std.Malformed { .. } => return usage_err("apply --revision: \"$rv\" is not an unsigned integer"),
+                std.Overflow { .. } => return usage_err("apply --revision: \"$rv\" overflows u64"),
+            }
+            has_rev = true
+        } else if a == "-m" || a == "--message" {
+            if i + 1 >= args.len() { return usage_err("apply: --message requires text") }
+            has_msg = true
+            msg = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--message=") {
+            has_msg = true
+            msg = a[10..a.len()].clone()
+            i += 1
+        } else if a == "-" || !a.starts_with("-") {
+            if !file.is_empty() { return usage_err("apply: give only one setup FILE") }
+            file = a.clone()
+            i += 1
+        } else {
+            return usage_err("apply: unknown flag \"$a\" (valid: --patch, --revision, --live, -m/--message, --checked, --json)")
+        }
+    }
+    if file.ends_with(".toml") { return delegate_exec(ctx.g, false, false) }
+    if (file.is_empty() && !has_patch) || (!file.is_empty() && has_patch) {
+        return usage_err("apply: give either a JSON setup FILE (or -) or --patch JSON, not both")
+    }
+    if !has_rev {
+        return usage_err("apply: --revision is required (read it from `isocast-ctl get --json`, use 0 if empty, or pass --checked)")
+    }
+    let body = if has_patch {
+        if patch_arg == "-" {
+            match read_stdin_bounded(MAX_MSG_BYTES) {
+                .Ok(b) => b,
+                .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+            }
+        } else {
+            let b = std.bytes.Bytes.with_capacity(patch_arg.len())
+            b.push_str(patch_arg)
+            b
+        }
+    } else if file == "-" {
+        match read_stdin_bounded(MAX_MSG_BYTES) {
+            .Ok(b) => b,
+            .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+        }
+    } else {
+        std.sys.Fs.read_regular_bounded(file, MAX_MSG_BYTES) catch {
+            e => return emit_err(mut ctx, "apply: cannot read $file: ${e.kind.message()}", EXIT_ERR),
+        }
+    }
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(body.view_of(), opts) catch {
+        b => {
+            body.zeroize()
+            return usage_err("apply: invalid JSON at byte ${b.offset()}")
+        },
+    }
+    let sens = match check_and_learn_json(mut ctx.scrub, doc.root(), false, 0) {
+        .Ok(s) => s,
+        .Err(e) => {
+            body.zeroize()
+            return usage_err("apply: $e")
+        },
+    }
+    let p = std.bytes.Bytes.with_capacity(body.len() + 128)
+    p.push_str("{\"revision\":")
+    p.push_u64(rev)
+    if !ctx.g.by.is_empty() {
+        p.push_str(",\"by\":")
+        std.json.push_str(mut p, ctx.g.by)
+    }
+    if live { p.push_str(",\"live\":true") }
+    if has_msg {
+        p.push_str(",\"message\":")
+        std.json.push_str(mut p, msg)
+    }
+    p.push_str(if has_patch { ",\"patch\":" } else { ",\"setup\":" })
+    push_compact_json(doc.root().raw_bytes(), mut p)
+    p.push_byte('}')
+    if sens { body.zeroize() }
+    let r = call_params(mut ctx, "apply", p.view_of(), sens)
+    if sens { p.zeroize() }
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    if ctx.g.json { return emit_json(mut ctx, r.result.view_of(), false) }
+    let ad = match parse_doc(r.result.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let out = std.text.with_capacity(128)
+    push_applied_text(mut out, ad.root())
+    emit_text(mut ctx, out)
+}
+
+priv fn cmd_cover(mut ctx: Ctx, args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    let sub = if args.len() == 0 { "status" } else { args[0] }
+    let reason = ""
+    let has_reason = false
+    let i: u64 = if args.len() == 0 { 0 } else { 1 }
+    while i < args.len() {
+        let a = args[i]
+        if (sub == "on" || sub == "toggle") && a == "--reason" {
+            if i + 1 >= args.len() { return usage_err("cover $sub: --reason requires text") }
+            has_reason = true
+            reason = args[i + 1].clone()
+            i += 2
+        } else if (sub == "on" || sub == "toggle") && a.starts_with("--reason=") {
+            has_reason = true
+            reason = a[9..a.len()].clone()
+            i += 1
+        } else {
+            return usage_err("cover $sub: unknown argument \"$a\"")
+        }
+    }
+    if sub == "status" {
+        let r = call_no_params(mut ctx, "status")
+        if !r.ok { return emit_rpc_err(mut ctx, r) }
+        let doc = match parse_doc(r.result.view_of()) {
+            .Ok(d) => d,
+            .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+        }
+        let .Some(cv) = doc.root().get("cover") else {
+            return emit_err(mut ctx, "this engine is older than `cover`; update and restart it", EXIT_ERR)
+        }
+        if cv.is_null() {
+            return emit_err(mut ctx, "this engine is older than `cover`; update and restart it", EXIT_ERR)
+        }
+        if ctx.g.json { return emit_json(mut ctx, cv.raw_bytes(), false) }
+        let out = std.text.with_capacity(128)
+        push_cover_text(mut out, cv)
+        return emit_text(mut ctx, out)
+    }
+    let want_on = if sub == "on" {
+        true
+    } else if sub == "off" {
+        false
+    } else if sub == "toggle" {
+        let sr = call_no_params(mut ctx, "status")
+        if !sr.ok { return emit_rpc_err(mut ctx, sr) }
+        let sd = match parse_doc(sr.result.view_of()) {
+            .Ok(d) => d,
+            .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+        }
+        let cur = if sd.root().get("cover") is .Some(cv) && cv.is_object() {
+            j_bool(cv, "on", false)
+        } else {
+            return emit_err(mut ctx, "this engine is older than `cover`; update and restart it", EXIT_ERR)
+        }
+        !cur
+    } else {
+        return usage_err("cover: unknown subcommand \"$sub\" (valid: on, off, toggle, status)")
+    }
+    let p = std.bytes.Bytes.new()
+    p.push_str(if want_on { "{\"on\":true" } else { "{\"on\":false" })
+    if want_on && has_reason {
+        p.push_str(",\"reason\":")
+        std.json.push_str(mut p, reason)
+    }
+    p.push_byte('}')
+    let r = call_params(mut ctx, "cover", p.view_of(), false)
+    if !r.ok { return emit_rpc_err(mut ctx, r) }
+    if ctx.g.json { return emit_json(mut ctx, r.result.view_of(), false) }
+    let doc = match parse_doc(r.result.view_of()) {
+        .Ok(d) => d,
+        .Err(e) => return emit_err(mut ctx, e, EXIT_ERR),
+    }
+    let out = std.text.with_capacity(128)
+    if doc.root().get("cover") is .Some(cv) && cv.is_object() {
+        push_cover_text(mut out, cv)
+    }
+    if doc.root().get("warnings") is .Some(wv) && wv.is_array() {
+        let it = wv.elems()
+        while it.next(wv) is .Some(el) {
+            stderr_line("warning: ${el.as_str() ?? ""}")
+        }
+    }
+    emit_text(mut ctx, out)
+}

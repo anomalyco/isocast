@@ -1,0 +1,234 @@
+/// OpenTimelineIO (`.otio`) bounded structural validator and `check-nle` driver.
+namespace isocast_take_qa
+
+priv fn otio_rat_time(n: std.json.DocNode, field: str, mut log: IssueLog) -> Option<(f64, f64)> {
+    if !n.is_object() { push_err(mut log, "bad_type", field, "expected RationalTime object"); return .None }
+    let rate: Option<f64> = if n.get("rate") is .Some(rv) { rv.as_f64() } else { .None }
+    let val: Option<f64> = if n.get("value") is .Some(vv) { vv.as_f64() } else { .None }
+    let .Some(r) = rate else { push_err(mut log, "bad_rate", "$field.rate", "missing/invalid rate"); return .None }
+    let .Some(v) = val else { push_err(mut log, "bad_number", "$field.value", "missing/invalid value"); return .None }
+    if !std.f64.is_finite(r) || r <= 0.0 {
+        push_err(mut log, "bad_rate", "$field.rate", "rate must be finite and > 0"); return .None
+    }
+    if !std.f64.is_finite(v) || v < 0.0 {
+        push_err(mut log, "bad_number", "$field.value", "value must be finite and >= 0"); return .None
+    }
+    let sec = v / r
+    if !std.f64.is_finite(sec) {
+        push_err(mut log, "bad_number", field, "non-finite RationalTime seconds"); return .None
+    }
+    .Some((sec, r))
+}
+
+priv fn otio_range(n: std.json.DocNode, field: str, mut log: IssueLog) -> Option<(f64, f64, f64)> {
+    if !n.is_object() { push_err(mut log, "bad_type", field, "expected TimeRange object"); return .None }
+    let .Some(sn) = n.get("start_time") else {
+        push_err(mut log, "missing_field", "$field.start_time", "missing start_time"); return .None
+    }
+    let .Some(dn) = n.get("duration") else {
+        push_err(mut log, "missing_field", "$field.duration", "missing duration"); return .None
+    }
+    let st = otio_rat_time(sn, "$field.start_time", mut log)
+    let du = otio_rat_time(dn, "$field.duration", mut log)
+    match (st, du) {
+        (.Some((s, _)), .Some((d, r))) => .Some((s, d, r)),
+        _ => .None,
+    }
+}
+
+priv fn check_otio(
+    raw: [u8], sip: std.crypto.SipKey,
+    mut rep: NleReport, mut clips: Vec<NleClipRef>, mut log: IssueLog,
+) {
+    let opts = std.json.ParseOptions { max_depth: MAX_OTIO_DEPTH, surrogates: .Reject }
+    let doc = try {
+        std.json.Doc.parse_bytes_with(raw, opts)?
+    } catch {
+        b => { push_err(mut log, "invalid_json", "otio", b.format_in(raw)); return },
+    }
+    let root = doc.root()
+    if !root.is_object() { push_err(mut log, "bad_type", "otio", "root must be JSON object"); return }
+    if check_no_dup_keys(root, sip, 0u64, MAX_OTIO_DEPTH) is .Some(msg) {
+        push_err(mut log, "duplicate_json_key", "otio", msg); return
+    }
+    let schema = j_req_str(root, "OTIO_SCHEMA", "otio", mut log)
+    if !schema.starts_with("Timeline.") {
+        push_err(mut log, "bad_root", "otio.OTIO_SCHEMA", "expected Timeline.*, got '$schema'"); return
+    }
+    if root.get("global_start_time") is .Some(gs) {
+        if !gs.is_null() { let _ = otio_rat_time(gs, "otio.global_start_time", mut log) }
+    }
+    let .Some(stack) = root.get("tracks") else {
+        push_err(mut log, "missing_field", "otio.tracks", "missing tracks Stack"); return
+    }
+    if !stack.is_object() { push_err(mut log, "bad_type", "otio.tracks", "expected object"); return }
+    if stack.get("markers") is .Some(ma) {
+        if ma.is_array() {
+            rep.marker_count = ma.len()
+            let mit = ma.elems(); let mi = 0u64
+            while mit.next(ma) is .Some(mk) {
+                if mk.is_object() {
+                    if mk.get("marked_range") is .Some(mr) {
+                        let _ = otio_range(mr, "otio.tracks.markers[$mi].marked_range", mut log)
+                    }
+                }
+                mi += 1u64
+            }
+        }
+    }
+    let .Some(ch) = stack.get("children") else {
+        push_err(mut log, "missing_field", "otio.tracks.children", "missing children"); return
+    }
+    if !ch.is_array() { push_err(mut log, "bad_type", "otio.tracks.children", "expected array"); return }
+    let seen_media = std.SecureMap.with_key<str, u8>(sip)
+    let aud_idx = std.SecureMap.with_key<str, u64>(sip)
+    let aud_spans: Vec<Vec<NleSpan>> = []
+    let max_dur = 0.0
+    let tit = ch.elems(); let ti = 0u64
+    while tit.next(ch) is .Some(tr) {
+        let tf = "tracks[$ti]"
+        if !tr.is_object() { push_err(mut log, "bad_type", tf, "expected Track object"); ti += 1u64; continue }
+        let ts = j_req_str(tr, "OTIO_SCHEMA", tf, mut log)
+        if !ts.starts_with("Track.") { ti += 1u64; continue }
+        let kind = j_req_str(tr, "kind", tf, mut log)
+        let is_aud = kind == "Audio"
+        if is_aud { rep.audio_tracks += 1u64 } else if kind == "Video" { rep.video_tracks += 1u64 }
+        else { push_warn(mut log, "unknown_track_kind", "$tf.kind", "unknown kind '$kind'") }
+        let .Some(items) = tr.get("children") else { ti += 1u64; continue }
+        if !items.is_array() { push_err(mut log, "bad_type", "$tf.children", "expected array"); ti += 1u64; continue }
+        let cursor = 0.0; let prev_dur = 0.0; let need_next_min = 0.0
+        let iit = items.elems(); let ii = 0u64
+        while iit.next(items) is .Some(item) {
+            let cf = "$tf.children[$ii]"
+            if !item.is_object() { push_err(mut log, "bad_type", cf, "expected object"); ii += 1u64; continue }
+            let isch = j_req_str(item, "OTIO_SCHEMA", cf, mut log)
+            if isch.starts_with("Transition.") {
+                if item.get("in_offset") is .Some(io) {
+                    if otio_rat_time(io, "$cf.in_offset", mut log) is .Some((iv, _)) {
+                        if iv > prev_dur + 1.0e-6 {
+                            rep.overlap_count += 1u64
+                            push_err(mut log, "clip_overlap", "$cf.in_offset", "transition in_offset exceeds previous item")
+                        }
+                    }
+                }
+                if item.get("out_offset") is .Some(oo) {
+                    if otio_rat_time(oo, "$cf.out_offset", mut log) is .Some((ov, _)) { need_next_min = ov }
+                }
+                ii += 1u64; continue
+            }
+            let sr: Option<(f64, f64, f64)> = if item.get("source_range") is .Some(srn) {
+                if srn.is_null() { .None } else { otio_range(srn, "$cf.source_range", mut log) }
+            } else { .None }
+            let (sin, dur, fps) = sr ?? (0.0, 0.0, 0.0)
+            if need_next_min > 0.0 && dur + 1.0e-6 < need_next_min {
+                rep.overlap_count += 1u64
+                push_err(mut log, "clip_overlap", cf, "transition out_offset exceeds next item")
+            }
+            need_next_min = 0.0
+            if isch.starts_with("Clip.") {
+                rep.clip_count += 1u64
+                if sr.is_none() { push_err(mut log, "missing_field", "$cf.source_range", "clip missing source_range") }
+                otio_check_clip_ref(item, cf, is_aud, cursor, sin, dur, fps,
+                    mut seen_media, mut aud_idx, mut aud_spans, mut clips, mut log)
+            }
+            cursor = finite_or_zero(cursor + dur); prev_dur = dur; ii += 1u64
+        }
+        if cursor > max_dur { max_dur = cursor }
+        ti += 1u64
+    }
+    rep.media_refs = seen_media.len()
+    rep.duration_seconds = .Some(max_dur)
+    let akeys = aud_idx.keys()
+    for ak in akeys {
+        if aud_idx.get_cloned_str(ak) is .Some(k) {
+            let v = std.mem.replace(mut aud_spans[k], [])
+            rep.duplicate_audio_refs += check_spans_no_overlap(
+                mut v, "duplicate_audio_ref", "audio[$ak]", "duplicate audio ref '$ak'", mut log,
+            )
+        }
+    }
+}
+
+priv fn otio_check_clip_ref(
+    item: std.json.DocNode, cf: str, is_aud: bool, t0: f64, sin: f64, dur: f64, fps: f64,
+    mut seen_media: std.SecureMap<str, u8>, mut aud_idx: std.SecureMap<str, u64>,
+    mut aud_spans: Vec<Vec<NleSpan>>, mut clips: Vec<NleClipRef>, mut log: IssueLog,
+) {
+    let key = j_opt_str(item, "active_media_reference_key", cf, mut log) ?? "DEFAULT_MEDIA"
+    let mref: Option<std.json.DocNode> = if item.get("media_references") is .Some(mrs) {
+        if mrs.is_object() { mrs.get(key) } else { .None }
+    } else { item.get("media_reference") }
+    let .Some(mr) = mref else {
+        push_err(mut log, "missing_media_ref", cf, "clip missing media reference '$key'"); return
+    }
+    if !mr.is_object() { push_err(mut log, "bad_type", "$cf.media_reference", "expected object"); return }
+    let ms = j_opt_str(mr, "OTIO_SCHEMA", "$cf.media_reference", mut log) ?? ""
+    if !ms.starts_with("ExternalReference.") { return }
+    let raw_url = j_req_str(mr, "target_url", "$cf.media_reference", mut log)
+    let mp = match decode_media_url(raw_url, true) {
+        .Ok(p) => { seen_media.insert(p.clone(), 1u8); p },
+        .Err(e) => { push_err(mut log, "bad_media_url", "$cf.target_url", e); "" },
+    }
+    if mr.get("available_range") is .Some(ar) {
+        if !ar.is_null() {
+            if otio_range(ar, "$cf.available_range", mut log) is .Some((as_, ad, afps)) {
+                let rf = if afps > 0.0 { afps } else { fps }
+                let tol = if rf > 0.0 { 0.5 / rf + 1.0e-4 } else { 1.0e-4 }
+                if sin + dur > as_ + ad + tol {
+                    push_err(mut log, "clip_exceeds_asset", cf,
+                        "source_range end (${fmt_sec(sin + dur)}s) > available_range (${fmt_sec(as_ + ad)}s)")
+                }
+            }
+        }
+    }
+    if is_aud && !mp.is_empty() {
+        let atr = if item.get("metadata") is .Some(md) {
+            if md.is_object() {
+                if md.get("isocast") is .Some(im) {
+                    if im.is_object() { j_opt_u64(im, "audio_track", "$cf.metadata.isocast", mut log) ?? 0u64 }
+                    else { 0u64 }
+                } else { 0u64 }
+            } else { 0u64 }
+        } else { 0u64 }
+        let lbl = j_opt_str(item, "name", cf, mut log) ?? cf.clone()
+        push_bucket(mut aud_idx, mut aud_spans, "$mp#$atr", NleSpan { start: t0, end: t0 + dur, label: lbl })
+    }
+    if !mp.is_empty() && clips.len() < MAX_NLE_CLIPS {
+        clips.push(NleClipRef { media_path: move mp, source_in: sin, duration: dur, fps_hint: fps, is_audio: is_aud, field: cf.clone() })
+    }
+}
+
+priv fn check_nle_path(path: str, take_dir: Option<str>, strict: bool) -> NleReport
+    needs { std.sys.Fs, std.sys.Random }
+    fails { CliError, std.sys.IoError }
+{
+    let fmt = if ends_with_ci(path, ".fcpxml") { "fcpxml" }
+        else if ends_with_ci(path, ".xml") { "xmeml" }
+        else if ends_with_ci(path, ".otio") { "otio" }
+        else { fail cli_err("path", "unsupported NLE extension for '$path' (valid: .fcpxml, .xml, .otio)") }
+    if take_dir is .Some(td) {
+        if has_nul(td) { fail cli_err("--take", "path contains NUL byte") }
+        let st = std.sys.Fs.stat(td)?
+        if !(st.kind is .Dir) { fail cli_err("--take", "not a directory: $td") }
+    }
+    let raw = read_regular_capped(path, MAX_NLE_BYTES, false)?
+    let sip = new_sip_key()?
+    let rep = nle_report_new(path, fmt, take_dir, strict)
+    let log = issues_new()
+    let clips: Vec<NleClipRef> = []
+    if fmt == "otio" {
+        check_otio(raw.view_of(), sip, mut rep, mut clips, mut log)
+    } else {
+        match xml_parse(raw.view_of(), sip) {
+            .Err(e) => push_err(mut log, "invalid_xml", fmt, e),
+            .Ok(doc) => {
+                if fmt == "fcpxml" { check_fcpxml(doc, sip, mut rep, mut clips, mut log) }
+                else { check_xmeml(doc, sip, mut rep, mut clips, mut log) }
+            },
+        }
+    }
+    if take_dir is .Some(td) {
+        verify_nle_media(td, clips.view_of(), sip, mut rep, mut log)
+    }
+    finish_nle(move rep, move log)
+}
