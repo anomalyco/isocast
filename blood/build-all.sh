@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+# Build, check, and test the optional Blood v0.0.21 tracks under blood/.
+# Nothing in Cargo depends on this script. Each track is loaded via `load .`
+# before use because Blood v0.0.21 binds a shared --db store to one root.
+set -euo pipefail
+
+BLOOD_DIR="$(cd "$(dirname "$0")" && pwd)"
+BLOOD="${BLOOD:-blood}"
+BLOOD_SRC="${BLOOD_SRC:-}"
+OUT_DIR=""
+DO_TEST=0
+DO_CHECK=0
+WITH_VERIFY=0
+ONLY_TRACKS=""
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+VALID_NAMES="sdk chat-hud ctl flac log-relay mcp plugins deck gain-wasm projector take-qa verify"
+DEFAULT_TRACKS="sdk chat-hud ctl flac log-relay mcp deck gain-wasm projector take-qa verify"
+
+usage() {
+  cat <<'EOF'
+Usage: blood/build-all.sh [OPTIONS]
+
+Build (and optionally check/test) the optional Blood v0.0.21 tracks in blood/.
+Without --out, each track writes into its own gitignored out/ directory.
+
+Options:
+  --out DIR        Install stripped (and on macOS, ad-hoc-signed) artifacts
+                   (11 artifacts plus isoflac.h) into DIR.
+  --test           Run native unit/model tests for each selected track.
+  --check          Run lint/dead-code checks, mcp/gen_openrpc.py --check, and
+                   SHA-256 checks on already-staged upstream pkg/ directories.
+  --only NAME      Run one track (repeatable). Valid names:
+                   sdk, chat-hud, ctl, flac, log-relay, mcp, plugins,
+                   deck (plugins/deck), gain-wasm (plugins/gain-wasm),
+                   projector, take-qa, verify.
+  --with-verify    Fetch blood/verify/pkg/verify if not already staged.
+                   Otherwise verify is skipped unless pkg/verify exists.
+  --blood-src DIR  Local anomalyco/blood v0.0.21 checkout for offline staging
+                   of flac/pkg and verify/pkg/verify (or set BLOOD_SRC).
+  -h, --help       Show this help and exit.
+
+Environment:
+  BLOOD                     Blood binary or wrapper (default: blood).
+  BLOOD_SRC                 Same as --blood-src.
+  BLOOD_OPT, BLOOD_LTO      Override per-track --opt / --lto defaults.
+  BLOOD_LIB_LTO             Override libisoflac.a --lto (thin on macOS, off else).
+  BLOOD_WASM_LD             Path to wasm-ld for gain-wasm (auto-detected if unset).
+  MACOSX_DEPLOYMENT_TARGET  macOS minos (default: 14.0 on Darwin).
+EOF
+}
+
+die() { echo "error: $*" >&2; exit 2; }
+
+add_track() {
+  local t="$1"
+  case " $ONLY_TRACKS " in
+    *" $t "*) ;;
+    *) ONLY_TRACKS="${ONLY_TRACKS:+$ONLY_TRACKS }$t" ;;
+  esac
+}
+
+select_track() {
+  case "$1" in
+    sdk|chat-hud|ctl|flac|log-relay|mcp|projector|take-qa|verify) add_track "$1" ;;
+    deck|plugins/deck) add_track deck ;;
+    gain-wasm|plugins/gain-wasm) add_track gain-wasm ;;
+    plugins) add_track deck; add_track gain-wasm ;;
+    *) die "unknown --only track '$1' (valid: $VALID_NAMES)" ;;
+  esac
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) [ "$#" -ge 2 ] && [ -n "$2" ] || die "--out requires a directory"; OUT_DIR="$2"; shift 2 ;;
+    --out=*) [ -n "${1#*=}" ] || die "--out requires a directory"; OUT_DIR="${1#*=}"; shift ;;
+    --only) [ "$#" -ge 2 ] && [ -n "$2" ] || die "--only requires a track name"; select_track "$2"; shift 2 ;;
+    --only=*) [ -n "${1#*=}" ] || die "--only requires a track name"; select_track "${1#*=}"; shift ;;
+    --blood-src) [ "$#" -ge 2 ] && [ -n "$2" ] || die "--blood-src requires a directory"; BLOOD_SRC="$2"; shift 2 ;;
+    --blood-src=*) [ -n "${1#*=}" ] || die "--blood-src requires a directory"; BLOOD_SRC="${1#*=}"; shift ;;
+    --test) DO_TEST=1; shift ;;
+    --check) DO_CHECK=1; shift ;;
+    --with-verify) WITH_VERIFY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option '$1' (run with --help)" ;;
+  esac
+done
+
+case "$BLOOD" in
+  */*)
+    [ -x "$BLOOD" ] || die "BLOOD is not executable: $BLOOD"
+    BLOOD="$(cd "$(dirname "$BLOOD")" && pwd)/$(basename "$BLOOD")"
+    ;;
+  *)
+    command -v "$BLOOD" >/dev/null 2>&1 || die "BLOOD not found on PATH: $BLOOD"
+    ;;
+esac
+export BLOOD
+
+if [ -n "$BLOOD_SRC" ]; then
+  [ -d "$BLOOD_SRC" ] || die "BLOOD_SRC is not a directory: $BLOOD_SRC"
+  BLOOD_SRC="$(cd "$BLOOD_SRC" && pwd)"
+fi
+
+if [ -n "$OUT_DIR" ]; then
+  mkdir -p "$OUT_DIR"
+  OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+fi
+
+if [ "$OS" = "Darwin" ]; then
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+fi
+
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/iso-blood-all.XXXXXX")"
+cleanup() { rm -rf "${SCRATCH:?}"; }
+trap cleanup EXIT
+
+RAN=""
+SKIPPED=""
+INSTALLED=""
+note_ran() { RAN="${RAN:+$RAN }$1"; }
+note_skip() { echo "==> [$1] skipped: $2"; SKIPPED="${SKIPPED:+$SKIPPED, }$1 ($2)"; }
+
+check_sums() {
+  local dir="$1" sums="$2"
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$dir" && sha256sum -c "$sums" >/dev/null)
+  else
+    (cd "$dir" && shasum -a 256 -c "$sums" >/dev/null)
+  fi
+}
+
+verify_darwin_bin() {
+  local bin="$1" kind="$2" minos dylibs
+  [ "$OS" = "Darwin" ] || return 0
+  codesign --verify --strict "$bin"
+  minos="$(otool -l "$bin" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
+  if [ "$minos" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
+    echo "error: $(basename "$bin"): minos=${minos:-missing} != $MACOSX_DEPLOYMENT_TARGET" >&2
+    exit 1
+  fi
+  dylibs="$(otool -L "$bin" | tail -n +2 | awk '{print $1}')"
+  if [ "$kind" = "libsystem" ] && [ "$dylibs" != "/usr/lib/libSystem.B.dylib" ]; then
+    echo "error: $(basename "$bin"): expected only libSystem.B.dylib, got: $dylibs" >&2
+    exit 1
+  fi
+  if [ "$kind" = "nometal" ] && printf '%s\n' "$dylibs" | grep -q 'Metal\.framework'; then
+    echo "error: $(basename "$bin"): unexpectedly links Metal.framework" >&2
+    exit 1
+  fi
+}
+
+finalize_bin() {
+  local bin="$1" kind="$2"
+  if [ "$OS" = "Darwin" ]; then
+    strip "$bin"
+    codesign --force --sign - "$bin"
+    verify_darwin_bin "$bin" "$kind"
+  else
+    strip --strip-unneeded "$bin" || true
+  fi
+}
+
+install_file() {
+  local src="$1" mode="$2" dst_dir="$3" name
+  name="$(basename "$src")"
+  mkdir -p "$dst_dir"
+  if [ "$src" != "$dst_dir/$name" ]; then
+    install -m "$mode" "$src" "$dst_dir/$name"
+  fi
+  if [ "$OS" = "Darwin" ] && [ "$mode" = "0755" ]; then
+    codesign --verify --strict "$dst_dir/$name"
+  fi
+  if [ -n "$OUT_DIR" ] && [ "$dst_dir" = "$OUT_DIR" ]; then
+    INSTALLED="${INSTALLED:+$INSTALLED }$name"
+  fi
+}
+
+stage_dir() {
+  local name="$1" fallback="$2"
+  if [ -n "$OUT_DIR" ]; then
+    mkdir -p "$SCRATCH/$name"
+    printf '%s\n' "$SCRATCH/$name"
+  else
+    mkdir -p "$fallback"
+    printf '%s\n' "$fallback"
+  fi
+}
+
+run_fetch() {
+  local script="$1"
+  if [ -n "$BLOOD_SRC" ]; then
+    "$script" --from "$BLOOD_SRC"
+  else
+    "$script"
+  fi
+}
+
+run_mode_script() {
+  local script="$1" stage="$2"
+  if [ "$DO_CHECK" -eq 1 ] && [ "$DO_TEST" -eq 1 ]; then
+    OUT_DIR="$stage" "$script" all
+  else
+    if [ "$DO_CHECK" -eq 1 ]; then OUT_DIR="$stage" "$script" lint; fi
+    if [ "$DO_TEST" -eq 1 ]; then OUT_DIR="$stage" "$script" test; fi
+    OUT_DIR="$stage" "$script" build
+  fi
+}
+
+run_simple_bin() {
+  local name="$1" dir="$2" entry="$3" bin_name="$4" def_opt="$5" kind="$6"
+  local opt="${BLOOD_OPT:-$def_opt}" lto="${BLOOD_LTO:-full}" dst built
+  echo "==> [$name]"
+  (
+    cd "$dir"
+    "$BLOOD" --all-errors load .
+    if [ "$DO_CHECK" -eq 1 ]; then
+      "$BLOOD" lint --dead --entry "$entry"
+    fi
+    if [ "$DO_TEST" -eq 1 ]; then
+      BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native .
+    fi
+    mkdir -p "$SCRATCH/$name"
+    "$BLOOD" build --release --opt "$opt" --lto "$lto" "$entry" -o "$SCRATCH/$name/$bin_name"
+  )
+  built="$SCRATCH/$name/$bin_name"
+  finalize_bin "$built" "$kind"
+  dst="${OUT_DIR:-$dir/out}"
+  install_file "$built" 0755 "$dst"
+  echo "  built $dst/$bin_name ($(wc -c < "$dst/$bin_name" | tr -d ' ') bytes)"
+  note_ran "$name"
+}
+
+run_track() {
+  local track="$1" dir stage
+  case "$track" in
+    sdk)
+      echo "==> [sdk]"
+      (
+        cd "$BLOOD_DIR/sdk"
+        "$BLOOD" --all-errors load .
+        "$BLOOD" --all-errors check .
+        if [ "$DO_CHECK" -eq 1 ]; then "$BLOOD" lint .; fi
+        if [ "$DO_TEST" -eq 1 ]; then
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native .
+        fi
+      )
+      note_ran sdk
+      ;;
+    chat-hud)
+      if [ "$OS" != "Darwin" ]; then note_skip chat-hud "macOS-only"; return 0; fi
+      echo "==> [chat-hud]"
+      dir="$BLOOD_DIR/chat-hud"
+      stage="$(stage_dir chat-hud "$dir/out")"
+      run_mode_script "$dir/build.sh" "$stage"
+      verify_darwin_bin "$stage/isocast-chat-hud" nometal
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-chat-hud" 0755 "$OUT_DIR"; fi
+      note_ran chat-hud
+      ;;
+    ctl)
+      run_simple_bin ctl "$BLOOD_DIR/ctl" isocast_ctl.main isocast-ctl z libsystem
+      ;;
+    flac)
+      if [ "$OS" = "Darwin" ] && [ "$ARCH" != "arm64" ]; then
+        note_skip flac "Blood v0.0.21 staticlib requires arm64 on macOS"
+        return 0
+      fi
+      echo "==> [flac]"
+      dir="$BLOOD_DIR/flac"
+      if [ ! -d "$dir/pkg/flac" ] || [ ! -d "$dir/pkg/audio" ]; then
+        run_fetch "$dir/fetch-pkgs.sh"
+      elif [ "$DO_CHECK" -eq 1 ]; then
+        check_sums "$dir/pkg" "$dir/pkg.sha256"
+        echo "  pkg/ checksums ok"
+      fi
+      (
+        cd "$dir"
+        "$BLOOD" --all-errors load .
+        if [ "$DO_CHECK" -eq 1 ]; then
+          "$BLOOD" --all-errors check isoflac cli audio_qa
+          "$BLOOD" lint isoflac cli audio_qa
+        fi
+        if [ "$DO_TEST" -eq 1 ]; then
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 \
+            "$BLOOD" test --engine native --release isoflac cli audio_qa
+        fi
+      )
+      stage="$(stage_dir flac "$dir/out")"
+      OUT_DIR="$stage" "$dir/build.sh"
+      verify_darwin_bin "$stage/isocast-flac" libsystem
+      verify_darwin_bin "$stage/isocast-audio-qa" libsystem
+      if [ -n "$OUT_DIR" ]; then
+        install_file "$stage/libisoflac.a" 0644 "$OUT_DIR"
+        install_file "$stage/isoflac.h" 0644 "$OUT_DIR"
+        install_file "$stage/isocast-flac" 0755 "$OUT_DIR"
+        install_file "$stage/isocast-audio-qa" 0755 "$OUT_DIR"
+      fi
+      note_ran flac
+      ;;
+    log-relay)
+      run_simple_bin log-relay "$BLOOD_DIR/log-relay" isocast_log_relay.main isocast-log-relay z libsystem
+      ;;
+    mcp)
+      if [ "$DO_CHECK" -eq 1 ]; then
+        echo "==> [mcp] checking gen_index.blood"
+        python3 "$BLOOD_DIR/mcp/gen_openrpc.py" --check
+      fi
+      run_simple_bin mcp "$BLOOD_DIR/mcp" isocast_mcp.main isocast-mcp z libsystem
+      ;;
+    deck)
+      echo "==> [deck]"
+      dir="$BLOOD_DIR/plugins/deck"
+      stage="$(stage_dir deck "$dir/out")"
+      run_mode_script "$dir/build.sh" "$stage"
+      verify_darwin_bin "$stage/deck-blood" libsystem
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/deck-blood" 0755 "$OUT_DIR"; fi
+      note_ran deck
+      ;;
+    gain-wasm)
+      echo "==> [gain-wasm]"
+      dir="$BLOOD_DIR/plugins/gain-wasm"
+      if [ "$DO_CHECK" -eq 1 ] || [ "$DO_TEST" -eq 1 ]; then
+        (
+          cd "$dir"
+          "$BLOOD" --all-errors load .
+          if [ "$DO_CHECK" -eq 1 ]; then "$BLOOD" lint .; fi
+          if [ "$DO_TEST" -eq 1 ]; then
+            BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native .
+          fi
+        )
+      fi
+      stage="$(stage_dir gain-wasm "$dir/out")"
+      OUT_DIR="$stage" "$dir/build.sh"
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/gain-blood.wasm" 0644 "$OUT_DIR"; fi
+      note_ran gain-wasm
+      ;;
+    projector)
+      if [ "$OS" != "Darwin" ]; then note_skip projector "macOS-only"; return 0; fi
+      run_simple_bin projector "$BLOOD_DIR/projector" projector.main isocast-projector 3 nometal
+      ;;
+    take-qa)
+      echo "==> [take-qa]"
+      dir="$BLOOD_DIR/take-qa"
+      (
+        cd "$dir"
+        "$BLOOD" --all-errors load .
+        if [ "$DO_CHECK" -eq 1 ]; then
+          "$BLOOD" lint --dead --entry isocast_take_qa.main
+        fi
+        if [ "$DO_TEST" -eq 1 ]; then
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native .
+        fi
+      )
+      stage="$(stage_dir take-qa "$dir/out")"
+      BLOOD_SKIP_LOAD=1 OUT_DIR="$stage" "$dir/build.sh"
+      if [ -n "$OUT_DIR" ]; then install_file "$stage/isocast-take-qa" 0755 "$OUT_DIR"; fi
+      note_ran take-qa
+      ;;
+    verify)
+      dir="$BLOOD_DIR/verify"
+      if [ ! -d "$dir/pkg/verify" ]; then
+        if [ "$WITH_VERIFY" -eq 0 ]; then
+          note_skip verify "pkg/verify not staged; pass --with-verify or run blood/verify/fetch-verify.sh"
+          return 0
+        fi
+        echo "==> [verify] staging pkg/verify"
+        run_fetch "$dir/fetch-verify.sh"
+      elif [ "$DO_CHECK" -eq 1 ]; then
+        check_sums "$dir/pkg/verify" "$dir/pkg-verify.sha256"
+        echo "==> [verify] pkg/verify checksums ok"
+      fi
+      echo "==> [verify]"
+      (
+        cd "$dir"
+        "$BLOOD" --all-errors load .
+        if [ "$DO_CHECK" -eq 1 ] || [ "$DO_TEST" -eq 0 ]; then
+          "$BLOOD" --all-errors check models
+        fi
+        if [ "$DO_CHECK" -eq 1 ]; then "$BLOOD" lint models; fi
+        if [ "$DO_TEST" -eq 1 ]; then
+          "$BLOOD" test --engine native --release models
+        fi
+      )
+      note_ran verify
+      ;;
+  esac
+}
+
+echo "==> blood: $("$BLOOD" --version)"
+TRACKS="${ONLY_TRACKS:-$DEFAULT_TRACKS}"
+for t in $TRACKS; do
+  run_track "$t"
+done
+
+echo "==> summary"
+echo "  ran: ${RAN:-none}"
+if [ -n "$SKIPPED" ]; then echo "  skipped: $SKIPPED"; fi
+if [ -n "$OUT_DIR" ] && [ -n "$INSTALLED" ]; then
+  echo "  installed in $OUT_DIR:"
+  for f in $INSTALLED; do
+    printf '    %-22s %10s bytes\n' "$f" "$(wc -c < "$OUT_DIR/$f" | tr -d ' ')"
+  done
+fi
