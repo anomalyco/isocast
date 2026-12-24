@@ -69,6 +69,11 @@ const COMMIT_DRAIN: Duration = Duration::from_secs(2);
 const COMMIT_COMPLETE_WAIT: Duration = Duration::from_secs(5);
 /// Cadence for periodic `F_BARRIERFSYNC` ordering barriers between fragments.
 const BARRIER_INTERVAL: Duration = Duration::from_secs(3);
+/// Maximum transient VideoToolbox session reopens per [`VIDEO_REOPEN_WINDOW`]
+/// (and consecutively without producing an encoded picture).
+const MAX_VIDEO_REOPENS: usize = 3;
+/// Rolling window bounding transient VideoToolbox session reopens.
+const VIDEO_REOPEN_WINDOW: Duration = Duration::from_secs(60);
 
 /// Whether recordings use this writer (`ISOCAST_CRASH_SAFE`).
 pub fn enabled() -> bool {
@@ -207,9 +212,23 @@ pub struct CrashSafeWriter {
     failed: Option<String>,
     /// Set when an orphan header-only file was already unlinked on finish.
     removed_empty: bool,
-    /// Encoder-side drops (null or FrameDropped callbacks) already reported
-    /// through `lost_frames`.
+    /// Encoder-side drops (null or FrameDropped callbacks, plus frames lost
+    /// when a dead session was reopened) already reported through `lost_frames`.
     reported_drops: u64,
+    /// Drops accumulated from retired `VideoSession`s and skipped non-sync
+    /// frames after a reopen.
+    prior_drops: u64,
+    /// Frames accepted by `VideoSession::encode` across all sessions for this file.
+    submitted_frames: u64,
+    /// Timestamps of transient encoder session reopens in the current window.
+    reopens: VecDeque<Instant>,
+    /// Consecutive reopens since the last collected encoded picture.
+    reopens_without_output: usize,
+    /// After a reopen, discard any non-sync picture until a keyframe arrives.
+    awaiting_sync: bool,
+    /// After a reopen, confirm the new session's `SampleFormat` matches the
+    /// file's existing `stsd` before accepting its first picture.
+    verify_format: bool,
     /// The first picture places this session on a hardware encoder. Use
     /// the same start gate as AVAssetWriter and the shared stream encoder.
     encoding: bool,
@@ -298,6 +317,12 @@ impl CrashSafeWriter {
             failed: None,
             removed_empty: false,
             reported_drops: 0,
+            prior_drops: 0,
+            submitted_frames: 0,
+            reopens: VecDeque::new(),
+            reopens_without_output: 0,
+            awaiting_sync: false,
+            verify_format: false,
             encoding: false,
             start_ticket: None,
             backlog: false,
@@ -411,7 +436,7 @@ impl CrashSafeWriter {
             bail!("the file writer failed: {failed}");
         }
         let h26x = self.is_h26x();
-        let shares = self.shares_pressure();
+        let mut shares = self.shares_pressure();
         let mut submitted_any = false;
         while !self.pending_video.is_empty()
             && self.video.in_flight() < MAX_IN_FLIGHT
@@ -437,10 +462,16 @@ impl CrashSafeWriter {
                 crate::frames::stall_consumer("iso");
             }
             if let Err(err) = self.video.encode(&frame, time) {
+                if let Some(status) = encoder::recoverable_status(&err) {
+                    self.reopen_video(status, err, Some((frame, time)))?;
+                    shares = self.shares_pressure();
+                    continue;
+                }
                 let (encoded, _) = self.video.drain();
                 let _ = self.collect(encoded);
                 return Err(err);
             }
+            self.submitted_frames = self.submitted_frames.saturating_add(1);
             submitted_any = true;
             if let Some(submitted) = submitted {
                 // VideoToolbox can block before MAX_IN_FLIGHT is reached.
@@ -470,10 +501,16 @@ impl CrashSafeWriter {
         }
         let collect_res = self.collect(encoded);
         if let Some(err) = encode_err {
-            let _ = self.flush(false);
-            return Err(err);
+            if let Some(status) = encoder::recoverable_status(&err) {
+                collect_res?;
+                self.reopen_video(status, err, None)?;
+            } else {
+                let _ = self.flush(false);
+                return Err(err);
+            }
+        } else {
+            collect_res?;
         }
-        collect_res?;
         // The first keyframe alone does not mean startup has drained: on
         // M4 a session can hold eight following pictures for ~200 ms. Do
         // not turn that startup latency into ISO refusals at the four-frame
@@ -493,8 +530,34 @@ impl CrashSafeWriter {
     /// `CMBlockBuffer` is released at once.
     fn collect(&mut self, encoded: Vec<encoder::Encoded>) -> Result<()> {
         for sample in encoded {
-            if self.format.is_none() {
+            if self.awaiting_sync && !sample.sync {
+                self.prior_drops = self.prior_drops.saturating_add(1);
+                if self.is_h26x() {
+                    self.video.force_next_keyframe();
+                }
+                continue;
+            }
+            if self.format.is_none() || self.encoded_frames == 0 {
                 self.format = Some(encoder::sample_format(&sample.format)?);
+                self.verify_format = false;
+            } else if self.verify_format {
+                let next = match encoder::sample_format(&sample.format) {
+                    Ok(next) => next,
+                    Err(err) => {
+                        self.abort_and_seal(&err);
+                        return Err(err);
+                    }
+                };
+                if self.format.as_ref() != Some(&next) {
+                    let err = anyhow::anyhow!(
+                        "{}: the reopened recording encoder changed its sample format (stsd); \
+                         stopping to keep earlier fragments intact",
+                        self.path.display()
+                    );
+                    self.abort_and_seal(&err);
+                    return Err(err);
+                }
+                self.verify_format = false;
             }
             let size = u32::try_from(sample.data.byte_len())
                 .context("encoded video frame exceeds 4 GiB")?;
@@ -509,6 +572,8 @@ impl CrashSafeWriter {
             }
             sample.data.append_to(&mut self.fragment.video_data)?;
             self.encoded_frames += 1;
+            self.awaiting_sync = false;
+            self.reopens_without_output = 0;
             self.held = Some(Held {
                 size,
                 time,
@@ -688,6 +753,118 @@ impl CrashSafeWriter {
         Some(Duration::from_secs_f64(video.min(audio).max(0.0)))
     }
 
+    /// Abort the current encoder session, flush any already-collected valid
+    /// media (including `held`) when the disk is healthy, and latch `failed`
+    /// so later `pad_to`/`finish` calls repair from the intact fragments
+    /// instead of appending incompatible or post-failure samples.
+    fn abort_and_seal(&mut self, err: &anyhow::Error) {
+        self.clear_pressure();
+        if !self.encoding
+            && let Some(ticket) = self.start_ticket.take()
+        {
+            cancel_encoder_start(ticket);
+        }
+        self.video.abort();
+        self.pending_video.clear();
+        if self.failed.is_none() && self.file.is_some() {
+            self.release_held();
+            let _ = self.flush(false);
+        }
+        if self.failed.is_none() {
+            self.failed = Some(format!("{err:#}"));
+        }
+    }
+
+    /// Replace a `VideoSession` after a transient VideoToolbox /
+    /// `VTEncoderXPCService` error (`-12903`, `-12912`, `-12915`), bounded
+    /// to [`MAX_VIDEO_REOPENS`] per [`VIDEO_REOPEN_WINDOW`] and consecutively
+    /// without output. Forces a keyframe on H.264/HEVC and requires the new
+    /// session's first picture to match the existing `stsd` in [`Self::collect`].
+    fn reopen_video(
+        &mut self,
+        status: i32,
+        err: anyhow::Error,
+        retry: Option<(PixelBuffer, i64)>,
+    ) -> Result<()> {
+        if let Some(failed) = &self.failed {
+            bail!("the file writer failed: {failed}");
+        }
+        let protected = self.priority.as_ref().is_some_and(|p| p.canvas.is_main());
+        self.clear_pressure();
+        if !self.encoding
+            && let Some(ticket) = self.start_ticket.take()
+        {
+            cancel_encoder_start(ticket);
+        }
+        // Close and invalidate the dead session (bounded/detached) before
+        // draining so no late callback can push after we count lost frames.
+        self.video.abort();
+        let (encoded, _) = self.video.drain();
+        if let Err(collect_err) = self.collect(encoded) {
+            self.abort_and_seal(&collect_err);
+            return Err(collect_err);
+        }
+        let now = Instant::now();
+        while self
+            .reopens
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= VIDEO_REOPEN_WINDOW)
+        {
+            self.reopens.pop_front();
+        }
+        if self.reopens.len() >= MAX_VIDEO_REOPENS
+            || self.reopens_without_output >= MAX_VIDEO_REOPENS
+        {
+            let err = err.context(format!(
+                "the recording encoder reached its reopen limit ({MAX_VIDEO_REOPENS} per {} s) \
+                 after VideoToolbox error {status}",
+                VIDEO_REOPEN_WINDOW.as_secs()
+            ));
+            self.abort_and_seal(&err);
+            return Err(err);
+        }
+        self.reopens.push_back(now);
+        self.reopens_without_output += 1;
+        let mut next = match VideoSession::new(&self.spec.video, self.timescale) {
+            Ok(session) => session,
+            Err(open_err) => {
+                let err = open_err.context(format!(
+                    "could not reopen the recording encoder after VideoToolbox error {status}"
+                ));
+                self.abort_and_seal(&err);
+                return Err(err);
+            }
+        };
+        let lost = self.submitted_frames.saturating_sub(self.encoded_frames);
+        self.prior_drops = self
+            .prior_drops
+            .saturating_add(self.video.dropped())
+            .max(lost);
+        next.protect(protected);
+        if self.is_h26x() {
+            next.force_next_keyframe();
+        }
+        self.video = next;
+        self.encoding = false;
+        self.start_ticket = None;
+        self.awaiting_sync = true;
+        self.verify_format = self.format.is_some() && self.encoded_frames > 0;
+        if let Some((frame, time)) = retry
+            && self
+                .newest_video
+                .is_none_or(|newest| (time.max(0) as u64) > newest)
+        {
+            self.pending_video.push_front((frame, time));
+        }
+        isocast_diagnostics::diagnostic!(
+            "warn";
+            "{}: reopened recording encoder after VideoToolbox error {status} (attempt {}/{MAX_VIDEO_REOPENS})",
+            self.path.display(),
+            self.reopens.len()
+        );
+        Ok(())
+    }
+
     fn clear_pressure(&mut self) {
         self.submission_stalled = false;
         let shares = self.shares_pressure();
@@ -732,13 +909,19 @@ impl CrashSafeWriter {
         self.clear_pressure();
         let collect_res = self.collect(encoded);
         if let Some(err) = complete_err {
-            if self.failed.is_none() {
-                self.release_held();
-                let _ = self.flush(false);
+            if let Some(status) = encoder::recoverable_status(&err) {
+                collect_res?;
+                self.reopen_video(status, err, None)?;
+            } else {
+                if self.failed.is_none() {
+                    self.release_held();
+                    let _ = self.flush(false);
+                }
+                return Err(err);
             }
-            return Err(err);
+        } else {
+            collect_res?;
         }
-        collect_res?;
         self.release_held();
         self.flush(false)?;
         if let Some(file) = &self.file {
@@ -928,6 +1111,23 @@ impl FileWriter for CrashSafeWriter {
     }
 
     fn poll_device(&mut self) -> Result<()> {
+        let fps = self.spec.video.fps;
+        let held = self.is_h26x() && self.priority.as_ref().is_some_and(EncoderPressure::held);
+        // Always drain queued pictures when idle (including ISOs with
+        // `priority == None`, unstarted/non-stale canvases, and hardware
+        // ProRes) so hitting the 32-frame startup cap cannot self-deadlock
+        // waiting for a new packet. `video_fed = false` leaves `last_feed`
+        // untouched unless a frame is actually submitted, and held H.26x
+        // secondary canvases stay skipped so stale pressure can still release.
+        if self.failed.is_none()
+            && self.start.is_some()
+            && !self.pending_video.is_empty()
+            && !held
+            && let Err(err) = autoreleasepool(|_| self.drain_ready(false, false))
+        {
+            self.clear_pressure();
+            return Err(err);
+        }
         if !self.shares_pressure() {
             if self
                 .priority
@@ -937,27 +1137,6 @@ impl FileWriter for CrashSafeWriter {
                 self.clear_pressure();
             }
             return Ok(());
-        }
-        let fps = self.spec.video.fps;
-        let h26x = self.is_h26x();
-        let Some((stale, held)) = self
-            .priority
-            .as_ref()
-            .map(|p| (p.stale(fps), h26x && p.held()))
-        else {
-            return Ok(());
-        };
-        if !stale {
-            return Ok(());
-        }
-        if self.failed.is_none()
-            && self.start.is_some()
-            && !self.pending_video.is_empty()
-            && !held
-            && let Err(err) = autoreleasepool(|_| self.drain_ready(false, false))
-        {
-            self.clear_pressure();
-            return Err(err);
         }
         if self.pending_video.len() <= 2
             && self.video.in_flight() <= 2
@@ -1026,7 +1205,7 @@ impl FileWriter for CrashSafeWriter {
     }
 
     fn lost_frames(&mut self) -> u64 {
-        let dropped = self.video.dropped();
+        let dropped = self.prior_drops.saturating_add(self.video.dropped());
         let new = dropped.saturating_sub(self.reported_drops);
         self.reported_drops = dropped;
         new

@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use isocast_engine::VideoTrackSpec;
 use isocast_protocol::Codec;
 use objc2_core_foundation::{
@@ -38,8 +38,9 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_PixelTransferProperties, kVTCompressionPropertyKey_ProfileLevel,
     kVTCompressionPropertyKey_Quality, kVTCompressionPropertyKey_RealTime,
     kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
-    kVTPixelTransferPropertyKey_ScalingMode, kVTProfileLevel_HEVC_Main10_AutoLevel,
-    kVTScalingMode_Letterbox, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+    kVTEncodeFrameOptionKey_ForceKeyFrame, kVTPixelTransferPropertyKey_ScalingMode,
+    kVTProfileLevel_HEVC_Main10_AutoLevel, kVTScalingMode_Letterbox,
+    kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
 };
 
@@ -55,6 +56,40 @@ const INVALIDATE_WAIT: Duration = Duration::from_secs(1);
 /// `kVTPropertyNotSupportedErr` and `kVTParameterErr` (from `VTErrors.h`).
 const VT_PROPERTY_NOT_SUPPORTED_ERR: i32 = -12900;
 const VT_PARAMETER_ERR: i32 = -12902;
+/// Transient encoder session / `VTEncoderXPCService` errors (from `VTErrors.h`)
+/// that can recover on a fresh `VTCompressionSession`.
+const VT_INVALID_SESSION_ERR: i32 = -12903;
+const VT_VIDEO_ENCODER_MALFUNCTION_ERR: i32 = -12912;
+const VT_VIDEO_ENCODER_NOT_AVAILABLE_NOW_ERR: i32 = -12915;
+
+/// A VideoToolbox `OSStatus` error, kept typed inside `anyhow::Error` so
+/// `CrashSafeWriter` can identify transient session failures cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VtStatusError {
+    status: i32,
+    context: &'static str,
+}
+
+impl std::fmt::Display for VtStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (error {})", self.context, self.status)
+    }
+}
+
+impl std::error::Error for VtStatusError {}
+
+/// Return the VideoToolbox status code when `err` is a transient encoder
+/// session failure (`-12903`, `-12912`, or `-12915`).
+pub(super) fn recoverable_status(err: &anyhow::Error) -> Option<i32> {
+    let status = err.downcast_ref::<VtStatusError>()?.status;
+    matches!(
+        status,
+        VT_INVALID_SESSION_ERR
+            | VT_VIDEO_ENCODER_MALFUNCTION_ERR
+            | VT_VIDEO_ENCODER_NOT_AVAILABLE_NOW_ERR
+    )
+    .then_some(status)
+}
 
 /// A retained compressed `CMBlockBuffer` delivered by VideoToolbox. The writer
 /// copies it once straight into its reusable fragment buffer and drops it
@@ -226,6 +261,7 @@ pub struct VideoSession {
     completed: bool,
     invalidated: bool,
     need_sync: bool,
+    force_keyframe: bool,
 }
 
 // SAFETY: VideoToolbox sessions may be used from any thread; this one is
@@ -392,6 +428,7 @@ impl VideoSession {
             completed: true,
             invalidated: false,
             need_sync: false,
+            force_keyframe: false,
             frame_duration: unsafe {
                 CMTime::new(i64::from(timescale) / i64::from(spec.fps), timescale)
             },
@@ -422,6 +459,12 @@ impl VideoSession {
         self.output.wait_for_slot(max_in_flight, timeout);
     }
 
+    /// Ask VideoToolbox for a keyframe on the next accepted submission (used
+    /// after reopening an H.264/HEVC session following a transient error).
+    pub fn force_next_keyframe(&mut self) {
+        self.force_keyframe = true;
+    }
+
     /// Submit a frame at `ticks` of the session timescale.
     pub fn encode(&mut self, frame: &PixelBuffer, ticks: i64) -> Result<()> {
         if self.invalidated {
@@ -432,13 +475,20 @@ impl VideoSession {
         self.output.in_flight.fetch_add(1, Ordering::AcqRel);
         let submitted = self.output.health.submit();
         let cookie = self.output.sources.insert(frame.clone(), submitted);
+        let force_dict = self.force_keyframe.then(|| unsafe {
+            CFDictionary::<CFString, CFBoolean>::from_slices(
+                &[kVTEncodeFrameOptionKey_ForceKeyFrame],
+                &[CFBoolean::new(true)],
+            )
+        });
+        let options = force_dict.as_ref().map(|dict| dict.as_opaque());
         let mut flags = VTEncodeInfoFlags(0);
         let status = unsafe {
             self.session.encode_frame(
                 &frame.0,
                 time,
                 self.frame_duration,
-                None,
+                options,
                 cookie,
                 &mut flags,
             )
@@ -456,7 +506,14 @@ impl VideoSession {
             self.output.ready.notify_all();
         }
         if status != 0 {
-            bail!("the recording encoder refused a frame (error {status})");
+            return Err(VtStatusError {
+                status,
+                context: "the recording encoder refused a frame",
+            }
+            .into());
+        }
+        if !flags.contains(VTEncodeInfoFlags::FrameDropped) {
+            self.force_keyframe = false;
         }
         Ok(())
     }
@@ -544,7 +601,11 @@ impl VideoSession {
             Ok(status) => {
                 let _ = handle.join();
                 self.invalidate_bounded(INVALIDATE_WAIT);
-                bail!("the recording encoder could not complete its frames (error {status})");
+                Err(VtStatusError {
+                    status,
+                    context: "the recording encoder could not complete its frames",
+                }
+                .into())
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Detach the stuck worker; it owns `session` and `Arc<Output>`
@@ -743,9 +804,11 @@ pub(super) unsafe extern "C-unwind" fn encoded(
             if frame.is_null() && status != 0 && !output.closed.load(Ordering::Acquire) {
                 let mut frames = output.lock_frames();
                 if !output.closed.load(Ordering::Acquire) {
-                    frames.push_back(Err(anyhow!(
-                        "the recording encoder failed (error {status})"
-                    )));
+                    frames.push_back(Err(VtStatusError {
+                        status,
+                        context: "the recording encoder failed",
+                    }
+                    .into()));
                     output.ready.notify_all();
                 }
             }
@@ -761,7 +824,11 @@ pub(super) unsafe extern "C-unwind" fn encoded(
             return;
         }
         let result = if status != 0 {
-            Err(anyhow!("the recording encoder failed (error {status})"))
+            Err(VtStatusError {
+                status,
+                context: "the recording encoder failed",
+            }
+            .into())
         } else if let Some(sample) = unsafe { sample.as_ref() }
             && !flags.contains(VTEncodeInfoFlags::FrameDropped)
         {
@@ -817,6 +884,7 @@ fn typed(dictionary: &CFDictionary) -> &CFDictionary<CFType, CFType> {
 /// What a movie's sample entry needs from the encoder's format description:
 /// the codec four-character code, the encoded size, the depth and the
 /// codec's own atoms (`avcC`, `hvcC`, ProRes tags).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SampleFormat {
     pub fourcc: [u8; 4],
     pub width: u16,
@@ -863,8 +931,16 @@ pub fn sample_format(format: &CMFormatDescription) -> Result<SampleFormat> {
             }
         }
     }
-    // Keep the codec configuration first, as Apple writes it.
-    atoms.sort_by_key(|(kind, _)| !matches!(kind, b"avcC" | b"hvcC"));
+    // Keep the codec configuration first, as Apple writes it, and order the
+    // remaining atoms deterministically so `SampleFormat` equality does not
+    // depend on `CFDictionary` iteration order.
+    atoms.sort_by(|(a_kind, a_data), (b_kind, b_data)| {
+        (!matches!(a_kind, b"avcC" | b"hvcC"), a_kind, a_data).cmp(&(
+            !matches!(b_kind, b"avcC" | b"hvcC"),
+            b_kind,
+            b_data,
+        ))
+    });
     if atoms.iter().all(|(k, _)| k != b"avcC" && k != b"hvcC")
         && matches!(&fourcc, b"avc1" | b"hvc1")
     {

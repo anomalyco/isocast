@@ -7,7 +7,7 @@
 //! arm in [`open`] (and a [`Platform`] method if it needs the OS).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::{self, JoinHandle};
@@ -130,6 +130,11 @@ impl Timeline {
 
     pub(crate) fn epoch(&self) -> Arc<OnceLock<Time>> {
         self.start.clone()
+    }
+
+    /// The session's cover gate, once its program slot has been built.
+    pub(crate) fn cover(&self) -> Option<&Arc<crate::cover::Cover>> {
+        self.cover.get()
     }
 
     fn notify_air(&self) {
@@ -372,7 +377,13 @@ pub(crate) struct FrameSlot<F> {
     // depressing priority-46 threads to 0 for ~10 ms under full CPU load.
     frames: std::sync::Mutex<VecDeque<(F, Time)>>,
     pub(crate) cover: Option<Arc<crate::cover::Cover>>,
+    /// When true (scene-feed slots), frames are valid only while the
+    /// timeline's cover gate still matches the `(times, until)` snapshot
+    /// observed before drawing them. Keeps `cover` as `None` so local scene
+    /// tiles are not treated as program-cover-blocking outputs.
+    cover_scoped: bool,
     generation: AtomicU64,
+    cover_until: AtomicI64,
     /// First delivered picture of this capture instance (not its open time).
     pub(crate) first_picture: OnceLock<Time>,
     /// Media's decoded next pictures. Timed readers can select them without
@@ -427,7 +438,9 @@ impl<F: Clone> FrameSlot<F> {
         Self {
             frames: std::sync::Mutex::new(VecDeque::with_capacity(capacity)),
             cover: None,
+            cover_scoped: false,
             generation: AtomicU64::new(u64::MAX),
+            cover_until: AtomicI64::new(i64::MAX),
             first_picture: OnceLock::new(),
             ahead: None,
             capacity: capacity.max(1),
@@ -456,10 +469,27 @@ impl<F: Clone> FrameSlot<F> {
         slot
     }
 
+    /// A slot whose frames remain readable only while the timeline's cover
+    /// gate stays at the exact `(times, until)` snapshot passed to
+    /// [`Self::push_cover_scoped`], closing `Cover::off` TOCTOU windows
+    /// (since `Cover::off` changes `until` without bumping `times`).
+    pub(crate) fn cover_scoped(timeline: Arc<Timeline>, capacity: usize) -> Self {
+        let mut slot = Self::with_capacity(timeline, capacity);
+        slot.cover_scoped = true;
+        slot
+    }
+
     pub(crate) fn current(&self) -> bool {
-        self.cover
-            .as_ref()
-            .is_none_or(|gate| gate.times() == self.generation.load(Ordering::SeqCst))
+        if let Some(gate) = &self.cover {
+            return gate.times() == self.generation.load(Ordering::SeqCst);
+        }
+        if self.cover_scoped
+            && let Some(gate) = self.timeline.cover.get()
+        {
+            return gate.until().as_nanos() == self.cover_until.load(Ordering::SeqCst)
+                && gate.times() == self.generation.load(Ordering::SeqCst);
+        }
+        true
     }
 
     pub(crate) fn push(&self, frame: F, at: Time) {
@@ -515,6 +545,48 @@ impl<F: Clone> FrameSlot<F> {
         self.arrived.notify_all();
         drop(evicted);
         drop(extra);
+    }
+
+    /// Publish a frame drawn under the cover snapshot `(generation, until)`.
+    /// Rejects the frame under the slot lock if the cover gate has already
+    /// moved, and tags it so readers reject it as soon as `Cover::on` or
+    /// `Cover::off` runs later.
+    pub(crate) fn push_cover_scoped(
+        &self,
+        frame: F,
+        at: Time,
+        generation: u64,
+        until: Time,
+    ) -> bool {
+        let mut evicted = None;
+        let mut extra = Vec::new();
+        {
+            let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(gate) = self.timeline.cover.get()
+                && (gate.until() != until || gate.times() != generation)
+            {
+                drop(frames);
+                drop(frame);
+                return false;
+            }
+            self.generation.store(generation, Ordering::SeqCst);
+            self.cover_until.store(until.as_nanos(), Ordering::SeqCst);
+            while frames.len() >= self.capacity {
+                if let Some(old) = frames.pop_front() {
+                    if evicted.is_none() {
+                        evicted = Some(old);
+                    } else {
+                        extra.push(old);
+                    }
+                }
+            }
+            frames.push_back((frame, at));
+        }
+        self.record_arrival(at);
+        self.arrived.notify_all();
+        drop(evicted);
+        drop(extra);
+        true
     }
 
     /// Move the oldest decoded media frame from `ahead` into `frames`, holding
@@ -656,6 +728,7 @@ impl<F: Clone> FrameSlot<F> {
         let mut ahead = self.ahead.as_ref().map(Lock::lock);
         let mut frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
         self.generation.store(u64::MAX, Ordering::SeqCst);
+        self.cover_until.store(i64::MAX, Ordering::SeqCst);
         let old_frames = std::mem::take(&mut *frames);
         let old_ahead = match ahead.as_deref_mut() {
             Some(queue) => std::mem::take(queue),
@@ -3186,8 +3259,12 @@ fn media<P: Platform>(
                                             // picture is still queued. Reorder
                                             // priming must not start at its first
                                             // presentation deadline.
-                                            if playlist.repeat {
-                                                return Ok(true);
+                                            if playlist.can_repeat() {
+                                                let keep = !stop.load(Ordering::SeqCst) && on();
+                                                if !keep {
+                                                    clear_ahead(ahead);
+                                                }
+                                                return Ok(keep);
                                             }
                                             ended = true;
                                             continue;
@@ -3202,7 +3279,7 @@ fn media<P: Platform>(
                                     }
                                     let Some(pts) = ahead.lock().front().map(|(_, at)| *at) else {
                                         if ended {
-                                            return Ok(true);
+                                            return Ok(!stop.load(Ordering::SeqCst) && on());
                                         }
                                         continue;
                                     };
@@ -3471,6 +3548,31 @@ struct Playlist {
 }
 
 impl Playlist {
+    fn step_for(&self, duration: Duration) -> Duration {
+        if self.speed == 1.0 {
+            duration
+        } else {
+            Duration::try_from_secs_f64(duration.as_secs_f64() / self.speed)
+                .unwrap_or(Duration::ZERO)
+        }
+    }
+
+    fn min_pass(&self) -> Duration {
+        Duration::from_secs(1) / self.fps.max(1)
+    }
+
+    /// Whether one full pass advances the timeline by at least one frame so a
+    /// looping playlist cannot spin on zero-duration or sub-frame media.
+    fn can_repeat(&self) -> bool {
+        if !self.repeat {
+            return false;
+        }
+        let total = self.files.iter().fold(Duration::ZERO, |acc, (_, info)| {
+            acc.saturating_add(self.step_for(info.duration))
+        });
+        !total.is_zero() && total >= self.min_pass()
+    }
+
     /// Where to play from for a start at `since`. A file that was only just
     /// opening then plays from it. One that opened later (a source that came
     /// back, or was added on air) plays from the next frame after it opened.
@@ -3623,7 +3725,7 @@ impl Playlist {
         mut cued: Option<Cued<P::Media>>,
         mut read: impl FnMut(&mut Cued<P::Media>, Time) -> Result<bool>,
     ) -> Result<()> {
-        let min_pass = Duration::from_secs(1) / self.fps.max(1);
+        let min_pass = self.min_pass();
         let mut base = start;
         loop {
             let pass_start = base;
@@ -3652,12 +3754,7 @@ impl Playlist {
                         return Ok(());
                     }
                 }
-                let step = if self.speed == 1.0 {
-                    info.duration
-                } else {
-                    Duration::try_from_secs_f64(info.duration.as_secs_f64() / self.speed)
-                        .unwrap_or(Duration::ZERO)
-                };
+                let step = self.step_for(info.duration);
                 if step.as_nanos() > i64::MAX as u128 {
                     return Ok(());
                 }
@@ -3670,7 +3767,11 @@ impl Playlist {
                     return Ok(());
                 }
             }
-            if !self.repeat || pass_yielded == 0 || base.saturating_since(pass_start) < min_pass {
+            if !self.repeat
+                || pass_yielded == 0
+                || base <= pass_start
+                || base.saturating_since(pass_start) < min_pass
+            {
                 return Ok(());
             }
         }
@@ -4330,5 +4431,64 @@ mod tests {
         let began = Instant::now();
         drop(worker);
         assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn playlist_can_repeat_rejects_zero_and_subframe_durations() {
+        let make = |duration: Duration, speed: f64, repeat: bool, fps: u32| Playlist {
+            id: "clip".into(),
+            files: vec![(
+                "clip.webm".into(),
+                MediaInfo {
+                    video: Some((64, 64)),
+                    audio: false,
+                    duration,
+                },
+            )],
+            speed,
+            repeat,
+            restart: false,
+            stinger: None,
+            opened_at: Time::from_nanos(0),
+            fps,
+        };
+        assert!(!make(Duration::ZERO, 1.0, true, 60).can_repeat());
+        assert!(!make(Duration::from_millis(5), 1.0, true, 60).can_repeat());
+        assert!(!make(Duration::from_millis(20), 4.0, true, 60).can_repeat());
+        assert!(!make(Duration::from_secs(1), 0.0, true, 60).can_repeat());
+        assert!(!make(Duration::from_secs(1), 1.0, false, 60).can_repeat());
+        assert!(make(Duration::from_millis(20), 1.0, true, 60).can_repeat());
+        assert!(make(Duration::from_secs(1), 1.0, true, 60).can_repeat());
+    }
+
+    #[test]
+    fn cover_scoped_slot_invalidates_covered_frame_across_cover_off() {
+        let tl = started_timeline();
+        let cover = Arc::new(crate::cover::Cover::default());
+        let _program = FrameSlot::<&'static str>::program(tl.clone(), &cover);
+        let slot = FrameSlot::<&'static str>::cover_scoped(tl, 1);
+        assert!(slot.cover.is_none());
+
+        cover.on(Time::from_nanos(50), false);
+        let times = cover.times();
+        assert_eq!(cover.until(), Time::MAX);
+        // Simulate a frame stamped after `t_off = 100` (101) while
+        // `Cover::off(100)` has not yet executed its CAS.
+        assert!(slot.push_cover_scoped("secret", Time::from_nanos(101), times, Time::MAX));
+        assert_eq!(slot.newest_timed(), Some(("secret", Time::from_nanos(101))));
+
+        let t_off = Time::from_nanos(100);
+        assert!(cover.off(t_off));
+        assert!(!slot.current());
+        assert_eq!(slot.wait_from(t_off, Duration::ZERO), None);
+        assert_eq!(slot.newest_timed(), None);
+        // A late in-flight covered-era frame is also rejected.
+        assert!(!slot.push_cover_scoped("late-secret", Time::from_nanos(102), times, Time::MAX));
+        // A frame drawn under the post-off boundary is accepted and readable.
+        assert!(slot.push_cover_scoped("fresh", Time::from_nanos(105), times, t_off));
+        assert_eq!(
+            slot.wait_from(t_off, Duration::ZERO),
+            Some(("fresh", Time::from_nanos(105)))
+        );
     }
 }
