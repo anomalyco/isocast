@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Draws packaging/linux/icons, the Linux app icon (hicolor PNGs at 16-512 px
 and a scalable SVG), from the macOS icon's own design
-(crates/isocast-app/bundle/Isocast.icon): its gradient fill, and the copper
+(assets/Isocast.icon): its gradient fill, and the copper
 dot with the bone and verdigris bars over it, scaled 1.25 as icon.json
 places them. Linux has no Liquid Glass, so the layers are flat on a rounded
 square, inset like macOS's (824 of 1024) so it sits with other apps' icons

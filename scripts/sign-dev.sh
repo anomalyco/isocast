@@ -42,7 +42,7 @@ cp "$binary" "$app/Contents/MacOS/isocastd"
 # The app's icon, which macOS shows in permission prompts and in Privacy &
 # Security, when Xcode's actool is here to compile it.
 if xcrun --find actool >/dev/null 2>&1; then
-    xcrun actool "$PWD/crates/isocast-app/bundle/Isocast.icon" --compile "$app/Contents/Resources" \
+    xcrun actool "$PWD/assets/Isocast.icon" --compile "$app/Contents/Resources" \
         --platform macosx --minimum-deployment-target 14.0 --app-icon Isocast \
         --output-partial-info-plist /dev/null >/dev/null
 fi

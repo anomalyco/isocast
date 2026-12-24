@@ -4,8 +4,6 @@
 # of isocastd, which keeps its own signed bundle (scripts/sign-dev.sh); the
 # app itself needs no camera or screen permissions.
 #
-# ISOCAST_APP_TARGET=isocast-app builds the retired web app instead.
-#
 # Usage: scripts/app-dev.sh [--release]
 # The bundle goes to $ISOCAST_APP, or ~/Applications/Isocast.app. Signs with
 # $ISOCAST_SIGN_IDENTITY, else the first "Apple Development" identity, else
@@ -20,10 +18,7 @@ target="${CARGO_TARGET_DIR:-target}"
 app="${ISOCAST_APP:-$HOME/Applications/Isocast.app}"
 case "$app_target" in
 isocast-rune) plist=crates/isocast-rune/Info.plist executable=isocast-ui ;;
-# Not "Isocast" for the web app's binary on disk: on a case-insensitive
-# disk it would overwrite the CLI's `isocast`; inside the bundle it is.
-isocast-app) plist=crates/isocast-app/bundle/Info.plist executable=Isocast ;;
-*) echo "ISOCAST_APP_TARGET: choose isocast-rune or isocast-app, not $app_target" >&2; exit 2 ;;
+*) echo "ISOCAST_APP_TARGET: only isocast-rune is supported, not $app_target" >&2; exit 2 ;;
 esac
 case "$app" in
 *.app) ;;
@@ -44,7 +39,7 @@ cp "$target/$profile/$app_target" "$app/Contents/MacOS/$executable"
 # The icon: Isocast.icon (Icon Composer's Liquid Glass format), compiled by
 # Xcode's actool into Assets.car plus a flat Isocast.icns for older macOS.
 if xcrun --find actool >/dev/null 2>&1; then
-    xcrun actool "$PWD/crates/isocast-app/bundle/Isocast.icon" --compile "$app/Contents/Resources" \
+    xcrun actool "$PWD/assets/Isocast.icon" --compile "$app/Contents/Resources" \
         --platform macosx --minimum-deployment-target 14.0 --app-icon Isocast \
         --output-partial-info-plist /dev/null >/dev/null
 else

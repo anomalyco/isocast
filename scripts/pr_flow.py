@@ -314,7 +314,7 @@ def say_main(out=log):
 def area_from_paths(paths):
     found = set()
     for p in paths:
-        if p.startswith(("crates/isocast-rune/", "crates/isocast-app", "assets/fonts/")):
+        if p.startswith(("crates/isocast-rune/", "assets/fonts/", "assets/Isocast.icon/")):
             found.add("ui")
         elif p.startswith(("crates/isocast-plugin", "examples/plugins")):
             found.add("plugins")

@@ -2,8 +2,7 @@
 # Writes THIRD_PARTY_NOTICES: every crate that ships in an Isocast build for
 # any of its targets (Apple silicon macOS, x86_64 Linux and x86_64 Windows:
 # the union of normal and build dependencies of the workspace on each, not
-# dev-dependencies, and not the retired web app, isocast-app, which no
-# longer ships since N.3), with its licence and a link, plus the notices
+# dev-dependencies), with its licence and a link, plus the notices
 # for the things bundled outside Cargo (the app's fonts, native codecs).
 # Licence files of bundled native code are read from the pinned crates'
 # sources that Cargo metadata points at.
@@ -41,10 +40,7 @@ metadatas = [json.load(open(path)) for path in sys.argv[2:]]
 assert len(metadatas) == 3, sys.argv[2:]
 packages = {p["id"]: p for m in metadatas for p in m["packages"]}
 members = set(metadatas[0]["workspace_members"])
-# The retired web app's crate stays in the workspace until the alpha week
-# is over, but nothing of it ships.
-retired = {"isocast-app"}
-roots = {m for m in members if packages[m]["name"] not in retired}
+roots = set(members)
 
 # Walk normal and build dependencies from every workspace member, once per
 # target's resolve; dev-dependencies (tests, benchmarks) never ship.
@@ -129,7 +125,7 @@ for name, filename in [
     print((folder / filename).read_text().rstrip())
 
 section("Icons")
-print((root / "crates/isocast-app/ui/vendor/LICENSE-lucide").read_text().rstrip())
+print((root / "assets/LICENSE-lucide").read_text().rstrip())
 
 section("Fonts")
 font_dir = root / "assets/fonts"
@@ -137,7 +133,6 @@ fonts = [
     ("Mona Sans (Light, Regular, Medium, SemiBold)", font_dir / "LICENSE-mona-sans"),
     ("Hubot Sans (Medium)", font_dir / "LICENSE-hubot-sans"),
     ("Martian Mono (ExtraLight)", font_dir / "LICENSE-martian-mono"),
-    ("Inter (Rune's Regular, Medium, SemiBold)", rune_dir / "assets/Inter-LICENSE.txt"),
 ]
 for name, path in fonts:
     text = path.read_text()
