@@ -1,17 +1,28 @@
 //! AppKit must never take its default exit() path while the daemon owns files.
 
 use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSApplicationTerminateReply};
-use objc2_foundation::{NSObject, NSObjectProtocol};
+use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol};
 
 pub struct Ivars {
     stop: Arc<dyn Fn() + Send + Sync>,
     requested: Cell<bool>,
+}
+
+fn reply_terminate() {
+    // Keep AppKit/main-queue capture work alive until every recording is
+    // finalized, then acknowledge the quit AE.
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(true);
+        }
+    });
 }
 
 define_class!(
@@ -25,20 +36,35 @@ define_class!(
 
     unsafe impl NSObjectProtocol for Delegate {}
     unsafe impl NSApplicationDelegate for Delegate {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _notification: &NSNotification) {
+            // AppKit's finishLaunching can restore TASK_NONUI_APPLICATION for
+            // an LSBackgroundOnly bundle after the pre-run() call.
+            crate::lift_nonui_task_role();
+        }
+
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             if !self.ivars().requested.replace(true) {
                 let stop = self.ivars().stop.clone();
-                std::thread::spawn(move || {
-                    stop();
-                    // Keep AppKit/main-queue capture work alive until every
-                    // recording is finalized, then acknowledge the quit AE.
-                    dispatch2::DispatchQueue::main().exec_async(|| {
-                        let mtm = MainThreadMarker::new().unwrap();
-                        NSApplication::sharedApplication(mtm)
-                            .replyToApplicationShouldTerminate(true);
+                let spawned = std::thread::Builder::new()
+                    .name("isocast-terminate".into())
+                    .spawn(move || {
+                        if catch_unwind(AssertUnwindSafe(|| stop())).is_err() {
+                            isocast_diagnostics::diagnostic!(
+                                "warn";
+                                "macos: shutdown callback panicked; replying to terminate anyway"
+                            );
+                        }
+                        reply_terminate();
                     });
-                });
+                if let Err(err) = spawned {
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "macos: could not spawn shutdown thread ({err}); replying to terminate"
+                    );
+                    reply_terminate();
+                }
             }
             NSApplicationTerminateReply::TerminateLater
         }

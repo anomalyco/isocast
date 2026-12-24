@@ -4628,7 +4628,7 @@ fn run_program<P: Platform>(
         let monitored = monitor_requested && !crate::governor::previews_paused();
         let preview_wanted = (preview_rates.any(now) && !crate::governor::previews_paused())
             || camera_preview_rates.any(now);
-        let obsolete = if platform.prefers_deadline_timer() {
+        let obsolete = if platform.tight_obsolete_deadline() {
             now >= epoch.add_ticks(n + 1, fps) + frame
         } else {
             now > tick + 3 * frame
@@ -5524,7 +5524,7 @@ fn run_iso<P: Platform>(
             );
         }
         let now = platform.now();
-        let obsolete = if platform.prefers_deadline_timer() {
+        let obsolete = if platform.tight_obsolete_deadline() {
             now >= epoch.add_ticks(n + 1, fps) + frame
         } else {
             now > tick + 3 * frame

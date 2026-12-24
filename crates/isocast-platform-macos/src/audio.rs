@@ -429,7 +429,9 @@ impl AudioDelegate {
                 };
                 let time = unsafe { sample.presentation_time_stamp() };
                 let clock = ivars.clock.lock().unwrap();
-                (ivars.samples)(&samples, host_time(time, clock.as_deref()));
+                if let Some(pts) = host_time(time, clock.as_deref()) {
+                    (ivars.samples)(&samples, pts);
+                }
             }
             Ok(None) => {}
             Err(err) => (ivars.stopped)(format!("{err:#}")),
@@ -1243,9 +1245,35 @@ mod tests {
                 },
                 0
             );
-            qos as u32
+            (qos as u32, rel)
         };
-        let handle = std::thread::spawn(move || {
+        let ui = libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32;
+        let default = libc::qos_class_t::QOS_CLASS_DEFAULT as u32;
+        let unspecified = libc::qos_class_t::QOS_CLASS_UNSPECIFIED as u32;
+
+        // Raw thread without pre-setting QOS_CLASS_DEFAULT.
+        std::thread::spawn(move || {
+            let (before, before_rel) = current();
+            let expected = if before == unspecified {
+                (default, 0)
+            } else {
+                (before, before_rel)
+            };
+            if before == ui && before_rel >= 0 {
+                assert!(crate::raise_qos_scoped().is_none());
+            } else {
+                let guard = crate::raise_qos_scoped().expect("guard returned");
+                assert_eq!(current(), (ui, 0));
+                drop(guard);
+                assert_eq!(current(), expected);
+            }
+        })
+        .join()
+        .expect("raw thread finished");
+
+        // Explicit QOS_CLASS_DEFAULT, negative-offset USER_INTERACTIVE, and
+        // QOS_CLASS_UNSPECIFIED -> QOS_CLASS_DEFAULT restore mapping.
+        std::thread::spawn(move || {
             // SAFETY: sets only this test thread's QoS class.
             assert_eq!(
                 unsafe {
@@ -1253,15 +1281,49 @@ mod tests {
                 },
                 0
             );
-            assert_eq!(current(), libc::qos_class_t::QOS_CLASS_DEFAULT as u32);
+            assert_eq!(current(), (default, 0));
             let guard = crate::raise_qos_scoped().expect("guard returned");
-            assert_eq!(
-                current(),
-                libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
-            );
+            assert_eq!(current(), (ui, 0));
             drop(guard);
-            assert_eq!(current(), libc::qos_class_t::QOS_CLASS_DEFAULT as u32);
-        });
-        handle.join().expect("thread finished");
+            assert_eq!(current(), (default, 0));
+
+            // SAFETY: sets only this test thread's QoS class (-10 is within -15..=0).
+            assert_eq!(
+                unsafe {
+                    libc::pthread_set_qos_class_self_np(
+                        libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+                        -10,
+                    )
+                },
+                0
+            );
+            assert_eq!(current(), (ui, -10));
+            let guard = crate::raise_qos_scoped().expect("guard returned for relative < 0");
+            assert_eq!(current(), (ui, 0));
+            drop(guard);
+            assert_eq!(current(), (ui, -10));
+
+            // SAFETY: sets only this test thread's QoS class before testing RestoreQos.
+            assert_eq!(
+                unsafe {
+                    libc::pthread_set_qos_class_self_np(
+                        libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+                        0,
+                    )
+                },
+                0
+            );
+            let (mapped, mapped_rel) =
+                crate::restorable_qos(libc::qos_class_t::QOS_CLASS_UNSPECIFIED, -5);
+            assert_eq!((mapped as u32, mapped_rel), (default, 0));
+            let guard = crate::RestoreQos {
+                class: libc::qos_class_t::QOS_CLASS_UNSPECIFIED,
+                relative: -5,
+            };
+            drop(guard);
+            assert_eq!(current(), (default, 0));
+        })
+        .join()
+        .expect("thread finished");
     }
 }

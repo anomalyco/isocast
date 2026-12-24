@@ -1214,6 +1214,7 @@ PAGE = """<!doctype html><html><body style="margin:0;background:#18304f;overflow
 LOREM = ("Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore "
          "et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut "
          "aliquip ex ea commodo consequat. Ünïcødé ✓ 漢字 العربية ")
+MAX_TEXT_CHARS = 16_384  # matches isocast_protocol::MAX_TEXT_CHARS
 
 
 def scenario_text_web(c):
@@ -1224,7 +1225,9 @@ def scenario_text_web(c):
     page.write_text(PAGE)
     browsers = [{"id": f"web{i}", "kind": "browser", "file": str(page), "width": 1280, "height": 720, "fps": 30}
                 for i in range(p["browsers"])]
-    texts = [{"id": f"long{i}", "kind": "text", "text": (LOREM * (12 if i else 120)).strip(), "size": 24 if i else 12,
+    long_repeats = MAX_TEXT_CHARS // len(LOREM)
+    texts = [{"id": f"long{i}", "kind": "text", "text": (LOREM * (12 if i else long_repeats)).strip(),
+              "size": 24 if i else 12,
               "wrap_width": 1800, "color": "#ffffff", "background": "#000000"} for i in range(4)]
     cfg["sources"] = [*browsers, *texts, {"id": "bars", "kind": "test_pattern", "width": W, "height": H, "fps": F},
                       {"id": "tone", "kind": "tone"}]

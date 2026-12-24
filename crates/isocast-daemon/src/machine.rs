@@ -5,8 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use isocast_engine::capacity;
@@ -16,6 +16,57 @@ use isocast_protocol::machine::MachineStatus;
 use crate::Daemon;
 
 const LIMIT: Duration = Duration::from_secs(29);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Generation-counted wake signal for the calibration thread. Keeping it
+/// separate from `Daemon::machine` lets the thread drop its `Arc<Daemon>`
+/// before parking without losing a notification. Lock order: `Daemon::machine`
+/// before `Wake::seq`.
+#[derive(Default)]
+struct Wake {
+    seq: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl Wake {
+    fn notify(&self) {
+        let mut seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn current(&self) -> u64 {
+        *self.seq.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait(&self, seen: u64, timeout: Option<Duration>) {
+        let mut seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        match timeout {
+            None => {
+                while *seq == seen {
+                    seq = self.cv.wait(seq).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            Some(timeout) => {
+                let deadline = Instant::now() + timeout;
+                while *seq == seen {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (guard, result) = self
+                        .cv
+                        .wait_timeout(seq, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    seq = guard;
+                    if result.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Calibration {
@@ -30,6 +81,7 @@ pub(super) struct Calibration {
     automatic: bool,
     /// The running helper was scheduled automatically, rather than requested.
     background: bool,
+    wake: Arc<Wake>,
 }
 
 impl Calibration {
@@ -91,26 +143,32 @@ impl Calibration {
     }
 
     fn status(&self, full: bool) -> MachineStatus {
-        let mut status = self.status.clone();
-        status.elapsed_seconds = self.started.map_or(0.0, |at| at.elapsed().as_secs_f64());
-        if !status.running
-            && let Some(profile) = &status.profile
+        let mut summary = self.status.summary.clone();
+        if !self.status.running
+            && let Some(profile) = &self.status.profile
         {
             let measured = profile.summary();
-            if status.summary != measured {
-                status.summary = format!("{measured}. {}", status.summary);
+            if summary != measured {
+                summary = format!("{measured}. {summary}");
             }
         }
-        if !full {
-            status.profile = None;
+        MachineStatus {
+            running: self.status.running,
+            elapsed_seconds: self.started.map_or(0.0, |at| at.elapsed().as_secs_f64()),
+            summary,
+            profile: if full {
+                self.status.profile.clone()
+            } else {
+                None
+            },
         }
-        status
     }
 }
 
 impl Drop for Calibration {
     fn drop(&mut self) {
         let _ = self.stop("Calibration stopped");
+        self.wake.notify();
     }
 }
 
@@ -220,27 +278,59 @@ impl Daemon {
         if failed && calibration.status.profile.is_none() {
             calibration.status.summary = "Calibration failed on this build; using the per-chip table. Retry with `isocast machine calibrate`".into();
         }
+        let wake = calibration.wake.clone();
         drop(calibration);
-        let daemon = self.clone();
-        std::thread::spawn(move || {
-            let mut next = Instant::now() + Duration::from_secs(5);
-            while !daemon.shutting_down.load(Ordering::SeqCst) {
-                daemon.poll_calibration();
-                let automatic = daemon.machine.lock().automatic;
-                if automatic && Instant::now() >= next {
-                    if let Err(error) = daemon.begin_calibration(true)
-                        && error.code != RpcError::WRONG_STATE
-                    {
-                        let mut calibration = daemon.machine.lock();
-                        calibration.status.summary = error.message;
-                        calibration.remember_failure();
-                    }
-                    next = Instant::now() + Duration::from_secs(60);
+        let weak = Arc::downgrade(self);
+        if let Err(error) = std::thread::Builder::new()
+            .name("machine calibration".into())
+            .spawn(move || {
+                let mut next = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let (seen, wait) = {
+                        let Some(daemon) = weak.upgrade() else {
+                            break;
+                        };
+                        if daemon.shutting_down.load(Ordering::SeqCst) {
+                            let _ = daemon.cancel_calibration("Calibration cancelled by shutdown");
+                            break;
+                        }
+                        let (mut running, mut automatic, mut seen) = daemon.poll_calibration();
+                        if !running && automatic && Instant::now() >= next {
+                            if let Err(error) = daemon.begin_calibration(true)
+                                && error.code != RpcError::WRONG_STATE
+                            {
+                                let mut calibration = daemon.machine.lock();
+                                calibration.status.summary = error.message;
+                                calibration.remember_failure();
+                                calibration.wake.notify();
+                            }
+                            next = Instant::now() + Duration::from_secs(60);
+                            let calibration = daemon.machine.lock();
+                            running = calibration.child.is_some();
+                            automatic = calibration.automatic;
+                            seen = calibration.wake.current();
+                        }
+                        if daemon.shutting_down.load(Ordering::SeqCst) {
+                            let _ = daemon.cancel_calibration("Calibration cancelled by shutdown");
+                            break;
+                        }
+                        let wait = if running {
+                            Some(POLL_INTERVAL)
+                        } else if automatic {
+                            Some(next.saturating_duration_since(Instant::now()))
+                        } else {
+                            None
+                        };
+                        (seen, wait)
+                    };
+                    // Park with no strong Arc<Daemon>; graceful_shutdown calls
+                    // cancel_calibration and Calibration::drop also wakes us.
+                    wake.wait(seen, wait);
                 }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let _ = daemon.cancel_calibration("Calibration cancelled by shutdown");
-        });
+            })
+        {
+            eprintln!("isocastd: machine calibration thread unavailable: {error}");
+        }
     }
 
     pub(super) fn machine_status(&self, full: bool) -> MachineStatus {
@@ -249,24 +339,37 @@ impl Daemon {
 
     pub(super) fn cancel_calibration(&self, reason: &str) -> Result<MachineStatus, RpcError> {
         let mut calibration = self.machine.lock();
-        if calibration.child.is_some() {
-            calibration.stop(reason).map_err(failed)?;
+        let had_child = calibration.child.is_some();
+        let result = if had_child {
+            calibration.stop(reason).map_err(failed)
+        } else {
+            Ok(())
+        };
+        if had_child || self.shutting_down.load(Ordering::SeqCst) {
+            calibration.wake.notify();
         }
+        result?;
         Ok(calibration.status(true))
     }
 
     pub(super) fn machine_cancel(&self) -> Result<MachineStatus, RpcError> {
         let result = self.cancel_calibration("Calibration cancelled; previous profile retained")?;
-        self.machine.lock().automatic = false;
+        let mut calibration = self.machine.lock();
+        if calibration.automatic {
+            calibration.automatic = false;
+            calibration.wake.notify();
+        }
         Ok(result)
     }
 
     pub(super) fn cancel_background_calibration(&self) -> Result<(), RpcError> {
         let mut calibration = self.machine.lock();
         if calibration.child.is_some() && calibration.background {
-            calibration
+            let result = calibration
                 .stop("Automatic calibration deferred while the live engine previews")
-                .map_err(failed)?;
+                .map_err(failed);
+            calibration.wake.notify();
+            result?;
         }
         Ok(())
     }
@@ -357,13 +460,14 @@ impl Daemon {
         calibration.status.running = true;
         calibration.status.summary =
             "Calibrating quietly (at most 30 seconds); starting an output cancels it".into();
+        calibration.wake.notify();
         Ok(calibration.status(true))
     }
 
-    fn poll_calibration(&self) {
+    fn poll_calibration(&self) -> (bool, bool, u64) {
         let mut calibration = self.machine.lock();
         let Some(child) = calibration.child.as_mut() else {
-            return;
+            return (false, calibration.automatic, calibration.wake.current());
         };
         let result = child.try_wait();
         let done = match result {
@@ -429,6 +533,11 @@ impl Daemon {
                 .stop("Calibration reached its 30-second limit; previous profile retained");
             calibration.remember_failure();
         }
+        (
+            calibration.child.is_some(),
+            calibration.automatic,
+            calibration.wake.current(),
+        )
     }
 }
 

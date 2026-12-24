@@ -31,33 +31,46 @@ const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
 /// Addresses remembered at most; the stalest idle ones go first.
 const MAX_ADDRESSES: usize = 4096;
 
-/// What a try's address counts under.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Key {
+enum Addr {
+    /// All of 127.0.0.0/8 and ::1 (including IPv4-mapped ::ffff:127.0.0.0/8).
+    Loopback,
     V4([u8; 4]),
     /// The /64 prefix.
     V6([u16; 4]),
 }
 
+/// What a try's address and client kind count under.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Key {
+    addr: Addr,
+    /// Browsers always send `Origin`; isolating them keeps a web page from
+    /// locking out native OBS tools on the same address.
+    browser: bool,
+}
+
 impl Key {
-    pub fn of(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(v4) => Self::V4(v4.octets()),
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => Self::V4(v4.octets()),
-                None => {
+    pub fn of(ip: IpAddr, browser: bool) -> Self {
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        };
+        let addr = if ip.is_loopback() {
+            Addr::Loopback
+        } else {
+            match ip {
+                IpAddr::V4(v4) => Addr::V4(v4.octets()),
+                IpAddr::V6(v6) => {
                     let s = v6.segments();
-                    Self::V6([s[0], s[1], s[2], s[3]])
+                    Addr::V6([s[0], s[1], s[2], s[3]])
                 }
-            },
-        }
+            }
+        };
+        Self { addr, browser }
     }
 
     fn loopback(self) -> bool {
-        match self {
-            Self::V4(octets) => octets[0] == 127,
-            Self::V6(segments) => segments == [0, 0, 0, 0],
-        }
+        self.addr == Addr::Loopback
     }
 }
 
@@ -137,9 +150,10 @@ impl Default for AuthLimit {
 }
 
 impl AuthLimit {
-    /// Admit a try from `ip`, or refuse it with the wait left.
-    pub fn attempt(&mut self, ip: IpAddr, now: Instant) -> Result<Ticket, Duration> {
-        let key = Key::of(ip);
+    /// Admit a try from `ip` (`browser` when the upgrade carried an `Origin`
+    /// header), or refuse it with the wait left.
+    pub fn attempt(&mut self, ip: IpAddr, browser: bool, now: Instant) -> Result<Ticket, Duration> {
+        let key = Key::of(ip, browser);
         if !key.loopback() {
             self.total.forget_if_stale(now);
             if let Some(wait) = self.total.wait(now) {
@@ -222,28 +236,31 @@ mod tests {
         let now = Instant::now();
         // At once: only the free tries are admitted.
         let tickets: Vec<_> = (0..20)
-            .filter_map(|_| limit.attempt(ip, now).ok())
+            .filter_map(|_| limit.attempt(ip, false, now).ok())
             .collect();
         assert_eq!(tickets.len(), FREE_FAILURES as usize);
         for ticket in tickets {
             limit.finish(ticket, false, now);
         }
         // Spent: one more, alone, then a wait.
-        let t = limit.attempt(ip, now).unwrap();
-        assert!(limit.attempt(ip, now).is_err());
+        let t = limit.attempt(ip, false, now).unwrap();
+        assert!(limit.attempt(ip, false, now).is_err());
         limit.finish(t, false, now);
-        assert_eq!(limit.attempt(ip, now).unwrap_err(), Duration::from_secs(1));
+        assert_eq!(
+            limit.attempt(ip, false, now).unwrap_err(),
+            Duration::from_secs(1)
+        );
         // The mapped form is the same address.
         assert!(
             limit
-                .attempt("::ffff:10.0.0.9".parse().unwrap(), now)
+                .attempt("::ffff:10.0.0.9".parse().unwrap(), false, now)
                 .is_err()
         );
         // A right password clears it.
         let later = now + Duration::from_secs(1);
-        let t = limit.attempt(ip, later).unwrap();
+        let t = limit.attempt(ip, false, later).unwrap();
         limit.finish(t, true, later);
-        assert!(limit.attempt(ip, later).is_ok());
+        assert!(limit.attempt(ip, false, later).is_ok());
     }
 
     #[test]
@@ -252,10 +269,14 @@ mod tests {
         let now = Instant::now();
         for i in 0..200 {
             let ip: IpAddr = format!("10.2.{}.{}", i / 200, i % 200).parse().unwrap();
-            let t = limit.attempt(ip, now).unwrap();
+            let t = limit.attempt(ip, false, now).unwrap();
             limit.finish(t, true, now);
         }
-        assert!(limit.attempt("10.9.9.9".parse().unwrap(), now).is_ok());
+        assert!(
+            limit
+                .attempt("10.9.9.9".parse().unwrap(), false, now)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -264,29 +285,77 @@ mod tests {
         let now = Instant::now();
         for i in 0..FREE_TOTAL + 1 {
             let ip: IpAddr = format!("10.1.{}.{}", i / 250, i % 250).parse().unwrap();
-            if let Ok(t) = limit.attempt(ip, now) {
+            if let Ok(t) = limit.attempt(ip, false, now) {
                 limit.finish(t, false, now);
             }
         }
-        assert!(limit.attempt("10.9.9.9".parse().unwrap(), now).is_err());
+        assert!(
+            limit
+                .attempt("10.9.9.9".parse().unwrap(), false, now)
+                .is_err()
+        );
+        // Only ::1 is IPv6 loopback, not the rest of ::/64.
+        assert!(limit.attempt("::2".parse().unwrap(), false, now).is_err());
+        assert!(limit.attempt("::".parse().unwrap(), false, now).is_err());
         // This machine's own tools aren't held up by strangers.
-        assert!(limit.attempt("127.0.0.1".parse().unwrap(), now).is_ok());
+        assert!(
+            limit
+                .attempt("127.0.0.1".parse().unwrap(), false, now)
+                .is_ok()
+        );
+        assert!(limit.attempt("::1".parse().unwrap(), false, now).is_ok());
         // One /64 is one address.
         let mut limit = AuthLimit::default();
         for i in 0..FREE_FAILURES {
             let t = limit
-                .attempt(format!("2001:db8::{:x}", i + 1).parse().unwrap(), now)
+                .attempt(
+                    format!("2001:db8::{:x}", i + 1).parse().unwrap(),
+                    false,
+                    now,
+                )
                 .unwrap();
             limit.finish(t, false, now);
         }
         let t = limit
-            .attempt("2001:db8::ffff".parse().unwrap(), now)
+            .attempt("2001:db8::ffff".parse().unwrap(), false, now)
             .unwrap();
         limit.finish(t, false, now);
         assert!(
             limit
-                .attempt("2001:db8::abcd".parse().unwrap(), now)
+                .attempt("2001:db8::abcd".parse().unwrap(), false, now)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn loopback_collapses_and_browsers_stay_isolated() {
+        let mut limit = AuthLimit::default();
+        let now = Instant::now();
+        // Rotating across 127.0.0.0/8, ::1 and ::ffff:127.0.0.0/8 shares one bucket.
+        for i in 0..=FREE_FAILURES {
+            let ip: IpAddr = format!("127.0.0.{}", i + 1).parse().unwrap();
+            let t = limit.attempt(ip, false, now).unwrap();
+            limit.finish(t, false, now);
+        }
+        for addr in ["127.0.0.99", "127.255.0.1", "::1", "::ffff:127.0.0.2"] {
+            assert!(limit.attempt(addr.parse().unwrap(), false, now).is_err());
+        }
+        // ::2 is not in the loopback bucket.
+        assert!(limit.attempt("::2".parse().unwrap(), false, now).is_ok());
+
+        // A browser (Origin header) cannot lock out local native OBS tools.
+        let mut limit = AuthLimit::default();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..=FREE_FAILURES {
+            let t = limit.attempt(local, true, now).unwrap();
+            limit.finish(t, false, now);
+        }
+        assert!(limit.attempt(local, true, now).is_err());
+        assert!(
+            limit
+                .attempt("127.0.0.2".parse().unwrap(), true, now)
+                .is_err()
+        );
+        assert!(limit.attempt(local, false, now).is_ok());
     }
 }

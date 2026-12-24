@@ -28,11 +28,26 @@ use crate::cover::Cover;
 pub(crate) const DROP_AFTER: Duration = Duration::from_millis(1000);
 /// How much the queue may hold at all, keyframes and audio included.
 const HARD_LIMIT: Duration = Duration::from_secs(5);
+/// Hard memory ceiling on queued encoded payloads, regardless of time span.
+const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Kind {
     Video { keyframe: bool },
     Audio,
+}
+
+/// Paired raw AAC for Twitch track 1 on an audio frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum VodAudio {
+    /// No archive mix was produced for this frame (video, or audio mixed
+    /// before a Twitch VOD subscriber joined).
+    #[default]
+    NotReady,
+    /// Encoded archive AAC paired with [`Media::data`].
+    Frame(Arc<[u8]>),
+    /// The archive AAC encoder failed to start or encode this frame.
+    Failed,
 }
 
 /// One encoded frame, ready to send.
@@ -46,7 +61,7 @@ pub(crate) struct Media {
     /// H.264 NAL units with 4-byte lengths, or one raw AAC frame.
     pub data: Vec<u8>,
     /// Raw AAC for Twitch track 1, paired with the live frame.
-    pub vod: Option<Arc<[u8]>>,
+    pub vod: VodAudio,
     /// For a keyframe, the AVC decoder configuration record it needs.
     pub config: Option<Arc<Vec<u8>>>,
 }
@@ -58,6 +73,14 @@ impl Media {
 
     fn is_video(&self) -> bool {
         matches!(self.kind, Kind::Video { .. })
+    }
+
+    fn bytes(&self) -> usize {
+        let vod = match &self.vod {
+            VodAudio::Frame(bytes) => bytes.len(),
+            VodAudio::NotReady | VodAudio::Failed => 0,
+        };
+        self.data.len().saturating_add(vod)
     }
 }
 
@@ -76,6 +99,8 @@ enum Gate {
 #[derive(Debug, Default)]
 pub(crate) struct SendQueue {
     items: VecDeque<Media>,
+    /// Total payload bytes across `items`.
+    bytes: usize,
     /// Drop video until the next keyframe.
     skip_video: bool,
     gate: Gate,
@@ -122,7 +147,9 @@ impl SendQueue {
         self.hidden = true;
         self.hidden_frames += self.items.iter().filter(|item| item.is_video()).count() as u64;
         self.items.clear();
+        self.bytes = 0;
         self.skip_video = false;
+        self.keyframe_last = false;
     }
 
     /// An old frame can still arrive from the encoder or interleaver.
@@ -173,28 +200,51 @@ impl SendQueue {
             self.skip_video &= !keyframe;
             self.keyframe_last = keyframe;
         }
+        self.bytes += item.bytes();
         self.items.push_back(item.clone());
-        if self.span() > DROP_AFTER {
+        // Sample before shedding so drops never collapse reported congestion.
+        self.peak = self.peak.max(self.congestion());
+        if self.span() > DROP_AFTER || self.bytes > MAX_QUEUE_BYTES {
+            self.peak = 1.0;
             let before = self.items.len();
-            self.items.retain(|item| !item.is_inter_frame());
+            let mut removed = 0usize;
+            self.items.retain(|item| {
+                if item.is_inter_frame() {
+                    removed += item.bytes();
+                    false
+                } else {
+                    true
+                }
+            });
+            self.bytes -= removed;
             self.dropped((before - self.items.len()) as u64);
             // Frames after the newest keyframe queued still decode.
             self.skip_video = !self.keyframe_last;
         }
-        while self.span() > HARD_LIMIT {
-            let oldest = self.items.pop_front().expect("a span needs items");
+        let mut evicted_video = false;
+        while self.span() > HARD_LIMIT || self.bytes > MAX_QUEUE_BYTES {
+            let oldest = self.items.pop_front().expect("a limit needs items");
+            self.bytes -= oldest.bytes();
             if oldest.is_video() {
                 self.dropped(1);
+                evicted_video = true;
             } else {
                 self.audio_dropouts += 1;
             }
         }
-        self.peak = self.peak.max(self.congestion());
+        if evicted_video && !self.items.iter().any(Media::is_video) {
+            // Every queued keyframe was evicted unsent; skip P-frames until
+            // a fresh keyframe arrives so none is sent orphaned.
+            self.skip_video = true;
+            self.keyframe_last = false;
+        }
     }
 
     pub(crate) fn pop(&mut self) -> Option<Media> {
         self.follow_cover();
-        self.items.pop_front()
+        let item = self.items.pop_front()?;
+        self.bytes -= item.bytes();
+        Some(item)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -223,8 +273,10 @@ impl SendQueue {
     /// Drop queued media without erasing the final counters on failure.
     pub(crate) fn clear(&mut self) {
         self.items.clear();
+        self.bytes = 0;
         self.gate = Gate::Disconnected;
         self.skip_video = false;
+        self.keyframe_last = false;
         self.peak = 0.0;
     }
 
@@ -237,9 +289,7 @@ impl SendQueue {
 
     /// Start the new connection with a fresh keyframe.
     pub(crate) fn restart(&mut self) {
-        if !self.is_empty() {
-            self.disconnect();
-        }
+        self.disconnect();
         self.gate = Gate::Waiting;
     }
 
@@ -270,7 +320,7 @@ mod tests {
             ts: Time::from_nanos(ms * 1_000_000),
             kind: Kind::Video { keyframe },
             data: Vec::new(),
-            vod: None,
+            vod: VodAudio::NotReady,
             config: None,
         }
     }
@@ -489,5 +539,70 @@ mod tests {
         assert_eq!(queue.congestion(), 1.0);
         assert_eq!(queue.dropped_frames, 1);
         assert_eq!(queue.audio_dropouts, 249);
+    }
+
+    #[test]
+    fn hard_limit_evicting_sole_keyframe_skips_orphan_inter_frames() {
+        let mut queue = SendQueue::default();
+        queue.restart();
+        queue.start_at(Time::from_nanos(0), 0);
+        queue.push(&video(0, true));
+        for ms in (100..=5_100).step_by(100) {
+            queue.push(&audio(ms));
+        }
+        assert_eq!(queue.dropped_frames, 1);
+        let _ = kinds(&mut queue);
+        queue.push(&video(5_200, false));
+        queue.push(&video(5_300, true));
+        queue.push(&video(5_333, false));
+        assert_eq!(kinds(&mut queue), [(5_300, "K"), (5_333, "P")]);
+        assert_eq!(queue.dropped_frames, 2);
+    }
+
+    #[test]
+    fn peak_is_sampled_before_drop_and_restart_clears_empty_queue() {
+        let mut queue = SendQueue::default();
+        queue.restart();
+        queue.start_at(Time::from_nanos(0), 0);
+        queue.push(&video(0, true));
+        queue.push(&video(500, false));
+        queue.push(&video(1_100, false));
+        assert_eq!(queue.congestion(), 0.0);
+        assert_eq!(queue.take_peak(), 1.0);
+        // Drain so the queue is empty while `skip_video` and `peak` are set.
+        queue.push(&video(1_200, true));
+        queue.push(&video(1_800, false));
+        let _ = kinds(&mut queue);
+        assert!(queue.is_empty());
+        queue.skip_video = true;
+        queue.restart();
+        assert!(!queue.skip_video);
+        assert!(!queue.keyframe_last);
+        assert_eq!(queue.take_peak(), 0.0);
+    }
+
+    #[test]
+    fn byte_cap_sheds_inter_frames_then_oldest_keyframes() {
+        let big = |ms: i64, keyframe: bool| Media {
+            data: vec![0u8; 24 * 1024 * 1024],
+            ..video(ms, keyframe)
+        };
+        let mut queue = SendQueue::default();
+        queue.restart();
+        queue.start_at(Time::from_nanos(0), 0);
+        queue.push(&big(0, true));
+        queue.push(&big(10, false));
+        queue.push(&big(20, false));
+        assert_eq!(queue.bytes, 24 * 1024 * 1024);
+        assert_eq!(queue.dropped_frames, 2);
+        assert_eq!(queue.take_peak(), 1.0);
+        queue.push(&video(30, false));
+        assert_eq!(queue.dropped_frames, 3);
+        queue.push(&big(40, true));
+        queue.push(&big(50, true));
+        assert!(queue.bytes <= MAX_QUEUE_BYTES);
+        assert_eq!(queue.bytes, 48 * 1024 * 1024);
+        assert_eq!(kinds(&mut queue), [(40, "K"), (50, "K")]);
+        assert_eq!(queue.bytes, 0);
     }
 }

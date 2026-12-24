@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use isocast_engine::governor::{self, Controller, Sample};
+use isocast_engine::governor::{self, Controller, Headroom, MemoryPressure, Sample};
 use isocast_protocol::CanvasId;
 use isocast_protocol::governor::GovernorSettings;
 
@@ -202,4 +202,231 @@ fn without_an_output_or_with_a_pinned_rate_misses_change_nothing() {
     for n in 0..6 {
         run.expect(&sample, &[(f64::from(n) * 0.5, true, None, 30)]);
     }
+}
+
+#[test]
+fn single_two_frame_burst_steps_down_once() {
+    let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let sample = Sample {
+        canvas_fps: 60,
+        ..replay_with_previews()
+    };
+    let mut run = Run::new();
+    run.tick(0.0, &sample);
+
+    // One 2-frame burst must step 60 -> 30 once, not ratchet down to paused
+    // while those same two misses remain in the 5 s window.
+    governor::program_missed(CanvasId::Main, 2);
+    run.tick(1.0, &sample);
+    assert_eq!(
+        (governor::status().preview_fps, governor::monitor_fps(60)),
+        (Some(30), 30)
+    );
+    for half in 3u32..=12 {
+        let at = f64::from(half) * 0.5;
+        run.tick(at, &sample);
+        assert_eq!(
+            (governor::status().preview_fps, governor::monitor_fps(60)),
+            (Some(30), 30),
+            "quiet at {at} s"
+        );
+    }
+    assert!(!governor::status().previews_paused);
+
+    // Once the burst leaves the 5 s window, 30 quiet seconds restore 60 fps.
+    run.tick(6.5, &sample);
+    run.tick(36.0, &sample);
+    assert_eq!(governor::status().preview_fps, Some(30));
+    run.tick(36.5, &sample);
+    assert_eq!(
+        (governor::status().preview_fps, governor::monitor_fps(60)),
+        (None, 60)
+    );
+}
+
+#[test]
+fn recovery_allows_busy_cpu_unless_late_or_software_prores_and_blocks_stale_headroom() {
+    let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let with_headroom = |age_ms, cpu_late, software_prores_files| Sample {
+        cpu_late,
+        software_prores_files,
+        headroom: Some(Headroom {
+            age_ms,
+            ready: true,
+            recovery_ratio: 0.2,
+            cpu_percent: Some(95.0),
+            thermal_state: 0,
+            memory_pressure: Some(MemoryPressure::Normal),
+            ..Default::default()
+        }),
+        ..replay_with_previews()
+    };
+    let mut run = Run::new();
+    let base = replay_with_previews();
+    run.tick(0.0, &base);
+    governor::program_missed(CanvasId::Main, 2);
+    run.tick(1.0, &base);
+    assert_eq!(previews(), (Some(15), 15));
+
+    // A stalled headroom sampler (> 500 ms old) must not read as healthy.
+    let stale = with_headroom(800.0, false, 0);
+    run.tick(7.0, &stale);
+    run.tick(40.0, &stale);
+    assert_eq!(previews(), (Some(15), 15));
+
+    // High CPU still blocks recovery when program clocks are late or software
+    // ProRes is running.
+    let late = with_headroom(10.0, true, 0);
+    run.tick(41.0, &late);
+    run.tick(75.0, &late);
+    assert_eq!(previews(), (Some(15), 15));
+
+    let sw_prores = with_headroom(10.0, false, 1);
+    run.tick(76.0, &sw_prores);
+    run.tick(110.0, &sw_prores);
+    assert_eq!(previews(), (Some(15), 15));
+
+    // A busy background build with on-time clocks and hardware encoding recovers.
+    let busy_ok = with_headroom(10.0, false, 0);
+    run.tick(111.0, &busy_ok);
+    run.tick(140.5, &busy_ok);
+    assert_eq!(previews(), (Some(15), 15));
+    run.tick(141.0, &busy_ok);
+    assert_eq!(previews(), (None, 30));
+}
+
+#[test]
+fn memory_warning_blocks_recovery_without_shedding() {
+    let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let with_memory = |level| Sample {
+        headroom: Some(Headroom {
+            age_ms: 10.0,
+            ready: true,
+            recovery_ratio: 0.1,
+            memory_pressure: Some(level),
+            ..Default::default()
+        }),
+        ..replay_with_previews()
+    };
+    let normal = with_memory(MemoryPressure::Normal);
+    let warning = with_memory(MemoryPressure::Warning);
+    let critical = with_memory(MemoryPressure::Critical);
+    let mut run = Run::new();
+    run.tick(0.0, &normal);
+
+    for at in [1.0, 2.0, 3.0, 5.0, 10.0] {
+        run.tick(at, &warning);
+        assert_eq!(previews(), (None, 30), "warning at {at} s");
+        assert_eq!(governor::status().bottleneck, None);
+    }
+
+    run.tick(11.0, &critical);
+    run.tick(12.5, &critical);
+    assert_eq!(previews(), (None, 30));
+    run.tick(13.0, &critical);
+    assert_eq!(previews(), (Some(15), 15));
+    assert_eq!(governor::status().bottleneck.as_deref(), Some("memory"));
+
+    for at in [14.0, 44.0, 50.0] {
+        run.tick(at, &warning);
+        assert_eq!(previews(), (Some(15), 15), "warning hold at {at} s");
+    }
+
+    run.tick(51.0, &normal);
+    run.tick(80.5, &normal);
+    assert_eq!(previews(), (Some(15), 15));
+    run.tick(81.0, &normal);
+    assert_eq!(previews(), (None, 30));
+}
+
+#[test]
+fn gpu_late_requires_recent_loss_and_sustains_across_quiet_ticks() {
+    let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let quiet_gpu = Sample {
+        gpu_late: true,
+        gpu_headroom: false,
+        ..replay_with_previews()
+    };
+    let loss_gpu = Sample {
+        gpu_late: true,
+        gpu_headroom: false,
+        protected_loss: true,
+        ..replay_with_previews()
+    };
+    let mut run = Run::new();
+    run.tick(0.0, &replay_with_previews());
+
+    // Async GPU latency above one frame without loss must not shed.
+    for at in [1.0, 2.0, 3.0, 5.0] {
+        run.tick(at, &quiet_gpu);
+        assert_eq!(previews(), (None, 30));
+        assert_eq!(governor::status().bottleneck, None);
+    }
+
+    // One protected loss every 300 ms keeps GPU pressure sustained across
+    // quiet 100 ms ticks until the 2 s threshold fires.
+    for step in 0u32..=20 {
+        let at = 10.0 + f64::from(step) * 0.1;
+        let sample = if step.is_multiple_of(3) {
+            &loss_gpu
+        } else {
+            &quiet_gpu
+        };
+        run.tick(at, sample);
+        assert_eq!(
+            governor::status().bottleneck.as_deref(),
+            Some("GPU"),
+            "step {step}"
+        );
+        if step < 20 {
+            assert_eq!(previews(), (None, 30), "step {step}");
+        }
+    }
+    run.tick(12.1, &quiet_gpu);
+    assert_eq!(previews(), (Some(15), 15));
+}
+
+#[test]
+fn polls_until_delivering_and_keeps_loss_pause_reason_during_live_stream() {
+    let _turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut run = Run::new();
+    let paused = Sample {
+        paused: true,
+        progressed: false,
+        ..replay_with_previews()
+    };
+    run.tick(0.0, &paused);
+    assert!(!run.controller.needs_poll());
+
+    let opening = Sample {
+        progressed: false,
+        ..replay_with_previews()
+    };
+    run.tick(0.5, &opening);
+    assert!(run.controller.needs_poll());
+
+    let live = Sample {
+        has_stream: true,
+        live_stream: true,
+        ..replay_with_previews()
+    };
+    run.tick(1.0, &live);
+    assert!(!run.controller.needs_poll());
+
+    // After skipping quiet ticks for an hour, the first real burst still counts.
+    governor::program_missed(CanvasId::Main, 2);
+    assert!(run.controller.needs_poll());
+    run.tick(3600.0, &live);
+    assert_eq!(previews(), (Some(15), 15));
+
+    run.miss(3601.5, &live);
+    assert_eq!(previews(), (Some(5), 5));
+    run.miss(3603.0, &live);
+    assert_eq!(previews(), (Some(0), 0));
+    let status = governor::status();
+    assert!(status.previews_paused, "{status:?}");
+    assert_eq!(
+        status.previews_paused_why(),
+        Some("until the program keeps up")
+    );
 }

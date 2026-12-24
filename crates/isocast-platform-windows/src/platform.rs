@@ -988,6 +988,10 @@ impl Platform for WindowsPlatform {
         true
     }
 
+    fn tight_obsolete_deadline(&self) -> bool {
+        true
+    }
+
     fn gpu_adapter_luid(&self) -> Result<Option<(u32, i32)>> {
         Ok(Some(self.graphics()?.adapter_luid()))
     }

@@ -2,8 +2,13 @@
 //! streaming or recording.
 
 use std::ffi::c_void;
+use std::panic::AssertUnwindSafe;
 
+use objc2::exception;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CFString;
+use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString};
 
 const ASSERTION_LEVEL_ON: u32 = 255;
 const DISPLAY_SLEEP: &str = "PreventUserIdleDisplaySleep";
@@ -20,15 +25,26 @@ unsafe extern "C" {
     fn IOPMAssertionRelease(assertion_id: u32) -> i32;
 }
 
-/// Active IOKit power assertions preventing idle display and system sleep.
-/// Dropping releases every held assertion.
+/// Active IOKit power assertions and an `NSProcessInfo` activity preventing
+/// idle display/system sleep, App Nap, latency throttling, and sudden or
+/// automatic termination. Dropping releases every held assertion and ends the
+/// activity.
 pub(crate) struct SleepAssertion {
     ids: Vec<u32>,
+    activity: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
 
+// SAFETY: `NSProcessInfo` is thread-safe and activity tokens returned by
+// `beginActivityWithOptions:reason:` may be ended from any thread. The token
+// is private, never exposed through `&self`, and passed to `endActivity:` at
+// most once in `Drop`.
+unsafe impl Send for SleepAssertion {}
+unsafe impl Sync for SleepAssertion {}
+
 impl SleepAssertion {
-    /// Hold prevent-idle-display-sleep and prevent-idle-system-sleep
-    /// assertions named `reason`. Returns `None` if macOS refused both.
+    /// Hold prevent-idle-display-sleep and prevent-idle-system-sleep IOKit
+    /// assertions plus a latency-critical `NSProcessInfo` activity named
+    /// `reason`. Returns `None` if macOS refused all of them.
     pub(crate) fn hold(reason: &str) -> Option<Self> {
         let name = CFString::from_str(reason);
         let mut ids = Vec::with_capacity(2);
@@ -54,12 +70,49 @@ impl SleepAssertion {
                 );
             }
         }
-        (!ids.is_empty()).then_some(Self { ids })
+        // Foundation raises NSInvalidArgumentException on an empty reason.
+        let activity_reason = if reason.is_empty() {
+            "Isocast active output"
+        } else {
+            reason
+        };
+        let options = NSActivityOptions::UserInitiated
+            | NSActivityOptions::LatencyCritical
+            | NSActivityOptions::IdleSystemSleepDisabled
+            | NSActivityOptions::SuddenTerminationDisabled
+            | NSActivityOptions::AutomaticTerminationDisabled;
+        let activity = match exception::catch(AssertUnwindSafe(|| {
+            autoreleasepool(|_| {
+                let ns_reason = NSString::from_str(activity_reason);
+                NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, &ns_reason)
+            })
+        })) {
+            Ok(token) => Some(token),
+            Err(err) => {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "power: could not begin NSProcessInfo activity ({reason:?}): {err:?}"
+                );
+                None
+            }
+        };
+        (!ids.is_empty() || activity.is_some()).then_some(Self { ids, activity })
     }
 }
 
 impl Drop for SleepAssertion {
     fn drop(&mut self) {
+        if let Some(activity) = self.activity.take() {
+            autoreleasepool(|_| {
+                // SAFETY: `activity` was returned by
+                // `NSProcessInfo::beginActivityWithOptions_reason` and is
+                // ended at most once.
+                unsafe {
+                    NSProcessInfo::processInfo().endActivity(&activity);
+                }
+                drop(activity);
+            });
+        }
         for id in self.ids.drain(..) {
             // SAFETY: `id` was returned by `IOPMAssertionCreateWithName` and is
             // released at most once.
@@ -126,6 +179,9 @@ mod tests {
 
     #[test]
     fn sleep_assertion_holds_display_and_system_sleep_and_releases_on_drop() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SleepAssertion>();
+
         let reason = format!("Isocast power unit test {}", std::process::id());
         assert!(
             own_assertion_types(&reason).is_empty(),
@@ -134,6 +190,7 @@ mod tests {
 
         let guard = SleepAssertion::hold(&reason).expect("macOS IOKit assertions");
         assert_eq!(guard.ids.len(), 2);
+        assert!(guard.activity.is_some(), "missing NSProcessInfo activity");
 
         let during = own_assertion_types(&reason);
         assert!(
@@ -146,7 +203,14 @@ mod tests {
         );
 
         drop(guard);
-        let after = own_assertion_types(&reason);
+        // Foundation may release the NSProcessInfo activity's backing IOKit
+        // assertion asynchronously after `endActivity:`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut after = own_assertion_types(&reason);
+        while !after.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            after = own_assertion_types(&reason);
+        }
         assert!(
             after.is_empty(),
             "assertions remained after drop: {after:?}"

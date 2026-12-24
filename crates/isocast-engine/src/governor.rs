@@ -2,19 +2,35 @@
 //! authoritative; these slower limits never change file formats or audio.
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use isocast_protocol::{
     CanvasId,
     governor::{GovernorSettings, GovernorStatus, PREVIEWS_PAUSED},
 };
-use parking_lot::Mutex;
+
+// Use `std::sync::Mutex` (os_unfair_lock on macOS) instead of `parking_lot` so
+// contention with media/status threads gets priority inheritance instead of
+// `swtch_pri(0)` priority depression. Recover poisoned guards to preserve
+// non-poisoning behavior.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static VERTICAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DELIVERING: AtomicBool = AtomicBool::new(false);
 static PREVIEW: AtomicU32 = AtomicU32::new(0);
 // Zero remains "requested rate" internally; the public status uses Some(0)
 // for a paused preview. No recording cadence uses this sentinel.
@@ -104,7 +120,37 @@ fn viewer_pressure_until(now: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{PREVIEW_PAUSED, RemoteViewers, Sample, preview_output, preview_step};
+    use super::{
+        PREVIEW_PAUSED, RemoteViewers, Sample, preview_output, preview_step, previews_paused_for,
+    };
+
+    #[test]
+    fn previews_paused_includes_loss_pause_on_hardware() {
+        assert!(previews_paused_for(
+            true,
+            false,
+            PREVIEW_PAUSED,
+            false,
+            false
+        ));
+        assert!(!previews_paused_for(
+            true,
+            true,
+            PREVIEW_PAUSED,
+            false,
+            false
+        ));
+        assert!(!previews_paused_for(
+            false,
+            false,
+            PREVIEW_PAUSED,
+            false,
+            false
+        ));
+        assert!(!previews_paused_for(true, false, 15, false, true));
+        assert!(previews_paused_for(true, false, 0, true, true));
+        assert!(!previews_paused_for(true, false, 0, true, false));
+    }
 
     #[test]
     fn every_preview_step_reduces_actual_canvas_work() {
@@ -175,22 +221,25 @@ mod tests {
 
 impl RemoteViewer {
     pub fn acquire() -> Result<Self, &'static str> {
-        let mut viewers = remote_viewers().lock();
-        let now = clock_ms();
-        let id = viewers.acquire(
-            ACTIVE.load(Ordering::Relaxed),
-            viewer_pressure_until(now),
-            now,
-        )?;
-        REMOTE_VIEWERS.store(viewers.live.len() as u32, Ordering::Release);
-        NOTICES.fetch_add(1, Ordering::Release);
+        let id = {
+            let mut viewers = lock(remote_viewers());
+            let now = clock_ms();
+            let id = viewers.acquire(
+                ACTIVE.load(Ordering::Relaxed),
+                viewer_pressure_until(now),
+                now,
+            )?;
+            REMOTE_VIEWERS.store(viewers.live.len() as u32, Ordering::Release);
+            id
+        };
+        notify_lifecycle();
         Ok(Self(id))
     }
 
     /// Shed only the newest viewer in this protected-output pressure episode.
     /// Idle auxiliary refusals must not evict viewers or prevent reconnects.
     pub fn should_shed(&self) -> bool {
-        let mut viewers = remote_viewers().lock();
+        let mut viewers = lock(remote_viewers());
         let now = clock_ms();
         viewers.should_shed(
             self.0,
@@ -203,10 +252,12 @@ impl RemoteViewer {
 
 impl Drop for RemoteViewer {
     fn drop(&mut self) {
-        let mut viewers = remote_viewers().lock();
-        viewers.release(self.0);
-        REMOTE_VIEWERS.store(viewers.live.len() as u32, Ordering::Release);
-        NOTICES.fetch_add(1, Ordering::Release);
+        {
+            let mut viewers = lock(remote_viewers());
+            viewers.release(self.0);
+            REMOTE_VIEWERS.store(viewers.live.len() as u32, Ordering::Release);
+        }
+        notify_lifecycle();
     }
 }
 static ISO: AtomicU32 = AtomicU32::new(100);
@@ -235,7 +286,7 @@ pub fn canvas_slot(canvas: CanvasId) -> usize {
         CanvasId::Main => 0,
         CanvasId::Vertical => 1,
         other => {
-            let mut slots = SLOTS.get_or_init(Mutex::default).lock();
+            let mut slots = lock(SLOTS.get_or_init(Mutex::default));
             match slots.iter().position(|c| *c == other) {
                 Some(i) => (i + 2).min(CANVAS_SLOTS - 1),
                 None if slots.len() + 2 < CANVAS_SLOTS => {
@@ -254,7 +305,19 @@ static LOSSES: AtomicU64 = AtomicU64::new(0);
 /// stream or a replay buffer) took that canvas's program.
 static PROGRAM_MISSES: AtomicU64 = AtomicU64::new(0);
 static NOTICES: AtomicU64 = AtomicU64::new(0);
+static IDLE_WAIT: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static IDLE_WAITING: AtomicBool = AtomicBool::new(false);
 static FRAME_PRESSURE: AtomicU64 = AtomicU64::new(0);
+
+/// Bump [`NOTICES`] and wake an idle sampler. Call only from lifecycle edges,
+/// never from per-frame media callbacks (those bump [`NOTICES`] directly).
+fn notify_lifecycle() {
+    NOTICES.fetch_add(1, Ordering::SeqCst);
+    if IDLE_WAITING.load(Ordering::SeqCst) {
+        let _guard = lock(&IDLE_WAIT.0);
+        IDLE_WAIT.1.notify_all();
+    }
+}
 static FULL_FRAME_BUDGETS: AtomicU32 = AtomicU32::new(0);
 
 /// Pool-local occupancy edges, not per-frame polling. Full caches remain
@@ -290,10 +353,12 @@ fn shared() -> &'static Mutex<Shared> {
 }
 
 pub fn status() -> GovernorStatus {
-    let mut status = shared().lock().status.clone();
+    let mut status = lock(shared()).status.clone();
     status.remote_viewers = REMOTE_VIEWERS.load(Ordering::Acquire);
     status.native_iso_percent = crate::record::pressure::snapshot().1;
-    if previews_paused() {
+    // Only the synchronous software-renderer guard overrides `reason` here;
+    // a loss-driven `PREVIEW_PAUSED` keeps "until the program keeps up".
+    if software_previews_paused() {
         status.preview_fps = Some(0);
         status.previews_paused = true;
         if let Some(output) = preview_protection() {
@@ -331,11 +396,34 @@ pub fn monitor_fps(requested: u32) -> u32 {
     }
 }
 
+fn previews_paused_for(
+    enabled: bool,
+    pinned: bool,
+    cap: u32,
+    software: bool,
+    protected: bool,
+) -> bool {
+    enabled && !pinned && (cap == PREVIEW_PAUSED || (software && protected))
+}
+
+fn software_previews_paused() -> bool {
+    previews_paused_for(
+        ENABLED.load(Ordering::Relaxed),
+        PREVIEW_PINNED.load(Ordering::Relaxed),
+        0,
+        is_software_renderer(),
+        preview_protection().is_some(),
+    )
+}
+
 pub(crate) fn previews_paused() -> bool {
-    ENABLED.load(Ordering::Relaxed)
-        && !PREVIEW_PINNED.load(Ordering::Relaxed)
-        && is_software_renderer()
-        && preview_protection().is_some()
+    previews_paused_for(
+        ENABLED.load(Ordering::Relaxed),
+        PREVIEW_PINNED.load(Ordering::Relaxed),
+        PREVIEW.load(Ordering::Relaxed),
+        is_software_renderer(),
+        preview_protection().is_some(),
+    )
 }
 
 fn preview_protection() -> Option<&'static str> {
@@ -383,7 +471,7 @@ impl Recording {
         ENABLED.store(settings.enabled, Ordering::Relaxed);
         PREVIEW_PINNED.store(settings.pinned("preview.fps"), Ordering::Relaxed);
         RECORDINGS.fetch_add(1, Ordering::Relaxed);
-        NOTICES.fetch_add(1, Ordering::Release);
+        notify_lifecycle();
         Self
     }
 }
@@ -391,7 +479,7 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         RECORDINGS.fetch_sub(1, Ordering::Relaxed);
-        NOTICES.fetch_add(1, Ordering::Release);
+        notify_lifecycle();
     }
 }
 
@@ -399,7 +487,7 @@ impl Drop for Recording {
 /// with the recorder for CPU even when no hardware encoder reports pressure.
 pub(crate) fn software_renderer(software: bool) {
     SOFTWARE_RENDERER.store(software, Ordering::Relaxed);
-    NOTICES.fetch_add(1, Ordering::Release);
+    notify_lifecycle();
 }
 
 pub fn is_software_renderer() -> bool {
@@ -450,7 +538,7 @@ fn preview_step(current: u32, requested: u32, canvas_fps: u32, software: bool) -
 
 /// Registered once per ISO runner, not looked up or locked per picture.
 pub(crate) fn iso_pin(source: &str) -> Arc<AtomicBool> {
-    let mut state = shared().lock();
+    let mut state = lock(shared());
     if let Some(pin) = state.pins.get(source).and_then(Weak::upgrade) {
         return pin;
     }
@@ -477,7 +565,7 @@ pub(crate) fn iso_ceiling(pin: &AtomicBool) -> u32 {
     }
 }
 pub(crate) fn secondary_pin(canvas: CanvasId) -> Arc<AtomicBool> {
-    let mut state = shared().lock();
+    let mut state = lock(shared());
     if let Some(pin) = state.secondary_pins.get(&canvas).and_then(Weak::upgrade) {
         return pin;
     }
@@ -522,15 +610,15 @@ impl StreamRate {
             failed: AtomicBool::new(false),
             error: Mutex::new(None),
         });
-        shared().lock().streams.push(Arc::downgrade(&state));
-        NOTICES.fetch_add(1, Ordering::Release);
+        lock(shared()).streams.push(Arc::downgrade(&state));
+        notify_lifecycle();
         Self(Some(state))
     }
 
     pub fn active(&self, active: bool) {
         let state = self.0.as_ref().expect("live stream rate");
         if state.active.swap(active, Ordering::Relaxed) != active {
-            NOTICES.fetch_add(1, Ordering::Release);
+            notify_lifecycle();
         }
     }
 
@@ -558,7 +646,7 @@ impl StreamRate {
         state.applied.store(applied, Ordering::Relaxed);
         if let Some(error) = error {
             state.failed.store(true, Ordering::Release);
-            if let Some(mut message) = state.error.try_lock() {
+            if let Some(mut message) = try_lock(&state.error) {
                 *message = Some(error);
             }
         }
@@ -587,14 +675,14 @@ pub(crate) struct PreviewRate(Option<Arc<PreviewState>>);
 impl PreviewRate {
     pub fn new() -> Self {
         let state = Arc::new(PreviewState::default());
-        shared().lock().previews.push(Arc::downgrade(&state));
+        lock(shared()).previews.push(Arc::downgrade(&state));
         Self(Some(state))
     }
 
     pub fn result(&self, error: Option<String>) {
         let state = self.0.as_ref().expect("live monitor notice");
         state.failed.store(error.is_some(), Ordering::Relaxed);
-        if let Some(mut message) = state.error.try_lock() {
+        if let Some(mut message) = try_lock(&state.error) {
             *message = error;
         }
         NOTICES.fetch_add(1, Ordering::Release);
@@ -637,7 +725,8 @@ pub fn protected_loss(canvas: CanvasId, count: u64) {
 }
 
 fn request_hold() {
-    if ISO_ALLOWED.load(Ordering::Relaxed)
+    if DELIVERING.load(Ordering::Relaxed)
+        && ISO_ALLOWED.load(Ordering::Relaxed)
         && !ISO_PINNED.load(Ordering::Relaxed)
         && UNPINNED_ISO.load(Ordering::Relaxed)
         && HOLD_ARMED
@@ -673,7 +762,7 @@ pub enum MemoryPressure {
 }
 
 impl Headroom {
-    /// Warning or critical: wake the policy and block recovery.
+    /// Warning or critical: blocks recovery (only critical sheds).
     pub fn memory_pressed(&self) -> bool {
         self.memory_pressure
             .is_some_and(|m| m >= MemoryPressure::Warning)
@@ -785,9 +874,12 @@ pub struct Controller {
     losses: u64,
     pressure_since: Option<Instant>,
     quiet_since: Option<Instant>,
+    stream_quiet_since: Option<Instant>,
     last_step: Instant,
     restore_after: Instant,
     last_restore: Option<Instant>,
+    stream_restore_after: Instant,
+    last_stream_restore: Option<Instant>,
     last_rate_step: Instant,
     disk_bad: bool,
     monitor_fps: u32,
@@ -826,9 +918,12 @@ impl Default for Controller {
             losses: LOSSES.load(Ordering::Relaxed),
             pressure_since: None,
             quiet_since: None,
+            stream_quiet_since: None,
             last_step: now - Duration::from_secs(5),
             restore_after: now,
             last_restore: None,
+            stream_restore_after: now,
+            last_stream_restore: None,
             last_rate_step: now - Duration::from_secs(1),
             disk_bad: false,
             monitor_fps: 0,
@@ -856,9 +951,12 @@ impl Drop for Controller {
         LIVE_STREAM.store(false, Ordering::Relaxed);
         MAIN_ACTIVE.store(false, Ordering::Relaxed);
         VERTICAL_ACTIVE.store(false, Ordering::Relaxed);
+        DELIVERING.store(false, Ordering::Relaxed);
         HOLD_UNTIL.store(0, Ordering::Relaxed);
+        HOLD_ARMED.store(true, Ordering::Relaxed);
+        STREAM_TARGETS.store(0, Ordering::Relaxed);
         Limits::full().apply();
-        shared().lock().status = GovernorStatus {
+        lock(shared()).status = GovernorStatus {
             enabled: false,
             reason: "Automatic quality controller stopped; native protection remains active".into(),
             steps: self.steps,
@@ -875,6 +973,25 @@ impl Controller {
             || LOSSES.load(Ordering::Relaxed) != self.losses
             || PROGRAM_MISSES.load(Ordering::Relaxed) != self.program_misses
             || NOTICES.load(Ordering::Acquire) != self.notices
+    }
+
+    /// Whether a protected output reported a loss within the last five seconds.
+    pub fn has_recent_loss(&self) -> bool {
+        self.last_loss
+            .is_some_and(|at| Instant::now().saturating_duration_since(at) < Duration::from_secs(5))
+    }
+
+    /// Park while idle until `timeout` elapses or a lifecycle notice arrives.
+    pub fn wait_idle(&self, timeout: Duration) {
+        let guard = lock(&IDLE_WAIT.0);
+        IDLE_WAITING.store(true, Ordering::SeqCst);
+        if NOTICES.load(Ordering::SeqCst) == self.notices && !self.needs_poll() {
+            let _ = IDLE_WAIT
+                .1
+                .wait_timeout(guard, timeout)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        IDLE_WAITING.store(false, Ordering::Release);
     }
 
     /// Only an atomic exchange and local fields; no engine/status/policy
@@ -913,7 +1030,7 @@ impl Controller {
         if !settings.allow_iso_thinning {
             HOLD_UNTIL.store(0, Ordering::Relaxed);
         }
-        let mut state = shared().lock();
+        let mut state = lock(shared());
         state.settings = settings.clone();
         state.secondary_pins.retain(|canvas, weak| {
             let Some(pin) = weak.upgrade() else {
@@ -949,15 +1066,19 @@ impl Controller {
             !settings.allow_iso_thinning || settings.pinned("recording.iso.fps"),
             Ordering::Relaxed,
         );
-        ACTIVE.store(sample.active && !sample.paused, Ordering::Relaxed);
+        let running = sample.active && !sample.paused;
+        ACTIVE.store(running, Ordering::Relaxed);
         LIVE_STREAM.store(sample.live_stream, Ordering::Relaxed);
-        MAIN_ACTIVE.store(sample.main_protected, Ordering::Relaxed);
-        VERTICAL_ACTIVE.store(sample.vertical_protected, Ordering::Relaxed);
+        MAIN_ACTIVE.store(running && sample.main_protected, Ordering::Relaxed);
+        VERTICAL_ACTIVE.store(running && sample.vertical_protected, Ordering::Relaxed);
         ENABLED.store(settings.enabled, Ordering::Relaxed);
         PREVIEW_PINNED.store(settings.pinned("preview.fps"), Ordering::Relaxed);
         let mut limits = Limits::read();
         if !sample.has_stream {
             limits.stream = 100;
+            self.stream_quiet_since = None;
+            self.last_stream_restore = None;
+            self.stream_restore_after = now;
             STREAM_TARGETS.store(0, Ordering::Relaxed);
         }
         if settings.pinned("preview.fps") {
@@ -971,8 +1092,13 @@ impl Controller {
         }
         if settings.pinned("stream.video_bitrate_kbps") {
             limits.stream = 100;
+            self.stream_quiet_since = None;
+            self.last_stream_restore = None;
         }
         let health = sample.headroom.as_ref().filter(|h| h.age_ms <= 500.0);
+        // A stalled sampler (`Some` older than 500 ms, or NaN) is unknown, not
+        // healthy; `None` means the platform provides no headroom sampler.
+        let headroom_stale = sample.headroom.is_some() && health.is_none();
         if let Some(behind) = sample.disk_behind {
             self.disk_bad = behind;
         }
@@ -988,15 +1114,19 @@ impl Controller {
         let program_misses = PROGRAM_MISSES.load(Ordering::Relaxed);
         let new_misses = program_misses.saturating_sub(self.program_misses);
         self.program_misses = program_misses;
-        if !sample.active || sample.paused {
+        let was_delivering = if !running {
             self.delivering = false;
+            DELIVERING.store(false, Ordering::Relaxed);
             self.misses.clear();
+            false
         } else {
-            if self.delivering && new_misses > 0 {
+            let was = self.delivering;
+            if was && new_misses > 0 {
                 self.misses.push_back((now, new_misses));
             }
             self.delivering |= sample.progressed;
-        }
+            was
+        };
         while self
             .misses
             .front()
@@ -1025,7 +1155,7 @@ impl Controller {
             Some("disk")
         } else if health.is_some_and(|h| h.thermal_state >= 2)
             && (sample.cpu_late
-                || sample.gpu_late
+                || (recent_loss && sample.gpu_late)
                 || sample.encoder_pressure
                 || sample.protected_loss)
         {
@@ -1046,17 +1176,14 @@ impl Controller {
             Some("CPU")
         } else if frame_pressure {
             Some("frame budget")
-        } else if sample.gpu_late {
+        } else if recent_loss && sample.gpu_late {
             Some("GPU")
         } else if sample.encoder_pressure || health.is_some_and(|h| h.encoder_threatened) {
             Some("encoder")
         } else if upload {
             Some("upload")
-        } else if health.is_some_and(Headroom::memory_pressed) {
-            // A measured bottleneck names the episode first; a lasting
-            // warning (common on 8 GB Macs) then still blocks recovery.
-            Some("memory")
         } else {
+            // MemoryPressure::Warning blocks recovery below without shedding.
             None
         };
         let emergency = production_loss
@@ -1064,9 +1191,10 @@ impl Controller {
         let cause = cause
             .or(emergency.then_some("output"))
             .or(software_preview.then_some("software renderer"));
-        if settings.enabled && sample.active && !sample.paused && emergency && unpinned_iso {
+        if settings.enabled && running && was_delivering && emergency && unpinned_iso {
             request_hold();
         }
+        DELIVERING.store(self.delivering, Ordering::Relaxed);
         let held = settings.enabled
             && sample.active
             && !sample.paused
@@ -1094,8 +1222,11 @@ impl Controller {
             limits = Limits::full();
             self.pressure_since = None;
             self.quiet_since = None;
+            self.stream_quiet_since = None;
             self.last_restore = None;
             self.restore_after = now;
+            self.last_stream_restore = None;
+            self.stream_restore_after = now;
             self.last_loss = None;
             self.episode_quiet = None;
             self.disk_bad = false;
@@ -1112,6 +1243,7 @@ impl Controller {
             .into();
         } else if sample.paused {
             self.quiet_since = None;
+            self.stream_quiet_since = None;
             self.pressure_since = None;
             reason =
                 "Automatic quality: outputs paused or connecting; holding current limits".into();
@@ -1163,9 +1295,14 @@ impl Controller {
                 let preview_step = if software_preview {
                     (limits.preview != PREVIEW_PAUSED).then_some(PREVIEW_PAUSED)
                 } else {
+                    let requested = if self.monitor_fps > 0 {
+                        self.monitor_fps
+                    } else {
+                        sample.canvas_fps
+                    };
                     preview_step(
                         limits.preview,
-                        self.monitor_fps,
+                        requested,
                         sample.canvas_fps,
                         is_software_renderer(),
                     )
@@ -1177,6 +1314,9 @@ impl Controller {
                     && let Some(preview_step) = preview_step
                 {
                     limits.preview = preview_step;
+                    if program_loss {
+                        self.last_shed = Some(now);
+                    }
                     reason = if limits.preview == PREVIEW_PAUSED {
                         format!("Automatic quality: {cause}")
                     } else {
@@ -1206,11 +1346,16 @@ impl Controller {
                     && limits.stream > 25
                     && retunable
                 {
-                    limits.stream = limits.stream.saturating_sub(25).max(25);
-                    reason = format!(
-                        "Automatic quality: upload queue is behind; requesting {}% stream bitrate",
-                        limits.stream
-                    );
+                    // At >= 0.5 the urgent halving path below steps bitrate
+                    // once; stepping here too would cut 100 -> 75 -> 37.
+                    if sample.upload_congestion < 0.5 {
+                        limits.stream = limits.stream.saturating_sub(25).max(25);
+                        self.last_rate_step = now;
+                        reason = format!(
+                            "Automatic quality: upload queue is behind; requesting {}% stream bitrate",
+                            limits.stream
+                        );
+                    }
                 } else if ordinary
                     && sample.has_vertical
                     && sample.main_protected
@@ -1254,10 +1399,15 @@ impl Controller {
                 }
             }
             if self.last_restore.is_some()
-                && ((sustained && cause != "software renderer") || production_loss)
+                && ((sustained && !matches!(cause, "software renderer" | "upload"))
+                    || production_loss)
             {
                 self.restore_after = now + Duration::from_secs(120);
                 self.last_restore = None;
+            }
+            if self.last_stream_restore.is_some() && sustained && upload {
+                self.stream_restore_after = now + Duration::from_secs(120);
+                self.last_stream_restore = None;
             }
         } else {
             self.pressure_since = None;
@@ -1268,11 +1418,16 @@ impl Controller {
         // and whatever the cause. They come back a step per 30 s without
         // losses (below). With no output, previews are all the program
         // feeds, and nothing changes. Not on top of a step taken above.
+        // Require a miss strictly after the previous shed so one 2-frame burst
+        // in MISS_WINDOW cannot ratchet previews all the way down to paused.
+        let new_miss_since_shed = self
+            .last_shed
+            .is_none_or(|shed| self.misses.back().is_some_and(|(at, _)| *at > shed));
         if settings.enabled
-            && sample.active
-            && !sample.paused
+            && running
             && sample.has_monitors
             && program_loss
+            && new_miss_since_shed
             && !software_preview
             && !settings.pinned("preview.fps")
             && limits.preview == self.previous.preview
@@ -1305,37 +1460,45 @@ impl Controller {
         // Upload-only congestion must not prevent video-work ceilings from
         // recovering. A single native stall event is not a new 30 s blackout:
         // require actual production loss or an unhealthy measured budget.
-        let video_limited = limits.preview > 0 || limits.iso < 100 || limits.vertical < 100;
-        let restorable = limits.iso < 100
-            || limits.vertical < 100
-            || limits.preview > 0 && !software_preview
-            || limits.stream < 100;
+        // Likewise, local CPU/GPU/memory/disk load must not hold back
+        // upload-only stream bitrate recovery; each tracks its own quiet timer.
+        let video_limited =
+            (limits.preview > 0 && !software_preview) || limits.iso < 100 || limits.vertical < 100;
+        let stream_limited = limits.stream < 100;
+        let cpu_constrained = sample.cpu_late || sample.software_prores_files > 0;
         let healthy = !held
             && !frame_pressure
             && !production_loss
             && !program_loss
             && !self.disk_bad
+            && !headroom_stale
             && sample.progressed
             && sample.gpu_headroom
-            && (video_limited || sample.upload_congestion < 0.1)
             && health.is_none_or(|h| {
                 h.ready
                     && h.recovery_ratio < 0.7
-                    && h.cpu_percent.is_none_or(|p| p < 70.0)
+                    && (!cpu_constrained || h.cpu_percent.is_none_or(|p| p < 70.0))
                     && h.thermal_state < 2
                     && !h.memory_pressed()
             });
-        if settings.enabled && sample.active && !sample.paused {
+        let stream_healthy = sample.has_stream
+            && sample.live_stream
+            && sample.progressed
+            && sample.upload_congestion < 0.1;
+        if settings.enabled && running {
+            let mut restored = false;
             if healthy {
                 let quiet = *self.quiet_since.get_or_insert(now);
-                if restorable
+                if video_limited
                     && now >= self.restore_after
                     && now.duration_since(quiet) >= Duration::from_secs(30)
                 {
                     if limits.vertical < 100 {
                         limits.vertical = (limits.vertical + 25).min(100);
+                        restored = true;
                     } else if limits.iso < 100 {
                         limits.iso = (limits.iso + 25).min(100);
+                        restored = true;
                     } else if limits.preview > 0 && !software_preview {
                         limits.preview = match limits.preview {
                             PREVIEW_PAUSED => 5,
@@ -1343,38 +1506,69 @@ impl Controller {
                             15 if sample.canvas_fps > 30 => 30,
                             _ => 0,
                         };
-                    } else if sample.upload_congestion < 0.1 {
-                        limits.stream = (limits.stream + 25).min(100);
+                        restored = true;
                     }
-                    self.quiet_since = Some(now);
-                    self.last_restore = Some(now);
-                    reason =
-                        "Automatic quality: 30 seconds of headroom; restoring one quality step"
-                            .into();
-                } else if limits == Limits::full() && cause.is_none() {
-                    reason = "At requested quality".into();
-                    if now.duration_since(quiet) >= Duration::from_secs(30) {
-                        self.last_restore = None;
+                    if restored {
+                        self.quiet_since = Some(now);
+                        self.last_restore = Some(now);
+                        reason =
+                            "Automatic quality: 30 seconds of headroom; restoring one quality step"
+                                .into();
                     }
+                } else if !video_limited && now.duration_since(quiet) >= Duration::from_secs(30) {
+                    self.last_restore = None;
                 }
             } else {
                 self.quiet_since = None;
+            }
+            let had_stream_restore = self.last_stream_restore.is_some();
+            if stream_healthy && (stream_limited || had_stream_restore) {
+                let quiet = *self.stream_quiet_since.get_or_insert(now);
+                if stream_limited {
+                    if !restored
+                        && now >= self.stream_restore_after
+                        && now.duration_since(quiet) >= Duration::from_secs(30)
+                    {
+                        limits.stream = (limits.stream + 25).min(100);
+                        self.stream_quiet_since = Some(now);
+                        self.last_stream_restore = Some(now);
+                        restored = true;
+                        reason =
+                            "Automatic quality: 30 seconds of headroom; restoring one quality step"
+                                .into();
+                    }
+                } else if now.duration_since(quiet) >= Duration::from_secs(30) {
+                    self.last_stream_restore = None;
+                    self.stream_quiet_since = None;
+                }
+            } else {
+                self.stream_quiet_since = None;
+            }
+            if !restored
+                && limits == Limits::full()
+                && cause.is_none()
+                && (healthy || (had_stream_restore && stream_healthy && !held))
+            {
+                reason = "At requested quality".into();
             }
         }
         // A stream queue has only one second before it sheds. Do not spend
         // the ordinary ladder's delays on controls that cannot fix upload.
         if settings.enabled
-            && sample.active
-            && !sample.paused
+            && running
             && sample.has_stream
             && sample.upload_congestion >= 0.5
             && limits.stream > 25
+            && limits.stream == self.previous.stream
             && !settings.pinned("stream.video_bitrate_kbps")
             && retunable
             && now.duration_since(self.last_rate_step) >= Duration::from_secs(1)
         {
             limits.stream = (limits.stream / 2).max(25);
             self.last_rate_step = now;
+            if self.last_stream_restore.take().is_some() {
+                self.stream_restore_after = now + Duration::from_secs(120);
+            }
             reason = format!(
                 "Automatic quality: upload queue near its limit; requesting {}% bitrate, unpinned ISO ceiling {}%",
                 limits.stream,
@@ -1387,14 +1581,14 @@ impl Controller {
                     "{} canvas, {} kb/s encoder: {}. Other encoder hubs remain automatic; recreate this encoder to retry",
                     stream.canvas,
                     stream.intended,
-                    stream.error.lock().as_deref().unwrap_or("optional bitrate retune refused")
+                    lock(&stream.error).as_deref().unwrap_or("optional bitrate retune refused")
                 ))
         });
         let mut preview_error = None;
         state.previews.retain(|weak| {
             let Some(preview) = weak.upgrade() else { return false };
             if preview_error.is_none() && preview.failed.load(Ordering::Relaxed) {
-                preview_error = Some(preview.error.lock().clone().unwrap_or_else(||
+                preview_error = Some(lock(&preview.error).clone().unwrap_or_else(||
                     "A preview encoder refused a rate change; the feed continues at its last acknowledged encoder setting".into()));
             }
             true
@@ -1478,15 +1672,31 @@ impl Controller {
                 100
             },
             native_iso_percent: sample.native_iso_percent,
-            recovery_seconds: self.quiet_since.filter(|_| restorable).map(|since| {
-                (30.0 - now.duration_since(since).as_secs_f64())
-                    .max(0.0)
-                    .max(
-                        self.restore_after
-                            .saturating_duration_since(now)
-                            .as_secs_f64(),
-                    )
-            }),
+            recovery_seconds: {
+                let remaining = |since: Option<Instant>, after: Instant| {
+                    since.map(|since| {
+                        (30.0 - now.duration_since(since).as_secs_f64())
+                            .max(0.0)
+                            .max(after.saturating_duration_since(now).as_secs_f64())
+                    })
+                };
+                let video_still_limited = (limits.preview > 0 && !software_preview)
+                    || limits.iso < 100
+                    || limits.vertical < 100;
+                match (
+                    remaining(
+                        self.quiet_since.filter(|_| video_still_limited),
+                        self.restore_after,
+                    ),
+                    remaining(
+                        self.stream_quiet_since.filter(|_| limits.stream < 100),
+                        self.stream_restore_after,
+                    ),
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            },
             limited_by_pins: pinned,
             error: rate_error,
         };
@@ -1506,7 +1716,9 @@ impl Controller {
                 || held
                 || cause.is_some()
                 || !HOLD_ARMED.load(Ordering::Relaxed)
-                || self.last_restore.is_some());
+                || self.last_restore.is_some()
+                || self.last_stream_restore.is_some()
+                || (!sample.paused && !self.delivering));
         changed.then_some(next)
     }
 }

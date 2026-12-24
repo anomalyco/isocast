@@ -756,64 +756,99 @@ fn video_patch(setup: &isocast_protocol::Setup, data: &Data) -> Answer {
     Ok(patch)
 }
 
-/// One selectable transition per built-in kind. A stinger needs a video
-/// selected in the setup. Only these non-file settings cross the bridge.
+/// One transition spec per built-in kind. Stinger, keyframes and shader need
+/// configuration already in the setup (not bare-creatable). Only these
+/// non-file settings cross the bridge.
 struct TransitionSpec {
     label: &'static str,
     name: &'static str,
     kind: &'static str,
     settings: &'static [&'static str],
+    bare: bool,
 }
 
-const TRANSITIONS: &[TransitionSpec] = &[
-    TransitionSpec {
-        label: "cut",
-        name: "Cut",
-        kind: "cut_transition",
-        settings: &[],
-    },
-    TransitionSpec {
-        label: "fade",
-        name: "Fade",
-        kind: "fade_transition",
-        settings: &[],
-    },
-    TransitionSpec {
-        label: "swipe",
-        name: "Swipe",
-        kind: "swipe_transition",
-        settings: &["direction", "swipe_in", "easing"],
-    },
-    TransitionSpec {
-        label: "slide",
-        name: "Slide",
-        kind: "slide_transition",
-        settings: &["direction", "easing"],
-    },
-    TransitionSpec {
-        label: "fade_to_color",
-        name: "Fade to Color",
-        kind: "fade_to_color_transition",
-        settings: &["color", "switch_point"],
-    },
-    TransitionSpec {
-        label: "luma_wipe",
-        name: "Luma Wipe",
-        kind: "wipe_transition",
-        settings: &["pattern", "softness", "invert"],
-    },
-    TransitionSpec {
-        label: "stinger",
-        name: "Stinger",
-        kind: "obs_stinger_transition",
-        settings: &["cut_point_ms", "matte"],
-    },
-    TransitionSpec {
-        label: "move",
-        name: "Move",
-        kind: "move_transition",
-        settings: &["easing"],
-    },
+const TRANSITION_CUT: TransitionSpec = TransitionSpec {
+    label: "cut",
+    name: "Cut",
+    kind: "cut_transition",
+    settings: &[],
+    bare: true,
+};
+const TRANSITION_FADE: TransitionSpec = TransitionSpec {
+    label: "fade",
+    name: "Fade",
+    kind: "fade_transition",
+    settings: &[],
+    bare: true,
+};
+const TRANSITION_SWIPE: TransitionSpec = TransitionSpec {
+    label: "swipe",
+    name: "Swipe",
+    kind: "swipe_transition",
+    settings: &["direction", "swipe_in", "easing"],
+    bare: true,
+};
+const TRANSITION_SLIDE: TransitionSpec = TransitionSpec {
+    label: "slide",
+    name: "Slide",
+    kind: "slide_transition",
+    settings: &["direction", "easing"],
+    bare: true,
+};
+const TRANSITION_FADE_TO_COLOR: TransitionSpec = TransitionSpec {
+    label: "fade_to_color",
+    name: "Fade to Color",
+    kind: "fade_to_color_transition",
+    settings: &["color", "switch_point"],
+    bare: true,
+};
+const TRANSITION_LUMA_WIPE: TransitionSpec = TransitionSpec {
+    label: "luma_wipe",
+    name: "Luma Wipe",
+    kind: "wipe_transition",
+    settings: &["pattern", "softness", "invert"],
+    bare: true,
+};
+const TRANSITION_STINGER: TransitionSpec = TransitionSpec {
+    label: "stinger",
+    name: "Stinger",
+    kind: "obs_stinger_transition",
+    settings: &["cut_point_ms", "matte"],
+    bare: false,
+};
+const TRANSITION_MOVE: TransitionSpec = TransitionSpec {
+    label: "move",
+    name: "Move",
+    kind: "move_transition",
+    settings: &["easing"],
+    bare: true,
+};
+const TRANSITION_KEYFRAMES: TransitionSpec = TransitionSpec {
+    label: "keyframes",
+    name: "Keyframes",
+    kind: "keyframes_transition",
+    settings: &[],
+    bare: false,
+};
+const TRANSITION_SHADER: TransitionSpec = TransitionSpec {
+    label: "shader",
+    name: "Shader",
+    kind: "shader_transition",
+    settings: &[],
+    bare: false,
+};
+
+const TRANSITIONS: &[&TransitionSpec] = &[
+    &TRANSITION_CUT,
+    &TRANSITION_FADE,
+    &TRANSITION_SWIPE,
+    &TRANSITION_SLIDE,
+    &TRANSITION_FADE_TO_COLOR,
+    &TRANSITION_LUMA_WIPE,
+    &TRANSITION_STINGER,
+    &TRANSITION_MOVE,
+    &TRANSITION_KEYFRAMES,
+    &TRANSITION_SHADER,
 ];
 
 impl TransitionSpec {
@@ -833,11 +868,22 @@ impl TransitionSpec {
 }
 
 fn current_transition(t: &isocast_protocol::Transition) -> &'static TransitionSpec {
-    let label = if t.is_cut() { "cut" } else { t.kind.label() };
-    TRANSITIONS
-        .iter()
-        .find(|spec| spec.label == label)
-        .expect("every transition kind has a v5 name")
+    use isocast_protocol::TransitionKind;
+    if t.is_cut() {
+        return &TRANSITION_CUT;
+    }
+    match &t.kind {
+        TransitionKind::Cut => &TRANSITION_CUT,
+        TransitionKind::Fade => &TRANSITION_FADE,
+        TransitionKind::Swipe(_) => &TRANSITION_SWIPE,
+        TransitionKind::Slide(_) => &TRANSITION_SLIDE,
+        TransitionKind::FadeToColor(_) => &TRANSITION_FADE_TO_COLOR,
+        TransitionKind::LumaWipe(_) => &TRANSITION_LUMA_WIPE,
+        TransitionKind::Stinger(_) => &TRANSITION_STINGER,
+        TransitionKind::Move(_) => &TRANSITION_MOVE,
+        TransitionKind::Keyframes(_) => &TRANSITION_KEYFRAMES,
+        TransitionKind::Shader(_) => &TRANSITION_SHADER,
+    }
 }
 
 /// Imported transition names refer to validated settings already in the
@@ -919,17 +965,115 @@ fn transition_settings_patch(
     Ok(json!({ "transition": patch }))
 }
 
+fn check_hidden_apps(
+    current: &[isocast_protocol::HiddenApp],
+    requested: &Value,
+) -> Result<(), Fail> {
+    let refuse = || {
+        Fail::new(
+            code::CANNOT_ACT,
+            "inputSettings.hidden_apps: hidden apps cannot be removed over obs-websocket; \
+             unhide them in Isocast.",
+        )
+    };
+    if requested.is_null() {
+        return if current.is_empty() {
+            Ok(())
+        } else {
+            Err(refuse())
+        };
+    }
+    let Some(items) = requested.as_array() else {
+        return Err(Fail::new(
+            code::INVALID_REQUEST_FIELD_TYPE,
+            "The field value of `inputSettings.hidden_apps` must be an array.",
+        ));
+    };
+    if items
+        .iter()
+        .any(|item| item.get("remove") == Some(&Value::Bool(true)))
+    {
+        return Err(refuse());
+    }
+    let keeps_all = current.iter().all(|app| {
+        items.iter().any(|item| {
+            item.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| app.is(id))
+        })
+    });
+    if !keeps_all {
+        return Err(refuse());
+    }
+    Ok(())
+}
+
+fn input_settings_patch(source: &Source, settings: &Map<String, Value>, overlay: bool) -> Answer {
+    let fields = source.kind.fields();
+    if let Some(unknown) = settings.keys().find(|k| !fields.contains(k)) {
+        return Err(Fail::new(
+            code::RESOURCE_NOT_CONFIGURABLE,
+            format!(
+                "inputSettings.{unknown}: a {} source has no such setting; Isocast's \
+                 settings for it: {}",
+                source.kind.label(),
+                if fields.is_empty() {
+                    "none".to_string()
+                } else {
+                    fields.join(", ")
+                }
+            ),
+        ));
+    }
+    if let isocast_protocol::SourceKind::Display(display) = &source.kind
+        && let Some(requested) = settings.get("hidden_apps")
+    {
+        check_hidden_apps(&display.hidden_apps, requested)?;
+    }
+    let mut patch = Map::new();
+    patch.insert("id".into(), json!(source.id));
+    if !overlay {
+        // Every setting not given goes back to its default, except
+        // `hidden_apps`: resetting a display must never unhide apps.
+        for field in fields {
+            if field != "hidden_apps" {
+                patch.insert(field.clone(), Value::Null);
+            }
+        }
+    }
+    patch.extend(settings.clone());
+    Ok(json!({ "sources": [Value::Object(patch)] }))
+}
+
+/// Longest `Sleep` (and total `Sleep` across one request batch).
+pub(crate) const MAX_SLEEP: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Sleep is valid only in serial batches. Use the field matching that
-/// batch's clock and let a disabled server interrupt even a long wait.
-pub fn sleep(ctx: &Ctx, data: &Value, execution: Option<i64>) -> Answer {
+/// batch's clock, cap wall time against `budget`, and stop promptly when
+/// the server stops or the client disconnects.
+pub fn sleep(
+    ctx: &Ctx,
+    data: &Value,
+    execution: Option<i64>,
+    budget: &mut std::time::Duration,
+    disconnected: impl Fn() -> bool,
+) -> Answer {
     use std::time::{Duration, Instant};
     let d = Data(data);
+    let max_secs = MAX_SLEEP.as_secs_f64();
     let seconds = match execution {
-        Some(0) => d.need_number("sleepMillis", 0.0, 50_000.0)? / 1000.0,
+        Some(0) => d.need_number("sleepMillis", 0.0, max_secs * 1000.0)? / 1000.0,
         Some(1) => {
             let frames = d.need_number("sleepFrames", 0.0, 10_000.0)?;
-            let fps = ctx.live()?.setup.ok_or_else(no_setup)?.canvas.fps;
-            frames / f64::from(fps.max(1))
+            let fps = ctx.live()?.setup.ok_or_else(no_setup)?.canvas.fps.max(1);
+            let seconds = frames / f64::from(fps);
+            if seconds > max_secs {
+                return Err(Fail::new(
+                    code::REQUEST_FIELD_OUT_OF_RANGE,
+                    format!("sleepFrames exceeds the {max_secs:.0} s Sleep limit at {fps} fps."),
+                ));
+            }
+            seconds
         }
         _ => {
             return Err(Fail::new(
@@ -938,12 +1082,23 @@ pub fn sleep(ctx: &Ctx, data: &Value, execution: Option<i64>) -> Answer {
             ));
         }
     };
-    let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    let wait = Duration::from_secs_f64(seconds);
+    let Some(left) = budget.checked_sub(wait) else {
+        return Err(Fail::new(
+            code::REQUEST_FIELD_OUT_OF_RANGE,
+            format!("Total Sleep time in one request batch cannot exceed {max_secs:.0} s."),
+        ));
+    };
+    *budget = left;
+    let deadline = Instant::now() + wait;
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         if ctx.shared.stop.load(Ordering::SeqCst) {
             return Err(Fail::new(code::CANNOT_ACT, "The server is stopping."));
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        if disconnected() {
+            return Err(Fail::new(code::CANNOT_ACT, "The client disconnected."));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
     Ok(Value::Null)
 }
@@ -1320,36 +1475,13 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
                 ));
             };
             let overlay = d.bool("overlay")?.unwrap_or(true);
-            let world = World::new(ctx.live()?, None);
-            let source = input(&world, &d)?;
-            let fields = source.kind.fields();
-            if let Some(unknown) = settings.keys().find(|k| !fields.contains(k)) {
-                return Err(Fail::new(
-                    code::RESOURCE_NOT_CONFIGURABLE,
-                    format!(
-                        "inputSettings.{unknown}: a {} source has no such setting; Isocast's \
-                         settings for it: {}",
-                        source.kind.label(),
-                        if fields.is_empty() {
-                            "none".to_string()
-                        } else {
-                            fields.join(", ")
-                        }
-                    ),
-                ));
-            }
-            let id = source.id.clone();
-            let mut patch = Map::new();
-            patch.insert("id".into(), json!(id));
-            if !overlay {
-                // Every setting not given goes back to its default.
-                for field in fields {
-                    patch.insert(field.clone(), Value::Null);
-                }
-            }
-            patch.extend(settings.clone());
-            let patch = json!({ "sources": [Value::Object(patch)] });
-            ctx.patch(|_| Ok(patch.clone()), false)?;
+            ctx.patch(
+                |world| {
+                    let source = input(world, &d)?;
+                    input_settings_patch(source, settings, overlay)
+                },
+                false,
+            )?;
             Ok(Value::Null)
         }
         "GetInputMute" => {
@@ -1493,7 +1625,7 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
             let name = preset_name(&setup, &setup.transition);
             let list: Vec<Value> = TRANSITIONS
                 .iter()
-                .filter(|spec| spec.label != "stinger" || spec.name == name)
+                .filter(|spec| spec.bare || spec.name == name)
                 .filter(|spec| !setup.transition_presets.contains_key(spec.name))
                 .map(|spec| spec.entry(spec.name))
                 .chain(
@@ -1530,7 +1662,7 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
                     setup.transition = saved.clone();
                 } else {
                     let next = TRANSITIONS.iter()
-                        .find(|spec| spec.name == wanted && spec.label != "stinger")
+                        .find(|spec| spec.name == wanted && spec.bare)
                         .ok_or_else(|| Fail::new(
                             code::RESOURCE_NOT_FOUND,
                             format!("No transition was found by the name `{wanted}`; see GetSceneTransitionList."),
@@ -1758,6 +1890,22 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
                     ));
                 }
             };
+            // Defense in depth until isocastd gates Bridge::call and
+            // Daemon::snapshot with cover.gate directly: refuse while Cover is
+            // on or if Cover changes across the capture.
+            let cover_state = |status: &Status| {
+                status
+                    .cover
+                    .as_ref()
+                    .map_or((false, 0), |c| (c.on, c.revision))
+            };
+            let (covered, cover_rev) = cover_state(&ctx.status()?);
+            if covered {
+                return Err(Fail::new(
+                    code::CANNOT_ACT,
+                    "Cover is on; screenshots are unavailable over obs-websocket while covered.",
+                ));
+            }
             let snapshot: isocast_protocol::api::Snapshot =
                 ctx.call(Method::Snapshot(SnapshotParams {
                     source,
@@ -1765,6 +1913,13 @@ pub fn handle(ctx: &Ctx, request_type: &str, data: &Value) -> Answer {
                     preview: false,
                     width,
                 }))?;
+            let (covered_after, cover_rev_after) = cover_state(&ctx.status()?);
+            if covered_after || cover_rev_after != cover_rev {
+                return Err(Fail::new(
+                    code::CANNOT_ACT,
+                    "Cover changed during capture; ask again.",
+                ));
+            }
             Ok(json!({ "imageData": format!("data:image/png;base64,{}", snapshot.png_base64) }))
         }
 
@@ -2780,5 +2935,403 @@ mod tests {
         // the full set of file plans. The last file is not the main program.
         status.files.remove(0);
         assert_eq!(program_file(&status), None);
+    }
+
+    struct StubState {
+        revision: u64,
+        setup: isocast_protocol::Setup,
+        cover: Option<(bool, u64)>,
+        flip_cover_on_snapshot: bool,
+        snapshots: u32,
+    }
+
+    struct StubEngine(std::sync::Mutex<StubState>);
+
+    impl crate::Engine for StubEngine {
+        fn call(&self, method: Method, _: std::net::SocketAddr) -> Result<Value, RpcError> {
+            let mut st = self.0.lock().unwrap();
+            match method {
+                Method::Get(_) => Ok(json!({ "revision": st.revision, "setup": st.setup })),
+                Method::Status => {
+                    let mut out = json!({ "state": "idle" });
+                    if let Some((on, revision)) = st.cover {
+                        out["cover"] = json!({ "on": on, "revision": revision });
+                    }
+                    Ok(out)
+                }
+                Method::Apply(params) => {
+                    st.setup = match params.change {
+                        Change::Setup(setup) => *setup,
+                        Change::Patch(patch) => serde_json::from_value(
+                            isocast_protocol::change::merge_patch(&json!(st.setup), &patch),
+                        )
+                        .unwrap(),
+                    };
+                    st.revision += 1;
+                    Ok(Value::Null)
+                }
+                Method::Snapshot(_) => {
+                    st.snapshots += 1;
+                    if st.flip_cover_on_snapshot {
+                        let rev = st.cover.map_or(0, |(_, r)| r) + 1;
+                        st.cover = Some((true, rev));
+                    }
+                    Ok(json!({ "width": 8, "height": 8, "png_base64": "AAAA" }))
+                }
+                _ => Err(RpcError {
+                    code: RpcError::WRONG_STATE,
+                    message: "unsupported in stub".into(),
+                }),
+            }
+        }
+
+        fn watch(&self, _: isocast_protocol::api::EventKinds) -> crate::Watching {
+            let (tx, rx) = std::sync::mpsc::channel();
+            crate::Watching {
+                events: rx,
+                guard: Box::new(tx),
+            }
+        }
+
+        fn log(&self, _: &str) {}
+    }
+
+    fn stub_shared(setup: isocast_protocol::Setup) -> (std::sync::Arc<StubEngine>, Shared) {
+        let engine = std::sync::Arc::new(StubEngine(std::sync::Mutex::new(StubState {
+            revision: 1,
+            setup,
+            cover: None,
+            flip_cover_on_snapshot: false,
+            snapshots: 0,
+        })));
+        let shared = Shared::new(engine.clone(), None, "salt".into(), "test".into());
+        (engine, shared)
+    }
+
+    #[test]
+    fn all_transition_kinds_map_without_panicking() {
+        use isocast_protocol::{ShaderTransition, Stinger, Transition, TransitionKind};
+        let base = isocast_protocol::Setup::quick(&["test-pattern".into()]).unwrap();
+        let (engine, shared) = stub_shared(base.clone());
+        let stats = Stats::default();
+        let ctx = Ctx {
+            shared: &shared,
+            peer: "127.0.0.1:1234".parse().unwrap(),
+            stats: &stats,
+        };
+
+        // Non-bare kinds are omitted from the list and refused when bare.
+        let list = handle(&ctx, "GetSceneTransitionList", &json!({})).unwrap();
+        let names: Vec<&str> = list["transitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["transitionName"].as_str())
+            .collect();
+        for bare_refused in ["Stinger", "Keyframes", "Shader"] {
+            assert!(!names.contains(&bare_refused), "{names:?}");
+            let err = handle(
+                &ctx,
+                "SetCurrentSceneTransition",
+                &json!({ "transitionName": bare_refused }),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, code::RESOURCE_NOT_FOUND);
+        }
+
+        let kinds = [
+            TransitionKind::Cut,
+            TransitionKind::Fade,
+            TransitionKind::Swipe(Default::default()),
+            TransitionKind::Slide(Default::default()),
+            TransitionKind::FadeToColor(Default::default()),
+            TransitionKind::LumaWipe(Default::default()),
+            TransitionKind::Stinger(Stinger {
+                file: "clip.mov".into(),
+                ..Default::default()
+            }),
+            TransitionKind::Move(Default::default()),
+            TransitionKind::Keyframes(Default::default()),
+            TransitionKind::Shader(ShaderTransition {
+                file: "wipe.wgsl".into(),
+                ..Default::default()
+            }),
+        ];
+        assert_eq!(kinds.len(), TransitionKind::NAMES.len());
+        let old = World {
+            revision: 1,
+            setup: Some(base.clone()),
+            program: None,
+            preview: None,
+        };
+        for kind in kinds {
+            let label = kind.label();
+            let t = Transition {
+                kind,
+                duration_ms: 400,
+                ..Default::default()
+            };
+            let spec = current_transition(&t);
+            assert_eq!(spec.label, label);
+            {
+                let mut st = engine.0.lock().unwrap();
+                st.setup.transition = t.clone();
+                st.revision += 1;
+            }
+            let list = handle(&ctx, "GetSceneTransitionList", &json!({})).unwrap();
+            assert_eq!(list["currentSceneTransitionName"], spec.name);
+            assert_eq!(list["currentSceneTransitionKind"], spec.kind);
+            let cur = handle(&ctx, "GetCurrentSceneTransition", &json!({})).unwrap();
+            assert_eq!(cur["transitionKind"], spec.kind);
+            let mut next_setup = base.clone();
+            next_setup.transition = t;
+            let new = World {
+                revision: 2,
+                setup: Some(next_setup),
+                program: None,
+                preview: None,
+            };
+            let events = crate::events::diff(&old, &new);
+            if label != "cut" {
+                assert!(events.iter().any(|e| {
+                    e.kind == "CurrentSceneTransitionChanged"
+                        && e.data["transitionName"] == spec.name
+                }));
+            }
+        }
+
+        // Shader and Keyframes are not configurable over obs-websocket (no file edits),
+        // and a saved preset of either kind can still be listed and selected.
+        let err = handle(
+            &ctx,
+            "SetCurrentSceneTransitionSettings",
+            &json!({ "transitionSettings": { "file": "other.wgsl" } }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, code::RESOURCE_NOT_CONFIGURABLE);
+        {
+            let mut st = engine.0.lock().unwrap();
+            let shader = st.setup.transition.clone();
+            st.setup.transition = Transition::default();
+            st.setup.transition_presets.insert("Custom".into(), shader);
+        }
+        handle(
+            &ctx,
+            "SetCurrentSceneTransition",
+            &json!({ "transitionName": "Custom" }),
+        )
+        .unwrap();
+        assert_eq!(
+            engine.0.lock().unwrap().setup.transition.kind.label(),
+            "shader"
+        );
+    }
+
+    #[test]
+    fn set_input_settings_preserves_hidden_apps() {
+        let mut setup = isocast_protocol::Setup::quick(&["test-pattern".into()]).unwrap();
+        setup.sources.push(
+            serde_json::from_value(json!({
+                "id": "screen",
+                "kind": "display",
+                "display": "2",
+                "cursor": true,
+                "hidden_apps": [{ "id": "com.apple.MobileSMS", "name": "Messages" }],
+            }))
+            .unwrap(),
+        );
+        let (engine, shared) = stub_shared(setup);
+        let stats = Stats::default();
+        let ctx = Ctx {
+            shared: &shared,
+            peer: "127.0.0.1:1234".parse().unwrap(),
+            stats: &stats,
+        };
+        let display_of = || {
+            let st = engine.0.lock().unwrap();
+            match &st.setup.sources[1].kind {
+                isocast_protocol::SourceKind::Display(d) => d.clone(),
+                _ => panic!("expected display source"),
+            }
+        };
+
+        // overlay: false resets display and updates cursor, keeping hidden_apps.
+        handle(
+            &ctx,
+            "SetInputSettings",
+            &json!({
+                "inputName": "screen",
+                "overlay": false,
+                "inputSettings": { "cursor": false },
+            }),
+        )
+        .unwrap();
+        let after = display_of();
+        assert_eq!(after.display, "main");
+        assert!(!after.cursor);
+        assert_eq!(after.hidden_apps.len(), 1);
+        assert_eq!(after.hidden_apps[0].id, "com.apple.MobileSMS");
+
+        // Explicit attempts to clear or remove hidden_apps are refused.
+        for bad in [
+            json!([]),
+            Value::Null,
+            json!([{ "id": "com.apple.MobileSMS", "remove": true }]),
+            json!([{ "id": "com.apple.Mail" }]),
+        ] {
+            let err = handle(
+                &ctx,
+                "SetInputSettings",
+                &json!({
+                    "inputName": "screen",
+                    "inputSettings": { "hidden_apps": bad },
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, code::CANNOT_ACT);
+            assert_eq!(display_of().hidden_apps.len(), 1);
+        }
+        let err = handle(
+            &ctx,
+            "SetInputSettings",
+            &json!({
+                "inputName": "screen",
+                "inputSettings": { "hidden_apps": "bad" },
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, code::INVALID_REQUEST_FIELD_TYPE);
+
+        // Adding an app while retaining existing entries still works.
+        handle(
+            &ctx,
+            "SetInputSettings",
+            &json!({
+                "inputName": "screen",
+                "inputSettings": {
+                    "hidden_apps": [
+                        { "id": "com.apple.MobileSMS" },
+                        { "id": "com.apple.Mail" },
+                    ]
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(display_of().hidden_apps.len(), 2);
+    }
+
+    #[test]
+    fn sleep_caps_wall_time_and_aborts_on_disconnect_or_stop() {
+        use std::time::{Duration, Instant};
+        let mut setup = isocast_protocol::Setup::quick(&["test-pattern".into()]).unwrap();
+        setup.canvas.fps = 1;
+        let (_engine, shared) = stub_shared(setup);
+        let stats = Stats::default();
+        let ctx = Ctx {
+            shared: &shared,
+            peer: "127.0.0.1:1234".parse().unwrap(),
+            stats: &stats,
+        };
+        let mut budget = MAX_SLEEP;
+        assert_eq!(
+            sleep(
+                &ctx,
+                &json!({ "sleepMillis": 10_001 }),
+                Some(0),
+                &mut budget,
+                || false
+            )
+            .unwrap_err()
+            .code,
+            code::REQUEST_FIELD_OUT_OF_RANGE
+        );
+        assert_eq!(
+            sleep(
+                &ctx,
+                &json!({ "sleepFrames": 11 }),
+                Some(1),
+                &mut budget,
+                || false
+            )
+            .unwrap_err()
+            .code,
+            code::REQUEST_FIELD_OUT_OF_RANGE
+        );
+        let mut small = Duration::from_millis(50);
+        assert_eq!(
+            sleep(
+                &ctx,
+                &json!({ "sleepMillis": 60 }),
+                Some(0),
+                &mut small,
+                || false
+            )
+            .unwrap_err()
+            .code,
+            code::REQUEST_FIELD_OUT_OF_RANGE
+        );
+        let started = Instant::now();
+        let mut budget = MAX_SLEEP;
+        assert_eq!(
+            sleep(
+                &ctx,
+                &json!({ "sleepMillis": 5_000 }),
+                Some(0),
+                &mut budget,
+                || true
+            )
+            .unwrap_err()
+            .code,
+            code::CANNOT_ACT
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        shared.stop.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        let mut budget = MAX_SLEEP;
+        assert_eq!(
+            sleep(
+                &ctx,
+                &json!({ "sleepMillis": 5_000 }),
+                Some(0),
+                &mut budget,
+                || false
+            )
+            .unwrap_err()
+            .code,
+            code::CANNOT_ACT
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn get_source_screenshot_refuses_while_covered_or_toggled() {
+        let setup = isocast_protocol::Setup::quick(&["test-pattern".into()]).unwrap();
+        let (engine, shared) = stub_shared(setup);
+        let stats = Stats::default();
+        let ctx = Ctx {
+            shared: &shared,
+            peer: "127.0.0.1:1234".parse().unwrap(),
+            stats: &stats,
+        };
+        let req = json!({ "sourceName": "test-pattern", "imageFormat": "png" });
+        assert!(handle(&ctx, "GetSourceScreenshot", &req).is_ok());
+        assert_eq!(engine.0.lock().unwrap().snapshots, 1);
+
+        engine.0.lock().unwrap().cover = Some((true, 1));
+        assert_eq!(
+            handle(&ctx, "GetSourceScreenshot", &req).unwrap_err().code,
+            code::CANNOT_ACT
+        );
+        assert_eq!(engine.0.lock().unwrap().snapshots, 1);
+
+        {
+            let mut st = engine.0.lock().unwrap();
+            st.cover = Some((false, 2));
+            st.flip_cover_on_snapshot = true;
+        }
+        assert_eq!(
+            handle(&ctx, "GetSourceScreenshot", &req).unwrap_err().code,
+            code::CANNOT_ACT
+        );
     }
 }
