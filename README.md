@@ -59,7 +59,7 @@ in Rust, MIT or Apache 2.0.
 | Music kept out of the Twitch VOD | A switch on each source | Yes, by audio track |
 | Stream Deck | Through obs-websocket (community plugins, Touch Portal); not Elgato's official OBS actions | Official Elgato plugin |
 | Replay buffer | Yes | Yes |
-| Virtual camera | Yes | Yes, mature |
+| Virtual camera | Yes (macOS, Linux via v4l2loopback; omitted from unsigned Windows preview) | Yes, mature |
 | Several stream destinations at once | Built in (RTMP/RTMPS) | Third-party plugin |
 | Per-app audio | Yes (macOS 14.2+) | Yes |
 | Plugins | Early ([process plugins, WebAssembly audio filters](docs/plugins.md)); no OBS plugins | Large ecosystem |
@@ -135,7 +135,8 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   in Isocast.
 - **Remote control (early):** pair with another Mac running Isocast on
   your network (Settings › Remote Engines) and drive its engine from a window of
-  its own, with its program as live video and, if you turn it on, sound.
+  its own. The desktop app currently shows remote monitors as polled stills
+  (up to 5 fps, without sound).
 - **Projectors and multiview:** the program, preview, any scene or any
   source full screen on another display or in a window, and an OBS-style
   multiview with tally (red program, green preview).
@@ -143,7 +144,8 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   main one (a 9:16 vertical, a square, a story), each with its own size,
   frame rate, scene layouts, recording and stream destinations, so 16:9
   goes to Twitch while 9:16 goes to Shorts. Each has its own replay buffer,
-  virtual camera, projectors and multiview tiles.
+  projectors and multiview tiles, and the single virtual camera can target any
+  canvas.
 - **Advanced masks:** shape masks (rounded rectangle, circle, polygon,
   star, heart) with soft edges, gradient masks, and source masks that use
   any source or scene, a video included, as a live mask. They stack and
@@ -200,17 +202,19 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
 
 **On Windows (x64 preview):** scenes and sources, the program and each source
 in its own file with NVENC or Media Foundation, and streaming at a different
-size from the recording. The installer isn't code-signed yet.
+size from the recording. The installer isn't code-signed yet, so it omits the
+virtual camera DLLs.
 
 **Coming next** (not in a release yet; see [coming soon](docs/coming.md)):
 
-- **More remote control:** live video for every monitor, not just the
-  program, and a choice of where its sound plays.
-- **Windows:** a code-signed installer, and a virtual camera that works in
-  every app.
+- **More remote control:** live video and sound for remote monitors (today
+  remote windows in the app show stills at up to 5 fps, without sound), and a
+  choice of where sound plays.
+- **Windows:** a code-signed installer (required before shipping the virtual
+  camera DLLs, omitted from the unsigned preview), and a Media Foundation
+  virtual camera that works in every app.
 - Later ideas: running real OBS plugins in a
-  helper process, Elgato Stream Deck's own protocol, shader filters and
-  WebAssembly sources.
+  helper process, Elgato Stream Deck's own protocol and WebAssembly sources.
 
 ## A closer look
 

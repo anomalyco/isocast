@@ -6,13 +6,15 @@ be on the API, the CLI and MCP, as well as in the app.
 ## Next
 
 - **Windows:** a code-signed installer and a Media Foundation virtual camera.
-  An unsigned x64 preview is on the releases page today.
+  An unsigned x64 preview is on the releases page today; it omits the virtual
+  camera DLLs until the installer is signed.
 - **Linux automatic updates.** Today a Linux update is a manual install of
   the newer `.deb`.
 - **Faster.** More rounds of [benchmarks against OBS](benchmarks.md) and
   the fixes they point to.
-- **More remote control.** Live video for every monitor, not just the
-  program, and a choice of where its sound plays.
+- **More remote control.** Live video and sound for remote monitors (today the
+  desktop app shows remote engines as stills at up to 5 fps, without sound),
+  and a choice of where its sound plays.
 - **Follow-ups** for canvases (a separate audio mix per canvas, importing
   OBS 31 canvases), masks and automatic quality.
 
@@ -23,8 +25,8 @@ be on the API, the CLI and MCP, as well as in the app.
 - Elgato Stream Deck's own protocol, so its official actions work (today
   Stream Deck works through obs-websocket community plugins).
 - [Scenes as code](scenes-as-code.md): keyframes, shaders, TSX and live
-  data; WGSL shader filters and WebAssembly sources for
-  [plugins](plugins.md).
+  data; plugin-packaged WGSL shader filters and WebAssembly sources for
+  [plugins](plugins.md) (standalone `kind = "shader"` filters already ship).
 - Later: SRT and WHIP streaming, NDI, Syphon, Audio Unit plugins.
 
 In 0.0.16: zoom to the mouse, masks edited on the picture, and a lighter app.

@@ -27,9 +27,13 @@ client                                   isocastd
   picture's shape, never larger than the target). The surfaces travel once
   per ring; a resize (`size` line) or a change in the target's size makes
   a new ring (`generation` + 1), and slots of an old ring are ignored.
-- **A frame.** The viewer's thread picks frames like the H.264 monitors do
-  (`Pace` in `frame_stream.rs`: the viewer's rate, on the canvas's frame
-  grid, the newest again for a still picture), converts the program's
+- **A frame.** The viewer's thread picks frames with `Pace` in
+  `frame_stream.rs` (the viewer's rate, on the canvas's frame grid). An
+  unchanged still picture is not re-sent on every tick: the newest frame is
+  re-sent only when the ring is new or marked `ring.fresh` (after a resize, a
+  retired ring draining, or a filter change), and a newer frame that landed
+  off-grid or inside three-quarters of a period is delivered once a full
+  period passes. It converts the program's
   BGRA canvas and scales it in one GPU pass (the compositor's `Renderer`,
   area filter when shrinking) into a free slot. Captured sources in Y'CbCr
   are converted in that pass. A command-buffer completion callback sends
@@ -42,12 +46,19 @@ client                                   isocastd
   it. With every slot held, the daemon draws nothing and stops asking for
   the program, so a stuck or hidden client costs nothing; it only stalls
   itself (rings are per viewer).
-- **One device.** Compositors, ISO conversions, scene feeds, viewers and
-  the virtual camera share one process-lifetime `Gpu`. One completion
-  thread services its callbacks; each producer has at most three pictures
-  in flight. Native buffers (including cached imports) are retained until
-  their GPU reads/writes finish. Producer-local fences preserve publication
-  order even when wgpu runs callbacks on different submitting threads.
+- **GPU devices.** On macOS (`Platform::shares_gpu() == false`), the program
+  compositor and each ISO conversion stage open their own `Gpu::dedicated`
+  device (real-time completion thread), while preview viewers
+  (`shared_frames`, H.264 `frames`) and scene feeds share a separate
+  `Gpu::for_preview` device (default-QoS completion thread, replaced if lost);
+  the virtual camera, program-file scaling and snapshots use the shared
+  `Gpu::for_platform` device. On Windows and Linux — and on macOS when
+  developer-mode `ISOCAST_GPU_FAULT` injection is active — all of them share
+  one `Gpu` (`Gpu::for_platform`). Each `Gpu` has one completion thread
+  servicing its callbacks; each producer has at most three pictures in flight.
+  Native buffers (including cached imports) are retained until their GPU
+  reads/writes finish. Producer-local fences preserve publication order even
+  when wgpu runs callbacks on different submitting threads.
 - **Revisions.** Program and preview frames carry the setup revision they
   were drawn from, as the H.264 stream's revision records do, so the app
   draws its selection box at the layout the picture shows: box and picture
@@ -68,7 +79,10 @@ surface as a wgpu texture), `crates/isocast-engine/src/record/shared_frames.rs`
 
 A Unix socket can't carry an IOSurface (it has no file descriptor form),
 so the daemon needs a Mach channel the client can find, even though the
-client didn't start the daemon (the CLI usually does, via `posix_spawn`).
+client didn't start the daemon (on macOS, `isocast-client` launches a bundled
+engine helper via `NSWorkspace` / `NSWorkspaceOpenConfiguration` when paths
+are absolute, falling back to `posix_spawn` for unbundled binaries, relative
+paths, headless sessions, or a refused launch).
 
 **Chosen: a Mach service checked in with the bootstrap server under the
 daemon's own name**, `dev.isocast.isocastd.<pid>.surfaces`

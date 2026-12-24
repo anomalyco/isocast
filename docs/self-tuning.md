@@ -302,8 +302,10 @@ Upload-only pressure does not block recovery of video-work ceilings. The
 native fast admission share remains authoritative beneath every ceiling.
 
 The active-output sampler also reads macOS's kernel VM-pressure level.
-Warning/critical memory pressure wakes policy, permits preview reduction
-and blocks restoration; ISO intervention still requires consent. This is
+Critical memory pressure (`MemoryPressure::Critical`) wakes policy, permits
+preview reduction and blocks restoration; warning pressure
+(`MemoryPressure::Warning`) blocks restoration without waking policy or
+shedding. ISO intervention still requires consent. This is
 the OS pressure state, not a threshold on free RAM. Unsupported/read failure
 is unknown. No memory syscall is added to media callbacks or idle ticks.
 Rate ceilings reduce work/churn; they do not promise to release resident

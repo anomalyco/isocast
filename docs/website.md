@@ -1,15 +1,24 @@
 # isocast.com
 
-The site is one static page in `website/public/`: hand-written HTML, CSS and
-ES modules, with no framework and no build step, served as is from the domain
-root. `website/` around it holds only the deploy config.
+The site is one static page in `website/public/` that mounts a prebuilt Rune
+WebAssembly build of the Isocast desktop UI (dual WebGPU and WebGL2 fallback)
+under a minimal header (Isocast, an OS-aware Download picker, and GitHub).
+While the WebAssembly bundle streams in, a static preview image and a 2 px
+progress bar are shown; on Data Saver or 2G connections, loading waits for a
+click. No site bundler runs at deploy time: `website/public/` is served as is
+from the domain root, and `website/` around it holds only the deploy config.
 
-## Hosting
+The committed WebAssembly bundle (`BUILD = '6da9c507'` in `boot.js`) is a
+prebuilt `0.0.11` browser demo; the `wasm32` build target for `isocast-rune`
+is not yet on `main`, so releases do not rebuild it automatically.
+
+## Hosting and deployment
 
 isocast.com is a Cloudflare Worker with static assets and no code of its own:
-`isocast-site`, on the work (anoma.ly) account, in the zone isocast.com, which
-has Always Use HTTPS on (http answers 301 to https). It serves isocast.com and
-www.isocast.com. The config, in `website/`:
+`isocast-site`, on the `anomaly-production` account
+(`15d29c8639fd3733b1b5486a2acfd968`), serving `isocast.com` and
+`www.isocast.com` (zone `isocast.com`, Always Use HTTPS). The config, in
+`website/`:
 
 - `cloudflare.config.ts`: the Worker's name, compatibility date, domains and
   observability, and how assets are served: `notFoundHandling: "404-page"`
@@ -17,171 +26,123 @@ www.isocast.com. The config, in `website/`:
   `htmlHandling: "auto-trailing-slash"`;
 - `wrangler.config.ts`: the assets directory, `public/`;
 - `package.json` and `package-lock.json`: the pinned `cf` and `wrangler`
-  that deploy it, with the two commands below.
+  that package and deploy it.
 
 Only `public/` is uploaded. `node_modules/` and the build output
 `.cloudflare/` stay out of git (`website/.gitignore`) and out of the upload.
 
-To deploy, from `website/`, with the `cf` CLI's `work` profile signed in:
+Production deploys run automatically through
+`.github/workflows/deploy-website.yml` (**Deploy website**) on pushes to
+`main` in `anomalyco/isocast` that touch `website/**`,
+`.github/workflows/deploy-website.yml` or
+`.github/release/cloudflare-token.sh`, and on manual `workflow_dispatch` from
+`main` (in the `production` environment, on `ubuntu-24.04` with Node 24).
+Before minting any credential, the job runs `npm ci` and
+`npx cf deploy --dry-run`. It then assumes
+`arn:aws:iam::604439173067:role/github/isocast-production` via OIDC
+(`output-env-credentials: false`), mints a short-lived, step-scoped Cloudflare
+token with `.github/release/cloudflare-token.sh` (no stored Cloudflare token),
+runs `npx cf deploy`, and smoke-tests `/`, `/nope` (404), `/llms.txt`,
+`/img/og-0.0.11.jpg` and `/app_bg.wasm` (`Content-Type: application/wasm` and
+Brotli wire size).
+
+To dry-run asset packaging locally from `website/`:
 
 ```sh
 npm ci            # once, and after package-lock.json changes
 npm run check     # cf deploy --dry-run --profile work: builds, uploads nothing
-npm run deploy    # cf deploy --profile work
 ```
 
-The check builds `.cloudflare/output/`, whose `assets/` is an exact copy of
-`public/`, and ends with "--dry-run: exiting now.". Deploy from main, after
-the change has landed.
+`npm run deploy` (`cf deploy --profile work`) remains in `package.json`, but
+requires write permission on `anomaly-production` (read-only accounts receive
+403); use `deploy-website.yml` for production deploys.
 
 ## Files the site serves
 
 Everything in `website/public/`:
 
-- `index.html`, `404.html`, `robots.txt`, `sitemap.xml`, `site.webmanifest`,
-  `favicon.ico` and `_headers` (response headers, which Cloudflare applies
-  and doesn't serve as a file);
-- `css/site.css`;
-- `js/main.js`, `js/hero.js`, `js/files.js`, `js/slab.js`, `js/spring.js`,
-  `js/take.js`;
-- `fonts/isocast-sans.woff2` with `fonts/LICENSE-mona-sans.txt` (the font is a
-  renamed subset of Mona Sans, see `fonts/README.md`);
-- `img/` (icons, `favicon.svg`, `og.jpg`, the link preview: a 1200×630
-  shot of the hero, with its alt text in `index.html`);
-- `media/take-<hash>/` (the hero's loops, posters and mic peaks).
+- `index.html`, `404.html`, `llms.txt`, `robots.txt`, `sitemap.xml`,
+  `site.webmanifest`, `favicon.ico` and `_headers` (response headers, which
+  Cloudflare applies and doesn't serve as a file);
+- `style.css`, `boot.js` (OS-aware download handler, streaming WASM progress,
+  Data Saver / 2G prompt, and `BUILD` / `RAW_WASM` / `WIRE_LABEL`) and
+  `loader.js` (dual-GPU variant selector and WebGL2 fallback loader,
+  originally copied from Rune's `scripts/web-loader.mjs`);
+- `app.js` and `app_bg.wasm` (WebGPU build), `app-webgl.js` and
+  `app-webgl_bg.wasm` (WebGL2 fallback build), and `snippets/`
+  (`wasm-bindgen` JS helpers in hashed subdirectories);
+- `img/`: `favicon.svg`, `icon-32.png`, `icon-64.png`, `icon-192.png`,
+  `icon-512.png`, `apple-touch-icon.png`, `og-0.0.11.jpg` (1200×630 Open
+  Graph preview), `preview-desktop.jpg` and `preview-mobile.jpg` (static
+  first-frame posters);
+- `media/`: `isocast-sans.woff2`, `isocast-display.woff2` and
+  `MartianMono-ExtraLight.woff2` with `LICENSE-mona-sans`,
+  `LICENSE-hubot-sans` and `LICENSE-martian-mono` (Mona Sans and Hubot Sans
+  are renamed for their OFL Reserved Font Names); demo loops
+  `cam-cream-loop.mp4` and `solstice-loop.mp4`; stills `cam-cream.jpg`,
+  `screen-cad.jpg`, `screen-wave.jpg` and `solstice-3.jpg`; and `favicon.svg`.
+  Do not rename files in `media/` without rebuilding the WebAssembly binaries:
+  `./media/...` paths are baked into `app_bg.wasm` and `app-webgl_bg.wasm`.
 
-`_headers` sets a Content-Security-Policy that allows only the site's own
-files (no inline scripts or `style` attributes: keep it that way, or the
-policy has to change), `nosniff`, a referrer policy and framing denial. HTML,
-CSS and JS are revalidated on every load because their names don't change;
-`media/` is cached for a year as immutable, which is why each cut of the take
-gets a new folder.
+## Headers, CSP and caching
+
+`_headers` applies these headers to `/*`:
+
+- **Content-Security-Policy:** `default-src 'none'`;
+  `script-src 'self' 'wasm-unsafe-eval' https://static.cloudflareinsights.com/beacon.min.js/`
+  (WebAssembly execution, never JS `eval`, plus the Cloudflare Web Analytics
+  beacon); `style-src 'self' 'unsafe-inline'` (Rune injects runtime
+  accessibility and cursor `<style>` nodes); `img-src 'self' blob: data:`;
+  `media-src 'self' blob:`; `font-src 'self' data:`;
+  `worker-src 'self' blob:`; `connect-src 'self' https://api.github.com`
+  (used only when clicking Download for Mac or Windows); `manifest-src 'self'`;
+  `base-uri 'none'`; `form-action 'none'`; `frame-ancestors 'none'`.
+- **Other security headers:** `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: strict-origin-when-cross-origin`,
+  `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()`,
+  `Cross-Origin-Opener-Policy: same-origin`, `X-Frame-Options: DENY` and
+  `Strict-Transport-Security: max-age=31536000`.
+
+Cache rules in `_headers`:
+
+- `/`, `/index.html`, `/404.html`, `/style.css`, `/boot.js`, `/loader.js` and
+  `/llms.txt`: `public, max-age=0, must-revalidate` (`/llms.txt` also sets
+  `Content-Type: text/plain; charset=utf-8`).
+- `/*.wasm`, `/app.js`, `/app-webgl.js` and `/snippets/*`:
+  `public, max-age=31536000, immutable`. `snippets/` uses `wasm-bindgen`
+  content hashes, while `app*.js` and `*_bg.wasm` rely on `?v=<BUILD>` passed
+  by `boot.js` — always bump `BUILD` (along with `RAW_WASM` and `WIRE_LABEL`)
+  when replacing them, or clients can stay pinned to stale or mismatched
+  files for up to a year.
+- `/media/*`: `public, max-age=3600, must-revalidate` (unhashed filenames, no
+  `?v=`, so not `immutable`).
+- `/img/*` and `/favicon.ico`: `public, max-age=604800`.
 
 ## Preview
 
-Serve `website/public/` locally for a static preview. Check `_headers` and
-404 handling on the deployed site (`curl -sI https://isocast.com/nope`).
+Serve `website/public/` locally with a static server that serves `.wasm` as
+`application/wasm`. Check `_headers` and 404 handling on the deployed site
+(`curl -sI https://isocast.com/nope`).
 
 ## A new release
 
-The page names the version once: `data-version` on the meta line in
-`public/index.html`. CSS writes "Version X.Y.Z" from it and `js/main.js`
-points the Mac links at `releases/download/vX.Y.Z/Isocast-X.Y.Z-arm64.dmg`
-and the "Install on Linux" section's links at
-`isocast-X.Y.Z-{ubuntu24.04,debian12}-{amd64,arm64}.deb` and `SHA256SUMS`
-in the same release (the names `scripts/release-finalize.py` attaches;
-without scripts they all open the latest release's page). On desktop Linux
-(not Android or ChromeOS) the main button reads "Download for Linux" and
-leads to that section. After a release is published, bump that attribute,
-check the DMG, `.deb` and `SHA256SUMS` links, and deploy once it's on main
-(docs/releasing.md, step 6). Check the page's claims against the release
-notes at the same time.
+The page has no hardcoded release version (`data-version` was removed with the
+old static site). On click, `boot.js` fetches
+`https://api.github.com/repos/anomalyco/isocast/releases/latest` (1.8 s
+timeout, cached in memory, deduplicating in-flight clicks) and matches
+`-arm64.dmg` for Mac or `-windows-x64-setup.exe` for Windows, accepting only
+`https://github.com/anomalyco/isocast/releases/download/` URLs and falling
+back to `https://github.com/anomalyco/isocast/releases/latest` on error or
+without JavaScript. Selecting Linux opens `releases/latest` directly so
+visitors can choose between the Ubuntu 24.04 and Debian 12 `.deb`s, the
+`isocast-linux-*.tar.gz` tarballs and `SHA256SUMS`.
 
-## The hero's take
-
-The hero's slabs play one take of Isocast's own files, cut to a short silent
-loop: `program`, `screen` and `camera` as video, `mic` as a waveform drawn
-from peaks of the program's audio. `LAYERS` in `website/public/js/take.js` is the one
-place to change what each layer shows (a looping video, a still image, or the
-peaks); `TAKE` there holds the loop's start, length and the take's total
-length, which the timecodes use.
-
-### What to record
-
-The current loops (from 2026-10-22) show an older version of this page on
-the screen, with its old copy erased (see "Cutting the loops"), which leaves
-the screen's left side empty. To replace them, record a new Isocast take:
-
-- The program plus ISO files for the screen and the camera, at 60 fps, with
-  the mic in the program. At least 20 s; the loop is cut from a 3 to 4 s
-  stretch of it.
-- On the screen: one app filling the display, such as the Isocast window or a
-  terminal running `isocast status`, not a browser and not this website (a
-  recording of the site puts the site's own text and animation inside the
-  loop). Turn on Do Not Disturb, and keep the menu bar, Dock, notifications,
-  other windows and any private text out of the part of the screen that will
-  be cropped in.
-- Somewhere in the take, 4 s or more where the screen barely changes while
-  you talk to the camera: that's the stretch the loop is cut from, since a
-  loop can only be seamless where the screen holds still.
-- Hand over the take folder; nothing is published from the original files.
-
-### Cutting the loops
-
-Copy the take's files somewhere private, choose the loop's start `S` (s) and
-length `L`, measure the crops (the page area of the screen, at 1080p for the
-program and the same window doubled for a 4K screen file), then run the
-commands below.
-
-The 2026-10-22 take recorded an older version of this site, so its screen
-shows the old headline, line, Download button, version and diagram title.
-The hero must never show copy that disagrees with the page, so `ERASE_*`
-paints those regions over with the surrounding background (ffmpeg's
-`delogo`, which interpolates from the region's edges; the page holds still
-over the loop, so the fill is steady). A take that doesn't show the site
-needs no erasing: leave both empty.
-
-```zsh
-TAKE=/path/to/take-copy          # program.mov, screen.mov, camera.mov
-S=20.1667 L=3.4 X=0.4            # start, length, crossfade at the seam
-PROG_CROP="crop=1424:801:474:225," SCR_CROP="crop=2848:1602:948:450,"
-ERASE_PROG="delogo=x=494:y=284:w=374:h=282,delogo=x=678:y=854:w=150:h=26,"
-ERASE_SCR="delogo=x=988:y=568:w=748:h=564,delogo=x=1356:y=1708:w=300:h=52,"
-OUT=$(mktemp -d)
-
-loop() { # name input crop width h264-crf tune vp9-crf
-  local g="[0:v]${3}scale=${4}:$(($4 * 9 / 16)):flags=lanczos,fps=60,setpts=PTS-STARTPTS,split=3[a][b][c];"
-  g+="[a]trim=start=${X}:end=${L},setpts=PTS-STARTPTS[main];"
-  g+="[b]trim=start=${L}:end=$((L + X)),setpts=PTS-STARTPTS[tail];"
-  g+="[c]trim=start=0:end=${X},setpts=PTS-STARTPTS[head];"
-  g+="[tail][head]xfade=transition=fade:duration=${X}:offset=0[x];[x][main]concat=n=2:v=1:a=0,format=yuv420p[v]"
-  ffmpeg -v error -y -ss $S -t $((L + X + 0.2)) -i "$2" -filter_complex "$g" -map "[v]" -an \
-    -c:v libx264 -crf 8 -preset fast -g 60 "$OUT/.$1-$4.mov"
-  ffmpeg -v error -y -i "$OUT/.$1-$4.mov" -an -c:v libx264 -preset veryslow -profile:v high -crf $5 \
-    -tune $6 -g 30 -keyint_min 30 -sc_threshold 0 -pix_fmt yuv420p -movflags +faststart "$OUT/$1-$4.mp4"
-  ffmpeg -v error -y -i "$OUT/.$1-$4.mov" -an -c:v libvpx-vp9 -b:v 0 -crf $7 -row-mt 1 \
-    -deadline good -cpu-used 1 -g 30 -pix_fmt yuv420p "$OUT/$1-$4.webm"
-  ffmpeg -v error -y -i "$OUT/.$1-$4.mov" -frames:v 1 -update 1 "$OUT/.$1-$4.png"
-  cwebp -quiet -q 82 -m 6 "$OUT/.$1-$4.png" -o "$OUT/$1-$4.webp"
-  rm "$OUT/.$1-$4.mov" "$OUT/.$1-$4.png"
-}
-for W in 960 640; do
-  loop program "$TAKE/program.mov" "$ERASE_PROG$PROG_CROP" $W 20 film 29
-  loop screen  "$TAKE/screen.mov"  "$ERASE_SCR$SCR_CROP"   $W 19 animation 28
-  loop camera  "$TAKE/camera.mov"  ""           $W 21 film 30
-done
-
-# Mic peaks: 4 per frame over the loop (with the same crossfade) and 30 a
-# second over the whole take. Only numbers are published, never audio.
-uv run --no-project --with numpy python - "$TAKE/program.mov" "$OUT/mic-peaks.json" $S $L $X <<'PY'
-import json, subprocess, sys
-import numpy as np
-src, out, S, L, X = sys.argv[1], sys.argv[2], *map(float, sys.argv[3:])
-pcm = lambda *a: np.abs(np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", *a, "-i", src, "-ac", "1",
-      "-ar", "48000", "-f", "f32le", "-"], capture_output=True, check=True).stdout, np.float32))
-a, full = pcm("-ss", str(S), "-t", str(L + X + 0.1)), pcm()
-peak = lambda x, i0, n, b: np.array([x[i0 + k * b:i0 + (k + 1) * b].max() for k in range(n)])
-n, nx = round(L * 240), round(X * 240)
-loop = peak(a, 0, n, 200)
-w = np.arange(nx) / nx
-loop[:nx] = peak(a, round(L * 48000), nx, 200) * (1 - w) + loop[:nx] * w
-ref = np.percentile(loop, 99.5)
-q = lambda v: np.clip(np.round(v / ref * 100), 0, 100).astype(int).tolist()
-json.dump({"start": S, "length": L, "total": round(len(full) / 48000, 3), "perSecond": 240, "peaks": q(loop),
-           "overviewPerSecond": 30, "overview": q(peak(full, 0, len(full) // 1600, 1600))},
-          open(out, "w"), separators=(",", ":"))
-PY
-
-DIR=website/public/media/take-$(cat "$OUT"/* | shasum -a 256 | cut -c1-8)
-mkdir -p "$DIR" && cp "$OUT"/* "$DIR"/
-```
-
-Then point `DIR` in `js/take.js` at the new folder, set `TAKE`, delete the old
-folder, and check before publishing:
-
-- the first, middle and last frame of every loop, zoomed, show nothing
-  private;
-- the loop's seam is invisible and the three videos stay in sync (the page's
-  `window.__isocast.sample()` measures frame times);
-- each mp4 is under 600 KB at 960 wide, with no audio stream
-  (`ffprobe -show_streams`).
+After publishing a release, verify the Download button and check the claims in
+`index.html` and `llms.txt` against the release notes
+([docs/releasing.md](releasing.md), "Cut a release", step 8). If you refresh
+the embedded Rune WebAssembly bundle with Rune's
+`scripts/web-build.sh --dual-gpu`, keep `loader.js`'s `options.selection` and
+`onFallback` support intact (sync it into Rune's `scripts/web-loader.mjs`
+first so `web-build.sh` does not overwrite it), bump `BUILD`, `RAW_WASM` and
+`WIRE_LABEL` in `boot.js`, and update `img/preview-*.jpg` and the Open Graph
+image (plus its path in `index.html` and `deploy-website.yml`).
