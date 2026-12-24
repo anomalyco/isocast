@@ -700,7 +700,7 @@ fn copy_into(source: &CVPixelBuffer, target: &PixelBuffer) -> Result<()> {
     Ok(())
 }
 
-/// IOSurface-backed pixel buffers of one size and format: BGRA, or 8-bit
+/// IOSurface-backed pixel buffers of one size and format: BGRA, or 8-/10-bit
 /// 4:2:0 Y'CbCr (video range, tagged Rec. 709) for the GPU to convert into.
 pub struct FramePool {
     pool: CFRetained<CVPixelBufferPool>,
@@ -900,6 +900,17 @@ impl FramePool {
             width,
             height,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        )
+    }
+
+    /// 10-bit 4:2:0 Y'CbCr frames (`x420`, MSB-aligned in 16-bit planes) in
+    /// video range, tagged Rec. 709 (`ShouldPropagate`) on creation so 10-bit
+    /// HEVC Main 10 and ProRes encoders avoid an 8-to-10-bit widening pass.
+    pub fn ycbcr_10bit(width: u32, height: u32) -> Result<Self> {
+        Self::with_format(
+            width,
+            height,
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
         )
     }
 
@@ -1495,5 +1506,99 @@ mod tests {
         assert_eq!(state.pool_live, 0);
         assert_eq!(state.pool_high_water, 0);
         assert!(state.last_flush.is_some());
+    }
+
+    #[test]
+    fn ycbcr_10bit_pool_creates_tagged_x420_iosurface_and_encodes_jpeg() {
+        use isocast_engine::Platform as _;
+        use objc2_core_video::CVAttachmentMode;
+
+        let platform = crate::MacPlatform;
+        assert!(platform.ycbcr_frame_pool_10bit(63, 64).unwrap().is_none());
+        assert!(platform.ycbcr_frame_pool_10bit(64, 63).unwrap().is_none());
+        assert!(platform.ycbcr_frame_pool_10bit(0, 64).unwrap().is_none());
+        let mut pool = platform.ycbcr_frame_pool_10bit(64, 64).unwrap().unwrap();
+        let frame = pool.take().unwrap().unwrap();
+
+        assert_eq!(
+            CVPixelBufferGetPixelFormatType(&frame.0),
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        );
+        let surface = CVPixelBufferGetIOSurface(Some(&frame.0)).expect("IOSurface-backed");
+        assert_eq!(
+            surface.pixel_format(),
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        );
+        assert_eq!(CVPixelBufferGetPlaneCount(&frame.0), 2);
+        assert_eq!(
+            (
+                CVPixelBufferGetWidthOfPlane(&frame.0, 0),
+                CVPixelBufferGetHeightOfPlane(&frame.0, 0),
+            ),
+            (64, 64)
+        );
+        assert_eq!(
+            (
+                CVPixelBufferGetWidthOfPlane(&frame.0, 1),
+                CVPixelBufferGetHeightOfPlane(&frame.0, 1),
+            ),
+            (32, 32)
+        );
+        assert!(CVPixelBufferGetBytesPerRowOfPlane(&frame.0, 0) >= 128);
+        assert!(CVPixelBufferGetBytesPerRowOfPlane(&frame.0, 1) >= 128);
+
+        // Fill with 10-bit video-range black without stripping pool tags.
+        {
+            let _lock = Locked::new(&frame.0, CVPixelBufferLockFlags(0)).unwrap();
+            for (plane, code) in [(0, 64u16 << 6), (1, 512u16 << 6)] {
+                let base = CVPixelBufferGetBaseAddressOfPlane(&frame.0, plane).cast::<u8>();
+                let len = CVPixelBufferGetBytesPerRowOfPlane(&frame.0, plane)
+                    * CVPixelBufferGetHeightOfPlane(&frame.0, plane);
+                let bytes = unsafe { slice::from_raw_parts_mut(base, len) };
+                bytes.as_chunks_mut::<2>().0.fill(code.to_le_bytes());
+            }
+        }
+
+        let mut native = None;
+        let copied = FramePool::copy_native(&mut native, &frame.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            CVPixelBufferGetPixelFormatType(&copied.0),
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        );
+        // SAFETY: exported keys/values are CFStrings and mode is a valid out pointer.
+        unsafe {
+            for (key, expected) in [
+                (
+                    kCVImageBufferColorPrimariesKey,
+                    kCVImageBufferColorPrimaries_ITU_R_709_2,
+                ),
+                (
+                    kCVImageBufferTransferFunctionKey,
+                    kCVImageBufferTransferFunction_ITU_R_709_2,
+                ),
+                (
+                    kCVImageBufferYCbCrMatrixKey,
+                    kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                ),
+            ] {
+                for buf in [&frame, &copied] {
+                    let mut mode = CVAttachmentMode::ShouldNotPropagate;
+                    let value = buf
+                        .0
+                        .attachment(key, &mut mode)
+                        .expect("Rec. 709 attachment")
+                        .downcast::<CFString>()
+                        .unwrap();
+                    assert_eq!(value.to_string(), expected.to_string());
+                    assert_eq!(mode, CVAttachmentMode::ShouldPropagate);
+                }
+            }
+        }
+
+        let (jpeg, w, h) = crate::jpeg::encode(&frame, Some(32), 0.8).unwrap();
+        assert_eq!((w, h), (32, 32));
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
     }
 }

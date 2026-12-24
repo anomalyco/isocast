@@ -362,6 +362,15 @@ impl Platform for MacPlatform {
         FramePool::ycbcr(width, height)
     }
 
+    fn ycbcr_frame_pool_10bit(&self, width: u32, height: u32) -> anyhow::Result<Option<FramePool>> {
+        // Keep odd-sized 4:2:0 targets on the 8-bit fallback so plane 1 is an
+        // exact half-size 16-bit surface.
+        if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Ok(None);
+        }
+        FramePool::ycbcr_10bit(width, height).map(Some)
+    }
+
     fn retain_frame(frame: &PixelBuffer, usage: isocast_engine::FrameUse) -> Option<PixelBuffer> {
         frame.retain(usage)
     }

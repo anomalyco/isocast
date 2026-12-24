@@ -52,6 +52,7 @@ pub struct MetalImporter {
     surfaces: HashMap<u32, Surface>,
     last_sweep: Instant,
     last_cache_flush: Option<Instant>,
+    ycbcr_10bit: bool,
 }
 
 impl Drop for MetalImporter {
@@ -103,6 +104,7 @@ impl MetalImporter {
             surfaces: HashMap::new(),
             last_sweep: Instant::now(),
             last_cache_flush: None,
+            ycbcr_10bit: gpu.supports_ycbcr_10bit(),
         })
     }
 
@@ -578,17 +580,28 @@ impl MetalImporter {
         }))
     }
 
+    fn ycbcr_target_formats(&self, pixel_format: u32) -> Result<[wgpu::TextureFormat; 2]> {
+        if pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            Ok(plane_formats(8))
+        } else if pixel_format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange {
+            if !self.ycbcr_10bit {
+                bail!("the GPU cannot render into 10-bit 4:2:0 video-range frames");
+            }
+            Ok(plane_formats(10))
+        } else {
+            bail!("the GPU only converts into 8- or 10-bit 4:2:0 video-range frames");
+        }
+    }
+
     fn ycbcr_kept(
         &mut self,
         frame: &PixelBuffer,
     ) -> Result<Option<(wgpu::Texture, wgpu::Texture)>> {
-        if CVPixelBufferGetPixelFormatType(&frame.0)
-            != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        {
-            bail!("the GPU only converts into 8-bit 4:2:0 video-range frames");
-        }
+        let pixel_format = CVPixelBufferGetPixelFormatType(&frame.0);
+        let _ = self.ycbcr_target_formats(pixel_format)?;
         Ok(self
             .surface(frame, true)?
+            .filter(|kept| kept.key.2 == pixel_format)
             .map(|kept| (kept.planes[0].clone(), kept.planes[1].clone())))
     }
 
@@ -596,11 +609,7 @@ impl MetalImporter {
         // Let go of textures for frames nothing uses any more.
         self.flush_cache_now();
         let buffer = &frame.0;
-        if CVPixelBufferGetPixelFormatType(buffer)
-            != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        {
-            bail!("the GPU only converts into 8-bit 4:2:0 video-range frames");
-        }
+        let [luma, chroma] = self.ycbcr_target_formats(CVPixelBufferGetPixelFormatType(buffer))?;
         let size = |plane| {
             (
                 CVPixelBufferGetWidthOfPlane(buffer, plane),
@@ -609,8 +618,8 @@ impl MetalImporter {
         };
         let ((lw, lh), (cw, ch)) = (size(0), size(1));
         Ok((
-            self.plane(frame, 0, wgpu::TextureFormat::R8Unorm, lw, lh, true)?,
-            self.plane(frame, 1, wgpu::TextureFormat::Rg8Unorm, cw, ch, true)?,
+            self.plane(frame, 0, luma, lw, lh, true)?,
+            self.plane(frame, 1, chroma, cw, ch, true)?,
         ))
     }
 }
@@ -760,5 +769,107 @@ mod tests {
         assert!(importer.last_cache_flush.is_none());
         let _ = importer.target(&a).unwrap();
         assert!(importer.last_cache_flush.is_some());
+    }
+
+    #[test]
+    fn x420_ycbcr_targets_import_and_render_r16_and_rg16_planes() {
+        use isocast_engine::FramePool as _;
+        use objc2_core_video::{
+            CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferLockBaseAddress,
+            CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+        };
+
+        let gpu = Gpu::new().expect("Metal GPU");
+        assert!(gpu.supports_ycbcr_10bit());
+        let mut importer = MetalImporter::new(&gpu).expect("MetalImporter");
+        let mut pool = crate::frames::FramePool::ycbcr_10bit(32, 32).unwrap();
+        let uncached_frame = pool.take().unwrap().unwrap();
+        let cached_frame = pool.take().unwrap().unwrap();
+
+        let uncached = importer.ycbcr_target(&uncached_frame).unwrap();
+        let cached = importer
+            .ycbcr_target_cached(&cached_frame)
+            .unwrap()
+            .unwrap();
+        for (frame, (luma, chroma), y_code, cb_code, cr_code) in [
+            (&uncached_frame, uncached, 940u16, 512u16, 512u16),
+            (&cached_frame, cached, 64u16, 512u16, 960u16),
+        ] {
+            assert_eq!(luma.format(), wgpu::TextureFormat::R16Unorm);
+            assert_eq!(chroma.format(), wgpu::TextureFormat::Rg16Unorm);
+            assert_eq!((luma.width(), luma.height()), (32, 32));
+            assert_eq!((chroma.width(), chroma.height()), (16, 16));
+
+            let luma_view = luma.create_view(&Default::default());
+            let chroma_view = chroma.create_view(&Default::default());
+            let unorm = |code: u16| f64::from(code << 6) / 65535.0;
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            for (view, color) in [
+                (
+                    &luma_view,
+                    wgpu::Color {
+                        r: unorm(y_code),
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                ),
+                (
+                    &chroma_view,
+                    wgpu::Color {
+                        r: unorm(cb_code),
+                        g: unorm(cr_code),
+                        b: 0.0,
+                        a: 1.0,
+                    },
+                ),
+            ] {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            let submission = gpu.queue.submit([encoder.finish()]);
+            gpu.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(Duration::from_secs(5)),
+                })
+                .expect("GPU clear finished");
+
+            assert_eq!(
+                unsafe { CVPixelBufferLockBaseAddress(&frame.0, CVPixelBufferLockFlags::ReadOnly) },
+                kCVReturnSuccess
+            );
+            let y_ptr = CVPixelBufferGetBaseAddressOfPlane(&frame.0, 0).cast::<u8>();
+            let c_ptr = CVPixelBufferGetBaseAddressOfPlane(&frame.0, 1).cast::<u8>();
+            assert!(!y_ptr.is_null() && !c_ptr.is_null());
+            let (got_y, got_cb, got_cr) = unsafe {
+                let y = std::slice::from_raw_parts(y_ptr, 2);
+                let c = std::slice::from_raw_parts(c_ptr, 4);
+                (
+                    u16::from_le_bytes([y[0], y[1]]),
+                    u16::from_le_bytes([c[0], c[1]]),
+                    u16::from_le_bytes([c[2], c[3]]),
+                )
+            };
+            unsafe { CVPixelBufferUnlockBaseAddress(&frame.0, CVPixelBufferLockFlags::ReadOnly) };
+            assert_eq!(got_y, y_code << 6);
+            assert_eq!(got_cb, cb_code << 6);
+            assert_eq!(got_cr, cr_code << 6);
+        }
+
+        let mut bgra = crate::frames::FramePool::new(32, 32).unwrap();
+        let bgra_frame = bgra.take().unwrap().unwrap();
+        assert!(importer.ycbcr_target(&bgra_frame).is_err());
+        assert!(importer.ycbcr_target_cached(&bgra_frame).is_err());
     }
 }

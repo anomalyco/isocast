@@ -41,16 +41,38 @@ pub(super) enum Feed {
     Preview = 1,
 }
 
+/// Which output pictures a [`Compositor::draw_program`] tick should produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DrawOutputs {
+    pub(super) rgb: bool,
+    pub(super) ycbcr: bool,
+    pub(super) ten_bit: bool,
+}
+
+/// Whether a cached frame's outputs satisfy `wanted` on an unchanged scene.
+pub(super) fn outputs_reusable(shown: DrawOutputs, wanted: DrawOutputs) -> bool {
+    (!wanted.rgb || shown.rgb)
+        && (!wanted.ycbcr || (shown.ycbcr && shown.ten_bit == wanted.ten_bit))
+}
+
+/// Optional encoder frame and optional BGRA monitor picture.
+type FramePair<F> = (Option<F>, Option<F>);
+
 /// The encoder frame and BGRA monitor picture, and whether they were reused.
 type Drawn<F> = (PendingFrame<(F, Option<F>)>, bool);
 
+/// [`Compositor::draw_program`]'s optional encoder and RGB frames, and whether
+/// they were reused.
+type ProgramDrawn<F> = (PendingFrame<FramePair<F>>, bool);
+
 /// Output frames and encoded commands ready for `in_flight.submit`.
-type Prepared<F> = (F, Option<F>, wgpu::CommandEncoder);
+type Prepared<F> = (Option<F>, Option<F>, wgpu::CommandEncoder);
 
 /// A temporal item's bound source id and playback cursor.
 type TemporalEntry = (Arc<str>, TemporalItemState<GpuRingFrame>);
 
 pub(super) struct Compositor<P: Platform> {
+    platform: P,
     gpu: Gpu,
     renderer: Renderer,
     importer: P::Importer,
@@ -67,9 +89,16 @@ pub(super) struct Compositor<P: Platform> {
     /// What the conversion reads: `picture`.
     picture_bound: Option<wgpu::BindGroup>,
     /// The program's frames, handed to its outputs (encoders take them as
-    /// they are): Y'CbCr the canvas is converted into, or with no
-    /// conversion BGRA frames the canvas is drawn into directly.
-    pool: P::FramePool,
+    /// they are): Y'CbCr the canvas is converted into (allocated lazily on the
+    /// first Y'CbCr draw), or with no conversion BGRA frames the canvas is
+    /// drawn into directly.
+    pool: Option<P::FramePool>,
+    /// Lazy 10-bit 4:2:0 Y'CbCr pool (`x420` / P010), used while a 10-bit
+    /// recording encoder is active and supported by both GPU and platform.
+    pool_10: Option<P::FramePool>,
+    /// Remembered once 10-bit Y'CbCr output is known unavailable for this
+    /// compositor so draws fall back to 8-bit without retrying every tick.
+    ten_bit_unavailable: bool,
     /// The actual BGRA canvas, handed to monitors without a YUV round trip.
     rgb_pool: P::FramePool,
     pictures: Vec<(
@@ -222,12 +251,17 @@ struct GhostFrame<F> {
 
 /// What a feed drew last.
 struct Shown<F> {
-    frame: Option<PendingFrame<(F, Option<F>)>>,
+    frame: Option<PendingFrame<FramePair<F>>>,
     /// The RGB picture before conversion, for an interrupted transition.
     picture: Option<wgpu::Texture>,
     /// A blend is never a reusable still of its destination.
     changing: bool,
     rgb: bool,
+    /// Whether `frame` carries an encoder-ready picture (Y'CbCr when
+    /// converting, or the direct BGRA canvas when not).
+    ycbcr: bool,
+    /// Whether `frame`'s Y'CbCr picture is 10-bit (`x420` / P010).
+    ten_bit: bool,
     version: u64,
     scene: Option<usize>,
     generation: u64,
@@ -242,6 +276,8 @@ impl<F> Default for Shown<F> {
             picture: None,
             changing: false,
             rgb: false,
+            ycbcr: false,
+            ten_bit: false,
             version: 0,
             scene: None,
             generation: 0,
@@ -394,17 +430,17 @@ impl<P: Platform> Compositor<P> {
         let _span = isocast_diagnostics::gpu_startup_span("canvas.outputs");
         let importer = platform.frame_importer(&gpu)?;
         let (pool, to_ycbcr) = match platform.encoder_frame_format() {
-            EncoderFrameFormat::Ycbcr => (
-                platform.ycbcr_frame_pool(size.0, size.1)?,
-                Some(ToYCbCr::new(&gpu)),
-            ),
-            EncoderFrameFormat::Bgra => (platform.frame_pool(size.0, size.1)?, None),
+            // Allocate the Y'CbCr pool lazily on the first draw with a Y'CbCr
+            // consumer, so RGB-only previews and scene tiles skip it.
+            EncoderFrameFormat::Ycbcr => (None, Some(ToYCbCr::new(&gpu))),
+            EncoderFrameFormat::Bgra => (Some(platform.frame_pool(size.0, size.1)?), None),
         };
         let rgb_pool = platform.frame_pool(size.0, size.1)?;
         let picture = crate::scene::canvas_texture(&gpu, renderer.format(), size)?;
         let picture_view = picture.create_view(&Default::default());
         let picture_bound = bind(&gpu, to_ycbcr.as_ref(), &picture);
         Ok(Self {
+            platform: platform.clone(),
             gpu,
             renderer,
             importer,
@@ -414,6 +450,8 @@ impl<P: Platform> Compositor<P> {
             to_ycbcr,
             picture_bound,
             pool,
+            pool_10: None,
+            ten_bit_unavailable: false,
             rgb_pool,
             pictures: Vec::new(),
             canvas,
@@ -911,6 +949,9 @@ impl<P: Platform> Compositor<P> {
         for shown in &mut self.shown {
             shown.frame = None;
             shown.picture = None;
+            shown.rgb = false;
+            shown.ycbcr = false;
+            shown.ten_bit = false;
             shown.seen.clear();
             shown.temporal_seen.clear();
         }
@@ -960,10 +1001,18 @@ impl<P: Platform> Compositor<P> {
         let idx = feed as usize;
         self.shown[idx].frame = None;
         self.shown[idx].picture = None;
+        self.shown[idx].rgb = false;
+        self.shown[idx].ycbcr = false;
+        self.shown[idx].ten_bit = false;
         self.shown[idx].seen.clear();
         self.shown[idx].temporal_seen.clear();
         self.needed_by_feed[idx].clear();
         self.evict_inputs[idx] = false;
+        if feed == Feed::Program && self.to_ycbcr.is_some() {
+            self.pool = None;
+            self.pool_10 = None;
+            self.targets.clear();
+        }
         if feed == Feed::Preview {
             self.starts[Feed::Preview as usize].clear();
             self.temporal_items.retain(|(f, _), _| *f != Feed::Preview);
@@ -978,6 +1027,32 @@ impl<P: Platform> Compositor<P> {
                 self.picture = self.private_picture.clone();
                 self.picture_view = self.picture.create_view(&Default::default());
                 self.picture_bound = bind(&self.gpu, self.to_ycbcr.as_ref(), &self.picture);
+            }
+        }
+    }
+
+    /// Release the Y'CbCr pool, cached plane views, and any cached Y'CbCr
+    /// program frame when no Y'CbCr consumer remains, keeping a cached RGB
+    /// frame so a still preview stays at zero redraws.
+    pub(super) fn forget_ycbcr(&mut self) {
+        if self.to_ycbcr.is_none() {
+            return;
+        }
+        self.pool = None;
+        self.pool_10 = None;
+        self.targets.clear();
+        let shown = &mut self.shown[Feed::Program as usize];
+        if shown.ycbcr {
+            shown.ycbcr = false;
+            shown.ten_bit = false;
+            if shown.rgb {
+                shown.frame = shown
+                    .frame
+                    .take()
+                    .map(|frame| frame.map(|(_, rgb)| (None, rgb)));
+            } else {
+                shown.frame = None;
+                shown.picture = None;
             }
         }
     }
@@ -1115,6 +1190,44 @@ impl<P: Platform> Compositor<P> {
         limit: Time,
         rgb: bool,
     ) -> Result<Option<Drawn<P::Frame>>> {
+        let outputs = DrawOutputs {
+            rgb,
+            ycbcr: feed == Feed::Program,
+            ten_bit: false,
+        };
+        let Some((frame, reused)) = self.draw_with(feed, on_air, tick, limit, outputs)? else {
+            return Ok(None);
+        };
+        let frame = frame.map(|(canvas, rgb)| {
+            let primary = canvas
+                .or_else(|| rgb.clone())
+                .expect("draw produces the requested primary frame");
+            (primary, rgb)
+        });
+        Ok(Some((frame, reused)))
+    }
+
+    /// Like [`Compositor::draw`] for [`Feed::Program`], letting callers skip
+    /// the Y'CbCr conversion and pool when only RGB monitors are watching or
+    /// request 10-bit Y'CbCr (`x420` / P010) when supported.
+    pub(super) fn draw_program(
+        &mut self,
+        on_air: Option<&OnAir>,
+        tick: Time,
+        limit: Time,
+        outputs: DrawOutputs,
+    ) -> Result<Option<ProgramDrawn<P::Frame>>> {
+        self.draw_with(Feed::Program, on_air, tick, limit, outputs)
+    }
+
+    fn draw_with(
+        &mut self,
+        feed: Feed,
+        on_air: Option<&OnAir>,
+        tick: Time,
+        limit: Time,
+        outputs: DrawOutputs,
+    ) -> Result<Option<ProgramDrawn<P::Frame>>> {
         if !self.in_flight.available()? {
             return Ok(None);
         }
@@ -1203,7 +1316,25 @@ impl<P: Platform> Compositor<P> {
             (Some(inputs), Some(list)) => (inputs.version, list.generation()),
             _ => (0, 0),
         };
+        // Without a conversion the program's frame is the BGRA canvas
+        // itself, also handed to monitors: one frame drawn, not two.
+        let direct = feed == Feed::Program && self.to_ycbcr.is_none();
+        let want_ycbcr = feed == Feed::Program && !direct && outputs.ycbcr;
+        let want_encoder = feed == Feed::Program && (direct || outputs.ycbcr);
+        // Resolve 10-bit availability before the reuse check so a fallback to
+        // 8-bit still reuses unchanged frames instead of redrawing every tick.
+        let use_ten_bit = want_ycbcr && outputs.ten_bit && self.ensure_ten_bit_pool();
+        let wanted = DrawOutputs {
+            rgb: outputs.rgb,
+            ycbcr: want_encoder,
+            ten_bit: use_ten_bit,
+        };
         let shown = &self.shown[feed as usize];
+        let have = DrawOutputs {
+            rgb: shown.rgb,
+            ycbcr: shown.ycbcr,
+            ten_bit: shown.ten_bit,
+        };
         if let Some(frame) = &shown.frame
             && changing.is_none()
             && !shown.changing
@@ -1216,7 +1347,7 @@ impl<P: Platform> Compositor<P> {
             && shown.scene == scene
             && shown.seen == self.seen
             && shown.temporal_seen == self.temporal_seen
-            && (!rgb || shown.rgb)
+            && outputs_reusable(have, wanted)
         {
             let reused = frame.clone();
             if let Some(list) = &mut self.list {
@@ -1234,10 +1365,7 @@ impl<P: Platform> Compositor<P> {
             .chain(self.ghost_frames.values().filter_map(|g| g.frame.as_ref()))
             .map(|frame| frame._frame.clone())
             .collect();
-        let monitor = rgb;
-        // Without a conversion the program's frame is the BGRA canvas
-        // itself, also handed to monitors: one frame drawn, not two.
-        let direct = feed == Feed::Program && self.to_ycbcr.is_none();
+        let monitor = outputs.rgb;
         let prepared = (|| -> Result<Option<Prepared<P::Frame>>> {
             // Keep showing the last completed picture while input capacity is
             // reclaimed; never publish a black/partial replacement on refusal.
@@ -1249,28 +1377,34 @@ impl<P: Platform> Compositor<P> {
             } else {
                 None
             };
-            let canvas = match feed {
-                Feed::Program => self.pool.take()?,
-                Feed::Preview => rgb.clone(),
+            let canvas = if want_encoder {
+                let Some(frame) = self.take_encoder_frame(direct, use_ten_bit)? else {
+                    return Ok(None);
+                };
+                Some(frame)
+            } else {
+                None
             };
-            let rgb = match direct && monitor {
-                true => canvas.clone(),
-                false => rgb,
+            let rgb = if direct && monitor {
+                canvas.clone()
+            } else {
+                rgb
             };
-            // On `Feed::Program`, an empty `rgb_pool` falls back to
-            // `private_picture` below instead of dropping the encoder's frame.
-            let canvas = canvas.filter(|_| feed == Feed::Program || rgb.is_some());
-            let Some(canvas) = canvas else {
+            // On `Feed::Program` with an encoder output, an empty `rgb_pool`
+            // falls back to `private_picture` below instead of dropping the
+            // encoder's frame. Without one (preview or RGB-only idle program),
+            // `rgb` itself is the only output.
+            if !want_encoder && rgb.is_none() {
                 return Ok(None);
-            };
+            }
             if let Some(list) = &mut self.list {
                 list.next_tick();
                 list.take_draws();
             }
-            match (direct, &rgb) {
-                (true, _) => self.picture_target(&canvas)?,
-                (false, Some(rgb)) => self.picture_target(rgb)?,
-                (false, None) => {
+            match (direct, &canvas, &rgb) {
+                (true, Some(canvas), _) => self.picture_target(canvas)?,
+                (false, _, Some(rgb)) => self.picture_target(rgb)?,
+                _ => {
                     if self.picture != self.private_picture {
                         self.picture = self.private_picture.clone();
                         self.picture_view = self.picture.create_view(&Default::default());
@@ -1281,10 +1415,9 @@ impl<P: Platform> Compositor<P> {
                     }
                 }
             }
-            let ycbcr = if feed == Feed::Program && !direct {
-                Some(self.target_views(&canvas)?)
-            } else {
-                None
+            let ycbcr = match (want_ycbcr, &canvas) {
+                (true, Some(canvas)) => Some(self.target_views(canvas)?),
+                _ => None,
             };
             let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
             match changing {
@@ -1299,7 +1432,11 @@ impl<P: Platform> Compositor<P> {
             if let (Some((luma, chroma)), Some(to_ycbcr), Some(bound)) =
                 (ycbcr, &self.to_ycbcr, &self.picture_bound)
             {
-                to_ycbcr.encode(&mut encoder, bound, &luma, &chroma);
+                if use_ten_bit {
+                    to_ycbcr.encode_10bit(&self.gpu, &mut encoder, bound, &luma, &chroma);
+                } else {
+                    to_ycbcr.encode(&mut encoder, bound, &luma, &chroma);
+                }
             }
             Ok(Some((canvas, rgb, encoder)))
         })();
@@ -1319,18 +1456,81 @@ impl<P: Platform> Compositor<P> {
         self.draws = self.list.as_mut().map_or(0, DrawList::take_draws);
         self.animated = self.list.as_mut().map_or(0, DrawList::take_animated);
         let has_rgb = rgb.is_some();
+        let has_ycbcr = canvas.is_some();
         let canvas = PendingFrame::new((canvas, rgb), done);
         let shown = &mut self.shown[feed as usize];
         shown.frame = Some(canvas.clone());
         shown.picture = Some(self.picture.clone());
         shown.changing = changing.is_some();
         shown.rgb = has_rgb;
+        shown.ycbcr = has_ycbcr;
+        shown.ten_bit = has_ycbcr && use_ten_bit;
         shown.version = version;
         shown.generation = generation;
         shown.scene = scene;
         std::mem::swap(&mut shown.seen, &mut self.seen);
         std::mem::swap(&mut shown.temporal_seen, &mut self.temporal_seen);
         Ok(Some((canvas, false)))
+    }
+
+    fn ensure_ten_bit_pool(&mut self) -> bool {
+        if self.pool_10.is_some() {
+            return true;
+        }
+        if self.ten_bit_unavailable || !self.gpu.supports_ycbcr_10bit() {
+            self.ten_bit_unavailable = true;
+            return false;
+        }
+        match self
+            .platform
+            .ycbcr_frame_pool_10bit(self.size.0, self.size.1)
+        {
+            Ok(Some(pool)) => {
+                self.pool_10 = Some(pool);
+                true
+            }
+            Ok(None) => {
+                self.ten_bit_unavailable = true;
+                false
+            }
+            Err(err) => {
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "10-bit Y'CbCr pool unavailable ({}×{}), falling back to 8-bit: {err:#}",
+                    self.size.0,
+                    self.size.1
+                );
+                self.ten_bit_unavailable = true;
+                false
+            }
+        }
+    }
+
+    fn take_encoder_frame(&mut self, direct: bool, ten_bit: bool) -> Result<Option<P::Frame>> {
+        if ten_bit {
+            if self.pool.take().is_some() {
+                self.targets
+                    .retain(|target| target.0.format() == wgpu::TextureFormat::R16Unorm);
+            }
+            return self
+                .pool_10
+                .as_mut()
+                .expect("10-bit pool ensured before draw")
+                .take();
+        }
+        if self.pool_10.take().is_some() {
+            self.targets
+                .retain(|target| target.0.format() != wgpu::TextureFormat::R16Unorm);
+        }
+        if self.pool.is_none() {
+            let pool = if direct {
+                self.platform.frame_pool(self.size.0, self.size.1)?
+            } else {
+                self.platform.ycbcr_frame_pool(self.size.0, self.size.1)?
+            };
+            self.pool = Some(pool);
+        }
+        self.pool.as_mut().expect("initialized above").take()
     }
 
     /// Finish handing off submitted frames before replacing this compositor.

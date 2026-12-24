@@ -449,6 +449,20 @@ pub trait Platform: Clone + Send + Sync + 'static {
     /// what encoders take as is, at under half the size of BGRA.
     fn ycbcr_frame_pool(&self, width: u32, height: u32) -> anyhow::Result<Self::FramePool>;
 
+    /// A pool of 10-bit 4:2:0 Y'CbCr frames (video range, Rec. 709, samples in
+    /// the high 10 bits of 16-bit little-endian planes, such as `x420` / P010)
+    /// the GPU can convert pictures into ([`gpu::FrameImporter::ycbcr_target`]
+    /// returning `R16Unorm` and `Rg16Unorm`). Returns `Ok(None)` when the
+    /// platform does not supply one, so callers fall back to 8-bit
+    /// [`Platform::ycbcr_frame_pool`].
+    fn ycbcr_frame_pool_10bit(
+        &self,
+        _width: u32,
+        _height: u32,
+    ) -> anyhow::Result<Option<Self::FramePool>> {
+        Ok(None)
+    }
+
     /// What the program and ISO stages hand H.264 and HEVC encoders:
     /// Y'CbCr from [`Platform::ycbcr_frame_pool`] (converted on the GPU),
     /// or BGRA from [`Platform::frame_pool`] for backends that accept RGB
@@ -866,7 +880,8 @@ pub trait Platform: Clone + Send + Sync + 'static {
 pub enum EncoderFrameFormat {
     /// 8-bit BGRA, as drawn: conversion belongs to the encoder backend.
     Bgra,
-    /// 8-bit 4:2:0 Y'CbCr, converted by the engine.
+    /// 4:2:0 Y'CbCr (8-bit, or 10-bit when supported for 10-bit encoders),
+    /// converted by the engine.
     Ycbcr,
 }
 
