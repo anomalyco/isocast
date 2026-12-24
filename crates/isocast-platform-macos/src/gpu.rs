@@ -30,14 +30,17 @@ use wgpu::hal;
 
 use crate::frames::PixelBuffer;
 
-/// Once this many surfaces' textures are kept, those unused for
-/// [`SURFACE_TTL`] go. A kept texture keeps its surface's memory (12 MB
-/// for 4K 4:2:0) after its pool lets go of it, but the working set is
-/// larger than it looks: the flagship (two video decoders and the
-/// program's frame pool) cycles through more than 32 surfaces, and a cap
-/// of 32 made every frame miss (5.0e, undone).
-const KEPT_SURFACES: usize = 16;
+/// How long an unused surface's textures stay cached. A kept texture keeps
+/// its surface's memory (12 MB for 4K 4:2:0) after its pool lets go of it, so
+/// expired entries are swept on hits as well as misses with no minimum-count
+/// floor. The active working set is larger than it looks: the flagship (two
+/// video decoders and the program's frame pool) cycles through more than 32
+/// surfaces, and a cap of 32 made every frame miss (5.0e, undone).
 const SURFACE_TTL: Duration = Duration::from_secs(2);
+/// Minimum interval between TTL sweeps triggered by cache hits.
+const SWEEP_EVERY: Duration = Duration::from_millis(500);
+/// Minimum interval between `CVMetalTextureCache::flush` calls in `bgra_target`.
+const CACHE_FLUSH_EVERY: Duration = Duration::from_millis(250);
 /// The most kept, however recently used.
 const MAX_SURFACES: usize = 64;
 
@@ -47,6 +50,15 @@ pub struct MetalImporter {
     cache: CFRetained<CVMetalTextureCache>,
     /// Textures made of frames' surfaces, by IOSurface id.
     surfaces: HashMap<u32, Surface>,
+    last_sweep: Instant,
+    last_cache_flush: Option<Instant>,
+}
+
+impl Drop for MetalImporter {
+    fn drop(&mut self) {
+        self.surfaces.clear();
+        self.cache.flush(0);
+    }
 }
 
 /// How often a kept surface's Y'CbCr matrix is read from its frame again
@@ -89,28 +101,54 @@ impl MetalImporter {
             metal,
             cache: unsafe { CFRetained::from_raw(cache) },
             surfaces: HashMap::new(),
+            last_sweep: Instant::now(),
+            last_cache_flush: None,
         })
     }
 
     /// The textures of `frame`'s planes, made of its IOSurface the first
     /// time a frame comes in that surface and kept (render targets if
-    /// `target`), with the surface's size, format and matrix. `None` if it
-    /// has no IOSurface or isn't BGRA or 4:2:0 Y'CbCr. The size and format
-    /// are the surface's own (cheap to read, unlike the frame's).
+    /// `target`), with the frame's size, format and matrix. `None` if it
+    /// has no IOSurface or isn't BGRA or 4:2:0 Y'CbCr.
     fn surface(&mut self, frame: &PixelBuffer, target: bool) -> Result<Option<&Surface>> {
+        self.surface_at(frame, target, Instant::now())
+    }
+
+    fn surface_at(
+        &mut self,
+        frame: &PixelBuffer,
+        target: bool,
+        now: Instant,
+    ) -> Result<Option<&Surface>> {
         let buffer = &frame.0;
         let Some(surface) = CVPixelBufferGetIOSurface(Some(buffer)) else {
             return Ok(None);
         };
         let id = surface.id();
+        // Use the CVPixelBuffer's logical dimensions, not the backing
+        // IOSurface's, so padded decoder surfaces aren't reported oversized.
         let key = (
-            surface.width(),
-            surface.height(),
+            CVPixelBufferGetWidth(buffer),
+            CVPixelBufferGetHeight(buffer),
             surface.pixel_format(),
             target,
         );
-        let now = Instant::now();
-        if self.surfaces.get(&id).is_none_or(|kept| kept.key != key) {
+        // A render-target texture also has ShaderRead / TEXTURE_BINDING, so
+        // reuse it for read-only imports instead of recreating it.
+        let hit = self.surfaces.get(&id).is_some_and(|kept| {
+            kept.key.0 == key.0
+                && kept.key.1 == key.1
+                && kept.key.2 == key.2
+                && (kept.key.3 || !target)
+        });
+        if hit {
+            // Touch before sweeping so the current hit survives even after an
+            // idle gap longer than SURFACE_TTL.
+            self.surfaces.get_mut(&id).expect("checked above").used = now;
+            if now.saturating_duration_since(self.last_sweep) >= SWEEP_EVERY {
+                self.forget_old(now, false);
+            }
+        } else {
             let bgra = [wgpu::TextureFormat::Bgra8Unorm];
             let ycbcr;
             let formats: &[wgpu::TextureFormat] = match key.2 {
@@ -123,7 +161,8 @@ impl MetalImporter {
                     None => return Ok(None),
                 },
             };
-            self.forget_old(now);
+            self.surfaces.remove(&id);
+            self.forget_old(now, true);
             let mut planes = Vec::with_capacity(formats.len());
             for (plane, &format) in formats.iter().enumerate() {
                 let (width, height) = match formats.len() {
@@ -166,15 +205,14 @@ impl MetalImporter {
         Ok(Some(kept))
     }
 
-    /// Let go of the textures of surfaces unused for a while (a source
-    /// closed, a pool shrank), once many are kept.
-    fn forget_old(&mut self, now: Instant) {
-        if self.surfaces.len() < KEPT_SURFACES {
-            return;
-        }
+    /// Let go of the textures of surfaces unused for [`SURFACE_TTL`] (a source
+    /// closed, a pool shrank), and cap total entries at [`MAX_SURFACES`] (LRU).
+    fn forget_old(&mut self, now: Instant, inserting: bool) {
+        self.last_sweep = now;
         self.surfaces
-            .retain(|_, kept| now.duration_since(kept.used) < SURFACE_TTL);
-        while self.surfaces.len() >= MAX_SURFACES {
+            .retain(|_, kept| now.saturating_duration_since(kept.used) < SURFACE_TTL);
+        let limit = MAX_SURFACES - usize::from(inserting);
+        while self.surfaces.len() > limit {
             let oldest = self
                 .surfaces
                 .iter()
@@ -182,6 +220,22 @@ impl MetalImporter {
                 .map(|(id, _)| *id)
                 .expect("not empty");
             self.surfaces.remove(&oldest);
+        }
+    }
+
+    fn flush_cache_now(&mut self) {
+        self.cache.flush(0);
+        self.last_cache_flush = Some(Instant::now());
+    }
+
+    fn maybe_flush_cache(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_cache_flush
+            .is_none_or(|last| now.saturating_duration_since(last) >= CACHE_FLUSH_EVERY)
+        {
+            self.cache.flush(0);
+            self.last_cache_flush = Some(now);
         }
     }
 
@@ -379,8 +433,9 @@ struct Keep(
 );
 
 // SAFETY: these CoreVideo references are counted atomically and only released
-// here. The guard never calls cache operations; the final cache release cannot
-// race a live importer's calls, because that importer owns a reference too.
+// here (dropping `CVMetalTexture` returns it to `CVMetalTextureCache`'s
+// internally synchronized pool). The final cache release cannot race a live
+// importer's calls, because that importer owns a reference too.
 unsafe impl Send for Keep {}
 unsafe impl Sync for Keep {}
 
@@ -401,6 +456,9 @@ impl FrameImporter for MetalImporter {
     }
 
     fn target_cached(&mut self, frame: &PixelBuffer) -> Result<Option<wgpu::Texture>> {
+        if CVPixelBufferGetPixelFormatType(&frame.0) != kCVPixelFormatType_32BGRA {
+            return Ok(None);
+        }
         autoreleasepool(|_| {
             Ok(self
                 .surface(frame, true)?
@@ -428,7 +486,13 @@ impl FrameImporter for MetalImporter {
 impl MetalImporter {
     fn import_frame(&mut self, frame: &PixelBuffer) -> Result<GpuFrame> {
         // Let go of textures for frames nothing uses any more.
-        self.cache.flush(0);
+        self.flush_cache_now();
+        if !self.surfaces.is_empty() {
+            let now = Instant::now();
+            if now.saturating_duration_since(self.last_sweep) >= SWEEP_EVERY {
+                self.forget_old(now, false);
+            }
+        }
         let buffer = &frame.0;
         let width = CVPixelBufferGetWidth(buffer);
         let height = CVPixelBufferGetHeight(buffer);
@@ -469,6 +533,9 @@ impl MetalImporter {
     }
 
     fn bgra_target(&mut self, frame: &PixelBuffer) -> Result<wgpu::Texture> {
+        // Let go of textures for frames nothing uses any more (e.g. when a
+        // caller only draws into BGRA targets with no `import` calls).
+        self.maybe_flush_cache();
         let buffer = &frame.0;
         if CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA {
             bail!("the GPU only draws into BGRA frames");
@@ -527,7 +594,7 @@ impl MetalImporter {
 
     fn ycbcr_planes(&mut self, frame: &PixelBuffer) -> Result<(wgpu::Texture, wgpu::Texture)> {
         // Let go of textures for frames nothing uses any more.
-        self.cache.flush(0);
+        self.flush_cache_now();
         let buffer = &frame.0;
         if CVPixelBufferGetPixelFormatType(buffer)
             != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -653,5 +720,45 @@ mod tests {
             .err()
             .expect("import_cached must refuse oversized frame");
         assert!(format!("{err:#}").contains(&max.to_string()), "{err:#}");
+    }
+
+    #[test]
+    fn stale_surfaces_evict_on_hit_without_floor_and_bgra_target_flushes() {
+        use isocast_engine::FramePool as _;
+        let gpu = Gpu::new().expect("Metal GPU");
+        let mut importer = MetalImporter::new(&gpu).expect("MetalImporter");
+        let mut bgra = crate::frames::FramePool::new(32, 32).unwrap();
+        let mut ycbcr = crate::frames::FramePool::ycbcr(32, 32).unwrap();
+        let a = bgra.take().unwrap().unwrap();
+        let b = bgra.take().unwrap().unwrap();
+        let y = ycbcr.take().unwrap().unwrap();
+        let id_a = CVPixelBufferGetIOSurface(Some(&a.0)).unwrap().id();
+        let id_b = CVPixelBufferGetIOSurface(Some(&b.0)).unwrap().id();
+
+        // Non-BGRA target_cached returns None without populating the cache.
+        assert!(importer.target_cached(&y).unwrap().is_none());
+        assert!(importer.surfaces.is_empty());
+
+        let t0 = Instant::now();
+        autoreleasepool(|_| {
+            assert!(importer.surface_at(&a, true, t0).unwrap().is_some());
+            assert!(importer.surface_at(&b, false, t0).unwrap().is_some());
+        });
+        assert_eq!(importer.surfaces.len(), 2);
+
+        // Read-only hit on `a` reuses its render-target texture and evicts
+        // stale `b` even though only 2 (< 16) surfaces are cached.
+        let t1 = t0 + SURFACE_TTL + Duration::from_millis(100);
+        autoreleasepool(|_| {
+            let kept = importer.surface_at(&a, false, t1).unwrap().unwrap();
+            assert!(kept.key.3, "reused render-target texture for read");
+            assert_eq!(kept.uses, 2);
+        });
+        assert!(importer.surfaces.contains_key(&id_a));
+        assert!(!importer.surfaces.contains_key(&id_b));
+
+        assert!(importer.last_cache_flush.is_none());
+        let _ = importer.target(&a).unwrap();
+        assert!(importer.last_cache_flush.is_some());
     }
 }

@@ -3,25 +3,26 @@ use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use isocast_engine::FrameUse;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
     CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
-    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount,
-    CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferPool, CVPixelBufferUnlockBaseAddress,
-    kCVBufferPropagatedAttachmentsKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
-    kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunction_ITU_R_709_2,
-    kCVImageBufferTransferFunctionKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-    kCVImageBufferYCbCrMatrixKey, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelBufferPoolAllocationThresholdKey, kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetIOSurface, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
+    CVPixelBufferPoolFlushFlags, CVPixelBufferUnlockBaseAddress, kCVBufferPropagatedAttachmentsKey,
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey,
+    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferTransferFunctionKey,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrixKey, kCVPixelBufferHeightKey,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferPoolAllocationThresholdKey,
+    kCVPixelBufferPoolMaximumBufferAgeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
@@ -43,6 +44,35 @@ const LIMITS: [usize; 4] = [
     (isocast_engine::gpu::MAX_FRAMES_IN_FLIGHT + 1) * (isocast_protocol::MAX_EXTRA_CANVASES + 1),
 ];
 const MAX_FRAMES_IN_FLIGHT: i32 = (LIMITS[0] + LIMITS[1] + LIMITS[2] + LIMITS[3]) as i32;
+/// `copy_native` pools (legacy AVAssetWriter and the virtual-camera helper)
+/// only ever hold transient production frames plus the recording reserve.
+const NATIVE_LIMITS: [usize; 4] = [LIMITS[0], LIMITS[1], 0, 0];
+const NATIVE_MAX_FRAMES: i32 = (NATIVE_LIMITS[0] + NATIVE_LIMITS[1]) as i32;
+/// How long an unused buffer may sit in a `CVPixelBufferPool` before aging out.
+const MAX_BUFFER_AGE_SECS: f64 = 2.0;
+/// Minimum interval between opportunistic `CVPixelBufferPool::flush` calls.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+/// Shrink margin below `pool_high_water` that triggers an `ExcessBuffers` flush
+/// (avoiding steady-state reallocation of a single recycled buffer).
+const FLUSH_SHRINK_MARGIN: usize = 2;
+
+struct SharedPool(CFRetained<CVPixelBufferPool>);
+
+// SAFETY: CVPixelBufferPool is internally synchronized and thread-safe,
+// including `CVPixelBufferPoolFlush`.
+unsafe impl Send for SharedPool {}
+unsafe impl Sync for SharedPool {}
+
+/// Releases a borrowed capture buffer's slot once every domain claim across
+/// all `FrameUse` classes has dropped. `PixelBuffer.0` drops before its
+/// `Lease`, so the `CVPixelBuffer` is released before `fetch_sub` runs.
+struct Borrow(Arc<AtomicUsize>);
+
+impl Drop for Borrow {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 static POOLS: Mutex<Vec<Weak<Budget>>> = Mutex::new(Vec::new());
 static NEXT_POOL: AtomicU64 = AtomicU64::new(1);
@@ -72,6 +102,14 @@ struct Usage {
     frames: HashMap<u64, [usize; 4]>,
     used: [usize; 4],
     peak: usize,
+    /// Distinct live buffers allocated from the owned `CVPixelBufferPool`
+    /// (excludes zero-copy borrowed capture buffers).
+    pool_live: usize,
+    /// Highest `pool_live` seen since the last flush.
+    pool_high_water: usize,
+    last_flush: Option<Instant>,
+    /// Threads blocked in `Budget::wrap` waiting for a production slot.
+    waiters: usize,
     refused: [u64; 4],
     allocation_refused: u64,
     notices: [Option<Instant>; 5],
@@ -103,11 +141,14 @@ pub(crate) struct Budget {
     size: (u32, u32),
     format: u32,
     owner: String,
+    limits: [usize; 4],
     /// Application-owned reorder pictures held inside a decoder, in the
     /// same ledger as its returned pictures (not an unaccounted second pool).
     decoder_reorder: usize,
     opaque_native: AtomicBool,
+    pool: Option<SharedPool>,
     usage: Mutex<Usage>,
+    available: Condvar,
 }
 
 impl Budget {
@@ -121,6 +162,21 @@ impl Budget {
         format: u32,
         decoder_reorder: usize,
     ) -> Arc<Self> {
+        Self::create(purpose, size, format, LIMITS, decoder_reorder, None)
+    }
+
+    fn create(
+        purpose: &'static str,
+        size: (u32, u32),
+        format: u32,
+        limits: [usize; 4],
+        decoder_reorder: usize,
+        pool: Option<CFRetained<CVPixelBufferPool>>,
+    ) -> Arc<Self> {
+        let initial = Usage {
+            last_flush: pool.as_ref().map(|_| Instant::now()),
+            ..Usage::default()
+        };
         let budget = Arc::new(Self {
             id: NEXT_POOL.fetch_add(1, Ordering::Relaxed),
             purpose,
@@ -130,9 +186,12 @@ impl Budget {
                 .name()
                 .unwrap_or("unnamed")
                 .to_owned(),
+            limits,
             decoder_reorder,
             opaque_native: AtomicBool::new(false),
-            usage: Mutex::new(Usage::default()),
+            pool: pool.map(SharedPool),
+            usage: Mutex::new(initial),
+            available: Condvar::new(),
         });
         let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
         pools.retain(|pool| pool.strong_count() != 0);
@@ -141,14 +200,19 @@ impl Budget {
     }
 
     fn limit(&self, domain: usize) -> usize {
-        LIMITS[domain] + if domain == 0 { self.decoder_reorder } else { 0 }
+        self.limits[domain] + if domain == 0 { self.decoder_reorder } else { 0 }
     }
 
     fn physical_limit(&self) -> usize {
-        MAX_FRAMES_IN_FLIGHT as usize + self.decoder_reorder
+        self.limits.iter().sum::<usize>() + self.decoder_reorder
     }
 
-    fn acquire(self: &Arc<Self>, native_id: Option<u64>) -> Option<Lease> {
+    fn acquire(
+        self: &Arc<Self>,
+        native_id: Option<u64>,
+        from_pool: bool,
+        borrow: Option<Arc<Borrow>>,
+    ) -> Option<Lease> {
         let mut state = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         let first = native_id
             .and_then(|id| state.frames.get(&id))
@@ -163,15 +227,50 @@ impl Budget {
             state.next += 1;
             state.next
         });
+        let is_new = !state.frames.contains_key(&id);
         state.frames.entry(id).or_default()[0] += 1;
         state.used[0] += usize::from(first);
+        if from_pool && is_new {
+            state.pool_live += 1;
+            state.pool_high_water = state.pool_high_water.max(state.pool_live);
+        }
         state.peak = state.peak.max(state.frames.len());
         drop(state);
         Some(Lease(Arc::new(Claim {
             budget: self.clone(),
             id,
             usage: FrameUse::Production,
+            from_pool,
+            borrow,
         })))
+    }
+
+    /// Rate-limited pool flush: frees all unused buffers after a burst shrinks
+    /// (or when idle), and otherwise reclaims buffers past `MAX_BUFFER_AGE_SECS`.
+    fn maybe_flush(&self, now: Instant) {
+        let Some(pool) = &self.pool else {
+            return;
+        };
+        let flags = {
+            let mut state = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            if state.pool_high_water == 0
+                || state
+                    .last_flush
+                    .is_some_and(|last| now.saturating_duration_since(last) < FLUSH_INTERVAL)
+            {
+                return;
+            }
+            let shrank = state.pool_live == 0
+                || state.pool_live + FLUSH_SHRINK_MARGIN < state.pool_high_water;
+            state.last_flush = Some(now);
+            state.pool_high_water = state.pool_live;
+            if shrank {
+                CVPixelBufferPoolFlushFlags::ExcessBuffers
+            } else {
+                CVPixelBufferPoolFlushFlags(0)
+            }
+        };
+        pool.0.flush(flags);
     }
 
     /// Only counters and a primitive notice under the hot ownership lock.
@@ -210,19 +309,55 @@ impl Budget {
     /// Decoder output has no owned CV pool. Bound its application-visible
     /// frames with the same ledger, without copying or changing its format.
     pub(crate) fn wrap(self: &Arc<Self>, buffer: CFRetained<CVPixelBuffer>) -> Result<PixelBuffer> {
+        self.wrap_timeout(buffer, Duration::from_secs(1))
+    }
+
+    fn wrap_timeout(
+        self: &Arc<Self>,
+        buffer: CFRetained<CVPixelBuffer>,
+        timeout: Duration,
+    ) -> Result<PixelBuffer> {
         // Two decoder samples may reference the same native buffer. Its CF
         // identity stays unique while any lease retains it; count it once.
         let id = (&*buffer as *const CVPixelBuffer) as usize as u64;
-        for _ in 0..200 {
-            if let Some(lease) = self.acquire(Some(id)) {
-                return Ok(PixelBuffer(buffer, lease));
+        let deadline = Instant::now() + timeout;
+        let mut state = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let first = state.frames.get(&id).is_none_or(|refs| refs[0] == 0);
+            if !first || state.used[0] < self.limit(0) {
+                state.frames.entry(id).or_default()[0] += 1;
+                state.used[0] += usize::from(first);
+                state.peak = state.peak.max(state.frames.len());
+                drop(state);
+                return Ok(PixelBuffer(
+                    buffer,
+                    Lease(Arc::new(Claim {
+                        budget: self.clone(),
+                        id,
+                        usage: FrameUse::Production,
+                        from_pool: false,
+                        borrow: None,
+                    })),
+                ));
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let refused = Self::refuse(&mut state, 0);
+                drop(state);
+                self.report(refused);
+                bail!(
+                    "frame budget {}: decoder production reserve did not recover in one second",
+                    self.id
+                );
+            }
+            state.waiters += 1;
+            let (guard, _) = self
+                .available
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            state.waiters -= 1;
         }
-        bail!(
-            "frame budget {}: decoder production reserve did not recover in one second",
-            self.id
-        )
     }
 }
 
@@ -241,6 +376,8 @@ struct Claim {
     budget: Arc<Budget>,
     id: u64,
     usage: FrameUse,
+    from_pool: bool,
+    borrow: Option<Arc<Borrow>>,
 }
 
 impl Lease {
@@ -251,8 +388,9 @@ impl Lease {
         let claim = &self.0;
         let mut state = claim.budget.usage.lock().unwrap_or_else(|e| e.into_inner());
         let class = usage as usize;
+        let limit = claim.budget.limit(class);
         let first = state.frames[&claim.id][class] == 0;
-        if first && state.used[class] >= claim.budget.limit(class) {
+        if first && state.used[class] >= limit {
             let refused = Budget::refuse(&mut state, class);
             drop(state);
             claim.budget.report(refused);
@@ -260,7 +398,7 @@ impl Lease {
         }
         state.frames.get_mut(&claim.id).expect("live frame")[class] += 1;
         state.used[class] += usize::from(first);
-        if first && usage == FrameUse::Auxiliary && state.used[class] == LIMITS[class] {
+        if first && usage == FrameUse::Auxiliary && limit > 0 && state.used[class] == limit {
             isocast_engine::governor::frame_budget_full(true);
         }
         drop(state);
@@ -268,24 +406,58 @@ impl Lease {
             budget: claim.budget.clone(),
             id: claim.id,
             usage,
+            from_pool: claim.from_pool,
+            borrow: claim.borrow.clone(),
         })))
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let mut state = self.budget.usage.lock().unwrap_or_else(|e| e.into_inner());
-        let refs = state.frames.get_mut(&self.id).expect("live frame");
-        let class = self.usage as usize;
-        refs[class] -= 1;
-        let last_class = refs[class] == 0;
-        let last = refs.iter().all(|refs| *refs == 0);
-        if last_class && self.usage == FrameUse::Auxiliary && state.used[class] == LIMITS[class] {
-            isocast_engine::governor::frame_budget_full(false);
+        let (wake, flush) = {
+            let mut state = self.budget.usage.lock().unwrap_or_else(|e| e.into_inner());
+            let refs = state.frames.get_mut(&self.id).expect("live frame");
+            let class = self.usage as usize;
+            let limit = self.budget.limit(class);
+            refs[class] -= 1;
+            let last_class = refs[class] == 0;
+            let last = refs.iter().all(|refs| *refs == 0);
+            if last_class
+                && self.usage == FrameUse::Auxiliary
+                && limit > 0
+                && state.used[class] == limit
+            {
+                isocast_engine::governor::frame_budget_full(false);
+            }
+            state.used[class] -= usize::from(last_class);
+            let mut flush = false;
+            if last {
+                state.frames.remove(&self.id);
+                if self.from_pool {
+                    state.pool_live -= 1;
+                    let shrank = (state.pool_live == 0 && state.pool_high_water > 0)
+                        || state.pool_live + FLUSH_SHRINK_MARGIN < state.pool_high_water;
+                    if shrank && self.budget.pool.is_some() {
+                        let now = Instant::now();
+                        if state
+                            .last_flush
+                            .is_none_or(|t| now.saturating_duration_since(t) >= FLUSH_INTERVAL)
+                        {
+                            state.last_flush = Some(now);
+                            state.pool_high_water = state.pool_live;
+                            flush = true;
+                        }
+                    }
+                }
+            }
+            let wake = last_class && class == 0 && state.waiters > 0 && state.used[0] < limit;
+            (wake, flush)
+        };
+        if wake {
+            self.budget.available.notify_one();
         }
-        state.used[class] -= usize::from(last_class);
-        if last {
-            state.frames.remove(&self.id);
+        if flush && let Some(pool) = &self.budget.pool {
+            pool.0.flush(CVPixelBufferPoolFlushFlags::ExcessBuffers);
         }
     }
 }
@@ -329,7 +501,7 @@ pub(crate) fn diagnostics() -> serde_json::Value {
         "opaque_native": "AVAssetWriter uses an independent threshold-limited pool; charge its entire physical reserve, not an invented native in-use count",
         "shared_surfaces": {"distinct": shared.0, "bytes": shared.1, "max_ring_slots": isocast_surfaces::MAX_SLOTS,
             "ownership": "independent viewer rings and Mach handoffs; source reads hold auxiliary permits through GPU completion"},
-        "virtual_camera_native_reservation": MAX_FRAMES_IN_FLIGHT,
+        "virtual_camera_native_reservation": NATIVE_MAX_FRAMES,
         "virtual_camera_native": "when enabled, the helper has its own threshold-limited copy pool; CMIO cannot retain a parent pool buffer",
         "invariant": pools.iter().all(|pool| pool["invariant"] == true) && ALLOCATION_REFUSED.load(Ordering::Relaxed) == 0, "pools": pools,
     })
@@ -347,7 +519,9 @@ impl PixelBuffer {
             CVPixelBufferGetHeight(&buffer) as u32,
         );
         let budget = Budget::new("test", size, CVPixelBufferGetPixelFormatType(&buffer));
-        let lease = budget.acquire(None).expect("fresh test budget");
+        let lease = budget
+            .acquire(None, false, None)
+            .expect("fresh test budget");
         Self(buffer, lease)
     }
     pub(crate) fn retain(&self, usage: FrameUse) -> Option<Self> {
@@ -409,21 +583,182 @@ impl NativeFrames {
 unsafe impl Send for PixelBuffer {}
 unsafe impl Sync for PixelBuffer {}
 
+/// An ingress frame prepared by [`FramePool::adopt_or_copy`]. Calling
+/// [`PreparedFrame::finish`] performs any spill copy outside the caller's pool
+/// mutex.
+pub(crate) enum PreparedFrame {
+    /// Zero-copy borrow of the capture buffer (must not have its pixels or
+    /// `ShouldPropagate` attachments mutated).
+    Borrowed(PixelBuffer),
+    /// Newly reserved pool buffer awaiting [`PreparedFrame::finish`].
+    Copy(PixelBuffer),
+}
+
+impl PreparedFrame {
+    pub(crate) fn finish(self, source: &CVPixelBuffer) -> Result<PixelBuffer> {
+        match self {
+            Self::Borrowed(frame) => Ok(frame),
+            Self::Copy(target) => {
+                copy_into(source, &target)?;
+                Ok(target)
+            }
+        }
+    }
+}
+
+fn try_reserve_borrow(borrowed: &AtomicUsize, max_borrowed: usize) -> bool {
+    let mut live = borrowed.load(Ordering::Acquire);
+    loop {
+        if live >= max_borrowed {
+            return false;
+        }
+        match borrowed.compare_exchange_weak(live, live + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(current) => live = current,
+        }
+    }
+}
+
+fn bytes_per_sample(format: u32) -> Result<usize> {
+    match format {
+        f if f == kCVPixelFormatType_32BGRA => Ok(4),
+        f if f == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            || f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange =>
+        {
+            Ok(1)
+        }
+        f if f == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || f == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange =>
+        {
+            Ok(2)
+        }
+        _ => bail!("cannot isolate pixel format {format:#x} without changing its format"),
+    }
+}
+
+fn copy_into(source: &CVPixelBuffer, target: &PixelBuffer) -> Result<()> {
+    let format = CVPixelBufferGetPixelFormatType(source);
+    let bytes = bytes_per_sample(format)?;
+    let _source_lock = Locked::new(source, CVPixelBufferLockFlags::ReadOnly)?;
+    let target_lock = Locked::new(&target.0, CVPixelBufferLockFlags(0))?;
+    let planes = CVPixelBufferGetPlaneCount(source);
+    if planes != CVPixelBufferGetPlaneCount(&target.0)
+        || (format != kCVPixelFormatType_32BGRA && planes != 2)
+    {
+        bail!("cannot isolate a frame with unexpected planes");
+    }
+    for plane in 0..planes.max(1) {
+        let layout = |buffer: &CVPixelBuffer| {
+            if planes == 0 {
+                (
+                    CVPixelBufferGetBaseAddress(buffer),
+                    CVPixelBufferGetBytesPerRow(buffer),
+                    CVPixelBufferGetWidth(buffer),
+                    CVPixelBufferGetHeight(buffer),
+                )
+            } else {
+                (
+                    CVPixelBufferGetBaseAddressOfPlane(buffer, plane),
+                    CVPixelBufferGetBytesPerRowOfPlane(buffer, plane),
+                    CVPixelBufferGetWidthOfPlane(buffer, plane),
+                    CVPixelBufferGetHeightOfPlane(buffer, plane),
+                )
+            }
+        };
+        let (from, from_stride, width, height) = layout(source);
+        let (to, to_stride, to_width, to_height) = layout(&target.0);
+        let row = width * bytes * if planes > 0 && plane == 1 { 2 } else { 1 };
+        if from.is_null()
+            || to.is_null()
+            || from_stride < row
+            || to_stride < row
+            || (width, height) != (to_width, to_height)
+        {
+            bail!("cannot isolate a frame with unexpected plane dimensions");
+        }
+        if from_stride == row && to_stride == row {
+            // SAFETY: locked, independent, tightly packed planes of `row * height` bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(from.cast::<u8>(), to.cast::<u8>(), row * height);
+            }
+        } else {
+            for y in 0..height {
+                // SAFETY: locked, independent buffers; both rows have `row` bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        from.cast::<u8>().add(y * from_stride),
+                        to.cast::<u8>().add(y * to_stride),
+                        row,
+                    )
+                };
+            }
+        }
+    }
+    target.0.remove_all_attachments();
+    source.propagate_attachments(&target.0);
+    drop(target_lock);
+    Ok(())
+}
+
 /// IOSurface-backed pixel buffers of one size and format: BGRA, or 8-bit
 /// 4:2:0 Y'CbCr (video range, tagged Rec. 709) for the GPU to convert into.
 pub struct FramePool {
     pool: CFRetained<CVPixelBufferPool>,
     aux_attributes: CFRetained<CFDictionary<CFString, CFNumber>>,
     budget: Arc<Budget>,
+    last_flush_check: Instant,
 }
 
 // SAFETY: CVPixelBufferPool is thread-safe; the pool is used by one thread
 // at a time anyway.
 unsafe impl Send for FramePool {}
 
+impl Drop for FramePool {
+    fn drop(&mut self) {
+        // Live CVPixelBuffers retain their pool; drop unused buffers now so
+        // one lingering frame cannot keep an entire burst alive.
+        self.pool.flush(CVPixelBufferPoolFlushFlags::ExcessBuffers);
+    }
+}
+
 impl FramePool {
     pub(crate) fn reserve_native(&self) {
         self.budget.opaque_native.store(true, Ordering::Relaxed);
+    }
+
+    /// Free all currently unused buffers in this pool immediately.
+    pub(crate) fn flush_excess(&self) {
+        self.pool.flush(CVPixelBufferPoolFlushFlags::ExcessBuffers);
+    }
+
+    fn check_flush(&mut self) {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_flush_check) >= FLUSH_INTERVAL {
+            self.last_flush_check = now;
+            self.budget.maybe_flush(now);
+        }
+    }
+
+    fn ensure<'a>(
+        pool: &'a mut Option<Self>,
+        source: &CVPixelBuffer,
+        limits: [usize; 4],
+        purpose: &'static str,
+    ) -> Result<&'a mut Self> {
+        let size = (
+            CVPixelBufferGetWidth(source) as u32,
+            CVPixelBufferGetHeight(source) as u32,
+        );
+        let format = CVPixelBufferGetPixelFormatType(source);
+        let _ = bytes_per_sample(format)?;
+        if pool.as_ref().is_none_or(|p| {
+            p.budget.size != size || p.budget.format != format || p.budget.limits != limits
+        }) {
+            *pool = Some(Self::with_options(
+                size.0, size.1, format, limits, true, purpose,
+            )?);
+        }
+        Ok(pool.as_mut().expect("made above"))
     }
 
     /// AVAssetWriter has no source-release callback. Give it an independent
@@ -432,11 +767,62 @@ impl FramePool {
         pool: &mut Option<Self>,
         source: &CVPixelBuffer,
     ) -> Result<Option<PixelBuffer>> {
-        let frame = Self::copy(pool, source)?;
-        if let Some(pool) = pool {
-            pool.reserve_native();
+        use isocast_engine::FramePool as _;
+        let owned = Self::ensure(pool, source, NATIVE_LIMITS, "native")?;
+        owned.reserve_native();
+        let Some(target) = owned.take()? else {
+            return Ok(None);
+        };
+        copy_into(source, &target)?;
+        Ok(target.retain(FrameUse::Recording))
+    }
+
+    /// Non-blocking, watermark-gated zero-copy ingress for capture buffers.
+    ///
+    /// Borrows `source` directly (charging the same [`Budget`] and counting
+    /// `borrowed` across all four [`FrameUse`] domains until the final clone
+    /// drops) while fewer than `max_borrowed` buffers are live and `source` is
+    /// backed by a matching `IOSurface`. Otherwise reserves a pool buffer so
+    /// the caller can copy outside its lock.
+    ///
+    /// Callers that need to set `ShouldPropagate` attachments must pass
+    /// `max_borrowed = 0`: CoreVideo shares `ShouldPropagate` attachments
+    /// across `CVPixelBuffer`s wrapping the same `IOSurface`, so even a fresh
+    /// `CVPixelBufferCreateWithIOSurface` header would mutate `source`.
+    pub(crate) fn adopt_or_copy(
+        pool: &mut Option<Self>,
+        source: &CVPixelBuffer,
+        borrowed: &Arc<AtomicUsize>,
+        max_borrowed: usize,
+    ) -> Result<Option<PreparedFrame>> {
+        use isocast_engine::FramePool as _;
+        let owned = Self::ensure(pool, source, LIMITS, "pool")?;
+        let (width, height) = owned.budget.size;
+        let format = owned.budget.format;
+        let planes = CVPixelBufferGetPlaneCount(source);
+        let planes_ok = if format == kCVPixelFormatType_32BGRA {
+            planes == 0
+        } else {
+            planes == 2
+        };
+        if planes_ok
+            && max_borrowed > 0
+            && let Some(surface) = CVPixelBufferGetIOSurface(Some(source))
+            && surface.width() == width as usize
+            && surface.height() == height as usize
+            && surface.pixel_format() == format
+            && try_reserve_borrow(borrowed, max_borrowed)
+        {
+            let guard = Arc::new(Borrow(borrowed.clone()));
+            let Some(lease) = owned.budget.acquire(None, false, Some(guard)) else {
+                return Ok(None);
+            };
+            // SAFETY: `source` is a valid live `CVPixelBuffer` reference.
+            let retained = unsafe { CFRetained::retain(NonNull::from(source)) };
+            owned.check_flush();
+            return Ok(Some(PreparedFrame::Borrowed(PixelBuffer(retained, lease))));
         }
-        Ok(frame.and_then(|frame| frame.retain(FrameUse::Recording)))
+        Ok(owned.take()?.map(PreparedFrame::Copy))
     }
 
     /// Copy scarce capture buffers at ingress, before any downstream owner
@@ -447,85 +833,11 @@ impl FramePool {
         source: &CVPixelBuffer,
     ) -> Result<Option<PixelBuffer>> {
         use isocast_engine::FramePool as _;
-        let size = (
-            CVPixelBufferGetWidth(source) as u32,
-            CVPixelBufferGetHeight(source) as u32,
-        );
-        let format = CVPixelBufferGetPixelFormatType(source);
-        let bytes = match format {
-            f if f == kCVPixelFormatType_32BGRA => 4,
-            f if f == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-                || f == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange =>
-            {
-                1
-            }
-            f if f == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                || f == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange =>
-            {
-                2
-            }
-            _ => bail!("cannot isolate pixel format {format:#x} without changing its format"),
-        };
-        if pool
-            .as_ref()
-            .is_none_or(|p| p.budget.size != size || p.budget.format != format)
-        {
-            *pool = Some(Self::with_format(size.0, size.1, format)?);
-        }
-        let Some(target) = pool.as_mut().expect("made above").take()? else {
+        let owned = Self::ensure(pool, source, LIMITS, "pool")?;
+        let Some(target) = owned.take()? else {
             return Ok(None);
         };
-        let _source_lock = Locked::new(source, CVPixelBufferLockFlags::ReadOnly)?;
-        let target_lock = Locked::new(&target.0, CVPixelBufferLockFlags(0))?;
-        let planes = CVPixelBufferGetPlaneCount(source);
-        if planes != CVPixelBufferGetPlaneCount(&target.0)
-            || (format != kCVPixelFormatType_32BGRA && planes != 2)
-        {
-            bail!("cannot isolate a frame with unexpected planes");
-        }
-        for plane in 0..planes.max(1) {
-            let layout = |buffer: &CVPixelBuffer| {
-                if planes == 0 {
-                    (
-                        CVPixelBufferGetBaseAddress(buffer),
-                        CVPixelBufferGetBytesPerRow(buffer),
-                        CVPixelBufferGetWidth(buffer),
-                        CVPixelBufferGetHeight(buffer),
-                    )
-                } else {
-                    (
-                        CVPixelBufferGetBaseAddressOfPlane(buffer, plane),
-                        CVPixelBufferGetBytesPerRowOfPlane(buffer, plane),
-                        CVPixelBufferGetWidthOfPlane(buffer, plane),
-                        CVPixelBufferGetHeightOfPlane(buffer, plane),
-                    )
-                }
-            };
-            let (from, from_stride, width, height) = layout(source);
-            let (to, to_stride, to_width, to_height) = layout(&target.0);
-            let row = width * bytes * if planes > 0 && plane == 1 { 2 } else { 1 };
-            if from.is_null()
-                || to.is_null()
-                || from_stride < row
-                || to_stride < row
-                || (width, height) != (to_width, to_height)
-            {
-                bail!("cannot isolate a frame with unexpected plane dimensions");
-            }
-            for y in 0..height {
-                // Locked, independent buffers; both rows have `row` bytes.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        from.cast::<u8>().add(y * from_stride),
-                        to.cast::<u8>().add(y * to_stride),
-                        row,
-                    )
-                };
-            }
-        }
-        target.0.remove_all_attachments();
-        source.propagate_attachments(&target.0);
-        drop(target_lock);
+        copy_into(source, &target)?;
         Ok(Some(target))
     }
 
@@ -567,6 +879,20 @@ impl FramePool {
         Self::with_format(width, height, kCVPixelFormatType_32BGRA)
     }
 
+    /// Small, non-Metal BGRA pool for transient CPU/VideoToolbox scratch work
+    /// (such as JPEG monitor snapshots) that never enters recording or render
+    /// domains.
+    pub(crate) fn scratch_bgra(width: u32, height: u32, capacity: usize) -> Result<Self> {
+        Self::with_options(
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            [capacity.max(1), 0, 0, 0],
+            false,
+            "scratch",
+        )
+    }
+
     /// 8-bit 4:2:0 Y'CbCr frames in video range, tagged Rec. 709: what the
     /// encoders take without converting, at under half BGRA's size.
     pub fn ycbcr(width: u32, height: u32) -> Result<Self> {
@@ -578,11 +904,22 @@ impl FramePool {
     }
 
     fn with_format(width: u32, height: u32, pixel_format: u32) -> Result<Self> {
+        Self::with_options(width, height, pixel_format, LIMITS, true, "pool")
+    }
+
+    fn with_options(
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        limits: [usize; 4],
+        metal_compatible: bool,
+        purpose: &'static str,
+    ) -> Result<Self> {
         let max = isocast_protocol::MAX_PICTURE_DIMENSION;
         if width == 0 || height == 0 || width > max || height > max {
             bail!("frame pool size {width}×{height} is outside the 1..={max} px limit");
         }
-        let budget = Budget::new("pool", (width, height), pixel_format);
+        let size = (width, height);
         let format = CFNumber::new_i32(pixel_format as i32);
         let width = CFNumber::new_i32(width as i32);
         let height = CFNumber::new_i32(height as i32);
@@ -611,20 +948,30 @@ impl FramePool {
                 kCVPixelBufferWidthKey,
                 kCVPixelBufferHeightKey,
                 kCVPixelBufferIOSurfacePropertiesKey,
-                kCVPixelBufferMetalCompatibilityKey,
             ]
         };
-        let mut values: Vec<&CFType> = vec![&format, &width, &height, &io_surface, metal];
+        let mut values: Vec<&CFType> = vec![&format, &width, &height, &io_surface];
+        if metal_compatible {
+            keys.push(unsafe { kCVPixelBufferMetalCompatibilityKey });
+            values.push(metal);
+        }
         if pixel_format != kCVPixelFormatType_32BGRA {
             keys.push(unsafe { kCVBufferPropagatedAttachmentsKey });
             values.push(&colour);
         }
         let attributes = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
+        let max_age = CFNumber::new_f64(MAX_BUFFER_AGE_SECS);
+        let pool_attributes = unsafe {
+            CFDictionary::<CFString, CFNumber>::from_slices(
+                &[kCVPixelBufferPoolMaximumBufferAgeKey],
+                &[&*max_age],
+            )
+        };
         let mut pool = ptr::null_mut();
         let status = unsafe {
             CVPixelBufferPool::create(
                 None,
-                None,
+                Some(pool_attributes.as_opaque()),
                 Some(attributes.as_opaque()),
                 NonNull::from(&mut pool),
             )
@@ -632,14 +979,18 @@ impl FramePool {
         let Some(pool) = NonNull::new(pool).filter(|_| status == kCVReturnSuccess) else {
             bail!("could not create a pixel buffer pool (CoreVideo error {status})");
         };
-        let threshold = CFNumber::new_i32(MAX_FRAMES_IN_FLIGHT);
+        let pool = unsafe { CFRetained::from_raw(pool) };
+        let cap = i32::try_from(limits.iter().sum::<usize>()).unwrap_or(i32::MAX);
+        let threshold = CFNumber::new_i32(cap);
         let aux_attributes = unsafe {
             CFDictionary::from_slices(&[kCVPixelBufferPoolAllocationThresholdKey], &[&*threshold])
         };
+        let budget = Budget::create(purpose, size, pixel_format, limits, 0, Some(pool.clone()));
         Ok(Self {
-            pool: unsafe { CFRetained::from_raw(pool) },
+            pool,
             aux_attributes,
             budget,
+            last_flush_check: Instant::now(),
         })
     }
 }
@@ -650,7 +1001,7 @@ impl<'a> Locked<'a> {
     fn new(buffer: &'a CVPixelBuffer, flags: CVPixelBufferLockFlags) -> Result<Self> {
         let status = unsafe { CVPixelBufferLockBaseAddress(buffer, flags) };
         if status != kCVReturnSuccess {
-            bail!("could not lock a frame for copying (CoreVideo error {status})")
+            bail!("could not lock a frame (CoreVideo error {status})")
         }
         Ok(Self(buffer, flags))
     }
@@ -673,23 +1024,24 @@ impl isocast_engine::FramePool for FramePool {
         if CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA {
             bail!("only BGRA frames are drawn on the CPU");
         }
-        let flags = CVPixelBufferLockFlags(0);
-        let status = unsafe { CVPixelBufferLockBaseAddress(buffer, flags) };
-        if status != kCVReturnSuccess {
-            bail!("could not lock a frame for drawing (CoreVideo error {status})");
-        }
+        let lock = Locked::new(buffer, CVPixelBufferLockFlags(0))?;
         let stride = CVPixelBufferGetBytesPerRow(buffer);
-        let len = stride * CVPixelBufferGetHeight(buffer);
+        let len = stride
+            .checked_mul(CVPixelBufferGetHeight(buffer))
+            .ok_or_else(|| anyhow!("frame byte length overflow"))?;
         let base = CVPixelBufferGetBaseAddress(buffer).cast::<u8>();
-        // SAFETY: the buffer is locked, and a locked BGRA buffer holds
-        // `bytes per row × height` bytes at its base address.
+        if base.is_null() {
+            bail!("locked BGRA frame has no base address");
+        }
+        // SAFETY: the buffer is locked, `base` is non-null, and a locked BGRA
+        // buffer holds `bytes per row × height` bytes at its base address.
         draw(unsafe { slice::from_raw_parts_mut(base, len) }, stride);
-        unsafe { CVPixelBufferUnlockBaseAddress(buffer, flags) };
+        drop(lock);
         Ok(Some(frame))
     }
 
     fn take(&mut self) -> Result<Option<PixelBuffer>> {
-        let Some(lease) = self.budget.acquire(None) else {
+        let Some(lease) = self.budget.acquire(None, true, None) else {
             return Ok(None);
         };
         let mut buffer = ptr::null_mut();
@@ -726,10 +1078,9 @@ impl isocast_engine::FramePool for FramePool {
         let Some(buffer) = NonNull::new(buffer).filter(|_| status == kCVReturnSuccess) else {
             bail!("could not get a frame from the pool (CoreVideo error {status})");
         };
-        Ok(Some(PixelBuffer(
-            unsafe { CFRetained::from_raw(buffer) },
-            lease,
-        )))
+        let frame = PixelBuffer(unsafe { CFRetained::from_raw(buffer) }, lease);
+        self.check_flush();
+        Ok(Some(frame))
     }
 }
 
@@ -876,12 +1227,12 @@ mod tests {
     fn decoder_reorder_shares_a_bounded_production_reserve() {
         let decoder = Budget::with_decoder_reorder("decoder", (64, 64), 0, 4);
         let mut frames: Vec<_> = (0..LIMITS[0] + 4)
-            .map(|_| decoder.acquire(None).unwrap())
+            .map(|_| decoder.acquire(None, false, None).unwrap())
             .collect();
         assert_eq!(decoder.usage.lock().unwrap().used[0], 12);
-        assert!(decoder.acquire(None).is_none());
+        assert!(decoder.acquire(None, false, None).is_none());
         drop(frames.pop());
-        assert!(decoder.acquire(None).is_some());
+        assert!(decoder.acquire(None, false, None).is_some());
         assert_eq!(decoder.physical_limit(), MAX_FRAMES_IN_FLIGHT as usize + 4);
         for (domain, limit) in LIMITS.iter().enumerate().skip(1) {
             assert_eq!(decoder.limit(domain), *limit);
@@ -978,5 +1329,171 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn adopt_or_copy_borrows_across_domains_and_spills_at_watermark() {
+        let mut src_pool = FramePool::ycbcr(32, 32).unwrap();
+        let s1 = src_pool.take().unwrap().unwrap();
+        let s2 = src_pool.take().unwrap().unwrap();
+        let s3 = src_pool.take().unwrap().unwrap();
+        s2.0.remove_all_attachments();
+        let borrowed = Arc::new(AtomicUsize::new(0));
+        let mut pool = None;
+
+        let p1 = FramePool::adopt_or_copy(&mut pool, &s1.0, &borrowed, 2)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(p1, PreparedFrame::Borrowed(_)));
+        let f1 = p1.finish(&s1.0).unwrap();
+        assert!(ptr::eq(&*f1.0, &*s1.0));
+        let f1_rec = f1.retain(FrameUse::Recording).unwrap();
+        drop(f1);
+        assert_eq!(borrowed.load(Ordering::Acquire), 1, "retained by Recording");
+
+        let p2 = FramePool::adopt_or_copy(&mut pool, &s2.0, &borrowed, 2)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(p2, PreparedFrame::Borrowed(_)));
+        let f2 = p2.finish(&s2.0).unwrap();
+        assert!(ptr::eq(&*f2.0, &*s2.0));
+        assert_eq!(borrowed.load(Ordering::Acquire), 2);
+        assert_eq!(
+            pool.as_ref()
+                .unwrap()
+                .budget
+                .usage
+                .lock()
+                .unwrap()
+                .pool_live,
+            0
+        );
+
+        let p3 = FramePool::adopt_or_copy(&mut pool, &s3.0, &borrowed, 2)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(p3, PreparedFrame::Copy(_)));
+        let f3 = p3.finish(&s3.0).unwrap();
+        assert_ne!(
+            CVPixelBufferGetIOSurface(Some(&f3.0)).unwrap().id(),
+            CVPixelBufferGetIOSurface(Some(&s3.0)).unwrap().id()
+        );
+        assert_eq!(borrowed.load(Ordering::Acquire), 2);
+
+        drop(f1_rec);
+        assert_eq!(borrowed.load(Ordering::Acquire), 1);
+        drop((f2, f3));
+        assert_eq!(borrowed.load(Ordering::Acquire), 0);
+
+        // `max_borrowed == 0` forces a copy (used when callers must mutate
+        // `ShouldPropagate` attachments without touching the source IOSurface).
+        let forced = FramePool::adopt_or_copy(&mut pool, &s1.0, &borrowed, 0)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(forced, PreparedFrame::Copy(_)));
+        assert_eq!(borrowed.load(Ordering::Acquire), 0);
+        drop(forced);
+
+        // An unbacked CVPixelBuffer must spill to a copy even below watermark.
+        let mut raw = ptr::null_mut();
+        let status = unsafe {
+            objc2_core_video::CVPixelBufferCreate(
+                None,
+                16,
+                16,
+                kCVPixelFormatType_32BGRA,
+                None,
+                NonNull::from(&mut raw),
+            )
+        };
+        assert_eq!(status, kCVReturnSuccess);
+        let unbacked = unsafe { CFRetained::from_raw(NonNull::new(raw).unwrap()) };
+        let mut bgra_pool = None;
+        let p4 = FramePool::adopt_or_copy(&mut bgra_pool, &unbacked, &borrowed, 2)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(p4, PreparedFrame::Copy(_)));
+        assert_eq!(borrowed.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn draw_unlocks_on_panic_and_wrap_uses_condvar_deadline() {
+        let mut pool = FramePool::scratch_bgra(16, 16, 1).unwrap();
+        assert_eq!(pool.budget.physical_limit(), 1);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = pool.draw(&mut |_, _| panic!("draw panic"));
+        }));
+        assert!(panicked.is_err());
+        assert!(pool.budget.usage.lock().unwrap().frames.is_empty());
+        let sample = pool
+            .draw(&mut |bytes, _| bytes.fill(0x22))
+            .unwrap()
+            .unwrap();
+        assert!(sample.retain(FrameUse::Auxiliary).is_none());
+        assert!(pool.take().unwrap().is_none());
+        {
+            let _ro = Locked::new(&sample.0, CVPixelBufferLockFlags::ReadOnly).unwrap();
+        }
+
+        let decoder = Budget::new("decoder", (16, 16), kCVPixelFormatType_32BGRA);
+        let mut held: Vec<_> = (0..LIMITS[0])
+            .map(|_| decoder.acquire(None, false, None).unwrap())
+            .collect();
+        let start = Instant::now();
+        assert!(
+            decoder
+                .wrap_timeout(sample.0.clone(), Duration::from_millis(60))
+                .is_err()
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let dec = decoder.clone();
+        let shared = sample.clone();
+        let waiter = std::thread::spawn(move || {
+            // Capture the `Send` wrapper rather than disjoint field `shared.0`.
+            let frame: &PixelBuffer = &shared;
+            dec.wrap(frame.0.clone()).is_ok()
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let released = Instant::now();
+        drop(held.pop());
+        assert!(waiter.join().unwrap());
+        assert!(released.elapsed() < Duration::from_millis(800));
+        drop(held);
+    }
+
+    #[test]
+    fn native_pool_is_tighter_and_flush_and_jpeg_nan_work() {
+        let mut src = FramePool::ycbcr(64, 64).unwrap();
+        let burst: Vec<_> = (0..6).map(|_| src.black().unwrap().unwrap()).collect();
+        let mut native = None;
+        let copied = FramePool::copy_native(&mut native, &burst[0].0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            native.as_ref().unwrap().budget.physical_limit(),
+            NATIVE_MAX_FRAMES as usize
+        );
+        drop(copied);
+
+        for (width, quality) in [
+            (Some(64), f32::NAN),
+            (Some(48), f32::INFINITY),
+            (Some(32), -0.5),
+            (Some(16), 1.5),
+        ] {
+            let (bytes, w, h) = crate::jpeg::encode(&burst[0], width, quality).unwrap();
+            assert_eq!(Some(w), width);
+            assert_eq!(w, h);
+            assert!(bytes.starts_with(&[0xff, 0xd8]));
+        }
+
+        drop(burst);
+        src.budget
+            .maybe_flush(Instant::now() + FLUSH_INTERVAL + Duration::from_millis(10));
+        let state = src.budget.usage.lock().unwrap();
+        assert_eq!(state.pool_live, 0);
+        assert_eq!(state.pool_high_water, 0);
+        assert!(state.last_flush.is_some());
     }
 }

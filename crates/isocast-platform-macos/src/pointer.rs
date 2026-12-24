@@ -36,24 +36,39 @@ pub(crate) fn reader(display: CGDirectDisplayID) -> PointerReader {
         let event = CGEvent::new(None);
         let at = crate::host_time();
         let position = event.and_then(|event| {
-            let pointer = CGEvent::location(Some(&event));
             // A display that is gone has no size.
+            if !bounds.size.width.is_finite()
+                || !bounds.size.height.is_finite()
+                || bounds.size.width <= 0.0
+                || bounds.size.height <= 0.0
+            {
+                return None;
+            }
+            let pointer = CGEvent::location(Some(&event));
             let across = (pointer.x - bounds.origin.x) / bounds.size.width;
             let down = (pointer.y - bounds.origin.y) / bounds.size.height;
-            let on = |v: f64| (0.0..=1.0).contains(&v);
+            let on = |v: f64| (0.0..1.0).contains(&v);
             (on(across) && on(down)).then_some([across, down])
         });
         let clicked = clicks.then(|| {
             let state = CGEventSourceStateID::CombinedSessionState;
             let since = |button| CGEventSource::seconds_since_last_event_type(state, button);
-            let since = since(CGEventType::LeftMouseDown).min(since(CGEventType::RightMouseDown));
-            Duration::try_from_secs_f64(since)
-                .ok()
-                .map(|since| at - since)
+            let left = click_time(at, since(CGEventType::LeftMouseDown));
+            let right = click_time(at, since(CGEventType::RightMouseDown));
+            left.max(right)
         });
         PointerReading {
             sample: PointerSample { at, position },
-            clicked: clicked.flatten().filter(|at| *at > Time::from_nanos(0)),
+            clicked: clicked.flatten(),
         }
     })
+}
+
+/// Convert `CGEventSourceSecondsSinceLastEventType` to a host-clock click
+/// time, rejecting negative, non-finite, overflowing or pre-boot values.
+pub(crate) fn click_time(at: Time, since_secs: f64) -> Option<Time> {
+    let since = Duration::try_from_secs_f64(since_secs).ok()?;
+    let ns = i64::try_from(since.as_nanos()).ok()?;
+    let clicked = at.as_nanos().checked_sub(ns)?;
+    (clicked > 0).then(|| Time::from_nanos(clicked))
 }
