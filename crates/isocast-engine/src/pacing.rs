@@ -8,10 +8,9 @@
 //! critical wakes do not prove ordinary sleeps have recovered. This changes
 //! neither process scheduling policy nor recording admission/startup waits.
 
-use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use isocast_protocol::api::{ClockPacingInfo, PacingMode, Percentiles};
@@ -45,7 +44,7 @@ impl Clocks {
             max_ns: AtomicU64::new(0),
             times: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
         });
-        let mut clocks = self.0.lock();
+        let mut clocks = self.0.lock().unwrap_or_else(|e| e.into_inner());
         clocks.retain(|_, clock| clock.strong_count() > 0);
         clocks.insert(id, Arc::downgrade(&stats));
         MediaClock {
@@ -59,7 +58,13 @@ impl Clocks {
     }
 
     pub(crate) fn info(&self) -> Vec<ClockPacingInfo> {
-        let clocks: Vec<_> = self.0.lock().values().filter_map(Weak::upgrade).collect();
+        let clocks: Vec<_> = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
         clocks.iter().map(|clock| clock.info()).collect()
     }
 }
@@ -151,8 +156,10 @@ pub(crate) enum Wake {
 }
 
 /// How long a critical wait blocks on the platform's uninterruptible timer
-/// at the end, after taking hand-offs until then.
-const CRITICAL_APPROACH: Duration = Duration::from_millis(2);
+/// at the end, after taking hand-offs until then. Sized above typical
+/// 2–5 ms ordinary-wait timer coalescing (and capped at half a period in
+/// [`MediaClock::wait_until`]) so `wait()` is less likely to overshoot `at`.
+const CRITICAL_APPROACH: Duration = Duration::from_millis(6);
 /// The longest single wait of [`MediaClock::wait_until`], so its worker
 /// notices a stop.
 const WAIT_CHUNK: Duration = Duration::from_millis(10);
@@ -160,6 +167,9 @@ const WAIT_CHUNK: Duration = Duration::from_millis(10);
 impl MediaClock {
     pub(crate) fn sleep_until<P: Platform>(&mut self, platform: &P, at: Time) {
         let mut now = platform.now();
+        if now >= at {
+            return;
+        }
         while now < at {
             self.select_timer(platform.prefers_deadline_timer());
             let deadline = if self.probes > 0 && !self.critical {
@@ -181,9 +191,9 @@ impl MediaClock {
     /// [`Self::sleep_until`] for a worker that also takes hand-offs while it
     /// waits (GPU completions). `wait(limit)` blocks for at most `limit` and
     /// says what woke it. Only timed-out waits teach stretching; one wake
-    /// lateness is recorded per call, measured against `at`. A critical
-    /// clock takes hand-offs until shortly before `at`, then uses the
-    /// critical timer for the rest.
+    /// lateness is recorded per call that actually waits, measured against
+    /// `at`. A critical clock takes hand-offs until shortly before `at`, then
+    /// uses the critical timer for the rest.
     pub(crate) fn wait_until<P: Platform, E>(
         &mut self,
         platform: &P,
@@ -191,20 +201,25 @@ impl MediaClock {
         mut wait: impl FnMut(Duration) -> Result<Wake, E>,
     ) -> Result<(), E> {
         let mut now = platform.now();
+        if now >= at {
+            return Ok(());
+        }
         while now < at {
             self.select_timer(platform.prefers_deadline_timer());
+            let remaining = at.saturating_since(now);
             let approach = if self.critical {
-                at - CRITICAL_APPROACH
+                CRITICAL_APPROACH.min(self.period / 2)
             } else {
-                at
+                Duration::ZERO
             };
-            if now >= approach {
+            if self.critical && remaining <= approach {
                 platform.sleep_until(at);
                 now = platform.now();
                 continue;
             }
-            let deadline = approach.min(now + WAIT_CHUNK);
-            let woke = wait(deadline.saturating_since(now))?;
+            let limit = (remaining - approach).min(WAIT_CHUNK);
+            let deadline = now + limit;
+            let woke = wait(limit)?;
             now = platform.now();
             match woke {
                 Wake::Stop => return Ok(()),

@@ -56,7 +56,7 @@ use isocast_engine::{
 use isocast_protocol::api::Machine;
 use isocast_protocol::devices::{Devices, PermissionKind, PermissionsReport};
 use isocast_protocol::{Canvas, SourceKind};
-use objc2_core_media::{CMClock, CMTime};
+use objc2_core_media::{CMClock, CMTime, CMTimeFlags};
 use objc2_core_video::{
     CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
@@ -252,6 +252,10 @@ impl Platform for MacPlatform {
 
     fn sleep_until(&self, at: Time) {
         pacing::sleep_until(at);
+    }
+
+    fn prefers_deadline_timer(&self) -> bool {
+        true
     }
 
     fn devices(&self) -> anyhow::Result<Devices> {
@@ -672,14 +676,21 @@ pub fn journal_barrier(file: &std::fs::File) -> std::io::Result<()> {
 /// not F_FULLFSYNC (what Rust's `sync_data` does here), which would flush
 /// the drive's whole cache and slow the recording it measures.
 fn write_latency(probe: &Path) -> std::io::Result<std::time::Duration> {
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
     let started = std::time::Instant::now();
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(probe)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "disk probe path is not a regular file",
+        ));
+    }
     file.write_all_at(&[0; 4096], 0)?;
     if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -740,7 +751,7 @@ pub fn run_main_queue(on_quit: impl Fn() + Send + Sync + 'static) -> ! {
 /// helper in `TASK_NONUI_APPLICATION`; `TASK_BACKGROUND_APPLICATION` adds no
 /// Dock icon or menu bar, leaves default/utility/background QoS unchanged, and
 /// stays below a foreground app's priority 47.
-fn lift_nonui_task_role() {
+pub(crate) fn lift_nonui_task_role() {
     use mach2::boolean::boolean_t;
     use mach2::kern_return::KERN_SUCCESS;
     use mach2::message::mach_msg_type_number_t;
@@ -787,11 +798,31 @@ struct RestoreQos {
     relative: libc::c_int,
 }
 
+/// `pthread_set_qos_class_self_np` rejects `QOS_CLASS_UNSPECIFIED` with
+/// `EINVAL`, which would leave a boosted thread stuck at
+/// `QOS_CLASS_USER_INTERACTIVE`. Map it to `QOS_CLASS_DEFAULT` at offset 0.
+fn restorable_qos(
+    class: libc::qos_class_t,
+    relative: libc::c_int,
+) -> (libc::qos_class_t, libc::c_int) {
+    if class as u32 == libc::qos_class_t::QOS_CLASS_UNSPECIFIED as u32 {
+        (libc::qos_class_t::QOS_CLASS_DEFAULT, 0)
+    } else {
+        (class, relative)
+    }
+}
+
 impl Drop for RestoreQos {
     fn drop(&mut self) {
+        let (class, relative) = restorable_qos(self.class, self.relative);
         // SAFETY: restores the calling thread's own previously saved QoS class.
-        unsafe {
-            libc::pthread_set_qos_class_self_np(self.class, self.relative);
+        let rc = unsafe { libc::pthread_set_qos_class_self_np(class, relative) };
+        if rc != 0 {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "macos: could not restore thread QoS class {:#x} (relative {relative}): errno {rc}",
+                class as u32
+            );
         }
     }
 }
@@ -803,7 +834,8 @@ fn raise_qos_scoped() -> Option<Box<dyn std::any::Any>> {
     unsafe {
         if libc::pthread_get_qos_class_np(libc::pthread_self(), &raw mut class, &raw mut relative)
             != 0
-            || class as u32 == libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
+            || (class as u32 == libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32
+                && relative >= 0)
             || libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0)
                 != 0
         {
@@ -851,7 +883,148 @@ pub fn host_time() -> Time {
     from_cm_time(unsafe { CMClock::host_time_clock().time() })
 }
 
+/// Convert a finite, valid host-clock `CMTime` to `Time`.
+///
+/// Returns `None` for invalid, indefinite or infinite timestamps, non-positive
+/// timescales, or values outside `i64` nanoseconds.
+pub fn try_from_cm_time(time: CMTime) -> Option<Time> {
+    if time.timescale <= 0
+        || !time.flags.contains(CMTimeFlags::Valid)
+        || time.flags.intersects(CMTimeFlags::ImpliedValueFlagsMask)
+    {
+        return None;
+    }
+    let nanos = i128::from(time.value) * NANOS_PER_SEC / i128::from(time.timescale);
+    i64::try_from(nanos).ok().map(Time::from_nanos)
+}
+
 /// Convert a host-clock `CMTime` (as stamped on captured samples) to `Time`.
+///
+/// Prefer [`try_from_cm_time`] for timestamps from external devices or
+/// callbacks that may be invalid, indefinite, or out of range.
 pub fn from_cm_time(time: CMTime) -> Time {
-    Time::from_nanos((time.value as i128 * NANOS_PER_SEC / time.timescale as i128) as i64)
+    try_from_cm_time(time).expect("valid finite CMTime within i64 nanoseconds")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_from_cm_time_rejects_invalid_non_finite_and_overflow() {
+        // SAFETY: reading CoreMedia's constant invalid timestamp.
+        assert_eq!(
+            try_from_cm_time(unsafe { objc2_core_media::kCMTimeInvalid }),
+            None
+        );
+        assert_eq!(
+            try_from_cm_time(CMTime {
+                value: 10,
+                timescale: 1_000_000_000,
+                flags: CMTimeFlags::empty(),
+                epoch: 0,
+            }),
+            None
+        );
+        for timescale in [0, -1, i32::MIN] {
+            assert_eq!(
+                try_from_cm_time(CMTime {
+                    value: 1,
+                    timescale,
+                    flags: CMTimeFlags::Valid,
+                    epoch: 0,
+                }),
+                None
+            );
+        }
+        // PositiveInfinity (1<<2), NegativeInfinity (1<<3), Indefinite (1<<4),
+        // and the full ImpliedValueFlagsMask, even with a positive timescale.
+        for implied in [
+            CMTimeFlags::from_bits_retain(1 << 2),
+            CMTimeFlags::from_bits_retain(1 << 3),
+            CMTimeFlags::from_bits_retain(1 << 4),
+            CMTimeFlags::ImpliedValueFlagsMask,
+        ] {
+            for timescale in [0, 1_000_000_000] {
+                assert_eq!(
+                    try_from_cm_time(CMTime {
+                        value: 0,
+                        timescale,
+                        flags: CMTimeFlags::Valid | implied,
+                        epoch: 0,
+                    }),
+                    None
+                );
+            }
+        }
+        for value in [i64::MAX, i64::MIN] {
+            assert_eq!(
+                try_from_cm_time(CMTime {
+                    value,
+                    timescale: 1,
+                    flags: CMTimeFlags::Valid,
+                    epoch: 0,
+                }),
+                None
+            );
+        }
+        // SAFETY: constructs a finite rational CMTime.
+        assert_eq!(
+            try_from_cm_time(unsafe { CMTime::new(1, 2) }),
+            Some(Time::from_nanos(500_000_000))
+        );
+        // HasBeenRounded (1<<1) remains a valid finite timestamp.
+        assert_eq!(
+            try_from_cm_time(CMTime {
+                value: -1,
+                timescale: 2,
+                flags: CMTimeFlags::Valid | CMTimeFlags::from_bits_retain(1 << 1),
+                epoch: 0,
+            }),
+            Some(Time::from_nanos(-500_000_000))
+        );
+        assert_eq!(
+            try_from_cm_time(CMTime {
+                value: i64::MAX,
+                timescale: 1_000_000_000,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            }),
+            Some(Time::from_nanos(i64::MAX))
+        );
+    }
+
+    #[test]
+    fn write_latency_refuses_symlinks_and_non_regular_files() {
+        let dir = std::env::temp_dir().join(format!("isocast-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sentinel = vec![0xAB_u8; 4096];
+        let target = dir.join("sentinel");
+        std::fs::write(&target, &sentinel).unwrap();
+
+        let link = dir.join("probe-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_latency(&link).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), sentinel);
+
+        let missing = dir.join("missing");
+        let dangling = dir.join("probe-dangling");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(write_latency(&dangling).is_err());
+        assert!(!missing.exists());
+
+        let fifo = dir.join("probe-fifo");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo_c` is a valid NUL-terminated path in our scratch dir.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(write_latency(&fifo).is_err());
+
+        let regular = dir.join("probe-file");
+        assert!(write_latency(&regular).is_ok());
+        assert!(write_latency(&regular).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

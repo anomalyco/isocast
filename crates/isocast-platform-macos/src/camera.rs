@@ -41,7 +41,7 @@ use objc2_foundation::{
 
 use crate::devices::{allow_device_screens, find_camera, is_device_screen};
 use crate::writer::catch;
-use crate::{PixelBuffer, from_cm_time};
+use crate::{PixelBuffer, try_from_cm_time};
 
 /// A running camera capture. Dropping it stops the session.
 pub struct CameraCapture {
@@ -280,17 +280,19 @@ pub(crate) fn session_clock(session: &AVCaptureSession, name: &str) -> Option<Re
 }
 
 /// A sample time on `clock` (a capture session's clock) as host time. They
-/// are usually the same clock.
-pub(crate) fn host_time(time: CMTime, clock: Option<&CMClock>) -> Time {
+/// are usually the same clock. Returns `None` when the timestamp is invalid,
+/// non-finite, or cannot be converted (for example, after a clock loses sync).
+pub(crate) fn host_time(time: CMTime, clock: Option<&CMClock>) -> Option<Time> {
+    let direct = try_from_cm_time(time)?;
     let Some(clock) = clock else {
-        return from_cm_time(time);
+        return Some(direct);
     };
     let host = unsafe { CMClock::host_time_clock() };
     let (from, to): (&CFType, &CFType) = (clock.as_ref(), host.as_ref());
     if from == to {
-        return from_cm_time(time);
+        return Some(direct);
     }
-    from_cm_time(unsafe { CMSyncConvertTime(time, from, to) })
+    try_from_cm_time(unsafe { CMSyncConvertTime(time, from, to) })
 }
 
 pub(crate) struct FormatChoice {
@@ -604,7 +606,9 @@ define_class!(
             }
             match crate::FramePool::copy(&mut self.ivars().frames.lock().unwrap(), &image) {
                 Ok(Some(frame)) => {
-                    (self.ivars().sink.frame)(frame, host_time(time, clock.as_deref()))
+                    if let Some(pts) = host_time(time, clock.as_deref()) {
+                        (self.ivars().sink.frame)(frame, pts);
+                    }
                 }
                 Ok(None) => {} // Counted and warned by the pool ledger.
                 Err(error) => {

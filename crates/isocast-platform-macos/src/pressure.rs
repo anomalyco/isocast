@@ -160,11 +160,32 @@ struct Baseline {
     latency_ns: u64,
 }
 
+/// How long to retain the last non-zero-delta `HOST_CPU_LOAD_INFO` sample
+/// while the kernel's ~1 s cache returns unchanged ticks to a 10 Hz poller.
+const CPU_HOLD: Duration = Duration::from_secs(2);
+/// Upper bound on the learned CPU baseline so starting or splitting on an
+/// already-loaded Mac (>= 85% CPU) cannot push `cpu_baseline + 15.0` past 100%.
+const MAX_CPU_BASELINE: f64 = 75.0;
+
+fn cause_rank(cause: &str) -> u8 {
+    match cause {
+        "thermal" => 3,
+        "system_load" => 2,
+        "encoder_contention" => 1,
+        _ => 0,
+    }
+}
+
+fn should_escalate(current: Option<&str>, next: &str) -> bool {
+    current.is_none_or(|c| cause_rank(next) > cause_rank(c))
+}
+
 /// Called by the daemon's diagnostics worker, never from a capture thread.
 pub struct LoadMonitor {
     encoders: Vec<Baseline>,
     changed: Instant,
     cpu_ticks: Option<[u32; 4]>,
+    last_cpu: Option<(Instant, f64)>,
     cpu_baseline: f64,
     failures: u64,
     threatened_since: Option<Instant>,
@@ -179,6 +200,7 @@ impl Default for LoadMonitor {
             encoders: Vec::new(),
             changed: now,
             cpu_ticks: None,
+            last_cpu: None,
             cpu_baseline: 0.0,
             failures: 0,
             threatened_since: None,
@@ -229,9 +251,9 @@ impl LoadMonitor {
         }
         let settled = now.duration_since(self.changed);
         let ready = settled >= Duration::from_secs(5);
-        let cpu = self.cpu();
+        let cpu = self.cpu(now);
         if !ready && let Some(cpu) = cpu {
-            self.cpu_baseline = self.cpu_baseline.max(cpu);
+            self.cpu_baseline = self.cpu_baseline.max(cpu.min(MAX_CPU_BASELINE));
         }
         let mut threatened = false;
         let mut latency_ns = 0;
@@ -318,7 +340,7 @@ impl LoadMonitor {
         let mut event = None;
         if let Some((cause, message)) = cause {
             self.quiet_since = now;
-            if warning.is_none() {
+            if should_escalate(warning.as_ref().map(|w| w.cause.as_str()), cause) {
                 let next = LoadWarning {
                     cause: cause.into(),
                     message: message.into(),
@@ -345,7 +367,7 @@ impl LoadMonitor {
         event
     }
 
-    fn cpu(&mut self) -> Option<f64> {
+    fn cpu(&mut self, now: Instant) -> Option<f64> {
         // Public Mach HOST_CPU_LOAD_INFO: user, system, idle, nice ticks.
         unsafe extern "C" {
             fn mach_host_self() -> u32;
@@ -360,13 +382,25 @@ impl LoadMonitor {
             || count != 4
         {
             self.cpu_ticks = None;
+            self.last_cpu = None;
             return None;
         }
+        self.record_cpu_ticks(now, ticks)
+    }
+
+    fn record_cpu_ticks(&mut self, now: Instant, ticks: [u32; 4]) -> Option<f64> {
         let previous = self.cpu_ticks.replace(ticks)?;
         let delta: [u64; 4] =
             std::array::from_fn(|i| u64::from(ticks[i].wrapping_sub(previous[i])));
         let total = delta.iter().sum::<u64>();
-        (total > 0).then(|| 100.0 * (total - delta[2]) as f64 / total as f64)
+        if total > 0 {
+            let percent = 100.0 * (total - delta[2]) as f64 / total as f64;
+            self.last_cpu = Some((now, percent));
+            return Some(percent);
+        }
+        self.last_cpu
+            .filter(|(at, _)| now.saturating_duration_since(*at) < CPU_HOLD)
+            .map(|(_, percent)| percent)
     }
 }
 
@@ -413,5 +447,57 @@ fn memory_pressure() -> Option<isocast_engine::governor::MemoryPressure> {
         2 => Some(MemoryPressure::Warning),
         4 => Some(MemoryPressure::Critical),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_holds_last_reading_across_cached_ticks_under_two_seconds() {
+        let mut monitor = LoadMonitor::default();
+        let t0 = Instant::now();
+        assert_eq!(monitor.record_cpu_ticks(t0, [100, 0, 100, 0]), None);
+        assert_eq!(
+            monitor.record_cpu_ticks(t0 + Duration::from_millis(100), [100, 0, 100, 0]),
+            None
+        );
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(monitor.record_cpu_ticks(t1, [170, 20, 110, 0]), Some(90.0));
+        assert_eq!(
+            monitor.record_cpu_ticks(t1 + Duration::from_millis(100), [170, 20, 110, 0]),
+            Some(90.0)
+        );
+        assert_eq!(
+            monitor.record_cpu_ticks(t1 + Duration::from_millis(1999), [170, 20, 110, 0]),
+            Some(90.0)
+        );
+        assert_eq!(
+            monitor.record_cpu_ticks(t1 + Duration::from_secs(2), [170, 20, 110, 0]),
+            None
+        );
+        assert_eq!(
+            monitor.record_cpu_ticks(t1 + Duration::from_millis(2100), [195, 20, 185, 0]),
+            Some(25.0)
+        );
+    }
+
+    #[test]
+    fn cpu_baseline_cap_and_warning_escalation() {
+        let mut baseline = 0.0_f64;
+        for sample in [90.0_f64, 99.0] {
+            baseline = baseline.max(sample.min(MAX_CPU_BASELINE));
+        }
+        assert_eq!(baseline, MAX_CPU_BASELINE);
+        assert!(95.0 > baseline + 15.0);
+
+        assert!(should_escalate(None, "encoder_contention"));
+        assert!(should_escalate(Some("encoder_contention"), "system_load"));
+        assert!(should_escalate(Some("encoder_contention"), "thermal"));
+        assert!(should_escalate(Some("system_load"), "thermal"));
+        assert!(!should_escalate(Some("thermal"), "thermal"));
+        assert!(!should_escalate(Some("thermal"), "system_load"));
+        assert!(!should_escalate(Some("thermal"), "encoder_contention"));
     }
 }

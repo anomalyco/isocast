@@ -65,7 +65,7 @@ use crate::writer::{
     EncoderPressure, cancel_encoder_start, claim_encoder_start, encoder_start_rank,
     request_encoder_start,
 };
-use crate::{PixelBuffer, from_cm_time};
+use crate::{PixelBuffer, try_from_cm_time};
 
 /// Nanoseconds: frame times go to the encoder exactly as the engine has
 /// them.
@@ -762,9 +762,8 @@ unsafe fn encoded_frame(sample: &CMSampleBuffer) -> Result<EncodedVideo> {
     }
     let pts = unsafe { sample.presentation_time_stamp() };
     let dts = unsafe { sample.decode_time_stamp() };
-    let valid = |t: &CMTime| t.flags.contains(CMTimeFlags::Valid);
-    let pts = from_cm_time(pts);
-    let dts = if valid(&dts) { from_cm_time(dts) } else { pts };
+    let pts = try_from_cm_time(pts).context("an encoded frame without a valid timestamp")?;
+    let dts = try_from_cm_time(dts).unwrap_or(pts);
     let keyframe = unsafe { is_sync(sample) };
     let parameter_sets = match keyframe {
         true => unsafe { sample.format_description() }

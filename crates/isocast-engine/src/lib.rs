@@ -234,13 +234,20 @@ pub trait Platform: Clone + Send + Sync + 'static {
     }
 
     /// Use the platform deadline timer from the first media tick, without
-    /// waiting for evidence of stretched ordinary sleeps. Windows has a
-    /// cheap high-resolution waitable timer; other platforms keep the
-    /// existing adaptive policy unless they opt in. Opted-in video workers
-    /// also discard ticks whose next deadline has already passed, rather
-    /// than rendering a burst of obsolete pictures to catch up. File start
-    /// offsets and drop counters expose gaps; timestamps are not rebased.
+    /// waiting for evidence of stretched ordinary sleeps. Windows and macOS
+    /// opt in for tight deadline pacing; other platforms keep the existing
+    /// adaptive policy unless they opt in.
     fn prefers_deadline_timer(&self) -> bool {
+        false
+    }
+
+    /// Discard video ticks whose next deadline has already passed, rather
+    /// than rendering a burst of obsolete pictures to catch up (instead of
+    /// waiting until `tick + 3 * frame`). File start offsets and drop
+    /// counters expose gaps; timestamps are not rebased. Kept separate from
+    /// [`Self::prefers_deadline_timer`] so a platform can use its deadline
+    /// timer without tightening its catch-up window.
+    fn tight_obsolete_deadline(&self) -> bool {
         false
     }
 
