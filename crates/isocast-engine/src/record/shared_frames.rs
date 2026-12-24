@@ -13,10 +13,9 @@
 //! its filters (Filters' preview in the app), read live so each change
 //! shows at once.
 
-use parking_lot::{Condvar, Mutex};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use isocast_protocol::Filter;
@@ -81,9 +80,14 @@ impl<S> SharedFeed<S> {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl<S> Drop for SharedFeed<S> {
     fn drop(&mut self) {
         self.control.0.closed.store(true, Ordering::SeqCst);
+        let _pending = lock(&self.control.0.pending);
         self.control.0.changed.notify_all();
     }
 }
@@ -109,12 +113,14 @@ struct Pending {
     generation: u64,
     released: Vec<(u64, u32)>,
     size: Option<(Option<u32>, Option<u32>)>,
+    /// Incremented whenever an in-flight GPU submission finishes.
+    completed: u64,
 }
 
 impl SharedControl {
     /// The viewer is done with `slot` of ring `generation`.
     pub fn release(&self, generation: u64, slot: u32) {
-        let mut pending = self.0.pending.lock();
+        let mut pending = lock(&self.0.pending);
         if (generation != pending.generation
             && generation.checked_add(1) != Some(pending.generation))
             || slot >= MAX_SLOTS
@@ -127,11 +133,17 @@ impl SharedControl {
     }
 
     fn generation(&self, generation: u64) {
-        let mut pending = self.0.pending.lock();
+        let mut pending = lock(&self.0.pending);
         pending.generation = generation;
         pending.released.retain(|(released, _)| {
             *released == generation || released.checked_add(1) == Some(generation)
         });
+    }
+
+    fn note_completed(&self) {
+        let mut pending = lock(&self.0.pending);
+        pending.completed = pending.completed.wrapping_add(1);
+        self.0.changed.notify_all();
     }
 
     /// At most `fps` frames a second from the next frame.
@@ -142,36 +154,39 @@ impl SharedControl {
     /// Fit the picture in a new size from the next frame (a new ring if
     /// its size changes).
     pub fn set_size(&self, max_width: Option<u32>, max_height: Option<u32>) {
-        self.0.pending.lock().size = Some((max_width, max_height));
+        lock(&self.0.pending).size = Some((max_width, max_height));
         self.0.changed.notify_all();
     }
 
-    /// Slots released and a new size, since last asked.
+    /// Slots released, a new size, and the completion counter since last asked.
     fn take(&self) -> Pending {
-        let mut pending = self.0.pending.lock();
+        let mut pending = lock(&self.0.pending);
         Pending {
             generation: pending.generation,
             released: std::mem::take(&mut pending.released),
             size: pending.size.take(),
+            completed: pending.completed,
         }
     }
 
-    /// Wake for viewer changes or when the oldest outstanding readback can
-    /// be published. A later map alone must neither publish nor spin.
-    fn wait(&self, timeout: Duration, front: Option<u64>) {
-        let mut pending = self.0.pending.lock();
-        let _ = self.0.changed.wait_while_for(
-            &mut pending,
-            |pending| {
+    /// Wake for viewer changes, an in-flight GPU completion past
+    /// `seen_completed`, or when the oldest outstanding readback can be
+    /// published. A later map alone must neither publish nor spin.
+    fn wait(&self, timeout: Duration, front: Option<u64>, seen_completed: Option<u64>) {
+        let pending = lock(&self.0.pending);
+        let _ = self
+            .0
+            .changed
+            .wait_timeout_while(pending, timeout, |pending| {
                 pending.released.is_empty()
                     && pending.size.is_none()
+                    && seen_completed.is_none_or(|seen| pending.completed == seen)
                     && !front.is_some_and(|front| {
-                        self.0.mapped.lock().iter().any(|(seq, _)| *seq == front)
+                        lock(&self.0.mapped).iter().any(|(seq, _)| *seq == front)
                     })
                     && !self.0.closed.load(Ordering::SeqCst)
-            },
-            timeout,
-        );
+            })
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -266,6 +281,7 @@ pub(crate) fn watch<P: Platform>(
         },
         move |why| {
             failed_control.0.closed.store(true, Ordering::SeqCst);
+            let _pending = lock(&failed_control.0.pending);
             failed_control.0.changed.notify_all();
             let _ = failed_tx.send(SharedEvent::End(why));
         },
@@ -338,7 +354,7 @@ fn publish<P: Platform, F>(
     tx: &Sender<SharedEvent<P::SharedSurface>>,
     queue: &mut std::collections::VecDeque<Readback<P::SharedSurface, F>>,
 ) -> Result<(), String> {
-    let mut mapped = std::mem::take(&mut *control.0.mapped.lock());
+    let mut mapped = std::mem::take(&mut *lock(&control.0.mapped));
     if mapped.is_empty() {
         return Ok(());
     }
@@ -369,7 +385,7 @@ fn publish<P: Platform, F>(
         }
     }
     // Mapped out of order: kept until those before them are.
-    control.0.mapped.lock().extend(mapped);
+    lock(&control.0.mapped).extend(mapped);
     Ok(())
 }
 
@@ -387,14 +403,14 @@ fn run<P: Platform>(
     gpu: &Gpu,
 ) -> Result<bool, String> {
     let failed = |err: anyhow::Error| format!("{err:#}");
-    let renderer = Renderer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
+    let mut renderer = Renderer::new(gpu, wgpu::TextureFormat::Rgba8Unorm);
     let mut importer = platform.frame_importer(gpu).map_err(failed)?;
     let slots = request.slots.clamp(2, MAX_SLOTS) as usize;
     let mut ring: Option<Ring<P::SharedSurface>> = None;
     // A viewer can retain an old frame during resize. Keep at most one old
     // ring, coalescing further resizes until its GPU reads are acknowledged.
     let mut retired: Option<Ring<P::SharedSurface>> = None;
-    let mut generation = control.0.pending.lock().generation;
+    let mut generation = lock(&control.0.pending).generation;
     let mut pace = Pace::default();
     let mut drawn_cover = 0;
     let leases = request
@@ -416,11 +432,11 @@ fn run<P: Platform>(
         }
         publish(platform, control, tx, &mut readbacks)?;
         let front = readbacks.front().map(|read| read.seq);
-        if !in_flight.available().map_err(failed)? {
-            control.wait(Duration::from_millis(1), front);
-            continue;
-        }
+        // Drain viewer releases and size changes before checking `in_flight`,
+        // otherwise a queued release/resize makes `control.wait` return at
+        // once and spin while the GPU is full, and delays Cover retirement.
         let pending = control.take();
+        let seen_completed = pending.completed;
         let returned = !pending.released.is_empty();
         for (released, slot) in pending.released {
             for ring in ring.iter_mut().chain(retired.iter_mut()) {
@@ -452,13 +468,18 @@ fn run<P: Platform>(
                 ring.fresh = true;
             }
         }
+        if !in_flight.available().map_err(failed)? {
+            control.wait(WAIT, front, Some(seen_completed));
+            continue;
+        }
         // The viewer holds every slot: nothing to draw into. The target
         // isn't asked for meanwhile, so an idle program stops drawing.
         if ring
             .as_ref()
             .is_some_and(|ring| ring.held.iter().all(Option::is_some))
         {
-            control.wait(WAIT, front);
+            renderer.prune_cached_frames();
+            control.wait(WAIT, front, None);
             continue;
         }
         // Changed filters show at once, even on a still picture.
@@ -478,7 +499,8 @@ fn run<P: Platform>(
         let requested = control.0.fps.load(Ordering::Relaxed);
         let Some(fps) = delivery_rate(requested, crate::governor::monitor_fps(requested), cut)
         else {
-            control.wait(WAIT, front);
+            renderer.prune_cached_frames();
+            control.wait(WAIT, front, None);
             continue;
         };
         let size_limit = crate::governor::monitor_size(*max_size);
@@ -501,22 +523,29 @@ fn run<P: Platform>(
         let picked = if front.is_some() {
             let picked = pace.pick(platform, &slot, grid, fps, || false, Duration::ZERO);
             if picked.is_none() {
-                control.wait((Duration::from_secs(1) / fps).min(WAIT), front);
+                control.wait((Duration::from_secs(1) / fps).min(WAIT), front, None);
             }
             picked
         } else {
             pace.next(platform, &slot, grid, fps, again)
         };
         let Some((frame, at)) = picked else {
+            renderer.prune_cached_frames();
             continue;
         };
         // The completion below retains `frame` through the GPU read, so
         // pooled surfaces can reuse their texture wrappers between ticks.
-        let mut picture = match importer.import_cached(&frame).map_err(failed)? {
-            Some(picture) => picture,
-            None => importer.import(&frame).map_err(failed)?,
+        let (mut picture, cached_import) = match importer.import_cached(&frame).map_err(failed)? {
+            Some(picture) => (picture, true),
+            None => (importer.import(&frame).map_err(failed)?, false),
         };
-        if drawn_filters.iter().any(|filter| filter.enabled) {
+        let filtered = drawn_filters.iter().any(|filter| filter.enabled);
+        let cache_frames = cached_import && !filtered;
+        // Fallback imports may carry frame leases, so only cache bindings for
+        // pooled `import_cached` frames (matching `IsoFrames`). Draw-record
+        // byte deduplication stays active either way.
+        renderer.cache_pooled_frames(cache_frames);
+        if filtered {
             let filtering =
                 filtering.get_or_insert_with(|| Filters::new(gpu, renderer.format(), true));
             if let Some(epoch) = epoch {
@@ -524,17 +553,28 @@ fn run<P: Platform>(
             }
             picture = filtering.apply(gpu, &renderer, &request.target, picture, &drawn_filters, at);
         }
+        // `filtering.apply` submits GPU work reading `frame`; an unleased
+        // `import_cached` frame must stay alive past an early return below.
+        let hold_filtered = |in_flight: &mut InFlight, frame: P::Frame| {
+            if filtered && cached_import && !gpu.is_lost() {
+                let encoder = gpu.device.create_command_encoder(&Default::default());
+                let done = in_flight.submit(gpu, encoder.finish());
+                done.then(move |_| drop(frame));
+            }
+        };
         let input = (picture.width, picture.height);
         let size = fitted(input, size_limit);
         if retired.is_none() && ring.as_ref().is_none_or(|ring| ring.size != size) {
             generation += 1;
             let mut surfaces = Vec::with_capacity(slots);
             for _ in 0..slots {
-                surfaces.push(
-                    platform
-                        .shared_surface(gpu, size.0, size.1)
-                        .map_err(failed)?,
-                );
+                match platform.shared_surface(gpu, size.0, size.1) {
+                    Ok(surface) => surfaces.push(surface),
+                    Err(err) => {
+                        hold_filtered(&mut in_flight, frame);
+                        return Err(failed(err));
+                    }
+                }
             }
             let event = SharedEvent::Ring {
                 generation,
@@ -547,6 +587,7 @@ fn run<P: Platform>(
             };
             control.generation(generation);
             if tx.send(event).is_err() {
+                hold_filtered(&mut in_flight, frame);
                 return Ok(false);
             }
             let readback = if platform.shared_surface_in_memory() {
@@ -572,6 +613,11 @@ fn run<P: Platform>(
                 fresh: true,
                 said: false,
             });
+            if retired.is_some() && cache_frames {
+                // Drop cached target views of the replaced ring immediately.
+                renderer.cache_pooled_frames(false);
+                renderer.cache_pooled_frames(true);
+            }
         }
         let ring = ring.as_mut().expect("made above");
         let size = ring.size;
@@ -671,7 +717,9 @@ fn run<P: Platform>(
                     depth_or_array_layers: 1,
                 },
             );
-            let _done = in_flight.submit(gpu, encoder.finish());
+            let done = in_flight.submit(gpu, encoder.finish());
+            let wake = control.clone();
+            done.after(move || wake.note_completed());
             // The callback runs on whichever thread polls or submits next
             // (wgpu fires mapping callbacks from any submit): it only says
             // so; this thread writes the memory and announces the frame.
@@ -681,12 +729,8 @@ fn run<P: Platform>(
             buffer
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |result| {
-                    let _pending = mapped.0.pending.lock();
-                    mapped
-                        .0
-                        .mapped
-                        .lock()
-                        .push((seq, result.map_err(|err| err.to_string())));
+                    let _pending = lock(&mapped.0.pending);
+                    lock(&mapped.0.mapped).push((seq, result.map_err(|err| err.to_string())));
                     mapped.0.changed.notify_all();
                 });
             gpu.nudge();
@@ -703,16 +747,18 @@ fn run<P: Platform>(
         }
         let done = in_flight.submit(gpu, encoder.finish());
         let tx = tx.clone();
-        let control = control.clone();
+        let send_control = control.clone();
+        let wake = control.clone();
         let surface = ring.surfaces[index].0.clone();
         done.then(move |_| {
             // A resize/close can drop the ring while drawing. Keep its
             // native surface alive, and never announce unfinished pixels.
             let _held = (surface, frame, picture);
-            if !control.0.closed.load(Ordering::SeqCst) {
+            if !send_control.0.closed.load(Ordering::SeqCst) {
                 let _ = tx.send(event);
             }
         });
+        done.after(move || wake.note_completed());
     }
 }
 
@@ -880,5 +926,104 @@ mod tests {
             Some((303, t_uncover))
         );
         let _ = Stub;
+    }
+
+    #[test]
+    fn control_wait_wakes_on_completion_and_blocks_after_take() {
+        use super::*;
+        use std::time::Instant;
+
+        let control = SharedControl(Arc::new(Control {
+            fps: AtomicU32::new(30),
+            closed: AtomicBool::new(false),
+            pending: Mutex::new(Pending::default()),
+            mapped: Mutex::new(Vec::new()),
+            changed: Condvar::new(),
+        }));
+        control.generation(1);
+        control.release(1, 0);
+        let taken = control.take();
+        assert_eq!(taken.released, [(1, 0)]);
+
+        // A completion arriving after `take` wakes `wait` immediately.
+        let wake = control.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            wake.note_completed();
+        });
+        let started = Instant::now();
+        control.wait(Duration::from_secs(2), None, Some(taken.completed));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(control.take().completed, taken.completed + 1);
+
+        // With nothing pending and no new completion, `wait` sleeps instead of spinning.
+        let seen = control.take().completed;
+        let started = Instant::now();
+        control.wait(Duration::from_millis(30), None, Some(seen));
+        assert!(started.elapsed() >= Duration::from_millis(10));
+    }
+
+    #[test]
+    fn scene_feeds_keep_tile_size_during_close_grace_and_drop_at_hold() {
+        use super::super::program::Feed;
+        use super::super::scene_feeds::{SceneFeeds, target_size};
+        use crate::Time;
+        use crate::source::Timeline;
+        use isocast_protocol::CanvasId;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let feeds = SceneFeeds::<u32>::new(CanvasId::Main, Arc::new(Timeline::default()));
+        // Fast path with no watchers is a no-op (retain must not be called).
+        feeds.publish(
+            "tile",
+            1,
+            7,
+            Time::from_nanos(1),
+            Some(Feed::Program),
+            false,
+            |_, _| unreachable!("no watchers"),
+        );
+        feeds.clear_reuse(Feed::Preview);
+
+        let before = Instant::now();
+        let (slot, start, added) = feeds
+            .want("tile", 30, (Some(320), Some(180)), true)
+            .unwrap();
+        let after = Instant::now();
+        assert!(start && added);
+        feeds.publish(
+            "tile",
+            1,
+            7,
+            Time::from_nanos(2),
+            Some(Feed::Program),
+            false,
+            |f, _| Some(*f),
+        );
+        assert_eq!(slot.newest_timed(), Some((7, Time::from_nanos(2))));
+
+        // Inside [RATE_HOLD=2s, HOLD=3s), `sizes` is empty; keep current or latest size.
+        let grace = after + Duration::from_millis(2100);
+        if grace.saturating_duration_since(before) < Duration::from_secs(3) {
+            let items = feeds.watched_at(grace).expect("still within HOLD");
+            assert_eq!(items.len(), 1);
+            assert!(items[0].sizes.is_empty());
+            assert_eq!(items[0].latest_size, Some((Some(320), Some(180))));
+            assert_eq!(
+                target_size(
+                    (3840, 2160),
+                    &items[0].sizes,
+                    items[0].latest_size,
+                    Some((640, 360))
+                ),
+                (640, 360)
+            );
+            assert_eq!(
+                target_size((3840, 2160), &items[0].sizes, items[0].latest_size, None),
+                (320, 180)
+            );
+        }
+        assert!(feeds.watched_at(after + Duration::from_secs(3)).is_none());
     }
 }
