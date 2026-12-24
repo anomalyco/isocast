@@ -37,7 +37,7 @@ use super::iso_frames::IsoFrames;
 use super::mix::{MIX_DELAY, MicFrame, MixEdit, Mixer, ProgramAudio, SourceMeter, StereoMeter};
 use super::monitor::{Closing, Monitor, MonitorSlot, Tap};
 use super::pointer_log::PointerLog;
-use super::program::{self, Compositor, Feed};
+use super::program::{self, Compositor, DrawOutputs, Feed};
 use super::scene_feeds::{self, SceneFeeds};
 use super::scenes::{SceneInput, SceneThread};
 use super::shared_frames::{self, SharedFeed};
@@ -949,9 +949,16 @@ struct CanvasOutput<P: Platform> {
     /// The highest rate the preview was asked for since the program last
     /// looked (0: nobody).
     preview_wanted: AtomicU32,
+    /// The highest rate RGB-only program monitors (`shared_frames`) asked for
+    /// since the program last looked (0: nobody). Kept separate from
+    /// `control`'s `program_wanted` so idle previews can skip `ToYCbCr`.
+    program_rgb_wanted: AtomicU32,
     /// Recording preparation and virtual-camera outputs are not disposable monitors.
     protected_program_wanted: AtomicU32,
     camera_preview_wanted: AtomicU32,
+    /// Active 10-bit recording outputs (HEVC Main 10 or ProRes) on this canvas.
+    /// While non-zero, Y'CbCr program draws prefer 10-bit `x420` / P010.
+    ten_bit_recordings: Arc<AtomicU32>,
     /// Resolves the setup's scenes into what the program draws whenever
     /// they change.
     scenes: SceneThread<P::Frame>,
@@ -1164,8 +1171,10 @@ impl<P: Platform> CanvasOutput<P> {
             preview_rgb: Arc::new(FrameSlot::with_capacity(timeline.clone(), 1)),
             preview_scene: Lock::new(None),
             preview_wanted: AtomicU32::new(0),
+            program_rgb_wanted: AtomicU32::new(0),
             protected_program_wanted: AtomicU32::new(0),
             camera_preview_wanted: AtomicU32::new(0),
+            ten_bit_recordings: Arc::new(AtomicU32::new(0)),
             scenes,
             program_video: Arc::default(),
             program_audio: Arc::default(),
@@ -1312,24 +1321,33 @@ impl<P: Platform> Inner<P> {
     /// Someone shows `target` (the program or studio mode's preview; others
     /// are captured anyway) at `fps`: it is drawn at least that often, on
     /// the canvas's frame grid, until [`PREVIEW_HOLD`] after the last ask.
-    fn want(&self, target: &str, fps: u32) {
+    fn want(&self, target: &str, fps: u32, rgb_only: bool) {
+        let rate = fps.max(1);
         match target {
-            PROGRAM => self.control.want_program(fps),
+            PROGRAM => {
+                if rgb_only {
+                    self.main
+                        .program_rgb_wanted
+                        .fetch_max(rate, Ordering::SeqCst);
+                } else {
+                    self.control.want_program(fps);
+                }
+            }
             "preview" => {
-                self.main
-                    .preview_wanted
-                    .fetch_max(fps.max(1), Ordering::SeqCst);
+                self.main.preview_wanted.fetch_max(rate, Ordering::SeqCst);
             }
             other => {
                 if let Some((canvas, preview)) = self.canvas_target(other)
                     && let Some(output) = self.output(canvas)
                 {
                     if !preview {
-                        output.control.want_program(fps);
+                        if rgb_only {
+                            output.program_rgb_wanted.fetch_max(rate, Ordering::SeqCst);
+                        } else {
+                            output.control.want_program(fps);
+                        }
                     } else {
-                        output
-                            .preview_wanted
-                            .fetch_max(fps.max(1), Ordering::SeqCst);
+                        output.preview_wanted.fetch_max(rate, Ordering::SeqCst);
                     }
                 }
             }
@@ -2305,7 +2323,7 @@ impl<P: Platform> Engine<P> {
         filtered: bool,
     ) -> Result<SharedFeed<P::SharedSurface>, String> {
         let fps = fps.clamp(1, 60);
-        let slot = slot_of_sized(&self.inner, target, fps, max_size)?;
+        let slot = slot_of_sized_for(&self.inner, target, fps, max_size, true)?;
         let filters = (filtered && target_canvas(&self.inner, target).is_none()).then(|| {
             let (inner, id) = (self.inner.clone(), target.to_string());
             Box::new(move || {
@@ -2596,7 +2614,9 @@ impl<P: Platform> Engine<P> {
                     continue;
                 };
                 if output.program.stopped().is_some()
-                    || (output.program_video.is_empty() && !output.program.has_frame())
+                    || (output.program_video.is_empty()
+                        && !output.program.has_frame()
+                        && !output.program_rgb.has_frame())
                 {
                     continue;
                 }
@@ -4432,6 +4452,8 @@ fn stream_source<P: Platform>(
             slot = output.preview_rgb.clone();
         } else if !(inner.control.cover.is_on() && crate::governor::monitor_fps(fps) == 0) {
             slot = output.program_rgb.clone();
+        } else {
+            output.control.want_program(fps);
         }
     }
     let grid = canvas.and_then(|canvas| {
@@ -4527,7 +4549,7 @@ fn slot_of_sized_for<P: Platform>(
         return scene_slot(inner, canvas, id, fps, max_size, monitor_only);
     }
     // The program and the preview are drawn while they are asked for.
-    inner.want(target, fps);
+    inner.want(target, fps, monitor_only);
     match target {
         PROGRAM => Ok(inner.main.program.clone()),
         "preview" => {
@@ -4773,8 +4795,10 @@ fn run_program<P: Platform>(
     let mut preview_key: Option<(u64, Arc<str>)> = None;
     let mut was_covered = false;
     output.covered_from.store(i64::MAX, Ordering::SeqCst);
-    // The rates monitors show the program and the preview at.
+    let ycbcr_platform = platform.encoder_frame_format() == crate::EncoderFrameFormat::Ycbcr;
+    // The rates monitors show the program (Y'CbCr and RGB-only) and the preview at.
     let mut program_rates = Rates::default();
+    let mut rgb_rates = Rates::default();
     let mut preview_rates = Rates::default();
     let mut protected_program_rates = Rates::default();
     let mut camera_preview_rates = Rates::default();
@@ -4790,6 +4814,9 @@ fn run_program<P: Platform>(
     };
     let mut had_program = true;
     let mut cleared_program_drawn = output.frames_drawn.load(Ordering::Acquire);
+    let mut had_ycbcr = true;
+    let ycbcr_pushed = Arc::new(AtomicU64::new(0));
+    let mut cleared_ycbcr_pushed = 0u64;
     let mut had_preview = true;
     let preview_pushed = Arc::new(AtomicU64::new(0));
     let mut cleared_preview_pushed = 0u64;
@@ -4821,6 +4848,7 @@ fn run_program<P: Platform>(
                     version = 0;
                     warned = false;
                     had_program = true;
+                    had_ycbcr = true;
                     had_preview = true;
                     inner.event(EngineEvent::Warning(format!(
                         "the {canvas:?} GPU device was lost; its compositor was recreated"
@@ -4881,6 +4909,11 @@ fn run_program<P: Platform>(
         };
         let now = platform.now();
         program_rates.ask(output.control.take_program_wanted(), fps, now);
+        rgb_rates.ask(
+            output.program_rgb_wanted.swap(0, Ordering::SeqCst),
+            fps,
+            now,
+        );
         preview_rates.ask(output.preview_wanted.swap(0, Ordering::SeqCst), fps, now);
         protected_program_rates.ask(
             output.protected_program_wanted.swap(0, Ordering::Relaxed),
@@ -4894,10 +4927,13 @@ fn run_program<P: Platform>(
         );
         let outputs = !output.program_video.is_empty();
         compositor.protect_inputs(outputs);
-        let monitor_requested = program_rates.any(now);
-        let monitored = monitor_requested && !crate::governor::previews_paused();
-        let preview_wanted = (preview_rates.any(now) && !crate::governor::previews_paused())
-            || camera_preview_rates.any(now);
+        let paused = crate::governor::previews_paused();
+        let ycbcr_requested = program_rates.any(now);
+        let rgb_requested = rgb_rates.any(now);
+        let monitor_requested = ycbcr_requested || rgb_requested;
+        let monitored = monitor_requested && !paused;
+        let protected_wanted = protected_program_rates.any(now);
+        let preview_wanted = (preview_rates.any(now) && !paused) || camera_preview_rates.any(now);
         let tight = platform.tight_obsolete_deadline();
         let obsolete = if tight {
             now >= epoch.add_ticks(n + 1, fps) + frame
@@ -4943,24 +4979,50 @@ fn run_program<P: Platform>(
                 .timeline
                 .set_on_air(canvas, on_air_sources.iter().map(|id| &**id), tick);
         }
-        let monitor_due = program_rates.draws_preview(n, fps)
-            || (covered && monitor_requested && !output.program.current());
-        let draw_program = outputs || monitor_due || protected_program_rates.draws(n, fps);
+        let program_has_frame =
+            (covered || ycbcr_requested || protected_wanted) && output.program.has_frame();
+        let demand = program_demand(ProgramDemandInput {
+            ycbcr_platform,
+            outputs,
+            paused,
+            covered,
+            ycbcr_requested,
+            ycbcr_grid_due: program_rates.draws_preview(n, fps),
+            rgb_requested,
+            rgb_grid_due: rgb_rates.draws_preview(n, fps),
+            protected_wanted,
+            protected_due: protected_program_rates.draws(n, fps),
+            program_has_frame,
+            program_current: covered && program_has_frame && output.program.current(),
+            program_rgb_current: covered
+                && output.program_rgb.has_frame()
+                && output.program_rgb.current(),
+        });
+        let draw_program = demand.draw;
+        let need_ycbcr = demand.need_ycbcr;
+        let need_rgb = demand.need_rgb;
         let cpu = draw_program.then(|| platform.thread_cpu_time()).flatten();
         if draw_program {
             had_program = true;
+            if need_ycbcr {
+                had_ycbcr = true;
+            }
             let draw_started = std::time::Instant::now();
-            match compositor.draw(
-                Feed::Program,
+            match compositor.draw_program(
                 on_air.as_ref(),
                 tick,
                 tick + frame / 2,
-                monitored,
+                DrawOutputs {
+                    rgb: need_rgb,
+                    ycbcr: need_ycbcr,
+                    ten_bit: need_ycbcr && output.ten_bit_recordings.load(Ordering::Acquire) > 0,
+                },
             ) {
                 Ok(Some((image, reused))) => {
                     gave = Some((reused, compositor.draws(), compositor.animated()));
                     let zoomed = compositor.zoomed(on_air.as_ref());
                     let inner = inner.clone();
+                    let ycbcr_pushed = ycbcr_pushed.clone();
                     let scene = on_air
                         .as_ref()
                         .filter(|on_air| on_air.from.is_none() && !on_air.scene.is_empty())
@@ -4975,35 +5037,41 @@ fn run_program<P: Platform>(
                         frame_stream::drawn(&output.zoomed[0], tick, zoomed);
                         let feeds = inner.feeds(canvas);
                         if let Some(scene) = scene {
-                            feeds.publish(
-                                &scene,
-                                version,
-                                rgb.as_ref().unwrap_or(&image).clone(),
-                                tick,
-                                Some(Feed::Program),
-                                reused,
-                                P::retain_frame,
-                            );
+                            if let Some(published) = rgb.as_ref().or(image.as_ref()) {
+                                feeds.publish(
+                                    &scene,
+                                    version,
+                                    published.clone(),
+                                    tick,
+                                    Some(Feed::Program),
+                                    reused,
+                                    P::retain_frame,
+                                );
+                            }
                         } else {
                             feeds.clear_reuse(Feed::Program);
                         }
-                        if let Some(rgb) = rgb
+                        if need_rgb
+                            && let Some(rgb) = rgb
                             && (!reused
                                 || !output.program_rgb.has_frame()
                                 || !output.program_rgb.current())
                         {
                             output.program_rgb.push_program(rgb, tick, cover_times);
                         }
-                        output
-                            .program
-                            .push_program(image.clone(), tick, cover_times);
-                        output.program_video.video_retained(
-                            &image,
-                            tick,
-                            Some(canvas),
-                            cover_times,
-                            P::retain_frame,
-                        );
+                        if let Some(image) = image.filter(|_| need_ycbcr) {
+                            output
+                                .program
+                                .push_program(image.clone(), tick, cover_times);
+                            output.program_video.video_retained(
+                                &image,
+                                tick,
+                                Some(canvas),
+                                cover_times,
+                                P::retain_frame,
+                            );
+                            ycbcr_pushed.fetch_add(1, Ordering::Release);
+                        }
                         output.frames_drawn.fetch_add(1, Ordering::Release);
                         if covered {
                             output.cover_shown.fetch_max(cover_times, Ordering::SeqCst);
@@ -5038,12 +5106,9 @@ fn run_program<P: Platform>(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .draw_wall(draw_started.elapsed());
-        } else if !monitored
-            && !outputs
-            && !protected_program_rates.any(now)
-            && !(covered && monitor_requested)
-        {
+        } else if !monitored && !outputs && !protected_wanted && !(covered && monitor_requested) {
             let drawn = output.frames_drawn.load(Ordering::Acquire);
+            let pushed = ycbcr_pushed.load(Ordering::Acquire);
             if had_program || drawn != cleared_program_drawn {
                 // Nothing wants the program: let its canvas go back to the pool.
                 output.program.clear();
@@ -5052,7 +5117,20 @@ fn run_program<P: Platform>(
                 feeds.clear_reuse(Feed::Program);
                 compositor.forget(Feed::Program);
                 cleared_program_drawn = drawn;
+                cleared_ycbcr_pushed = pushed;
                 had_program = false;
+                had_ycbcr = false;
+            }
+        }
+        if !demand.ycbcr_wanted {
+            let pushed = ycbcr_pushed.load(Ordering::Acquire);
+            if had_ycbcr || pushed != cleared_ycbcr_pushed {
+                // Drop stale Y'CbCr frames so the next reader waits for a
+                // fresh conversion instead of reading an old picture.
+                output.program.clear();
+                compositor.forget_ycbcr();
+                cleared_ycbcr_pushed = pushed;
+                had_ycbcr = false;
             }
         }
         let scene = preview_wanted
@@ -5160,6 +5238,84 @@ fn program_errors<P: Platform>(
                 canvas.program()
             ));
         }
+    }
+}
+
+/// Which outputs one `run_program` tick must draw and retain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProgramDemand {
+    draw: bool,
+    need_ycbcr: bool,
+    need_rgb: bool,
+    /// Whether any consumer still wants `output.program` kept populated,
+    /// including on off-grid ticks of a lower-rate Y'CbCr monitor.
+    ycbcr_wanted: bool,
+}
+
+/// Per-tick demand inputs for [`program_demand`].
+#[derive(Debug, Clone, Copy, Default)]
+struct ProgramDemandInput {
+    ycbcr_platform: bool,
+    outputs: bool,
+    paused: bool,
+    covered: bool,
+    ycbcr_requested: bool,
+    ycbcr_grid_due: bool,
+    rgb_requested: bool,
+    rgb_grid_due: bool,
+    protected_wanted: bool,
+    protected_due: bool,
+    program_has_frame: bool,
+    program_current: bool,
+    program_rgb_current: bool,
+}
+
+fn program_demand(input: ProgramDemandInput) -> ProgramDemand {
+    let rgb_monitored = input.rgb_requested && !input.paused;
+    if !input.ycbcr_platform {
+        let monitor_requested = input.ycbcr_requested || input.rgb_requested;
+        let monitored = monitor_requested && !input.paused;
+        let cover_due = input.covered
+            && ((monitor_requested && !input.program_current)
+                || (rgb_monitored && !input.program_rgb_current));
+        let draw = input.outputs
+            || input.ycbcr_grid_due
+            || input.rgb_grid_due
+            || cover_due
+            || input.protected_due;
+        let ycbcr_wanted =
+            draw || monitored || input.protected_wanted || (input.covered && monitor_requested);
+        return ProgramDemand {
+            draw,
+            need_ycbcr: draw,
+            need_rgb: monitored || input.rgb_grid_due,
+            ycbcr_wanted,
+        };
+    }
+    let ycbcr_monitored = input.ycbcr_requested && !input.paused;
+    let paused_cover = input.covered && input.paused && input.rgb_requested;
+    let ycbcr_cover_due =
+        input.covered && (input.ycbcr_requested || paused_cover) && !input.program_current;
+    let rgb_cover_due = input.covered && rgb_monitored && !input.program_rgb_current;
+    let ycbcr_due = input.ycbcr_grid_due || ycbcr_cover_due;
+    let rgb_due = input.rgb_grid_due || rgb_cover_due;
+    // When an RGB tick is already drawing and a newly attached Y'CbCr reader
+    // has no frame yet, convert right away instead of waiting for its grid.
+    let ycbcr_first =
+        rgb_due && (ycbcr_monitored || input.protected_wanted) && !input.program_has_frame;
+    let need_ycbcr = input.outputs || ycbcr_due || input.protected_due || ycbcr_first;
+    let need_rgb = rgb_monitored || rgb_due;
+    let draw = need_ycbcr || rgb_due;
+    let ycbcr_wanted = need_ycbcr
+        || ycbcr_monitored
+        || (input.covered && input.ycbcr_requested)
+        || input.protected_wanted
+        || paused_cover;
+    ProgramDemand {
+        draw,
+        need_ycbcr,
+        need_rgb,
+        ycbcr_wanted,
     }
 }
 
@@ -5606,6 +5762,9 @@ struct IsoRunner<P: Platform> {
     /// Its files' encoders take only Y'CbCr (H.264, HEVC on a platform
     /// whose encoders want Y'CbCr).
     ycbcr_only: bool,
+    /// Its file's encoder is 10-bit (HEVC Main 10 or ProRes), so a GPU stage
+    /// emits 10-bit Y'CbCr (`x420` / P010) when supported.
+    ten_bit: bool,
     /// Every source's filters, if the files record this one filtered.
     filters: Option<SourceFilters>,
     /// When the engine's clock started: mask animations on `clock` run
@@ -5662,15 +5821,27 @@ impl<P: Platform> IsoRunner<P> {
                     None => gpu.insert(Gpu::for_platform(platform)?).clone(),
                 }
             };
-            let stage = IsoFrames::new(
-                platform,
-                gpu,
-                &self.id,
-                self.size,
-                self.filters.clone(),
-                self.epoch,
-                isocast_protocol::ScaleFilter::Bilinear,
-            )
+            let stage = if self.ten_bit {
+                IsoFrames::new_ten_bit(
+                    platform,
+                    gpu,
+                    &self.id,
+                    self.size,
+                    self.filters.clone(),
+                    self.epoch,
+                    isocast_protocol::ScaleFilter::Bilinear,
+                )
+            } else {
+                IsoFrames::new(
+                    platform,
+                    gpu,
+                    &self.id,
+                    self.size,
+                    self.filters.clone(),
+                    self.epoch,
+                    isocast_protocol::ScaleFilter::Bilinear,
+                )
+            }
             .with_context(|| format!("could not prepare {:?}'s frames for its file", self.id))?;
             self.stage = Some(Box::new(stage));
             isocast_diagnostics::diagnostic!("debug"; "{}: opened ISO GPU stage", self.id);
@@ -6003,6 +6174,32 @@ fn run_iso<P: Platform>(
         done.wait()?;
     }
     Ok(())
+}
+
+/// Whether `encoder` writes 10-bit video (HEVC Main 10 or any ProRes variant),
+/// so Y'CbCr GPU stages should emit 10-bit `x420` / P010 when supported.
+fn encoder_is_ten_bit(encoder: &isocast_protocol::Encoder) -> bool {
+    match encoder.codec {
+        Codec::H264 => false,
+        Codec::Hevc => encoder.effective_bit_depth() == 10,
+        Codec::Prores422Proxy
+        | Codec::Prores422Lt
+        | Codec::Prores422
+        | Codec::Prores422Hq
+        | Codec::Prores4444 => true,
+    }
+}
+
+/// Releases a recording's 10-bit program-output requests when it ends,
+/// however it ends (declared before [`Unroute`] so routes detach first).
+struct ClearTenBit(Vec<Arc<AtomicU32>>);
+
+impl Drop for ClearTenBit {
+    fn drop(&mut self) {
+        for count in self.0.drain(..) {
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Removes a recording's routes when it ends, however it ends.
@@ -6647,6 +6844,7 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
             size: (width, height),
             fps,
             ycbcr_only,
+            ten_bit: encoder_is_ten_bit(&plan.spec.video.encoder),
             filters: filtered.contains(&id).then(|| control.filters.clone()),
             epoch: inner.epoch().expect("the engine clock has started"),
             stage: None,
@@ -6721,18 +6919,35 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
             extra_output(&plan.source).expect("recorded canvas output")
         }
     };
+    // Request 10-bit Y'CbCr before warm-up so the 10-bit pool and lazy
+    // `ToYCbCr` pipelines are ready before the recording epoch.
+    let ycbcr_platform = platform.encoder_frame_format() == crate::EncoderFrameFormat::Ycbcr;
+    let mut ten_bit_guard = ClearTenBit(Vec::new());
+    let mut switched_ten_bit: Vec<String> = Vec::new();
     // Every program starts drawing at once, so several idle canvases warm
     // together within the one bound rather than one after another.
     for plan in plans.iter().filter(|plan| is_program(plan)) {
-        program_output(plan)
+        let output = program_output(plan);
+        if ycbcr_platform && encoder_is_ten_bit(&plan.spec.video.encoder) {
+            if output.ten_bit_recordings.fetch_add(1, Ordering::AcqRel) == 0 {
+                switched_ten_bit.push(plan.source.clone());
+            }
+            ten_bit_guard.0.push(output.ten_bit_recordings.clone());
+        }
+        output
             .protected_program_wanted
             .fetch_max(plan.spec.video.fps, Ordering::Relaxed);
     }
     for plan in plans.iter().filter(|plan| is_program(plan)) {
         // A picture from the last two ticks shows a program already drawing
         // (a preview or monitor watching): no wait. Ticks publish a frame
-        // after they're due, so an idle canvas still has to draw one.
-        let since = platform.now() - Duration::from_secs(2) / plan.spec.video.fps;
+        // after they're due, so an idle canvas (or one switching to 10-bit)
+        // still has to draw one.
+        let since = if switched_ten_bit.contains(&plan.source) {
+            platform.now()
+        } else {
+            platform.now() - Duration::from_secs(2) / plan.spec.video.fps
+        };
         let deadline = if required {
             std::time::Instant::now() + FIRST_FRAME_TIMEOUT
         } else {
@@ -7877,6 +8092,10 @@ fn record<P: Platform>(engine: &Engine<P>, options: &RecordOptions) -> Result<Re
             thread::sleep(Duration::from_millis(2));
         }
         drop(std::mem::replace(&mut routes, Unroute(Vec::new())));
+        drop(std::mem::replace(
+            &mut ten_bit_guard,
+            ClearTenBit(Vec::new()),
+        ));
         let mut errors = coordinator.err().into_iter().collect::<Vec<_>>();
         errors.extend(gpu_error);
         if inner.emergency.load(Ordering::SeqCst)
@@ -11849,5 +12068,217 @@ encoder = { codec = "hevc", quality = 70 }
         assert_eq!(mixer_worker(CanvasId::Main), "mixer");
         assert_eq!(mixer_worker(CanvasId::Vertical), "vertical mixer");
         engine.stop();
+    }
+
+    #[test]
+    fn program_demand_skips_ycbcr_for_rgb_only_preview_and_wakes_for_consumers() {
+        let base = ProgramDemandInput {
+            ycbcr_platform: true,
+            ..Default::default()
+        };
+        // Nobody watching.
+        assert_eq!(
+            program_demand(base),
+            ProgramDemand {
+                draw: false,
+                need_ycbcr: false,
+                need_rgb: false,
+                ycbcr_wanted: false,
+            }
+        );
+        // RGB-only idle preview (`shared_frames`) skips ToYCbCr and drops Y'CbCr.
+        assert_eq!(
+            program_demand(ProgramDemandInput {
+                rgb_requested: true,
+                rgb_grid_due: true,
+                ..base
+            }),
+            ProgramDemand {
+                draw: true,
+                need_ycbcr: false,
+                need_rgb: true,
+                ycbcr_wanted: false,
+            }
+        );
+        // Recording/stream/replay output, or a newly attached Y'CbCr reader on
+        // an RGB tick with an empty program slot, immediately requests Y'CbCr.
+        let rec = program_demand(ProgramDemandInput {
+            outputs: true,
+            ..base
+        });
+        assert!(rec.draw && rec.need_ycbcr && !rec.need_rgb && rec.ycbcr_wanted);
+        let first = program_demand(ProgramDemandInput {
+            rgb_requested: true,
+            rgb_grid_due: true,
+            ycbcr_requested: true,
+            ..base
+        });
+        assert!(first.draw && first.need_ycbcr && first.need_rgb && first.ycbcr_wanted);
+        // Once populated, an off-grid tick of a slower Y'CbCr reader skips
+        // ToYCbCr while keeping `output.program` retained.
+        let off_grid = program_demand(ProgramDemandInput {
+            rgb_requested: true,
+            rgb_grid_due: true,
+            ycbcr_requested: true,
+            program_has_frame: true,
+            program_current: true,
+            ..base
+        });
+        assert!(
+            off_grid.draw && !off_grid.need_ycbcr && off_grid.need_rgb && off_grid.ycbcr_wanted
+        );
+        // Paused projector under Cover needs one safe Y'CbCr frame, then holds it.
+        let paused_cover = program_demand(ProgramDemandInput {
+            paused: true,
+            covered: true,
+            rgb_requested: true,
+            ..base
+        });
+        assert!(paused_cover.draw && paused_cover.need_ycbcr && paused_cover.ycbcr_wanted);
+        let paused_held = program_demand(ProgramDemandInput {
+            paused: true,
+            covered: true,
+            rgb_requested: true,
+            program_has_frame: true,
+            program_current: true,
+            ..base
+        });
+        assert!(!paused_held.draw && !paused_held.need_ycbcr && paused_held.ycbcr_wanted);
+        // Protected output (recording warm-up / virtual camera) ignores pause.
+        let prot = program_demand(ProgramDemandInput {
+            paused: true,
+            protected_wanted: true,
+            protected_due: true,
+            ..base
+        });
+        assert!(prot.draw && prot.need_ycbcr && prot.ycbcr_wanted);
+        // BGRA platforms keep the single drawn canvas feeding both slots.
+        let bgra = program_demand(ProgramDemandInput {
+            ycbcr_platform: false,
+            rgb_requested: true,
+            rgb_grid_due: true,
+            ..base
+        });
+        assert!(bgra.draw && bgra.need_ycbcr && bgra.need_rgb && bgra.ycbcr_wanted);
+
+        // `slot_of_sized_for` keeps RGB-only and Y'CbCr demand in separate counters.
+        let setup = empty_engine_setup();
+        let engine = Engine::start(&inert::Inert::default(), &setup, None, None).unwrap();
+        let _ = slot_of_sized_for(&engine.inner, PROGRAM, 60, (None, None), true).unwrap();
+        assert_eq!(
+            engine
+                .inner
+                .main
+                .program_rgb_wanted
+                .swap(0, Ordering::SeqCst),
+            60
+        );
+        assert_eq!(engine.inner.control.take_program_wanted(), 0);
+        let _ = slot_of_sized_for(&engine.inner, PROGRAM, 30, (None, None), false).unwrap();
+        assert_eq!(
+            engine
+                .inner
+                .main
+                .program_rgb_wanted
+                .swap(0, Ordering::SeqCst),
+            0
+        );
+        assert_eq!(engine.inner.control.take_program_wanted(), 30);
+        engine.stop();
+
+        // Still-scene reuse must redraw when a Y'CbCr or RGB consumer attaches
+        // or when the requested Y'CbCr bit depth changes.
+        let rgb_only = DrawOutputs {
+            rgb: true,
+            ycbcr: false,
+            ten_bit: false,
+        };
+        let ycbcr_8 = DrawOutputs {
+            rgb: false,
+            ycbcr: true,
+            ten_bit: false,
+        };
+        let ycbcr_10 = DrawOutputs {
+            rgb: false,
+            ycbcr: true,
+            ten_bit: true,
+        };
+        let both_8 = DrawOutputs {
+            rgb: true,
+            ycbcr: true,
+            ten_bit: false,
+        };
+        let both_10 = DrawOutputs {
+            rgb: true,
+            ycbcr: true,
+            ten_bit: true,
+        };
+        assert!(program::outputs_reusable(rgb_only, rgb_only));
+        assert!(!program::outputs_reusable(rgb_only, ycbcr_8));
+        assert!(!program::outputs_reusable(rgb_only, ycbcr_10));
+        assert!(!program::outputs_reusable(rgb_only, both_8));
+        assert!(!program::outputs_reusable(ycbcr_8, rgb_only));
+        assert!(program::outputs_reusable(both_8, rgb_only));
+        assert!(program::outputs_reusable(both_8, ycbcr_8));
+        assert!(!program::outputs_reusable(both_8, ycbcr_10));
+        assert!(!program::outputs_reusable(both_10, ycbcr_8));
+        assert!(program::outputs_reusable(both_10, ycbcr_10));
+        assert!(program::outputs_reusable(both_10, rgb_only));
+    }
+
+    #[test]
+    fn encoder_is_ten_bit_and_clear_guard_match_codecs() {
+        use isocast_protocol::{Container, Encoder, EncoderQuality, QualityPreset};
+        let enc = |codec, quality, bit_depth| Encoder {
+            codec,
+            quality,
+            container: Container::Mov,
+            bit_depth,
+        };
+        assert!(!encoder_is_ten_bit(&enc(
+            Codec::H264,
+            EncoderQuality::Value(80),
+            8
+        )));
+        assert!(!encoder_is_ten_bit(&enc(
+            Codec::Hevc,
+            EncoderQuality::Value(80),
+            8
+        )));
+        assert!(!encoder_is_ten_bit(&enc(
+            Codec::Hevc,
+            EncoderQuality::Value(100),
+            8
+        )));
+        assert!(encoder_is_ten_bit(&enc(
+            Codec::Hevc,
+            EncoderQuality::Value(80),
+            10
+        )));
+        assert!(encoder_is_ten_bit(&enc(
+            Codec::Hevc,
+            EncoderQuality::Preset(QualityPreset::Incredible),
+            8,
+        )));
+        for codec in [
+            Codec::Prores422Proxy,
+            Codec::Prores422Lt,
+            Codec::Prores422,
+            Codec::Prores422Hq,
+            Codec::Prores4444,
+        ] {
+            assert!(encoder_is_ten_bit(&enc(
+                codec,
+                EncoderQuality::Value(80),
+                8
+            )));
+        }
+        let count = Arc::new(AtomicU32::new(0));
+        count.fetch_add(1, Ordering::AcqRel);
+        let mut guard = ClearTenBit(Vec::new());
+        guard.0.push(count.clone());
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        drop(guard);
+        assert_eq!(count.load(Ordering::Acquire), 0);
     }
 }

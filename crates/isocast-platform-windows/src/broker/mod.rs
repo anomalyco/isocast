@@ -8,6 +8,7 @@ pub(crate) mod recovery;
 mod wire;
 
 use std::collections::VecDeque;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::ChildStdout;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,7 +19,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use isocast_engine::{CaptureFormat, Time, VideoSink};
 use parking_lot::Mutex;
+use windows::Win32::Foundation::{ERROR_NOT_FOUND, HANDLE};
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Fence, ID3D11Texture2D};
+use windows::Win32::System::IO::CancelSynchronousIo;
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 use crate::native::{Apartment, SharedHandle};
 use crate::{CaptureStats, CaptureTarget, Frame, GraphicsDevice};
@@ -138,12 +142,19 @@ impl IsolatedCapture {
         if !self.control.stopping.swap(true, Ordering::AcqRel) {
             let graceful = self.releases.commands.try_send(Message::Stop).is_ok();
             self.control.process.shutdown(graceful);
+        } else {
+            // An external caller (such as PinnedCapture::drop or startup
+            // timeout) already marked stopping; still wake the command thread
+            // and ensure non-graceful shutdown was requested.
+            let _ = self.releases.commands.try_send(Message::Stop);
+            self.control.process.shutdown(false);
         }
+        let exited = self.control.process.exited();
         for worker in [&mut self.sender, &mut self.receiver] {
             if let Some(worker) = worker.take()
                 && worker.thread().id() != thread::current().id()
             {
-                let _ = worker.join();
+                join_pipe_worker(worker, exited, &self.control);
             }
         }
         // Reentrant Drop in the sink skips only its own join. That worker sees
@@ -151,6 +162,43 @@ impl IsolatedCapture {
         // until then; it cannot call another callback or keep the child alive.
         self.stats()
     }
+}
+
+fn join_pipe_worker(worker: JoinHandle<()>, exited: bool, control: &Control) {
+    if exited {
+        let _ = worker.join();
+        return;
+    }
+    // A kernel-hung helper can survive TerminateProcess and leave a pipe worker
+    // blocked inside ReadFile/WriteFile. Retry CancelSynchronousIo in case the
+    // worker entered the syscall after the previous attempt, then detach and
+    // quarantine rather than hanging teardown forever.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let handle = HANDLE(worker.as_raw_handle());
+    while !worker.is_finished() {
+        if control.process.exited() {
+            let _ = worker.join();
+            return;
+        }
+        // SAFETY: `worker` owns the thread handle until joined or dropped here.
+        if let Err(error) = unsafe { CancelSynchronousIo(handle) }
+            && error.code() != ERROR_NOT_FOUND.to_hresult()
+        {
+            isocast_diagnostics::diagnostic!("warn"; "capture helper pipe cancel: {error}");
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "capture helper pipe worker did not exit after kill; detaching and quarantining GPU generation"
+            );
+            control.owner.clone().quarantine();
+            return;
+        }
+        let wait_ms = remaining.min(Duration::from_millis(20)).as_millis().max(1) as u32;
+        let _ = unsafe { WaitForSingleObject(handle, wait_ms) };
+    }
+    let _ = worker.join();
 }
 
 impl Drop for IsolatedCapture {
@@ -218,13 +266,23 @@ fn open_generation(
             .spawn({
                 let control = control.clone();
                 move || {
+                    if let Err(error) = crate::native::video_thread() {
+                        isocast_diagnostics::diagnostic!("warn"; "WGC helper command scheduling: {error:#}");
+                    }
                     let result =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                             loop {
                                 match pending.recv_timeout(Duration::from_millis(50)) {
                                     Ok(message) => {
+                                        let stop = matches!(message, Message::Stop);
+                                        if !stop && control.stopping.load(Ordering::Acquire) {
+                                            continue;
+                                        }
+                                        if stop && control.process.exited() {
+                                            return Ok(());
+                                        }
                                         message.write(&mut input)?;
-                                        if matches!(message, Message::Stop) {
+                                        if stop {
                                             return Ok(());
                                         }
                                     }
@@ -249,7 +307,7 @@ fn open_generation(
                 }
             })?,
     );
-    let (started, ready) = mpsc::sync_channel(1);
+    let (started, ready) = mpsc::sync_channel(0);
     capture.receiver = Some(
         thread::Builder::new()
             .name("WGC helper frames".into())
@@ -258,6 +316,9 @@ fn open_generation(
                 let releases = Arc::downgrade(&releases);
                 let device = device.clone();
                 move || {
+                    if let Err(error) = crate::native::video_thread() {
+                        isocast_diagnostics::diagnostic!("warn"; "WGC helper frame scheduling: {error:#}");
+                    }
                     let mut started = Some(started);
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let start = |format: CaptureFormat, luid| -> Result<()> {
@@ -300,7 +361,7 @@ fn open_generation(
                     let error = control.failure.lock().clone().unwrap_or(error);
                     // Startup failures belong to the opener, not the source callback.
                     if let Some(started) = started {
-                        let _ = started.try_send(Err(error));
+                        let _ = started.send(Err(error));
                     } else if !control.stopping.load(Ordering::Acquire) {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             (sink.stopped)(error)
@@ -318,12 +379,17 @@ fn open_generation(
             luid: device.adapter_luid(),
         }))
         .map_err(|_| anyhow::anyhow!("capture helper Init channel failed"))?;
-    match ready.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let outcome = ready.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    // Drop `ready` before `capture` can drop and join `receiver`, so a
+    // concurrent rendezvous `started.send` returns Err instead of deadlocking.
+    drop(ready);
+    match outcome {
         Ok(Ok(format)) => Ok((capture, format)),
         Ok(Err(error)) => bail!("{error}"),
         Err(error) => {
             // Kill first, not after the graceful interval, on startup timeout.
             control.stopping.store(true, Ordering::Release);
+            let _ = releases.commands.try_send(Message::Stop);
             control.process.shutdown(false);
             drop(capture);
             Err(error).context("capture helper did not start before its deadline")
@@ -471,6 +537,13 @@ impl std::fmt::Display for TransportLost {
     }
 }
 
+fn is_helper_panic(error: &str) -> bool {
+    error == helper::HELPER_PANIC
+        || error
+            .strip_prefix("capture helper: ")
+            .is_some_and(|detail| detail == crate::capture::WORKER_PANIC)
+}
+
 fn receive(
     mut output: ChildStdout,
     device: &GraphicsDevice,
@@ -504,6 +577,9 @@ fn receive(
         nanos: 0,
     };
     loop {
+        if control.stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let message = match Message::read(&mut output) {
             Ok(message) => message,
             Err(_) if control.stopping.load(Ordering::Acquire) => return Ok(()),
@@ -522,11 +598,11 @@ fn receive(
         match message {
             Message::Frame(picture) => {
                 if control.stopping.load(Ordering::Acquire) {
-                    continue;
+                    return Ok(());
                 }
                 let (frame, at) = imports.frame(picture, device, control, releases)?;
                 if control.stopping.load(Ordering::Acquire) {
-                    continue;
+                    return Ok(());
                 }
                 control.stats.lock().delivered += 1;
                 (sink.frame)(frame, at);
@@ -551,6 +627,9 @@ fn receive(
             Message::Error(error) => {
                 if control.stopping.load(Ordering::Acquire) {
                     return Ok(());
+                }
+                if is_helper_panic(&error) {
+                    return Err(anyhow::anyhow!("{error}").context(TransportLost));
                 }
                 bail!("{error}");
             }

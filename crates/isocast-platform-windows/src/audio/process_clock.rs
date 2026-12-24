@@ -6,7 +6,7 @@
 //! it on a 10.000000 ms QPC timer (`+100,000` QPC ticks per 480 frames).
 //! 1. `EndpointClockMonitor` follows the target's active render endpoint (or
 //!    the default render endpoint for `ClockTarget::DefaultRender`), samples a
-//!    passive 200 ms shared loopback `IAudioClock` every 100 ms, and publishes
+//!    passive 200 ms shared loopback `IAudioCaptureClient` every 100 ms, and publishes
 //!    the QPC-per-frame step atomically so `RateFollower` resamples to QPC.
 //! 2. Before cumulative `|qpc_frames - endpoint_frames|` reaches 15 ms (`720`
 //!    frames, well inside Windows's ~35-40 ms initial wrap margin), the worker
@@ -24,12 +24,12 @@ use isocast_engine::{SAMPLE_RATE, Time};
 use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    IAudioCaptureClient, IAudioClient, IAudioClock, IMMDeviceEnumerator, eRender,
+    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, eRender,
 };
 use windows::Win32::System::Threading::WaitForMultipleObjects;
 
 use super::application::descendant_pids;
-use super::{ComAllocation, Session, State, default_id, enumerator, resolve};
+use super::{ComAllocation, ManualResetEvent, Session, State, default_id, enumerator, resolve};
 use crate::audio_apps::{self, AppEndpoint};
 use crate::native::{Apartment, Event};
 
@@ -57,15 +57,16 @@ const TEMPLATE_FRAMES: usize = 960; // 20 ms full verification window
 const COARSE_FRAMES: usize = 128; // 2.67 ms high-contrast coarse scan window
 const SILENCE_PEAK: f32 = 1e-5;
 const MAX_NORM_SAD: f32 = 0.02;
+const MAX_TIE_CANDIDATES: usize = 64;
 
 const POLL_MS: u32 = 100;
 const ENDPOINT_SCAN_TICKS: u32 = 5;
 const MULTIPLE_ENDPOINT_STREAK: u32 = 3;
 const PASSIVE_BUFFER_100NS: i64 = 2_000_000;
-const HISTORY: usize = 64;
-const MAX_RATE_PPM: f64 = 200e-6;
-const MAX_STEP_ANOMALY_SEC: f64 = 0.002;
-const MIN_SPAN_SEC: f64 = 0.4;
+const HISTORY: usize = 128;
+const MAX_RATE_PPM: f64 = 1000e-6;
+const MAX_STEP_ANOMALY_SEC: f64 = 0.0005;
+const MIN_SPAN_SEC: f64 = 2.0;
 
 pub(super) struct MtaSession(pub(super) Session);
 
@@ -75,7 +76,8 @@ pub(super) struct MtaSession(pub(super) Session);
 // MTA via `Apartment::new()` (`CoIncrementMTAUsage` keeps the MTA alive).
 unsafe impl Send for MtaSession {}
 
-pub(super) type ProcessSessionOpener = Arc<dyn Fn() -> Result<MtaSession> + Send + Sync>;
+pub(super) type ProcessSessionOpener =
+    Arc<dyn Fn(&ManualResetEvent) -> Result<MtaSession> + Send + Sync>;
 
 /// Endpoint-selection mode for a synthetic-QPC process-loopback stream.
 #[derive(Clone, Debug)]
@@ -131,13 +133,16 @@ impl Drop for LiveExcludeGuard {
     }
 }
 
-fn check_exclude_non_default_warning(root_pid: u32) -> Option<String> {
+fn check_exclude_non_default_warning(
+    devices: &IMMDeviceEnumerator,
+    root_pid: u32,
+) -> Option<String> {
     let mut excluded = descendant_pids(root_pid);
     let own = std::process::id();
     if !excluded.contains(&own) {
         excluded.extend(descendant_pids(own));
     }
-    audio_apps::non_default_output_warning(&excluded)
+    audio_apps::non_default_output_warning(devices, &excluded)
         .ok()
         .flatten()
 }
@@ -158,17 +163,21 @@ pub(super) struct EndpointRateEstimator {
 }
 
 impl EndpointRateEstimator {
+    #[cfg(test)]
     pub(super) fn new(clock_freq: u64) -> Self {
+        Self::with_delta(clock_freq, 0.0)
+    }
+
+    pub(super) fn with_delta(clock_freq: u64, initial_delta: f64) -> Self {
         Self {
             clock_freq,
             ring: [ClockSample::default(); HISTORY],
             start: 0,
             len: 0,
-            delta: 0.0,
+            delta: initial_delta.clamp(-MAX_RATE_PPM, MAX_RATE_PPM),
         }
     }
 
-    #[cfg(test)]
     pub(super) fn delta(&self) -> f64 {
         self.delta
     }
@@ -288,18 +297,26 @@ impl ProcessTimeline {
                 start
             }
             Some(previous) => {
-                let advance = u64::from(self.prev_frames).saturating_add(gap);
-                let next = previous + i128::from(advance) * i128::from(frame_units);
+                // `gap` is measured directly in QPC time, so advance it at the
+                // nominal rate rather than the endpoint's drifted frame rate.
+                let next = previous
+                    + i128::from(self.prev_frames) * i128::from(frame_units)
+                    + i128::from(gap) * i128::from(NOMINAL_FRAME_UNITS);
                 self.units = Some(next);
                 next
             }
         };
         self.prev_frames = frames;
         let ratio_minus_one = (frame_units as f64 / NOMINAL_FRAME_UNITS as f64) - 1.0;
-        let total_frames = u64::from(frames).saturating_add(gap);
-        self.drift_frames += (total_frames as f64) * ratio_minus_one;
-        self.frames_since_attempt = self.frames_since_attempt.saturating_add(total_frames);
-        Time::from_nanos((current / UNIT_PER_NS) as i64)
+        // Omit QPC-measured gaps from `drift_frames` so a long idle pause
+        // cannot trip `UNREPORTED_WRAP_THRESHOLD_FRAMES` before splicing.
+        self.drift_frames += f64::from(frames) * ratio_minus_one;
+        self.frames_since_attempt = self
+            .frames_since_attempt
+            .saturating_add(u64::from(frames).saturating_add(gap));
+        Time::from_nanos(
+            (current / UNIT_PER_NS).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        )
     }
 
     pub(super) fn drift_frames(&self) -> f64 {
@@ -324,10 +341,34 @@ impl ProcessTimeline {
         self.frames_since_attempt = 0;
     }
 
+    /// Advance the timeline past the previous packet and an estimated
+    /// `gap`-frame hole (at nominal QPC rate) without inflating `drift_frames`.
+    /// Returns the timestamp where the next emitted packet will begin.
+    pub(super) fn advance_gap(&mut self, gap: u64, frame_units: u64) -> Option<Time> {
+        let previous = self.units?;
+        let next = previous
+            + i128::from(self.prev_frames) * i128::from(frame_units)
+            + i128::from(gap) * i128::from(NOMINAL_FRAME_UNITS);
+        self.units = Some(next);
+        self.prev_frames = 0;
+        Some(Time::from_nanos(
+            (next / UNIT_PER_NS).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+        ))
+    }
+
     pub(super) fn reset_drift(&mut self) {
         self.drift_frames = 0.0;
         self.frames_since_attempt = 0;
         self.unspliced_warned = false;
+    }
+}
+
+/// Signed frame offset `round((new_end_qpc - old_end_qpc) * 48_000)` between
+/// the standby and active ring tails.
+pub(super) fn qpc_tail_diff_frames(old_end_qpc: Option<Time>, new_end_qpc: Option<Time>) -> i64 {
+    match (old_end_qpc, new_end_qpc) {
+        (Some(old_end), Some(new_end)) => new_end.ticks_since(old_end, SAMPLE_RATE),
+        _ => 0,
     }
 }
 
@@ -352,6 +393,7 @@ pub(super) fn align_splice(
     old_stereo: &[f32],
     new_stereo: &[f32],
     expected_drift_frames: i64,
+    qpc_diff_frames: i64,
     allow_silent: bool,
     at_limit: bool,
 ) -> SpliceDecision {
@@ -364,12 +406,13 @@ pub(super) fn align_splice(
             SpliceDecision::NeedMoreFrames
         };
     }
-    let k_exp = (m_o as i64) - (m_n as i64) - expected_drift_frames;
-    let max_new = new_stereo.iter().fold(0.0_f32, |a, &s| a.max(s.abs()));
+    let k_exp = (m_o as i64)
+        .saturating_sub(m_n as i64)
+        .saturating_sub(expected_drift_frames)
+        .saturating_add(qpc_diff_frames);
+    let max_new = max_abs(new_stereo);
     let tail_start = m_o.saturating_sub(m_n + MAX_LEAD_FRAMES);
-    let max_old_tail = old_stereo[tail_start * 2..]
-        .iter()
-        .fold(0.0_f32, |a, &s| a.max(s.abs()));
+    let max_old_tail = max_abs(&old_stereo[tail_start * 2..]);
 
     // Both streams are silent across the overlap window: wait up to 3 s for an
     // audible feature so intermittent speech/beats/chirps lock with 0-sample
@@ -384,6 +427,16 @@ pub(super) fn align_splice(
             next_new_frame,
             lag_frames: (next_new_frame as i64) - (m_n as i64),
             silent: true,
+        };
+    }
+    if max_old_tail.max(max_abs(&old_stereo[..tail_start * 2])) <= SILENCE_PEAK {
+        // `new_stereo` is audible while all of `old_stereo` is silent (e.g.
+        // `new` leads `old` past 30 ms or `old` stalled); avoid scanning every
+        // offset into a guaranteed tie at norm_sad == 1.0.
+        return if at_limit {
+            SpliceDecision::Failed { best_norm_sad: 1.0 }
+        } else {
+            SpliceDecision::NeedMoreFrames
         };
     }
 
@@ -416,19 +469,11 @@ pub(super) fn align_splice(
     if best_l1 <= min_template_l1 {
         // Audio is just entering the boundary tail; wait a packet or two for it
         // to enter the usable template region.
-        if !at_limit {
-            return SpliceDecision::NeedMoreFrames;
-        }
-        if max_new <= SILENCE_PEAK && max_old_tail <= SILENCE_PEAK {
-            let k = k_exp.clamp(0, (m_o - 1) as i64) as usize;
-            let next_new_frame = m_o - k;
-            return SpliceDecision::Matched {
-                next_new_frame,
-                lag_frames: (next_new_frame as i64) - (m_n as i64),
-                silent: true,
-            };
-        }
-        return SpliceDecision::Failed { best_norm_sad: 1.0 };
+        return if at_limit {
+            SpliceDecision::Failed { best_norm_sad: 1.0 }
+        } else {
+            SpliceDecision::NeedMoreFrames
+        };
     }
 
     let template = &new_stereo[best_t_off * 2..(best_t_off + TEMPLATE_FRAMES) * 2];
@@ -451,75 +496,112 @@ pub(super) fn align_splice(
     let coarse = &template[coarse_off * 2..(coarse_off + COARSE_FRAMES) * 2];
     let max_k = m_o - TEMPLATE_FRAMES;
 
+    let k_target = k_exp.saturating_add(best_t_off as i64);
+    let tie_tol = best_l1 * 1e-5 + 1e-7;
+    let match_cap = best_l1 * MAX_NORM_SAD + tie_tol;
+    let flat_template = best_diff <= best_l1 * 1e-6;
+    if flat_template {
+        let dc_tol = (best_l1 / (TEMPLATE_FRAMES * 2) as f32) * 1e-5 + 1e-7;
+        if is_flat_stereo(old_stereo, dc_tol) && is_flat_stereo(new_stereo, dc_tol) {
+            let k = k_target.clamp(0, max_k as i64) as usize;
+            let slice_f = &old_stereo[k * 2..(k + TEMPLATE_FRAMES) * 2];
+            let norm_sad = sad_bounded(slice_f, template, f32::INFINITY) / best_l1;
+            if norm_sad > MAX_NORM_SAD {
+                return if at_limit {
+                    SpliceDecision::Failed {
+                        best_norm_sad: norm_sad,
+                    }
+                } else {
+                    SpliceDecision::NeedMoreFrames
+                };
+            }
+            let next_new_frame = m_o + best_t_off - k;
+            return SpliceDecision::Matched {
+                next_new_frame,
+                lag_frames: (next_new_frame as i64) - (m_n as i64),
+                silent: false,
+            };
+        }
+    }
+
     // Stage 1: exact-integer scan with the 128-frame sub-block, then Stage 2
     // full 960-frame verification on every candidate near the Stage 1 floor.
     let mut coarse_min = f32::MAX;
     let mut best_k = 0;
-    // First pass finds coarse_min without allocating.
+    // First pass finds coarse_min without allocating. Since `coarse` is a
+    // sub-slice of `template`, `c_sad <= full_sad`, so offsets past `match_cap`
+    // cannot pass `MAX_NORM_SAD` when `!at_limit`.
     for k in 0..=max_k {
         let slice = &old_stereo[(k + coarse_off) * 2..(k + coarse_off + COARSE_FRAMES) * 2];
-        let mut sad = 0.0_f32;
-        for i in 0..coarse.len() {
-            sad += (slice[i] - coarse[i]).abs();
-            if sad > coarse_min * 4.0 + 1e-4 {
-                break;
-            }
-        }
+        let limit = if at_limit {
+            coarse_min
+        } else {
+            coarse_min.min(match_cap)
+        };
+        let sad = sad_bounded(slice, coarse, limit);
         if sad < coarse_min {
             coarse_min = sad;
             best_k = k;
         }
     }
+    if !at_limit && coarse_min > match_cap {
+        return SpliceDecision::NeedMoreFrames;
+    }
 
-    let coarse_gate = (coarse_min * 4.0)
+    let mut coarse_gate = (coarse_min * 4.0)
         .max(best_l1 * (COARSE_FRAMES as f32 / TEMPLATE_FRAMES as f32) * MAX_NORM_SAD);
-    let k_target = k_exp + best_t_off as i64;
+    if !at_limit {
+        coarse_gate = coarse_gate.min(match_cap);
+    }
     let mut full_min = f32::MAX;
-    let mut best_overlap: Option<f32> = None;
-    let tie_tol = best_l1 * 1e-5 + 1e-7;
+    let mut ties = [0_usize; MAX_TIE_CANDIDATES];
+    let mut tie_start = 0_usize;
+    let mut tie_len = 0_usize;
     for k in 0..=max_k {
         let slice_c = &old_stereo[(k + coarse_off) * 2..(k + coarse_off + COARSE_FRAMES) * 2];
-        let mut c_sad = 0.0_f32;
-        for i in 0..coarse.len() {
-            c_sad += (slice_c[i] - coarse[i]).abs();
-            if c_sad > coarse_gate {
-                break;
-            }
-        }
-        if c_sad > coarse_gate {
+        if sad_bounded(slice_c, coarse, coarse_gate) > coarse_gate {
             continue;
         }
         let slice_f = &old_stereo[k * 2..(k + TEMPLATE_FRAMES) * 2];
-        let mut sad = 0.0_f32;
-        let cutoff = full_min + tie_tol;
-        for i in 0..template.len() {
-            sad += (slice_f[i] - template[i]).abs();
-            if sad > cutoff {
-                break;
-            }
+        let cutoff = if at_limit {
+            full_min + tie_tol
+        } else {
+            (full_min + tie_tol).min(match_cap)
+        };
+        let sad = sad_bounded(slice_f, template, cutoff);
+        if sad > cutoff {
+            continue;
         }
         if sad + tie_tol < full_min {
             full_min = sad;
             best_k = k;
-            best_overlap = None;
+            tie_start = 0;
+            if sad <= match_cap {
+                ties[0] = k;
+                tie_len = 1;
+            } else {
+                tie_len = 0;
+            }
         } else if (sad - full_min).abs() <= tie_tol {
-            let cur_ov = *best_overlap.get_or_insert_with(|| {
-                overlap_mean_sad(
-                    old_stereo,
-                    new_stereo,
-                    best_k as isize - best_t_off as isize,
-                )
-            });
-            let cand_ov =
-                overlap_mean_sad(old_stereo, new_stereo, k as isize - best_t_off as isize);
-            let ov_tol = 1e-6;
-            if cand_ov + ov_tol < cur_ov
-                || ((cand_ov - cur_ov).abs() <= ov_tol
-                    && (k as i64 - k_target).abs() < (best_k as i64 - k_target).abs())
-            {
-                full_min = full_min.min(sad);
-                best_k = k;
-                best_overlap = Some(cand_ov);
+            if sad < full_min {
+                full_min = sad;
+            }
+            if sad <= match_cap {
+                if flat_template {
+                    if (k as i64).abs_diff(k_target) < (best_k as i64).abs_diff(k_target) {
+                        best_k = k;
+                    }
+                } else if tie_len < MAX_TIE_CANDIDATES {
+                    ties[(tie_start + tie_len) % MAX_TIE_CANDIDATES] = k;
+                    tie_len += 1;
+                } else if (k as i64).abs_diff(k_target)
+                    < (ties[tie_start] as i64).abs_diff(k_target)
+                {
+                    // `k` increases strictly, so the oldest slot is always the
+                    // farthest candidate on the left whenever `k` is closer.
+                    ties[tie_start] = k;
+                    tie_start = (tie_start + 1) % MAX_TIE_CANDIDATES;
+                }
             }
         }
     }
@@ -534,6 +616,35 @@ pub(super) fn align_splice(
             SpliceDecision::NeedMoreFrames
         };
     }
+    if !flat_template && tie_len > 0 {
+        if tie_len == 1 {
+            best_k = ties[tie_start];
+        } else {
+            let ov_tol = 1e-6_f32;
+            let mut best_ov = f32::INFINITY;
+            for i in 0..tie_len {
+                let k = ties[(tie_start + i) % MAX_TIE_CANDIDATES];
+                let max_mean = if best_ov.is_finite() {
+                    best_ov + ov_tol
+                } else {
+                    f32::INFINITY
+                };
+                let cand_ov = overlap_mean_sad(
+                    old_stereo,
+                    new_stereo,
+                    k as isize - best_t_off as isize,
+                    max_mean,
+                );
+                if cand_ov + ov_tol < best_ov
+                    || ((cand_ov - best_ov).abs() <= ov_tol
+                        && (k as i64).abs_diff(k_target) < (best_k as i64).abs_diff(k_target))
+                {
+                    best_ov = cand_ov;
+                    best_k = k;
+                }
+            }
+        }
+    }
     let next_new_frame = m_o + best_t_off - best_k;
     SpliceDecision::Matched {
         next_new_frame,
@@ -542,11 +653,72 @@ pub(super) fn align_splice(
     }
 }
 
+fn max_abs(samples: &[f32]) -> f32 {
+    let (chunks, tail) = samples.as_chunks::<4>();
+    let mut acc = [0.0_f32; 4];
+    for c in chunks {
+        acc[0] = acc[0].max(c[0].abs());
+        acc[1] = acc[1].max(c[1].abs());
+        acc[2] = acc[2].max(c[2].abs());
+        acc[3] = acc[3].max(c[3].abs());
+    }
+    let mut out = acc[0].max(acc[1]).max(acc[2].max(acc[3]));
+    for &s in tail {
+        out = out.max(s.abs());
+    }
+    out
+}
+
+fn is_flat_stereo(samples: &[f32], tol: f32) -> bool {
+    let frames = samples.as_chunks::<2>().0;
+    let Some(&[l0, r0]) = frames.first() else {
+        return true;
+    };
+    frames
+        .iter()
+        .all(|&[l, r]| (l - l0).abs() <= tol && (r - r0).abs() <= tol)
+}
+
+/// Sum of absolute differences using four independent accumulators so strict
+/// IEEE-754 ordering does not serialize every add, stopping every 32 samples
+/// once `limit` is exceeded.
+fn sad_bounded(a: &[f32], b: &[f32], limit: f32) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let (ab, at) = a.as_chunks::<32>();
+    let (bb, bt) = b.as_chunks::<32>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        for (xc, yc) in x.as_chunks::<4>().0.iter().zip(y.as_chunks::<4>().0.iter()) {
+            s0 += (xc[0] - yc[0]).abs();
+            s1 += (xc[1] - yc[1]).abs();
+            s2 += (xc[2] - yc[2]).abs();
+            s3 += (xc[3] - yc[3]).abs();
+        }
+        let sum = (s0 + s1) + (s2 + s3);
+        if sum > limit {
+            return sum;
+        }
+    }
+    let (ac, ar) = at.as_chunks::<4>();
+    let (bc, br) = bt.as_chunks::<4>();
+    for (xc, yc) in ac.iter().zip(bc.iter()) {
+        s0 += (xc[0] - yc[0]).abs();
+        s1 += (xc[1] - yc[1]).abs();
+        s2 += (xc[2] - yc[2]).abs();
+        s3 += (xc[3] - yc[3]).abs();
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in ar.iter().zip(br.iter()) {
+        sum += (x - y).abs();
+    }
+    sum
+}
+
 /// Mean per-sample absolute error across the entire shared overlap of `old_stereo`
 /// and `new_stereo` for a periodic tie candidate (`frame j` of `new` aligned to
 /// `frame j + shift` of `old`), preferring candidates whose energy onset/offset
 /// matches outside the 20 ms steady-state template.
-fn overlap_mean_sad(old_stereo: &[f32], new_stereo: &[f32], shift: isize) -> f32 {
+fn overlap_mean_sad(old_stereo: &[f32], new_stereo: &[f32], shift: isize, max_mean: f32) -> f32 {
     let m_o = (old_stereo.len() / 2) as isize;
     let m_n = (new_stereo.len() / 2) as isize;
     let new_begin = (-shift).max(0);
@@ -558,11 +730,13 @@ fn overlap_mean_sad(old_stereo: &[f32], new_stereo: &[f32], shift: isize) -> f32
     let old_begin = (new_begin + shift) as usize;
     let n_slice = &new_stereo[new_begin as usize * 2..new_end as usize * 2];
     let o_slice = &old_stereo[old_begin * 2..(old_begin + count) * 2];
-    let mut sad = 0.0_f32;
-    for i in 0..n_slice.len() {
-        sad += (o_slice[i] - n_slice[i]).abs();
-    }
-    sad / (count * 2) as f32
+    let denom = (count * 2) as f32;
+    let limit = if max_mean.is_finite() {
+        max_mean * denom
+    } else {
+        f32::INFINITY
+    };
+    sad_bounded(o_slice, n_slice, limit) / denom
 }
 
 /// Pre-allocated rolling overlap buffers for zero-allocation packet-thread splicing.
@@ -635,6 +809,30 @@ impl SpliceBuffer {
         self.standby_total_frames = 0;
     }
 
+    /// Drop non-contiguous standby PCM after a standby gap while keeping
+    /// `standby_total_frames` so the 4 s wait ceiling still terminates.
+    pub(super) fn clear_standby_ring(&mut self) {
+        self.new_head = 0;
+        self.new_len = 0;
+    }
+
+    /// Drop both overlap rings after an active gap without resetting
+    /// `standby_total_frames`.
+    pub(super) fn clear_rings_on_gap(&mut self) {
+        self.old_head = 0;
+        self.old_len = 0;
+        self.clear_standby_ring();
+    }
+
+    /// Finish a failed splice by clearing stale active history, resetting the
+    /// standby ring, and setting any estimated duplicate-frame skip.
+    pub(super) fn commit_failed(&mut self, skip_frames: usize) {
+        self.old_head = 0;
+        self.old_len = 0;
+        self.skip_frames = skip_frames;
+        self.reset_standby();
+    }
+
     pub(super) fn push_standby(&mut self, stereo: &[f32]) -> bool {
         let frames = stereo.len() / 2;
         if self.standby_total_frames + frames > MAX_WAIT_FRAMES + NEW_BUF_CAP_FRAMES {
@@ -653,10 +851,19 @@ impl SpliceBuffer {
         true
     }
 
-    pub(super) fn try_align(&mut self, expected_drift_frames: i64) -> SpliceDecision {
+    pub(super) fn try_align(
+        &mut self,
+        expected_drift_frames: i64,
+        qpc_diff_frames: i64,
+    ) -> SpliceDecision {
         let m_n = self.new_len;
+        let at_limit = self.standby_total_frames >= MAX_WAIT_FRAMES;
         if m_n < MIN_OVERLAP_FRAMES {
-            return SpliceDecision::NeedMoreFrames;
+            return if at_limit {
+                SpliceDecision::Failed { best_norm_sad: 1.0 }
+            } else {
+                SpliceDecision::NeedMoreFrames
+            };
         }
         let m_o = self.old_len;
         let o_start = (self.old_head + OLD_HIST_FRAMES - m_o) % OLD_HIST_FRAMES;
@@ -679,8 +886,9 @@ impl SpliceBuffer {
             &self.old_flat[..m_o * 2],
             &self.new_flat[..m_n * 2],
             expected_drift_frames,
+            qpc_diff_frames,
             self.standby_total_frames >= SILENT_FALLBACK_FRAMES,
-            self.standby_total_frames >= MAX_WAIT_FRAMES,
+            at_limit,
         )
     }
 
@@ -745,7 +953,12 @@ struct PassiveEndpointClock {
 }
 
 impl PassiveEndpointClock {
-    fn open(enumerator: &IMMDeviceEnumerator, id: &str, label: &str) -> Result<Self> {
+    fn open(
+        enumerator: &IMMDeviceEnumerator,
+        id: &str,
+        label: &str,
+        initial_delta: f64,
+    ) -> Result<Self> {
         let identity = resolve(enumerator, eRender, id)?;
         let client: IAudioClient = unsafe {
             identity
@@ -776,7 +989,6 @@ impl PassiveEndpointClock {
         }
         .with_context(|| format!("initialize passive loopback clock on {:?}", identity.name))?;
         let capture: IAudioCaptureClient = unsafe { client.GetService() }?;
-        let _clock: IAudioClock = unsafe { client.GetService() }?;
         unsafe { client.Start() }?;
         isocast_diagnostics::diagnostic!("info";
             "{label}: following render endpoint {:?} ({})",
@@ -786,7 +998,7 @@ impl PassiveEndpointClock {
             id: identity.id,
             client,
             capture,
-            estimator: EndpointRateEstimator::new(u64::from(sample_rate)),
+            estimator: EndpointRateEstimator::with_delta(u64::from(sample_rate), initial_delta),
         })
     }
 
@@ -811,6 +1023,9 @@ impl PassiveEndpointClock {
                     Some(&mut qpc),
                 )
             }?;
+            if frames == 0 {
+                break;
+            }
             unsafe { self.capture.ReleaseBuffer(frames) }?;
             if flags & (AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32) == 0 && qpc != 0 {
                 latest = Some((pos, qpc));
@@ -868,7 +1083,12 @@ impl SharedProcessClock {
         if !self.standby_ready.swap(false, Ordering::AcqRel) {
             return None;
         }
-        let got = self.standby_rx.lock().unwrap().try_recv().ok();
+        let got = self
+            .standby_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_recv()
+            .ok();
         if got.is_some() {
             self.standby_in_flight.store(false, Ordering::Release);
         }
@@ -912,9 +1132,17 @@ impl SharedProcessClock {
     }
 }
 
+struct WakeOnDrop(Arc<State>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.data.signal();
+    }
+}
+
 pub(super) struct ProcessClock {
     shared: Arc<SharedProcessClock>,
-    stop: Arc<Event>,
+    stop: Arc<ManualResetEvent>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -925,7 +1153,7 @@ impl ProcessClock {
         state: Arc<State>,
         strict_start: bool,
     ) -> Result<Self> {
-        let stop = Arc::new(Event::new()?);
+        let stop = Arc::new(ManualResetEvent::new()?);
         let cmd_wake = Arc::new(Event::new()?);
         let (cmd_tx, cmd_rx) = mpsc::sync_channel(16);
         let (standby_tx, standby_rx) = mpsc::sync_channel(1);
@@ -943,18 +1171,29 @@ impl ProcessClock {
         let worker = thread::Builder::new()
             .name("Windows app-audio clock".into())
             .spawn(move || {
-                let _ = clock_worker(
-                    target,
-                    opener,
-                    worker_shared,
-                    worker_stop,
-                    cmd_wake,
-                    cmd_rx,
-                    standby_tx,
-                    state,
-                    strict_start,
-                    tx,
-                );
+                let guard_state = state.clone();
+                let _wake = WakeOnDrop(guard_state.clone());
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    clock_worker(
+                        target,
+                        opener,
+                        worker_shared,
+                        worker_stop,
+                        cmd_wake,
+                        cmd_rx,
+                        standby_tx,
+                        state,
+                        strict_start,
+                        tx,
+                    )
+                }));
+                if result.is_err() {
+                    guard_state.clock_failures.fetch_add(1, Ordering::Relaxed);
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "Windows app-audio clock worker panicked"
+                    );
+                }
             })?;
         match rx.recv() {
             Ok(Ok(())) => Ok(Self {
@@ -983,7 +1222,9 @@ impl ProcessClock {
 impl Drop for ProcessClock {
     fn drop(&mut self) {
         self.stop.signal();
-        if let Some(worker) = self.worker.take() {
+        if let Some(worker) = self.worker.take()
+            && worker.thread().id() != thread::current().id()
+        {
             let _ = worker.join();
         }
     }
@@ -1093,7 +1334,7 @@ fn query_desired_endpoint(
             if !tree.contains(root_pid) {
                 tree.push(*root_pid);
             }
-            match audio_apps::app_endpoint(identity, &tree)? {
+            match audio_apps::app_endpoint_with(enumerator, identity, &tree)? {
                 AppEndpoint::Default => {
                     Ok(DesiredEndpoint::Single(default_id(enumerator, eRender)?))
                 }
@@ -1107,10 +1348,12 @@ fn query_desired_endpoint(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_endpoint_decision(
-    enumerator: &IMMDeviceEnumerator,
+    devices: &mut IMMDeviceEnumerator,
     label: &str,
     passive: &mut Option<PassiveEndpointClock>,
+    cached_deltas: &mut HashMap<String, f64>,
     shared: &SharedProcessClock,
     state: &State,
     clock_error_warned: &mut bool,
@@ -1130,26 +1373,37 @@ fn apply_endpoint_decision(
     if passive.as_ref().map(|p| p.id.as_str()) == desired.as_deref() {
         return;
     }
-    *passive = None;
+    if let Some(prev) = passive.take() {
+        cached_deltas.insert(prev.id.clone(), prev.estimator.delta());
+    }
     match desired {
-        Some(id) => match PassiveEndpointClock::open(enumerator, &id, label) {
-            Ok(clock) => {
-                *clock_error_warned = false;
-                *passive = Some(clock);
-            }
-            Err(err) => {
-                state.clock_failures.fetch_add(1, Ordering::Relaxed);
-                if !*clock_error_warned {
-                    *clock_error_warned = true;
-                    isocast_diagnostics::diagnostic!("warn";
-                        "{label}: passive render endpoint clock open failed: {err:#}"
-                    );
+        Some(id) => {
+            let initial_delta = cached_deltas.get(&id).copied().unwrap_or(0.0);
+            match PassiveEndpointClock::open(devices, &id, label, initial_delta) {
+                Ok(clock) => {
+                    *clock_error_warned = false;
+                    shared
+                        .frame_units
+                        .store(clock.estimator.frame_units(), Ordering::Relaxed);
+                    *passive = Some(clock);
                 }
-                shared
-                    .frame_units
-                    .store(NOMINAL_FRAME_UNITS, Ordering::Relaxed);
+                Err(err) => {
+                    state.clock_failures.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(fresh) = enumerator() {
+                        *devices = fresh;
+                    }
+                    if !*clock_error_warned {
+                        *clock_error_warned = true;
+                        isocast_diagnostics::diagnostic!("warn";
+                            "{label}: passive render endpoint clock open failed: {err:#}"
+                        );
+                    }
+                    shared
+                        .frame_units
+                        .store(NOMINAL_FRAME_UNITS, Ordering::Relaxed);
+                }
             }
-        },
+        }
         None => {
             shared
                 .frame_units
@@ -1163,7 +1417,7 @@ fn clock_worker(
     target: ClockTarget,
     opener: Option<ProcessSessionOpener>,
     shared: Arc<SharedProcessClock>,
-    stop: Arc<Event>,
+    stop: Arc<ManualResetEvent>,
     cmd_wake: Arc<Event>,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     standby_tx: mpsc::SyncSender<Option<MtaSession>>,
@@ -1179,7 +1433,7 @@ fn clock_worker(
             return Ok(());
         }
     };
-    let enumerator = match enumerator() {
+    let mut devices = match enumerator() {
         Ok(e) => e,
         Err(err) => {
             let _ = ready.send(Err(err));
@@ -1187,6 +1441,7 @@ fn clock_worker(
         }
     };
     let mut passive: Option<PassiveEndpointClock> = None;
+    let mut cached_deltas: HashMap<String, f64> = HashMap::new();
     let mut tracker = EndpointTracker::new();
     let mut clock_error_warned = false;
     let mut non_default_warned = false;
@@ -1196,7 +1451,7 @@ fn clock_worker(
         root_pid,
     } = &target
     {
-        let initial_warn = check_exclude_non_default_warning(*root_pid);
+        let initial_warn = check_exclude_non_default_warning(&devices, *root_pid);
         if let Some(msg) = &initial_warn {
             non_default_warned = true;
             isocast_diagnostics::diagnostic!("warn"; "{label}: {msg}");
@@ -1208,12 +1463,13 @@ fn clock_worker(
         drop(map);
         _live_exclude_guard.key = Some(exclude_key.clone());
     }
-    match query_desired_endpoint(&enumerator, &target) {
+    match query_desired_endpoint(&devices, &target) {
         Ok(initial) => match tracker.startup(strict_start, initial) {
             Ok(decision) => apply_endpoint_decision(
-                &enumerator,
+                &mut devices,
                 label,
                 &mut passive,
+                &mut cached_deltas,
                 &shared,
                 &state,
                 &mut clock_error_warned,
@@ -1226,6 +1482,9 @@ fn clock_worker(
         },
         Err(err) => {
             state.clock_failures.fetch_add(1, Ordering::Relaxed);
+            if let Ok(fresh) = enumerator() {
+                devices = fresh;
+            }
             clock_error_warned = true;
             isocast_diagnostics::diagnostic!("warn";
                 "{label}: could not query render endpoint clock at startup: {err:#}"
@@ -1236,32 +1495,44 @@ fn clock_worker(
         return Ok(());
     }
 
-    let handles = [stop.handle(), cmd_wake.handle()];
+    let handles = [stop.handle(), state.stop.handle(), cmd_wake.handle()];
     let mut tick: u32 = 0;
     loop {
-        if state.stopping.load(Ordering::Acquire) {
+        if state.stopping.load(Ordering::Acquire) || stop.is_signaled() {
             return Ok(());
         }
         let wait = unsafe { WaitForMultipleObjects(&handles, false, POLL_MS) };
-        if wait == WAIT_OBJECT_0 {
+        if wait == WAIT_OBJECT_0 || wait.0 == WAIT_OBJECT_0.0 + 1 {
             return Ok(());
         }
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 WorkerCommand::OpenStandby => {
-                    let opened = opener.as_ref().and_then(|open| match open() {
+                    if state.stopping.load(Ordering::Acquire) || stop.is_signaled() {
+                        if standby_tx.send(None).is_ok() {
+                            shared.standby_ready.store(true, Ordering::Release);
+                            state.data.signal();
+                        }
+                        return Ok(());
+                    }
+                    let opened = opener.as_ref().and_then(|open| match open(&stop) {
                         Ok(session) => Some(session),
                         Err(err) => {
-                            state.standby_failures.fetch_add(1, Ordering::Relaxed);
-                            isocast_diagnostics::diagnostic!("warn";
-                                "{label}: standby session open failed: {err:#}"
-                            );
+                            if !state.stopping.load(Ordering::Acquire) && !stop.is_signaled() {
+                                state.standby_failures.fetch_add(1, Ordering::Relaxed);
+                                isocast_diagnostics::diagnostic!("warn";
+                                    "{label}: standby session open failed: {err:#}"
+                                );
+                            }
                             None
                         }
                     });
                     if standby_tx.send(opened).is_ok() {
                         shared.standby_ready.store(true, Ordering::Release);
                         state.data.signal();
+                    }
+                    if state.stopping.load(Ordering::Acquire) || stop.is_signaled() {
+                        return Ok(());
                     }
                 }
                 WorkerCommand::DropSession { session, reason } => {
@@ -1323,7 +1594,7 @@ fn clock_worker(
                 root_pid,
             } = &target
             {
-                let warn = check_exclude_non_default_warning(*root_pid);
+                let warn = check_exclude_non_default_warning(&devices, *root_pid);
                 if let Some(msg) = &warn
                     && !non_default_warned
                 {
@@ -1334,13 +1605,14 @@ fn clock_worker(
                     entry.1 = warn;
                 }
             }
-            match query_desired_endpoint(&enumerator, &target) {
+            match query_desired_endpoint(&devices, &target) {
                 Ok(scan) => {
                     let decision = tracker.observe(scan);
                     apply_endpoint_decision(
-                        &enumerator,
+                        &mut devices,
                         label,
                         &mut passive,
+                        &mut cached_deltas,
                         &shared,
                         &state,
                         &mut clock_error_warned,
@@ -1349,6 +1621,9 @@ fn clock_worker(
                 }
                 Err(err) => {
                     state.clock_failures.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(fresh) = enumerator() {
+                        devices = fresh;
+                    }
                     if !clock_error_warned {
                         clock_error_warned = true;
                         isocast_diagnostics::diagnostic!("warn";
@@ -1362,7 +1637,12 @@ fn clock_worker(
             match clock.poll() {
                 Ok(units) => shared.frame_units.store(units, Ordering::Relaxed),
                 Err(err) => {
-                    passive = None;
+                    if let Some(prev) = passive.take() {
+                        cached_deltas.insert(prev.id.clone(), prev.estimator.delta());
+                    }
+                    if let Ok(fresh) = enumerator() {
+                        devices = fresh;
+                    }
                     shared
                         .frame_units
                         .store(NOMINAL_FRAME_UNITS, Ordering::Relaxed);
@@ -1434,7 +1714,7 @@ mod tests {
             }
             assert!((est.delta() * 1e6 - target_ppm).abs() < 0.25);
             let (resume_qpc, resume_pos) = (qpc, pos);
-            for step in 1..=20_i64 {
+            for step in 1..=30_i64 {
                 let p = resume_pos + (step as u64) * (freq / 10);
                 let q = (resume_qpc as f64 + (step as f64 * 0.1) * 1e7 * (1.0 + target_ppm * 1e-6))
                     .round() as u64;
@@ -1445,15 +1725,155 @@ mod tests {
     }
 
     #[test]
-    fn estimator_clamps_extreme_drift_to_rate_follower_bound() {
+    fn estimator_clamps_extreme_drift_and_rejects_short_spans_and_1ms_steps() {
         let freq = 384_000_u64;
         let mut est = EndpointRateEstimator::new(freq);
-        for step in 0..20_u64 {
+        for step in 0..30_u64 {
             let pos = step * (freq / 10);
-            let qpc = 1_000_000_000 + (step as f64 * 1_000_350.0).round() as u64;
+            let qpc = 1_000_000_000 + (step as f64 * 1_001_500.0).round() as u64;
             est.observe(pos, qpc);
+            if step == 10 {
+                assert_eq!(est.delta(), 0.0);
+            }
         }
         assert_eq!(est.delta(), MAX_RATE_PPM);
+
+        // A 1 ms USB clock step resets the regression window instead of
+        // swinging the published rate.
+        let mut stepped = EndpointRateEstimator::new(freq);
+        for step in 0..60_u64 {
+            let pos = step * (freq / 10);
+            let jump = if step >= 35 { 10_000 } else { 0 };
+            let qpc = 1_000_000_000 + step * 1_000_040 + jump;
+            stepped.observe(pos, qpc);
+            if step >= 25 {
+                assert!((stepped.delta() * 1e6 - 40.0).abs() < 1.0, "step {step}");
+            }
+        }
+        assert_eq!(
+            EndpointRateEstimator::with_delta(freq, 42e-6).delta(),
+            42e-6
+        );
+    }
+
+    #[test]
+    fn process_timeline_advances_gaps_nominally_without_inflating_drift() {
+        for ppm in [-100.0_f64, 100.0] {
+            let mut timeline = ProcessTimeline::new();
+            let units = ((NOMINAL_FRAME_UNITS as f64) * (1.0 + ppm * 1e-6)).round() as u64;
+            let base = Time::from_nanos(1_000_000_000);
+            assert_eq!(timeline.packet_time(base, 480, 0, units), base);
+            // 10-minute idle gap (28,800,000 frames) at +/-100 ppm.
+            let gap = u64::from(SAMPLE_RATE) * 600;
+            let resumed = timeline.packet_time(base, 480, gap, units);
+            let expected_units = i128::from(base.as_nanos()) * UNIT_PER_NS
+                + 480 * i128::from(units)
+                + i128::from(gap) * i128::from(NOMINAL_FRAME_UNITS);
+            assert_eq!(resumed.as_nanos(), (expected_units / UNIT_PER_NS) as i64);
+            assert!(!timeline.check_unspliced_drift_limit());
+            assert!(timeline.drift_frames().abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn align_splice_handles_silent_old_and_flat_dc_without_tie_explosion() {
+        let silent_old = vec![0.0_f32; OLD_HIST_FRAMES * 2];
+        let dc_new = vec![0.05_f32; NEW_BUF_CAP_FRAMES * 2];
+        assert_eq!(
+            align_splice(&silent_old, &dc_new, 720, 0, false, false),
+            SpliceDecision::NeedMoreFrames
+        );
+        assert_eq!(
+            align_splice(&silent_old, &dc_new, 720, 0, false, true),
+            SpliceDecision::Failed { best_norm_sad: 1.0 }
+        );
+        let dc_old = vec![0.05_f32; OLD_HIST_FRAMES * 2];
+        assert_eq!(
+            align_splice(&dc_old, &dc_new, 720, 0, false, false),
+            SpliceDecision::Matched {
+                next_new_frame: NEW_BUF_CAP_FRAMES + 720,
+                lag_frames: 720,
+                silent: false,
+            }
+        );
+        let other_dc_old = vec![0.01_f32; OLD_HIST_FRAMES * 2];
+        assert_eq!(
+            align_splice(&other_dc_old, &dc_new, 720, 0, false, false),
+            SpliceDecision::NeedMoreFrames
+        );
+        assert!(matches!(
+            align_splice(&other_dc_old, &dc_new, 720, 0, false, true),
+            SpliceDecision::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn splice_accounts_for_qpc_tail_diff_ring_gaps_and_failed_advance() {
+        // Standby 1 packet (10 ms = 480 frames) ahead of active in QPC.
+        let old_end = Time::from_nanos(1_000_000_000);
+        let new_end = Time::from_nanos(1_010_000_000);
+        let qpc_diff = qpc_tail_diff_frames(Some(old_end), Some(new_end));
+        assert_eq!(qpc_diff, 480);
+        let silent_old = vec![0.0_f32; 10_000 * 2];
+        let silent_new = vec![0.0_f32; 4_320 * 2];
+        assert_eq!(
+            align_splice(&silent_old, &silent_new, 0, qpc_diff, true, false),
+            SpliceDecision::Matched {
+                next_new_frame: 4_320 - 480,
+                lag_frames: -480,
+                silent: true,
+            }
+        );
+        assert_eq!(
+            align_splice(&silent_old, &silent_new, 720, qpc_diff, true, false),
+            SpliceDecision::Matched {
+                next_new_frame: 4_320 + 240,
+                lag_frames: 240,
+                silent: true,
+            }
+        );
+
+        // Clearing rings on gaps drops PCM without resetting standby_total_frames.
+        let mut buf = SpliceBuffer::new();
+        let pkt = vec![0.0_f32; 480 * 2];
+        for _ in 0..10 {
+            let _ = buf.accept_active(&pkt);
+            assert!(buf.push_standby(&pkt));
+        }
+        buf.clear_standby_ring();
+        assert_eq!(buf.new_len, 0);
+        assert_eq!(buf.old_len, 4_800);
+        assert_eq!(buf.standby_total_frames, 4_800);
+        assert_eq!(buf.try_align(0, 0), SpliceDecision::NeedMoreFrames);
+        buf.clear_rings_on_gap();
+        assert_eq!(buf.old_len, 0);
+        assert_eq!(buf.standby_total_frames, 4_800);
+        buf.standby_total_frames = MAX_WAIT_FRAMES;
+        assert_eq!(
+            buf.try_align(0, 0),
+            SpliceDecision::Failed { best_norm_sad: 1.0 }
+        );
+
+        // Failed splice clears old_ring, skips positive est_lag, or advances timeline.
+        let _ = buf.accept_active(&pkt);
+        buf.commit_failed(720);
+        assert_eq!(buf.old_len, 0);
+        assert_eq!(buf.standby_total_frames, 0);
+        assert!(buf.accept_active(&pkt).is_empty());
+        assert_eq!(buf.accept_active(&pkt).len(), 240 * 2);
+
+        let mut timeline = ProcessTimeline::new();
+        let base = Time::from_nanos(1_000_000_000);
+        assert_eq!(
+            timeline.packet_time(base, 480, 0, NOMINAL_FRAME_UNITS),
+            base
+        );
+        let new_time = timeline.advance_gap(720, NOMINAL_FRAME_UNITS).unwrap();
+        assert_eq!(new_time, base.add_ticks(480 + 720, SAMPLE_RATE));
+        assert_eq!(
+            timeline.packet_time(base, 480, 0, NOMINAL_FRAME_UNITS),
+            new_time
+        );
     }
 
     #[test]
@@ -1522,7 +1942,7 @@ mod tests {
                     assert!(buf.push_standby(s_pkt));
                     // Deliberately perturb expected_drift by 180 frames to prove
                     // exact sample matching locks onto the true lag anyway.
-                    match buf.try_align(true_lag as i64 + 180) {
+                    match buf.try_align(true_lag as i64 + 180, 0) {
                         SpliceDecision::NeedMoreFrames => {}
                         SpliceDecision::Matched {
                             next_new_frame,
@@ -1560,11 +1980,11 @@ mod tests {
         let silent_old = vec![0.0_f32; 10_000 * 2];
         let silent_new = vec![0.0_f32; 4_320 * 2];
         assert_eq!(
-            align_splice(&silent_old, &silent_new, 720, false, false),
+            align_splice(&silent_old, &silent_new, 720, 0, false, false),
             SpliceDecision::NeedMoreFrames
         );
         assert_eq!(
-            align_splice(&silent_old, &silent_new, 720, true, false),
+            align_splice(&silent_old, &silent_new, 720, 0, true, false),
             SpliceDecision::Matched {
                 next_new_frame: 4_320 + 720,
                 lag_frames: 720,
@@ -1578,7 +1998,7 @@ mod tests {
             *s = 0.05;
         }
         assert_eq!(
-            align_splice(&silent_old, &edge_new, 720, false, false),
+            align_splice(&silent_old, &edge_new, 720, 0, false, false),
             SpliceDecision::NeedMoreFrames
         );
 
@@ -1596,6 +2016,7 @@ mod tests {
             &sine[(old_end - 10_000) * 2..old_end * 2],
             &sine[new_start * 2..(new_start + 4_320) * 2],
             710, // within half a 48-sample period of 720
+            0,
             false,
             false,
         );
@@ -1621,19 +2042,19 @@ mod tests {
             .map(|i| (i as f32 * 0.37).cos() * 0.08)
             .collect();
         assert_eq!(
-            align_splice(&a, &b, 720, false, false),
+            align_splice(&a, &b, 720, 0, false, false),
             SpliceDecision::NeedMoreFrames
         );
         assert!(matches!(
-            align_splice(&a, &b, 720, false, true),
+            align_splice(&a, &b, 720, 0, false, true),
             SpliceDecision::Failed { .. }
         ));
         assert_eq!(
-            align_splice(&a, &silent_new, 720, false, false),
+            align_splice(&a, &silent_new, 720, 0, false, false),
             SpliceDecision::NeedMoreFrames
         );
         assert!(matches!(
-            align_splice(&a, &silent_new, 720, true, true),
+            align_splice(&a, &silent_new, 720, 0, true, true),
             SpliceDecision::Failed { .. }
         ));
 
@@ -1653,6 +2074,7 @@ mod tests {
                 &gated_sine[(old_end - 10_000) * 2..old_end * 2],
                 &gated_sine[new_start * 2..(new_start + 4_320) * 2],
                 hint,
+                0,
                 false,
                 false,
             );
@@ -1709,7 +2131,7 @@ mod tests {
                     next_new_frame,
                     lag_frames,
                     silent,
-                } = buf.try_align(720)
+                } = buf.try_align(720, 0)
                 {
                     assert!(
                         !silent,

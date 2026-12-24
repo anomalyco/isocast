@@ -2,36 +2,24 @@
 //! Output timestamps count *rate-corrected* frames, not free-running device
 //! frames. Real position gaps, idle periods and discontinuities retain QPC.
 
+use std::sync::OnceLock;
+
 use isocast_engine::{SAMPLE_RATE, Time};
 
 const PHASE: u64 = 1 << 32;
 const TAPS: usize = 32;
 const HALF: usize = TAPS / 2;
 const PHASES: usize = 256;
-const MAX_RATE: f64 = 200e-6;
+const MAX_RATE: f64 = 1000e-6;
+// Faster initial time constant so +/-500 ppm clocks lock inside the 48-frame
+// phase bound without startup resets before settling to the 10 s steady servo.
+const ACQUIRE_SECONDS: f64 = 2.5;
+const ACQUIRE_FRAMES: u64 = (SAMPLE_RATE as u64) * 15;
 const FOLLOW_SECONDS: f64 = 10.0;
 
-pub(super) struct RateFollower {
-    pub(super) resets: u64,
-    pub(super) clamped: u64,
-    pub(super) max_error_nanos: u64,
-    max_phase_error: f64,
-    channels: usize,
-    anchor: Option<Time>,
-    previous: Option<(Time, usize)>,
-    input_frames: u64,
-    output_frames: u64,
-    position: u128,
-    step: u64,
-    integral: f64,
-    buffer_start: i128,
-    buffer: Vec<f32>,
-    output: Vec<f32>,
-    kernel: Vec<[f32; TAPS]>,
-}
-
-impl RateFollower {
-    pub(super) fn new(channels: usize, packet_frames: usize, phase_limit: u32) -> Self {
+fn sinc_kernel() -> &'static [[f32; TAPS]] {
+    static KERNEL: OnceLock<Vec<[f32; TAPS]>> = OnceLock::new();
+    KERNEL.get_or_init(|| {
         let mut kernel = Vec::with_capacity(PHASES + 1);
         for phase in 0..=PHASES {
             let fraction = phase as f64 / PHASES as f64;
@@ -57,6 +45,32 @@ impl RateFollower {
             }
             kernel.push(weights);
         }
+        kernel
+    })
+}
+
+pub(super) struct RateFollower {
+    pub(super) resets: u64,
+    pub(super) clamped: u64,
+    pub(super) max_error_nanos: u64,
+    max_phase_error: f64,
+    channels: usize,
+    anchor: Option<Time>,
+    previous: Option<(Time, usize)>,
+    input_frames: u64,
+    output_frames: u64,
+    position: u128,
+    step: u64,
+    integral: f64,
+    acquired: bool,
+    buffer_start: i128,
+    buffer: Vec<f32>,
+    output: Vec<f32>,
+    kernel: &'static [[f32; TAPS]],
+}
+
+impl RateFollower {
+    pub(super) fn new(channels: usize, packet_frames: usize, phase_limit: u32) -> Self {
         Self {
             resets: 0,
             clamped: 0,
@@ -70,10 +84,11 @@ impl RateFollower {
             position: 0,
             step: PHASE,
             integral: 0.0,
+            acquired: false,
             buffer_start: 0,
             buffer: Vec::with_capacity((packet_frames + TAPS) * channels),
             output: Vec::with_capacity((packet_frames + TAPS) * channels),
-            kernel,
+            kernel: sinc_kernel(),
         }
     }
 
@@ -113,14 +128,16 @@ impl RateFollower {
     ) {
         let frames = samples.len() / self.channels;
         let error = self.phase_error(time);
-        self.max_error_nanos = self
-            .max_error_nanos
-            .max((error.abs() * 1_000_000_000.0 / SAMPLE_RATE as f64).ceil() as u64);
         let jumped = self.previous.is_some_and(|(previous, count)| {
             let elapsed = (time.as_nanos() - previous.as_nanos()) as f64 * SAMPLE_RATE as f64
                 / 1_000_000_000.0;
             (elapsed - count as f64).abs() > self.max_phase_error
         });
+        if !discontinuity && !jumped {
+            self.max_error_nanos = self
+                .max_error_nanos
+                .max((error.abs() * 1_000_000_000.0 / SAMPLE_RATE as f64).ceil() as u64);
+        }
         // Position gaps/flags always reset, including gaps below phase_limit.
         // The limit only permits bounded timestamp quantization to be slewed.
         if self.anchor.is_none() || discontinuity || jumped || error.abs() > self.max_phase_error {
@@ -131,13 +148,20 @@ impl RateFollower {
             self.reset(time);
         } else if let Some((previous, _)) = self.previous {
             let seconds = (time.as_nanos() - previous.as_nanos()) as f64 / 1_000_000_000.0;
-            // Critically damped phase/rate follower, ten-second time constant.
-            // QPC noise cannot cause a per-packet sample insertion/deletion;
-            // a fractional cursor spreads the correction across every sample.
+            // Critically damped phase/rate follower: 2.5 s initial acquisition,
+            // then a 10 s steady-state time constant. QPC noise cannot cause a
+            // per-packet sample insertion/deletion; a fractional cursor spreads
+            // the correction across every sample.
+            let follow = if !self.acquired && self.input_frames < ACQUIRE_FRAMES {
+                ACQUIRE_SECONDS
+            } else {
+                self.acquired = true;
+                FOLLOW_SECONDS
+            };
             self.integral = (self.integral
-                + error * seconds / (SAMPLE_RATE as f64 * FOLLOW_SECONDS.powi(2)))
+                + error * seconds / (SAMPLE_RATE as f64 * follow.powi(2)))
             .clamp(-MAX_RATE, MAX_RATE);
-            let requested = self.integral + 2.0 * error / (SAMPLE_RATE as f64 * FOLLOW_SECONDS);
+            let requested = self.integral + 2.0 * error / (SAMPLE_RATE as f64 * follow);
             self.clamped += u64::from(requested.abs() >= MAX_RATE);
             let rate = requested.clamp(-MAX_RATE, MAX_RATE);
             self.step = (PHASE as f64 / (1.0 + rate)).round() as u64;
@@ -348,6 +372,42 @@ mod tests {
         assert_eq!(rate.resets, 1);
         assert_eq!(gaps.len(), 1);
         assert!((gaps[0] - 144_000).abs() <= 2);
+        assert!(
+            rate.max_error_nanos < 1_000_000,
+            "idle pause inflated max_error_nanos to {}",
+            rate.max_error_nanos
+        );
+    }
+
+    #[test]
+    fn high_drift_endpoints_acquire_without_resets() {
+        for ppm in [-500_i64, -250, 250, 500] {
+            let mut rate = RateFollower::new(2, 480, MAX_PHASE_ERROR);
+            let base = Time::from_nanos(1_000_000_000);
+            let mut received = 0_u64;
+            let mut emit = |samples: &[f32], time: Time| {
+                assert_eq!(time.ticks_since(base, SAMPLE_RATE), received as i64);
+                received += (samples.len() / 2) as u64;
+            };
+            for packet in 0..60_000_i64 {
+                let noise = if packet == 0 {
+                    0
+                } else {
+                    ((packet * 17) % 13 - 6) * 1000
+                };
+                let time =
+                    Time::from_nanos(base.as_nanos() + packet * (10_000_000 + ppm * 10) + noise);
+                rate.push(&[0.0; 960], time, false, &mut emit);
+            }
+            rate.finish(&mut emit);
+            assert_eq!(rate.resets, 0, "{ppm} ppm reset");
+            assert_eq!(rate.clamped, 0, "{ppm} ppm clamped");
+            let expected = 28_800_000 + 28_800_000 * ppm / 1_000_000;
+            assert!(
+                (received as i64 - expected).abs() <= 2,
+                "{ppm} ppm: {received} vs {expected}"
+            );
+        }
     }
 
     #[test]

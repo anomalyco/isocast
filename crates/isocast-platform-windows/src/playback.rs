@@ -4,14 +4,14 @@
 //! can delay the recording's source worker. The output worker owns all COM
 //! objects, retries lost devices and follows the default without ending a source.
 
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use isocast_engine::{AudioRender, SAMPLE_RATE};
-use parking_lot::Mutex;
 use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -87,7 +87,7 @@ impl Default for Outputs {
                         match result {
                             Ok(devices) => {
                                 last_error.clear();
-                                let mut cache = worker_state.devices.lock();
+                                let mut cache = worker_state.devices.lock().unwrap_or_else(|e| e.into_inner());
                                 if cache.as_ref().ok() != Some(&devices) {
                                     *cache = Ok(devices);
                                     worker_state.revision.fetch_add(1, Ordering::Release);
@@ -98,7 +98,7 @@ impl Default for Outputs {
                                     isocast_diagnostics::diagnostic!("warn"; "{error}; retaining last known monitoring outputs");
                                     last_error = error.clone();
                                 }
-                                let mut cache = worker_state.devices.lock();
+                                let mut cache = worker_state.devices.lock().unwrap_or_else(|e| e.into_inner());
                                 if cache.is_err() { *cache = Err(error); }
                             }
                         }
@@ -113,7 +113,7 @@ impl Default for Outputs {
                     Ok(())
                 })();
                 if let Err(error) = result {
-                    *worker_state.devices.lock() = Err(format!(
+                    *worker_state.devices.lock().unwrap_or_else(|e| e.into_inner()) = Err(format!(
                         "audio.monitoring_device: output discovery failed: {error:#}"
                     ));
                     let _ = ready.try_send(());
@@ -127,7 +127,7 @@ impl Default for Outputs {
                 Some(worker)
             }
             Err(error) => {
-                *state.devices.lock() = Err(format!(
+                *state.devices.lock().unwrap_or_else(|e| e.into_inner()) = Err(format!(
                     "audio.monitoring_device: cannot start discovery: {error}"
                 ));
                 None
@@ -192,12 +192,14 @@ fn select(query: &str, devices: &[Output]) -> Result<Output> {
     );
 }
 
-/// A named endpoint keeps its identity across removal. Default is only a
-/// temporary fallback; plugging the preferred endpoint back in restores it.
+/// A named endpoint stays pinned to its identity across removal so monitored
+/// audio never leaks to default speakers; plugging it back in restores it.
+/// Only `default` (`preferred == None`) follows the Windows default output.
 fn target<'a>(preferred: Option<&str>, devices: &'a [Output]) -> Option<&'a Output> {
-    preferred
-        .and_then(|id| devices.iter().find(|device| device.id == id))
-        .or_else(|| devices.iter().find(|device| device.default))
+    match preferred {
+        Some(id) => devices.iter().find(|device| device.id == id),
+        None => devices.iter().find(|device| device.default),
+    }
 }
 
 pub struct Playback {
@@ -228,7 +230,11 @@ pub(crate) fn play(
         "audio.monitoring_device contains NUL"
     );
     let selected = {
-        let cache = outputs.state.devices.lock();
+        let cache = outputs
+            .state
+            .devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         select(query, cache.as_ref().map_err(|error| anyhow!("{error}"))?)?
     };
     let name = selected.name.clone();
@@ -285,13 +291,19 @@ fn run(
     while !stop.load(Ordering::Acquire) {
         let result = (|| -> Result<()> {
             let next = {
-                let cache = discovery.devices.lock();
+                let cache = discovery.devices.lock().unwrap_or_else(|e| e.into_inner());
                 let cache = cache.as_ref().map_err(|error| anyhow!("{error}"))?;
                 target(preferred.as_deref(), cache)
-                    .context("audio.monitoring_device: no output device; waiting for a Windows sound output")?.clone()
+                    .with_context(|| match preferred.as_deref() {
+                        Some(id) => format!(
+                            "audio.monitoring_device: preferred output {id:?} is unavailable; waiting for it to reconnect"
+                        ),
+                        None => "audio.monitoring_device: no output device; waiting for a Windows sound output".into(),
+                    })?
+                    .clone()
             };
             if next.id != selected.id {
-                isocast_diagnostics::diagnostic!("warn"; "Windows monitoring switching from {:?} to {:?}; preferred endpoint is retained", selected.name, next.name);
+                isocast_diagnostics::diagnostic!("warn"; "Windows monitoring switching default output from {:?} to {:?}", selected.name, next.name);
             }
             selected = next;
             let devices = enumerator()?;
@@ -371,8 +383,10 @@ impl Mapping {
         })
     }
 
-    fn convert(&self, stereo: &[f32], output: &mut [f32]) {
-        output.fill(0.0);
+    fn convert(&self, stereo: &[f32], output: &mut [MaybeUninit<f32>]) {
+        if self.channels > 2 {
+            output.fill(MaybeUninit::new(0.0));
+        }
         let clean = |sample: f32| {
             if sample.is_finite() {
                 sample.clamp(-1.0, 1.0)
@@ -388,13 +402,41 @@ impl Mapping {
         {
             let (left, right) = (clean(input[0]), clean(input[1]));
             if self.channels == 1 {
-                frame[0] = (left + right) * 0.5;
+                frame[0].write((left + right) * 0.5);
             } else {
-                frame[self.left] = left;
-                frame[self.right] = right;
+                frame[self.left].write(left);
+                frame[self.right].write(right);
             }
         }
     }
+}
+
+/// # Safety
+/// When `buffer` is non-null, aligned, and in range for `frames * channels`
+/// `f32` values, the caller must hold an exclusive WASAPI render lease covering
+/// those bytes for `'a`.
+unsafe fn render_buffer_slice<'a>(
+    buffer: *mut u8,
+    frames: u32,
+    channels: usize,
+) -> Result<&'a mut [MaybeUninit<f32>]> {
+    let samples = (frames as usize)
+        .checked_mul(channels)
+        .context("monitor buffer sample count overflow")?;
+    let bytes = samples
+        .checked_mul(size_of::<f32>())
+        .context("monitor buffer byte length overflow")?;
+    ensure!(
+        !buffer.is_null()
+            && (buffer as usize).is_multiple_of(align_of::<f32>())
+            && bytes <= isize::MAX as usize
+            && (buffer as usize).checked_add(bytes).is_some(),
+        "WASAPI returned an invalid monitor render buffer pointer/length"
+    );
+    // SAFETY: caller holds the exclusive render lease for `bytes`; null,
+    // alignment, and address-range bounds are checked above, and
+    // `MaybeUninit<f32>` does not require initialized memory.
+    Ok(unsafe { std::slice::from_raw_parts_mut(buffer.cast::<MaybeUninit<f32>>(), samples) })
 }
 
 struct Session {
@@ -466,23 +508,15 @@ impl Session {
             stereo: vec![0.0; frames as usize * 2],
             played: 0,
         };
-        // Prime one device period with silence before starting the event clock.
-        // Do not consume the monitor's source buffers during device startup.
-        let mut period = 0;
-        unsafe { session.client.GetDevicePeriod(Some(&mut period), None) }?;
-        ensure!(
-            period > 0,
-            "monitor output returned an invalid device period"
-        );
-        let prime = (period as u64)
-            .saturating_mul(u64::from(SAMPLE_RATE))
-            .div_ceil(10_000_000)
-            .clamp(1, u64::from(frames)) as u32;
+        // Prime the full shared buffer with silence before starting the event
+        // clock so the first wake asks for one device period instead of
+        // latching the monitor request size to the full buffer. Do not consume
+        // the monitor's source buffers during device startup.
         unsafe {
-            session.renderer.GetBuffer(prime)?;
+            session.renderer.GetBuffer(session.frames)?;
             session
                 .renderer
-                .ReleaseBuffer(prime, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+                .ReleaseBuffer(session.frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
             session.client.Start()?;
         }
         Ok(session)
@@ -505,7 +539,7 @@ impl Session {
             if discovery.revision.load(Ordering::Acquire) != revision {
                 // An unrelated input/output being plugged in must not break
                 // this output's continuity. Reopen only if our target changed.
-                let cache = discovery.devices.lock();
+                let cache = discovery.devices.lock().unwrap_or_else(|e| e.into_inner());
                 revision = discovery.revision.load(Ordering::Acquire);
                 let devices = cache.as_ref().map_err(|error| anyhow!("{error}"))?;
                 // For a live preferred stream, native invalidation (or the
@@ -524,33 +558,45 @@ impl Session {
             if wait == WAIT_FAILED {
                 return Err(windows::core::Error::from_thread()).context("monitor event wait");
             }
+            let stall_limit = Duration::from_secs(if self.played == 0 { 5 } else { 2 });
             if wait.0 != WAIT_OBJECT_0.0 + 1 {
                 ensure!(
-                    last_data.elapsed() < Duration::from_secs(if self.played == 0 { 5 } else { 2 }),
+                    last_data.elapsed() < stall_limit,
+                    "monitor output stopped requesting audio"
+                );
+                continue;
+            }
+            let padding = unsafe { self.client.GetCurrentPadding() }?;
+            ensure!(padding <= self.frames, "monitor padding exceeds buffer");
+            let frames = self.frames - padding;
+            if frames == 0 {
+                ensure!(
+                    last_data.elapsed() < stall_limit,
                     "monitor output stopped requesting audio"
                 );
                 continue;
             }
             last_data = Instant::now();
-            let padding = unsafe { self.client.GetCurrentPadding() }?;
-            ensure!(padding <= self.frames, "monitor padding exceeds buffer");
-            let frames = self.frames - padding;
-            if frames == 0 {
-                continue;
-            }
             let stereo = &mut self.stereo[..frames as usize * 2];
             render(stereo);
             let buffer = unsafe { self.renderer.GetBuffer(frames) }?;
-            // SAFETY: WASAPI leases frames * channels float samples until
-            // ReleaseBuffer. Format and counts were validated at startup.
-            let output = unsafe {
-                std::slice::from_raw_parts_mut(
-                    buffer.cast::<f32>(),
-                    frames as usize * self.mapping.channels,
-                )
+            let flags = if stereo.iter().all(|&sample| sample == 0.0) {
+                AUDCLNT_BUFFERFLAGS_SILENT.0 as u32
+            } else {
+                // SAFETY: WASAPI leases `frames * channels` float32 samples
+                // exclusively until `ReleaseBuffer` below.
+                let output =
+                    match unsafe { render_buffer_slice(buffer, frames, self.mapping.channels) } {
+                        Ok(output) => output,
+                        Err(error) => {
+                            let _ = unsafe { self.renderer.ReleaseBuffer(0, 0) };
+                            return Err(error);
+                        }
+                    };
+                self.mapping.convert(stereo, output);
+                0
             };
-            self.mapping.convert(stereo, output);
-            unsafe { self.renderer.ReleaseBuffer(frames, 0) }?;
+            unsafe { self.renderer.ReleaseBuffer(frames, flags) }?;
             self.played += u64::from(frames);
         }
         Ok(())
@@ -566,6 +612,14 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn convert_vec(mapping: &Mapping, stereo: &[f32], len: usize) -> Vec<f32> {
+        let mut out = vec![MaybeUninit::new(99.0_f32); len];
+        mapping.convert(stereo, &mut out);
+        out.into_iter()
+            .map(|sample| unsafe { sample.assume_init() })
+            .collect()
+    }
 
     #[test]
     fn maps_stereo_mono_and_surround_without_lfe_or_surround_duplication() {
@@ -583,14 +637,12 @@ mod tests {
             ),
         ] {
             let mapping = Mapping::new(channels, mask).unwrap();
-            let mut out = vec![99.0; channels as usize * 2];
-            mapping.convert(&[0.75, -0.25, -0.75, 0.25], &mut out);
+            let out = convert_vec(&mapping, &[0.75, -0.25, -0.75, 0.25], channels as usize * 2);
             assert_eq!(out, expected);
         }
         for channels in 2..=32 {
             let mapping = Mapping::new(channels, 0).unwrap();
-            let mut out = vec![99.0; channels as usize];
-            mapping.convert(&[0.5, -0.25], &mut out);
+            let out = convert_vec(&mapping, &[0.5, -0.25], channels as usize);
             assert_eq!(&out[..2], &[0.5, -0.25]);
             assert!(out[2..].iter().all(|sample| *sample == 0.0));
         }
@@ -598,15 +650,13 @@ mod tests {
 
     #[test]
     fn conversion_sanitizes_nonfinite_and_clips_before_downmix() {
-        let mut out = [99.0; 6];
-        Mapping::new(2, 3)
-            .unwrap()
-            .convert(&[f32::NAN, f32::INFINITY, -2.0, 2.0, 0.1, -0.1], &mut out);
+        let out = convert_vec(
+            &Mapping::new(2, 3).unwrap(),
+            &[f32::NAN, f32::INFINITY, -2.0, 2.0, 0.1, -0.1],
+            6,
+        );
         assert_eq!(out, [0.0, 0.0, -1.0, 1.0, 0.1, -0.1]);
-        let mut mono = [99.0];
-        Mapping::new(1, 4)
-            .unwrap()
-            .convert(&[f32::MAX, f32::MAX], &mut mono);
+        let mono = convert_vec(&Mapping::new(1, 4).unwrap(), &[f32::MAX, f32::MAX], 1);
         assert_eq!(mono, [1.0]);
         for (channels, mask) in [(0, 0), (33, 0), (2, 12)] {
             assert!(Mapping::new(channels, mask).is_err());
@@ -614,7 +664,21 @@ mod tests {
     }
 
     #[test]
-    fn target_follows_default_but_restores_a_named_output_after_removal() {
+    fn render_buffer_slice_rejects_invalid_pointers_and_writes_uninit() {
+        let mut backing = [MaybeUninit::<f32>::uninit(); 6];
+        let ptr = backing.as_mut_ptr().cast::<u8>();
+        assert!(unsafe { render_buffer_slice(std::ptr::null_mut(), 1, 2) }.is_err());
+        assert!(unsafe { render_buffer_slice(ptr.wrapping_add(1), 1, 2) }.is_err());
+        assert!(unsafe { render_buffer_slice(ptr, u32::MAX, usize::MAX) }.is_err());
+        assert!(unsafe { render_buffer_slice(ptr, 1, usize::MAX / 2) }.is_err());
+        let slice = unsafe { render_buffer_slice(ptr, 1, 6) }.unwrap();
+        Mapping::new(6, 0x3f).unwrap().convert(&[0.5, -0.5], slice);
+        let init = backing.map(|sample| unsafe { sample.assume_init() });
+        assert_eq!(init, [0.5, -0.5, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn target_follows_default_without_falling_back_from_a_named_output() {
         let headphones = Output {
             id: "headphones".into(),
             name: "Headphones".into(),
@@ -630,7 +694,7 @@ mod tests {
         assert_eq!(target(Some("headphones"), &devices), Some(&headphones));
         assert_eq!(
             target(Some("headphones"), std::slice::from_ref(&speakers)),
-            Some(&speakers)
+            None
         );
         assert_eq!(target(Some("headphones"), &devices), Some(&headphones));
         let mut changed = devices.clone();
@@ -639,6 +703,7 @@ mod tests {
         assert_eq!(target(None, &changed), Some(&changed[0]));
         assert_eq!(target(Some("speakers"), &changed), Some(&changed[1]));
         assert!(target(Some("headphones"), &[]).is_none());
+        assert!(target(None, &[]).is_none());
     }
 
     #[test]

@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, Owned, PWSTR};
 
 use crate::CaptureTarget;
-use crate::camera::{CameraDevice, camera_devices};
+use crate::camera::{CameraDevice, camera_devices, camera_identities};
 
 /// Bounds on everything read across the FFI boundary.
 const MAX_ENTRIES: usize = 4096;
@@ -122,9 +122,9 @@ unsafe extern "system" fn collect_monitor(
 
 pub(crate) fn devices() -> Result<Devices> {
     let mut notes = vec![
-        "Permissions are unknown: Windows has no documented authoritative query-only consent \
-         check for this unpackaged desktop app. Unknown means neither denied nor not asked yet. \
-         Windows Camera / Microphone privacy settings can block desktop apps."
+        "Camera and microphone permissions are read from the Windows CapabilityAccessManager \
+         consent store (device, user and desktop-app switches). Screen recording and system audio \
+         require no Windows permission for desktop apps."
             .to_string(),
     ];
     let displays = displays(&mut notes).unwrap_or_else(|error| {
@@ -309,7 +309,7 @@ fn camera(device: CameraDevice) -> Camera {
 /// Matching follows the capture's resolution: exact symbolic link, else an
 /// exact name, else one name containing the query, ignoring case.
 pub(crate) fn camera_probe(query: &str) -> Result<Probe> {
-    let cameras = camera_devices()?;
+    let cameras = camera_identities()?;
     let found = match cameras.iter().find(|camera| camera.id == query) {
         Some(camera) => vec![camera],
         None => {

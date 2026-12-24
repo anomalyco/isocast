@@ -118,6 +118,9 @@ pub struct Gpu {
     // after device loss). Each caller gets fresh per-renderer draw state.
     renderers: Arc<Mutex<RendererCache>>,
     pub(crate) to_ycbcr: Arc<OnceLock<crate::ycbcr::ToYCbCr>>,
+    /// Whether `R16Unorm` and `Rg16Unorm` are usable as render attachments for
+    /// native 10-bit 4:2:0 Y'CbCr conversion.
+    ycbcr_10bit: bool,
     #[cfg(windows)]
     warmup_done: Arc<AtomicBool>,
     // Kept as `parking_lot::Mutex` for `record/program.rs`'s `.lock().take()`.
@@ -449,8 +452,19 @@ impl Gpu {
         isocast_diagnostics::diagnostic!("info"; "graphics adapter: {} ({:?})", info.name, info.device_type);
         // 10-bit frames arrive as 16-bit planes; native Windows cameras use
         // genuine NV12 allocations with two aspect views of one texture.
+        // wgpu's guaranteed format features omit RENDER_ATTACHMENT on
+        // R16Unorm/Rg16Unorm, so also request adapter-specific format features
+        // on macOS where native 10-bit Y'CbCr render targets are used (leaving
+        // Windows/Linux BGRA-encoder devices unchanged).
+        let adapter_format_features = if cfg!(target_os = "macos") {
+            wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+        } else {
+            wgpu::Features::empty()
+        };
         let required_features = adapter.features()
-            & (wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::TEXTURE_FORMAT_NV12);
+            & (wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+                | wgpu::Features::TEXTURE_FORMAT_NV12
+                | adapter_format_features);
         let desc = wgpu::DeviceDescriptor {
             label: Some("isocast"),
             required_features,
@@ -460,6 +474,22 @@ impl Gpu {
             Some(opened) => opened,
             None => block_on(adapter.request_device(&desc)).context("could not open the GPU")?,
         };
+        let ten_bit_features = wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+            | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        let ten_bit_usages =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let ycbcr_10bit = device.features().contains(ten_bit_features)
+            && [
+                wgpu::TextureFormat::R16Unorm,
+                wgpu::TextureFormat::Rg16Unorm,
+            ]
+            .into_iter()
+            .all(|format| {
+                adapter
+                    .get_texture_format_features(format)
+                    .allowed_usages
+                    .contains(ten_bit_usages)
+            });
         #[cfg(windows)]
         {
             let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }.context("not DX12")?;
@@ -492,6 +522,7 @@ impl Gpu {
                 fault,
                 renderers: Arc::default(),
                 to_ycbcr: Arc::default(),
+                ycbcr_10bit,
                 #[cfg(windows)]
                 warmup_done: Arc::default(),
                 #[cfg(windows)]
@@ -806,6 +837,12 @@ impl Gpu {
 
     pub(crate) fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
+    }
+
+    /// Whether this device can render into `R16Unorm` and `Rg16Unorm` planes
+    /// for native 10-bit 4:2:0 Y'CbCr output.
+    pub fn supports_ycbcr_10bit(&self) -> bool {
+        self.ycbcr_10bit
     }
 
     /// Maximum 2D texture width or height supported by this GPU device.
@@ -1415,6 +1452,16 @@ impl<F: Clone + Send + 'static> PendingFrame<F> {
         Self { frame, done: None }
     }
 
+    pub(crate) fn map<U: Clone + Send + 'static>(self, f: impl FnOnce(F) -> U) -> PendingFrame<U> {
+        // `PendingFrame::new` already registered a completion hold on the
+        // original `F`, so dropping part of `F` here never returns a buffer to
+        // its pool before the GPU finishes writing it.
+        PendingFrame {
+            frame: f(self.frame),
+            done: self.done,
+        }
+    }
+
     pub(crate) fn into_completed(self) -> Result<F> {
         if let Some(done) = self.done {
             done.wait()?;
@@ -1549,9 +1596,10 @@ pub trait FrameImporter: Send {
         Ok(None)
     }
 
-    /// Show an 8-bit 4:2:0 Y'CbCr frame (from a Y'CbCr frame pool) to the
-    /// GPU as textures it can draw into: its luma plane (`R8Unorm`) and its
-    /// half-size plane of interleaved Cb and Cr (`Rg8Unorm`).
+    /// Show a 4:2:0 Y'CbCr frame (from a Y'CbCr frame pool) to the GPU as
+    /// textures it can draw into: its luma plane (`R8Unorm`, or `R16Unorm` for
+    /// 10-bit) and its half-size plane of interleaved Cb and Cr (`Rg8Unorm`,
+    /// or `Rg16Unorm` for 10-bit).
     fn ycbcr_target(&mut self, frame: &Self::Frame) -> Result<(wgpu::Texture, wgpu::Texture)>;
 
     /// [`FrameImporter::import`], but with textures kept for the frame's
@@ -1710,5 +1758,164 @@ mod limit_tests {
         assert!(!lock(&queue.state).closed);
         drop(clone);
         assert!(lock(&queue.state).closed);
+    }
+
+    #[test]
+    fn to_ycbcr_10bit_matches_bt709_video_range_codes() {
+        // Every 10-bit code round-trips cleanly through f32 and 16-bit UNORM.
+        for code in 0u16..1024 {
+            let unorm = (f32::from(code) * 64.0) / 65535.0;
+            assert_eq!((unorm * 65535.0).round() as u16, code << 6, "code {code}");
+        }
+
+        let gpu = Gpu::new().expect("test GPU");
+        #[cfg(target_os = "macos")]
+        assert!(
+            gpu.supports_ycbcr_10bit(),
+            "Metal GPU must support R16Unorm/Rg16Unorm render targets"
+        );
+        if !gpu.supports_ycbcr_10bit() {
+            return;
+        }
+
+        let make_tex = |width, height, format, usage| {
+            gpu.create_texture_checked(&wgpu::TextureDescriptor {
+                label: Some("ycbcr10 test"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+            .unwrap()
+        };
+        let src = make_tex(
+            2,
+            2,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let luma = make_tex(
+            2,
+            2,
+            wgpu::TextureFormat::R16Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let chroma = make_tex(
+            1,
+            1,
+            wgpu::TextureFormat::Rg16Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let src_view = src.create_view(&Default::default());
+        let luma_view = luma.create_view(&Default::default());
+        let chroma_view = chroma.create_view(&Default::default());
+        let to_ycbcr = crate::ycbcr::ToYCbCr::new(&gpu);
+        let bound = to_ycbcr.bind(&gpu, &src);
+
+        let row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let make_buf = |rows: u32| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ycbcr10 readback"),
+                size: u64::from(row) * u64::from(rows),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        };
+        let luma_buf = make_buf(2);
+        let chroma_buf = make_buf(1);
+
+        let cases = [
+            ("black", wgpu::Color::BLACK, (64u16, 512u16, 512u16)),
+            ("white", wgpu::Color::WHITE, (940, 512, 512)),
+            ("red", wgpu::Color::RED, (250, 409, 960)),
+            ("green", wgpu::Color::GREEN, (691, 167, 105)),
+            ("blue", wgpu::Color::BLUE, (127, 960, 471)),
+        ];
+        for (name, color, (want_y, want_cb, want_cr)) in cases {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &src_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(color),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            to_ycbcr.encode_10bit(&gpu, &mut encoder, &bound, &luma_view, &chroma_view);
+            encoder.copy_texture_to_buffer(
+                luma.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &luma_buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(2),
+                    },
+                },
+                luma.size(),
+            );
+            encoder.copy_texture_to_buffer(
+                chroma.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &chroma_buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(1),
+                    },
+                },
+                chroma.size(),
+            );
+            let submission = gpu.queue.submit([encoder.finish()]);
+            let (tx_y, rx_y) = std::sync::mpsc::channel();
+            let (tx_c, rx_c) = std::sync::mpsc::channel();
+            luma_buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx_y.send(r);
+            });
+            chroma_buf
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx_c.send(r);
+                });
+            gpu.poll_checked(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(5)),
+            })
+            .unwrap();
+            rx_y.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            rx_c.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+
+            let y_slice = luma_buf.slice(..);
+            let y_map = y_slice.get_mapped_range().unwrap();
+            for py in 0..2usize {
+                for px in 0..2usize {
+                    let at = py * row as usize + px * 2;
+                    let got = u16::from_le_bytes([y_map[at], y_map[at + 1]]);
+                    assert_eq!(got, want_y << 6, "{name} luma ({px}, {py})");
+                }
+            }
+            let c_slice = chroma_buf.slice(..);
+            let c_map = c_slice.get_mapped_range().unwrap();
+            let got_cb = u16::from_le_bytes([c_map[0], c_map[1]]);
+            let got_cr = u16::from_le_bytes([c_map[2], c_map[3]]);
+            assert_eq!(got_cb, want_cb << 6, "{name} Cb");
+            assert_eq!(got_cr, want_cr << 6, "{name} Cr");
+            drop((y_map, c_map));
+            luma_buf.unmap();
+            chroma_buf.unmap();
+        }
     }
 }

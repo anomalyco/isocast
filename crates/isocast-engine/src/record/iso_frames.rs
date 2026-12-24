@@ -1,7 +1,8 @@
 //! An ISO file's frames on their way to its encoder, when they can't go as
 //! captured: run through the source's filters (when the setup asks for
 //! `recording.iso.filtered`), or not in 4:2:0 Y'CbCr. Both are drawn into
-//! 8-bit 4:2:0 frames of the file's size on the GPU, or into 8-bit BGRA
+//! 8-bit (or 10-bit `x420` / P010 when requested and supported) 4:2:0 frames
+//! of the file's size on the GPU, or into 8-bit BGRA
 //! frames where the platform's encoders take BGRA
 //! ([`crate::EncoderFrameFormat::Bgra`]).
 //!
@@ -30,6 +31,8 @@ pub(super) struct IsoFrames<P: Platform> {
     /// The conversion to Y'CbCr; `None` where the encoders take BGRA,
     /// which is then drawn straight into the writer's frames.
     to_ycbcr: Option<ToYCbCr>,
+    /// Whether `pool` holds 10-bit `R16Unorm` / `Rg16Unorm` Y'CbCr frames.
+    ten_bit: bool,
     /// Frames of the file's size, handed to its writer. The pool is
     /// bounded, so a stalled encoder drops frames here instead of holding
     /// ever more memory.
@@ -151,19 +154,92 @@ impl<P: Platform> IsoFrames<P> {
         epoch: Time,
         scale_filter: ScaleFilter,
     ) -> Result<Self> {
+        Self::build(
+            platform,
+            gpu,
+            id,
+            size,
+            source_filters,
+            epoch,
+            scale_filter,
+            false,
+        )
+    }
+
+    /// Like [`IsoFrames::new`], preferring a 10-bit Y'CbCr pool (`x420` /
+    /// P010) for 10-bit encoders and falling back to 8-bit when unsupported.
+    pub(super) fn new_ten_bit(
+        platform: &P,
+        gpu: Gpu,
+        id: &str,
+        size: (u32, u32),
+        source_filters: Option<SourceFilters>,
+        epoch: Time,
+        scale_filter: ScaleFilter,
+    ) -> Result<Self> {
+        Self::build(
+            platform,
+            gpu,
+            id,
+            size,
+            source_filters,
+            epoch,
+            scale_filter,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        platform: &P,
+        gpu: Gpu,
+        id: &str,
+        size: (u32, u32),
+        source_filters: Option<SourceFilters>,
+        epoch: Time,
+        scale_filter: ScaleFilter,
+        want_ten_bit: bool,
+    ) -> Result<Self> {
         let importer = platform.frame_importer(&gpu)?;
-        let (pool, to_ycbcr) = match platform.encoder_frame_format() {
-            EncoderFrameFormat::Ycbcr => (
-                platform.ycbcr_frame_pool(size.0, size.1)?,
-                Some(ToYCbCr::new(&gpu)),
-            ),
-            EncoderFrameFormat::Bgra => (platform.frame_pool(size.0, size.1)?, None),
+        let (pool, to_ycbcr, ten_bit) = match platform.encoder_frame_format() {
+            EncoderFrameFormat::Ycbcr => {
+                let to_ycbcr = ToYCbCr::new(&gpu);
+                let pool_10 = if want_ten_bit && gpu.supports_ycbcr_10bit() {
+                    match platform.ycbcr_frame_pool_10bit(size.0, size.1) {
+                        Ok(pool) => pool,
+                        Err(err) => {
+                            isocast_diagnostics::diagnostic!(
+                                "warn";
+                                "{id}: 10-bit Y'CbCr pool unavailable ({}×{}), falling back to 8-bit: {err:#}",
+                                size.0,
+                                size.1
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                match pool_10 {
+                    Some(pool) => {
+                        to_ycbcr.warm_10bit(&gpu);
+                        (pool, Some(to_ycbcr), true)
+                    }
+                    None => (
+                        platform.ycbcr_frame_pool(size.0, size.1)?,
+                        Some(to_ycbcr),
+                        false,
+                    ),
+                }
+            }
+            EncoderFrameFormat::Bgra => (platform.frame_pool(size.0, size.1)?, None, false),
         };
         Ok(Self {
             id: id.to_string(),
             gpu,
             importer,
             to_ycbcr,
+            ten_bit,
             pool,
             size,
             scale_filter,
@@ -267,7 +343,17 @@ impl<P: Platform> IsoFrames<P> {
             }
         };
         let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
-        to_ycbcr.encode(&mut encoder, &bound, &view(&luma), &view(&chroma));
+        if self.ten_bit {
+            to_ycbcr.encode_10bit(
+                &self.gpu,
+                &mut encoder,
+                &bound,
+                &view(&luma),
+                &view(&chroma),
+            );
+        } else {
+            to_ycbcr.encode(&mut encoder, &bound, &view(&luma), &view(&chroma));
+        }
         let done = self.in_flight.submit(&self.gpu, encoder.finish());
         if cached_input || cached_target {
             // Cached imports do not retain their native buffers; keep both

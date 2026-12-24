@@ -39,6 +39,19 @@ const MAX_GROUPS: usize = 128;
 /// bigger than one gets one of its own, kept for later writes too).
 const STAGING_CHUNK: u64 = 16 * 1024;
 
+/// Current binding of one `CompiledScenes::temporal` entry.
+#[derive(Clone)]
+enum TemporalPicture {
+    /// Never written by `set_temporal_picture` (single-instant snapshots):
+    /// falls back to the source's live picture.
+    Unset,
+    /// Explicitly cleared by `set_temporal_picture(_, None)` (empty ring,
+    /// OOM, or cleared screen): draws fill/blank, never live pixels.
+    Blank,
+    /// Sampled from the temporal ring buffer.
+    Bound(Texels, wgpu::BindGroup),
+}
+
 pub(crate) struct DrawList {
     compiled: Arc<CompiledScenes>,
     /// Optional smaller raster for monitor-only nested scenes. Records,
@@ -61,7 +74,7 @@ pub(crate) struct DrawList {
     /// The draws that show each source, by source index.
     by_source: Vec<Vec<usize>>,
     /// Per-item temporal pictures (by index in `CompiledScenes::temporal`).
-    temporal_pictures: Vec<Option<(Texels, wgpu::BindGroup)>>,
+    temporal_pictures: Vec<TemporalPicture>,
     /// The draws that show each temporal entry, by temporal index.
     by_temporal: Vec<Vec<usize>>,
     /// Canvases of scenes shown inside others, by scene index, made on
@@ -402,7 +415,7 @@ impl DrawList {
             .collect();
         self.pictures = vec![None; compiled.sources.len()];
         self.by_source = vec![Vec::new(); compiled.sources.len()];
-        self.temporal_pictures = vec![None; compiled.temporal.len()];
+        self.temporal_pictures = vec![TemporalPicture::Unset; compiled.temporal.len()];
         self.by_temporal = vec![Vec::new(); compiled.temporal.len()];
         self.nodes = vec![(1.0, true); compiled.nodes.len()];
         self.node_look_opacity = vec![1.0; compiled.nodes.len()];
@@ -431,8 +444,9 @@ impl DrawList {
         drop(prev_exits);
         let exit_sources = self.motion.exit_sources();
         let prev_ghosts = self.ghost_pictures.len();
-        self.ghost_pictures
-            .retain(|id, _| exit_sources.iter().any(|s| s == id));
+        self.ghost_pictures.retain(|id, _| {
+            compiled.source_index(id).is_none() && exit_sources.iter().any(|s| s == id)
+        });
         let dropped_ghosts = self.ghost_pictures.len() < prev_ghosts;
         let prev_groups = self.groups.len();
         self.prune_groups(Instant::now());
@@ -551,11 +565,23 @@ impl DrawList {
         picture: Option<(&GpuFrame, wgpu::BindGroup)>,
     ) {
         match picture {
-            Some((frame, group)) => {
-                self.ghost_pictures.insert(source, (frame.texels(), group));
+            Some((frame, group)) if self.compiled.source_index(&source).is_none() => {
+                let texels = frame.texels();
+                let changed =
+                    self.ghost_pictures
+                        .get(&source)
+                        .is_none_or(|(prev_texels, prev_group)| {
+                            *prev_texels != texels || *prev_group != group
+                        });
+                self.ghost_pictures.insert(source, (texels, group));
+                if changed {
+                    self.generation += 1;
+                }
             }
-            None => {
-                self.ghost_pictures.remove(&source);
+            Some(_) | None => {
+                if self.ghost_pictures.remove(&source).is_some() {
+                    self.generation += 1;
+                }
             }
         }
     }
@@ -749,6 +775,23 @@ impl DrawList {
             }
             if !self.motion.exits.is_empty() {
                 self.animate_scene_exits(&compiled, index, at);
+            }
+        }
+        // Expire finished exits in off-air scenes too so they stop pinning
+        // `exit_content_textures`, `ghost_pictures`, and `exit_sources()`.
+        // Bump `generation` once on removal so another feed sharing this list
+        // (Studio Mode Preview) cannot reuse a frame with the expired ghost;
+        // leave `scene_dirty`, `enters`, and `changes` intact.
+        if !self.motion.exits.is_empty() {
+            let before = self.motion.exits.len();
+            self.motion.exits.retain(|exit| {
+                let elapsed = at.as_nanos().saturating_sub(exit.began.as_nanos()).max(0);
+                !exit.anim.is_finished(elapsed)
+            });
+            if self.motion.exits.len() != before {
+                self.motion.exit_generation += 1;
+                self.generation += 1;
+                self.prune_exit_resources(&compiled);
             }
         }
         self.generation != generation
@@ -981,13 +1024,18 @@ impl DrawList {
         if removed {
             self.motion.exit_generation += 1;
             self.generation += 1;
-            let exit_keys = self.motion.exit_content_keys();
-            self.exit_content_textures
-                .retain(|k, _| exit_keys.contains(k));
-            let exit_sources = self.motion.exit_sources();
-            self.ghost_pictures
-                .retain(|id, _| exit_sources.iter().any(|s| s == id));
+            self.prune_exit_resources(compiled);
         }
+    }
+
+    fn prune_exit_resources(&mut self, compiled: &CompiledScenes) {
+        let exit_keys = self.motion.exit_content_keys();
+        self.exit_content_textures
+            .retain(|k, _| exit_keys.contains(k));
+        let exit_sources = self.motion.exit_sources();
+        self.ghost_pictures.retain(|id, _| {
+            compiled.source_index(id).is_none() && exit_sources.iter().any(|s| s == id)
+        });
     }
 
     /// Write draw `index`'s record using live `animate_changes` + keyframe values.
@@ -1212,7 +1260,9 @@ impl DrawList {
                     self.state[index].empty = false;
                 }
                 for (ti, item) in self.compiled.temporal.iter().enumerate() {
-                    if item.source as usize == source && self.temporal_pictures[ti].is_none() {
+                    if item.source as usize == source
+                        && matches!(self.temporal_pictures[ti], TemporalPicture::Unset)
+                    {
                         for &index in &self.by_temporal[ti] {
                             self.state[index].texels = None;
                             self.state[index].empty = false;
@@ -1239,7 +1289,7 @@ impl DrawList {
         // their own buffered frame (e.g. single-instant snapshots).
         for ti in 0..self.compiled.temporal.len() {
             if self.compiled.temporal[ti].source as usize == source
-                && self.temporal_pictures[ti].is_none()
+                && matches!(self.temporal_pictures[ti], TemporalPicture::Unset)
             {
                 for i in 0..self.by_temporal[ti].len() {
                     let index = self.by_temporal[ti][i];
@@ -1254,7 +1304,10 @@ impl DrawList {
     }
 
     /// Show `picture` for per-item temporal draw `temporal` (an index in
-    /// `CompiledScenes::temporal`), or fall back to its live source if `None`.
+    /// `CompiledScenes::temporal`), or blank/fill if `None` (so a compositor
+    /// OOM or cleared temporal ring never silently leaks live frames; only
+    /// callers that never call this method, such as single-instant snapshots,
+    /// fall back to the live source).
     pub(crate) fn set_temporal_picture(
         &mut self,
         temporal: u32,
@@ -1262,28 +1315,34 @@ impl DrawList {
     ) {
         let temporal = temporal as usize;
         let Some((frame, group)) = picture else {
-            if self.temporal_pictures[temporal].take().is_some() {
-                let source = self.compiled.temporal[temporal].source as usize;
-                let fallback = self.pictures[source].as_ref().map(|(texels, _)| *texels);
+            let prev = std::mem::replace(
+                &mut self.temporal_pictures[temporal],
+                TemporalPicture::Blank,
+            );
+            if !matches!(prev, TemporalPicture::Blank) {
+                let mut changed = matches!(prev, TemporalPicture::Bound(..));
                 for i in 0..self.by_temporal[temporal].len() {
                     let index = self.by_temporal[temporal][i];
-                    if self.state[index].texels != fallback {
-                        self.state[index].texels = fallback;
-                        if fallback.is_some() {
+                    if self.state[index].texels.take().is_some() {
+                        self.state[index].empty = false;
+                        if self.compiled.draws[index].placed.fills() {
                             self.rewrite(index);
-                        } else {
-                            self.state[index].empty = false;
                         }
+                        changed = true;
                     }
+                }
+                if changed {
+                    self.generation += 1;
                 }
             }
             return;
         };
         let texels = frame.texels();
-        if self.temporal_pictures[temporal]
-            .as_ref()
-            .is_none_or(|(was, _)| *was != texels)
-        {
+        let same_texels = matches!(
+            &self.temporal_pictures[temporal],
+            TemporalPicture::Bound(was, _) if *was == texels
+        );
+        if !same_texels {
             for i in 0..self.by_temporal[temporal].len() {
                 let index = self.by_temporal[temporal][i];
                 if self.state[index].texels != Some(texels) {
@@ -1292,7 +1351,7 @@ impl DrawList {
                 }
             }
         }
-        self.temporal_pictures[temporal] = Some((texels, group));
+        self.temporal_pictures[temporal] = TemporalPicture::Bound(texels, group);
     }
 
     /// The bind group that samples `frame`, whose textures stay the same
@@ -1754,13 +1813,16 @@ impl DrawList {
                     Sample::Content(content) => self.contents[content as usize]
                         .as_ref()
                         .map(|texture| &texture.group),
-                    Sample::Temporal(temporal) => self.temporal_pictures[temporal as usize]
-                        .as_ref()
-                        .map(|(_, group)| group)
-                        .or_else(|| {
-                            let source = compiled.temporal[temporal as usize].source as usize;
-                            self.pictures[source].as_ref().map(|(_, group)| group)
-                        }),
+                    Sample::Temporal(temporal) => {
+                        match &self.temporal_pictures[temporal as usize] {
+                            TemporalPicture::Bound(_, group) => Some(group),
+                            TemporalPicture::Blank => None,
+                            TemporalPicture::Unset => {
+                                let source = compiled.temporal[temporal as usize].source as usize;
+                                self.pictures[source].as_ref().map(|(_, group)| group)
+                            }
+                        }
+                    }
                     Sample::Nothing => None,
                 };
                 match picture {

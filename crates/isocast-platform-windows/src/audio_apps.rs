@@ -14,7 +14,7 @@ use std::thread;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use isocast_protocol::devices::AudioApp;
-use windows::Win32::Foundation::S_OK;
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, S_OK};
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IAudioSessionControl,
     IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionManager2, IMMDeviceEnumerator,
@@ -44,6 +44,7 @@ pub(crate) enum AppEndpoint {
 /// in total, and UTF-16 units per string (also the longest Win32 path).
 const MAX_ENTRIES: usize = 4096;
 const MAX_TEXT: usize = 32_768;
+const STACK_PATH_UNITS: usize = 512;
 /// Bound on the candidates listed in one error message.
 const MAX_CHOICES: usize = 40;
 /// AUDCLNT_S_NO_SINGLE_PROCESS (success): the session spans processes and
@@ -85,7 +86,6 @@ pub(crate) fn current_apps(report: bool) -> Result<Vec<AudioApp>> {
         );
     }
     let own = std::process::id();
-    let mut buffer = vec![0u16; MAX_TEXT];
     let mut entries = Vec::new();
     let mut budget = MAX_ENTRIES;
     let mut listed = 0usize;
@@ -121,7 +121,7 @@ pub(crate) fn current_apps(report: bool) -> Result<Vec<AudioApp>> {
             budget -= 1;
             let read = unsafe { sessions.GetSession(session) }
                 .context("open session")
-                .and_then(|control| read_session(&control, own, &mut buffer, report));
+                .and_then(|control| read_session(&control, own, report));
             match read {
                 Ok(Some(session)) => merge(&mut entries, session),
                 Ok(None) => {}
@@ -147,12 +147,20 @@ pub(crate) fn app_endpoint(identity: &str, tree_pids: &[u32]) -> Result<AppEndpo
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .context("create the audio endpoint enumerator")?;
+    app_endpoint_with(&enumerator, identity, tree_pids)
+}
+
+/// Like [`app_endpoint`], reusing the caller's `IMMDeviceEnumerator`.
+pub(crate) fn app_endpoint_with(
+    enumerator: &IMMDeviceEnumerator,
+    identity: &str,
+    tree_pids: &[u32],
+) -> Result<AppEndpoint> {
     let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
         .context("list active audio outputs")?;
     let count = (unsafe { collection.GetCount() }.context("count active audio outputs")? as usize)
         .min(MAX_ENTRIES);
     let own = std::process::id();
-    let mut buffer = vec![0u16; MAX_TEXT];
     let mut budget = MAX_ENTRIES;
     let mut observed = Vec::new();
     for index in 0..count as u32 {
@@ -200,8 +208,7 @@ pub(crate) fn app_endpoint(identity: &str, tree_pids: &[u32]) -> Result<AppEndpo
                 continue;
             }
             let matched = tree_pids.contains(&pid)
-                || process_path(pid, &mut buffer)
-                    .is_ok_and(|path| path.eq_ignore_ascii_case(identity));
+                || process_path(pid).is_ok_and(|path| path.eq_ignore_ascii_case(identity));
             if matched {
                 observed.push((endpoint.id.clone(), endpoint.name.clone(), true));
                 break;
@@ -255,11 +262,11 @@ pub(crate) fn check_single_endpoint(identity: &str, tree_pids: &[u32]) -> Result
 /// Detect whether any non-excluded process (`!excluded_pids.contains(&pid)`) is
 /// actively rendering (`AudioSessionStateActive`) on a non-default `eRender`
 /// endpoint. Caller must be in MTA.
-pub(crate) fn non_default_output_warning(excluded_pids: &[u32]) -> Result<Option<String>> {
-    let enumerator: IMMDeviceEnumerator =
-        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-            .context("create the audio endpoint enumerator")?;
-    let Some(default_id) = crate::audio::default_id(&enumerator, eRender)? else {
+pub(crate) fn non_default_output_warning(
+    enumerator: &IMMDeviceEnumerator,
+    excluded_pids: &[u32],
+) -> Result<Option<String>> {
+    let Some(default_id) = crate::audio::default_id(enumerator, eRender)? else {
         return Ok(None);
     };
     let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }
@@ -272,10 +279,17 @@ pub(crate) fn non_default_output_warning(excluded_pids: &[u32]) -> Result<Option
         let Ok(device) = (unsafe { collection.Item(index) }) else {
             continue;
         };
+        // Skip the default output before opening its property store or
+        // activating its session manager; `select_non_default_warning` drops it.
+        let Ok(id) = crate::audio::device_id(&device) else {
+            continue;
+        };
+        if id.eq_ignore_ascii_case(&default_id) {
+            continue;
+        }
         let Ok(endpoint) = EndpointIdentity::new(device.clone(), eRender) else {
             continue;
         };
-        let is_default = endpoint.id.eq_ignore_ascii_case(&default_id);
         let Ok(manager): std::result::Result<IAudioSessionManager2, _> =
             (unsafe { device.Activate(CLSCTX_ALL, None) })
         else {
@@ -316,7 +330,7 @@ pub(crate) fn non_default_output_warning(excluded_pids: &[u32]) -> Result<Option
             observed.push((
                 endpoint.id.clone(),
                 endpoint.name.clone(),
-                is_default,
+                false,
                 pid,
                 playing,
             ));
@@ -353,12 +367,7 @@ struct Session {
     playing: bool,
 }
 
-fn read_session(
-    control: &IAudioSessionControl,
-    own: u32,
-    buffer: &mut [u16],
-    report: bool,
-) -> Result<Option<Session>> {
+fn read_session(control: &IAudioSessionControl, own: u32, report: bool) -> Result<Option<Session>> {
     let state = unsafe { control.GetState() }.context("read session state")?;
     if state == AudioSessionStateExpired {
         return Ok(None);
@@ -381,8 +390,8 @@ fn read_session(
     if pid == 0 || pid == own {
         return Ok(None);
     }
-    let path = process_path(pid, buffer)
-        .with_context(|| format!("read the executable of process {pid}"))?;
+    let path =
+        process_path(pid).with_context(|| format!("read the executable of process {pid}"))?;
     let display = unsafe { control.GetDisplayName() }
         .ok()
         .and_then(|text| unsafe { take_string(text) })
@@ -395,23 +404,47 @@ fn read_session(
     }))
 }
 
-/// The process's full Win32 executable path. Fails for exited and some
-/// protected processes.
-fn process_path(pid: u32, buffer: &mut [u16]) -> Result<String> {
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?;
-    // SAFETY: a newly opened handle, closed when `process` drops.
-    let process = unsafe { Owned::new(process) };
-    let mut length = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+/// Query a process handle's full Win32 executable path using a 512-unit stack
+/// buffer, growing to `MAX_TEXT` only on `ERROR_INSUFFICIENT_BUFFER`.
+pub(crate) fn query_image_name(process: HANDLE) -> windows::core::Result<String> {
+    let mut stack = [0u16; STACK_PATH_UNITS];
+    let mut length = stack.len() as u32;
+    match unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(stack.as_mut_ptr()),
+            &mut length,
+        )
+    } {
+        Ok(()) => {
+            let length = (length as usize).min(stack.len());
+            return Ok(String::from_utf16_lossy(&stack[..length]));
+        }
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) => {}
+        Err(error) => return Err(error),
+    }
+    let mut heap = vec![0u16; MAX_TEXT];
+    let mut length = heap.len() as u32;
     unsafe {
         QueryFullProcessImageNameW(
-            *process,
+            process,
             PROCESS_NAME_WIN32,
-            PWSTR(buffer.as_mut_ptr()),
+            PWSTR(heap.as_mut_ptr()),
             &mut length,
         )
     }?;
-    let length = (length as usize).min(buffer.len());
-    let path = String::from_utf16_lossy(&buffer[..length]);
+    let length = (length as usize).min(heap.len());
+    Ok(String::from_utf16_lossy(&heap[..length]))
+}
+
+/// The process's full Win32 executable path. Fails for exited and some
+/// protected processes.
+fn process_path(pid: u32) -> Result<String> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?;
+    // SAFETY: a newly opened handle, closed when `process` drops.
+    let process = unsafe { Owned::new(process) };
+    let path = query_image_name(*process)?;
     ensure!(
         !path.is_empty() && !path.contains('\0'),
         "Windows reported an empty executable path"

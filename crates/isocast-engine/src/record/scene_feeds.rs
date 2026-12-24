@@ -140,8 +140,8 @@ impl<F: Clone> SceneFeeds<F> {
         let watched = state.feeds.entry(id.into()).or_insert_with(|| {
             added = true;
             Watched {
-                slot: Arc::new(FrameSlot::with_capacity(self.timeline.clone(), 1)),
-                monitor_slot: Arc::new(FrameSlot::with_capacity(self.timeline.clone(), 1)),
+                slot: Arc::new(FrameSlot::cover_scoped(self.timeline.clone(), 1)),
+                monitor_slot: Arc::new(FrameSlot::cover_scoped(self.timeline.clone(), 1)),
                 fps: 0,
                 fps_asked: now,
                 asked: now,
@@ -301,6 +301,49 @@ impl<F: Clone> SceneFeeds<F> {
         if !self.has_watchers.load(Ordering::Acquire) {
             return;
         }
+        let observed = self.timeline.cover().map(|gate| {
+            let times = gate.times();
+            let until = gate.until();
+            (times, until)
+        });
+        self.publish_with_cover(id, version, frame, at, publisher, reused, observed, retain);
+    }
+
+    /// Publish a scene picture tagged with the `(cover.times(), cover.until())`
+    /// snapshot observed before drawing it, so a frame drawn under `Time::MAX`
+    /// (even with `at >= t_off`) is rejected or immediately invalidated when
+    /// `Cover::off` runs.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_with_cover(
+        &self,
+        id: &str,
+        version: u64,
+        frame: F,
+        at: Time,
+        publisher: Option<Feed>,
+        reused: bool,
+        observed: Option<(u64, Time)>,
+        retain: fn(&F, crate::FrameUse) -> Option<F>,
+    ) {
+        if !self.has_watchers.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some((times, until)) = observed {
+            match self.timeline.cover() {
+                Some(gate) => {
+                    if gate.until() != until || gate.times() != times {
+                        return;
+                    }
+                }
+                // Without a shared gate to invalidate the slot on `Cover::off`,
+                // fail closed instead of publishing a covered-era frame.
+                None if until == Time::MAX => return,
+                None => {}
+            }
+            if until != Time::MAX && at < until {
+                return;
+            }
+        }
         let mut state = lock(&self.state);
         if state.feeds.is_empty() {
             return;
@@ -314,13 +357,15 @@ impl<F: Clone> SceneFeeds<F> {
         let Some(watched) = state.feeds.get_mut(id) else {
             return;
         };
+        let stale_cover = !watched.slot.current();
         if watched
             .published
-            .is_some_and(|(drawn, last)| version < drawn || at < last)
+            .is_some_and(|(drawn, last)| version < drawn || (!stale_cover && at < last))
         {
             return;
         }
-        let version_changed = watched.published.is_none_or(|(drawn, _)| drawn != version);
+        let version_changed =
+            stale_cover || watched.published.is_none_or(|(drawn, _)| drawn != version);
         let next = retain(&frame, crate::FrameUse::Auxiliary).or_else(|| {
             // Readers/GPU submissions hold their own leases. Retiring this
             // stale publication must not require a seventeenth cache permit.
@@ -334,11 +379,32 @@ impl<F: Clone> SceneFeeds<F> {
             }
             return;
         };
-        watched.published = Some((version, at));
-        if !reused || version_changed || !watched.monitor_slot.has_frame() {
-            watched.monitor_slot.push(frame.clone(), at);
+        let push_monitor = !reused
+            || version_changed
+            || !watched.monitor_slot.has_frame()
+            || !watched.monitor_slot.current();
+        let accepted = match observed {
+            Some((times, until)) => {
+                if push_monitor {
+                    watched
+                        .monitor_slot
+                        .push_cover_scoped(frame.clone(), at, times, until);
+                }
+                watched.slot.push_cover_scoped(frame, at, times, until)
+            }
+            None => {
+                if push_monitor {
+                    watched.monitor_slot.push(frame.clone(), at);
+                }
+                watched.slot.push(frame, at);
+                true
+            }
+        };
+        if accepted {
+            watched.published = Some((version, at));
+        } else if let Some(publisher) = publisher {
+            state.publishing[publisher as usize] = None;
         }
-        watched.slot.push(frame, at);
     }
 
     fn reused(&self, id: &str, tick: Time) -> bool {
@@ -520,8 +586,22 @@ pub(super) fn run<P: Platform>(
                 *version = latest.version;
                 compositor.adopt(latest.clone(), tick);
             }
-            // A named scene can also be a virtual camera's input.
-            compositor.follow_cover(cover, tick);
+            // A named scene can also be a virtual camera's input. Snapshot
+            // `(times, until)` around `follow_cover` so the published frame
+            // is bound to the exact cutoff `draw` used; `Cover::off` updates
+            // `until` without bumping `times`, and `tick < until` makes
+            // `follow_cover` select `Time::MAX` (allowing during-cover screen
+            // pixels for local previews).
+            let cover_times = cover.times();
+            let cover_until = cover.until();
+            let covered = compositor.follow_cover(cover, tick);
+            if cover.until() != cover_until
+                || cover.times() != cover_times
+                || covered != (cover_until == Time::MAX)
+            {
+                *due = now + Duration::from_millis(1);
+                continue;
+            }
             let scene = OnAir {
                 scene: id.clone(),
                 from: None,
@@ -529,11 +609,26 @@ pub(super) fn run<P: Platform>(
             if let Some((frame, reused)) =
                 compositor.draw(Feed::Preview, Some(&scene), tick, tick, true)?
             {
+                if cover.until() != cover_until || cover.times() != cover_times {
+                    frame.then(|_, _| {});
+                    *due = now + Duration::from_millis(1);
+                    continue;
+                }
                 let publish = feeds.clone();
                 let id = id.clone();
                 let version = *version;
+                let observed = Some((cover_times, cover_until));
                 frame.then(move |(rgb, _), _| {
-                    publish.publish(&id, version, rgb, tick, None, reused, P::retain_frame)
+                    publish.publish_with_cover(
+                        &id,
+                        version,
+                        rgb,
+                        tick,
+                        None,
+                        reused,
+                        observed,
+                        P::retain_frame,
+                    );
                 });
                 if !std::mem::replace(&mut drew, true) {
                     feeds.recovered();

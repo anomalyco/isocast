@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS,
-    SetHandleInformation, WAIT_OBJECT_0,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, E_INVALIDARG, HANDLE, HANDLE_FLAG_INHERIT,
+    HANDLE_FLAGS, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -16,7 +16,9 @@ use windows::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, GetCurrentProcess, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    ProcessPowerThrottling, SetProcessInformation, TerminateProcess, WaitForSingleObject,
 };
 use windows::core::Owned;
 
@@ -41,7 +43,34 @@ pub(crate) struct Process {
 
 impl Process {
     pub(super) fn spawn(path: &Path) -> Result<(Self, ChildStdin, ChildStdout)> {
-        Self::spawn_with_args(path, &[])
+        let spawned = Self::spawn_with_args(path, &[])?;
+        spawned.0.disable_execution_throttling();
+        Ok(spawned)
+    }
+
+    /// Opt the windowless capture helper out of EcoQoS execution-speed
+    /// throttling while it runs. Ignore E_INVALIDARG on Windows 10 builds that
+    /// reject the policy; `RecordingPowerGuard` only covers the parent process.
+    fn disable_execution_throttling(&self) {
+        let throttling = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        if let Err(error) = unsafe {
+            SetProcessInformation(
+                self.handle(),
+                ProcessPowerThrottling,
+                (&throttling as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                std::mem::size_of_val(&throttling) as u32,
+            )
+        } && error.code() != E_INVALIDARG
+        {
+            isocast_diagnostics::diagnostic!(
+                "warn";
+                "capture helper execution-speed power policy: {error}"
+            );
+        }
     }
 
     pub(crate) fn spawn_with_args(
@@ -149,6 +178,10 @@ impl Process {
 
     pub(crate) fn shutdown(&self, graceful: bool) {
         if self.shut_down.swap(true, Ordering::AcqRel) {
+            // If another thread is inside the graceful wait, escalate now.
+            if !graceful && !self.exited() {
+                self.kill();
+            }
             return;
         }
         let ended = unsafe { WaitForSingleObject(self.handle(), if graceful { 250 } else { 0 }) };
