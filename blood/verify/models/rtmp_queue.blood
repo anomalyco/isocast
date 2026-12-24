@@ -1,0 +1,254 @@
+/// Model 7a: `stream::queue::SendQueue` (`crates/isocast-engine/src/stream/queue.rs:28-30, 145-253`).
+/// Audit finding E11-17:
+/// - `DROP_AFTER = 1 s`, `HARD_LIMIT = 5 s`.
+/// - `HARD_LIMIT` (`:184-191`) pops a sole queued `K(0)` without setting
+///   `skip_video = true; keyframe_last = false`, so the next `P` is sent orphaned.
+/// - `peak` (`:192`) is sampled AFTER `retain` (`:179`), collapsing congestion
+///   to `0.0` right after dropping a video-only queue's P-frames.
+/// - `restart()` (`:239-244`) skips `clear()` when empty, leaving stale `peak`/`skip_video`.
+namespace isocast_verify
+
+pub const RQ_DROP_AFTER: u8 = 1u8
+pub const RQ_HARD_LIMIT: u8 = 5u8
+pub const RQ_CAP: u8 = 4u8
+
+@derive(Copy, Eq, Hash)
+pub enum QueueMode {
+    BuggyOrphanP,
+    BuggyPeakCollapse,
+    BuggyRestartStale,
+    Fixed,
+}
+
+/// Queue item packed in 1 byte: `kind` (2b: 1=K, 2=P, 3=A), `ts` (3b: 0..=7), `seq` (3b: 0..=7).
+/// Every video frame gets a monotonically increasing `seq` (1..=6); a `P` with `seq`
+/// is decodable iff the immediately preceding *sent* video frame had `seq - 1`
+/// (with no intervening disconnect/restart).
+@derive(Copy, Eq, Hash)
+pub enum RqGate { Waiting, Open }
+
+@derive(Copy, Eq, Hash)
+pub struct QueueState {
+    pub items: u32,        // up to 4 bytes, index 0 = front
+    pub len: u8,
+    pub gate: RqGate,
+    pub skip_video: bool,
+    pub keyframe_last: bool,
+    pub peak_full: bool,   // peak == 1.0 since last take_peak/clear
+    pub now_ts: u8,        // 0..=6
+    pub next_vseq: u8,     // 1..=6 (0 = none)
+    pub sent_vseq: u8,     // last video seq sent on current connection (0 = none)
+    pub orphan_p: bool,
+    pub peak_collapsed: bool,
+    pub stale_after_restart: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum QueueAct {
+    PushK,
+    PushP,
+    PushA,
+    Advance1s,
+    Advance2s,
+    Advance6s,
+    Pop,
+    TakePeak,
+    Restart,
+}
+
+@derive(Copy)
+pub struct SendQueueModel { pub mode: QueueMode }
+
+priv fn rq_pack(kind: u8, ts: u8, seq: u8) -> u8 {
+    ((kind & 3u8) << 6u8) | ((ts & 7u8) << 3u8) | (seq & 7u8)
+}
+priv fn rq_kind(b: u8) -> u8 { b >> 6u8 }
+priv fn rq_ts(b: u8) -> u8 { (b >> 3u8) & 7u8 }
+priv fn rq_seq(b: u8) -> u8 { b & 7u8 }
+priv fn rq_at(items: u32, i: u8) -> u8 { ((items >> (i.to_u32() * 8u32)) & 0xffu32).to_u8() }
+priv fn rq_put(items: u32, i: u8, b: u8) -> u32 {
+    let sh = i.to_u32() * 8u32
+    (items & ~(0xffu32 << sh)) | (b.to_u32() << sh)
+}
+
+priv fn rq_span(items: u32, len: u8) -> u8 {
+    if len < 2u8 { return 0u8 }
+    let first = rq_ts(rq_at(items, 0u8))
+    let last = rq_ts(rq_at(items, len - 1u8))
+    if last >= first { last - first } else { 0u8 }
+}
+
+priv fn rq_has_video(items: u32, len: u8) -> bool {
+    for i in 0u8..len {
+        let k = rq_kind(rq_at(items, i))
+        if k == 1u8 || k == 2u8 { return true }
+    }
+    false
+}
+
+/// Push one item mirroring `queue.rs:145-193`. `kind`: 1=K, 2=P, 3=A.
+pub fn rq_push(mode: QueueMode, mut s: QueueState, kind: u8) {
+    let is_k = kind == 1u8
+    let is_v = kind == 1u8 || kind == 2u8
+    let seq: u8 = if is_v {
+        let v = s.next_vseq
+        s.next_vseq += 1u8
+        v
+    } else { 0u8 }
+    if s.gate is .Waiting {
+        if is_k { s.gate = .Open }
+        else { return }
+    }
+    if is_v {
+        if s.skip_video && !is_k { return }
+        if is_k { s.skip_video = false }
+        s.keyframe_last = is_k
+    }
+    s.items = rq_put(s.items, s.len, rq_pack(kind, s.now_ts, seq))
+    s.len += 1u8
+    let pre_span = rq_span(s.items, s.len)
+    if !(mode is .BuggyPeakCollapse) && pre_span >= RQ_DROP_AFTER {
+        s.peak_full = true
+    }
+    let dropped_any: bool = false
+    if pre_span > RQ_DROP_AFTER {
+        let out: u32 = 0u32
+        let olen: u8 = 0u8
+        for i in 0u8..s.len {
+            let b = rq_at(s.items, i)
+            if rq_kind(b) == 2u8 {
+                dropped_any = true
+            } else {
+                out = rq_put(out, olen, b)
+                olen += 1u8
+            }
+        }
+        s.items = out
+        s.len = olen
+        s.skip_video = !s.keyframe_last
+    }
+    while rq_span(s.items, s.len) > RQ_HARD_LIMIT {
+        let oldest = rq_at(s.items, 0u8)
+        s.items = s.items >> 8u32
+        s.len -= 1u8
+        let ok = rq_kind(oldest)
+        if ok == 1u8 || ok == 2u8 {
+            dropped_any = true
+            if !(mode is .BuggyOrphanP) && !rq_has_video(s.items, s.len) {
+                s.skip_video = true
+                s.keyframe_last = false
+            }
+        }
+    }
+    if rq_span(s.items, s.len) >= RQ_DROP_AFTER { s.peak_full = true }
+    if dropped_any && !s.peak_full { s.peak_collapsed = true }
+}
+
+impl verify.Named<QueueAct> for SendQueueModel {
+    fn action_name(_m: Self, a: QueueAct) -> str {
+        match a {
+            .PushK => "push(K)",
+            .PushP => "push(P)",
+            .PushA => "push(A)",
+            .Advance1s => "t+1s",
+            .Advance2s => "t+2s",
+            .Advance6s => "t+6s",
+            .Pop => "pop",
+            .TakePeak => "take_peak",
+            .Restart => "restart",
+        }
+    }
+}
+
+impl verify.Model<QueueState, QueueAct> for SendQueueModel {
+    fn init(_m: Self, mut out: Vec<QueueState>) {
+        out.push(QueueState {
+            items: 0u32, len: 0u8, gate: .Waiting,
+            skip_video: false, keyframe_last: false, peak_full: false,
+            now_ts: 0u8, next_vseq: 1u8, sent_vseq: 0u8,
+            orphan_p: false, peak_collapsed: false, stale_after_restart: false,
+        })
+    }
+
+    fn actions(_m: Self, s: QueueState, mut out: Vec<QueueAct>) {
+        if s.len < RQ_CAP {
+            if s.next_vseq <= 4u8 {
+                out.push(.PushK)
+                if s.next_vseq > 1u8 { out.push(.PushP) }
+            }
+            out.push(.PushA)
+        }
+        if s.now_ts < 6u8 { out.push(.Advance1s) }
+        if s.now_ts + 2u8 <= 6u8 { out.push(.Advance2s) }
+        if s.now_ts == 0u8 { out.push(.Advance6s) }
+        if s.len > 0u8 { out.push(.Pop) }
+        if s.peak_full { out.push(.TakePeak) }
+        if (s.gate is .Open) || s.len > 0u8 { out.push(.Restart) }
+    }
+
+    fn step(m: Self, s: QueueState, a: QueueAct) -> Option<QueueState> {
+        let ns = s
+        match a {
+            .PushK => {
+                if ns.len >= RQ_CAP || ns.next_vseq > 4u8 { return .None }
+                rq_push(m.mode, mut ns, 1u8)
+            },
+            .PushP => {
+                if ns.len >= RQ_CAP || ns.next_vseq <= 1u8 || ns.next_vseq > 4u8 { return .None }
+                rq_push(m.mode, mut ns, 2u8)
+            },
+            .PushA => {
+                if ns.len >= RQ_CAP { return .None }
+                rq_push(m.mode, mut ns, 3u8)
+            },
+            .Advance1s => { if ns.now_ts >= 6u8 { return .None } else { ns.now_ts += 1u8 } },
+            .Advance2s => { if ns.now_ts + 2u8 > 6u8 { return .None } else { ns.now_ts += 2u8 } },
+            .Advance6s => { if ns.now_ts != 0u8 { return .None } else { ns.now_ts = 6u8 } },
+            .Pop => {
+                if ns.len == 0u8 { return .None }
+                let b = rq_at(ns.items, 0u8)
+                ns.items = ns.items >> 8u32
+                ns.len -= 1u8
+                let k = rq_kind(b)
+                let sq = rq_seq(b)
+                if k == 1u8 {
+                    ns.sent_vseq = sq
+                } else if k == 2u8 {
+                    if ns.sent_vseq == 0u8 || ns.sent_vseq + 1u8 != sq {
+                        ns.orphan_p = true
+                    }
+                    ns.sent_vseq = sq
+                }
+            },
+            .TakePeak => { ns.peak_full = rq_span(ns.items, ns.len) >= RQ_DROP_AFTER },
+            .Restart => {
+                if ns.len > 0u8 || !(m.mode is .BuggyRestartStale) {
+                    ns.items = 0u32
+                    ns.len = 0u8
+                    ns.skip_video = false
+                    ns.keyframe_last = false
+                    ns.peak_full = false
+                }
+                ns.gate = .Waiting
+                ns.sent_vseq = 0u8
+                if ns.peak_full || ns.skip_video { ns.stale_after_restart = true }
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: QueueState, mut broken: Vec<verify.FailureId>) {
+        if (m.mode is .Fixed | .BuggyOrphanP) && s.orphan_p {
+            broken.push(inv("rtmp.queue", "orphan-p-frame-sent"))
+        }
+        if (m.mode is .Fixed | .BuggyPeakCollapse) && s.peak_collapsed {
+            broken.push(inv("rtmp.queue", "peak-collapsed-after-drop"))
+        }
+        if (m.mode is .Fixed | .BuggyRestartStale) && s.stale_after_restart {
+            broken.push(inv("rtmp.queue", "restart-kept-stale-state"))
+        }
+        if rq_span(s.items, s.len) > RQ_HARD_LIMIT {
+            broken.push(inv("rtmp.queue", "span-exceeds-hard-limit"))
+        }
+    }
+}

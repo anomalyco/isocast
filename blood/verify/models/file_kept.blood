@@ -1,0 +1,338 @@
+/// Model 6a: `isocast_mux::file::kept::Keeper` (`crates/isocast-mux/src/file/kept.rs:40-272, 310-363`).
+/// Audit findings E12-02 (ENOSPC copy storm, no headroom/backoff, `fclonefileat`
+/// errno ignored, `Drop` leaks copy thread) and E12-03 (re-delete mid-copy
+/// silent loss, `EINTR` on `read_at`, exFAT `nlink == 1` replaced path,
+/// unsynced `*file = copy.file` swap).
+namespace isocast_verify
+
+pub const KEPT_HEADROOM: u8 = 1u8
+pub const KEPT_CATCH_UP: u8 = 1u8
+pub const KEPT_BACKOFF_INIT: u8 = 2u8 // scaled from 5 s -> 60 s exponential
+
+@derive(Copy, Eq, Hash)
+pub enum KeptMode {
+    BuggyEnospcStorm,
+    BuggyCloneEnospc,
+    BuggyDropLeak,
+    BuggyRedelete,
+    BuggyEintr,
+    BuggyExfatReplaced,
+    BuggyUnsyncedSwap,
+    Fixed,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum OrigPlace {
+    Here,
+    Moved,
+    GoneNlink0,
+    /// exFAT/SMB: deleted and replaced by another inode while `nlink()` stays 1.
+    GoneExfatReplaced,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CopyPhase { None, Running, Done, Enospc, Eintr }
+
+@derive(Copy, Eq, Hash)
+pub struct KeptState {
+    pub orig_len: u8,         // 1..=3
+    pub free_space: u8,       // 0..=4
+    pub place: OrigPlace,
+    pub copy: CopyPhase,
+    pub copy_len: u8,
+    pub copy_linked: bool,
+    pub copy_synced: bool,
+    pub clone_enospc: bool,   // fclonefileat returns ENOSPC instead of ENOTSUP
+    pub backoff: u8,          // ticks remaining before next retry (0..=4)
+    pub backoff_step: u8,     // 0..=4
+    pub since_enospc: u8,     // ticks since last ENOSPC (0..=2; 2 = >= backoff)
+    pub had_enospc: bool,
+    pub refused: bool,
+    pub closed: bool,
+    pub disk_exhausted: bool,
+    pub retry_without_backoff: bool,
+    pub orphan_thread: bool,
+    pub silent_loss: bool,
+    pub eintr_lost: bool,
+    pub swapped_unsynced: bool,
+    pub bytes_lost: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum KeptAct {
+    Grow,
+    Unlink,
+    UnlinkExfatReplace,
+    Move,
+    LowDisk,
+    FreeDisk,
+    SetCloneEnospc,
+    Check1s,
+    CopyFinish,
+    CopyEintr,
+    UnlinkCopy,
+    Settle,
+    DropKeeper,
+}
+
+@derive(Copy)
+pub struct KeeperModel { pub mode: KeptMode }
+
+priv fn kp_detect_gone(mode: KeptMode, p: OrigPlace) -> bool {
+    match p {
+        .Here | .Moved => false,
+        .GoneNlink0 => true,
+        // kept.rs:268 requires nowhere(path), missing a replacement file when nlink == 1.
+        .GoneExfatReplaced => !(mode is .BuggyExfatReplaced),
+    }
+}
+
+priv fn kp_note_enospc(mode: KeptMode, mut s: KeptState) {
+    s.refused = true
+    s.had_enospc = true
+    s.since_enospc = 0u8
+    if !(mode is .BuggyEnospcStorm | .BuggyCloneEnospc) {
+        let next = if s.backoff_step == 0u8 { KEPT_BACKOFF_INIT }
+            else if s.backoff_step < 4u8 { s.backoff_step * 2u8 }
+            else { 4u8 }
+        s.backoff_step = next
+        s.backoff = next
+    }
+}
+
+priv fn kp_begin(mode: KeptMode, mut s: KeptState, wait: bool) -> bool {
+    let check_space = !(mode is .BuggyEnospcStorm)
+    let check_clone = !(mode is .BuggyCloneEnospc)
+    if !wait && s.backoff > 0u8 { return false }
+    if s.had_enospc && s.since_enospc < KEPT_BACKOFF_INIT && !wait {
+        s.retry_without_backoff = true
+    }
+    if s.clone_enospc {
+        if check_clone {
+            kp_note_enospc(mode, mut s)
+            return false
+        }
+        // kept.rs:314-319 ignores fclonefileat errno and falls through to full copy.
+        s.disk_exhausted = true
+        s.copy = .Enospc
+        s.copy_linked = true
+        return true
+    }
+    if check_space && s.free_space < s.orig_len + KEPT_HEADROOM {
+        kp_note_enospc(mode, mut s)
+        return false
+    }
+    if s.free_space < s.orig_len {
+        // Unchecked fallback copy fills the volume to 0 B, then fails ENOSPC.
+        s.disk_exhausted = true
+        s.copy = .Enospc
+        s.copy_linked = true
+        s.copy_synced = false
+        s.copy_len = s.free_space
+        return true
+    }
+    s.copy = .Running
+    s.copy_linked = true
+    s.copy_synced = false
+    s.copy_len = s.orig_len
+    true
+}
+
+priv fn kp_discard(mut s: KeptState) {
+    s.copy = .None
+    s.copy_len = 0u8
+    s.copy_linked = false
+    s.copy_synced = false
+}
+
+/// Returns `true` iff `step()` returned `Ok(_)` (either still Here/Moved or swapped).
+priv fn kp_step(mode: KeptMode, mut s: KeptState, wait: bool) -> bool {
+    if s.copy is .None {
+        if !kp_detect_gone(mode, s.place) { return true }
+        let started = kp_begin(mode, mut s, wait)
+        if !started { return false }
+        if !wait { return true }
+        // `settle` waits for the newly started background copy.
+        if s.copy is .Running { s.copy = .Done }
+    }
+    match s.copy {
+        .None => return true,
+        .Running => {
+            if !wait { return true }
+            s.copy = .Done
+        },
+        .Enospc => {
+            kp_discard(mut s)
+            kp_note_enospc(mode, mut s)
+            return false
+        },
+        .Eintr => {
+            if mode is .BuggyEintr {
+                kp_discard(mut s)
+                if wait { s.eintr_lost = true }
+                return false
+            }
+            // Fixed: retry EINTR in copy_range instead of discarding.
+            s.copy = .Done
+        },
+        .Done => {},
+    }
+    // catch_up (kept.rs:215-229)
+    let gap = if s.orig_len > s.copy_len { s.orig_len - s.copy_len } else { 0u8 }
+    if !wait && gap > KEPT_CATCH_UP {
+        if !(mode is .BuggyEnospcStorm) && s.free_space < s.orig_len + KEPT_HEADROOM {
+            kp_discard(mut s)
+            kp_note_enospc(mode, mut s)
+            return false
+        }
+        s.copy_len = s.orig_len
+        s.copy = .Running
+        return true
+    }
+    if s.free_space < s.orig_len {
+        if mode is .BuggyEnospcStorm { s.disk_exhausted = true }
+        kp_discard(mut s)
+        kp_note_enospc(mode, mut s)
+        return false
+    }
+    s.copy_len = s.orig_len
+    if !(mode is .BuggyUnsyncedSwap) { s.copy_synced = true }
+    // Fixed E12-03: re-check `place(&copy.file, &copy.path)` before swapping!
+    if !(mode is .BuggyRedelete) && !s.copy_linked {
+        kp_discard(mut s)
+        return false
+    }
+    if !s.copy_synced { s.swapped_unsynced = true }
+    if s.copy_len < s.orig_len { s.bytes_lost = true }
+    let linked = s.copy_linked
+    kp_discard(mut s)
+    s.place = if linked { .Here } else { .GoneNlink0 }
+    s.refused = false
+    s.backoff = 0u8
+    s.backoff_step = 0u8
+    s.had_enospc = false
+    true
+}
+
+impl verify.Named<KeptAct> for KeeperModel {
+    fn action_name(_m: Self, a: KeptAct) -> str {
+        match a {
+            .Grow => "write:grow",
+            .Unlink => "fs:unlink",
+            .UnlinkExfatReplace => "fs:exfat_replace",
+            .Move => "fs:move",
+            .LowDisk => "disk:low(1)",
+            .FreeDisk => "disk:free(4)",
+            .SetCloneEnospc => "clone:ENOSPC",
+            .Check1s => "check(+1s)",
+            .CopyFinish => "copy:done",
+            .CopyEintr => "copy:EINTR",
+            .UnlinkCopy => "fs:unlink_copy",
+            .Settle => "settle",
+            .DropKeeper => "drop",
+        }
+    }
+}
+
+impl verify.Model<KeptState, KeptAct> for KeeperModel {
+    fn init(_m: Self, mut out: Vec<KeptState>) {
+        out.push(KeptState {
+            orig_len: 2u8, free_space: 4u8, place: .Here,
+            copy: .None, copy_len: 0u8, copy_linked: false, copy_synced: false,
+            clone_enospc: false, backoff: 0u8, backoff_step: 0u8,
+            since_enospc: 2u8, had_enospc: false, refused: false, closed: false,
+            disk_exhausted: false, retry_without_backoff: false, orphan_thread: false,
+            silent_loss: false, eintr_lost: false, swapped_unsynced: false, bytes_lost: false,
+        })
+    }
+
+    fn actions(m: Self, s: KeptState, mut out: Vec<KeptAct>) {
+        if s.closed { return }
+        if s.orig_len < 3u8 { out.push(.Grow) }
+        if s.place is .Here {
+            out.push(.Unlink)
+            out.push(.UnlinkExfatReplace)
+            out.push(.Move)
+        }
+        if s.free_space != 1u8 { out.push(.LowDisk) }
+        if s.free_space != 4u8 { out.push(.FreeDisk) }
+        if !s.clone_enospc && !(m.mode is .BuggyEnospcStorm) { out.push(.SetCloneEnospc) }
+        out.push(.Check1s)
+        if s.copy is .Running {
+            out.push(.CopyFinish)
+            out.push(.CopyEintr)
+        }
+        if !(s.copy is .None) && s.copy_linked { out.push(.UnlinkCopy) }
+        out.push(.Settle)
+        out.push(.DropKeeper)
+    }
+
+    fn step(m: Self, s: KeptState, a: KeptAct) -> Option<KeptState> {
+        if s.closed { return .None }
+        let ns = s
+        match a {
+            .Grow => { if ns.orig_len >= 3u8 { return .None } else { ns.orig_len += 1u8 } },
+            .Unlink => { if !(ns.place is .Here) { return .None } else { ns.place = .GoneNlink0 } },
+            .UnlinkExfatReplace => { if !(ns.place is .Here) { return .None } else { ns.place = .GoneExfatReplaced } },
+            .Move => { if !(ns.place is .Here) { return .None } else { ns.place = .Moved } },
+            .LowDisk => { ns.free_space = 1u8 },
+            .FreeDisk => { ns.free_space = 4u8 },
+            .SetCloneEnospc => { ns.clone_enospc = true },
+            .Check1s => {
+                if ns.backoff > 0u8 { ns.backoff -= 1u8 }
+                if ns.had_enospc && ns.since_enospc < 2u8 { ns.since_enospc += 1u8 }
+                let _ = kp_step(m.mode, mut ns, false)
+            },
+            .CopyFinish => {
+                if !(ns.copy is .Running) { return .None }
+                ns.copy = .Done
+            },
+            .CopyEintr => {
+                if !(ns.copy is .Running) { return .None }
+                ns.copy = .Eintr
+            },
+            .UnlinkCopy => {
+                if (ns.copy is .None) || !ns.copy_linked { return .None }
+                ns.copy_linked = false
+            },
+            .Settle => {
+                let ok = kp_step(m.mode, mut ns, true)
+                // record/file.rs:1192-1199 closes the fd as Ok when settle() returns Ok.
+                if ok && (ns.place is .GoneNlink0 | .GoneExfatReplaced) {
+                    ns.silent_loss = true
+                }
+                ns.closed = true
+            },
+            .DropKeeper => {
+                if (ns.copy is .Running) && (m.mode is .BuggyDropLeak) {
+                    ns.orphan_thread = true
+                }
+                kp_discard(mut ns)
+                ns.closed = true
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: KeptState, mut broken: Vec<verify.FailureId>) {
+        if (m.mode is .Fixed | .BuggyCloneEnospc) && s.disk_exhausted {
+            broken.push(inv("kept", "disk-exhausted-by-fallback-copy"))
+        }
+        if (m.mode is .Fixed | .BuggyEnospcStorm) && s.retry_without_backoff {
+            broken.push(inv("kept", "enospc-retry-without-backoff"))
+        }
+        if (m.mode is .Fixed | .BuggyDropLeak) && s.orphan_thread {
+            broken.push(inv("kept", "drop-leaked-copy-thread"))
+        }
+        if (m.mode is .Fixed | .BuggyRedelete | .BuggyExfatReplaced) && s.silent_loss {
+            broken.push(inv("kept", "settle-ok-on-unlinked-file"))
+        }
+        if (m.mode is .Fixed | .BuggyEintr) && s.eintr_lost {
+            broken.push(inv("kept", "eintr-discarded-copy"))
+        }
+        if (m.mode is .Fixed | .BuggyUnsyncedSwap) && s.swapped_unsynced {
+            broken.push(inv("kept", "unsynced-copy-swap"))
+        }
+        if s.bytes_lost { broken.push(inv("kept", "bytes-lost-on-swap")) }
+    }
+}

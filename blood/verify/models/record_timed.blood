@@ -1,0 +1,250 @@
+/// Model 3a: timed recording pause/resume/split/stop (`record/engine.rs:6387-6389,
+/// 6917, 7258-7272`, `record/pause.rs:145-160`, `record/file.rs:669-682, 1252-1259`).
+///
+/// Audit finding E07-01:
+/// - `options.duration` sets `shared.end = epoch + duration` immediately, so
+///   `shared.end() != Time::MAX` from tick 0.
+/// - `engine.rs:6917` checks `shared.end() != Time::MAX`, aborting `pending_commit`
+///   on tick 0 with a false timeout error and `recoverable = None`.
+/// - `Cuts::map(end)` collapses `epoch + duration` to `s.start` while paused
+///   (`s.end == None`). `file.rs:669-682` lacks `!cuts.paused(end) || wall >= end`,
+///   so files finish early with `Ok(())`; a short pause/resume before `MIX_DELAY`
+///   lets a video-only ISO exit `Ok` while `program` keeps recording!
+namespace isocast_verify
+
+pub const RT_TIME_MAX: u8 = 255u8
+pub const RT_DURATION: u8 = 4u8
+
+@derive(Copy, Eq, Hash)
+pub enum TimedMode {
+    BuggyCommitAbort,
+    BuggyTruncate,
+    BuggySilentIsoLoss,
+    Fixed,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum RecPhase { Idle, Recording, Complete }
+
+@derive(Copy, Eq, Hash)
+pub struct TimedState {
+    pub phase: RecPhase,
+    pub wall: u8,          // 0..=5
+    pub shared_end: u8,    // RT_DURATION (timed) or RT_TIME_MAX (untimed) or stop wall
+    pub stopping: bool,    // explicit stop requested (fixed separates from duration)
+    pub paused: bool,
+    pub pause_start: u8,   // valid while `paused`
+    pub removed: u8,       // accumulated closed-pause duration
+    pub take: u8,          // 0 or 1 (after split)
+    pub prog_video: u8,    // saved timeline ticks written to program
+    pub prog_audio: u8,    // lags prog_video by 1 tick (MIX_DELAY) until flushed
+    pub iso_video: u8,     // video-only ISO (tracks.is_empty() => audio_complete=true)
+    pub prog_closed: bool,
+    pub iso_closed: bool,
+    pub pending_commit: bool,
+    pub false_commit_abort: bool,
+    pub truncated_early: bool,
+    pub silent_iso_loss: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum TimedAct {
+    StartTimed,
+    StartUntimed,
+    Tick,
+    FlushAudio,
+    Pause,
+    Resume,
+    Split,
+    Stop,
+    EnginePoll,
+    WriterPoll,
+    CommitDone,
+}
+
+@derive(Copy)
+pub struct TimedPauseModel { pub mode: TimedMode }
+
+/// Exact `Cuts::map(at)` (`record/pause.rs:145-154`) for closed pauses + optional open pause.
+priv fn rt_cuts_map(s: TimedState, at: u8) -> u8 {
+    if at == RT_TIME_MAX { return RT_TIME_MAX }
+    let cut = s.removed
+    if s.paused && at >= s.pause_start {
+        // Open span: `s.end.unwrap_or(at)` collapses every `at >= start` to `start`.
+        cut += at - s.pause_start
+    }
+    if at >= cut { at - cut } else { 0u8 }
+}
+
+priv fn rt_cuts_paused(s: TimedState, at: u8) -> bool {
+    s.paused && at >= s.pause_start
+}
+
+priv fn rt_end_reached(fixed: bool, s: TimedState) -> bool {
+    if s.shared_end == RT_TIME_MAX { return false }
+    if fixed { !rt_cuts_paused(s, s.shared_end) || s.wall >= s.shared_end }
+    else { true }
+}
+
+impl verify.Named<TimedAct> for TimedPauseModel {
+    fn action_name(_m: Self, a: TimedAct) -> str {
+        match a {
+            .StartTimed => "start(dur=4)",
+            .StartUntimed => "start(untimed)",
+            .Tick => "tick",
+            .FlushAudio => "flush_audio",
+            .Pause => "pause",
+            .Resume => "resume",
+            .Split => "split",
+            .Stop => "stop",
+            .EnginePoll => "engine_poll",
+            .WriterPoll => "writer_poll",
+            .CommitDone => "commit_done",
+        }
+    }
+}
+
+impl verify.Model<TimedState, TimedAct> for TimedPauseModel {
+    fn init(_m: Self, mut out: Vec<TimedState>) {
+        out.push(TimedState {
+            phase: .Idle, wall: 0u8, shared_end: RT_TIME_MAX, stopping: false,
+            paused: false, pause_start: 0u8, removed: 0u8, take: 0u8,
+            prog_video: 0u8, prog_audio: 0u8, iso_video: 0u8,
+            prog_closed: false, iso_closed: false, pending_commit: false,
+            false_commit_abort: false, truncated_early: false, silent_iso_loss: false,
+        })
+    }
+
+    fn actions(_m: Self, s: TimedState, mut out: Vec<TimedAct>) {
+        match s.phase {
+            .Idle => {
+                out.push(.StartTimed)
+                out.push(.StartUntimed)
+            },
+            .Complete => {},
+            .Recording => {
+                if s.wall < 5u8 { out.push(.Tick) }
+                if !s.prog_closed && s.prog_audio < s.prog_video { out.push(.FlushAudio) }
+                if !s.stopping && s.wall > 0u8 && s.wall < s.shared_end {
+                    if !s.paused { out.push(.Pause) }
+                    else { out.push(.Resume) }
+                    if !s.paused && s.take == 0u8 { out.push(.Split) }
+                }
+                if !s.stopping { out.push(.Stop) }
+                if s.pending_commit { out.push(.CommitDone) }
+                out.push(.WriterPoll)
+                out.push(.EnginePoll)
+            },
+        }
+    }
+
+    fn step(m: Self, s: TimedState, a: TimedAct) -> Option<TimedState> {
+        let fixed = m.mode is .Fixed
+        let ns = s
+        match a {
+            .StartTimed => {
+                if !(ns.phase is .Idle) { return .None }
+                ns.phase = .Recording
+                ns.shared_end = RT_DURATION
+            },
+            .StartUntimed => {
+                if !(ns.phase is .Idle) { return .None }
+                ns.phase = .Recording
+                ns.shared_end = RT_TIME_MAX
+            },
+            .Tick => {
+                if !(ns.phase is .Recording) || ns.wall >= 5u8 { return .None }
+                if !ns.paused && ns.wall < ns.shared_end {
+                    if !ns.prog_closed {
+                        ns.prog_audio = ns.prog_video // 1-tick MIX_DELAY
+                        ns.prog_video += 1u8
+                    }
+                    if !ns.iso_closed { ns.iso_video += 1u8 }
+                }
+                ns.wall += 1u8
+            },
+            .FlushAudio => {
+                if !(ns.phase is .Recording) || ns.prog_closed || ns.prog_audio >= ns.prog_video { return .None }
+                ns.prog_audio = ns.prog_video
+            },
+            .Pause => {
+                if !(ns.phase is .Recording) || ns.paused || ns.stopping || ns.wall == 0u8 || ns.wall >= ns.shared_end { return .None }
+                ns.paused = true
+                ns.pause_start = ns.wall
+                ns.pending_commit = true
+            },
+            .Resume => {
+                if !(ns.phase is .Recording) || !ns.paused || ns.stopping || ns.wall >= ns.shared_end { return .None }
+                ns.removed += ns.wall - ns.pause_start
+                ns.paused = false
+                ns.pause_start = 0u8
+                if ns.iso_closed && !ns.prog_closed { ns.silent_iso_loss = true }
+            },
+            .Split => {
+                if !(ns.phase is .Recording) || ns.paused || ns.stopping || ns.take > 0u8 || ns.wall == 0u8 || ns.wall >= ns.shared_end { return .None }
+                ns.take = 1u8
+            },
+            .Stop => {
+                if !(ns.phase is .Recording) || ns.stopping { return .None }
+                ns.stopping = true
+                if ns.wall < ns.shared_end { ns.shared_end = ns.wall }
+            },
+            .CommitDone => {
+                if !(ns.phase is .Recording) || !ns.pending_commit { return .None }
+                ns.pending_commit = false
+            },
+            .WriterPoll => {
+                if !(ns.phase is .Recording) { return .None }
+                if rt_end_reached(fixed, ns) {
+                    let target = rt_cuts_map(ns, ns.shared_end)
+                    // file.rs:669-682: video-only ISO has empty tracks => audio_complete == true.
+                    if !ns.iso_closed && ns.iso_video >= target { ns.iso_closed = true }
+                    if !ns.prog_closed && ns.prog_video >= target && ns.prog_audio >= target {
+                        ns.prog_closed = true
+                    }
+                }
+            },
+            .EnginePoll => {
+                if !(ns.phase is .Recording) { return .None }
+                // engine.rs:6917: commit barrier abort check.
+                if ns.pending_commit {
+                    let abort = if fixed {
+                        ns.stopping || ns.wall >= ns.shared_end
+                    } else {
+                        ns.shared_end != RT_TIME_MAX
+                    }
+                    if abort {
+                        if !ns.stopping && ns.wall < ns.shared_end {
+                            ns.false_commit_abort = true
+                        }
+                        ns.pending_commit = false
+                    }
+                }
+                // engine.rs:7263-7272: all writers finished -> session Complete.
+                if ns.prog_closed && ns.iso_closed {
+                    if !ns.stopping && ns.wall < ns.shared_end {
+                        ns.truncated_early = true
+                    }
+                    ns.phase = .Complete
+                }
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: TimedState, mut broken: Vec<verify.FailureId>) {
+        let all = m.mode is .Fixed
+        if (all || (m.mode is .BuggyCommitAbort)) && s.false_commit_abort {
+            broken.push(inv("record.timed", "false-commit-abort-on-pause"))
+        }
+        if (all || (m.mode is .BuggyTruncate)) && s.truncated_early {
+            broken.push(inv("record.timed", "timed-pause-truncated-early"))
+        }
+        if (all || (m.mode is .BuggySilentIsoLoss)) && s.silent_iso_loss {
+            broken.push(inv("record.timed", "silent-iso-loss-after-resume"))
+        }
+        if all && !s.stopping && s.wall < s.shared_end && (s.prog_closed || s.iso_closed) {
+            broken.push(inv("record.timed", "writer-closed-before-end"))
+        }
+    }
+}

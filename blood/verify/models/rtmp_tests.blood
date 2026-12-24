@@ -1,0 +1,219 @@
+/// Tests for Model 7: `SendQueue` (E11-17), RTMP reconnect (E11-07),
+/// Twitch VOD startup (E11-09), and `std.sim.SimNet` + `NetFaults` simulation.
+namespace isocast_verify
+
+priv fn rtmp_send_pkt(fd: std.os.Fd, kind: u8, seq: u8) -> bool needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.with_capacity(8u64)
+    tx.push_byte(kind)
+    tx.push_byte(seq)
+    for i in 0u8..6u8 { tx.push_byte(0x50u8 + i) }
+    let off: u64 = 0u64
+    let tries: u64 = 0u64
+    while off < tx.len() && tries < 64u64 {
+        tries += 1u64
+        let r: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, tx, off)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                off += n
+            },
+            .Err(e) => {
+                let again = match e.kind {
+                    .WouldBlock => true,
+                    .Other { code } => code == std.os.EAGAIN,
+                    _ => false,
+                }
+                if !again { return false }
+            },
+        }
+    }
+    off == tx.len()
+}
+
+/// Simulate one RTMP session over `std.sim.SimNet` under `NetFaults`
+/// (`short_io`, `eagain_one_in`, `reset_one_in`, `base_delay_ns`).
+/// Returns `(delivered_video, orphan_p_count, resets)`.
+priv fn sim_rtmp_fault_run(seed: u64, fixed: bool) -> (u64, u64, u64)
+    needs { std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.Net }
+    fails { std.sys.IoError }
+{
+    std.sim.Env.seed(seed)
+    let addr = std.sys.SocketAddr.localhost(1935u16)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let cli = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move cli)
+    let srv = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move srv)
+    std.sys.Net.set_nonblocking(cli, true)?
+    std.sim.Env.set_net_faults(std.sim.NetFaults {
+        short_io: true,
+        eagain_one_in: 3u64,
+        reset_one_in: 24u64,
+        base_delay_ns: 1_000_000u64,
+    })
+
+    let mode: QueueMode = if fixed { .Fixed } else { .BuggyOrphanP }
+    let q = QueueState {
+        items: 0u32, len: 0u8, gate: .Waiting,
+        skip_video: false, keyframe_last: false, peak_full: false,
+        now_ts: 0u8, next_vseq: 1u8, sent_vseq: 0u8,
+        orphan_p: false, peak_collapsed: false, stale_after_restart: false,
+    }
+    // Stall pattern: K(0) queued, 6 s audio-only stall (> HARD_LIMIT=5 s), then P(6), then K(6), P(6).
+    rq_push(mode, mut q, 1u8) // K seq=1 at t=0
+    q.now_ts = 6u8
+    rq_push(mode, mut q, 3u8) // A at t=6 -> evicts K(0)
+    rq_push(mode, mut q, 2u8) // P seq=2 at t=6
+    rq_push(mode, mut q, 1u8) // K seq=3 at t=6
+    rq_push(mode, mut q, 2u8) // P seq=4 at t=6
+
+    let resets: u64 = 0u64
+    while q.len > 0u8 {
+        let b = (q.items & 0xffu32).to_u8()
+        q.items = q.items >> 8u32
+        q.len -= 1u8
+        let k = b >> 6u8
+        let sq = b & 7u8
+        if !rtmp_send_pkt(cli, k, sq) {
+            resets += 1u64
+            break
+        }
+    }
+    std.sim.Env.advance_ns(50_000_000u64)
+    let rx = std.bytes.Bytes.new()
+    for _t in 0u64..64u64 {
+        let r: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(srv, mut rx)?)
+        } catch { e => .Err(e) }
+        match r {
+            .Ok(n) => if n == 0u64 { break },
+            .Err(e) => {
+                if e.kind is .WouldBlock { continue }
+                break
+            },
+        }
+    }
+    let rv = rx.view_of()
+    let delivered: u64 = 0u64
+    let orphans: u64 = 0u64
+    let last_v: u8 = 0u8
+    let pos: u64 = 0u64
+    while pos + 8u64 <= rv.len() {
+        let k = rv[pos]
+        let sq = rv[pos + 1u64]
+        if k == 1u8 {
+            delivered += 1u64
+            last_v = sq
+        } else if k == 2u8 {
+            delivered += 1u64
+            if last_v == 0u8 || last_v + 1u8 != sq { orphans += 1u64 }
+            last_v = sq
+        }
+        pos += 8u64
+    }
+    (delivered, orphans, resets)
+}
+
+/// Simulate a blackholing ingest over `SimNet` (`partition_both` after accept):
+/// returns how many reconnect attempts occurred before stopping (capped at 10).
+priv fn sim_blackhole_reconnect(fixed: bool, max_retries: u8) -> u8
+    needs { std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.Net }
+    fails { std.sys.IoError }
+{
+    std.sim.Env.seed(42u64)
+    let addr = std.sys.SocketAddr.localhost(1936u16)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let attempts: u8 = 0u8
+    let short_lived: u8 = 0u8
+    let total_conns: u8 = 0u8
+    let write_timeout_ns: u64 = 10_000_000_000u64
+    let stable_ns: u64 = if fixed { 30_000_000_000u64 } else { 10_000_000_000u64 }
+    while total_conns < 10u8 {
+        std.sim.Env.heal_all()
+        let cli = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move cli)
+        let srv = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move srv)
+        total_conns += 1u8
+        let connected_ns = std.sim.Env.now_ns()
+        if !fixed { attempts = 0u8 }
+        // Ingest accepts publish, then blackholes all traffic until WRITE_TIMEOUT (10 s).
+        std.sim.Env.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.loopback(1936u16))
+        let _ = rtmp_send_pkt(cli, 1u8, 1u8)
+        std.sim.Env.advance_ns(write_timeout_ns)
+        let rx = std.bytes.Bytes.new()
+        let got: u64 = try { std.sys.Net.recv(srv, mut rx)? } catch { e => {
+            let _ = e
+            0u64
+        } }
+        let media_ok_ns: u64 = if got > 0u64 { write_timeout_ns } else { 0u64 }
+        let elapsed_ns = std.sim.Env.now_ns() - connected_ns
+        let stable = if fixed { media_ok_ns >= stable_ns } else { elapsed_ns >= stable_ns }
+        if stable {
+            short_lived = 0u8
+            if fixed { attempts = 0u8 }
+        } else {
+            short_lived += 1u8
+        }
+        if attempts >= max_retries || short_lived >= max_retries { break }
+        attempts += 1u8
+    }
+    total_conns
+}
+
+test "7a-c rtmp queue E11-17, reconnect E11-07, twitch vod E11-09" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let _ = run_safety("rtmp.queue/E11-17.orphan-p", SendQueueModel { mode: .BuggyOrphanP }, false)
+        let _ = run_safety("rtmp.queue/E11-17.peak-collapse", SendQueueModel { mode: .BuggyPeakCollapse }, false)
+        let _ = run_safety("rtmp.queue/E11-17.restart-stale", SendQueueModel { mode: .BuggyRestartStale }, false)
+        let qsp = run_safety("rtmp.queue/fixed", SendQueueModel { mode: .Fixed }, true)
+        assert qsp.is_exhausted()
+
+        let _ = run_safety("rtmp.recon/E11-07.blackhole(max=2)", ReconnectModel { mode: .BuggyBlackhole, max_retries: 2u8 }, false)
+        run_live("rtmp.recon/E11-07.blackhole-live", ReconnectModel { mode: .BuggyBlackhole, max_retries: 2u8, check_safety: false }, false)
+        let _ = run_safety("rtmp.recon/E11-07.sticky-unreach", ReconnectModel { mode: .BuggyStickyUnreachable, max_retries: 0u8 }, false)
+        let _ = run_safety("rtmp.recon/E11-07.post-pub-refusal", ReconnectModel { mode: .BuggyPostPublishRefusal, max_retries: 0u8 }, false)
+        run_live("rtmp.recon/fixed(max=2)", ReconnectModel { mode: .Fixed, max_retries: 2u8 }, true)
+        run_live("rtmp.recon/fixed(default-2h)", ReconnectModel { mode: .Fixed, max_retries: 0u8 }, true)
+
+        let _ = run_safety("rtmp.vod/E11-09.startup-race", TwitchVodModel { mode: .Buggy }, false)
+        let vsp: verify.Space<VodState, VodAct, verify.Exact<TwitchVodModel, VodState>> = run_safety("rtmp.vod/fixed", TwitchVodModel { mode: .Fixed }, true)
+        let saw_vod: bool = for i in 0u64..vsp.states_len() {
+            let got = verify.Space.get_cloned<VodState, VodAct, verify.Exact<TwitchVodModel, VodState>>(vsp, i)
+            if got is .Some(st) && st.sent_vod_cfg && st.sent_vod_frame { break true }
+        } else { false }
+        assert saw_vod
+    }
+}
+
+test "7d rtmp SimNet NetFaults and blackhole partition" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let t0 = std.sys.Clock.now()
+        let b_orph: u64 = 0u64
+        let f_orph: u64 = 0u64
+        let f_deliv: u64 = 0u64
+        let f_rst: u64 = 0u64
+        let bh_buggy: u8 = 0u8
+        let bh_fixed: u8 = 0u8
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+            for seed in 1u64..=16u64 {
+                let (_, bo, _) = sim_rtmp_fault_run(seed, false)?
+                let (fd, fo, fr) = sim_rtmp_fault_run(seed, true)?
+                b_orph += bo
+                f_orph += fo
+                f_deliv += fd
+                f_rst += fr
+            }
+            bh_buggy = sim_blackhole_reconnect(false, 2u8)?
+            bh_fixed = sim_blackhole_reconnect(true, 2u8)?
+        }
+        let dt = fmt_ms(std.sys.Clock.now() - t0)
+        std.sys.Stdio.eprintln("[SIMNET] rtmp | 16 seeds: orphan_p(buggy=$b_orph, fixed=$f_orph) fixed_delivered=$f_deliv resets=$f_rst | blackhole_conns(buggy=$bh_buggy/10, fixed=$bh_fixed, max=2) | $dt")
+        assert b_orph > 0u64 && f_orph == 0u64 && f_deliv > 0u64
+        assert bh_buggy == 10u8 && bh_fixed == 2u8
+    }
+}

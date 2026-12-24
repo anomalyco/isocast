@@ -1,0 +1,357 @@
+/// Model 1b: `Daemon::set_cover` (`crates/isocast-daemon/src/cover.rs:264-422`).
+///
+/// Models two concurrent callers issuing `On`, `Off`, or `Toggle`, a live
+/// `cover.mute: false -> true` config upgrade (`keeps_mics`), and an active
+/// output + engine canvas whose `shown` generation lags behind `gate.times()`
+/// (audit finding D04-09).
+///
+/// Also includes `NaivePendingOn` (checking `pending_on == 0` outside the gate
+/// lock before calling `gate.off()`) to prove `pending_on` must be checked
+/// atomically with `gate.off()` under the gate's leaf mutex.
+namespace isocast_verify
+
+@derive(Copy, Eq, Hash)
+pub enum DaemonCoverMode {
+    /// `57417df8`, checking gate reopen while a waiting `On` already ran `shut()`.
+    BuggyGateReopen,
+    /// `57417df8`, checking `Ask::Toggle` reading `!gate.on()` instead of `saved.is_none()`.
+    BuggyToggleInvert,
+    /// `57417df8`, checking false `shown_after_ms` when mute-upgrade bumps `gate.times()`.
+    BuggyFalseShown,
+    /// `pending_on` checked outside `gate_lock` (TOCTOU before `gate.off()`).
+    NaivePendingOn,
+    /// Atomic `off_if_no_pending` + `Toggle` from `saved` + `times()` check at finalize.
+    Fixed,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CoverAsk { On, Off, Toggle }
+
+@derive(Copy, Eq, Hash)
+pub enum DaemonPc {
+    Idle,
+    PreShut,       // On: (fixed: pending_on += 1 then) shut() before `changing`
+    WaitLock,      // waiting to lock `changing`
+    OffAfterCheck, // NaivePendingOn only: saw pending_on == 0, about to gate.off()
+    Publish,       // holding `changing` across show_log / queue_save / publish
+    WaitMedia,     // `changing` dropped; inside `wait_for_cover(my_gen)`
+    Finalize,      // re-lock `changing` at line 377 and compute `shown_after_ms`
+}
+
+@derive(Copy, Eq, Hash)
+pub struct DaemonCaller {
+    pub pc: DaemonPc,
+    pub ask: CoverAsk,
+    pub on: bool,
+    pub shut_done: bool,
+    pub my_rev: u8,
+    pub my_gen: u8,
+    pub running: bool,
+    pub late: bool,
+    pub confirmed: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct DaemonCoverState {
+    pub gate_on: bool,
+    pub gate_muted: bool,
+    pub gate_times: u8,
+    pub mute_cfg: bool,
+    pub saved: bool,
+    pub saved_mute: bool,
+    pub revision: u8,
+    pub changing: u8, // 0 free, 1 c0, 2 c1
+    pub pending_on: u8,
+    pub output_shown: u8,
+    pub engine_shown: u8,
+    pub ops_left: u8,
+    pub toggle_inverted: bool,
+    pub false_shown: bool,
+    pub c0: DaemonCaller,
+    pub c1: DaemonCaller,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum DaemonCoverAct {
+    Call { who: u8, ask: CoverAsk },
+    Step { who: u8, pc: DaemonPc },
+    WaitTimeout { who: u8 },
+    UpgradeMute,
+    MediaCatchUp,
+}
+
+@derive(Copy)
+pub struct DaemonCoverModel {
+    pub mode: DaemonCoverMode,
+    pub max_ops: u8,
+    pub start_covered: bool,
+}
+
+priv fn dc_idle() -> DaemonCaller {
+    DaemonCaller {
+        pc: .Idle, ask: .Off, on: false, shut_done: false,
+        my_rev: 0u8, my_gen: 0u8, running: false, late: false, confirmed: false,
+    }
+}
+
+priv fn dc_get(s: DaemonCoverState, who: u8) -> DaemonCaller {
+    if who == 0u8 { s.c0 } else { s.c1 }
+}
+
+priv fn dc_put(mut s: DaemonCoverState, who: u8, c: DaemonCaller) {
+    if who == 0u8 { s.c0 = c } else { s.c1 = c }
+}
+
+priv fn dc_shut(mut s: DaemonCoverState) {
+    let muted = s.mute_cfg && !s.gate_muted
+    let changed = !s.gate_on
+    if s.mute_cfg { s.gate_muted = true }
+    s.gate_on = true
+    if changed || muted { s.gate_times += 1u8 }
+}
+
+priv fn dc_off(mut s: DaemonCoverState) {
+    s.gate_on = false
+    s.gate_muted = false
+}
+
+priv fn dc_uses_fix(mode: DaemonCoverMode) -> bool {
+    mode is .Fixed | .NaivePendingOn
+}
+
+priv fn dc_can_step(s: DaemonCoverState, who: u8) -> bool {
+    let c = dc_get(s, who)
+    match c.pc {
+        .Idle => false,
+        .WaitLock | .Finalize => s.changing == 0u8,
+        .WaitMedia => {
+            // Wait returns immediately if superseded/uncovered, or once media caught up.
+            !s.gate_on || s.gate_times != c.my_gen
+                || (s.output_shown >= c.my_gen && s.engine_shown >= c.my_gen)
+        },
+        _ => true,
+    }
+}
+
+priv fn dc_step_caller(mode: DaemonCoverMode, mut s: DaemonCoverState, who: u8) {
+    let c = dc_get(s, who)
+    let id = who + 1u8
+    let fixed = dc_uses_fix(mode)
+    match c.pc {
+        .Idle => {},
+        .PreShut => {
+            if fixed { s.pending_on += 1u8 }
+            dc_shut(mut s)
+            c.shut_done = true
+            c.pc = .WaitLock
+        },
+        .WaitLock => {
+            s.changing = id
+            let on = match c.ask {
+                .On => true,
+                .Off => false,
+                .Toggle => if fixed { !s.saved } else { !s.gate_on },
+            }
+            if (c.ask is .Toggle) && on == s.saved {
+                s.toggle_inverted = true
+            }
+            c.on = on
+            let switched = on != s.saved
+            let changed = switched
+            if on {
+                dc_shut(mut s)
+                s.saved = true
+                if s.saved_mute != s.gate_muted { changed = true }
+                s.saved_mute = s.gate_muted
+                if fixed && (c.ask is .On) { s.pending_on -= 1u8 }
+                c.shut_done = false
+                if changed { s.revision += 1u8 }
+                c.my_rev = s.revision
+                c.my_gen = s.gate_times
+                c.pc = .Publish
+            } else {
+                s.saved = false
+                s.saved_mute = false
+                if changed { s.revision += 1u8 }
+                c.my_rev = s.revision
+                if mode is .NaivePendingOn {
+                    if s.pending_on == 0u8 {
+                        c.pc = .OffAfterCheck
+                    } else {
+                        c.my_gen = s.gate_times
+                        c.pc = .Publish
+                    }
+                } else {
+                    if !fixed || s.pending_on == 0u8 { dc_off(mut s) }
+                    c.my_gen = s.gate_times
+                    c.pc = .Publish
+                }
+            }
+        },
+        .OffAfterCheck => {
+            dc_off(mut s)
+            c.my_gen = s.gate_times
+            c.pc = .Publish
+        },
+        .Publish => {
+            s.changing = 0u8
+            if c.on {
+                // Active output observed on first loop iteration (cover.rs:172).
+                c.running = true
+                c.pc = .WaitMedia
+            } else {
+                c = dc_idle()
+            }
+        },
+        .WaitMedia => {
+            if s.gate_on && s.gate_times == c.my_gen
+                && s.output_shown >= c.my_gen && s.engine_shown >= c.my_gen
+            {
+                c.confirmed = true
+                c.late = false
+            } else {
+                // 57417df8 cover.rs:165 & daemon/cover.rs:407 exit with late empty!
+                c.confirmed = false
+                c.late = false
+            }
+            c.pc = .Finalize
+        },
+        .Finalize => {
+            let superseded = if fixed {
+                s.revision != c.my_rev || (c.on && (!s.gate_on || s.gate_times != c.my_gen))
+            } else {
+                s.revision != c.my_rev
+            }
+            let reports_shown = !superseded && c.on && c.running && !c.late
+            if reports_shown && (!c.confirmed || !s.gate_on || s.output_shown < c.my_gen || s.engine_shown < c.my_gen) {
+                s.false_shown = true
+            }
+            c = dc_idle()
+        },
+    }
+    dc_put(mut s, who, c)
+}
+
+impl verify.Named<DaemonCoverAct> for DaemonCoverModel {
+    fn action_name(_m: Self, a: DaemonCoverAct) -> str {
+        match a {
+            .Call { who, ask } => match ask {
+                .On => "c${who}:On",
+                .Off => "c${who}:Off",
+                .Toggle => "c${who}:Toggle",
+            },
+            .Step { who, pc } => {
+                let tag = match pc {
+                    .Idle => "idle",
+                    .PreShut => "pre_shut",
+                    .WaitLock => "lock+apply",
+                    .OffAfterCheck => "gate_off",
+                    .Publish => "publish+unlock",
+                    .WaitMedia => "wait_exit",
+                    .Finalize => "finalize",
+                }
+                "c${who}:${tag}"
+            },
+            .WaitTimeout { who } => "c${who}:timeout",
+            .UpgradeMute => "cfg:mute=true",
+            .MediaCatchUp => "media:catchup",
+        }
+    }
+}
+
+impl verify.Model<DaemonCoverState, DaemonCoverAct> for DaemonCoverModel {
+    fn init(m: Self, mut out: Vec<DaemonCoverState>) {
+        let on = m.start_covered
+        out.push(DaemonCoverState {
+            gate_on: on, gate_muted: false, gate_times: if on { 1u8 } else { 0u8 },
+            mute_cfg: false, saved: on, saved_mute: false,
+            revision: if on { 1u8 } else { 0u8 }, changing: 0u8, pending_on: 0u8,
+            output_shown: 0u8, engine_shown: 0u8, ops_left: m.max_ops,
+            toggle_inverted: false, false_shown: false,
+            c0: dc_idle(), c1: dc_idle(),
+        })
+    }
+
+    fn actions(_m: Self, s: DaemonCoverState, mut out: Vec<DaemonCoverAct>) {
+        for who in 0u8..2u8 {
+            let c = dc_get(s, who)
+            if (c.pc is .Idle) && s.ops_left > 0u8 {
+                out.push(.Call { who, ask: .On })
+                out.push(.Call { who, ask: .Off })
+                out.push(.Call { who, ask: .Toggle })
+            } else {
+                if dc_can_step(s, who) { out.push(.Step { who, pc: c.pc }) }
+                if (c.pc is .WaitMedia) && s.gate_on && s.gate_times == c.my_gen
+                    && (s.output_shown < c.my_gen || s.engine_shown < c.my_gen)
+                {
+                    out.push(.WaitTimeout { who })
+                }
+            }
+        }
+        if !s.mute_cfg { out.push(.UpgradeMute) }
+        if s.gate_on && (s.output_shown < s.gate_times || s.engine_shown < s.gate_times) {
+            out.push(.MediaCatchUp)
+        }
+    }
+
+    fn step(m: Self, s: DaemonCoverState, a: DaemonCoverAct) -> Option<DaemonCoverState> {
+        let ns = s
+        match a {
+            .Call { who, ask } => {
+                if !(dc_get(ns, who).pc is .Idle) || ns.ops_left == 0u8 { return .None }
+                let pc: DaemonPc = if ask is .On { .PreShut } else { .WaitLock }
+                let c = DaemonCaller {
+                    pc, ask, on: false, shut_done: false, my_rev: 0u8, my_gen: 0u8,
+                    running: false, late: false, confirmed: false,
+                }
+                ns.ops_left -= 1u8
+                dc_put(mut ns, who, c)
+            },
+            .Step { who, pc } => {
+                if !dc_can_step(ns, who) || dc_get(ns, who).pc != pc { return .None }
+                dc_step_caller(m.mode, mut ns, who)
+            },
+            .WaitTimeout { who } => {
+                let c = dc_get(ns, who)
+                if !(c.pc is .WaitMedia) { return .None }
+                c.late = true
+                c.confirmed = false
+                c.pc = .Finalize
+                dc_put(mut ns, who, c)
+            },
+            .UpgradeMute => {
+                if ns.mute_cfg { return .None }
+                ns.mute_cfg = true
+            },
+            .MediaCatchUp => {
+                if !ns.gate_on { return .None }
+                ns.output_shown = ns.gate_times
+                ns.engine_shown = ns.gate_times
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: DaemonCoverState, mut broken: Vec<verify.FailureId>) {
+        let all = m.mode is .Fixed | .NaivePendingOn
+        if (all || (m.mode is .BuggyGateReopen))
+            && (s.c0.shut_done || s.c1.shut_done) && !s.gate_on
+        {
+            broken.push(inv("cover.daemon", "gate-reopened-during-pending-on"))
+        }
+        if (all || (m.mode is .BuggyToggleInvert)) && s.toggle_inverted {
+            broken.push(inv("cover.daemon", "toggle-inverted"))
+        }
+        if (all || (m.mode is .BuggyFalseShown)) && s.false_shown {
+            broken.push(inv("cover.daemon", "false-shown-after-ms"))
+        }
+        if (m.mode is .Fixed) && (s.c0.pc is .Idle) && (s.c1.pc is .Idle) {
+            if s.gate_on != s.saved || s.pending_on != 0u8 || s.changing != 0u8 {
+                broken.push(inv("cover.daemon", "quiescent-mismatch"))
+            }
+            if s.saved && s.saved_mute && !s.gate_muted {
+                broken.push(inv("cover.daemon", "quiescent-mute-lost"))
+            }
+        }
+    }
+}

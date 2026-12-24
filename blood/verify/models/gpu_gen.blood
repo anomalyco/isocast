@@ -1,0 +1,398 @@
+/// Model 8: GPU generation recovery (`crates/isocast-surfaces/src/generation.rs:18-328`,
+/// plus `platform-windows/src/convert.rs:684-698` / `camera.rs` quarantine callers).
+///
+/// Covers:
+/// - X02-22a (`generation.rs:255, 296`): `replace_generation` drops `take.take()`
+///   before `release()`/wait, leaving `*take == None` on drain timeout or release error.
+/// - X02-22b (`generation.rs:64-68`): `Replacement::publish` sets `accepting = true`
+///   before `install()`, admitting work onto the new epoch before caches exist.
+/// - W04-01 / W01-07 (`convert.rs:684-698`, `generation.rs:78, 276-299`):
+///   `Converter` retains before GPU dispatch; a pre-submit error or confirmed TDR
+///   calls `owner.quarantine()`, permanently blocking `replace_generation`!
+/// - Mutation gates: `check_peer` omitting epoch match (stale-generation frame
+///   admitted after replacement), and `note_repeat_loss` omitting `epoch == gen`.
+/// - Liveness: after a pre-submit error or TDR (no truly hung live-device submit),
+///   idle cache retires and `replace_generation` eventually reaches a healthy epoch.
+namespace isocast_verify
+
+@derive(Copy, Eq, Hash)
+pub enum GpuMode {
+    BuggyEarlyTakeDrop,
+    BuggyPublishOrder,
+    BuggyPreSubmitQuarantine,
+    MutantStaleFrame,
+    MutantLateRepeatLoss,
+    Fixed,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ConvPhase { Idle, PreSubmit, Submitted }
+
+@derive(Copy, Eq, Hash)
+pub enum RepPhase {
+    Idle,
+    WaitingDrain, // old frozen, cleanup spawned, waiting for counts.is_empty()
+    Opening,      // next epoch created (accepting=false, installed=false)
+    Publishing,   // inside Replacement::publish between step 1 and step 2
+}
+
+@derive(Copy, Eq, Hash)
+pub struct GpuState {
+    pub epoch: u8,            // 1..=2
+    pub accepting: bool,
+    pub installed: bool,      // qualified caches installed on `epoch`
+    pub recording: bool,      // recorder owns an active take
+    pub take_epoch: u8,       // 0 = None, else epoch holding TAKE receipt
+    pub cache_live: bool,     // idle GPU cache owner on `epoch`
+    pub cleanup_live: bool,   // CLEANUP receipt on `epoch`
+    pub conv: ConvPhase,      // converter owner on `epoch` (0 if Idle)
+    pub quarantined: bool,    // epoch has a quarantined owner (blocks replace forever)
+    pub had_hung_live: bool,  // true only if a *submitted* live-device op timed out
+    pub rep: RepPhase,
+    pub rep_recording: bool,
+    pub cooldown: u8,         // 0=none, 1=active (<60s), 2=expired (>=60s)
+    pub old_frame_exists: bool,
+    pub recover_only: bool,   // liveness: stop injecting new faults, drive recovery
+    pub take_lost_on_err: bool,
+    pub admitted_uninstalled: bool,
+    pub stale_frame_admitted: bool,
+    pub late_loss_blocked: bool,
+    pub spurious_quarantine: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum GpuAct {
+    StartTake,
+    EndTake,
+    RegisterWork,     // concurrent Registry::register (checks accepting)
+    ConvBegin,        // retain/prepare before GPU dispatch
+    ConvPreSubmitErr, // SRV/UAV/CPU error before any GPU work is submitted
+    ConvSubmit,       // GPU dispatch queued
+    ConvDone,         // fence completed cleanly
+    ConvTdrDrop,      // confirmed device removal (no registered event)
+    ConvHangLive,     // WAIT_TIMEOUT / failed Signal on a live device (real quarantine)
+    BeginReplace,     // freeze + release(CLEANUP)
+    ReleaseCache,     // cache teardown finishes -> drops cache + CLEANUP
+    DrainTimeout,     // replace_generation wait times out (or sees quarantined)
+    AdvanceOpen,      // counts empty -> swap current = next epoch
+    PublishStep1,     // buggy: accepting=true; fixed: installed=true
+    PublishStep2,     // buggy: installed=true; fixed: accepting=true
+    AdmitOldFrame,    // Owner::check_peer against a frame from epoch 1
+    NoteRepeatLoss { gen: u8 },
+    ExpireCooldown,   // +60 s REPEAT_COOLDOWN
+    EnterRecover,     // liveness trigger (when epoch == 1 and !had_hung_live)
+    Idle,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum GpuPred { Recovering, HealthyNext }
+
+@derive(Copy, Eq, Hash)
+pub enum GpuLaw { Step }
+
+@derive(Copy)
+pub struct GpuGenModel {
+    pub mode: GpuMode,
+    pub check_safety: bool = true,
+}
+
+priv fn gpu_owners_empty(s: GpuState) -> bool {
+    !s.cache_live && !s.cleanup_live && (s.conv is .Idle) && !s.quarantined && s.take_epoch == 0u8
+}
+
+impl verify.Named<GpuAct> for GpuGenModel {
+    fn action_name(_m: Self, a: GpuAct) -> str {
+        match a {
+            .StartTake => "take:start",
+            .EndTake => "take:end",
+            .RegisterWork => "reg:work",
+            .ConvBegin => "conv:begin",
+            .ConvPreSubmitErr => "conv:pre_submit_err",
+            .ConvSubmit => "conv:submit",
+            .ConvDone => "conv:done",
+            .ConvTdrDrop => "conv:tdr_drop",
+            .ConvHangLive => "conv:hang_live",
+            .BeginReplace => "replace:begin",
+            .ReleaseCache => "cache:release",
+            .DrainTimeout => "replace:timeout",
+            .AdvanceOpen => "replace:open_next",
+            .PublishStep1 => "publish:1",
+            .PublishStep2 => "publish:2",
+            .AdmitOldFrame => "frame:check_peer(ep1)",
+            .NoteRepeatLoss { gen } => "note_loss(ep$gen)",
+            .ExpireCooldown => "cooldown+60s",
+            .EnterRecover => "env:recover",
+            .Idle => "idle",
+        }
+    }
+}
+
+priv fn gpu_step_inner(m: GpuGenModel, mut s: GpuState, a: GpuAct) -> bool {
+    match a {
+        .StartTake => {
+            if s.recording || !s.accepting { return false }
+            s.recording = true
+            s.take_epoch = s.epoch
+        },
+        .EndTake => {
+            if !s.recording || !(s.rep is .Idle) { return false }
+            s.recording = false
+            s.take_epoch = 0u8
+        },
+        .RegisterWork => {
+            if !s.accepting { return false }
+            if !s.installed { s.admitted_uninstalled = true }
+        },
+        .ConvBegin => {
+            if !s.accepting || !(s.conv is .Idle) { return false }
+            s.conv = .PreSubmit
+        },
+        .ConvPreSubmitErr => {
+            if !(s.conv is .PreSubmit) { return false }
+            s.conv = .Idle
+            // W04-01/W01-07: 57417df8 retained before dispatch, so Drop quarantines!
+            if m.mode is .BuggyPreSubmitQuarantine {
+                s.quarantined = true
+                s.spurious_quarantine = true
+            }
+        },
+        .ConvSubmit => {
+            if !(s.conv is .PreSubmit) { return false }
+            s.conv = .Submitted
+        },
+        .ConvDone => {
+            if !(s.conv is .Submitted) { return false }
+            s.conv = .Idle
+        },
+        .ConvTdrDrop => {
+            if !(s.conv is .Submitted) { return false }
+            s.conv = .Idle
+            if m.mode is .BuggyPreSubmitQuarantine {
+                s.quarantined = true
+                s.spurious_quarantine = true
+            }
+        },
+        .ConvHangLive => {
+            if !(s.conv is .Submitted) { return false }
+            s.conv = .Idle
+            s.quarantined = true
+            s.had_hung_live = true
+        },
+        .BeginReplace => {
+            if !(s.rep is .Idle) || s.epoch >= 2u8 { return false }
+            if !s.recording && s.cooldown == 1u8 { return false }
+            // generation.rs:240-262: verify TAKE, drop receipt across barrier, freeze.
+            if s.recording && s.take_epoch != s.epoch { return false }
+            s.rep_recording = s.recording
+            s.take_epoch = 0u8
+            s.accepting = false
+            if !s.cleanup_live && s.cache_live { s.cleanup_live = true }
+            s.rep = .WaitingDrain
+        },
+        .ReleaseCache => {
+            if !s.cleanup_live && !s.cache_live { return false }
+            if s.accepting { return false }
+            s.cache_live = false
+            s.cleanup_live = false
+        },
+        .DrainTimeout => {
+            if !(s.rep is .WaitingDrain) || gpu_owners_empty(s) { return false }
+            if s.rep_recording {
+                // X02-22: 57417df8 leaves `*take == None` on pre-swap timeout!
+                if m.mode is .BuggyEarlyTakeDrop {
+                    s.take_lost_on_err = true
+                } else {
+                    s.take_epoch = s.epoch
+                }
+            }
+            s.rep_recording = false
+            s.rep = .Idle
+        },
+        .AdvanceOpen => {
+            if !(s.rep is .WaitingDrain) || !gpu_owners_empty(s) || s.epoch >= 2u8 { return false }
+            s.epoch += 1u8
+            s.accepting = false
+            s.installed = false
+            s.cooldown = 0u8
+            if s.rep_recording { s.take_epoch = s.epoch }
+            s.rep = .Opening
+        },
+        .PublishStep1 => {
+            if !(s.rep is .Opening) { return false }
+            // X02-22: generation.rs:65 sets accepting=true BEFORE install()!
+            if m.mode is .BuggyPublishOrder { s.accepting = true }
+            else {
+                s.installed = true
+                s.cache_live = true
+            }
+            s.rep = .Publishing
+        },
+        .PublishStep2 => {
+            if !(s.rep is .Publishing) { return false }
+            if m.mode is .BuggyPublishOrder {
+                s.installed = true
+                s.cache_live = true
+            } else {
+                s.accepting = true
+            }
+            s.rep_recording = false
+            s.rep = .Idle
+        },
+        .AdmitOldFrame => {
+            if !s.old_frame_exists || !s.accepting { return false }
+            let ok = (m.mode is .MutantStaleFrame) || s.epoch == 1u8
+            if ok && s.epoch != 1u8 { s.stale_frame_admitted = true }
+        },
+        .NoteRepeatLoss { gen } => {
+            let match_ep = (m.mode is .MutantLateRepeatLoss) || s.epoch == gen
+            if match_ep && s.cooldown == 0u8 {
+                s.cooldown = 1u8
+                if gen != s.epoch { s.late_loss_blocked = true }
+            }
+        },
+        .ExpireCooldown => {
+            if s.cooldown != 1u8 { return false }
+            s.cooldown = 2u8
+        },
+        .EnterRecover => {
+            if s.recover_only || s.had_hung_live || s.epoch != 1u8 { return false }
+            s.recover_only = true
+        },
+        .Idle => {},
+    }
+    true
+}
+
+impl verify.Model<GpuState, GpuAct> for GpuGenModel {
+    fn init(_m: Self, mut out: Vec<GpuState>) {
+        out.push(GpuState {
+            epoch: 1u8, accepting: true, installed: true,
+            recording: false, take_epoch: 0u8,
+            cache_live: true, cleanup_live: false,
+            conv: .Idle, quarantined: false, had_hung_live: false,
+            rep: .Idle, rep_recording: false, cooldown: 0u8,
+            old_frame_exists: true, recover_only: false,
+            take_lost_on_err: false, admitted_uninstalled: false,
+            stale_frame_admitted: false, late_loss_blocked: false,
+            spurious_quarantine: false,
+        })
+    }
+
+    fn actions(_m: Self, s: GpuState, mut out: Vec<GpuAct>) {
+        if s.recover_only {
+            if s.conv is .PreSubmit { out.push(.ConvPreSubmitErr) }
+            if s.conv is .Submitted { out.push(.ConvDone) }
+            if s.cooldown == 1u8 { out.push(.ExpireCooldown) }
+            match s.rep {
+                .Idle => {
+                    if s.epoch == 1u8 && (s.recording || s.cooldown != 1u8)
+                        && (!s.recording || s.take_epoch == s.epoch)
+                    {
+                        out.push(.BeginReplace)
+                    } else {
+                        out.push(.Idle)
+                    }
+                },
+                .WaitingDrain => {
+                    if s.cache_live || s.cleanup_live { out.push(.ReleaseCache) }
+                    if gpu_owners_empty(s) { out.push(.AdvanceOpen) }
+                    else if s.quarantined { out.push(.DrainTimeout) }
+                },
+                .Opening => out.push(.PublishStep1),
+                .Publishing => out.push(.PublishStep2),
+            }
+            return
+        }
+        if s.accepting {
+            if !s.recording { out.push(.StartTake) }
+            out.push(.RegisterWork)
+            if s.conv is .Idle { out.push(.ConvBegin) }
+            if s.old_frame_exists { out.push(.AdmitOldFrame) }
+        }
+        if s.recording && (s.rep is .Idle) { out.push(.EndTake) }
+        match s.conv {
+            .Idle => {},
+            .PreSubmit => {
+                out.push(.ConvPreSubmitErr)
+                out.push(.ConvSubmit)
+            },
+            .Submitted => {
+                out.push(.ConvDone)
+                out.push(.ConvTdrDrop)
+                out.push(.ConvHangLive)
+            },
+        }
+        match s.rep {
+            .Idle => {
+                if s.epoch < 2u8 && (s.recording || s.cooldown != 1u8)
+                    && (!s.recording || s.take_epoch == s.epoch)
+                {
+                    out.push(.BeginReplace)
+                }
+            },
+            .WaitingDrain => {
+                if gpu_owners_empty(s) { out.push(.AdvanceOpen) }
+                else { out.push(.DrainTimeout) }
+            },
+            .Opening => out.push(.PublishStep1),
+            .Publishing => out.push(.PublishStep2),
+        }
+        if !s.accepting && (s.cache_live || s.cleanup_live) { out.push(.ReleaseCache) }
+        if s.cooldown == 0u8 {
+            out.push(.NoteRepeatLoss { gen: 1u8 })
+            if s.epoch == 2u8 { out.push(.NoteRepeatLoss { gen: 2u8 }) }
+        }
+        if s.cooldown == 1u8 { out.push(.ExpireCooldown) }
+        if s.epoch == 1u8 && !s.had_hung_live { out.push(.EnterRecover) }
+        out.push(.Idle)
+    }
+
+    fn step(m: Self, s: GpuState, a: GpuAct) -> Option<GpuState> {
+        let ns = s
+        if !gpu_step_inner(m, mut ns, a) { return .None }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: GpuState, mut broken: Vec<verify.FailureId>) {
+        if !m.check_safety { return }
+        if (m.mode is .Fixed | .BuggyEarlyTakeDrop)
+            && (s.take_lost_on_err || (s.recording && (s.rep is .Idle) && s.take_epoch != s.epoch))
+        {
+            broken.push(inv("gpu.gen", "take-receipt-lost-on-preswap-err"))
+        }
+        if (m.mode is .Fixed | .BuggyPublishOrder) && s.admitted_uninstalled {
+            broken.push(inv("gpu.gen", "admitted-before-cache-install"))
+        }
+        if (m.mode is .Fixed | .BuggyPreSubmitQuarantine)
+            && (s.spurious_quarantine || (s.quarantined && !s.had_hung_live))
+        {
+            broken.push(inv("gpu.gen", "quarantined-on-presubmit-or-tdr"))
+        }
+        if (m.mode is .Fixed | .MutantStaleFrame) && s.stale_frame_admitted {
+            broken.push(inv("gpu.gen", "stale-generation-frame-admitted"))
+        }
+        if (m.mode is .Fixed | .MutantLateRepeatLoss) && s.late_loss_blocked {
+            broken.push(inv("gpu.gen", "late-repeat-loss-blocked-successor"))
+        }
+    }
+}
+
+impl verify.Temporal<GpuState, GpuAct, GpuPred, GpuLaw> for GpuGenModel {
+    fn law(_m: Self, a: GpuAct) -> Option<GpuLaw> {
+        match a {
+            .Idle | .DrainTimeout => .None,
+            _ => .Some(.Step),
+        }
+    }
+    fn law_bit(_m: Self, _law: GpuLaw) -> u8 { 0u8 }
+    fn holds(_m: Self, p: GpuPred, s: GpuState) -> bool {
+        match p {
+            .Recovering => s.recover_only,
+            .HealthyNext => s.epoch == 2u8 && s.accepting && s.installed && (s.rep is .Idle),
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<GpuPred>>, mut fair: Vec<verify.Fairness<GpuLaw>>) {
+        props.push(.LeadsTo { trigger: .Recovering, response: .HealthyNext })
+        fair.push(.Weak { law: .Step })
+    }
+}

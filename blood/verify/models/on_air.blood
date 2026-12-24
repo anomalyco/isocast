@@ -1,0 +1,306 @@
+/// Model 5: `on_air` crash-restore (`crates/isocast-daemon/src/on_air.rs:24, 87-92, 153-234`).
+/// Audit finding D01-17: (1) resumes after `unsettled = true` write fails,
+/// (2) starts 30 s `SETTLED` timer before first draw, (3) caches `kept = Some(now)`
+/// on `keep()` error so it never retries, (4) `stop()` leaves `.partial` behind,
+/// plus invariant that restore never auto-goes-live or auto-records.
+namespace isocast_verify
+
+@derive(Copy, Eq, Hash)
+pub enum OnAirMode {
+    BuggyWriteFail,
+    BuggyPreDrawSettled,
+    BuggyStaleKept,
+    BuggyPartialLeft,
+    MutantAutoLive,
+    Fixed,
+}
+
+/// Encoded `Option<(scene, unsettled)>`: 0=None, 1..=3=Settled(0..2), 4..=6=Unsettled(0..2).
+/// Scene 0 = default, 1 = good, 2 = poison (crashes on FirstDraw).
+@derive(Copy, Eq, Hash)
+pub enum OaPhase { Stopped, PreDraw, Drawing }
+
+@derive(Copy, Eq, Hash)
+pub struct OnAirState {
+    pub phase: OaPhase,
+    pub disk: u8,
+    pub partial: bool,
+    pub disk_ro: bool,
+    pub scene: u8,
+    pub resumed: bool,
+    pub timer_on: bool,
+    pub settled: bool,
+    pub kept: u8,
+    pub rec: bool,
+    pub live: bool,
+    pub was_rec: bool,
+    pub was_live: bool,
+    pub auto_started: bool,
+    pub poison_resumes: u8, // consecutive resumes of poison scene (0..=2)
+    pub clean_left_partial: bool,
+    pub clean_left_file: bool,
+    pub healed: bool,       // liveness: disk stays writable, engine stays Drawing
+}
+
+@derive(Copy, Eq, Hash)
+pub enum OnAirAct {
+    Boot,
+    FirstDraw,
+    Elapse30s,
+    KeepTick,
+    SwitchGood,
+    SwitchPoison,
+    UserGoLive,
+    ToggleRo,
+    Crash,
+    CleanStop,
+    HealForever,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum OaPred { Healed, Synced }
+
+@derive(Copy, Eq, Hash)
+pub enum OaLaw { Keep, Settle }
+
+@derive(Copy)
+pub struct OnAirModel { pub mode: OnAirMode }
+
+priv fn oa_enc(scene: u8, unsettled: bool) -> u8 {
+    if unsettled { 4u8 + scene } else { 1u8 + scene }
+}
+priv fn oa_scene(v: u8) -> u8 { if v >= 4u8 { v - 4u8 } else { v - 1u8 } }
+priv fn oa_unsettled(v: u8) -> bool { v >= 4u8 }
+priv fn oa_live_val(s: OnAirState) -> u8 { oa_enc(s.scene, s.resumed && !s.settled) }
+
+priv fn oa_crash(mut s: OnAirState) {
+    s.was_rec = s.rec
+    s.was_live = s.live
+    s.rec = false
+    s.live = false
+    s.phase = .Stopped
+    s.kept = 0u8
+    s.resumed = false
+    s.timer_on = false
+    s.settled = false
+}
+
+priv fn oa_boot(mode: OnAirMode, mut s: OnAirState) {
+    let fixed = mode is .Fixed | .MutantAutoLive
+    s.phase = .PreDraw
+    s.scene = 0u8
+    s.resumed = false
+    s.timer_on = false
+    s.settled = false
+    s.kept = 0u8
+    s.rec = false
+    s.live = false
+    if s.disk == 0u8 {
+        s.poison_resumes = 0u8
+        return
+    }
+    if oa_unsettled(s.disk) {
+        // on_air.rs:179: crashed again within SETTLED -> quarantine, start afresh.
+        s.poison_resumes = 0u8
+        return
+    }
+    let sc = oa_scene(s.disk)
+    let wrote = if s.disk_ro {
+        s.partial = true
+        false
+    } else {
+        s.disk = oa_enc(sc, true)
+        s.partial = false
+        true
+    }
+    if !wrote && (fixed || !(mode is .BuggyWriteFail)) {
+        // Skip resume when we could not persist the unsettled guard.
+        s.poison_resumes = 0u8
+        return
+    }
+    s.scene = sc
+    s.resumed = true
+    s.timer_on = mode is .BuggyPreDrawSettled // 57417df8 starts timer before first draw
+    if sc == 2u8 {
+        if s.poison_resumes < 2u8 { s.poison_resumes += 1u8 }
+    } else {
+        s.poison_resumes = 0u8
+    }
+    if (mode is .MutantAutoLive) && (s.was_rec || s.was_live) {
+        s.rec = s.was_rec
+        s.live = s.was_live
+        s.auto_started = true
+    }
+}
+
+impl verify.Named<OnAirAct> for OnAirModel {
+    fn action_name(_m: Self, a: OnAirAct) -> str {
+        match a {
+            .Boot => "boot",
+            .FirstDraw => "first_draw",
+            .Elapse30s => "elapse+30s",
+            .KeepTick => "keep_tick",
+            .SwitchGood => "scene=good",
+            .SwitchPoison => "scene=poison",
+            .UserGoLive => "user:rec+live",
+            .ToggleRo => "disk:toggle_ro",
+            .Crash => "crash",
+            .CleanStop => "clean_stop",
+            .HealForever => "env:heal",
+        }
+    }
+}
+
+impl verify.Model<OnAirState, OnAirAct> for OnAirModel {
+    fn init(_m: Self, mut out: Vec<OnAirState>) {
+        out.push(OnAirState {
+            phase: .Drawing, disk: 0u8, partial: false, disk_ro: false,
+            scene: 0u8, resumed: false, timer_on: false, settled: false,
+            kept: 0u8, rec: false, live: false, was_rec: false, was_live: false,
+            auto_started: false, poison_resumes: 0u8,
+            clean_left_partial: false, clean_left_file: false, healed: false,
+        })
+    }
+
+    fn actions(_m: Self, s: OnAirState, mut out: Vec<OnAirAct>) {
+        if s.healed {
+            if s.timer_on && !s.settled { out.push(.Elapse30s) }
+            out.push(.KeepTick)
+            return
+        }
+        match s.phase {
+            .Stopped => {
+                out.push(.Boot)
+                out.push(.ToggleRo)
+            },
+            .PreDraw => {
+                out.push(.FirstDraw)
+                if s.timer_on && !s.settled { out.push(.Elapse30s) }
+                out.push(.KeepTick)
+                out.push(.ToggleRo)
+                out.push(.Crash)
+            },
+            .Drawing => {
+                if s.timer_on && !s.settled { out.push(.Elapse30s) }
+                out.push(.KeepTick)
+                if s.scene != 1u8 { out.push(.SwitchGood) }
+                if s.scene != 2u8 { out.push(.SwitchPoison) }
+                if !s.rec || !s.live { out.push(.UserGoLive) }
+                out.push(.ToggleRo)
+                out.push(.Crash)
+                if !s.disk_ro { out.push(.CleanStop) }
+                out.push(.HealForever)
+            },
+        }
+    }
+
+    fn step(m: Self, s: OnAirState, a: OnAirAct) -> Option<OnAirState> {
+        let ns = s
+        match a {
+            .Boot => {
+                if !(ns.phase is .Stopped) { return .None }
+                oa_boot(m.mode, mut ns)
+            },
+            .FirstDraw => {
+                if !(ns.phase is .PreDraw) { return .None }
+                if ns.scene == 2u8 {
+                    oa_crash(mut ns)
+                } else {
+                    ns.phase = .Drawing
+                    if ns.resumed { ns.timer_on = true }
+                }
+            },
+            .Elapse30s => {
+                if !ns.timer_on || ns.settled { return .None }
+                ns.settled = true
+            },
+            .KeepTick => {
+                if ns.phase is .Stopped { return .None }
+                let now = oa_live_val(ns)
+                if ns.kept != now {
+                    if ns.disk_ro {
+                        ns.partial = true
+                        // 57417df8 on_air.rs:219 sets kept = Some(now) even on Err!
+                        if m.mode is .BuggyStaleKept { ns.kept = now }
+                    } else {
+                        ns.disk = now
+                        ns.partial = false
+                        ns.kept = now
+                    }
+                }
+            },
+            .SwitchGood => {
+                if !(ns.phase is .Drawing) { return .None }
+                ns.scene = 1u8
+            },
+            .SwitchPoison => {
+                if !(ns.phase is .Drawing) { return .None }
+                ns.scene = 2u8
+            },
+            .UserGoLive => {
+                if !(ns.phase is .Drawing) { return .None }
+                ns.rec = true
+                ns.live = true
+            },
+            .ToggleRo => { ns.disk_ro = !ns.disk_ro },
+            .Crash => {
+                if ns.phase is .Stopped { return .None }
+                oa_crash(mut ns)
+            },
+            .CleanStop => {
+                if !(ns.phase is .Drawing) || ns.disk_ro { return .None }
+                ns.disk = 0u8
+                if !(m.mode is .BuggyPartialLeft) { ns.partial = false }
+                if ns.partial { ns.clean_left_partial = true }
+                if ns.disk != 0u8 { ns.clean_left_file = true }
+                ns.poison_resumes = 0u8
+                oa_crash(mut ns)
+            },
+            .HealForever => {
+                if !(ns.phase is .Drawing) { return .None }
+                ns.disk_ro = false
+                ns.healed = true
+            },
+        }
+        .Some(ns)
+    }
+
+    fn check(m: Self, s: OnAirState, mut broken: Vec<verify.FailureId>) {
+        if s.poison_resumes >= 2u8 {
+            broken.push(inv("on_air", "poison-scene-crash-loop"))
+        }
+        if s.auto_started || ((s.phase is .PreDraw) && (s.rec || s.live)) {
+            broken.push(inv("on_air", "auto-started-rec-or-live"))
+        }
+        if (m.mode is .Fixed | .BuggyPartialLeft) && s.clean_left_partial {
+            broken.push(inv("on_air", "clean-stop-left-partial"))
+        }
+        if s.clean_left_file {
+            broken.push(inv("on_air", "clean-stop-left-marker"))
+        }
+    }
+}
+
+impl verify.Temporal<OnAirState, OnAirAct, OaPred, OaLaw> for OnAirModel {
+    fn law(_m: Self, a: OnAirAct) -> Option<OaLaw> {
+        match a {
+            .KeepTick => .Some(.Keep),
+            .Elapse30s => .Some(.Settle),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: OaLaw) -> u8 {
+        match law { .Keep => 0u8, .Settle => 1u8 }
+    }
+    fn holds(_m: Self, p: OaPred, s: OnAirState) -> bool {
+        match p {
+            .Healed => s.healed,
+            .Synced => s.disk == oa_enc(s.scene, false),
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<OaPred>>, mut fair: Vec<verify.Fairness<OaLaw>>) {
+        props.push(.LeadsTo { trigger: .Healed, response: .Synced })
+        fair.push(.Weak { law: .Keep })
+        fair.push(.Weak { law: .Settle })
+    }
+}
