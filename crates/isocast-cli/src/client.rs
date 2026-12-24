@@ -1,6 +1,9 @@
 //! Talking to the daemon (the shared `isocast-client` crate), and the CLI's
 //! and MCP's helpers on top of it.
 
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
 use anyhow::{Result, bail};
 use isocast_protocol::api::{Applied, ApplyParams, Live, Method};
 use isocast_protocol::change::Change;
@@ -30,7 +33,22 @@ pub struct AudioChange {
     pub monitor: Option<isocast_protocol::Monitoring>,
 }
 
+impl AudioChange {
+    /// Serialize the requested mix edits, failing if no field was set.
+    pub fn to_settings(&self) -> Result<serde_json::Value> {
+        let settings = serde_json::to_value(self)?;
+        if settings.as_object().is_none_or(|fields| fields.is_empty()) {
+            bail!(
+                "nothing to change: give mono/stereo, a gain, mute or unmute, an offset, a \
+                 balance, a monitoring type or a Twitch VOD setting"
+            );
+        }
+        Ok(settings)
+    }
+}
+
 pub fn set_audio(client: &mut Client, source: &str, change: &AudioChange) -> Result<Applied> {
+    let settings = change.to_settings()?;
     let live: Live = client.call(Method::Get(None))?;
     let Some(setup) = live.setup else {
         bail!("there is no live setup; apply one first");
@@ -45,13 +63,6 @@ pub fn set_audio(client: &mut Client, source: &str, change: &AudioChange) -> Res
         bail!(
             "no audio source {source:?}; audio sources: {}",
             audio.join(", ")
-        );
-    }
-    let settings = serde_json::to_value(change)?;
-    if settings.as_object().is_none_or(|fields| fields.is_empty()) {
-        bail!(
-            "nothing to change: give mono/stereo, a gain, mute or unmute, an offset, a balance, a \
-             monitoring type or a Twitch VOD setting"
         );
     }
     let patch = serde_json::json!({ "sources": [{ "id": source, "audio": settings }] });
@@ -187,16 +198,124 @@ pub fn set_iso_audio(
 /// records, streams, exports or feeds the virtual camera
 /// (`shutdown_if_idle`), so a start racing the restart is never cut short.
 pub fn restart() -> Result<()> {
+    const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+    // Match isocast-client's 45 s handoff wait: isocastd runs graceful teardown
+    // before replying, so a short timeout would drop the socket mid-shutdown.
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(45);
+    const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+    if !is_local_engine()? {
+        bail!("restart is local-only; run it on the engine machine");
+    }
+    let mut old_pid = None;
     if let Some(mut client) = Client::connect()? {
-        let _: serde_json::Value = client.call(Method::ShutdownIfIdle)?;
-        // Wait for the old daemon to let go of the socket.
-        for _ in 0..100 {
-            if Client::connect()?.is_none() {
-                break;
+        old_pid = daemon_pid(&mut client, Instant::now() + STATUS_TIMEOUT);
+        if old_pid.is_none() {
+            // A timed-out `status` on a local socket may still deliver a late
+            // reply; send `shutdown_if_idle` on a fresh connection.
+            let Some(fresh) = Client::connect()? else {
+                Client::connect_or_launch()?;
+                return Ok(());
+            };
+            client = fresh;
+        }
+        let _: serde_json::Value =
+            client.call_value_until("shutdown_if_idle", None, Instant::now() + SHUTDOWN_TIMEOUT)?;
+        drop(client);
+        // Wait for the old daemon to release the endpoint, or for a concurrent
+        // client's replacement with a different PID to take it over.
+        let exit_deadline = Instant::now() + EXIT_TIMEOUT;
+        loop {
+            match Client::connect()? {
+                None => break,
+                Some(mut probe) => {
+                    if let Some(prev) = old_pid {
+                        let probe_deadline = (Instant::now() + STATUS_TIMEOUT).min(exit_deadline);
+                        if daemon_pid(&mut probe, probe_deadline).is_some_and(|pid| pid != prev) {
+                            break;
+                        }
+                    }
+                    if Instant::now() >= exit_deadline {
+                        bail!(
+                            "isocastd{} did not exit after accepting idle shutdown",
+                            old_pid.map_or_else(String::new, |pid| format!(" (pid {pid})"))
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
-    Client::connect_or_launch()?;
+    let mut restarted = Client::connect_or_launch()?;
+    if let Some(prev) = old_pid {
+        let new_pid = daemon_pid(&mut restarted, Instant::now() + STATUS_TIMEOUT)
+            .ok_or_else(|| anyhow::anyhow!("could not verify the restarted isocastd PID"))?;
+        if new_pid == prev {
+            bail!("isocastd did not restart: still connected to pid {prev}");
+        }
+    }
     Ok(())
+}
+
+fn daemon_pid(client: &mut Client, deadline: Instant) -> Option<u32> {
+    let status = client.call_value_until("status", None, deadline).ok()?;
+    status
+        .get("daemon")
+        .and_then(|d| d.get("pid"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+}
+
+/// Whether the selected engine runs on this computer.
+pub fn is_local_engine() -> Result<bool> {
+    Ok(isocast_client::Engine::selected()?.is_local())
+}
+
+/// Expand a leading `~` (or `~/`, and `~\` on Windows) on this computer.
+pub fn expand_local_home(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(text) => isocast_engine::record::expand_home(text),
+        None => path.to_path_buf(),
+    }
+}
+
+/// Prepare a filesystem path for the selected engine: leave it verbatim for a
+/// remote engine (whose OS, home and working folder differ), or expand `~` and
+/// make it absolute locally (isocastd may run in another folder).
+pub fn engine_path(path: impl AsRef<Path>) -> Result<PathBuf> {
+    engine_path_for(path.as_ref(), is_local_engine()?)
+}
+
+pub(crate) fn engine_path_for(path: &Path, local: bool) -> Result<PathBuf> {
+    if !local {
+        return Ok(path.to_path_buf());
+    }
+    Ok(std::path::absolute(expand_local_home(path))?)
+}
+
+/// An OBS collection or profile name or path for the selected engine: verbatim
+/// when remote or a bare name; expanded and absolute when local and path-like.
+pub fn obs_path(given: String) -> Result<String> {
+    obs_path_for(given, is_local_engine()?)
+}
+
+pub(crate) fn obs_path_for(given: String, local: bool) -> Result<String> {
+    if !local {
+        return Ok(given);
+    }
+    let is_home = given == "~"
+        || given
+            .strip_prefix('~')
+            .is_some_and(|rest| rest.starts_with(std::path::is_separator));
+    let path_like = is_home || given.contains(std::path::is_separator);
+    let expanded = if is_home {
+        isocast_engine::record::expand_home(&given)
+    } else {
+        PathBuf::from(&given)
+    };
+    Ok(if path_like || expanded.exists() {
+        std::path::absolute(&expanded)?.display().to_string()
+    } else {
+        given
+    })
 }

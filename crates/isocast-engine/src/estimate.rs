@@ -238,15 +238,29 @@ pub struct Inputs<'a> {
 /// recording files. Each judged workload (the setup, every suggestion, an
 /// added ISO file) picks its own: a change can leave the qualified cells
 /// (10-bit, ProRes, oversize) or depend on a size nobody knows (#110).
-struct Model {
+struct Model<'a> {
     table: Chip,
     fit: Option<Chip>,
     mixed: Option<Chip>,
     profile: Option<isocast_protocol::machine::MachineProfile>,
+    memory: Option<(&'a Memory, &'a str)>,
 }
 
-impl Model {
-    fn new(inputs: &Inputs) -> Self {
+fn memory_judgement<'a>(
+    memory: Option<(&'a Memory, &'a str)>,
+    setup: &Setup,
+    formats: Formats<'_>,
+) -> Option<Judged<'a>> {
+    let (memory, machine) = memory?;
+    let workload = capacity::workload(setup, |id| {
+        let (w, h, f, _) = iso_format(setup, formats, id);
+        Some((w, h, f))
+    })?;
+    memory.judge(machine, &workload)
+}
+
+impl<'a> Model<'a> {
+    fn new(inputs: &Inputs<'a>) -> Self {
         let table = chip(&inputs.machine.chip);
         let profile = inputs.profile.filter(|p| p.valid_for(inputs.machine));
         let fit = profile.and_then(|profile| fitted_chip(&table, profile));
@@ -267,6 +281,7 @@ impl Model {
             fit,
             mixed,
             profile: profile.cloned(),
+            memory: inputs.memory,
         }
     }
 
@@ -311,6 +326,21 @@ impl Model {
             // A bandwidth/ProRes load is not the H.26x native ISO share model.
             // Do not manufacture a numeric ISO-loss forecast for these pools.
             judged.iso_drop = 0.0;
+        }
+        if let Some(Judged::Measured(m) | Judged::Exceeds(m)) =
+            memory_judgement(self.memory, setup, formats)
+            && m.capacity == Capacity::CannotKeepUp
+        {
+            judged.capacity = Capacity::CannotKeepUp;
+            if m.realtime_factor.is_finite() && m.realtime_factor > 0.0 {
+                judged.load = judged.load.max(1.0 / m.realtime_factor);
+                if judged.resources.is_empty()
+                    && m.realtime_factor < 1.0
+                    && judged.outputs.iter().any(|o| !o.protected)
+                {
+                    judged.iso_drop = judged.iso_drop.max((1.0 - m.realtime_factor) * 100.0);
+                }
+            }
         }
         judged
     }
@@ -408,7 +438,7 @@ fn fitted_chip(table: &Chip, profile: &isocast_protocol::machine::MachineProfile
     };
     // At least two sessions per assumed engine. Engine topology is still
     // explicitly from the table until the platform exposes resource pools.
-    let sessions = (chip.engines * 2).max(4);
+    let sessions = (chip.engines * 2).clamp(4, 8);
     let (hd, uhd) = throughput(1920, 60, sessions).zip(throughput(3840, 30, sessions))?;
     let hd_two = throughput(1920, 60, 2)?;
     if hd < hd_two {
@@ -1349,9 +1379,34 @@ fn patched(setup: &Setup, patch: &Value) -> Option<Setup> {
 /// A tried combination: (cost, changes, suggestion, what it changes).
 type Tried = (u32, usize, CapacitySuggestion, Vec<String>);
 
+/// Merge two candidate option patches, intersecting paired
+/// `recording.iso.sources` removals instead of letting the second replace
+/// the first.
+fn merge_option_patch(a: &Value, b: &Value) -> Value {
+    fn iso_sources(v: &Value) -> Option<&Vec<Value>> {
+        v.pointer("/recording/iso/sources")
+            .and_then(Value::as_array)
+    }
+    let intersected = iso_sources(a).zip(iso_sources(b)).map(|(left, right)| {
+        Value::Array(
+            left.iter()
+                .filter(|id| right.contains(id))
+                .cloned()
+                .collect(),
+        )
+    });
+    let mut merged = merge_patch(a, b);
+    if let Some(sources) = intersected
+        && let Some(slot) = merged.pointer_mut("/recording/iso/sources")
+    {
+        *slot = sources;
+    }
+    merged
+}
+
 /// Singles and pairs of `options`, judged.
 fn try_options(
-    model: &Model,
+    model: &Model<'_>,
     setup: &Setup,
     formats: Formats,
     streaming: [bool; 2],
@@ -1390,7 +1445,7 @@ fn try_options(
         for option in &combo {
             if let Some(part) = &option.patch {
                 patch = Some(match patch {
-                    Some(p) => merge_patch(&p, part),
+                    Some(p) => merge_option_patch(&p, part),
                     None => part.clone(),
                 });
             }
@@ -1474,7 +1529,7 @@ fn pick(mut tried: Vec<Tried>) -> Vec<CapacitySuggestion> {
 /// How to turn on `id`'s ISO file so the setup keeps up: as it is, else
 /// with the source smaller or slower, else not at all.
 fn admission(
-    model: &Model,
+    model: &Model<'_>,
     setup: &Setup,
     formats: Formats,
     streaming: [bool; 2],
@@ -1509,8 +1564,14 @@ fn admission(
             fps: None,
         });
     }
-    let mut sources = iso.sources.clone();
-    sources.push(id.into());
+    let mut sources = if iso.enabled {
+        iso.sources.clone()
+    } else {
+        Vec::new()
+    };
+    if !sources.iter().any(|s| s == id) {
+        sources.push(id.into());
+    }
     let add = json!({ "recording": { "iso": { "enabled": true, "sources": sources } } });
     let Some(added) = patched(setup, &add) else {
         return Err(format!(
@@ -1596,37 +1657,27 @@ pub fn estimate(inputs: &Inputs, add_iso: Option<&str>) -> Result<CapacityEstima
     let model = Model::new(inputs);
     let setup = inputs.setup;
     let chip = model.chip(setup, inputs.formats);
-    let mut judgement = model.judge(setup, inputs.formats, inputs.streaming);
-    let mut measured = None;
-    if let Some((memory, machine)) = inputs.memory {
-        let workload = capacity::workload(setup, |id| {
-            let (w, h, f, _) = iso_format(setup, inputs.formats, id);
-            Some((w, h, f))
-        });
-        if let Some(judged) = workload.as_ref().and_then(|w| memory.judge(machine, w)) {
-            let (m, exact) = match judged {
-                Judged::Measured(m) => (m, true),
-                Judged::Exceeds(m) => (m, false),
-            };
-            let when = m.measured_at.get(..10).unwrap_or(&m.measured_at);
-            measured = Some(if exact {
-                format!(
-                    "`isocast tune` measured {:.2}× real time for these files on hard content on \
-                     {when} ({:?})",
-                    m.realtime_factor, m.capacity
-                )
-            } else {
-                format!(
-                    "`isocast tune` measured smaller files ({:?}) at only {:.2}× real time on \
-                     {when}",
-                    m.setup, m.realtime_factor
-                )
-            });
-            if m.capacity == Capacity::CannotKeepUp {
-                judgement.capacity = Capacity::CannotKeepUp;
-            }
+    let judgement = model.judge(setup, inputs.formats, inputs.streaming);
+    let measured = memory_judgement(inputs.memory, setup, inputs.formats).map(|judged| {
+        let (m, exact) = match judged {
+            Judged::Measured(m) => (m, true),
+            Judged::Exceeds(m) => (m, false),
+        };
+        let when = m.measured_at.get(..10).unwrap_or(&m.measured_at);
+        if exact {
+            format!(
+                "`isocast tune` measured {:.2}× real time for these files on hard content on \
+                 {when} ({:?})",
+                m.realtime_factor, m.capacity
+            )
+        } else {
+            format!(
+                "`isocast tune` measured smaller files ({:?}) at only {:.2}× real time on \
+                 {when}",
+                m.setup, m.realtime_factor
+            )
         }
-    }
+    });
     let suggestions = if judgement.capacity == Capacity::Fits {
         Vec::new()
     } else {
@@ -2633,5 +2684,105 @@ mod tests {
         assert_eq!(measured_only.basis, table_only.basis);
         assert_eq!(measured_only.load, table_only.load);
         assert_eq!(share(&measured_only), share(&table_only));
+    }
+
+    #[test]
+    fn admission_disabled_iso_starts_empty_and_pairs_intersect_and_memory_propagates() {
+        let m = machine("Apple M2");
+        let none = |_: &str| None;
+        let mut value = serde_json::to_value(soak(
+            &[("screen", 1280, 720), ("facecam", 1280, 720)],
+            false,
+        ))
+        .unwrap();
+        value["recording"]["iso"]["enabled"] = json!(false);
+        let disabled = Setup::from_value(value).unwrap();
+        let admitted = estimate(
+            &Inputs {
+                machine: &m,
+                setup: &disabled,
+                formats: &none,
+                streaming: [false; 2],
+                memory: None,
+                recording: false,
+                profile: None,
+            },
+            Some("screen"),
+        )
+        .unwrap()
+        .admission
+        .unwrap();
+        assert!(admitted.on && admitted.as_is, "{admitted:?}");
+        assert_eq!(
+            admitted
+                .change
+                .as_ref()
+                .and_then(|c| c.pointer("/recording/iso/sources")),
+            Some(&json!(["screen"]))
+        );
+
+        let a = json!({ "recording": { "iso": { "sources": ["b", "c"] } } });
+        let b = json!({ "recording": { "iso": { "sources": ["a", "c"] } } });
+        assert_eq!(
+            merge_option_patch(&a, &b),
+            json!({ "recording": { "iso": { "sources": ["c"] } } })
+        );
+
+        let one = soak(&[("screen", 1280, 720)], false);
+        let workload = capacity::workload(&one, |id| {
+            let (w, h, f, _) = iso_format(&one, &none, id);
+            Some((w, h, f))
+        })
+        .unwrap();
+        let key = "test-mac";
+        let memory = Memory {
+            measurements: vec![capacity::Measurement {
+                measured_at: "2026-12-23T00:00:00Z".into(),
+                machine: key.into(),
+                setup: "soak".into(),
+                workload,
+                realtime_factor: 0.5,
+                capacity: Capacity::CannotKeepUp,
+                fix: None,
+            }],
+        };
+        let est = estimate(
+            &Inputs {
+                machine: &m,
+                setup: &one,
+                formats: &none,
+                streaming: [false; 2],
+                memory: Some((&memory, key)),
+                recording: false,
+                profile: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(est.capacity, Capacity::CannotKeepUp);
+        assert!(est.load >= 2.0 - 1e-9, "{}", est.load);
+        assert!(
+            est.iso_drop_percent >= 50.0 - 1e-9,
+            "{}",
+            est.iso_drop_percent
+        );
+        assert!(est.summary.contains("50%"), "{}", est.summary);
+
+        let blocked = estimate(
+            &Inputs {
+                machine: &m,
+                setup: &disabled,
+                formats: &none,
+                streaming: [false; 2],
+                memory: Some((&memory, key)),
+                recording: false,
+                profile: None,
+            },
+            Some("screen"),
+        )
+        .unwrap()
+        .admission
+        .unwrap();
+        assert!(!blocked.as_is, "{blocked:?}");
     }
 }

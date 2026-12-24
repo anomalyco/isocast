@@ -14,7 +14,7 @@
 use std::{borrow::Cow, sync::Arc};
 
 use anyhow::Result;
-use isocast_protocol::{Filter, Fit, ScaleFilter};
+use isocast_protocol::{Filter, FilterKind, Fit, ScaleFilter};
 
 use super::SourceFilters;
 use crate::filter::Filters;
@@ -37,8 +37,8 @@ pub(super) struct IsoFrames<P: Platform> {
     size: (u32, u32),
     scale_filter: ScaleFilter,
     fit: Fit,
-    /// Monitor-only BGRA imports can borrow cached texture wrappers. Recording
-    /// stages retain their existing per-import resource leases.
+    /// Monitor and scaler imports can borrow cached texture wrappers.
+    /// Recording stages retain their existing per-import resource leases.
     cache_imports: bool,
     /// Every source's filters (which can change while recording), if the
     /// file records its source filtered.
@@ -59,7 +59,10 @@ impl<P: Platform> Drop for IsoFrames<P> {
 /// Filters and, only for Y'CbCr conversion, an intermediate picture.
 struct Drawing {
     renderer: Renderer,
-    filters: Filters,
+    /// Built lazily on the first frame with an enabled filter, so unfiltered
+    /// scalers and monitors skip compiling the 13 filter pipelines.
+    filters: Option<Filters>,
+    last_filters: Option<Arc<[Filter]>>,
     /// The picture and binding the conversion reads. BGRA draws directly
     /// into the writer's frame, with no intermediate allocation.
     picture: Option<(wgpu::Texture, wgpu::BindGroup)>,
@@ -68,10 +71,8 @@ struct Drawing {
 impl Drawing {
     /// Made for frames of `size`, with what `to_ycbcr` reads its picture
     /// through if there is a conversion.
-    fn new(gpu: &Gpu, to_ycbcr: Option<&ToYCbCr>, size: (u32, u32), epoch: Time) -> Result<Self> {
+    fn new(gpu: &Gpu, to_ycbcr: Option<&ToYCbCr>, size: (u32, u32)) -> Result<Self> {
         let renderer = Renderer::new(gpu, wgpu::TextureFormat::Bgra8Unorm);
-        let mut filters = Filters::new(gpu, renderer.format(), true);
-        filters.set_epoch(epoch);
         let picture = match to_ycbcr {
             Some(to_ycbcr) => {
                 let picture = crate::scene::canvas_texture(gpu, renderer.format(), size)?;
@@ -82,9 +83,54 @@ impl Drawing {
         };
         Ok(Drawing {
             renderer,
-            filters,
+            filters: None,
+            last_filters: None,
             picture,
         })
+    }
+
+    fn apply_filters(
+        &mut self,
+        gpu: &Gpu,
+        id: &str,
+        epoch: Time,
+        frame: crate::gpu::GpuFrame,
+        filters: &Arc<[Filter]>,
+        at: Time,
+    ) -> crate::gpu::GpuFrame {
+        let format = self.renderer.format();
+        let stage = self.filters.get_or_insert_with(|| {
+            let mut stage = Filters::new(gpu, format, true);
+            stage.set_epoch(epoch);
+            stage
+        });
+        if self
+            .last_filters
+            .as_ref()
+            .is_none_or(|prev| !Arc::ptr_eq(prev, filters))
+        {
+            stage.retain_assets(filters.iter());
+            stage.retain_shader_state(
+                |src| src == id,
+                |file| {
+                    filters.iter().any(|f| {
+                        f.enabled && matches!(&f.kind, FilterKind::Shader(s) if s.file == file)
+                    })
+                },
+            );
+            self.last_filters = Some(filters.clone());
+        }
+        stage.apply(gpu, &self.renderer, id, frame, filters, at)
+    }
+
+    fn clear_filters(&mut self) {
+        if self.last_filters.take().is_some()
+            && let Some(stage) = &mut self.filters
+        {
+            stage.retain_sources(|_| false, |_, _| false);
+            stage.retain_assets(std::iter::empty());
+            stage.retain_shader_state(|_| false, |_| false);
+        }
     }
 }
 
@@ -154,50 +200,82 @@ impl<P: Platform> IsoFrames<P> {
         let Some(out) = self.pool.take()? else {
             return Ok(None);
         };
-        let (luma, chroma) = self.importer.ycbcr_target(&out)?;
-        let imported = self.importer.import(frame)?;
-        let filters = (self.source_filters.as_ref())
-            .map(|all| all.lock().get(&self.id).cloned().unwrap_or_default());
+        let (luma, chroma, cached_target) = if self.cache_imports
+            && let Some((luma, chroma)) = self.importer.ycbcr_target_cached(&out)?
+        {
+            (luma, chroma, true)
+        } else {
+            let (luma, chroma) = self.importer.ycbcr_target(&out)?;
+            (luma, chroma, false)
+        };
+        let (imported, cached_input) = if self.cache_imports
+            && let Some(imported) = self.importer.import_cached(frame)?
+        {
+            (imported, true)
+        } else {
+            (self.importer.import(frame)?, false)
+        };
+        let active_filters = self
+            .source_filters
+            .as_ref()
+            .and_then(|all| all.lock().get(&self.id).cloned())
+            .filter(|list| list.iter().any(|f| f.enabled));
+        if active_filters.is_none()
+            && let Some(drawing) = &mut self.drawing
+        {
+            drawing.clear_filters();
+        }
         let direct = match &imported.pixels {
             GpuPixels::Rgb(texture)
-                if filters.is_none() && (imported.width, imported.height) == self.size =>
+                if active_filters.is_none() && (imported.width, imported.height) == self.size =>
             {
                 Some(to_ycbcr.bind(&self.gpu, texture))
             }
             _ => None,
         };
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let bound = match direct {
             Some(bound) => bound,
             None => {
                 let (gpu, size) = (&self.gpu, self.size);
                 let epoch = self.epoch;
                 if self.drawing.is_none() {
-                    self.drawing = Some(Drawing::new(gpu, Some(to_ycbcr), size, epoch)?);
+                    self.drawing = Some(Drawing::new(gpu, Some(to_ycbcr), size)?);
                 }
                 let drawing = self.drawing.as_mut().expect("initialized above");
-                let filtered = match &filters {
-                    Some(filters) => drawing.filters.apply(
-                        gpu,
-                        &drawing.renderer,
-                        &self.id,
-                        imported,
-                        filters,
-                        at,
-                    ),
+                let filtered = match &active_filters {
+                    Some(filters) => {
+                        drawing.apply_filters(gpu, &self.id, epoch, imported, filters, at)
+                    }
                     None => imported,
                 };
                 let mut layer = Layer::full(&filtered, size.0, size.1);
                 layer.scale_filter = self.scale_filter;
                 layer.fit = self.fit;
                 let (picture, bound) = drawing.picture.as_ref().expect("made with a conversion");
-                drawing.renderer.render(gpu, picture, &[layer], size);
+                // Share one command buffer and submission with `to_ycbcr.encode`
+                // below (active filters already submitted their own encoder).
+                drawing.renderer.encode(
+                    gpu,
+                    &mut encoder,
+                    picture,
+                    &[layer],
+                    size,
+                    wgpu::Color::BLACK,
+                );
                 bound.clone()
             }
         };
         let view = |texture: &wgpu::Texture| texture.create_view(&Default::default());
-        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         to_ycbcr.encode(&mut encoder, &bound, &view(&luma), &view(&chroma));
         let done = self.in_flight.submit(&self.gpu, encoder.finish());
+        if cached_input || cached_target {
+            // Cached imports do not retain their native buffers; keep both
+            // alive until the GPU finishes reading `frame` and writing `out`.
+            let input = frame.clone();
+            let output = out.clone();
+            done.then(move |_| drop((input, output)));
+        }
         Ok(Some(PendingFrame::new(out, done)))
     }
 
@@ -211,6 +289,12 @@ impl<P: Platform> IsoFrames<P> {
         filters: Option<Arc<[Filter]>>,
         at: Time,
     ) -> Result<Option<PendingFrame<P::Frame>>> {
+        let active_filters = filters.filter(|list| list.iter().any(|f| f.enabled));
+        if active_filters.is_none()
+            && let Some(drawing) = &mut self.drawing
+        {
+            drawing.clear_filters();
+        }
         // The completion below retains the source frame through the GPU read.
         // Reusing the native pooled surface must not reopen its shared handle
         // and rebuild the wgpu texture wrapper on every monitor picture.
@@ -224,8 +308,11 @@ impl<P: Platform> IsoFrames<P> {
             Some(imported) => imported,
             None => self.importer.import(frame)?,
         };
-        if filters.is_none()
-            && matches!(imported.pixels, GpuPixels::Rgb(_))
+        if active_filters.is_none()
+            && matches!(
+                &imported.pixels,
+                GpuPixels::Rgb(texture) if texture.format() == wgpu::TextureFormat::Bgra8Unorm
+            )
             && (imported.width, imported.height) == self.size
         {
             return Ok(Some(PendingFrame::ready(frame.clone())));
@@ -243,20 +330,16 @@ impl<P: Platform> IsoFrames<P> {
         let (gpu, size) = (&self.gpu, self.size);
         let epoch = self.epoch;
         if self.drawing.is_none() {
-            self.drawing = Some(Drawing::new(gpu, None, size, epoch)?);
+            self.drawing = Some(Drawing::new(gpu, None, size)?);
         }
         let drawing = self.drawing.as_mut().expect("initialized above");
         // Fallback imports may carry frame leases, so never retain their
         // bindings. Monitors have no source filters or intermediate pictures.
         drawing
             .renderer
-            .cache_pooled_frames(cache_draw && filters.is_none());
-        let filtered = match &filters {
-            Some(filters) => {
-                drawing
-                    .filters
-                    .apply(gpu, &drawing.renderer, &self.id, imported, filters, at)
-            }
+            .cache_pooled_frames(cache_draw && active_filters.is_none());
+        let filtered = match &active_filters {
+            Some(filters) => drawing.apply_filters(gpu, &self.id, epoch, imported, filters, at),
             None => imported,
         };
         let mut layer = Layer::full(&filtered, size.0, size.1);
@@ -272,9 +355,10 @@ impl<P: Platform> IsoFrames<P> {
             wgpu::Color::BLACK,
         );
         let done = self.in_flight.submit(gpu, encoder.finish());
-        // The source's frame stays alive until the GPU has read it.
+        // Keep both frames alive until the GPU finishes reading and writing.
         let input = frame.clone();
-        done.then(move |_| drop(input));
+        let output = out.clone();
+        done.then(move |_| drop((input, output)));
         Ok(Some(PendingFrame::new(out, done)))
     }
 

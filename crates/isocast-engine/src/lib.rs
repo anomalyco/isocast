@@ -479,6 +479,14 @@ pub trait Platform: Clone + Send + Sync + 'static {
         false
     }
 
+    /// Whether starting a recording should pre-warm shared live H.264
+    /// encoders (stream and replay) before opening recording writers.
+    /// VideoToolbox places hardware sessions on their first picture (#68);
+    /// backends with fixed session limits (such as NVENC) leave this false.
+    fn prewarms_live_encoders(&self) -> bool {
+        false
+    }
+
     /// Move a retained reference to an output's domain before queueing it or
     /// giving it to a GPU/native encoder. Refusal is local to that domain,
     /// never charged to another output's reserve.

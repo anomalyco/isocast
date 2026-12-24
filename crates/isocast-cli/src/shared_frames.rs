@@ -51,6 +51,7 @@ struct Expected {
 }
 
 pub fn run(options: Options) -> Result<ExitCode> {
+    let length = crate::duration(Some(options.seconds))?.expect("seconds was Some");
     let expected = options
         .expect
         .iter()
@@ -76,6 +77,17 @@ pub fn run(options: Options) -> Result<ExitCode> {
         }
         client
     };
+    // Linux's shared frames are in memory: checked without a GPU. Open and
+    // register the GPU before starting the stream (after pinning the Windows
+    // adapter above) so setup failures don't open a shared-frame feed.
+    let gpu = if options.check && !cfg!(target_os = "linux") {
+        Some(Gpu::new().context("this process could not open the GPU to read frames back")?)
+    } else {
+        None
+    };
+    if let Some(gpu) = &gpu {
+        isocast_client::shared::register_gpu(&gpu.device, &gpu.queue)?;
+    }
     let mut frames = client.shared_frames(params)?;
     // The engine's clock now, as of its reply: frames are timed on it.
     // (Linux engines keep a clock of their own; elsewhere it's the host's.)
@@ -87,17 +99,7 @@ pub fn run(options: Options) -> Result<ExitCode> {
             isocast_surfaces::host_now()
         }
     };
-    // Linux's shared frames are in memory: checked without a GPU.
-    let gpu = if options.check && !cfg!(target_os = "linux") {
-        Some(Gpu::new().context("this process could not open the GPU to read frames back")?)
-    } else {
-        None
-    };
-    if let Some(gpu) = &gpu {
-        isocast_client::shared::register_gpu(&gpu.device, &gpu.queue)?;
-    }
     let started = Instant::now();
-    let length = Duration::try_from_secs_f64(options.seconds.max(0.0)).unwrap_or(Duration::ZERO);
     let mut stats = Stats::default();
     let mut touched: Option<(u64, f64)> = None;
     let mut ended = None;
@@ -407,11 +409,8 @@ fn report(
             .map(|(_, seen_at)| (seen_at - at) * 1000.0)
     });
     let mut problems = Vec::new();
-    if stats.count == 0 {
-        problems.push(match &ended {
-            Some(why) => format!("no frames arrived: {why}"),
-            None => "no frames arrived".to_string(),
-        });
+    if let Some(problem) = stream_end_problem(stats.count, ended.as_deref()) {
+        problems.push(problem);
     }
     if options.check {
         if !stats.undrawn.is_empty() {
@@ -592,9 +591,19 @@ fn report(
     })
 }
 
+fn stream_end_problem(count: u64, ended: Option<&str>) -> Option<String> {
+    if count == 0 {
+        return Some(match ended {
+            Some(why) => format!("no frames arrived: {why}"),
+            None => "no frames arrived".to_string(),
+        });
+    }
+    ended.map(|why| format!("the stream ended early: {why}"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_expected;
+    use super::{parse_expected, stream_end_problem};
 
     #[test]
     fn expected_pixels_read_as_written() {
@@ -605,5 +614,22 @@ mod tests {
         assert!(err.contains("X,Y=#RRGGBB"), "{err}");
         let err = parse_expected("2,0=#ffffff").unwrap_err().to_string();
         assert!(err.contains("outside 0 to 1"), "{err}");
+    }
+
+    #[test]
+    fn mid_stream_end_is_reported_as_a_problem() {
+        assert_eq!(stream_end_problem(10, None), None);
+        assert_eq!(
+            stream_end_problem(10, Some("eof")).as_deref(),
+            Some("the stream ended early: eof")
+        );
+        assert_eq!(
+            stream_end_problem(0, Some("eof")).as_deref(),
+            Some("no frames arrived: eof")
+        );
+        assert_eq!(
+            stream_end_problem(0, None).as_deref(),
+            Some("no frames arrived")
+        );
     }
 }

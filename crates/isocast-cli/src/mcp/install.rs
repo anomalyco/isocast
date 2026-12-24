@@ -64,10 +64,25 @@ pub struct UninstallOutcome {
     pub skill: Option<Skill>,
 }
 
-/// Resolve the current `isocast` binary's absolute canonical path.
+/// Resolve the current `isocast` binary's absolute path without following
+/// install symlinks (such as Homebrew's) or emitting Windows `\\?\` prefixes.
 pub fn current_binary_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("could not locate the running isocast binary")?;
-    Ok(exe.canonicalize().unwrap_or(exe))
+    let abs = std::path::absolute(&exe).unwrap_or(exe);
+    Ok(strip_verbatim_prefix(abs))
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
 }
 
 /// The real user's folders.
@@ -247,9 +262,14 @@ pub fn install_in(
     codex_home: Option<&Path>,
     print_only: bool,
 ) -> Result<InstallOutcome> {
-    let binary_str = binary.to_string_lossy().into_owned();
+    let binary_str = binary.to_str().with_context(|| {
+        format!(
+            "isocast binary path is not valid UTF-8: {}",
+            binary.display()
+        )
+    })?;
     let path = config_path(client, home, xdg_config, codex_home);
-    let snippet = format_snippet(client, &binary_str);
+    let snippet = format_snippet(client, binary_str);
 
     if print_only {
         return Ok(InstallOutcome {
@@ -265,14 +285,14 @@ pub fn install_in(
 
     let updated = match client {
         McpClient::Opencode => {
-            let entry = opencode_entry(&binary_str);
+            let entry = opencode_entry(binary_str);
             upsert_json_nested(existing.as_deref(), "mcp", "isocast", &entry, true)?
         }
         McpClient::Claude | McpClient::Cursor => {
-            let entry = stdio_entry(&binary_str);
+            let entry = stdio_entry(binary_str);
             upsert_json_nested(existing.as_deref(), "mcpServers", "isocast", &entry, false)?
         }
-        McpClient::Codex => upsert_codex_toml(existing.as_deref(), &binary_str)?,
+        McpClient::Codex => upsert_codex_toml(existing.as_deref(), binary_str)?,
     };
 
     write_atomic(&path, &updated)?;
@@ -352,42 +372,90 @@ fn toml_quote(s: &str) -> String {
     serde_json::to_string(s).expect("valid string literal")
 }
 
+/// Follow symlinks (including dangling ones) so writing replaces the target
+/// file rather than clobbering a dotfiles symlink.
+fn resolve_write_target(path: &Path) -> Result<PathBuf> {
+    const MAX_SYMLINKS: usize = 40;
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINKS {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = std::fs::read_link(&current)
+                    .with_context(|| format!("could not read symlink {}", current.display()))?;
+                current = if link.is_absolute() {
+                    link
+                } else {
+                    match current.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        Some(parent) => parent
+                            .canonicalize()
+                            .map(strip_verbatim_prefix)
+                            .unwrap_or_else(|_| parent.to_path_buf())
+                            .join(link),
+                        None => link,
+                    }
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("could not inspect {}", current.display()));
+            }
+        }
+    }
+    bail!("too many symlink levels resolving {}", path.display())
+}
+
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write;
     // A dotfiles manager may link the config elsewhere: replace the file, not
-    // the link.
-    let resolved = path.canonicalize();
-    let path = resolved.as_deref().unwrap_or(path);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    // the link (even when the link target does not exist yet).
+    let resolved = resolve_write_target(path)?;
+    let path = resolved.as_path();
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config".into());
-    let tmp = path.with_file_name(format!(".{file_name}.isocast-tmp-{}", std::process::id()));
-    let written = write_private(&tmp, content).and_then(|()| match std::fs::metadata(path) {
-        // These files can hold other servers' tokens: keep the owner's mode.
-        Ok(existing) => std::fs::set_permissions(&tmp, existing.permissions()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    });
+    // Only unlink `tmp` after `create_private_temp` actually created it.
+    let (tmp, mut file) = create_private_temp(path)?;
+    let written = (|| -> std::io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        match std::fs::metadata(path) {
+            // These files can hold other servers' tokens: keep the owner's mode.
+            Ok(existing) => file.set_permissions(existing.permissions())?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    // Close before replacing so Windows never sees a sharing conflict.
+    drop(file);
     if let Err(err) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(err)
             .with_context(|| format!("could not write temporary file {}", tmp.display()));
     }
-    if let Err(err) = std::fs::rename(&tmp, path) {
+    if let Err(err) = isocast_protocol::fs::replace(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("could not replace {}", path.display()));
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent.unwrap_or_else(|| Path::new("."))) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }
 
-fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
-    use std::io::Write;
+fn create_private_temp(path: &Path) -> Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".into());
+    let pid = std::process::id();
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -395,7 +463,25 @@ fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)?.write_all(content.as_bytes())
+    for _ in 0..32 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = path.with_file_name(format!(".{file_name}.isocast-tmp-{pid}-{seq}-{nanos}"));
+        match options.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("could not create temporary file {}", tmp.display()));
+            }
+        }
+    }
+    bail!(
+        "could not create a unique temporary file beside {}",
+        path.display()
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -927,73 +1013,91 @@ pub(crate) fn upsert_codex_toml(existing: Option<&str>, binary: &str) -> Result<
         return Ok(doc);
     };
 
-    // Locate `[mcp_servers.isocast]` section if present (leaving all comments
-    // and every other table untouched).
-    let lines: Vec<&str> = src.lines().collect();
+    let _: toml::Value =
+        toml::from_str(src).context("existing Codex config.toml did not parse as TOML")?;
+    let eol = if src.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines = scan_toml_lines(src);
+
+    // Locate `[mcp_servers.isocast]` (stopping at the next `[...]` or `[[...]]`
+    // header outside multiline strings, arrays, and inline tables).
     let mut section_start: Option<usize> = None;
     let mut section_end = lines.len();
     for (idx, line) in lines.iter().enumerate() {
-        let trimmed = strip_toml_line_comment(line).trim();
-        if trimmed.starts_with('[') && !trimmed.starts_with("[[") && trimmed.ends_with(']') {
-            let header = trimmed[1..trimmed.len() - 1].trim();
+        if let Some((parts, is_array)) = &line.header {
             if section_start.is_some() {
                 section_end = idx;
                 break;
             }
-            if is_isocast_mcp_header(header) {
+            if !is_array && key_is(parts, &["mcp_servers", "isocast"]) {
                 section_start = Some(idx);
             }
         }
     }
 
     let updated = if let Some(start) = section_start {
-        let mut out_lines: Vec<String> = lines[..=start].iter().map(|s| (*s).to_string()).collect();
+        let mut out_lines: Vec<String> = lines[..=start]
+            .iter()
+            .map(|line| line.raw.to_string())
+            .collect();
         let mut saw_command = false;
         let mut saw_args = false;
-        for line in &lines[start + 1..section_end] {
-            let code = strip_toml_line_comment(line).trim();
-            if let Some((lhs, _)) = code.split_once('=') {
-                let key = lhs.trim();
-                if key == "command" {
-                    out_lines.push(command_line.clone());
+        let mut idx = start + 1;
+        while idx < section_end {
+            let line = &lines[idx];
+            let replacement = match line.key.as_deref() {
+                Some(key) if key_is(key, &["command"]) => {
                     saw_command = true;
-                    continue;
+                    Some(&command_line)
                 }
-                if key == "args" {
-                    out_lines.push(args_line.clone());
+                Some(key) if key_is(key, &["args"]) => {
                     saw_args = true;
-                    continue;
+                    Some(&args_line)
                 }
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                let mut end_idx = idx;
+                while !lines[end_idx].top_end && end_idx + 1 < section_end {
+                    end_idx += 1;
+                }
+                let ending = line_ending(lines[end_idx].raw, eol);
+                out_lines.push(format!("{replacement}{ending}"));
+                idx = end_idx + 1;
+            } else {
+                out_lines.push(line.raw.to_string());
+                idx += 1;
             }
-            out_lines.push((*line).to_string());
         }
-        // Insert missing command/args right after the header (before trailing blank lines).
+        // Insert missing command/args before trailing blank lines in the section.
         let mut insert_at = out_lines.len();
         while insert_at > start + 1 && out_lines[insert_at - 1].trim().is_empty() {
             insert_at -= 1;
         }
+        if (!saw_command || !saw_args) && !out_lines[insert_at - 1].ends_with('\n') {
+            out_lines[insert_at - 1].push_str(eol);
+        }
         if !saw_args {
-            out_lines.insert(insert_at, args_line);
+            out_lines.insert(insert_at, format!("{args_line}{eol}"));
         }
         if !saw_command {
-            out_lines.insert(insert_at, command_line);
+            out_lines.insert(insert_at, format!("{command_line}{eol}"));
         }
-        out_lines.extend(lines[section_end..].iter().map(|s| (*s).to_string()));
-        let mut text = out_lines.join("\n");
-        if src.ends_with('\n') || !text.ends_with('\n') {
-            text.push('\n');
+        out_lines.extend(lines[section_end..].iter().map(|line| line.raw.to_string()));
+        let mut text = out_lines.concat();
+        if !text.ends_with('\n') {
+            text.push_str(eol);
         }
         text
     } else {
         let mut text = src.to_string();
         if !text.ends_with('\n') {
-            text.push('\n');
+            text.push_str(eol);
         }
-        if !text.ends_with("\n\n") {
-            text.push('\n');
+        if !text.ends_with("\n\n") && !text.ends_with("\r\n\r\n") {
+            text.push_str(eol);
         }
         text.push_str(&format!(
-            "[mcp_servers.isocast]\n{command_line}\n{args_line}\n"
+            "[mcp_servers.isocast]{eol}{command_line}{eol}{args_line}{eol}"
         ));
         text
     };
@@ -1003,69 +1107,337 @@ pub(crate) fn upsert_codex_toml(existing: Option<&str>, binary: &str) -> Result<
     Ok(updated)
 }
 
-/// Take `[mcp_servers.isocast]` and its own tables out, leaving everything
-/// else as it is; None if it isn't there.
+/// Take `[mcp_servers.isocast]` and its own tables (or dotted/inline entries
+/// under root or `[mcp_servers]`) out, leaving everything else as it is; None
+/// if it isn't there.
 pub(crate) fn remove_codex_toml(src: &str) -> Result<Option<String>> {
+    let before: toml::Value =
+        toml::from_str(src).context("existing Codex config.toml did not parse as TOML")?;
+    let had_entry = before
+        .get("mcp_servers")
+        .and_then(|m| m.get("isocast"))
+        .is_some();
+    if !had_entry {
+        return Ok(None);
+    }
+
+    let lines = scan_toml_lines(src);
     let mut out: Vec<&str> = Vec::new();
     // Blank lines and comments may belong to what comes next.
     let mut held: Vec<&str> = Vec::new();
+    let mut current_table: Vec<String> = Vec::new();
     let mut inside = false;
     let mut found = false;
-    for line in src.split_inclusive('\n') {
-        let code = strip_toml_line_comment(line).trim();
-        if code.starts_with('[') && code.ends_with(']') {
-            let header = code.trim_start_matches('[').trim_end_matches(']').trim();
-            inside = header_parts(header).starts_with(&["mcp_servers", "isocast"]);
-            found |= inside;
+    let mut skip_entry = false;
+    for line in &lines {
+        if skip_entry {
+            if line.top_end {
+                skip_entry = false;
+            }
+            continue;
         }
-        match (inside, code.is_empty()) {
-            (true, true) => held.push(line),
+        if let Some((parts, _)) = &line.header {
+            current_table = parts.clone();
+            inside = key_starts_with(&current_table, &["mcp_servers", "isocast"]);
+            found |= inside;
+        } else if !inside
+            && let Some(key) = &line.key
+            && ((current_table.is_empty() && key_starts_with(key, &["mcp_servers", "isocast"]))
+                || (key_is(&current_table, &["mcp_servers"]) && key_starts_with(key, &["isocast"])))
+        {
+            found = true;
+            if !line.top_end {
+                skip_entry = true;
+            }
+            continue;
+        }
+        let blank_or_comment = line.top_start && line.code.is_empty();
+        match (inside, blank_or_comment) {
+            (true, true) => held.push(line.raw),
             (true, false) => held.clear(),
             (false, _) => {
                 out.append(&mut held);
-                out.push(line);
+                out.push(line.raw);
             }
         }
     }
     if !found {
-        return Ok(None);
+        bail!(
+            "mcp_servers.isocast is defined inside an inline `mcp_servers` table; remove it by hand"
+        );
     }
     out.append(&mut held);
     let text = out.concat();
-    let _: toml::Value =
+    let after: toml::Value =
         toml::from_str(&text).context("resulting Codex config.toml did not parse as TOML")?;
+    if after
+        .get("mcp_servers")
+        .and_then(|m| m.get("isocast"))
+        .is_some()
+    {
+        bail!(
+            "mcp_servers.isocast is defined inside an inline `mcp_servers` table; remove it by hand"
+        );
+    }
     Ok(Some(text))
 }
 
-fn header_parts(header: &str) -> Vec<&str> {
-    header
-        .split('.')
-        .map(|p| p.trim().trim_matches('"').trim_matches('\''))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlString {
+    Basic,
+    Literal,
+    MultiBasic,
+    MultiLiteral,
+}
+
+#[derive(Default)]
+struct TomlScan {
+    string: Option<TomlString>,
+    brackets: usize,
+    braces: usize,
+}
+
+struct TomlLine<'a> {
+    raw: &'a str,
+    top_start: bool,
+    top_end: bool,
+    code: &'a str,
+    header: Option<(Vec<String>, bool)>,
+    key: Option<Vec<String>>,
+}
+
+impl TomlScan {
+    fn is_top(&self) -> bool {
+        self.string.is_none() && self.brackets == 0 && self.braces == 0
+    }
+
+    fn step<'a>(&mut self, raw: &'a str) -> TomlLine<'a> {
+        let top_start = self.is_top();
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        let mut comment_at = raw.len();
+        let mut eq_at = None;
+        while i < bytes.len() {
+            match self.string {
+                Some(TomlString::Basic) => match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        self.string = None;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                },
+                Some(TomlString::Literal) => {
+                    if bytes[i] == b'\'' {
+                        self.string = None;
+                    }
+                    i += 1;
+                }
+                Some(TomlString::MultiBasic) => match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        let mut end = i;
+                        while end < bytes.len() && bytes[end] == b'"' {
+                            end += 1;
+                        }
+                        // TOML permits up to two content quotes right before
+                        // the closing `"""`, so consume the whole run.
+                        if end - i >= 3 {
+                            self.string = None;
+                        }
+                        i = end;
+                    }
+                    _ => i += 1,
+                },
+                Some(TomlString::MultiLiteral) => {
+                    if bytes[i] == b'\'' {
+                        let mut end = i;
+                        while end < bytes.len() && bytes[end] == b'\'' {
+                            end += 1;
+                        }
+                        if end - i >= 3 {
+                            self.string = None;
+                        }
+                        i = end;
+                    } else {
+                        i += 1;
+                    }
+                }
+                None => match bytes[i] {
+                    b'#' => {
+                        comment_at = i;
+                        break;
+                    }
+                    b'"' if bytes[i..].starts_with(b"\"\"\"") => {
+                        self.string = Some(TomlString::MultiBasic);
+                        i += 3;
+                    }
+                    b'"' => {
+                        self.string = Some(TomlString::Basic);
+                        i += 1;
+                    }
+                    b'\'' if bytes[i..].starts_with(b"'''") => {
+                        self.string = Some(TomlString::MultiLiteral);
+                        i += 3;
+                    }
+                    b'\'' => {
+                        self.string = Some(TomlString::Literal);
+                        i += 1;
+                    }
+                    b'[' => {
+                        self.brackets += 1;
+                        i += 1;
+                    }
+                    b']' => {
+                        self.brackets = self.brackets.saturating_sub(1);
+                        i += 1;
+                    }
+                    b'{' => {
+                        self.braces += 1;
+                        i += 1;
+                    }
+                    b'}' => {
+                        self.braces = self.braces.saturating_sub(1);
+                        i += 1;
+                    }
+                    b'=' if top_start
+                        && eq_at.is_none()
+                        && self.brackets == 0
+                        && self.braces == 0 =>
+                    {
+                        eq_at = Some(i);
+                        i += 1;
+                    }
+                    _ => i += 1,
+                },
+            }
+        }
+        let top_end = self.is_top();
+        let code = if top_start {
+            raw[..comment_at].trim()
+        } else {
+            ""
+        };
+        let header = if top_start && code.starts_with('[') {
+            parse_toml_header(code)
+        } else {
+            None
+        };
+        let key = eq_at
+            .filter(|_| top_start && header.is_none())
+            .and_then(|eq| parse_toml_key_path(&raw[..eq]));
+        TomlLine {
+            raw,
+            top_start,
+            top_end,
+            code,
+            header,
+            key,
+        }
+    }
+}
+
+fn scan_toml_lines(src: &str) -> Vec<TomlLine<'_>> {
+    let mut scan = TomlScan::default();
+    src.split_inclusive('\n')
+        .map(|raw| scan.step(raw))
         .collect()
 }
 
-fn is_isocast_mcp_header(header: &str) -> bool {
-    header_parts(header) == ["mcp_servers", "isocast"]
+fn parse_toml_header(code: &str) -> Option<(Vec<String>, bool)> {
+    if let Some(inner) = code.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+        return Some((parse_toml_key_path(inner)?, true));
+    }
+    let inner = code.strip_prefix('[')?.strip_suffix(']')?;
+    Some((parse_toml_key_path(inner)?, false))
 }
 
-fn strip_toml_line_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
+fn parse_toml_key_path(input: &str) -> Option<Vec<String>> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    let mut parts = Vec::new();
+    loop {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
         }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '#' if !in_double && !in_single => return &line[..idx],
-            _ => {}
+        if i >= bytes.len() {
+            return None;
         }
+        let part = match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 1;
+                let lit = &input[start..i];
+                if lit.contains('\\') {
+                    let parsed: toml::Value = toml::from_str(&format!("k = {lit}")).ok()?;
+                    parsed.get("k")?.as_str()?.to_string()
+                } else {
+                    lit[1..lit.len() - 1].to_string()
+                }
+            }
+            b'\'' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let text = input[start..i].to_string();
+                i += 1;
+                text
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-'))
+                {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                input[start..i].to_string()
+            }
+        };
+        parts.push(part);
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i == bytes.len() {
+            return Some(parts);
+        }
+        if bytes[i] != b'.' {
+            return None;
+        }
+        i += 1;
     }
-    line
+}
+
+fn key_is(parts: &[String], want: &[&str]) -> bool {
+    parts.len() == want.len() && parts.iter().zip(want).all(|(a, b)| a == b)
+}
+
+fn key_starts_with(parts: &[String], prefix: &[&str]) -> bool {
+    parts.len() >= prefix.len() && parts.iter().zip(prefix).all(|(a, b)| a == b)
+}
+
+fn line_ending<'a>(raw: &str, fallback: &'a str) -> &'a str {
+    if raw.ends_with("\r\n") {
+        "\r\n"
+    } else if raw.ends_with('\n') {
+        "\n"
+    } else {
+        fallback
+    }
 }
 
 #[cfg(test)]
@@ -1357,5 +1729,177 @@ mod tests {
         assert!(!path.parent().unwrap().exists());
         assert_eq!(remove_skill(&path).unwrap(), None);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn codex_toml_handles_array_tables_multiline_strings_quoted_keys_and_crlf() {
+        let src = concat!(
+            "note = \"\"\"\r\n",
+            "[mcp_servers.isocast]\r\n",
+            "command = \"fake\"\r\n",
+            "[other]\r\n",
+            "\"\"\"\r\n",
+            "lit = '''\r\n",
+            "[mcp_servers.isocast]\r\n",
+            "command = 'fake2'\r\n",
+            "'''\r\n",
+            "[\"mcp_servers.isocast\"]\r\n",
+            "command = \"dotted-literal\"\r\n",
+            "\r\n",
+            "[\"mcp_servers\".'isocast'] # keep header\r\n",
+            "\"command\" = \"/old\"\r\n",
+            "args = [\r\n",
+            "  \"mcp\",\r\n",
+            "  \"--tools\",\r\n",
+            "  \"all\",\r\n",
+            "]\r\n",
+            "env.FOO = \"bar\"\r\n",
+            "\r\n",
+            "[[hooks]]\r\n",
+            "command = \"/bin/hook\"\r\n",
+            "args = [\"run\"]\r\n",
+        );
+        let updated = upsert_codex_toml(Some(src), "/new/isocast").unwrap();
+        assert!(!updated.replace("\r\n", "").contains('\n'), "{updated:?}");
+        let parsed: toml::Value = toml::from_str(&updated).unwrap();
+        assert!(
+            parsed["note"]
+                .as_str()
+                .unwrap()
+                .contains("command = \"fake\"")
+        );
+        assert!(
+            parsed["lit"]
+                .as_str()
+                .unwrap()
+                .contains("command = 'fake2'")
+        );
+        assert_eq!(
+            parsed["mcp_servers.isocast"]["command"].as_str(),
+            Some("dotted-literal")
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["isocast"]["command"].as_str(),
+            Some("/new/isocast")
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["isocast"]["args"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            parsed["mcp_servers"]["isocast"]["env"]["FOO"].as_str(),
+            Some("bar")
+        );
+        assert_eq!(parsed["hooks"][0]["command"].as_str(), Some("/bin/hook"));
+        assert_eq!(parsed["hooks"][0]["args"][0].as_str(), Some("run"));
+
+        // Missing command/args are inserted before a trailing `[[hooks]]`, not inside it.
+        let missing = "[mcp_servers.isocast]\r\n\r\n[[hooks]]\r\ncommand = \"/bin/hook\"\r\n";
+        let filled = upsert_codex_toml(Some(missing), "/new/isocast").unwrap();
+        let filled_parsed: toml::Value = toml::from_str(&filled).unwrap();
+        assert_eq!(
+            filled_parsed["mcp_servers"]["isocast"]["command"].as_str(),
+            Some("/new/isocast")
+        );
+        assert_eq!(
+            filled_parsed["hooks"][0]["command"].as_str(),
+            Some("/bin/hook")
+        );
+        assert!(filled_parsed["hooks"][0].get("args").is_none());
+
+        // Removing keeps the fake multiline-string headers, quoted-dot table, and hooks.
+        let removed = remove_codex_toml(&updated).unwrap().unwrap();
+        let rem_parsed: toml::Value = toml::from_str(&removed).unwrap();
+        assert!(
+            rem_parsed["note"]
+                .as_str()
+                .unwrap()
+                .contains("[mcp_servers.isocast]")
+        );
+        assert_eq!(
+            rem_parsed["mcp_servers.isocast"]["command"].as_str(),
+            Some("dotted-literal")
+        );
+        assert!(
+            rem_parsed
+                .get("mcp_servers")
+                .and_then(|m| m.get("isocast"))
+                .is_none()
+        );
+        assert_eq!(
+            rem_parsed["hooks"][0]["command"].as_str(),
+            Some("/bin/hook")
+        );
+
+        // Inline table under `[mcp_servers]` is removed; quoted-dot alone returns None.
+        let inline = "[mcp_servers]\nisocast = { command = \"i\", args = [\"mcp\"] }\nother = { command = \"o\" }\n";
+        assert_eq!(
+            remove_codex_toml(inline).unwrap().as_deref(),
+            Some("[mcp_servers]\nother = { command = \"o\" }\n")
+        );
+        assert_eq!(
+            remove_codex_toml("[\"mcp_servers.isocast\"]\ncommand = \"x\"\n").unwrap(),
+            None
+        );
+        assert!(remove_codex_toml("mcp_servers = { isocast = { command = \"i\" } }\n").is_err());
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_cleans_windows_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\Program Files\isocast.exe")),
+            PathBuf::from(r"C:\Program Files\isocast.exe")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\isocast.exe")),
+            PathBuf::from(r"\\server\share\isocast.exe")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from("/opt/homebrew/bin/isocast")),
+            PathBuf::from("/opt/homebrew/bin/isocast")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_follows_dangling_symlink_rejects_loops_and_non_utf8_binary() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let home = temp_home("dangling");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let target = home.join("dotfiles/config.toml");
+        let link = home.join(".codex/config.toml");
+        std::os::unix::fs::symlink("../dotfiles/config.toml", &link).unwrap();
+
+        install_in(
+            McpClient::Codex,
+            Path::new("/opt/bin/isocast"),
+            &home,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(target.is_file());
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("mcp_servers.isocast")
+        );
+
+        let a = home.join("loop-a");
+        let b = home.join("loop-b");
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert!(write_atomic(&a, "x").is_err());
+
+        let bad = Path::new(std::ffi::OsStr::from_bytes(b"/opt/bin/iso\xffcast"));
+        assert!(install_in(McpClient::Claude, bad, &home, None, None, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

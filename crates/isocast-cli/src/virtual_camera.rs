@@ -34,6 +34,9 @@ pub enum Command {
 
 pub fn run(command: Command) -> Result<ExitCode> {
     if let Command::Remove { json } = command {
+        if cfg!(not(any(target_os = "macos", windows))) && crate::client::is_local_engine()? {
+            bail!("This engine does not manage virtual camera installation.");
+        }
         if !json {
             println!(
                 "{}",
@@ -61,7 +64,15 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::Remove { .. } => unreachable!("handled above"),
     };
     let installing = matches!(method, Method::VirtualCameraInstall);
-    let status: VirtualCameraStatus = Client::connect_or_launch()?.call(method)?;
+    let mut client = if matches!(method, Method::VirtualCameraStop) {
+        let Some(client) = Client::connect()? else {
+            bail!("the virtual camera isn't running: isocastd isn't running");
+        };
+        client
+    } else {
+        Client::connect_or_launch()?
+    };
+    let status: VirtualCameraStatus = client.call(method)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&status)?);
     } else if installing {

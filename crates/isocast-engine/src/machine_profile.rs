@@ -651,7 +651,6 @@ fn live_cell<P: Platform>(
     let keyframe_every = u64::from(fps * LIVE_KEYFRAME_SECONDS);
     let start = Instant::now();
     let warm_end = start + WARM_UP;
-    let window_end = warm_end + WINDOW;
     let warm_cap = MAX_FRAMES / 4;
     let base = Time::from_nanos(0);
     let mut received: u64 = 0;
@@ -662,7 +661,9 @@ fn live_cell<P: Platform>(
         if timed_from.is_none() && (now >= warm_end || n >= warm_cap) {
             timed_from = Some((now, received, encoder.dropped()));
         }
-        if timed_from.is_some() && (now >= window_end || n >= MAX_FRAMES) {
+        if let Some((from, ..)) = timed_from
+            && (now >= from + WINDOW || n >= MAX_FRAMES)
+        {
             break;
         }
         let frame = &frames[(n % frames.len() as u64) as usize];
@@ -709,7 +710,6 @@ fn encode_session<P: Platform>(
     let fps = spec.video.fps;
     let start = Instant::now();
     let warm_end = start + WARM_UP;
-    let window_end = warm_end + WINDOW;
     // A session capped by file size still keeps most of its frames timed.
     let warm_cap = (max_frames / 4).max(1);
     let base = Time::from_nanos(0);
@@ -724,7 +724,9 @@ fn encode_session<P: Platform>(
                 .context("backend does not expose completed video frames")?;
             timed_from = Some((now, completed));
         }
-        if timed_from.is_some() && (now >= window_end || n >= max_frames) {
+        if let Some((from, _)) = timed_from
+            && (now >= from + WINDOW || n >= max_frames)
+        {
             break;
         }
         let frame = &frames[(n % frames.len() as u64) as usize];

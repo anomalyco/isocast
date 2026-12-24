@@ -69,11 +69,10 @@ pub enum ProjectCommand {
 }
 
 pub fn run(command: ProjectCommand) -> Result<ExitCode> {
-    let mut client = Client::connect_or_launch()?;
     match command {
         ProjectCommand::List { limit, json } => {
-            let list: Projects =
-                client.call(Method::ListProjects(Some(ListProjectsParams { limit })))?;
+            let list: Projects = Client::connect_or_launch()?
+                .call(Method::ListProjects(Some(ListProjectsParams { limit })))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else if list.projects.is_empty() {
@@ -96,8 +95,8 @@ pub fn run(command: ProjectCommand) -> Result<ExitCode> {
             name,
             json,
         } => {
-            let renamed: ProjectRenamed =
-                client.call(Method::RenameProject(RenameProjectParams { project, name }))?;
+            let renamed: ProjectRenamed = Client::connect_or_launch()?
+                .call(Method::RenameProject(RenameProjectParams { project, name }))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&renamed)?);
             } else {
@@ -124,12 +123,13 @@ pub fn run(command: ProjectCommand) -> Result<ExitCode> {
             let params = TakeExportNleParams {
                 format: NleFormat::parse(&format).expect("clap checked it"),
                 app: app.as_deref().and_then(NleApp::parse),
-                take: std::path::absolute(take)?,
-                folder: folder.map(std::path::absolute).transpose()?,
-                path: output.map(std::path::absolute).transpose()?,
+                take: crate::client::engine_path(take)?,
+                folder: folder.map(crate::client::engine_path).transpose()?,
+                path: output.map(crate::client::engine_path).transpose()?,
                 replace,
             };
-            let exported: NleExported = client.call(Method::TakeExportNle(params))?;
+            let exported: NleExported =
+                Client::connect_or_launch()?.call(Method::TakeExportNle(params))?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&exported)?);
             } else {

@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::WriterSpec;
@@ -147,13 +148,13 @@ pub fn human(bytes: f64) -> String {
 }
 
 /// Size of the file written to measure a disk's speed.
-const SPEED_TEST_BYTES: usize = 64 << 20;
+pub const SPEED_TEST_BYTES: usize = 64 << 20;
 
 /// A name in `folder` for a temporary file or folder of this run only:
 /// `prefix`, this process's id and a counter, so it never meets one
 /// another run (or a person) left there.
 pub fn owned_temp_name(folder: &Path, prefix: &str) -> std::path::PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -184,15 +185,31 @@ const SPEED_TEST_CHUNK: usize = 8 << 20;
 /// network volumes; it measures a short burst, so sustained speed on some
 /// drives is lower.
 pub fn write_speed(folder: &Path) -> std::io::Result<f64> {
+    write_speed_until(folder, None)
+}
+
+/// [`write_speed`], aborting before or between chunks (and before `sync_all`)
+/// if `stop` becomes true.
+pub(crate) fn write_speed_until(folder: &Path, stop: Option<&AtomicBool>) -> std::io::Result<f64> {
+    let cancelled = || stop.is_some_and(|flag| flag.load(Ordering::Acquire));
+    let interrupted = || {
+        std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "disk speed test was cancelled",
+        )
+    };
+    if cancelled() {
+        return Err(interrupted());
+    }
     let path = owned_temp_name(folder, ".isocast-speed-test");
     // Bytes that don't compress, in case the file system compresses.
     let mut chunk = vec![0u8; SPEED_TEST_CHUNK];
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
-    for byte in chunk.iter_mut() {
+    for word in chunk.as_chunks_mut::<8>().0 {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        *byte = x as u8;
+        *word = x.to_ne_bytes();
     }
     let started = Instant::now();
     // A new file only: never one already there, or a link's target. If it
@@ -200,7 +217,13 @@ pub fn write_speed(folder: &Path) -> std::io::Result<f64> {
     let mut file = File::create_new(&path)?;
     let result = (|| {
         for _ in 0..SPEED_TEST_BYTES / SPEED_TEST_CHUNK {
+            if cancelled() {
+                return Err(interrupted());
+            }
             file.write_all(&chunk)?;
+        }
+        if cancelled() {
+            return Err(interrupted());
         }
         file.sync_all()
     })();

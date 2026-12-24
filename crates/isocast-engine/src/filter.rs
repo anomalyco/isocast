@@ -6,15 +6,16 @@
 //! To add a filter: its settings in `isocast_protocol::filter`, a fragment
 //! shader in [`SHADER`] and its entry in [`pass`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::f32::consts::PI;
+use std::io::Read;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use isocast_protocol::{
     ColorCorrection, CropPad, Filter, FilterKind, KeyAdjust, MaskMode, MaskRef, Scaling, Scene,
-    Scroll,
+    Scroll, Source,
 };
 use wgpu::util::DeviceExt;
 
@@ -30,6 +31,20 @@ use crate::shader::{CompiledShaderPipeline, ShaderCache, ShaderGlobals, ShaderKi
 /// How many vec4 parameters a pass gets.
 const PARAMS: usize = 8;
 
+/// Maximum combined VRAM held by `render_delay` buffers in one [`Filters`]
+/// instance (1 GiB: fits one 4K60 500 ms delay while bounding stacked,
+/// high-fps, or 8K delays).
+const MAX_DELAY_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Maximum spare `render_delay` canvases kept per delay pass for reuse.
+const MAX_DELAY_SPARES: usize = 2;
+
+/// Maximum `.cube` LUT file size accepted (128 MiB; fits 129³ ASCII tables).
+const MAX_CUBE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum `LUT_3D_SIZE` accepted in `.cube` files.
+const MAX_CUBE_SIZE: u32 = 129;
+
 const SHADER: &str = r#"
 struct Params {
     v: array<vec4<f32>, 8>,
@@ -40,7 +55,7 @@ struct Params {
 @group(0) @binding(2) var<uniform> params: Params;
 // Like `smp` but wrapping around, for scrolling.
 @group(0) @binding(3) var wrap: sampler;
-// A mask image (straight alpha), and a colour lookup table.
+// A mask image (premultiplied alpha), and a colour lookup table.
 @group(0) @binding(4) var mask: texture_2d<f32>;
 @group(0) @binding(5) var lut: texture_3d<f32>;
 // The picture before a run of masks, which `combine` adds to or takes
@@ -224,8 +239,11 @@ fn scale(in: Varyings) -> @location(0) vec4<f32> {
 fn scroll(in: Varyings) -> @location(0) vec4<f32> {
     let p = params.v;
     let at = in.uv * p[0].xy + p[0].zw;
-    if (p[1].x < 0.5 && (any(at < vec2<f32>(0.0)) || any(at > vec2<f32>(1.0)))) {
-        return vec4<f32>(0.0);
+    if (p[1].x < 0.5) {
+        if (any(at < vec2<f32>(0.0)) || any(at > vec2<f32>(1.0))) {
+            return vec4<f32>(0.0);
+        }
+        return textureSampleLevel(input, smp, at, 0.0);
     }
     return textureSampleLevel(input, wrap, at, 0.0);
 }
@@ -237,13 +255,14 @@ fn sharpen(in: Varyings) -> @location(0) vec4<f32> {
     let c = texel(at);
     let around = texel(at + vec2<i32>(1, 0)) + texel(at - vec2<i32>(1, 0))
         + texel(at + vec2<i32>(0, 1)) + texel(at - vec2<i32>(0, 1));
-    let sharp = c.rgb + (c.rgb * 4.0 - around.rgb) * params.v[0].x;
+    let sharp = c.rgb + (c.rgb * around.a - around.rgb * c.a) * params.v[0].x;
     return vec4<f32>(clamp(sharp, vec3<f32>(0.0), vec3<f32>(c.a)), c.a);
 }
 
 // v0.x: mode (0 colour mask, 1 alpha mask, 2 multiply, 3 add, 4
 // subtract); v0.y: opacity; v1: colour; v2.xy: the image's scale about
-// its centre.
+// its centre. `mask` is stored premultiplied so bilinear filtering does not
+// introduce dark fringes along transparent edges.
 @fragment
 fn image_mask(in: Varyings) -> @location(0) vec4<f32> {
     let c = straight(textureSample(input, smp, in.uv));
@@ -255,18 +274,17 @@ fn image_mask(in: Varyings) -> @location(0) vec4<f32> {
     var a = c.a;
     if (mode == 0) {
         let weights = p[1].rgb / max(dot(p[1].rgb, vec3<f32>(1.0)), 1e-6);
-        a = a * (1.0 - strength * (1.0 - dot(m.rgb, weights) * m.a));
+        a = a * (1.0 - strength * (1.0 - dot(m.rgb, weights)));
     } else if (mode == 1) {
         a = a * (1.0 - strength * (1.0 - m.a));
     } else {
         let tint = m.rgb * p[1].rgb;
-        let k = strength * m.a;
         if (mode == 2) {
-            rgb = rgb * mix(vec3<f32>(1.0), tint, k);
+            rgb = rgb * (vec3<f32>(1.0 - strength * m.a) + tint * strength);
         } else if (mode == 3) {
-            rgb = rgb + tint * k;
+            rgb = rgb + tint * strength;
         } else {
-            rgb = rgb - tint * k;
+            rgb = rgb - tint * strength;
         }
     }
     return premultiplied(vec4<f32>(rgb, a));
@@ -278,7 +296,8 @@ fn apply_lut(in: Varyings) -> @location(0) vec4<f32> {
     let c = straight(textureSample(input, smp, in.uv));
     let p = params.v;
     let n = p[0].y;
-    let t = clamp((c.rgb - p[1].xyz) / (p[2].xyz - p[1].xyz), vec3<f32>(0.0), vec3<f32>(1.0));
+    let span = max(p[2].xyz - p[1].xyz, vec3<f32>(1e-6));
+    let t = clamp((c.rgb - p[1].xyz) / span, vec3<f32>(0.0), vec3<f32>(1.0));
     let graded = textureSampleLevel(lut, smp, t * (n - 1.0) / n + 0.5 / n, 0.0).rgb;
     return premultiplied(vec4<f32>(mix(c.rgb, graded, p[0].x), c.a));
 }
@@ -286,12 +305,13 @@ fn apply_lut(in: Varyings) -> @location(0) vec4<f32> {
 // v0: luma max, its smoothing, luma min, its smoothing.
 @fragment
 fn luma_key(in: Varyings) -> @location(0) vec4<f32> {
-    let c = straight(textureSample(input, smp, in.uv));
+    let raw = textureSample(input, smp, in.uv);
+    let c = straight(raw);
     let p = params.v[0];
     let y = dot(c.rgb, LUMA);
     let below_max = select(f32(y <= p.x), 1.0 - smoothstep(p.x - p.y, p.x, y), p.y > 0.0);
     let above_min = select(f32(y >= p.z), smoothstep(p.z, p.z + p.w, y), p.w > 0.0);
-    return premultiplied(vec4<f32>(c.rgb, c.a * below_max * above_min));
+    return raw * (below_max * above_min);
 }
 "#;
 
@@ -324,16 +344,18 @@ pub struct Filters {
     chains: HashMap<String, Chain>,
     /// When each chain first ran, which moving filters count from.
     started: HashMap<String, Time>,
-    /// Images and tables filters read; `None` if one could not be loaded
-    /// (its filter is skipped).
-    assets: HashMap<File, Option<Asset>>,
+    /// Images and tables filters read; `asset: None` if one could not be loaded
+    /// (its filter is skipped until its file stamp changes).
+    assets: HashMap<File, CachedAsset>,
+    /// Counts uploaded filter assets so bindings refresh when a file reloads.
+    asset_generation: u64,
     scene_assets: Option<Arc<SceneAssets>>,
     /// Bound when a pass reads no image or table.
     blank_image: wgpu::Texture,
     blank_table: wgpu::Texture,
-    /// Recent pictures for render delays, by source id and pass; only
+    /// Recent pictures for render delays, by `(owner id, filter key)`; only
     /// kept when drawing over time (not for snapshots).
-    delays: Option<HashMap<(String, usize), Delay>>,
+    delays: Option<HashMap<(String, String), Delay>>,
     /// Whoever applies these filters gives source masks their pictures
     /// ([`Filters::set_mask`]); otherwise source masks are skipped.
     masks_on: bool,
@@ -349,11 +371,22 @@ pub struct Filters {
     epoch: Time,
     /// Off-hot-path WGSL filter pipeline cache (Shader ABI 1).
     shaders: ShaderCache,
-    /// Per-(source, pass) frame counters for WGSL `globals.frame`.
-    shader_frames: HashMap<(String, usize), u32>,
-    /// Per-(source, pass) temporal feedback textures (`prev`), allocated only
-    /// when `feedback = true` or the shader references `prev`.
-    shader_feedback: HashMap<(String, usize), wgpu::Texture>,
+    /// Per-`(owner id, filter key)` frame counters for WGSL `globals.frame`.
+    shader_frames: HashMap<(String, String), ShaderFrameState>,
+    /// Per-`(owner id, filter key)` temporal feedback textures (`prev`),
+    /// allocated only when `feedback = true` or the shader references `prev`.
+    shader_feedback: HashMap<(String, String), ShaderFeedback>,
+}
+
+struct ShaderFrameState {
+    file: String,
+    frame: u32,
+    last_at: Option<Time>,
+}
+
+struct ShaderFeedback {
+    file: String,
+    texture: wgpu::Texture,
 }
 
 /// The picture a source mask reads: a source's, or a scene's canvas.
@@ -394,10 +427,12 @@ struct Chain {
 struct Bound {
     entry: &'static str,
     file: Option<File>,
+    asset_generation: u64,
     /// The mask canvas it reads (its generation), and the canvas a run of
     /// masks started from.
     mask: u64,
     base: usize,
+    last_params: [u8; PARAMS * 16],
     params: wgpu::Buffer,
     group: wgpu::BindGroup,
 }
@@ -408,6 +443,26 @@ struct Bound {
 struct Delay {
     held: VecDeque<(Time, wgpu::Texture)>,
     spare: Vec<wgpu::Texture>,
+}
+
+impl Delay {
+    fn bytes(&self) -> usize {
+        self.held
+            .iter()
+            .map(|(_, t)| texture_bytes(t.width(), t.height()))
+            .chain(
+                self.spare
+                    .iter()
+                    .map(|t| texture_bytes(t.width(), t.height())),
+            )
+            .fold(0usize, usize::saturating_add)
+    }
+}
+
+fn texture_bytes(width: u32, height: u32) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4)
 }
 
 /// One filter's pass: its fragment shader, parameters and output size,
@@ -428,6 +483,7 @@ struct Pass {
 }
 
 struct ShaderPass {
+    file: String,
     compiled: Arc<CompiledShaderPipeline>,
     params: std::collections::BTreeMap<String, serde_json::Value>,
     feedback: bool,
@@ -441,38 +497,110 @@ enum File {
     Table(String),
 }
 
+impl File {
+    fn of(filter: &Filter) -> Option<Self> {
+        match &filter.kind {
+            FilterKind::ImageMask(mask) => Some(Self::Image(mask.path.clone())),
+            FilterKind::ApplyLut(lut) => Some(Self::Table(lut.path.clone())),
+            _ => None,
+        }
+    }
+
+    fn path(&self) -> &str {
+        let (Self::Image(path) | Self::Table(path)) = self;
+        path
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AssetStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn asset_stamp(file: &File) -> Option<AssetStamp> {
+    let meta = std::fs::metadata(expand_home(file.path())).ok()?;
+    Some(AssetStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+#[derive(Clone)]
+struct DecodedEntry {
+    stamp: Option<AssetStamp>,
+    decoded: Option<Arc<Decoded>>,
+}
+
+struct CachedAsset {
+    stamp: Option<AssetStamp>,
+    generation: u64,
+    asset: Option<Asset>,
+}
+
 /// Decoded on the scene thread. A data or layout change keeps the files
-/// it already read, including failures, out of the frame loop.
+/// it already read (including failures while their file stamp is unchanged)
+/// out of the frame loop.
 #[derive(Default)]
-pub(crate) struct SceneAssets(HashMap<File, Option<Arc<Decoded>>>);
+pub(crate) struct SceneAssets(HashMap<File, DecodedEntry>);
 
 impl SceneAssets {
     pub(crate) fn read(scenes: &[Scene], previous: &Self, warn: &dyn Fn(String)) -> Self {
-        let mut assets = HashMap::new();
-        for filter in scenes
-            .iter()
-            .flat_map(|scene| &scene.filters)
-            .filter(|f| f.enabled)
-        {
-            let file = match &filter.kind {
-                FilterKind::ImageMask(mask) => File::Image(mask.path.clone()),
-                FilterKind::ApplyLut(lut) => File::Table(lut.path.clone()),
-                _ => continue,
+        let mut out = Self::default();
+        out.read_filters(
+            scenes.iter().flat_map(|scene| &scene.filters),
+            "scene",
+            previous,
+            warn,
+        );
+        out
+    }
+
+    /// Also pre-decode enabled source filter images and LUTs off the
+    /// compositor thread.
+    pub(crate) fn with_sources(
+        mut self,
+        sources: &[Source],
+        previous: &Self,
+        warn: &dyn Fn(String),
+    ) -> Self {
+        self.read_filters(
+            sources.iter().flat_map(|source| &source.filters),
+            "source",
+            previous,
+            warn,
+        );
+        self
+    }
+
+    fn read_filters<'a>(
+        &mut self,
+        filters: impl Iterator<Item = &'a Filter>,
+        owner: &str,
+        previous: &Self,
+        warn: &dyn Fn(String),
+    ) {
+        for filter in filters.filter(|f| f.enabled) {
+            let Some(file) = File::of(filter) else {
+                continue;
             };
-            assets.entry(file.clone()).or_insert_with(|| {
-                if let Some(decoded) = previous.0.get(&file) {
-                    return decoded.clone();
+            self.0.entry(file.clone()).or_insert_with(|| {
+                let stamp = asset_stamp(&file);
+                if let Some(prev) = previous.0.get(&file)
+                    && prev.stamp == stamp
+                {
+                    return prev.clone();
                 }
-                match load_asset(&file) {
+                let decoded = match load_asset(&file) {
                     Ok(decoded) => Some(Arc::new(decoded)),
                     Err(err) => {
-                        warn(format!("a scene filter is skipped: {err:#}"));
+                        warn(format!("a {owner} filter is skipped: {err:#}"));
                         None
                     }
-                }
+                };
+                DecodedEntry { stamp, decoded }
             });
         }
-        Self(assets)
     }
 }
 
@@ -665,6 +793,7 @@ impl Filters {
             chains: HashMap::new(),
             started: HashMap::new(),
             assets: HashMap::new(),
+            asset_generation: 0,
             scene_assets: None,
             blank_image: upload_image(gpu, 1, 1, &[255; 4]).expect("1x1 blank image"),
             blank_table: upload_table(gpu, 1, &[255; 4]).expect("1x1x1 blank table"),
@@ -783,43 +912,148 @@ impl Filters {
     pub(crate) fn adopt_scenes(&mut self, scenes: &[Scene], assets: Option<Arc<SceneAssets>>) {
         self.scene_assets = assets;
         // A colon is never valid in a source id.
-        let keep = |key: &str, delay: bool| {
+        let keep_chain = |key: &str| {
             key.strip_prefix("scene:").is_none_or(|id| {
+                scenes
+                    .iter()
+                    .any(|s| s.id == id && s.filters.iter().any(|f| f.enabled))
+            })
+        };
+        let keep_delay = |owner: &str, fkey: &str| {
+            owner.strip_prefix("scene:").is_none_or(|id| {
                 scenes.iter().any(|s| {
                     s.id == id
                         && s.filters.iter().any(|f| {
-                            f.enabled && (!delay || matches!(f.kind, FilterKind::RenderDelay(_)))
+                            f.enabled
+                                && f.key() == fkey
+                                && matches!(f.kind, FilterKind::RenderDelay(_))
                         })
                 })
             })
         };
-        let keep_shader = |key: &str| {
-            key.strip_prefix("scene:").is_none_or(|id| {
+        let keep_shader = |owner: &str, fkey: &str, file: &str| {
+            owner.strip_prefix("scene:").is_none_or(|id| {
                 scenes.iter().any(|s| {
                     s.id == id
-                        && s.filters
-                            .iter()
-                            .any(|f| f.enabled && matches!(f.kind, FilterKind::Shader(_)))
+                        && s.filters.iter().any(|f| {
+                            f.enabled
+                                && f.key() == fkey
+                                && matches!(&f.kind, FilterKind::Shader(sh) if sh.file == file)
+                        })
                 })
             })
         };
-        self.chains.retain(|id, _| keep(id, false));
-        self.started.retain(|id, _| keep(id, false));
+        self.chains.retain(|id, _| keep_chain(id));
+        self.started.retain(|id, _| keep_chain(id));
         if let Some(delays) = &mut self.delays {
-            delays.retain(|(id, _), _| keep(id, true));
+            delays.retain(|(id, fkey), _| keep_delay(id, fkey));
         }
-        self.shader_feedback.retain(|(id, _), _| keep_shader(id));
-        self.shader_frames.retain(|(id, _), _| keep_shader(id));
+        self.shader_feedback
+            .retain(|(id, fkey), fb| keep_shader(id, fkey, &fb.file));
+        self.shader_frames
+            .retain(|(id, fkey), st| keep_shader(id, fkey, &st.file));
     }
 
     /// Forget every picture kept from earlier frames: those render delays
-    /// hold back, and what shaders feed on. They start again from the next.
+    /// hold back, source masks, and what shaders feed on. They start again
+    /// from the next.
     pub(crate) fn forget_pictures(&mut self) {
         if let Some(delays) = &mut self.delays {
             delays.clear();
         }
         self.shader_feedback.clear();
         self.shader_frames.clear();
+        self.masks.clear();
+    }
+
+    /// Forget delayed frames, shader feedback/counters, and cached mask
+    /// pictures for `id` (a source id or `scene:<id>`). Returns `true` if a
+    /// cached mask picture was removed.
+    pub(crate) fn forget_source(&mut self, id: &str) -> bool {
+        if let Some(delays) = &mut self.delays
+            && !delays.is_empty()
+        {
+            delays.retain(|(src, _), _| src != id);
+        }
+        if !self.shader_feedback.is_empty() {
+            self.shader_feedback.retain(|(src, _), _| src != id);
+        }
+        if !self.shader_frames.is_empty() {
+            self.shader_frames.retain(|(src, _), _| src != id);
+        }
+        let before = self.masks.len();
+        if before > 0 {
+            let scene_id = id.strip_prefix("scene:");
+            self.masks.retain(|key, _| match key {
+                MaskKey::Source(src) => src != id,
+                MaskKey::Scene(scene) => scene_id != Some(scene.as_str()),
+            });
+        }
+        self.masks.len() != before
+    }
+
+    /// Drop canvases, start time, delays, and shader state for `id` once all
+    /// of its filters are disabled or produce no passes.
+    fn drop_chain(&mut self, id: &str) {
+        self.chains.remove(id);
+        self.started.remove(id);
+        if let Some(delays) = &mut self.delays
+            && !delays.is_empty()
+        {
+            delays.retain(|(src, _), _| src != id);
+        }
+        if !self.shader_feedback.is_empty() {
+            self.shader_feedback.retain(|(src, _), _| src != id);
+        }
+        if !self.shader_frames.is_empty() {
+            self.shader_frames.retain(|(src, _), _| src != id);
+        }
+    }
+
+    /// Release source filter chains, start times, and render-delay buffers for
+    /// sources or delay filters no longer active (leaving `scene:*` keys to
+    /// [`Self::adopt_scenes`]).
+    pub(crate) fn retain_sources(
+        &mut self,
+        keep_source: impl Fn(&str) -> bool,
+        keep_delay: impl Fn(&str, &str) -> bool,
+    ) {
+        self.chains
+            .retain(|id, _| id.starts_with("scene:") || keep_source(id));
+        self.started
+            .retain(|id, _| id.starts_with("scene:") || keep_source(id));
+        if let Some(delays) = &mut self.delays {
+            delays.retain(|(id, fkey), _| id.starts_with("scene:") || keep_delay(id, fkey));
+        }
+    }
+
+    /// Release cached GPU filter assets (images and LUTs, including failed
+    /// loads) not referenced by any enabled filter in `filters`.
+    pub(crate) fn retain_assets<'a>(&mut self, filters: impl IntoIterator<Item = &'a Filter>) {
+        if self.assets.is_empty() {
+            return;
+        }
+        let wanted: HashSet<File> = filters
+            .into_iter()
+            .filter(|f| f.enabled)
+            .filter_map(File::of)
+            .collect();
+        self.assets.retain(|file, _| wanted.contains(file));
+    }
+
+    /// Reset WGSL `globals.frame` counters so snapshots stay deterministic.
+    pub(crate) fn reset_shader_frames(&mut self) {
+        self.shader_frames.clear();
+    }
+
+    /// Release transient per-snapshot state (masks, shader frame counters,
+    /// feedback, chains, and start times) while keeping compiled pipelines.
+    pub(crate) fn reset_snapshot_state(&mut self) {
+        self.use_masks(false);
+        self.shader_frames.clear();
+        self.shader_feedback.clear();
+        self.chains.clear();
+        self.started.clear();
     }
 
     /// Release per-source WGSL shader feedback textures, frame counters, and
@@ -831,37 +1065,66 @@ impl Filters {
         keep_source: impl Fn(&str) -> bool,
         keep_file: impl Fn(&str) -> bool,
     ) {
-        self.shader_feedback
-            .retain(|(src, _), _| src.starts_with("scene:") || keep_source(src));
-        self.shader_frames
-            .retain(|(src, _), _| src.starts_with("scene:") || keep_source(src));
+        self.shader_feedback.retain(|(src, _), fb| {
+            (src.starts_with("scene:") || keep_source(src)) && keep_file(&fb.file)
+        });
+        self.shader_frames.retain(|(src, _), st| {
+            (src.starts_with("scene:") || keep_source(src)) && keep_file(&st.file)
+        });
         self.shaders.retain(|_, file| keep_file(file));
     }
 
-    /// `file` on the GPU, loaded on first use; `None` (said once) if it
-    /// can't be.
+    /// `file` on the GPU, loaded on first use and refreshed when its
+    /// preloaded (or snapshot) file stamp changes; `None` (said once per
+    /// stamp) if it can't be loaded.
     fn asset(&mut self, gpu: &Gpu, file: &File) -> Option<&Asset> {
-        self.assets
-            .entry(file.clone())
-            .or_insert_with(|| {
-                if let Some(decoded) = self.scene_assets.as_ref().and_then(|assets| assets.0.get(file)) {
-                    return decoded.as_ref().and_then(|asset| match asset.upload(gpu) {
-                        Ok(uploaded) => Some(uploaded),
-                        Err(err) => {
-                            isocast_diagnostics::diagnostic!("warn"; "isocastd: a filter asset is skipped: {err:#}");
-                            None
-                        }
-                    });
-                }
-                match load_asset(file).and_then(|asset| asset.upload(gpu)) {
+        let preloaded = self
+            .scene_assets
+            .as_ref()
+            .and_then(|assets| assets.0.get(file));
+        let expected_stamp = match preloaded {
+            Some(entry) => Some(entry.stamp),
+            None if self.delays.is_none() => Some(asset_stamp(file)),
+            None => None,
+        };
+        let needs_load = match self.assets.get(file) {
+            None => true,
+            Some(cached) => expected_stamp.is_some_and(|stamp| cached.stamp != stamp),
+        };
+        if needs_load {
+            let (stamp, uploaded) = if let Some(entry) = preloaded {
+                let uploaded = entry.decoded.as_ref().and_then(|asset| match asset.upload(gpu) {
+                    Ok(uploaded) => Some(uploaded),
+                    Err(err) => {
+                        isocast_diagnostics::diagnostic!("warn"; "isocastd: a filter asset is skipped: {err:#}");
+                        None
+                    }
+                });
+                (entry.stamp, uploaded)
+            } else {
+                let stamp = expected_stamp.unwrap_or_else(|| asset_stamp(file));
+                let uploaded = match load_asset(file).and_then(|asset| asset.upload(gpu)) {
                     Ok(asset) => Some(asset),
                     Err(err) => {
                         isocast_diagnostics::diagnostic!("warn"; "isocastd: a filter is skipped: {err:#}");
                         None
                     }
-                }
-            })
-            .as_ref()
+                };
+                (stamp, uploaded)
+            };
+            self.asset_generation = self.asset_generation.wrapping_add(1).max(1);
+            self.assets.insert(
+                file.clone(),
+                CachedAsset {
+                    stamp,
+                    generation: self.asset_generation,
+                    asset: uploaded,
+                },
+            );
+        }
+        self.assets
+            .get(file)
+            .and_then(|cached| cached.asset.as_ref())
     }
 
     /// `frame` of source `id`, shown at `at`, with its enabled `filters`
@@ -877,6 +1140,7 @@ impl Filters {
         at: Time,
     ) -> GpuFrame {
         if !filters.iter().any(|filter| filter.enabled) {
+            self.drop_chain(id);
             return frame;
         }
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -924,7 +1188,13 @@ impl Filters {
         at: Time,
         draw: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Option<wgpu::Texture> {
-        let started = *self.started.entry(id.to_string()).or_insert(at);
+        let started = match self.started.get(id) {
+            Some(&started) => started,
+            None => {
+                self.started.insert(id.to_string(), at);
+                at
+            }
+        };
         let clock = Clock {
             at,
             started,
@@ -933,10 +1203,18 @@ impl Filters {
             still: self.delays.is_none(),
         };
         let mut sizes = vec![size];
-        let mut passes = Vec::new();
+        let mut passes: Vec<(String, Pass)> = Vec::new();
         // The canvas a run of masks started from (for `combine`).
         let mut run: Option<usize> = None;
-        for filter in filters.iter().filter(|filter| filter.enabled) {
+        let unique_key = |passes: &[(String, Pass)], filter: &Filter, raw_idx: usize| {
+            let base = filter.key();
+            if passes.iter().any(|(k, _)| k == base) {
+                format!("{base}#{raw_idx}")
+            } else {
+                base.to_string()
+            }
+        };
+        for (raw_idx, filter) in filters.iter().enumerate().filter(|(_, f)| f.enabled) {
             let size = sizes[sizes.len() - 1];
             if let FilterKind::Shader(shader) = &filter.kind {
                 let sync = self.delays.is_none();
@@ -946,22 +1224,27 @@ impl Filters {
                 else {
                     continue;
                 };
+                let fkey = unique_key(&passes, filter, raw_idx);
                 run = None;
                 sizes.push(size);
-                passes.push(Pass {
-                    entry: "shader",
-                    params: [[0.0; 4]; PARAMS],
-                    size,
-                    file: None,
-                    delay: None,
-                    mask: None,
-                    base: 0,
-                    shader: Some(ShaderPass {
-                        compiled,
-                        params: shader.params.clone(),
-                        feedback: shader.feedback,
-                    }),
-                });
+                passes.push((
+                    fkey,
+                    Pass {
+                        entry: "shader",
+                        params: [[0.0; 4]; PARAMS],
+                        size,
+                        file: None,
+                        delay: None,
+                        mask: None,
+                        base: 0,
+                        shader: Some(ShaderPass {
+                            file: shader.file.clone(),
+                            compiled,
+                            params: shader.params.clone(),
+                            feedback: shader.feedback,
+                        }),
+                    },
+                ));
                 continue;
             }
             let Some(mut pass) = pass(&filter.kind, size, &clock) else {
@@ -1006,19 +1289,41 @@ impl Filters {
                     }
                 }
             }
+            let fkey = if pass.delay.is_some() {
+                unique_key(&passes, filter, raw_idx)
+            } else {
+                String::new()
+            };
             sizes.push(pass.size);
-            passes.push(pass);
+            passes.push((fkey, pass));
         }
         if passes.is_empty() {
-            self.shader_feedback.retain(|(src, _), _| src != id);
-            self.shader_frames.retain(|(src, _), _| src != id);
+            self.drop_chain(id);
             return None;
         }
-        let pass_count = passes.len();
-        self.shader_feedback
-            .retain(|(src, idx), _| src != id || *idx < pass_count);
-        self.shader_frames
-            .retain(|(src, idx), _| src != id || *idx < pass_count);
+        if !self.shader_feedback.is_empty() {
+            self.shader_feedback.retain(|(src, fkey), fb| {
+                src != id
+                    || passes.iter().any(|(k, p)| {
+                        k == fkey && p.shader.as_ref().is_some_and(|s| s.file == fb.file)
+                    })
+            });
+        }
+        if !self.shader_frames.is_empty() {
+            self.shader_frames.retain(|(src, fkey), st| {
+                src != id
+                    || passes.iter().any(|(k, p)| {
+                        k == fkey && p.shader.as_ref().is_some_and(|s| s.file == st.file)
+                    })
+            });
+        }
+        if let Some(delays) = &mut self.delays
+            && !delays.is_empty()
+        {
+            delays.retain(|(src, fkey), _| {
+                src != id || passes.iter().any(|(k, p)| k == fkey && p.delay.is_some())
+            });
+        }
         let format = self.format;
         let chain = self.chains.entry(id.to_string()).or_default();
         let fits = chain.canvases.len() == sizes.len()
@@ -1046,10 +1351,23 @@ impl Filters {
         }
         let canvases = chain.canvases.clone();
         draw(encoder, &canvases[0]);
-        for (i, pass) in passes.iter().enumerate() {
+        for (i, (fkey, pass)) in passes.iter().enumerate() {
             if let Some(shader) = &pass.shader {
-                let key = (id.to_string(), i);
-                let frame_idx = *self.shader_frames.entry(key.clone()).or_insert(0);
+                let key = (id.to_string(), fkey.clone());
+                let over_time = self.delays.is_some();
+                let (frame_idx, duplicate_at) = match self.shader_frames.get(&key) {
+                    Some(st) if st.file == shader.file => {
+                        if over_time && st.last_at == Some(at) {
+                            (st.frame.wrapping_sub(1), true)
+                        } else {
+                            (st.frame, false)
+                        }
+                    }
+                    _ => {
+                        self.shader_feedback.remove(&key);
+                        (0, false)
+                    }
+                };
                 let seconds = clock.at.saturating_since(clock.started).as_secs_f32();
                 let (w, h) = pass.size;
                 let globals = ShaderGlobals {
@@ -1059,11 +1377,24 @@ impl Filters {
                     frame: frame_idx,
                     progress: 0.0,
                 };
-                let needs_feedback =
-                    (shader.feedback || shader.compiled.uses_prev) && self.delays.is_some();
+                let needs_feedback = (shader.feedback || shader.compiled.uses_prev) && over_time;
                 if needs_feedback {
-                    let existing = self.shader_feedback.get(&key);
-                    let fits = existing.is_some_and(|tex| (tex.width(), tex.height()) == pass.size);
+                    let fits = self.shader_feedback.get(&key).is_some_and(|fb| {
+                        fb.file == shader.file
+                            && (fb.texture.width(), fb.texture.height()) == pass.size
+                    });
+                    // A second draw at the same `at` (e.g. Studio Mode or a
+                    // shared scene mask) must reuse frame `at`'s output rather
+                    // than feeding `at` back into itself as `prev`.
+                    if duplicate_at && fits {
+                        let prev = &self.shader_feedback[&key].texture;
+                        encoder.copy_texture_to_texture(
+                            prev.as_image_copy(),
+                            canvases[i + 1].as_image_copy(),
+                            canvases[i + 1].size(),
+                        );
+                        continue;
+                    }
                     if !fits {
                         let Ok(fb) = canvas_texture(gpu, format, pass.size) else {
                             self.shader_feedback.remove(&key);
@@ -1077,7 +1408,16 @@ impl Filters {
                                 globals,
                                 &shader.params,
                             );
-                            *self.shader_frames.entry(key).or_insert(0) = frame_idx.wrapping_add(1);
+                            if !duplicate_at {
+                                self.shader_frames.insert(
+                                    key,
+                                    ShaderFrameState {
+                                        file: shader.file.clone(),
+                                        frame: frame_idx.wrapping_add(1),
+                                        last_at: Some(at),
+                                    },
+                                );
+                            }
                             continue;
                         };
                         encoder.copy_texture_to_texture(
@@ -1085,9 +1425,19 @@ impl Filters {
                             fb.as_image_copy(),
                             canvases[i].size(),
                         );
-                        self.shader_feedback.insert(key.clone(), fb);
+                        self.shader_feedback.insert(
+                            key.clone(),
+                            ShaderFeedback {
+                                file: shader.file.clone(),
+                                texture: fb,
+                            },
+                        );
                     }
-                    let prev_tex = self.shader_feedback.get(&key).expect("inserted above");
+                    let prev_tex = &self
+                        .shader_feedback
+                        .get(&key)
+                        .expect("inserted above")
+                        .texture;
                     self.shaders.encode_filter(
                         gpu,
                         encoder,
@@ -1116,12 +1466,21 @@ impl Filters {
                         &shader.params,
                     );
                 }
-                *self.shader_frames.entry(key).or_insert(0) = frame_idx.wrapping_add(1);
+                if !duplicate_at {
+                    self.shader_frames.insert(
+                        key,
+                        ShaderFrameState {
+                            file: shader.file.clone(),
+                            frame: frame_idx.wrapping_add(1),
+                            last_at: over_time.then_some(at),
+                        },
+                    );
+                }
                 continue;
             }
             match pass.delay {
                 Some(delay) => {
-                    let key = (id.to_string(), i);
+                    let key = (id.to_string(), fkey.clone());
                     self.hold_back(gpu, encoder, key, at, delay, &canvases[i], &canvases[i + 1]);
                 }
                 None => {
@@ -1140,66 +1499,131 @@ impl Filters {
     }
 
     /// Keep a copy of `from`, drawn for `at`, and copy into `to` the
-    /// picture held from `delay` earlier (the oldest until there is one).
+    /// picture held from `delay` earlier (the oldest until there is one),
+    /// bounded across all delay passes by [`MAX_DELAY_BYTES`].
     #[allow(clippy::too_many_arguments)]
     fn hold_back(
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
-        key: (String, usize),
+        key: (String, String),
         at: Time,
         delay: Duration,
         from: &wgpu::Texture,
         to: &wgpu::Texture,
     ) {
         let format = self.format;
-        let Some(held) = self
-            .delays
-            .as_mut()
-            .map(|delays| delays.entry(key).or_default())
-        else {
+        let Some(delays) = self.delays.as_mut() else {
             return;
         };
         let size = (from.width(), from.height());
-        let fits = |texture: &wgpu::Texture| (texture.width(), texture.height()) == size;
-        if held.held.iter().any(|(_, texture)| !fits(texture)) {
-            *held = Delay::default();
+        let slot_bytes = texture_bytes(size.0, size.1);
+        if slot_bytes > MAX_DELAY_BYTES {
+            delays.remove(&key);
+            encoder.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), to.size());
+            return;
         }
-        // A picture is drawn more than once for the same time during a
-        // fade; keep one copy.
-        if held.held.back().is_none_or(|(time, _)| *time < at) {
-            let copy = match held.spare.pop() {
-                Some(texture) if fits(&texture) => texture,
-                _ => match canvas_texture(gpu, format, size) {
-                    Ok(texture) => texture,
-                    Err(err) => {
-                        isocast_diagnostics::diagnostic!(
-                            "warn";
-                            "isocastd: render_delay frame copy skipped: {err:#}"
-                        );
-                        encoder.copy_texture_to_texture(
-                            from.as_image_copy(),
-                            to.as_image_copy(),
-                            to.size(),
-                        );
-                        return;
+        let fits = |texture: &wgpu::Texture| (texture.width(), texture.height()) == size;
+        let due = at - delay;
+        let (need_push, reused) = {
+            let held = delays.entry(key.clone()).or_default();
+            if held.held.iter().any(|(_, texture)| !fits(texture)) {
+                *held = Delay::default();
+            } else {
+                held.spare.retain(fits);
+            }
+            while held.held.len() > 1 && held.held[1].0 <= due {
+                let (_, texture) = held.held.pop_front().expect("two held");
+                held.spare.push(texture);
+            }
+            // A picture is drawn more than once for the same time during a
+            // fade; keep one copy.
+            let need_push = held.held.back().is_none_or(|(time, _)| *time < at);
+            let reused = if need_push { held.spare.pop() } else { None };
+            (need_push, reused)
+        };
+        if need_push {
+            let copy = match reused {
+                Some(texture) => texture,
+                None => {
+                    let mut total: usize = delays.values().map(Delay::bytes).sum();
+                    let mut recycled = None;
+                    while total.saturating_add(slot_bytes) > MAX_DELAY_BYTES {
+                        if let Some(spare) = delays.values_mut().find_map(|d| d.spare.pop()) {
+                            total =
+                                total.saturating_sub(texture_bytes(spare.width(), spare.height()));
+                            continue;
+                        }
+                        let victim = delays
+                            .iter()
+                            .filter(|(_, d)| !d.held.is_empty())
+                            .max_by(|(ak, a), (bk, b)| {
+                                a.bytes().cmp(&b.bytes()).then_with(|| ak.cmp(bk))
+                            })
+                            .map(|(k, _)| k.clone());
+                        let Some(victim) = victim else {
+                            break;
+                        };
+                        if let Some((_, tex)) =
+                            delays.get_mut(&victim).and_then(|d| d.held.pop_front())
+                        {
+                            total = total.saturating_sub(texture_bytes(tex.width(), tex.height()));
+                            if victim == key
+                                && fits(&tex)
+                                && total.saturating_add(slot_bytes) <= MAX_DELAY_BYTES
+                            {
+                                recycled = Some(tex);
+                                break;
+                            }
+                        }
                     }
-                },
+                    match recycled {
+                        Some(texture) => texture,
+                        None if total.saturating_add(slot_bytes) > MAX_DELAY_BYTES => {
+                            encoder.copy_texture_to_texture(
+                                from.as_image_copy(),
+                                to.as_image_copy(),
+                                to.size(),
+                            );
+                            return;
+                        }
+                        None => match canvas_texture(gpu, format, size) {
+                            Ok(texture) => texture,
+                            Err(err) => {
+                                isocast_diagnostics::diagnostic!(
+                                    "warn";
+                                    "isocastd: render_delay frame copy skipped: {err:#}"
+                                );
+                                encoder.copy_texture_to_texture(
+                                    from.as_image_copy(),
+                                    to.as_image_copy(),
+                                    to.size(),
+                                );
+                                return;
+                            }
+                        },
+                    }
+                }
             };
             encoder.copy_texture_to_texture(
                 from.as_image_copy(),
                 copy.as_image_copy(),
                 from.size(),
             );
-            held.held.push_back((at, copy));
+            delays
+                .get_mut(&key)
+                .expect("inserted above")
+                .held
+                .push_back((at, copy));
         }
+        let held = delays.get_mut(&key).expect("inserted above");
         // The newest picture at least `delay` old; older ones are spare.
-        let due = at - delay;
         while held.held.len() > 1 && held.held[1].0 <= due {
             let (_, texture) = held.held.pop_front().expect("two held");
             held.spare.push(texture);
         }
-        let (_, shown) = &held.held[0];
+        held.spare.truncate(MAX_DELAY_SPARES);
+        let shown = held.held.front().map_or(from, |(_, tex)| tex);
         encoder.copy_texture_to_texture(shown.as_image_copy(), to.as_image_copy(), to.size());
     }
 
@@ -1214,12 +1638,15 @@ impl Filters {
         from: &wgpu::Texture,
         base: &wgpu::Texture,
     ) -> wgpu::BindGroup {
-        let uniform: Vec<u8> = pass
-            .params
-            .iter()
-            .flatten()
-            .flat_map(|v| v.to_ne_bytes())
-            .collect();
+        let mut uniform = [0u8; PARAMS * 16];
+        for (i, v) in pass.params.iter().flatten().enumerate() {
+            uniform[i * 4..(i + 1) * 4].copy_from_slice(&v.to_ne_bytes());
+        }
+        let asset_generation = pass
+            .file
+            .as_ref()
+            .and_then(|file| self.assets.get(file))
+            .map_or(0, |cached| cached.generation);
         let chain = self.chains.get_mut(id).expect("made by apply");
         if chain.bound.len() <= index {
             chain.bound.resize_with(index + 1, || None);
@@ -1229,13 +1656,17 @@ impl Filters {
             Some(Some(picture)) => picture.generation,
             _ => 0,
         };
-        if let Some(bound) = &chain.bound[index]
+        if let Some(bound) = &mut chain.bound[index]
             && bound.entry == pass.entry
             && bound.file == pass.file
+            && bound.asset_generation == asset_generation
             && bound.mask == mask_generation
             && bound.base == pass.base
         {
-            gpu.queue.write_buffer(&bound.params, 0, &uniform);
+            if bound.last_params != uniform {
+                gpu.queue.write_buffer(&bound.params, 0, &uniform);
+                bound.last_params = uniform;
+            }
             return bound.group.clone();
         }
         let params = gpu
@@ -1250,7 +1681,7 @@ impl Filters {
         match pass
             .file
             .as_ref()
-            .and_then(|file| self.assets.get(file)?.as_ref())
+            .and_then(|file| self.assets.get(file)?.asset.as_ref())
         {
             Some(Asset::Image(texture)) => image = texture,
             Some(Asset::Table { texture, .. }) => table = texture,
@@ -1302,8 +1733,10 @@ impl Filters {
         chain.bound[index] = Some(Bound {
             entry: pass.entry,
             file: pass.file.clone(),
+            asset_generation,
             mask: mask_generation,
             base: pass.base,
+            last_params: uniform,
             params,
             group: group.clone(),
         });
@@ -1542,13 +1975,13 @@ fn cover(size: (u32, u32), image: (u32, u32)) -> [f32; 4] {
 }
 
 fn load_asset(file: &File) -> Result<Decoded> {
-    let (File::Image(path) | File::Table(path)) = file;
+    let path = file.path();
     let full = expand_home(path);
     let shown = full.display();
     if let File::Table(_) = file {
         let (size, domain, rgba) = if path.to_ascii_lowercase().ends_with(".cube") {
-            let text = std::fs::read_to_string(&full)
-                .with_context(|| format!("could not read the LUT {shown}"))?;
+            let text =
+                read_cube_file(&full).with_context(|| format!("could not read the LUT {shown}"))?;
             parse_cube(&text).with_context(|| format!("{shown} is not a 3D .cube LUT"))?
         } else {
             let picture = first_picture(&full)?;
@@ -1558,7 +1991,47 @@ fn load_asset(file: &File) -> Result<Decoded> {
         };
         return Ok(Decoded::Table { size, domain, rgba });
     }
-    Ok(Decoded::Image(first_picture(&full)?))
+    let mut image = first_picture(&full)?;
+    // Premultiply so bilinear sampling in `image_mask` avoids dark halos.
+    for px in image.rgba.as_chunks_mut::<4>().0 {
+        let a = u16::from(px[3]);
+        if a < 255 {
+            for c in &mut px[..3] {
+                *c = ((u16::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+    }
+    Ok(Decoded::Image(image))
+}
+
+fn read_cube_file(path: &std::path::Path) -> Result<String> {
+    let meta = std::fs::metadata(path)?;
+    anyhow::ensure!(meta.is_file(), "not a regular file");
+    anyhow::ensure!(
+        meta.len() <= MAX_CUBE_BYTES,
+        "LUT file exceeds maximum size of {MAX_CUBE_BYTES} bytes"
+    );
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let fd_meta = file.metadata()?;
+    anyhow::ensure!(fd_meta.is_file(), "not a regular file");
+    anyhow::ensure!(
+        fd_meta.len() <= MAX_CUBE_BYTES,
+        "LUT file exceeds maximum size of {MAX_CUBE_BYTES} bytes"
+    );
+    let mut buf = Vec::with_capacity((fd_meta.len() as usize).min(MAX_CUBE_BYTES as usize));
+    file.take(MAX_CUBE_BYTES + 1).read_to_end(&mut buf)?;
+    anyhow::ensure!(
+        buf.len() as u64 <= MAX_CUBE_BYTES,
+        "LUT file exceeds maximum size of {MAX_CUBE_BYTES} bytes"
+    );
+    String::from_utf8(buf).context("LUT file is not valid UTF-8")
 }
 
 fn first_picture(path: &std::path::Path) -> Result<Picture> {
@@ -1576,13 +2049,24 @@ fn first_picture(path: &std::path::Path) -> Result<Picture> {
 
 /// A .cube file's table: its size, domain and RGBA bytes, red fastest.
 fn parse_cube(text: &str) -> Result<(u32, [[f32; 3]; 2], Vec<u8>)> {
-    fn three<'a>(words: impl Iterator<Item = &'a str>) -> Result<[f32; 3]> {
-        let values: Vec<f32> = words.map(str::parse).collect::<Result<_, _>>()?;
-        values
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("expected three numbers"))
+    fn three<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<[f32; 3]> {
+        let mut out = [0.0f32; 3];
+        for slot in &mut out {
+            let word = words.next().context("expected three numbers")?;
+            let value: f32 = word.parse()?;
+            if !value.is_finite() {
+                bail!("expected finite number, got {word:?}");
+            }
+            *slot = value;
+        }
+        if words.next().is_some() {
+            bail!("expected three numbers");
+        }
+        Ok(out)
     }
-    let mut size = None;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let max_rgba_bytes = (MAX_CUBE_SIZE as usize).pow(3) * 4;
+    let mut size: Option<u32> = None;
     let mut domain = [[0.0; 3], [1.0; 3]];
     let mut rgba = Vec::new();
     for line in text.lines().map(str::trim) {
@@ -1591,11 +2075,28 @@ fn parse_cube(text: &str) -> Result<(u32, [[f32; 3]; 2], Vec<u8>)> {
         }
         let mut words = line.split_whitespace();
         match words.next().unwrap_or_default() {
-            "LUT_3D_SIZE" => size = Some(words.next().context("no size")?.parse::<u32>()?),
+            "LUT_3D_SIZE" => {
+                if size.is_some() {
+                    bail!("duplicate LUT_3D_SIZE");
+                }
+                let n = words.next().context("no size")?.parse::<u32>()?;
+                if !(2..=MAX_CUBE_SIZE).contains(&n) {
+                    bail!("LUT_3D_SIZE {n} is outside the supported range 2..={MAX_CUBE_SIZE}");
+                }
+                // Cap reservation by input length so a tiny header cannot
+                // allocate the full table up front (minimum row is "0 0 0").
+                let hint = (text.len() / 5).min((n as usize).pow(3));
+                rgba.reserve(hint.saturating_mul(4).saturating_sub(rgba.len()));
+                size = Some(n);
+            }
             "LUT_1D_SIZE" => bail!("1D LUTs are not supported"),
             "DOMAIN_MIN" => domain[0] = three(words)?,
             "DOMAIN_MAX" => domain[1] = three(words)?,
             _ => {
+                let cap = size.map_or(max_rgba_bytes, |n| (n as usize).pow(3) * 4);
+                if rgba.len() >= cap {
+                    bail!("too many entries in .cube LUT");
+                }
                 let [r, g, b] = three(line.split_whitespace())
                     .with_context(|| format!("unexpected line {line:?}"))?;
                 let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1603,9 +2104,18 @@ fn parse_cube(text: &str) -> Result<(u32, [[f32; 3]; 2], Vec<u8>)> {
             }
         }
     }
+    for (lo, hi) in domain[0].iter().zip(&domain[1]) {
+        if lo >= hi {
+            bail!("DOMAIN_MIN must be less than DOMAIN_MAX");
+        }
+    }
     let size = size.context("no LUT_3D_SIZE")?;
-    if !(2..=256).contains(&size) || rgba.len() != (size.pow(3) * 4) as usize {
-        bail!("a size-{size} table needs {} entries", size.pow(3));
+    let expected = (size as usize).pow(3);
+    if rgba.len() != expected * 4 {
+        bail!(
+            "a size-{size} table needs {expected} entries, got {}",
+            rgba.len() / 4
+        );
     }
     Ok((size, domain, rgba))
 }
@@ -1615,12 +2125,19 @@ fn parse_cube(text: &str) -> Result<(u32, [[f32; 3]; 2], Vec<u8>)> {
 /// a strip like 1024×32).
 fn png_table(picture: &Picture) -> Result<(u32, Vec<u8>)> {
     let (w, h) = (picture.width, picture.height);
+    let pixels = u64::from(w) * u64::from(h);
     let size = (f64::from(w) * f64::from(h)).cbrt().round() as u32;
-    if !(2..=256).contains(&size) || size.pow(3) != w * h || w % size != 0 || h % size != 0 {
+    if !(2..=256).contains(&size)
+        || u64::from(size).pow(3) != pixels
+        || w % size != 0
+        || h % size != 0
+    {
         bail!("{w}×{h} holds no cube of colours");
     }
+    let needed = (size as usize).pow(3) * 4;
+    anyhow::ensure!(picture.rgba.len() >= needed, "truncated LUT image data");
     let across = w / size;
-    let mut rgba = Vec::with_capacity((size.pow(3) * 4) as usize);
+    let mut rgba = Vec::with_capacity(needed);
     for b in 0..size {
         for g in 0..size {
             for r in 0..size {
@@ -1970,5 +2487,34 @@ mod tests {
         assert!(close(turn(120.0, [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0]));
         assert!(close(turn(120.0, [0.0, 1.0, 0.0]), [0.0, 0.0, 1.0]));
         assert!(close(turn(73.0, [0.4, 0.4, 0.4]), [0.4, 0.4, 0.4]));
+    }
+
+    #[test]
+    fn parse_cube_handles_bom_and_rejects_overflow_duplicates_and_bad_domain() {
+        let rows = "0 0 0\n".repeat(8);
+        let valid = format!("\u{feff}TITLE \"t\"\nLUT_3D_SIZE 2\n{rows}");
+        let (size, domain, rgba) = parse_cube(&valid).expect("valid 2x2x2 cube with BOM");
+        assert_eq!(size, 2);
+        assert_eq!(domain, [[0.0; 3], [1.0; 3]]);
+        assert_eq!(rgba.len(), 32);
+
+        for bad in [
+            "LUT_3D_SIZE 1626\n".to_string(),
+            "LUT_3D_SIZE 4294967295\n".to_string(),
+            "LUT_3D_SIZE 130\n".to_string(),
+            format!("LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n{rows}"),
+            format!("LUT_3D_SIZE 2\nDOMAIN_MIN 0 0.5 0\nDOMAIN_MAX 1 0.5 1\n{rows}"),
+            format!("LUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX NaN 1 1\n{rows}"),
+            format!("LUT_3D_SIZE 2\nNaN 0 0\n{}", "0 0 0\n".repeat(7)),
+            format!("LUT_3D_SIZE 2\ninf 0 0\n{}", "0 0 0\n".repeat(7)),
+            format!("LUT_3D_SIZE 2\n{rows}0 0 0\n"),
+        ] {
+            assert!(parse_cube(&bad).is_err(), "expected error for {bad:?}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_cube_file(dir.path()).is_err());
+        #[cfg(unix)]
+        assert!(read_cube_file(std::path::Path::new("/dev/null")).is_err());
     }
 }

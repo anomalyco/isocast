@@ -233,17 +233,34 @@ pub struct StreamChoice {
 /// `setup` changed for `goal` (see the module's rules), before `tune`
 /// checks it, with notes on what changed.
 pub fn prepare(setup: &Setup, goal: Goal, stream: Option<&StreamChoice>) -> (Setup, Vec<String>) {
+    prepare_with_preferred(setup, goal, stream, Codec::platform_default())
+}
+
+fn prepare_with_preferred(
+    setup: &Setup,
+    goal: Goal,
+    stream: Option<&StreamChoice>,
+    preferred: Codec,
+) -> (Setup, Vec<String>) {
     let mut out = setup.clone();
     let mut notes = Vec::new();
     if goal.records() {
+        let mut reset_depth = false;
         let program = &mut out.recording.program;
         program.enabled = true;
-        let preferred = Codec::platform_default();
+        let program_was_hevc = program.encoder.codec == Codec::Hevc;
         quality_encoder(
             &mut program.encoder.codec,
             &mut program.encoder.quality,
             preferred,
         );
+        if program_was_hevc
+            && program.encoder.codec == Codec::H264
+            && program.encoder.bit_depth == 10
+        {
+            program.encoder.bit_depth = 8;
+            reset_depth = true;
+        }
         let iso = &mut out.recording.iso;
         if iso.sources.is_empty() {
             iso.sources = setup
@@ -268,7 +285,28 @@ pub fn prepare(setup: &Setup, goal: Goal, stream: Option<&StreamChoice>) -> (Set
             }
         }
         iso.enabled = !iso.sources.is_empty();
+        let iso_was_hevc = iso.encoder.codec == Codec::Hevc;
+        let iso_was_ten = iso.encoder.depth() == 10;
         quality_encoder(&mut iso.encoder.codec, &mut iso.encoder.quality, preferred);
+        if iso_was_hevc && iso.encoder.codec == Codec::H264 {
+            if iso.encoder.bit_depth == Some(10) {
+                iso.encoder.bit_depth = Some(8);
+                reset_depth = true;
+            } else if iso_was_ten {
+                reset_depth = true;
+            }
+            for source in &mut out.sources {
+                if source.encoder.bit_depth == Some(10) {
+                    source.encoder.bit_depth = Some(8);
+                    reset_depth = true;
+                }
+            }
+        }
+        if reset_depth {
+            notes.push(
+                "switched 10-bit HEVC to 8-bit H.264 (H.264 only supports 8-bit here)".into(),
+            );
+        }
     } else if out.recording.iso.enabled {
         out.recording.iso.enabled = false;
         notes.push(if out.recording.program.enabled {
@@ -320,16 +358,15 @@ pub fn prepare(setup: &Setup, goal: Goal, stream: Option<&StreamChoice>) -> (Set
     (out, notes)
 }
 
-/// Favour quality: promote H.264 to HEVC where `preferred` is HEVC, and raise
-/// quality up to the High preset, keeping ProRes, explicit HEVC (so 10-bit
-/// HEVC is never turned into invalid 10-bit H.264 on Linux) or a better
-/// quality setting.
+/// Favour quality: switch H.264/HEVC to `preferred` (HEVC on macOS and
+/// Windows; H.264 on Linux, where only 8-bit H.264 is recorded) and raise
+/// quality up to the High preset, keeping ProRes or a better quality setting.
 fn quality_encoder(codec: &mut Codec, quality: &mut EncoderQuality, preferred: Codec) {
     if !matches!(codec, Codec::H264 | Codec::Hevc) {
         return;
     }
-    if *codec == Codec::H264 && preferred == Codec::Hevc {
-        *codec = Codec::Hevc;
+    if matches!(preferred, Codec::H264 | Codec::Hevc) {
+        *codec = preferred;
     }
     let high = EncoderQuality::Preset(QualityPreset::High).value();
     if quality.value() <= high {
@@ -543,12 +580,17 @@ mod tests {
     }
 
     #[test]
-    fn quality_encoder_keeps_hevc_and_compares_against_high() {
+    fn quality_encoder_follows_preferred_codec_and_resets_ten_bit() {
         let mut codec = Codec::Hevc;
         let mut quality = EncoderQuality::Value(65);
         quality_encoder(&mut codec, &mut quality, Codec::H264);
-        assert_eq!(codec, Codec::Hevc);
+        assert_eq!(codec, Codec::H264);
         assert_eq!(quality, EncoderQuality::Preset(QualityPreset::High));
+
+        let mut prores = Codec::Prores422;
+        let mut prores_q = EncoderQuality::Value(65);
+        quality_encoder(&mut prores, &mut prores_q, Codec::H264);
+        assert_eq!(prores, Codec::Prores422);
 
         let mut at_high =
             EncoderQuality::Value(EncoderQuality::Preset(QualityPreset::High).value());
@@ -564,9 +606,41 @@ mod tests {
         ten_bit.recording.program.encoder.bit_depth = 10;
         ten_bit.recording.iso.encoder.codec = Codec::Hevc;
         ten_bit.recording.iso.encoder.bit_depth = Some(10);
+        ten_bit.sources[0].encoder.bit_depth = Some(10);
+
+        // Where H.264 is preferred (Linux), HEVC switches to H.264 and every
+        // 10-bit depth resets to 8-bit with a note.
+        let (h264, h264_notes) =
+            prepare_with_preferred(&ten_bit, Goal::Recording, None, Codec::H264);
+        assert_eq!(h264.recording.program.encoder.codec, Codec::H264);
+        assert_eq!(h264.recording.program.encoder.bit_depth, 8);
+        assert_eq!(h264.recording.iso.encoder.codec, Codec::H264);
+        assert_eq!(h264.recording.iso.encoder.bit_depth, Some(8));
+        assert_eq!(h264.sources[0].encoder.bit_depth, Some(8));
+        assert_eq!(h264.sources[1].encoder.bit_depth, None);
+        assert!(
+            h264_notes.iter().any(|n| n.contains("8-bit H.264")),
+            "{h264_notes:?}"
+        );
+        assert!(h264.validate().is_empty(), "{:?}", h264.validate());
+
+        // Where HEVC is preferred (macOS/Windows), 10-bit HEVC stays intact.
+        let (hevc, hevc_notes) =
+            prepare_with_preferred(&ten_bit, Goal::Recording, None, Codec::Hevc);
+        assert_eq!(hevc.recording.program.encoder.codec, Codec::Hevc);
+        assert_eq!(hevc.recording.program.encoder.bit_depth, 10);
+        assert_eq!(hevc.recording.iso.encoder.codec, Codec::Hevc);
+        assert_eq!(hevc.recording.iso.encoder.bit_depth, Some(10));
+        assert_eq!(hevc.sources[0].encoder.bit_depth, Some(10));
+        assert!(!hevc_notes.iter().any(|n| n.contains("8-bit H.264")));
+        assert!(hevc.validate().is_empty(), "{:?}", hevc.validate());
+
         let (out, _) = prepare(&ten_bit, Goal::Recording, None);
-        assert_eq!(out.recording.program.encoder.codec, Codec::Hevc);
-        assert_eq!(out.recording.iso.encoder.codec, Codec::Hevc);
+        assert_eq!(
+            out.recording.program.encoder.codec,
+            Codec::platform_default()
+        );
+        assert_eq!(out.recording.iso.encoder.codec, Codec::platform_default());
         assert!(out.validate().is_empty(), "{:?}", out.validate());
 
         let mut no_program = setup();

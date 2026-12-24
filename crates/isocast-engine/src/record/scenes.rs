@@ -394,11 +394,18 @@ fn run<F: Clone>(
             // Sources may have reopened, or their filters changed: their
             // sizes are worked out afresh (and reported again if wrong).
             resolver.reported.clear();
-            resolver.scene_assets = Arc::new(SceneAssets::read(
-                &next.setup.scenes,
-                &resolver.scene_assets,
-                on_warning.as_ref(),
-            ));
+            resolver.scene_assets = Arc::new(
+                SceneAssets::read(
+                    &next.setup.scenes,
+                    &resolver.scene_assets,
+                    on_warning.as_ref(),
+                )
+                .with_sources(
+                    &next.setup.sources,
+                    &resolver.scene_assets,
+                    on_warning.as_ref(),
+                ),
+            );
             resolver.current = Some(next);
         }
         for (id, size) in sizes {
@@ -410,6 +417,7 @@ fn run<F: Clone>(
         let began = Instant::now();
         let fps = input.setup.canvas.fps.max(1);
         let version = shared.version.load(Ordering::Relaxed) + 1;
+        let data_rev = data.revision();
         let scenes = resolve(input, &mut resolver, frame_size, data, version);
         let drawn = resolver.contents.end();
         shared
@@ -420,12 +428,19 @@ fn run<F: Clone>(
         }
         shared.contents.store(drawn.pictures, Ordering::Relaxed);
         shared.content_bytes.store(drawn.bytes, Ordering::Relaxed);
-        {
+        let added_key = {
             let keys = resolver.contents.keys();
             let mut bound = shared.bound.lock();
+            let added = keys.iter().any(|key| !bound.contains(key));
             if *bound != *keys {
                 bound.clone_from(keys);
             }
+            added
+        };
+        // `DataStore` bumps `revision` before notifying listeners; if a newly
+        // bound key changed before `shared.bound` included it, resolve again.
+        if added_key && data.revision() != data_rev {
+            shared.input.lock().data = true;
         }
         *shared.output.lock() = Some(Arc::new(scenes));
         shared.version.store(version, Ordering::Release);

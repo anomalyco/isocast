@@ -1,7 +1,7 @@
 //! A recording-only edit clock. Captures, preview and streaming keep host time.
 
-use parking_lot::RwLock;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use isocast_protocol::api::RecordingPause;
@@ -13,8 +13,26 @@ use crate::{SAMPLE_RATE, Time};
 /// These samples stay in place: the fade never changes sync or clip length.
 pub(super) const FADE: Duration = Duration::from_millis(5);
 
+/// Non-poisoning `std::sync::RwLock` for [`Cuts`], keeping `.read()`
+/// ergonomics for recording workers without `parking_lot`.
+pub(super) struct CutsLock(RwLock<Cuts>);
+
+impl CutsLock {
+    fn new(cuts: Cuts) -> Self {
+        Self(RwLock::new(cuts))
+    }
+
+    pub fn read(&self) -> RwLockReadGuard<'_, Cuts> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Cuts> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 pub(super) struct RecordingClock {
-    pub state: RwLock<Cuts>,
+    pub state: CutsLock,
     pub recovery: super::recovery::VideoRecoveryLedger,
     /// These video sources have their own ISO tick observer. A video
     /// source pinned *only* for audio still uses the layer observer.
@@ -51,7 +69,7 @@ impl RecordingClock {
             recovery: Default::default(),
             iso_sources: Default::default(),
             recorded_canvases: Default::default(),
-            state: RwLock::new(Cuts {
+            state: CutsLock::new(Cuts {
                 epoch,
                 rate: rates.fold(gcd(1_000_000_000, SAMPLE_RATE), gcd),
                 spans: Vec::new(),

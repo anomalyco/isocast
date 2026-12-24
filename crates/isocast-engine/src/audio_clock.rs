@@ -20,8 +20,10 @@ const MIN_FRAMES: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct AudioClock {
-    /// Where the next block starts if the audio is continuous.
-    next: Option<Time>,
+    /// Start of the current continuous run and frames emitted since it, so
+    /// `origin.add_ticks(emitted, SAMPLE_RATE)` never accumulates
+    /// sub-nanosecond rounding across blocks (e.g. 64/128/256/512 frames).
+    run: Option<(Time, u64)>,
     /// Smoothed frames the timestamps are ahead of the audio.
     ahead: f64,
 }
@@ -37,13 +39,15 @@ impl AudioClock {
     ) -> (Time, Option<Vec<f32>>) {
         let channels = channels.max(1);
         let frames = samples.len() / channels;
-        let off = self.next.map(|next| at.ticks_since(next, SAMPLE_RATE));
-        let Some(off) = off.filter(|off| off.abs() <= JUMP) else {
+        let Some((origin, emitted, expected, off)) = self.run.and_then(|(origin, emitted)| {
+            let expected = origin.add_ticks(emitted, SAMPLE_RATE);
+            let off = at.ticks_since(expected, SAMPLE_RATE);
+            (off.saturating_abs() <= JUMP).then_some((origin, emitted, expected, off))
+        }) else {
             self.ahead = 0.0;
-            self.next = Some(at.add_ticks(frames as u64, SAMPLE_RATE));
+            self.run = Some((at, frames as u64));
             return (at, None);
         };
-        let at = self.next.unwrap_or(at);
         self.ahead += (off as f64 - self.ahead) * SMOOTHING;
         let resized = if self.ahead.abs() >= DRIFT && frames >= MIN_FRAMES {
             let step = if self.ahead > 0.0 { 1 } else { -1 };
@@ -58,8 +62,8 @@ impl AudioClock {
             None
         };
         let sent = resized.as_ref().map_or(frames, |s| s.len() / channels);
-        self.next = Some(at.add_ticks(sent as u64, SAMPLE_RATE));
-        (at, resized)
+        self.run = Some((origin, emitted.saturating_add(sent as u64)));
+        (expected, resized)
     }
 }
 
@@ -156,5 +160,28 @@ mod tests {
         assert_eq!(clock.follow(&samples, 2, after), (after, None));
         let next = after.add_ticks(BLOCK as u64, SAMPLE_RATE);
         assert_eq!(clock.follow(&samples, 2, next).0, next);
+    }
+
+    #[test]
+    fn non_divisible_block_sizes_do_not_drift_from_rounding() {
+        // Past the ~1042 s (64/128) and ~4167 s (256/512) thresholds where
+        // chaining `add_ticks` per block used to trigger a spurious resize.
+        let origin = Time::from_nanos(1_000_000_000);
+        for block in [64usize, 128, 256, 512] {
+            let mut clock = AudioClock::default();
+            let samples = vec![0.25; block * 2];
+            let blocks = 5_000 * u64::from(SAMPLE_RATE) / block as u64;
+            for i in 0..blocks {
+                let at = origin.add_ticks(i * block as u64, SAMPLE_RATE);
+                let (placed, resized) = clock.follow(&samples, 2, at);
+                assert_eq!(placed, at, "block size {block}, index {i}");
+                assert!(resized.is_none(), "block size {block}, index {i}");
+            }
+            // A jump resets the origin and stays exact afterwards.
+            let jumped = origin.add_ticks(blocks * block as u64 + 480, SAMPLE_RATE);
+            assert_eq!(clock.follow(&samples, 2, jumped), (jumped, None));
+            let next = jumped.add_ticks(block as u64, SAMPLE_RATE);
+            assert_eq!(clock.follow(&samples, 2, next), (next, None));
+        }
     }
 }

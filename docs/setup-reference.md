@@ -410,7 +410,7 @@ The ISO files' encoder: [`Encoder`]'s fields, but `bit_depth` can be left out (i
 
 | Field | Type | Description |
 |---|---|---|
-| `bit_depth` | integer (optional) | 8 or 10, for every ISO file without a depth of its own (a source's `encoder.bit_depth`). 10-bit HEVC uses the Main 10 profile, which avoids banding in gradients, and captures displays, windows and applications in 10 bits, at more encoder work and bigger files. ProRes is always 10-bit; H.264 can only be 8-bit. A set 8 stays 8 even at the incredible preset. Left out: 8, but 10 at incredible HEVC. Max 255. |
+| `bit_depth` | integer (optional) | 8 or 10, for every ISO file without a depth of its own (a source's `encoder.bit_depth`). 10-bit HEVC uses the Main 10 profile, which avoids banding in gradients, and captures displays, windows and applications in 10 bits, at more encoder work and bigger files. ProRes is always 10-bit; H.264 can only be 8-bit. A set 8 stays 8 even at the incredible preset. Left out: 8, but 10 for ProRes and at incredible HEVC. Max 255. |
 | `codec` (required) | [Codec](#codec) | |
 | `container` | [Container](#container) |  Default `"mov"`. |
 | `quality` | [EncoderQuality](#encoderquality) | A named quality preset, or the original 1–100 constant quality. Ignored by ProRes, which is constant quality. Default `"high"`. |

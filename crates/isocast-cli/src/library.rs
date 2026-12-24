@@ -118,10 +118,9 @@ pub enum LibraryCommand {
 }
 
 pub fn run(kind: LibraryKind, command: LibraryCommand) -> Result<ExitCode> {
-    let mut client = Client::connect_or_launch()?;
     match command {
         LibraryCommand::List { json } => {
-            let library: Library = client.call(Method::Library)?;
+            let library: Library = Client::connect_or_launch()?.call(Method::Library)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&library)?);
             } else {
@@ -135,14 +134,15 @@ pub fn run(kind: LibraryKind, command: LibraryCommand) -> Result<ExitCode> {
             switch,
             json,
         } => {
-            let change: LibraryChange =
-                client.call(Method::LibraryCreate(Box::new(LibraryCreateParams {
+            let change: LibraryChange = Client::connect_or_launch()?.call(
+                Method::LibraryCreate(Box::new(LibraryCreateParams {
                     kind,
                     name,
                     id,
                     copy_of: None,
                     switch,
-                })))?;
+                })),
+            )?;
             print_change(kind, "Made", &change, json)
         }
         LibraryCommand::Duplicate {
@@ -152,28 +152,26 @@ pub fn run(kind: LibraryKind, command: LibraryCommand) -> Result<ExitCode> {
             switch,
             json,
         } => {
-            let change: LibraryChange =
-                client.call(Method::LibraryCreate(Box::new(LibraryCreateParams {
+            let change: LibraryChange = Client::connect_or_launch()?.call(
+                Method::LibraryCreate(Box::new(LibraryCreateParams {
                     kind,
                     name,
                     id: new_id,
                     copy_of: Some(id),
                     switch,
-                })))?;
+                })),
+            )?;
             print_change(kind, "Made", &change, json)
         }
         LibraryCommand::Rename { id, name, json } => {
-            let change: LibraryChange =
-                client.call(Method::LibraryRename(Box::new(LibraryRenameParams {
-                    kind,
-                    id,
-                    name,
-                })))?;
+            let change: LibraryChange = Client::connect_or_launch()?.call(
+                Method::LibraryRename(Box::new(LibraryRenameParams { kind, id, name })),
+            )?;
             print_change(kind, "Renamed", &change, json)
         }
         LibraryCommand::Delete { id, json } => {
-            let change: LibraryChange =
-                client.call(Method::LibraryDelete(LibraryTarget { kind, id }))?;
+            let change: LibraryChange = Client::connect_or_launch()?
+                .call(Method::LibraryDelete(LibraryTarget { kind, id }))?;
             print_change(kind, "Deleted", &change, json)
         }
         LibraryCommand::Switch { id, with, json } => {
@@ -187,7 +185,8 @@ pub fn run(kind: LibraryKind, command: LibraryCommand) -> Result<ExitCode> {
                     profile: Some(id),
                 },
             };
-            let change: LibraryChange = client.call(Method::LibrarySwitch(params))?;
+            let change: LibraryChange =
+                Client::connect_or_launch()?.call(Method::LibrarySwitch(params))?;
             print_change(kind, "Switched to", &change, json)
         }
         LibraryCommand::Import {
@@ -205,7 +204,7 @@ pub fn run(kind: LibraryKind, command: LibraryCommand) -> Result<ExitCode> {
                     let mut params = files::read_import(kind, &file)?;
                     params.name = name;
                     params.switch = switch;
-                    client.call(Method::LibraryImport(Box::new(params)))?
+                    Client::connect_or_launch()?.call(Method::LibraryImport(Box::new(params)))?
                 }
                 (None, Some(obs)) => {
                     let (width, height) = match canvas.as_deref() {
@@ -228,19 +227,23 @@ pub fn run(kind: LibraryKind, command: LibraryCommand) -> Result<ExitCode> {
                         );
                     }
                     let (collection, profile) = match kind {
-                        LibraryKind::Collection => (Some(obs_path(obs)?), obs_profile),
+                        LibraryKind::Collection => {
+                            (Some(crate::client::obs_path(obs)?), obs_profile)
+                        }
                         LibraryKind::Profile => (None, Some(obs)),
                     };
-                    let profile = profile.map(obs_path).transpose()?;
-                    client.call(Method::LibraryImportObs(Box::new(LibraryImportObsParams {
-                        collection,
-                        profile,
-                        name,
-                        width,
-                        height,
-                        switch,
-                        stream_key: obs_stream_key,
-                    })))?
+                    let profile = profile.map(crate::client::obs_path).transpose()?;
+                    Client::connect_or_launch()?.call(Method::LibraryImportObs(Box::new(
+                        LibraryImportObsParams {
+                            collection,
+                            profile,
+                            name,
+                            width,
+                            height,
+                            switch,
+                            stream_key: obs_stream_key,
+                        },
+                    )))?
                 }
                 _ => bail!(
                     "give a file to import (exported from Isocast, or a whole setup), or --obs \
@@ -251,6 +254,15 @@ pub fn run(kind: LibraryKind, command: LibraryCommand) -> Result<ExitCode> {
             print_change(kind, "Imported", &change, json)
         }
         LibraryCommand::Export { id, output, json } => {
+            if let Some(path) = &output
+                && path.exists()
+            {
+                bail!(
+                    "{} already exists; choose another --output or remove it",
+                    path.display()
+                );
+            }
+            let mut client = Client::connect_or_launch()?;
             let id = match id {
                 Some(id) => id,
                 None => {
@@ -268,17 +280,6 @@ pub fn run(kind: LibraryKind, command: LibraryCommand) -> Result<ExitCode> {
             export(&document, output.as_deref(), json)
         }
     }
-}
-
-/// An OBS name or path for the daemon, which runs in another folder: a
-/// file's absolute path, or a name as it is.
-fn obs_path(given: String) -> Result<String> {
-    let path_like = given.contains('/') && !given.starts_with('~');
-    Ok(if Path::new(&given).exists() || path_like {
-        std::path::absolute(&given)?.display().to_string()
-    } else {
-        given
-    })
 }
 
 fn export(document: &LibraryDocument, output: Option<&Path>, json: bool) -> Result<ExitCode> {

@@ -768,6 +768,13 @@ impl Check for ImageMask {
     fn check(&self, path: &str, issues: &mut Issues) {
         if self.path.trim().is_empty() {
             issues.add(format!("{path}.path"), "name the image file");
+        } else if self.path.contains('\0') {
+            issues.add(format!("{path}.path"), "path must not contain NUL bytes");
+        } else if is_device_path(&self.path) {
+            issues.add(
+                format!("{path}.path"),
+                "must be a file path, not a device path",
+            );
         }
         color(issues, path, "color", &self.color);
         within(issues, path, "opacity", self.opacity, 0.0, 1.0);
@@ -787,8 +794,16 @@ pub struct ApplyLut {
 
 impl Check for ApplyLut {
     fn check(&self, path: &str, issues: &mut Issues) {
+        let trimmed = self.path.trim();
         let lower = self.path.to_ascii_lowercase();
-        if !lower.ends_with(".cube") && !lower.ends_with(".png") {
+        if self.path.contains('\0') {
+            issues.add(format!("{path}.path"), "path must not contain NUL bytes");
+        } else if is_device_path(&self.path) {
+            issues.add(
+                format!("{path}.path"),
+                "must be a file path, not a device path",
+            );
+        } else if trimmed.is_empty() || (!lower.ends_with(".cube") && !lower.ends_with(".png")) {
             issues.add(format!("{path}.path"), "must be a .cube or .png LUT");
         }
         within(issues, path, "amount", self.amount, 0.0, 1.0);
@@ -833,40 +848,91 @@ impl Check for ShaderFilter {
     }
 }
 
-/// True when `file` names a Windows UNC network share (`\\server\share`,
-/// `\\?\UNC\...`) or Windows device namespace (`\\.\...`), while still
-/// allowing canonicalized local drive paths (`\\?\C:\...`).
-pub(crate) fn is_unc_or_device_path(file: &str) -> bool {
-    let lower = file.to_ascii_lowercase();
-    if lower.starts_with(r"\\.\")
-        || lower.starts_with("//./")
-        || lower.starts_with(r"\\?\unc\")
-        || lower.starts_with("//?/unc/")
+/// True when any segment of `file` has a reserved Windows DOS device stem
+/// (such as `CON`, `NUL.wgsl`, `COM1`, `LPT9`, `CONIN$`, or `CONOUT$`).
+fn has_dos_device_component(file: &str) -> bool {
+    let rest = file
+        .strip_prefix(r"\\?\")
+        .or_else(|| file.strip_prefix("//?/"))
+        .unwrap_or(file);
+    let rest = match rest.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &rest[2..],
+        _ => rest,
+    };
+    rest.split(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .any(|seg| {
+            let name = seg.split(':').next().unwrap_or(seg);
+            crate::is_reserved_device_name(name)
+        })
+}
+
+/// True when `file` names a Windows device namespace (`\\.\`, `\??\`, `\\??\`,
+/// or non-drive/non-UNC `\\?\...`) or a reserved DOS device stem. Allows
+/// ordinary UNC shares (`\\server\share`, `\\?\UNC\...`) for local asset
+/// filters that may read from a NAS.
+fn is_device_path(file: &str) -> bool {
+    let norm = file.replace('/', "\\");
+    if norm.starts_with(r"\\.\")
+        || norm.starts_with(r"\??\")
+        || norm.starts_with(r"\\??\")
+        || matches!(norm.as_str(), r"\\." | r"\\?" | r"\??")
     {
         return true;
     }
-    if let Some(rest) = file.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        let is_local_drive = bytes.first().is_some_and(u8::is_ascii_alphabetic)
-            && bytes.get(1) == Some(&b':')
-            && matches!(bytes.get(2), Some(b'\\' | b'/'));
-        return !is_local_drive;
-    }
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        if matches!(
-            std::path::Path::new(file).components().next(),
-            Some(Component::Prefix(prefix))
-                if matches!(
-                    prefix.kind(),
-                    Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
-                )
-        ) {
+    if let Some(rest) = norm.strip_prefix(r"\\?\") {
+        let is_local_drive = matches!(
+            rest.as_bytes(),
+            [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()
+        );
+        let is_unc = rest
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"unc\"));
+        if !is_local_drive && !is_unc {
             return true;
         }
     }
-    file.starts_with(r"\\")
+    has_dos_device_component(&norm)
+}
+
+/// True when `file` names a Windows UNC network share (`\\server\share`,
+/// `//server/share`, `\\?\UNC\...`), Windows device namespace (`\\.\...`,
+/// `\??\...`, `\\??\...`, `\\?\GLOBALROOT\...`), or a DOS device stem, while
+/// still allowing canonicalized local drive paths (`\\?\C:\...`).
+pub(crate) fn is_unc_or_device_path(file: &str) -> bool {
+    if is_device_path(file) {
+        return true;
+    }
+    if let Some(rest) = file.strip_prefix(r"\\?\") {
+        let is_local_drive = matches!(
+            rest.as_bytes(),
+            [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()
+        );
+        return !is_local_drive;
+    }
+    matches!(file.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..])
+        || has_windows_unc_or_device_prefix(file)
+}
+
+#[cfg(windows)]
+fn has_windows_unc_or_device_prefix(file: &str) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(
+        std::path::Path::new(file).components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(..)
+                    | Prefix::VerbatimUNC(..)
+                    | Prefix::Verbatim(..)
+                    | Prefix::DeviceNS(..)
+            )
+    )
+}
+
+#[cfg(not(windows))]
+fn has_windows_unc_or_device_prefix(_file: &str) -> bool {
+    false
 }
 
 /// True when `file` contains any parent directory traversal segment (`..`),

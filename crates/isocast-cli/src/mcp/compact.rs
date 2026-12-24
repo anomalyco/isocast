@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use isocast_protocol::CanvasId;
 use isocast_protocol::agent::MAX_BY_CHARS;
@@ -148,9 +148,9 @@ pub fn compact_tools() -> Vec<Tool> {
             }),
             ToolAnnotations::new()
                 .read_only(false)
-                .destructive(false)
+                .destructive(true)
                 .idempotent(false)
-                .open_world(false),
+                .open_world(true),
         ),
         make_tool(
             "snapshot",
@@ -268,7 +268,7 @@ pub fn compact_tools() -> Vec<Tool> {
             }),
             ToolAnnotations::new()
                 .read_only(false)
-                .destructive(false)
+                .destructive(true)
                 .idempotent(false)
                 .open_world(false),
         ),
@@ -684,18 +684,16 @@ impl CompactServer {
                  use `run` with `isocast.wait(...)` for events or `snapshot`/`frame` for pictures"
             ));
         }
+        check_agent_may_call(&method, params.params.as_ref())?;
         // The same checks, pictures and `look` as the tool gives: an agent that
         // came this way would never see what it made. `live` steps stay plain.
         if let Some(fields) = for_apply_tool(&method, params.params.as_ref()) {
-            check_agent_may_call(&method, params.params.as_ref())?;
             return self.handle_apply(fields).await;
         }
         let by = self.caller_by();
         let rpc_params = params.params;
-        let mut val = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-            let mut client = Client::connect_or_launch().map_err(|e| format!("{e:#}"))?;
-            client.set_by(&by);
-            call_engine_for_mcp(&mut client, &method, rpc_params, None)
+        let mut val = tokio::task::spawn_blocking(move || {
+            invoke_engine_for_mcp(&by, &method, rpc_params, None)
         })
         .await
         .map_err(|e| format!("{e}"))??;
@@ -729,20 +727,20 @@ impl CompactServer {
             ct.cancelled().await;
             cancel_watcher.store(true, Ordering::SeqCst);
         });
+        let _cancel_guard = RunCancelGuard {
+            cancel: cancel.clone(),
+            task: cancel_task,
+        };
 
         let bridge = Arc::new(DaemonBridge {
             by: self.caller_by(),
         });
         let code = params.code;
         let timeout = Duration::from_secs_f64(timeout_secs);
-        let cancel_run = cancel.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            js::execute_script(&code, timeout, cancel_run, bridge)
-        })
-        .await
-        .map_err(|e| format!("{e}"))?;
-
-        cancel_task.abort();
+        let outcome =
+            tokio::task::spawn_blocking(move || js::execute_script(&code, timeout, cancel, bridge))
+                .await
+                .map_err(|e| format!("{e}"))?;
 
         match outcome {
             Ok(output) => {
@@ -751,6 +749,20 @@ impl CompactServer {
             }
             Err(err) => Err(err.to_string()),
         }
+    }
+}
+
+/// Cancels an in-flight `run` script and aborts its cancellation watcher when
+/// `handle_run` returns or its future is dropped on disconnect.
+struct RunCancelGuard {
+    cancel: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RunCancelGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.task.abort();
     }
 }
 
@@ -979,72 +991,355 @@ pub(crate) fn check_undo_ownership(
     ))
 }
 
-/// Methods that decide who or what may control the engine, publish
-/// something, or show viewers an app someone hid from them. (While nothing
-/// records or streams, `apply` can take one off the list too.) With `--tools all` each is its own tool, with its own approval;
-/// behind `call` and `run`, one approval would cover them all.
+/// Methods that decide who or what may control the engine, change host
+/// software/logging, shut down unconditionally, trigger arbitrary hotkeys,
+/// publish or overwrite externally, or reveal something a person hid. Behind
+/// `call` and `run`, one approval would cover them all; where `--tools all`
+/// exposes one, it is its own tool with its own approval.
 const PERSON_ONLY: &[&str] = &[
     "remote_enable",
+    "remote_disable",
     "remote_pair_begin",
     "remote_pair_finish",
+    "remote_revoke",
     "websocket_enable",
+    "websocket_disable",
     "folder_roots_set",
     "plugin_add",
+    "plugin_remove",
     "plugin_set_enabled",
+    "virtual_camera_install",
+    "virtual_camera_remove",
+    "hotkeys_input",
+    "debug_set",
+    "shutdown",
     "unhide_app",
 ];
 
+/// Exhaustive classification of [`Method`] for compact `call`/`run`, so any
+/// newly added variant must be placed here. Returns the qualifier for the
+/// refusal message when the call is reserved for a person.
+fn person_only_method(method: &Method) -> Option<&'static str> {
+    match method {
+        Method::RemoteEnable(_)
+        | Method::RemoteDisable
+        | Method::RemotePairBegin
+        | Method::RemotePairFinish
+        | Method::RemoteRevoke(_)
+        | Method::WebsocketEnable(_)
+        | Method::WebsocketDisable
+        | Method::FolderRootsSet(_)
+        | Method::PluginAdd(_)
+        | Method::PluginRemove(_)
+        | Method::PluginSetEnabled(_)
+        | Method::VirtualCameraInstall
+        | Method::VirtualCameraRemove
+        | Method::HotkeysInput(_)
+        | Method::DebugSet(_)
+        | Method::Shutdown
+        | Method::UnhideApp(_) => Some(""),
+        Method::BugReport(p) if p.submit => Some(" with submit"),
+        Method::Cover(p) if !p.on => Some(" with on: false"),
+        Method::LibraryImportObs(p) if p.stream_key => Some(" with stream_key"),
+        Method::SpeedTest(p) if p.allow_live => Some(" with allow_live"),
+        Method::TakeExportNle(p) if p.replace => Some(" with replace"),
+        Method::Status
+        | Method::Devices
+        | Method::Get(_)
+        | Method::Plan(_)
+        | Method::Apply(_)
+        | Method::HistoryList(_)
+        | Method::HistoryDiff(_)
+        | Method::HistoryRestore(_)
+        | Method::HistoryCheckpoint(_)
+        | Method::HistoryUndo(_)
+        | Method::Watch(_)
+        | Method::Start(_)
+        | Method::Stop(_)
+        | Method::RequestStop(_)
+        | Method::Split
+        | Method::Pause
+        | Method::Resume
+        | Method::Marker { .. }
+        | Method::RefreshBrowser { .. }
+        | Method::SwitchScene { .. }
+        | Method::Preview { .. }
+        | Method::Take { .. }
+        | Method::Doctor(_)
+        | Method::Tune(_)
+        | Method::Snapshot(_)
+        | Method::Frame(_)
+        | Method::Frames(_)
+        | Method::SharedFrames(_)
+        | Method::Engine { .. }
+        | Method::ImportObs(_)
+        | Method::InitSetup(_)
+        | Method::Permissions
+        | Method::RequestPermissions(_)
+        | Method::OpenPermissionSettings { .. }
+        | Method::StreamStart(_)
+        | Method::StreamStop(_)
+        | Method::StreamKeySet(_)
+        | Method::StreamKeyClear(_)
+        | Method::StreamDestinationAdd(_)
+        | Method::StreamDestinationRemove { .. }
+        | Method::StreamDestinationSet(_)
+        | Method::CanvasAdd(_)
+        | Method::CanvasSet(_)
+        | Method::CanvasRemove { .. }
+        | Method::Library
+        | Method::LibraryGet(_)
+        | Method::LibraryCreate(_)
+        | Method::LibraryRename(_)
+        | Method::LibraryDelete(_)
+        | Method::LibrarySwitch(_)
+        | Method::LibraryImport(_)
+        | Method::LibraryImportObs(_)
+        | Method::PluginList
+        | Method::DataGet(_)
+        | Method::DataSet(_)
+        | Method::DataDelete(_)
+        | Method::BugReport(_)
+        | Method::Logs(_)
+        | Method::ReportFile(_)
+        | Method::HotkeysGet
+        | Method::HotkeysSet(_)
+        | Method::HotkeysActions
+        | Method::VirtualCameraStart
+        | Method::VirtualCameraStop
+        | Method::VirtualCameraStatus
+        | Method::EncoderOptions
+        | Method::ClearPreview
+        | Method::ShutdownIfIdle
+        | Method::DebugStatus
+        | Method::ListProjects(_)
+        | Method::RenameProject(_)
+        | Method::EstimateCapacity(_)
+        | Method::ObsDiscover(_)
+        | Method::SpeedTest(_)
+        | Method::Optimize(_)
+        | Method::ReplayStart(_)
+        | Method::ReplayStop(_)
+        | Method::ReplaySave(_)
+        | Method::ReplayStatus(_)
+        | Method::WebsocketStatus
+        | Method::RemoteStatus
+        | Method::RemoteClients
+        | Method::ClearCanvasPreview { .. }
+        | Method::ProjectorOpen(_)
+        | Method::ProjectorClose(_)
+        | Method::ProjectorList
+        | Method::ProjectorPlace(_)
+        | Method::MachineProfile
+        | Method::MachineCalibrate
+        | Method::MachineCancel
+        | Method::GpuAdapter
+        | Method::Hello
+        | Method::FolderRoots
+        | Method::TakeExportNle(_)
+        | Method::FilesRoots
+        | Method::FilesList(_)
+        | Method::WhepOffer(_)
+        | Method::WhepClose
+        | Method::ScreenPick(_)
+        | Method::HideApp(_)
+        | Method::TemplateList
+        | Method::ShowList(_)
+        | Method::ShowGet(_)
+        | Method::ShowChapters(_)
+        | Method::TemplateApply(_)
+        | Method::Overview
+        | Method::ApplyChecked(_)
+        | Method::CueSet(_)
+        | Method::CueList
+        | Method::CueCancel(_)
+        | Method::CueHold(_)
+        | Method::Cover(_)
+        | Method::MouseZoom(_)
+        | Method::ChatRead(_) => None,
+    }
+}
+
+fn all_tools_name(method: &str) -> &str {
+    match method {
+        "plugin_add" => "add_plugin",
+        "plugin_remove" => "remove_plugin",
+        "debug_set" => "developer_mode",
+        "library_import_obs" => "import_obs_collection_or_profile",
+        "speed_test" => "test_upload_speed",
+        "take_export_nle" => "export_take_nle",
+        other => other,
+    }
+}
+
+fn person_only_error(method: &str, suffix: &str) -> String {
+    let tool = all_tools_name(method);
+    if super::has_all_tool(tool) {
+        let which = if tool == method {
+            "it is a tool of its own".to_string()
+        } else {
+            format!("`{tool}` is a tool of its own")
+        };
+        format!(
+            "`{method}`{suffix} is a person's decision, so it isn't available here. Ask them to \
+             do it in Isocast or with the `isocast` command, or to start this server with \
+             `isocast mcp --tools all`, where {which}"
+        )
+    } else {
+        format!(
+            "`{method}`{suffix} is a person's decision, so it isn't available here. Ask them to \
+             do it in Isocast or with the `isocast` command"
+        )
+    }
+}
+
 fn check_agent_may_call(method: &str, params: Option<&Value>) -> Result<(), String> {
-    let submits =
-        method == "bug_report" && params.and_then(|p| p.get("submit")) == Some(&Value::Bool(true));
-    if PERSON_ONLY.contains(&method) || submits {
-        return Err(format!(
-            "`{method}`{} is a person's decision, so it isn't available here. Ask them to do it \
-             in Isocast or with the `isocast` command, or to start this server with \
-             `isocast mcp --tools all`, where it is a tool of its own",
-            if submits { " with submit" } else { "" }
-        ));
+    if PERSON_ONLY.contains(&method) {
+        return Err(person_only_error(method, ""));
+    }
+    let flag = |key: &str| params.and_then(|p| p.get(key)).and_then(Value::as_bool);
+    let suffix = match method {
+        "bug_report" if flag("submit") == Some(true) => Some(" with submit"),
+        "cover" if flag("on") == Some(false) => Some(" with on: false"),
+        "library_import_obs" if flag("stream_key") == Some(true) => Some(" with stream_key"),
+        "speed_test" if flag("allow_live") == Some(true) => Some(" with allow_live"),
+        "take_export_nle" if flag("replace") == Some(true) => Some(" with replace"),
+        _ => None,
+    };
+    if let Some(suffix) = suffix {
+        return Err(person_only_error(method, suffix));
+    }
+    // Skip cloning large setup-carrying methods already allowed in
+    // `person_only_method`, and `status` (which accepts compact-only `detail`).
+    if !matches!(
+        method,
+        "apply" | "apply_checked" | "plan" | "start" | "status"
+    ) {
+        let mut envelope = Map::new();
+        envelope.insert("method".into(), Value::String(method.to_string()));
+        if let Some(p) = params {
+            envelope.insert("params".into(), p.clone());
+        }
+        if let Ok(parsed) = serde_json::from_value::<Method>(Value::Object(envelope))
+            && let Some(suffix) = person_only_method(&parsed)
+        {
+            return Err(person_only_error(method, suffix));
+        }
     }
     Ok(())
 }
 
+fn parse_status_detail(params: Option<&Value>) -> Result<bool, String> {
+    let Some(p) = params.filter(|p| !p.is_null()) else {
+        return Ok(false);
+    };
+    reject_unknown_keys(p, &["detail"])?;
+    match p.get("detail") {
+        Some(d) => d
+            .as_bool()
+            .ok_or_else(|| "detail: expected boolean".to_string()),
+        None => Ok(false),
+    }
+}
+
+/// Default wait for `shutdown_if_idle`: matches `isocast-client`'s handoff wait
+/// so graceful teardown finishes before the socket is dropped.
+const SHUTDOWN_IF_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn shutdown_if_idle_for_mcp(
+    by: &str,
+    params: Option<&Value>,
+    deadline: Option<Instant>,
+) -> Result<Value, String> {
+    if let Some(p) = params.filter(|p| !p.is_null()) {
+        if !p.is_object() {
+            return Err("params: `shutdown_if_idle` takes no parameters".into());
+        }
+        reject_unknown_keys(p, &[])?;
+    }
+    if !isocast_client::Engine::selected()
+        .map_err(|e| format!("{e:#}"))?
+        .is_local()
+    {
+        return Err("shutdown_if_idle is local-only; change this on the engine machine".into());
+    }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err("timed out before calling `shutdown_if_idle`".into());
+    }
+    // Never launch a stopped daemon only to ask it to shut down.
+    let Some(mut client) = Client::connect().map_err(|e| format!("{e:#}"))? else {
+        return Ok(Value::Null);
+    };
+    client.set_by(by);
+    let rpc_deadline = deadline.unwrap_or_else(|| Instant::now() + SHUTDOWN_IF_IDLE_TIMEOUT);
+    client
+        .call_value_until("shutdown_if_idle", None, rpc_deadline)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Check agent policy and route `shutdown_if_idle` before connecting, then
+/// invoke `method` on `isocastd`. Shared by compact `call` and `run`.
+pub(crate) fn invoke_engine_for_mcp(
+    by: &str,
+    method: &str,
+    params: Option<Value>,
+    deadline: Option<Instant>,
+) -> Result<Value, String> {
+    check_agent_may_call(method, params.as_ref())?;
+    if method == "shutdown_if_idle" {
+        return shutdown_if_idle_for_mcp(by, params.as_ref(), deadline);
+    }
+    let status_detail = if method == "status" {
+        Some(parse_status_detail(params.as_ref())?)
+    } else {
+        None
+    };
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(format!("timed out before calling `{method}`"));
+    }
+    let mut client = Client::connect_or_launch().map_err(|e| format!("{e:#}"))?;
+    client.set_by(by);
+    call_engine_for_mcp(&mut client, method, params, status_detail, deadline)
+}
+
 /// Shared MCP RPC call wrapper for `call` and `run`: makes `status` compact by
 /// default unless `{ detail: true }` is passed.
-pub(crate) fn call_engine_for_mcp(
+fn call_engine_for_mcp(
     client: &mut Client,
     method: &str,
     mut params: Option<Value>,
-    deadline: Option<std::time::Instant>,
+    status_detail: Option<bool>,
+    deadline: Option<Instant>,
 ) -> Result<Value, String> {
-    check_agent_may_call(method, params.as_ref())?;
     // An agent signs as itself (the envelope's label), never as someone else.
     if matches!(method, "apply" | "apply_checked")
         && let Some(Value::Object(fields)) = &mut params
     {
         fields.remove("by");
     }
-    if method == "status" {
-        let mut detail = false;
-        if let Some(p) = &params
-            && !p.is_null()
-        {
-            reject_unknown_keys(p, &["detail"])?;
-            if let Some(d) = p.get("detail") {
-                detail = d
-                    .as_bool()
-                    .ok_or_else(|| "detail: expected boolean".to_string())?;
-            }
-        }
-        let full = match deadline {
+    if let Some(detail) = status_detail {
+        let mut full = match deadline {
             Some(d) => client.call_value_until("status", None, d),
             None => client.call_value("status", None),
         }
         .map_err(|e| format!("{e:#}"))?;
-        return Ok(if detail {
-            full
-        } else {
-            compact_status_value(full)
-        });
+        let handoff = client.handoff_warning().map(str::to_string);
+        if detail {
+            if let Some(warning) = handoff
+                && full.is_object()
+                && (full["diagnostics"].is_null() || full["diagnostics"].is_object())
+            {
+                full["diagnostics"]["handoff_warning"] = Value::String(warning);
+            }
+            return Ok(full);
+        }
+        let mut short = compact_status_value(full);
+        if let Some(warning) = handoff
+            && let Some(obj) = short.as_object_mut()
+        {
+            obj.insert("handoff_warning".into(), Value::String(warning));
+        }
+        return Ok(short);
     }
     let mut reply = match deadline {
         Some(d) => client.call_value_until(method, params, d),
@@ -1076,12 +1371,21 @@ pub(crate) fn compact_status_value(full: Value) -> Value {
         "revision",
         "last_error",
         "load_warning",
-        "history_error",
         "chat",
     ] {
         if let Some(v) = obj.get(key)
             && !v.is_null()
         {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    for key in [
+        "audio_alerts",
+        "interrupted",
+        "interrupted_streams",
+        "zoomed",
+    ] {
+        if let Some(v) = obj.get(key).filter(|v| is_notable(v)) {
             out.insert(key.into(), v.clone());
         }
     }
@@ -1111,53 +1415,62 @@ pub(crate) fn compact_status_value(full: Value) -> Value {
                 compact_live.insert(k.into(), v.clone());
             }
         }
+        if let Some(v) = live.get("handover").filter(|v| is_notable(v)) {
+            compact_live.insert("handover".into(), v.clone());
+        }
+        if let Some(v) = live.get("video_recovery").filter(|v| has_video_recovery(v)) {
+            compact_live.insert("video_recovery".into(), v.clone());
+        }
         if let Some(files) = live.get("files").and_then(Value::as_array) {
             let short_files: Vec<Value> = files
                 .iter()
                 .map(|f| {
-                    json!({
-                        "source": f.get("source"),
-                        "frames": f.get("frames"),
-                        "dropped_frames": f.get("dropped_frames"),
-                    })
+                    let mut m = Map::new();
+                    for k in ["source", "frames", "dropped_frames"] {
+                        m.insert(k.into(), f.get(k).cloned().unwrap_or(Value::Null));
+                    }
+                    if f.get("output_active") == Some(&Value::Bool(false)) {
+                        m.insert("output_active".into(), Value::Bool(false));
+                    }
+                    if let Some(v) = f.get("audio_dropouts").filter(|v| is_notable(v)) {
+                        m.insert("audio_dropouts".into(), v.clone());
+                    }
+                    Value::Object(m)
                 })
                 .collect();
             compact_live.insert("files".into(), Value::Array(short_files));
         }
         out.insert("live".into(), Value::Object(compact_live));
     }
-    let compact_streams = |key: &str, out: &mut Map<String, Value>| {
+    for key in ["streams", "vertical_streams"] {
         if let Some(list) = obj.get(key).and_then(Value::as_array)
             && !list.is_empty()
         {
-            let short: Vec<Value> = list
-                .iter()
-                .map(|s| {
-                    let mut m = Map::new();
-                    for f in [
-                        "id",
-                        "canvas",
-                        "service",
-                        "enabled",
-                        "state",
-                        "key_set",
-                        "last_error",
-                        "vod_warning",
-                    ] {
-                        if let Some(v) = s.get(f)
-                            && !v.is_null()
-                        {
-                            m.insert(f.into(), v.clone());
-                        }
-                    }
-                    Value::Object(m)
-                })
-                .collect();
-            out.insert(key.into(), Value::Array(short));
+            out.insert(key.into(), Value::Array(compact_stream_list(list)));
         }
-    };
-    compact_streams("streams", &mut out);
-    compact_streams("vertical_streams", &mut out);
+    }
+    if let Some(canvases) = obj.get("canvases").and_then(Value::as_array)
+        && !canvases.is_empty()
+    {
+        let short: Vec<Value> = canvases
+            .iter()
+            .map(|c| {
+                let mut m = Map::new();
+                for f in ["id", "name", "scene", "preview", "follow_main", "recorded"] {
+                    if let Some(v) = c.get(f).filter(|v| !v.is_null()) {
+                        m.insert(f.into(), v.clone());
+                    }
+                }
+                if let Some(list) = c.get("streams").and_then(Value::as_array)
+                    && !list.is_empty()
+                {
+                    m.insert("streams".into(), Value::Array(compact_stream_list(list)));
+                }
+                Value::Object(m)
+            })
+            .collect();
+        out.insert("canvases".into(), Value::Array(short));
+    }
     if let Some(last) = obj.get("last").and_then(Value::as_object) {
         let mut short_last = Map::new();
         for k in ["folder", "duration_seconds", "warnings", "errors"] {
@@ -1165,16 +1478,23 @@ pub(crate) fn compact_status_value(full: Value) -> Value {
                 short_last.insert(k.into(), v.clone());
             }
         }
+        if let Some(v) = last.get("video_recovery").filter(|v| has_video_recovery(v)) {
+            short_last.insert("video_recovery".into(), v.clone());
+        }
         if let Some(files) = last.get("files").and_then(Value::as_array) {
             let short_files: Vec<Value> = files
                 .iter()
                 .map(|f| {
-                    json!({
-                        "source": f.get("source"),
-                        "path": f.get("path"),
-                        "frames": f.get("frames"),
-                        "dropped_frames": f.get("dropped_frames"),
-                    })
+                    let mut m = Map::new();
+                    for k in ["source", "path", "frames", "dropped_frames"] {
+                        m.insert(k.into(), f.get(k).cloned().unwrap_or(Value::Null));
+                    }
+                    for k in ["audio_dropouts", "audio_stops"] {
+                        if let Some(v) = f.get(k).filter(|v| is_notable(v)) {
+                            m.insert(k.into(), v.clone());
+                        }
+                    }
+                    Value::Object(m)
                 })
                 .collect();
             short_last.insert("files".into(), Value::Array(short_files));
@@ -1182,12 +1502,74 @@ pub(crate) fn compact_status_value(full: Value) -> Value {
         out.insert("last".into(), Value::Object(short_last));
     }
     if let Some(sf) = obj.get("setup_file").and_then(Value::as_object)
-        && (sf.get("load_error").is_some() || sf.get("save_error").is_some())
+        && ["load_error", "save_error", "history_error"]
+            .iter()
+            .any(|k| sf.get(*k).is_some_and(is_notable))
     {
         out.insert("setup_file".into(), Value::Object(sf.clone()));
     }
     out.insert("detail_available".into(), Value::Bool(true));
     Value::Object(out)
+}
+
+fn compact_stream_list(list: &[Value]) -> Vec<Value> {
+    list.iter()
+        .map(|s| {
+            let mut m = Map::new();
+            for f in [
+                "id",
+                "canvas",
+                "service",
+                "enabled",
+                "state",
+                "key_set",
+                "last_error",
+                "vod_warning",
+            ] {
+                if let Some(v) = s.get(f)
+                    && !v.is_null()
+                {
+                    m.insert(f.into(), v.clone());
+                }
+            }
+            for f in [
+                "dropped_frames",
+                "outage_frames",
+                "outage_seconds",
+                "audio_dropouts",
+                "bitrate_warning",
+                "vod_track",
+                "congestion",
+                "reconnects",
+                "key_problem",
+            ] {
+                if let Some(v) = s.get(f).filter(|v| is_notable(v)) {
+                    m.insert(f.into(), v.clone());
+                }
+            }
+            Value::Object(m)
+        })
+        .collect()
+}
+
+fn is_notable(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn has_video_recovery(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return is_notable(v);
+    };
+    ["incident_count", "history_limited", "incidents"]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(is_notable))
 }
 
 fn value_to_tool_result(val: &mut Value) -> Result<CallToolResult, String> {
@@ -1335,7 +1717,23 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .destructive_hint,
-            Some(false)
+            Some(true)
+        );
+        assert_eq!(
+            by_name("apply")
+                .annotations
+                .as_ref()
+                .unwrap()
+                .open_world_hint,
+            Some(true)
+        );
+        assert_eq!(
+            by_name("history")
+                .annotations
+                .as_ref()
+                .unwrap()
+                .destructive_hint,
+            Some(true)
         );
 
         // Check `apply.patch` description <= 600 bytes with core shapes.
@@ -1610,14 +2008,134 @@ mod tests {
     }
 
     #[test]
+    fn compact_status_keeps_health_problems_only_when_notable() {
+        let healthy = compact_status_value(json!({
+            "state": "recording",
+            "audio_alerts": [],
+            "live": {
+                "elapsed_seconds": 5.0,
+                "handover": false,
+                "video_recovery": { "incident_count": 0, "history_limited": false, "incidents": [] },
+                "files": [{ "source": "cam", "frames": 300, "dropped_frames": 0, "output_active": true, "audio_dropouts": 0 }]
+            },
+            "streams": [{
+                "id": "main", "state": "live", "dropped_frames": 0, "outage_frames": 0,
+                "outage_seconds": 0.0, "audio_dropouts": 0, "congestion": 0.0,
+                "reconnects": 0, "vod_track": false, "key_problem": null
+            }],
+            "setup_file": { "path": "/x.toml", "load_error": null, "save_error": null, "history_error": null }
+        }));
+        assert!(healthy.get("audio_alerts").is_none());
+        assert!(healthy["live"].get("handover").is_none());
+        assert!(healthy["live"].get("video_recovery").is_none());
+        assert!(healthy["live"]["files"][0].get("output_active").is_none());
+        assert!(healthy["live"]["files"][0].get("audio_dropouts").is_none());
+        assert!(healthy["streams"][0].get("dropped_frames").is_none());
+        assert!(healthy["streams"][0].get("congestion").is_none());
+        assert!(healthy["streams"][0].get("key_problem").is_none());
+        assert!(healthy.get("setup_file").is_none());
+
+        let troubled = compact_status_value(json!({
+            "state": "recording",
+            "audio_alerts": [{ "kind": "muted_mic", "source": "mic" }],
+            "live": {
+                "elapsed_seconds": 9.0,
+                "handover": true,
+                "video_recovery": { "incident_count": 1, "history_limited": false, "incidents": [] },
+                "files": [{ "source": "cam", "frames": 10, "dropped_frames": 2, "output_active": false, "audio_dropouts": 3 }]
+            },
+            "last": {
+                "folder": "/r",
+                "files": [{ "source": "cam", "path": "/r/cam.mp4", "frames": 10, "dropped_frames": 0, "audio_dropouts": 1, "audio_stops": [{ "source": "mic" }] }]
+            },
+            "streams": [{
+                "id": "main", "state": "reconnecting", "dropped_frames": 4, "outage_frames": 7,
+                "outage_seconds": 1.5, "audio_dropouts": 2, "bitrate_warning": "high",
+                "vod_track": true, "congestion": 0.6, "reconnects": 1, "key_problem": "locked"
+            }],
+            "setup_file": { "path": "/x.toml", "history_error": "disk full" }
+        }));
+        assert_eq!(troubled["audio_alerts"].as_array().unwrap().len(), 1);
+        assert_eq!(troubled["live"]["handover"], true);
+        assert_eq!(troubled["live"]["video_recovery"]["incident_count"], 1);
+        assert_eq!(troubled["live"]["files"][0]["output_active"], false);
+        assert_eq!(troubled["live"]["files"][0]["audio_dropouts"], 3);
+        assert_eq!(troubled["last"]["files"][0]["audio_dropouts"], 1);
+        assert_eq!(
+            troubled["last"]["files"][0]["audio_stops"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let s = &troubled["streams"][0];
+        assert_eq!(s["dropped_frames"], 4);
+        assert_eq!(s["outage_frames"], 7);
+        assert_eq!(s["outage_seconds"], 1.5);
+        assert_eq!(s["audio_dropouts"], 2);
+        assert_eq!(s["bitrate_warning"], "high");
+        assert_eq!(s["vod_track"], true);
+        assert_eq!(s["congestion"], 0.6);
+        assert_eq!(s["reconnects"], 1);
+        assert_eq!(s["key_problem"], "locked");
+        assert_eq!(troubled["setup_file"]["history_error"], "disk full");
+    }
+
+    #[test]
     fn methods_that_let_others_in_stay_with_the_person() {
+        let known = isocast_protocol::api::method_names();
         for method in PERSON_ONLY {
+            assert!(known.iter().any(|m| m == method), "unknown method {method}");
             let error = check_agent_may_call(method, None).unwrap_err();
-            assert!(error.contains("--tools all"), "{error}");
+            assert!(error.contains("person's decision"), "{error}");
+            let has_tool = !matches!(*method, "plugin_set_enabled" | "shutdown");
+            assert_eq!(error.contains("--tools all"), has_tool, "{method}: {error}");
         }
-        let submit = json!({ "submit": true });
-        assert!(check_agent_may_call("bug_report", Some(&submit)).is_err());
-        assert!(check_agent_may_call("bug_report", Some(&json!({}))).is_ok());
+        for (method, blocked, allowed) in [
+            ("bug_report", json!({ "submit": true }), json!({})),
+            (
+                "cover",
+                json!({ "on": false }),
+                json!({ "on": true, "reason": "key" }),
+            ),
+            (
+                "library_import_obs",
+                json!({ "stream_key": true }),
+                json!({ "stream_key": false }),
+            ),
+            (
+                "speed_test",
+                json!({ "allow_live": true }),
+                json!({ "allow_live": false }),
+            ),
+            (
+                "take_export_nle",
+                json!({ "replace": true }),
+                json!({ "replace": false }),
+            ),
+        ] {
+            let err = check_agent_may_call(method, Some(&blocked)).unwrap_err();
+            assert!(err.contains("--tools all"), "{method}: {err}");
+            assert!(
+                check_agent_may_call(method, Some(&allowed)).is_ok(),
+                "{method}"
+            );
+        }
         assert!(check_agent_may_call("stream_start", None).is_ok());
+        assert!(check_agent_may_call("shutdown_if_idle", None).is_ok());
+
+        // Policy, param, and deadline checks run before connecting to isocastd.
+        assert!(invoke_engine_for_mcp("mcp:t", "shutdown", None, None).is_err());
+        assert!(
+            invoke_engine_for_mcp("mcp:t", "shutdown_if_idle", Some(json!({ "x": 1 })), None)
+                .is_err()
+        );
+        assert!(
+            invoke_engine_for_mcp("mcp:t", "shutdown_if_idle", None, Some(Instant::now())).is_err()
+        );
+        assert!(
+            invoke_engine_for_mcp("mcp:t", "status", Some(json!({ "detail": "yes" })), None)
+                .is_err()
+        );
     }
 }

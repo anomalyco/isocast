@@ -1,6 +1,6 @@
 //! A camera is an independent, bounded output. Its worker never blocks a
 //! compositor, recording or stream. There is no work while it is off.
-use parking_lot::Mutex;
+use super::Lock as Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -94,8 +94,13 @@ impl VirtualCamera {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while self.status().state == VirtualCameraState::Starting {
             if std::time::Instant::now() >= deadline {
-                self.stop.store(true, Ordering::Release);
-                self.fail_timeout("virtual_camera: startup exceeded 3 seconds");
+                let mut status = self.status.lock();
+                if status.state == VirtualCameraState::Starting {
+                    self.stop.store(true, Ordering::Release);
+                    self.timed_out.store(true, Ordering::Release);
+                    status.state = VirtualCameraState::Failed;
+                    status.last_error = Some("virtual_camera: startup exceeded 3 seconds".into());
+                }
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -197,16 +202,19 @@ pub(super) fn start<P: Platform>(
                         let draw = (!P::CAMERA_IS_MONITOR)
                             .then(|| Draw::new(&platform, size))
                             .transpose()?;
-                        if stop.load(Ordering::Acquire) {
-                            return Ok(());
-                        }
-                        {
+                        let started = {
                             let mut status = status.lock();
+                            if stop.load(Ordering::Acquire)
+                                || status.state != VirtualCameraState::Starting
+                            {
+                                return Ok(());
+                            }
                             status.transport = sink.transport().into();
                             status.destination = sink.destination().map(str::to_owned);
                             status.state = VirtualCameraState::Running;
-                        }
-                        on_change(status.lock().clone());
+                            status.clone()
+                        };
+                        on_change(started);
                         // At most three scene draws and three camera draws
                         // in flight. Both wake this worker as soon as ready.
                         let (completed, ready) = sync_channel(6);
@@ -218,6 +226,7 @@ pub(super) fn start<P: Platform>(
                             size,
                             cover,
                             camera,
+                            last_sent: None,
                         };
                         let result = loop {
                             let result = isocast_diagnostics::contain("camera GPU draw", || {
@@ -290,6 +299,7 @@ struct Running(Arc<CameraCover>);
 
 impl Running {
     fn new(camera: Arc<CameraCover>) -> Self {
+        camera.shown.store(0, Ordering::SeqCst);
         camera.running.store(true, Ordering::SeqCst);
         Self(camera)
     }
@@ -309,13 +319,16 @@ struct Output<P: Platform> {
     size: (u32, u32),
     cover: Arc<Cover>,
     camera: Arc<CameraCover>,
+    last_sent: Option<(Time, Option<u64>)>,
 }
 
 impl<P: Platform> Output<P> {
-    /// The cover is on and no covered picture has been sent yet: nothing
-    /// else may be, not even the last picture again.
+    /// The cover is on without a covered picture sent yet, or the last sent
+    /// picture was invalidated by a cover toggle (including a quick on/off):
+    /// nothing stale may be repeated.
     fn hiding(&self) -> bool {
-        self.cover.is_on() && self.camera.shown.load(Ordering::SeqCst) < self.cover.times()
+        (self.cover.is_on() && self.camera.shown.load(Ordering::SeqCst) < self.cover.times())
+            || (self.last_sent.is_some() && !can_repeat(&self.cover, self.last_sent))
     }
 }
 
@@ -486,7 +499,9 @@ fn run<P: Platform>(
                     *version = scenes.version;
                     compositor.adopt(scenes, now);
                 }
-                compositor.follow_cover(&output.cover, now);
+                if compositor.follow_cover(&output.cover, now) {
+                    continue;
+                }
                 let selected = super::OnAir {
                     scene: id.into(),
                     from: None,
@@ -548,7 +563,7 @@ fn overdue(start: u64, end: u64, fps: u32, live_fps: u32) -> u64 {
 }
 
 fn repeat<P: Platform>(status: &Mutex<VirtualCameraStatus>, output: &mut Output<P>) -> Result<()> {
-    if output.hiding() {
+    if output.hiding() || !can_repeat(&output.cover, output.last_sent) {
         return Ok(());
     }
     let sent = output.sink.repeat_last()?;
@@ -660,6 +675,14 @@ fn can_send(cover: &Cover, pts: Time, covered: Option<u64>) -> bool {
     }
 }
 
+fn can_repeat(cover: &Cover, last_sent: Option<(Time, Option<u64>)>) -> bool {
+    match last_sent {
+        Some((pts, None)) => !cover.covers(pts),
+        Some((_, Some(generation))) => generation == cover.times(),
+        None => false,
+    }
+}
+
 fn send<P: Platform>(
     platform: &P,
     status: &Mutex<VirtualCameraStatus>,
@@ -674,21 +697,33 @@ fn send<P: Platform>(
         return Ok(());
     }
     let sent = output.sink.send(&buffer, pts)?;
-    if sent && let Some(times) = covered {
-        output.camera.shown.fetch_max(times, Ordering::SeqCst);
-    }
-    let mut status = status.lock();
-    if sent {
-        status.frames_sent += 1;
+    let percentiles = if sent {
+        output.last_sent = Some((pts, covered));
+        if let Some(times) = covered {
+            output.camera.shown.fetch_max(times, Ordering::SeqCst);
+        }
         latencies.push(platform.now().saturating_since(pts).as_secs_f64() * 1e6);
         if latencies.len() >= 600 || latencies.len().is_multiple_of(fps as usize) {
             let mut sorted = latencies.clone();
             sorted.sort_by(f64::total_cmp);
-            status.enqueue_latency_us.p50 = sorted[sorted.len() / 2];
-            status.enqueue_latency_us.p99 = sorted[(sorted.len() * 99 / 100).min(sorted.len() - 1)];
+            let p50 = sorted[sorted.len() / 2];
+            let p99 = sorted[(sorted.len() * 99 / 100).min(sorted.len() - 1)];
             if latencies.len() >= 600 {
                 latencies.clear();
             }
+            Some((p50, p99))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut status = status.lock();
+    if sent {
+        status.frames_sent += 1;
+        if let Some((p50, p99)) = percentiles {
+            status.enqueue_latency_us.p50 = p50;
+            status.enqueue_latency_us.p99 = p99;
         }
     } else {
         status.frames_dropped += 1;
@@ -751,6 +786,33 @@ mod cadence_tests {
         gate.on(Time::from_nanos(30), true);
         assert!(!can_send(&gate, pts, old));
         assert!(can_send(&gate, Time::from_nanos(30), Some(gate.times())));
+    }
+
+    #[test]
+    fn repeat_blocks_stale_frame_after_quick_cover_toggle_and_running_resets_shown() {
+        use super::*;
+        let gate = Cover::default();
+        assert!(!can_repeat(&gate, None));
+        let before = Some((Time::from_nanos(25), None));
+        assert!(can_repeat(&gate, before));
+        gate.on(Time::from_nanos(30), true);
+        let first = gate.times();
+        assert!(!can_repeat(&gate, before));
+        gate.off(Time::from_nanos(31));
+        assert!(!can_repeat(&gate, before));
+        let card = Some((Time::from_nanos(30), Some(first)));
+        assert!(can_repeat(&gate, card));
+        assert!(can_repeat(&gate, Some((Time::from_nanos(31), None))));
+        gate.on(Time::from_nanos(40), true);
+        assert!(!can_repeat(&gate, card));
+
+        let camera = Arc::new(CameraCover::default());
+        camera.shown.store(5, Ordering::SeqCst);
+        let running = Running::new(camera.clone());
+        assert_eq!(camera.shown.load(Ordering::SeqCst), 0);
+        assert!(camera.running.load(Ordering::SeqCst));
+        drop(running);
+        assert!(!camera.running.load(Ordering::SeqCst));
     }
     #[test]
     fn overdue_counts_only_sends_due_before_the_wake_tick() {

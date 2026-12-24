@@ -131,7 +131,7 @@ pub fn run(mode: ToolMode) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
+    let result: Result<()> = runtime.block_on(async {
         match mode {
             ToolMode::Compact => {
                 let server = compact::CompactServer::new();
@@ -151,7 +151,9 @@ pub fn run(mode: ToolMode) -> Result<()> {
             }
         }
         Ok(())
-    })
+    });
+    runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+    result
 }
 
 /// This server has no show tools, resources or event subscription.
@@ -608,7 +610,7 @@ impl Isocast {
 
     #[tool(
         description = "Forward focused key input: keys and phase (press or release), including globally registered chords. Matching native and focused press edges within 100 ms fire once. Send releases on blur; persistent clients use the same socket for both edges.",
-        annotations(read_only_hint = false, destructive_hint = false)
+        annotations(read_only_hint = false, destructive_hint = true)
     )]
     async fn hotkeys_input(
         &self,
@@ -755,7 +757,7 @@ impl Isocast {
                        Give both to bring Source Record's ISO settings into the profile."),
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false
         )
     )]
@@ -788,8 +790,9 @@ impl Isocast {
                        may call only the methods it was granted.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
         )
     )]
     async fn add_plugin(
@@ -944,7 +947,7 @@ impl Isocast {
                        [vertical.stream] destinations and keys (`vertical_streams`).",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false,
             open_world_hint = true
         )
@@ -1258,7 +1261,7 @@ impl Isocast {
                        leave out `folders` for the defaults. Only on the engine's own machine.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true
         )
     )]
@@ -1397,8 +1400,9 @@ impl Isocast {
                        overrides the stored password."),
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
         )
     )]
     async fn websocket_enable(
@@ -1413,7 +1417,7 @@ impl Isocast {
                        its status.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true
         )
     )]
@@ -1430,8 +1434,9 @@ impl Isocast {
                        \"vertical\".",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = false
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
         )
     )]
     async fn stop_stream(
@@ -1475,7 +1480,7 @@ impl Isocast {
         description = "Install or repair the signed Isocast Camera for this Windows user (DirectShow, local only). Ask the user first. The camera must be stopped and stays off.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true
         )
     )]
@@ -1546,7 +1551,7 @@ impl Isocast {
                        Returns where it is kept, not the key."),
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true
         )
     )]
@@ -1611,7 +1616,11 @@ impl Isocast {
 
     #[tool(
         description = "Generate a sanitized offline bug-report zip or preview every included file. Includes environment, logs, metrics, crashes and manifests, never media. Nothing is uploaded unless submit is true: then ISSUE.md becomes a public GitHub issue and the zip is kept privately for maintainers (pass preview_id to send exactly a reviewed preview). Only submit when the user asked to send the report; on failure the zip is kept and submit_error says why.",
-        annotations(read_only_hint = false)
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn bug_report(
         &self,
@@ -2020,7 +2029,8 @@ impl Isocast {
         annotations(
             read_only_hint = false,
             destructive_hint = false,
-            idempotent_hint = false
+            idempotent_hint = false,
+            open_world_hint = true
         )
     )]
     async fn optimize_setup(
@@ -2287,7 +2297,7 @@ impl Isocast {
                        its frames, dropped frames, audio dropouts and the manifest path.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false
         )
     )]
@@ -2313,7 +2323,7 @@ impl Isocast {
                        stop_recording to wait for the report instead.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = false
         )
     )]
@@ -2388,8 +2398,8 @@ impl Isocast {
     ) -> Result<Json<Applied>, String> {
         let events = self.events.clone();
         tokio::task::spawn_blocking(move || {
-            events.ensure_watching();
             let mut client = Client::connect_or_launch()?;
+            events.wake_and_wait();
             let change = crate::client::AudioChange {
                 mono: params.mono,
                 leave_out_of_vod: params.leave_out_of_vod,
@@ -2425,8 +2435,8 @@ impl Isocast {
     ) -> Result<Json<Applied>, String> {
         let events = self.events.clone();
         tokio::task::spawn_blocking(move || {
-            events.ensure_watching();
             let mut client = Client::connect_or_launch()?;
+            events.wake_and_wait();
             crate::client::set_iso_audio(&mut client, &params.source, params.audio.as_deref())
         })
         .await
@@ -2537,7 +2547,7 @@ impl Isocast {
                        from before still hold it.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             idempotent_hint = true
         )
     )]
@@ -2797,6 +2807,11 @@ static TOOLS: LazyLock<ToolRouter<Isocast>> = LazyLock::new(|| {
     router
 });
 
+/// Whether `isocast mcp --tools all` exposes a tool with this exact name.
+fn has_all_tool(name: &str) -> bool {
+    TOOLS.map.values().any(|tool| tool.attr.name == name)
+}
+
 #[tool_handler(name = "isocast", router = TOOLS)]
 impl ServerHandler for Isocast {
     fn get_info(&self) -> rmcp::model::ServerConfig {
@@ -2942,8 +2957,8 @@ impl Isocast {
     ) -> Result<Json<T>, String> {
         let events = self.events.clone();
         tokio::task::spawn_blocking(move || {
-            events.ensure_watching();
             let mut client = Client::connect_or_launch()?;
+            events.wake_and_wait();
             // Like the CLI's status/start: warn (stderr, the MCP host's
             // log) once if the engine is older than this isocast (#49).
             static STALE_CHECK: std::sync::Once = std::sync::Once::new();
@@ -2997,5 +3012,79 @@ mod tests {
         assert_eq!(annotations.read_only_hint, Some(false));
         assert_eq!(annotations.destructive_hint, Some(true));
         assert_eq!(annotations.open_world_hint, Some(true));
+    }
+
+    #[test]
+    fn destructive_and_open_world_tool_annotations_are_set() {
+        let tools = Isocast::tool_router().list_all();
+        let ann = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("missing annotations on {name}"))
+        };
+        for name in [
+            "hotkeys_input",
+            "import_obs_collection_or_profile",
+            "add_plugin",
+            "start_stream",
+            "folder_roots_set",
+            "websocket_enable",
+            "websocket_disable",
+            "stop_stream",
+            "virtual_camera_install",
+            "set_stream_key",
+            "bug_report",
+            "stop_recording",
+            "request_stop_recording",
+            "cover",
+        ] {
+            assert_eq!(ann(name).destructive_hint, Some(true), "{name}");
+        }
+        for name in [
+            "add_plugin",
+            "start_stream",
+            "websocket_enable",
+            "stop_stream",
+            "bug_report",
+            "optimize_setup",
+        ] {
+            assert_eq!(ann(name).open_world_hint, Some(true), "{name}");
+        }
+    }
+
+    #[test]
+    fn events_drop_remote_heartbeat_and_back_off_to_30s() {
+        use std::time::Duration;
+
+        let kept = events::kept_kinds();
+        assert!(!kept.iter().any(|k| k == "levels"));
+        assert!(!kept.iter().any(|k| k == "remote_heartbeat"));
+        assert!(kept.iter().any(|k| k == "connection"));
+        assert!(events::check_kinds(vec!["remote_heartbeat".into()]).is_err());
+        assert!(events::check_kinds(vec!["levels".into()]).is_err());
+
+        let buf = Events::new();
+        let mut hb = serde_json::Map::new();
+        hb.insert("type".into(), "remote_heartbeat".into());
+        buf.push(hb);
+        let mut warn = serde_json::Map::new();
+        warn.insert("type".into(), "warning".into());
+        warn.insert("message".into(), "drop".into());
+        buf.push(warn);
+        let read = buf.read(GetEventsParams::default()).unwrap();
+        assert_eq!(read.events.len(), 1);
+        assert_eq!(read.events[0].event["type"], "warning");
+
+        let mut delay = events::RETRY_MIN;
+        assert_eq!(delay, Duration::from_secs(1));
+        for expected in [2, 4, 8, 16, 30, 30] {
+            delay = events::next_retry(delay);
+            assert_eq!(delay, Duration::from_secs(expected));
+        }
+        assert_eq!(events::RETRY_MAX, Duration::from_secs(30));
     }
 }

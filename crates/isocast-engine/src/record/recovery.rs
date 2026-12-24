@@ -54,11 +54,9 @@ impl OutputRecovery {
             self.can_resume(ticket, saved, now),
             "stale rollover generation"
         );
-        let epoch = self
-            .clock
-            .state
-            .read()
-            .map(Time::from_nanos(self.plan.epoch.load(Ordering::Acquire)));
+        let raw_epoch = self.plan.epoch.load(Ordering::Acquire);
+        anyhow::ensure!(raw_epoch != i64::MIN, "rollover take has no epoch yet");
+        let epoch = self.clock.state.read().map(Time::from_nanos(raw_epoch));
         let offset = saved.saturating_since(epoch);
         let first_name = self
             .plan
@@ -85,7 +83,11 @@ impl OutputRecovery {
         let mut parts = self.plan.parts.lock();
         let number = parts.len().max(1) as u32 + 1;
         let changed = ledger.update(ticket.incident, now, |e| {
-            if e.attempts.last() != Some(&ticket) || e.rollover.is_some() {
+            if e.attempts.last() != Some(&ticket)
+                || e.rollover
+                    .as_ref()
+                    .is_some_and(|r| r.state != RolloverState::ReservedNoMedia)
+            {
                 return false;
             }
             e.rollover = Some(VideoRollover {
@@ -236,7 +238,11 @@ impl OutputRecovery {
                     return false;
                 }
                 e.resumed = Some(picture);
-                if let Some(roll) = e.rollover.as_mut() {
+                if let Some(roll) = e
+                    .rollover
+                    .as_mut()
+                    .filter(|r| r.state == RolloverState::Pending)
+                {
                     roll.state = RolloverState::Committed;
                     e.reason.push_str("; committed_seconds stays at the continuous prefix before the picture gap; resumed in a new output part with ");
                 } else {

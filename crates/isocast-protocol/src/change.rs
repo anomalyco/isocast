@@ -4,6 +4,8 @@
 //! `source`) are matched by id, not by position, both when patching and in
 //! diff paths such as `sources.facecam.device`.
 
+use std::borrow::Cow;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -101,7 +103,7 @@ pub fn merge_patch(document: &Value, patch: &Value) -> Value {
                 } else {
                     let merged = match out.get(key) {
                         Some(existing) => merge_patch(existing, value),
-                        None => strip_nulls(value),
+                        None => merge_absent(value),
                     };
                     out.insert(key.clone(), merged);
                 }
@@ -115,8 +117,22 @@ pub fn merge_patch(document: &Value, patch: &Value) -> Value {
         {
             Value::Array(merge_by_id(doc, patch))
         }
-        (Value::Array(_), Value::Array(patch)) => strip_nulls(&Value::Array(patch.clone())),
+        (Value::Array(_), Value::Array(patch)) => {
+            Value::Array(patch.iter().map(strip_nulls).collect())
+        }
         (_, patch) => strip_nulls(patch),
+    }
+}
+
+/// Merge a patch value for an omitted object field: treat absent keyed arrays
+/// (such as `skip_serializing_if = "Vec::is_empty"` fields) as `&[]` so
+/// `{"id": "x", "remove": true}` never inserts an item, and strip null object
+/// fields recursively.
+fn merge_absent(value: &Value) -> Value {
+    match value {
+        Value::Object(_) => merge_patch(&Value::Object(Map::new()), value),
+        Value::Array(items) if keyed(items) => Value::Array(merge_by_id(&[], items)),
+        other => strip_nulls(other),
     }
 }
 
@@ -132,7 +148,7 @@ fn merge_by_id(doc: &[Value], patch: &[Value]) -> Vec<Value> {
             }
             (None, true) => {}
             (Some(i), false) => out[i] = merge_patch(&out[i], item),
-            (None, false) => out.push(strip_nulls(item)),
+            (None, false) => out.push(merge_absent(item)),
         }
     }
     out
@@ -158,23 +174,37 @@ fn missing_removals_into(document: &Value, patch: &Value, path: &str, out: &mut 
     match (document, patch) {
         (Value::Object(doc), Value::Object(patch)) => {
             for (key, value) in patch {
-                if let Some(existing) = doc.get(key) {
-                    missing_removals_into(existing, value, &join(key), out);
+                if value.is_null() {
+                    continue;
+                }
+                match doc.get(key) {
+                    Some(existing) => missing_removals_into(existing, value, &join(key), out),
+                    None if value.is_array() => {
+                        missing_removals_into(&Value::Array(Vec::new()), value, &join(key), out);
+                    }
+                    None if value.is_object() => {
+                        missing_removals_into(&Value::Object(Map::new()), value, &join(key), out);
+                    }
+                    None => {}
                 }
             }
         }
         (Value::Array(doc), Value::Array(patch))
             if keyed(patch) && (doc.is_empty() || keyed(doc)) =>
         {
+            let mut current: Vec<Cow<'_, Value>> = doc.iter().map(Cow::Borrowed).collect();
             for item in patch {
                 let id = item_key(item).unwrap_or_default();
                 let remove = item.get("remove") == Some(&Value::Bool(true));
-                match doc.iter().find(|existing| item_key(existing) == Some(id)) {
-                    Some(existing) if !remove => {
-                        missing_removals_into(existing, item, &join(id), out)
+                let position = current
+                    .iter()
+                    .position(|existing| item_key(existing) == Some(id));
+                match (position, remove) {
+                    (Some(i), true) => {
+                        current.remove(i);
                     }
-                    None if remove => {
-                        let ids: Vec<&str> = doc.iter().filter_map(item_key).collect();
+                    (None, true) => {
+                        let ids: Vec<&str> = current.iter().filter_map(|v| item_key(v)).collect();
                         let list = path.rsplit('.').next().unwrap_or(path);
                         out.push(crate::Issue {
                             path: path.to_string(),
@@ -188,7 +218,18 @@ fn missing_removals_into(document: &Value, patch: &Value, path: &str, out: &mut 
                             ),
                         });
                     }
-                    _ => {}
+                    (Some(i), false) => {
+                        missing_removals_into(&current[i], item, &join(id), out);
+                        if patch.len() > 1 {
+                            current[i] = Cow::Owned(merge_patch(&current[i], item));
+                        }
+                    }
+                    (None, false) => {
+                        missing_removals_into(&Value::Object(Map::new()), item, &join(id), out);
+                        if patch.len() > 1 {
+                            current.push(Cow::Owned(merge_absent(item)));
+                        }
+                    }
                 }
             }
         }
@@ -220,6 +261,9 @@ fn strip_nulls(value: &Value) -> Value {
                 .map(|(k, v)| (k.clone(), strip_nulls(v)))
                 .collect::<Map<_, _>>(),
         ),
+        // Recurse into array elements to strip null object fields only; keep
+        // null array entries themselves intact.
+        Value::Array(items) => Value::Array(items.iter().map(strip_nulls).collect()),
         other => other.clone(),
     }
 }
@@ -462,5 +506,46 @@ mod tests {
         assert_eq!(src["display"], "main");
         assert!(src.get("color").is_none(), "{src}");
         assert!(src.get("placeholder_for").is_none(), "{src}");
+    }
+
+    #[test]
+    fn absent_keyed_arrays_do_not_insert_removals_and_strip_nested_nulls() {
+        let doc = json!({"sources": [{"id": "screen", "kind": "display"}]});
+        let patch = json!({
+            "sources": [{
+                "id": "screen",
+                "hidden_apps": [{"id": "com.example.secret", "remove": true}]
+            }]
+        });
+        assert_eq!(
+            merge_patch(&doc, &patch),
+            json!({"sources": [{"id": "screen", "kind": "display", "hidden_apps": []}]})
+        );
+        let missing = missing_removals(&doc, &patch);
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert_eq!(missing[0].path, "sources.screen.hidden_apps");
+        assert!(missing[0].message.contains("hidden_apps: none"));
+
+        // Evolving keys: add-then-remove succeeds; remove-twice reports once;
+        // remove-then-reinsert (layer reorder) succeeds.
+        let base = json!({"items": [{"id": "a"}, {"id": "b"}]});
+        let reorder = json!({"items": [
+            {"id": "a", "remove": true},
+            {"id": "b", "remove": true},
+            {"id": "b"},
+            {"id": "a"},
+        ]});
+        assert!(missing_removals(&base, &reorder).is_empty());
+        let twice = json!({"items": [{"id": "a", "remove": true}, {"id": "a", "remove": true}]});
+        assert_eq!(missing_removals(&base, &twice).len(), 1);
+        let transient = json!({"items": [{"id": "c"}, {"id": "c", "remove": true}]});
+        assert!(missing_removals(&base, &transient).is_empty());
+
+        // Null object fields inside arrays are stripped; null array elements stay.
+        let nested = json!({"items": [{"x": 1, "y": null}, null, {"z": [{"k": null, "v": 2}]}]});
+        assert_eq!(
+            merge_patch(&json!({}), &nested),
+            json!({"items": [{"x": 1}, null, {"z": [{"v": 2}]}]})
+        );
     }
 }

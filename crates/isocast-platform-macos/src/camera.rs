@@ -1,8 +1,10 @@
 //! Camera capture with AVFoundation: built-in and USB cameras, capture
 //! cards, Continuity Camera, and iPhone or iPad screens over USB.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,7 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use isocast_engine::{CameraRequest, CaptureFormat, Time, VideoSink};
 use isocast_protocol::Canvas;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::{
@@ -46,9 +48,10 @@ use crate::{PixelBuffer, try_from_cm_time};
 /// A running camera capture. Dropping it stops the session.
 pub struct CameraCapture {
     session: Retained<AVCaptureSession>,
+    output: Retained<AVCaptureVideoDataOutput>,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     // Kept alive for the output, which holds them weakly.
-    _delegate: Retained<VideoDelegate>,
+    delegate: Retained<VideoDelegate>,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
@@ -58,13 +61,27 @@ unsafe impl Send for CameraCapture {}
 
 impl Drop for CameraCapture {
     fn drop(&mut self) {
-        unwatch(&self.observers);
-        unsafe { self.session.stopRunning() };
+        autoreleasepool(|_| {
+            unwatch(&self.observers);
+            unsafe {
+                self.output.setSampleBufferDelegate_queue(None, None);
+                self.session.stopRunning();
+            }
+        });
     }
 }
 
 /// Start capturing the camera `query` names.
 pub fn capture_camera(
+    query: &str,
+    request: CameraRequest,
+    canvas: &Canvas,
+    sink: VideoSink<PixelBuffer>,
+) -> Result<(CameraCapture, CaptureFormat)> {
+    autoreleasepool(|_| capture_camera_inner(query, request, canvas, sink))
+}
+
+fn capture_camera_inner(
     query: &str,
     request: CameraRequest,
     canvas: &Canvas,
@@ -129,17 +146,32 @@ pub fn capture_camera(
         );
     }
 
-    catch(|| unsafe {
+    let mut began = false;
+    let added = catch(|| unsafe {
         session.beginConfiguration();
+        began = true;
         let added = session.canAddInput(&input) && session.canAddOutput(&output);
         if added {
             session.addInput(&input);
             session.addOutput(&output);
         }
         added
-    })?
-    .then_some(())
-    .with_context(|| format!("{name:?} can't be added to a capture session"))?;
+    });
+    match added {
+        Ok(true) => {}
+        Ok(false) => {
+            if began {
+                let _ = catch(|| unsafe { session.commitConfiguration() });
+            }
+            bail!("{name:?} can't be added to a capture session");
+        }
+        Err(err) => {
+            if began {
+                let _ = catch(|| unsafe { session.commitConfiguration() });
+            }
+            return Err(err);
+        }
+    }
     let configured = unsafe { device.lockForConfiguration() }.map_err(|err| {
         anyhow!(
             "could not configure {name:?}: {}",
@@ -163,24 +195,64 @@ pub fn capture_camera(
         let delegate = delegate.clone();
         move |reason| (delegate.ivars().sink.stopped)(reason)
     });
-    unsafe { session.startRunning() };
-    if !unsafe { session.isRunning() } {
+    // Own the session and observers immediately so any early error removes
+    // observers, clears the delegate, and stops the session via `Drop`.
+    let capture = CameraCapture {
+        session,
+        output,
+        observers,
+        delegate,
+        _queue: queue,
+    };
+    unsafe { capture.session.startRunning() };
+    if !unsafe { capture.session.isRunning() } {
         bail!("{name:?} did not start");
     }
-    *delegate.ivars().clock.lock().unwrap() = session_clock(&session, &name);
+    *capture
+        .delegate
+        .ivars()
+        .clock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = session_clock(&capture.session, &name);
     let format = match choice {
         Some(choice) => {
             // macOS AVCaptureSession::startRunning() can reset both a UVC
             // device's activeFormat and activeVideoMin/MaxFrameDuration back to
             // its default (e.g. 1920×1080 @ 25 fps on Elgato 4K S, even when
             // 3840×2160 @ 60 fps was set inside begin/commitConfiguration).
-            reapply_format_if_reset(&device, &name, &choice);
-            read_active_format(&device, &name, &choice)
+            if reapply_format_if_reset(&device, &name, &choice) {
+                *capture
+                    .delegate
+                    .ivars()
+                    .clock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = session_clock(&capture.session, &name);
+            }
+            let format = read_active_format(&device, &name, &choice);
+            capture
+                .delegate
+                .ivars()
+                .ready
+                .store(true, Ordering::Release);
+            format
         }
         None => {
+            // Enable delivery right after storing the clock so a static iOS
+            // USB screen's first frame is not discarded while waiting for it.
+            capture
+                .delegate
+                .ivars()
+                .ready
+                .store(true, Ordering::Release);
             let deadline = Instant::now() + SCREEN_FIRST_FRAME;
             let size = loop {
-                if let Some(size) = *delegate.ivars().first_size.lock().unwrap() {
+                if let Some(size) = *capture
+                    .delegate
+                    .ivars()
+                    .first_size
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                {
                     break size;
                 }
                 if Instant::now() > deadline {
@@ -198,15 +270,7 @@ pub fn capture_camera(
             }
         }
     };
-    Ok((
-        CameraCapture {
-            session,
-            observers,
-            _delegate: delegate,
-            _queue: queue,
-        },
-        format,
-    ))
+    Ok((capture, format))
 }
 
 /// Report a session runtime error or the device disconnecting to
@@ -220,18 +284,24 @@ pub(crate) fn watch(
     let on_error = RcBlock::new({
         let stopped = stopped.clone();
         move |note: NonNull<NSNotification>| {
-            let note = unsafe { note.as_ref() };
-            let reason = note
-                .userInfo()
-                .and_then(|info| info.objectForKey(unsafe { AVCaptureSessionErrorKey }))
-                .and_then(|err| err.downcast::<NSError>().ok())
-                .map(|err| err.localizedDescription().to_string())
-                .unwrap_or_else(|| "the capture session failed".into());
-            stopped(reason);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                autoreleasepool(|_| {
+                    let note = unsafe { note.as_ref() };
+                    let reason = note
+                        .userInfo()
+                        .and_then(|info| info.objectForKey(unsafe { AVCaptureSessionErrorKey }))
+                        .and_then(|err| err.downcast::<NSError>().ok())
+                        .map(|err| err.localizedDescription().to_string())
+                        .unwrap_or_else(|| "the capture session failed".into());
+                    stopped(reason);
+                });
+            }));
         }
     });
     let on_disconnect = RcBlock::new(move |_note: NonNull<NSNotification>| {
-        stopped("the device was disconnected".into());
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            stopped("the device was disconnected".into());
+        }));
     });
     unsafe {
         vec![
@@ -437,7 +507,7 @@ fn apply_format_and_rate(device: &AVCaptureDevice, name: &str, choice: &FormatCh
     apply_frame_duration(device, name, choice);
 }
 
-fn reapply_format_if_reset(device: &AVCaptureDevice, name: &str, choice: &FormatChoice) {
+fn reapply_format_if_reset(device: &AVCaptureDevice, name: &str, choice: &FormatChoice) -> bool {
     let active = unsafe { device.activeFormat() };
     let format_drifted = !active.isEqual(Some(choice.format.as_ref()));
     let cur_min = unsafe { device.activeVideoMinFrameDuration() };
@@ -446,7 +516,7 @@ fn reapply_format_if_reset(device: &AVCaptureDevice, name: &str, choice: &Format
         cur_min.compare(choice.frame_duration) != 0 || cur_max.compare(choice.frame_duration) != 0
     };
     if !format_drifted && !rate_drifted {
-        return;
+        return false;
     }
     match unsafe { device.lockForConfiguration() } {
         Ok(()) => {
@@ -456,6 +526,7 @@ fn reapply_format_if_reset(device: &AVCaptureDevice, name: &str, choice: &Format
                 apply_frame_duration(device, name, choice);
             }
             unsafe { device.unlockForConfiguration() };
+            true
         }
         Err(err) => {
             isocast_diagnostics::diagnostic!(
@@ -466,6 +537,7 @@ fn reapply_format_if_reset(device: &AVCaptureDevice, name: &str, choice: &Format
                 choice.fps,
                 err.localizedDescription()
             );
+            false
         }
     }
 }
@@ -554,6 +626,10 @@ pub struct DelegateIvars {
     sink: VideoSink<PixelBuffer>,
     /// The session's clock, which sample times are on.
     clock: Mutex<Option<Retained<CMClock>>>,
+    /// Set once `clock` is stored (and any reset format is reapplied).
+    ready: AtomicBool,
+    /// Rate-limited count of skipped frames with invalid timestamps.
+    invalid_pts: Mutex<(Option<Instant>, u64)>,
 }
 
 define_class!(
@@ -574,47 +650,9 @@ define_class!(
             sample: &CMSampleBuffer,
             _connection: &AVCaptureConnection,
         ) {
-            let Some(image) = (unsafe { sample.image_buffer() }) else {
-                return;
-            };
-            let time = unsafe { sample.presentation_time_stamp() };
-            let clock = self.ivars().clock.lock().unwrap();
-            let mut first = self.ivars().first_size.lock().unwrap();
-            if first.is_none() {
-                *first = Some((
-                    CVPixelBufferGetWidth(&image) as u32,
-                    CVPixelBufferGetHeight(&image) as u32,
-                ));
-            }
-            drop(first);
-            if let Some(delivered) = &self.ivars().delivered {
-                let mut delivered = delivered.lock().unwrap();
-                delivered.1 += 1;
-                let seconds = delivered.0.elapsed().as_secs_f64();
-                if seconds >= 5.0 {
-                    isocast_diagnostics::output::deferred(
-                        "info",
-                        module_path!(),
-                        format!(
-                            "isocastd: camera {:?}: {:.1} frames/s delivered",
-                            self.ivars().name,
-                            delivered.1 as f64 / seconds
-                        ),
-                    );
-                    *delivered = (Instant::now(), 0);
-                }
-            }
-            match crate::FramePool::copy(&mut self.ivars().frames.lock().unwrap(), &image) {
-                Ok(Some(frame)) => {
-                    if let Some(pts) = host_time(time, clock.as_deref()) {
-                        (self.ivars().sink.frame)(frame, pts);
-                    }
-                }
-                Ok(None) => {} // Counted and warned by the pool ledger.
-                Err(error) => {
-                    (self.ivars().sink.stopped)(format!("camera frame isolation: {error:#}"))
-                }
-            }
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                autoreleasepool(|_| self.handle_output(sample));
+            }));
         }
 
         #[unsafe(method(captureOutput:didDropSampleBuffer:fromConnection:))]
@@ -624,21 +662,29 @@ define_class!(
             _sample: &CMSampleBuffer,
             _connection: &AVCaptureConnection,
         ) {
-            let mut dropped = self.ivars().dropped.lock().unwrap();
-            dropped.1 += 1;
-            if dropped.0.elapsed() >= Duration::from_secs(5) {
-                isocast_diagnostics::output::deferred(
-                    "warn",
-                    module_path!(),
-                    format!(
-                        "isocastd: camera {:?}: the capture output discarded {} late frame(s) in {:.0} s",
-                        self.ivars().name,
-                        dropped.1,
-                        dropped.0.elapsed().as_secs_f64()
-                    ),
-                );
-                *dropped = (Instant::now(), 0);
-            }
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                autoreleasepool(|_| {
+                    let mut dropped = self
+                        .ivars()
+                        .dropped
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    dropped.1 += 1;
+                    if dropped.0.elapsed() >= Duration::from_secs(5) {
+                        isocast_diagnostics::output::deferred(
+                            "warn",
+                            module_path!(),
+                            format!(
+                                "isocastd: camera {:?}: the capture output discarded {} late frame(s) in {:.0} s",
+                                self.ivars().name,
+                                dropped.1,
+                                dropped.0.elapsed().as_secs_f64()
+                            ),
+                        );
+                        *dropped = (Instant::now(), 0);
+                    }
+                });
+            }));
         }
     }
 );
@@ -654,8 +700,83 @@ impl VideoDelegate {
                 .map(|_| Mutex::new((Instant::now(), 0))),
             sink,
             clock: Mutex::new(None),
+            ready: AtomicBool::new(false),
+            invalid_pts: Mutex::new((None, 0)),
         });
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn handle_output(&self, sample: &CMSampleBuffer) {
+        let ivars = self.ivars();
+        if !ivars.ready.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(image) = (unsafe { sample.image_buffer() }) else {
+            return;
+        };
+        let time = unsafe { sample.presentation_time_stamp() };
+        // Release the clock lock before converting timestamps or copying.
+        let clock = ivars
+            .clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(pts) = host_time(time, clock.as_deref()) else {
+            let mut invalid = ivars.invalid_pts.lock().unwrap_or_else(|e| e.into_inner());
+            invalid.1 += 1;
+            if invalid
+                .0
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+            {
+                isocast_diagnostics::output::deferred(
+                    "warn",
+                    module_path!(),
+                    format!(
+                        "isocastd: camera {:?}: skipped {} frame(s) with invalid timestamps",
+                        ivars.name, invalid.1
+                    ),
+                );
+                *invalid = (Some(Instant::now()), 0);
+            }
+            return;
+        };
+        {
+            let mut first = ivars.first_size.lock().unwrap_or_else(|e| e.into_inner());
+            if first.is_none() {
+                *first = Some((
+                    CVPixelBufferGetWidth(&image) as u32,
+                    CVPixelBufferGetHeight(&image) as u32,
+                ));
+            }
+        }
+        if let Some(delivered) = &ivars.delivered {
+            let mut delivered = delivered.lock().unwrap_or_else(|e| e.into_inner());
+            delivered.1 += 1;
+            let seconds = delivered.0.elapsed().as_secs_f64();
+            if seconds >= 5.0 {
+                isocast_diagnostics::output::deferred(
+                    "info",
+                    module_path!(),
+                    format!(
+                        "isocastd: camera {:?}: {:.1} frames/s delivered",
+                        ivars.name,
+                        delivered.1 as f64 / seconds
+                    ),
+                );
+                *delivered = (Instant::now(), 0);
+            }
+        }
+        // Drop the pool lock before invoking `sink` (a `match` scrutinee would
+        // keep the MutexGuard alive across the arms in Rust 2024).
+        let copied = {
+            let mut frames = ivars.frames.lock().unwrap_or_else(|e| e.into_inner());
+            crate::FramePool::copy(&mut frames, &image)
+        };
+        match copied {
+            Ok(Some(frame)) => (ivars.sink.frame)(frame, pts),
+            Ok(None) => {} // Counted and warned by the pool ledger.
+            Err(error) => (ivars.sink.stopped)(format!("camera frame isolation: {error:#}")),
+        }
     }
 }
 
@@ -717,5 +838,18 @@ mod tests {
 
         assert_eq!(fps_from_duration(unsafe { kCMTimeInvalid }), None);
         assert_eq!(fps_from_duration(unsafe { CMTime::new(0, 60) }), None);
+    }
+
+    #[test]
+    fn host_time_rejects_invalid_and_keeps_host_clock_timestamps() {
+        let host = unsafe { CMClock::host_time_clock() };
+        assert_eq!(host_time(unsafe { kCMTimeInvalid }, None), None);
+        assert_eq!(host_time(unsafe { kCMTimeInvalid }, Some(&host)), None);
+        let half = unsafe { CMTime::new(1, 2) };
+        assert_eq!(host_time(half, None), Some(Time::from_nanos(500_000_000)));
+        assert_eq!(
+            host_time(half, Some(&host)),
+            Some(Time::from_nanos(500_000_000))
+        );
     }
 }

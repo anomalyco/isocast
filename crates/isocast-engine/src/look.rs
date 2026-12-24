@@ -223,7 +223,9 @@ fn walk<'a>(
         });
         let panel = item.style.background.as_ref().and_then(Color::rgba);
         let drawn = match (panel, picture) {
-            (Some([.., alpha]), _) if alpha > 0.05 => Some([0.0, 0.0, size[0], size[1]]),
+            (Some([.., alpha]), _) if alpha > 0.05 && size[0] > 0.0 && size[1] > 0.0 => {
+                Some([0.0, 0.0, size[0], size[1]])
+            }
             (_, picture) => picture,
         };
         out.push(Seen {
@@ -249,8 +251,8 @@ fn walk<'a>(
 
 fn cropped([w, h]: [f32; 2], crop: Crop) -> [f32; 2] {
     [
-        (w - (crop.left + crop.right) as f32).max(1.0),
-        (h - (crop.top + crop.bottom) as f32).max(1.0),
+        (w - crop.left.saturating_add(crop.right) as f32).max(1.0),
+        (h - crop.top.saturating_add(crop.bottom) as f32).max(1.0),
     ]
 }
 
@@ -384,6 +386,9 @@ fn letters(
         .picture(&showing(seen.item, alone.clone()), data)?
         .1?;
     let (width, height) = (picture.width as usize, picture.height as usize);
+    if width == 0 || height == 0 {
+        return None;
+    }
     let mut ink = [width, height, 0, 0];
     let mut total = 0.0f32;
     let mut last_row = 0;
@@ -417,7 +422,8 @@ fn letters(
         },
         alone.text.as_deref().unwrap_or_default(),
     );
-    let too_long = seen.item.layout.is_none() && own.0 > picture.width + 1;
+    let too_long = seen.item.layout.is_none()
+        && (own.0 > picture.width.saturating_add(1) || own.1 > picture.height.saturating_add(1));
 
     let picture = [width as f32, height as f32];
     let [x, y, w, h] = place(seen.item.fit, seen.item.align, seen.size, picture);
@@ -869,7 +875,10 @@ fn judge_pictures(setup: &Setup, seen: &[Seen<'_>], canvas: [f32; 2], found: &mu
             });
         };
         let shape = cropped(natural, own.item.crop);
-        if matches!(own.item.fit, Fit::Legacy | Fit::Stretch) && own.size[1] > 0.0 {
+        if matches!(own.item.fit, Fit::Legacy | Fit::Stretch)
+            && own.size[0] > 0.0
+            && own.size[1] > 0.0
+        {
             let wider = (own.size[0] / shape[0]) / (own.size[1] / shape[1]);
             let (by, way) = match wider {
                 w if w >= 1.0 => (w, "wider"),

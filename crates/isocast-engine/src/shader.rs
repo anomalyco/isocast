@@ -3,23 +3,26 @@
 //! `wgpu` pipeline compilation for custom source filters and scene transitions.
 //!
 //! Safety invariant:
-//! - Shaders run strictly on the compositor (ISOs never touch the compositor).
+//! - Shaders run on the compositor, on filtered source previews, and on ISO
+//!   stages only when `recording.iso.filtered = true` (unfiltered ISOs never
+//!   run shaders).
 //! - Every loop in every function and entry point is rewritten in `naga` IR to
-//!   break after [`MAX_LOOP_ITERATIONS`] (4,096) iterations per invocation.
+//!   break once a shared per-invocation budget of [`MAX_LOOP_ITERATIONS`]
+//!   (4,096) weighted steps is exhausted.
 //! - Pipelines compile off the compositor hot path on a background thread; while
 //!   compiling or on error, a filter is bypassed (or a transition falls back to
 //!   smooth fade) with a single diagnostic warning and zero dropped ISO frames.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
+use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, LazyLock, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use isocast_protocol::{Color, FilterKind, Issue, Setup, TransitionKind};
-use parking_lot::Mutex;
 use wgpu::naga;
 use wgpu::util::DeviceExt;
 
@@ -28,8 +31,30 @@ use crate::gpu::Gpu;
 /// Hard per-invocation cap on loop iterations injected into every `naga` loop.
 pub const MAX_LOOP_ITERATIONS: u32 = 4096;
 
-/// Maximum WGSL source file size accepted (1 MiB).
-pub const MAX_SHADER_BYTES: u64 = 1024 * 1024;
+/// Maximum WGSL source file size accepted (128 KiB).
+pub const MAX_SHADER_BYTES: u64 = 128 * 1024;
+
+/// Maximum aligned size of a reflected `struct Params` uniform buffer (16 KiB).
+pub const MAX_PARAMS_BYTES: u32 = 16 * 1024;
+
+/// Maximum byte size of any single WGSL type, total `var<private>`, total
+/// module `const`, or per-call-chain `var<function>` storage (16 KiB).
+const MAX_SHADER_MEMORY_BYTES: u64 = 16 * 1024;
+
+/// Maximum memoized non-loop call-DAG work units per function, entry point,
+/// or single loop iteration (texture reads weigh 16 units).
+const MAX_INVOCATION_COST: u64 = 65_536;
+
+/// Work units charged per single step of the shared loop budget counter.
+/// Trivial loops stay at step 1 so they terminate at exact `MAX_LOOP_ITERATIONS`.
+const LOOP_COST_UNIT: u64 = 64;
+
+/// Backoff before retrying a background compile dropped because the queue was full.
+const QUEUE_FULL_BACKOFF: Duration = Duration::from_millis(100);
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 /// Which Shader ABI 1 contract a WGSL module implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,6 +84,24 @@ impl ShaderKind {
         match self {
             Self::Filter => FILTER_SUFFIX,
             Self::Transition => TRANSITION_SUFFIX,
+        }
+    }
+
+    fn prelude_bindings(self) -> &'static [(u32, &'static str, naga::AddressSpace)] {
+        match self {
+            Self::Filter => &[
+                (0, "globals", naga::AddressSpace::Uniform),
+                (1, "input", naga::AddressSpace::Handle),
+                (2, "input_sampler", naga::AddressSpace::Handle),
+                (3, "prev", naga::AddressSpace::Handle),
+            ],
+            Self::Transition => &[
+                (0, "globals", naga::AddressSpace::Uniform),
+                (1, "before", naga::AddressSpace::Handle),
+                (2, "after", naga::AddressSpace::Handle),
+                (3, "input_sampler", naga::AddressSpace::Handle),
+                (4, "prev", naga::AddressSpace::Handle),
+            ],
         }
     }
 }
@@ -98,7 +141,11 @@ fn _isocast_vs(@builtin(vertex_index) index: u32) -> _IsocastVaryings {
 }
 @fragment
 fn _isocast_fs(in: _IsocastVaryings) -> @location(0) vec4<f32> {
-    return clamp(effect(in.uv), vec4<f32>(0.0), vec4<f32>(1.0));
+    let raw = effect(in.uv);
+    let is_nan = (bitcast<vec4<u32>>(raw) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);
+    let c = select(raw, vec4<f32>(0.0), is_nan);
+    let a = clamp(c.a, 0.0, 1.0);
+    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(a)), a);
 }
 "#;
 
@@ -241,14 +288,13 @@ impl ParamsLayout {
             .join(", ")
     }
 
-    /// Type-check and pack `params` into WGSL uniform bytes; missing fields
-    /// are zeroed.
-    pub fn pack(
+    /// Type-check `params` against this layout without allocating a uniform buffer.
+    pub fn validate(
         &self,
         params: &BTreeMap<String, serde_json::Value>,
-    ) -> Result<Vec<u8>, Vec<ParamIssue>> {
-        let mut bytes = vec![0u8; self.byte_size as usize];
+    ) -> Result<(), Vec<ParamIssue>> {
         let mut errors = Vec::new();
+        let mut scratch = [0u8; 16];
         for (key, value) in params {
             let Some(field) = self.fields.iter().find(|f| f.name == *key) else {
                 errors.push(ParamIssue {
@@ -260,7 +306,18 @@ impl ParamsLayout {
                 });
                 continue;
             };
-            if let Err(message) = write_param_value(&mut bytes, field, value) {
+            let checked = encode_param_value(field.ty, value, &mut scratch).and_then(|len| {
+                let end = field.offset.checked_add(len as u32);
+                if end.is_some_and(|end| end <= self.byte_size) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "field offset {} ({len} bytes) exceeds struct Params size ({} bytes)",
+                        field.offset, self.byte_size
+                    ))
+                }
+            });
+            if let Err(message) = checked {
                 errors.push(ParamIssue {
                     key: key.clone(),
                     message,
@@ -268,16 +325,41 @@ impl ParamsLayout {
             }
         }
         if errors.is_empty() {
-            Ok(bytes)
+            Ok(())
         } else {
             Err(errors)
         }
     }
 
+    /// Type-check and pack `params` into WGSL uniform bytes; missing fields
+    /// are zeroed.
+    pub fn pack(
+        &self,
+        params: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<Vec<u8>, Vec<ParamIssue>> {
+        if self.byte_size > MAX_PARAMS_BYTES {
+            return Err(vec![ParamIssue {
+                key: String::new(),
+                message: format!(
+                    "struct Params is {} bytes, exceeding the {MAX_PARAMS_BYTES}-byte limit",
+                    self.byte_size
+                ),
+            }]);
+        }
+        self.validate(params)?;
+        let mut bytes = vec![0u8; self.byte_size as usize];
+        for (key, value) in params {
+            if let Some(field) = self.fields.iter().find(|f| f.name == *key) {
+                let _ = write_param_value(&mut bytes, field, value);
+            }
+        }
+        Ok(bytes)
+    }
+
     /// Pack valid parameters into uniform bytes for runtime rendering, leaving
     /// missing or malformed entries zeroed instead of failing a live frame.
     pub fn pack_lenient(&self, params: &BTreeMap<String, serde_json::Value>) -> Vec<u8> {
-        let mut bytes = vec![0u8; self.byte_size as usize];
+        let mut bytes = vec![0u8; self.byte_size.min(MAX_PARAMS_BYTES) as usize];
         for field in &self.fields {
             if let Some(value) = params.get(&field.name) {
                 let _ = write_param_value(&mut bytes, field, value);
@@ -292,13 +374,30 @@ fn write_param_value(
     field: &ParamField,
     value: &serde_json::Value,
 ) -> Result<(), String> {
+    let mut scratch = [0u8; 16];
+    let len = encode_param_value(field.ty, value, &mut scratch)?;
     let off = field.offset as usize;
-    match field.ty {
+    let Some(dst) = off.checked_add(len).and_then(|end| bytes.get_mut(off..end)) else {
+        return Err(format!(
+            "field offset {off} ({len} bytes) exceeds buffer size ({} bytes)",
+            bytes.len()
+        ));
+    };
+    dst.copy_from_slice(&scratch[..len]);
+    Ok(())
+}
+
+fn encode_param_value(
+    ty: ParamType,
+    value: &serde_json::Value,
+    out: &mut [u8; 16],
+) -> Result<usize, String> {
+    match ty {
         ParamType::F32 => {
             let n = as_f32(value).ok_or_else(|| {
                 format!("expected f32 (finite number), got {}", describe_json(value))
             })?;
-            bytes[off..off + 4].copy_from_slice(&n.to_ne_bytes());
+            out[..4].copy_from_slice(&n.to_ne_bytes());
         }
         ParamType::I32 => {
             let n = value
@@ -310,7 +409,7 @@ fn write_param_value(
                         describe_json(value)
                     )
                 })?;
-            bytes[off..off + 4].copy_from_slice(&n.to_ne_bytes());
+            out[..4].copy_from_slice(&n.to_ne_bytes());
         }
         ParamType::U32 => {
             let n = if let Some(b) = value.as_bool() {
@@ -326,7 +425,7 @@ fn write_param_value(
                         )
                     })?
             };
-            bytes[off..off + 4].copy_from_slice(&n.to_ne_bytes());
+            out[..4].copy_from_slice(&n.to_ne_bytes());
         }
         ParamType::Vec2F32 => {
             let v = as_f32_array::<2>(value).ok_or_else(|| {
@@ -336,7 +435,7 @@ fn write_param_value(
                 )
             })?;
             for (i, c) in v.iter().enumerate() {
-                bytes[off + i * 4..off + (i + 1) * 4].copy_from_slice(&c.to_ne_bytes());
+                out[i * 4..(i + 1) * 4].copy_from_slice(&c.to_ne_bytes());
             }
         }
         ParamType::Vec3F32 => {
@@ -354,7 +453,7 @@ fn write_param_value(
                 })?
             };
             for (i, c) in v.iter().enumerate() {
-                bytes[off + i * 4..off + (i + 1) * 4].copy_from_slice(&c.to_ne_bytes());
+                out[i * 4..(i + 1) * 4].copy_from_slice(&c.to_ne_bytes());
             }
         }
         ParamType::Vec4F32 => {
@@ -373,11 +472,11 @@ fn write_param_value(
                 })?
             };
             for (i, c) in v.iter().enumerate() {
-                bytes[off + i * 4..off + (i + 1) * 4].copy_from_slice(&c.to_ne_bytes());
+                out[i * 4..(i + 1) * 4].copy_from_slice(&c.to_ne_bytes());
             }
         }
     }
-    Ok(())
+    Ok(ty.byte_size() as usize)
 }
 
 fn as_f32(value: &serde_json::Value) -> Option<f32> {
@@ -496,17 +595,26 @@ pub fn read_shader_file(file: &str) -> Result<String, String> {
             "{file}: shader file exceeds maximum size of {MAX_SHADER_BYTES} bytes"
         ));
     }
-    let opened = std::fs::File::open(&path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let opened = opts
+        .open(&path)
         .map_err(|err| format!("{file}: could not read shader file ({err})"))?;
-    if let Ok(fd_meta) = opened.metadata() {
-        if !fd_meta.is_file() {
-            return Err(format!("{file}: shader path is not a regular file"));
-        }
-        if fd_meta.len() > MAX_SHADER_BYTES {
-            return Err(format!(
-                "{file}: shader file exceeds maximum size of {MAX_SHADER_BYTES} bytes"
-            ));
-        }
+    let fd_meta = opened
+        .metadata()
+        .map_err(|err| format!("{file}: could not read shader file ({err})"))?;
+    if !fd_meta.is_file() {
+        return Err(format!("{file}: shader path is not a regular file"));
+    }
+    if fd_meta.len() > MAX_SHADER_BYTES {
+        return Err(format!(
+            "{file}: shader file exceeds maximum size of {MAX_SHADER_BYTES} bytes"
+        ));
     }
     let mut buf = Vec::new();
     opened
@@ -541,6 +649,26 @@ pub fn compile_wgsl(
     file_label: &str,
     user_source: &str,
 ) -> Result<ValidatedShader, String> {
+    if user_source.len() as u64 > MAX_SHADER_BYTES {
+        return Err(format!(
+            "{file_label}:1:1: shader source exceeds maximum size of {MAX_SHADER_BYTES} bytes"
+        ));
+    }
+    match isocast_diagnostics::contain("WGSL shader validation", || {
+        compile_wgsl_inner(kind, file_label, user_source)
+    }) {
+        Ok(result) => result,
+        Err(message) => Err(format!(
+            "{file_label}:1:1: WGSL compiler panicked: {message}"
+        )),
+    }
+}
+
+fn compile_wgsl_inner(
+    kind: ShaderKind,
+    file_label: &str,
+    user_source: &str,
+) -> Result<ValidatedShader, String> {
     let prelude = kind.prelude();
     let suffix = kind.suffix();
     let prelude_lines = prelude.bytes().filter(|&b| b == b'\n').count() as u32;
@@ -559,7 +687,8 @@ pub fn compile_wgsl(
         format_valid_error(kind, file_label, &combined, prelude_lines, user_lines, &err)
     })?;
 
-    let params = reflect_params(&module, file_label)?;
+    let params = reflect_params(&module, kind, file_label)?;
+    check_module_limits(&module, kind, file_label)?;
     let uses_prev = detect_prev_use(&module, &info);
     let loops_guarded = inject_loop_guard(&mut module, MAX_LOOP_ITERATIONS);
 
@@ -620,7 +749,7 @@ fn validate_params_against_layout(
     let mut issues = Vec::new();
     match params_layout {
         Some(layout) => {
-            if let Err(param_issues) = layout.pack(params) {
+            if let Err(param_issues) = layout.validate(params) {
                 for issue in param_issues {
                     issues.push(Issue {
                         path: format!("{field_path}.params.{}", issue.key),
@@ -673,7 +802,7 @@ fn validate_shader_file_cached(
             kind,
             stamp,
         };
-        let mut cache = VALIDATION_CACHE.lock();
+        let mut cache = lock_unpoisoned(&VALIDATION_CACHE);
         if cache.entries.contains_key(&key) {
             cache.clock = cache.clock.wrapping_add(1);
             let tick = cache.clock;
@@ -695,7 +824,7 @@ fn validate_shader_file_cached(
             kind,
             stamp,
         };
-        let mut cache = VALIDATION_CACHE.lock();
+        let mut cache = lock_unpoisoned(&VALIDATION_CACHE);
         // Drop any older stamps for the same `(path, kind)` before capping size.
         cache
             .entries
@@ -956,19 +1085,46 @@ fn format_valid_error(
     }
 }
 
-fn reflect_params(module: &naga::Module, file_label: &str) -> Result<Option<ParamsLayout>, String> {
+fn reflect_params(
+    module: &naga::Module,
+    kind: ShaderKind,
+    file_label: &str,
+) -> Result<Option<ParamsLayout>, String> {
+    let prelude = kind.prelude_bindings();
+    let mut seen_bindings: HashSet<(u32, u32)> = HashSet::new();
     let mut params_global = None;
     for (_, gv) in module.global_variables.iter() {
         let Some(binding) = gv.binding else {
+            if gv.space != naga::AddressSpace::Private {
+                return Err(format!(
+                    "{file_label}:1:1: unsupported global address space {:?}; Shader ABI 1 only allows `var<private>`",
+                    gv.space
+                ));
+            }
             continue;
         };
+        if !seen_bindings.insert((binding.group, binding.binding)) {
+            return Err(format!(
+                "{file_label}:1:1: duplicate resource binding @group({}) @binding({})",
+                binding.group, binding.binding
+            ));
+        }
         if binding.group == 0 {
+            let allowed = prelude.iter().any(|(b, name, space)| {
+                *b == binding.binding && gv.name.as_deref() == Some(*name) && gv.space == *space
+            });
+            if !allowed {
+                return Err(format!(
+                    "{file_label}:1:1: unsupported resource binding @group(0) @binding({}); @group(0) is reserved for Shader ABI 1 built-ins",
+                    binding.binding
+                ));
+            }
             continue;
         }
         if binding.group == 1 && binding.binding == 0 {
-            if gv.space != naga::AddressSpace::Uniform {
+            if gv.space != naga::AddressSpace::Uniform || params_global.is_some() {
                 return Err(format!(
-                    "{file_label}:1:1: @group(1) @binding(0) must be `var<uniform> params: Params;`"
+                    "{file_label}:1:1: @group(1) @binding(0) must be a single `var<uniform> params: Params;`"
                 ));
             }
             params_global = Some(gv);
@@ -1001,10 +1157,23 @@ fn reflect_params(module: &naga::Module, file_label: &str) -> Result<Option<Para
         ));
     };
 
+    let Some(byte_size) = span.checked_add(15).map(|n| (n & !15).max(16)) else {
+        return Err(format!(
+            "{file_label}:1:1: struct Params size ({span} bytes) overflows; maximum is {MAX_PARAMS_BYTES} bytes"
+        ));
+    };
+    if byte_size > MAX_PARAMS_BYTES {
+        return Err(format!(
+            "{file_label}:1:1: struct Params is {byte_size} bytes, exceeding the {MAX_PARAMS_BYTES}-byte limit"
+        ));
+    }
+
     let mut fields = Vec::with_capacity(members.len());
     for member in members {
         let Some(name) = member.name.clone() else {
-            continue;
+            return Err(format!(
+                "{file_label}:1:1: struct Params members must be named"
+            ));
         };
         let member_ty = &module.types[member.ty];
         let param_ty = match &member_ty.inner {
@@ -1033,16 +1202,225 @@ fn reflect_params(module: &naga::Module, file_label: &str) -> Result<Option<Para
                 ));
             }
         };
+        let size = param_ty.byte_size();
+        if member
+            .offset
+            .checked_add(size)
+            .is_none_or(|end| end > byte_size)
+        {
+            return Err(format!(
+                "{file_label}:1:1: Params.{name} at offset {} ({size} bytes) exceeds struct Params size ({byte_size} bytes)",
+                member.offset
+            ));
+        }
         fields.push(ParamField {
             name,
             ty: param_ty,
             offset: member.offset,
-            size: param_ty.byte_size(),
+            size,
         });
     }
 
-    let byte_size = ((*span + 15) & !15).max(16);
     Ok(Some(ParamsLayout { fields, byte_size }))
+}
+
+fn check_module_limits(
+    module: &naga::Module,
+    kind: ShaderKind,
+    file_label: &str,
+) -> Result<(), String> {
+    if !module.overrides.is_empty() {
+        return Err(format!(
+            "{file_label}:1:1: pipeline-overridable constants (`override`) are not supported in Shader ABI 1"
+        ));
+    }
+    let (mut seen_vs, mut seen_fs) = (false, false);
+    for ep in &module.entry_points {
+        match (ep.name.as_str(), ep.stage) {
+            ("_isocast_vs", naga::ShaderStage::Vertex) if !seen_vs => seen_vs = true,
+            ("_isocast_fs", naga::ShaderStage::Fragment) if !seen_fs => seen_fs = true,
+            _ => {
+                return Err(format!(
+                    "{file_label}:1:1: unexpected entry point `{}`; Shader ABI 1 only allows `{}`",
+                    ep.name,
+                    kind.entry_fn_signature()
+                ));
+            }
+        }
+    }
+    if !seen_vs || !seen_fs {
+        return Err(format!(
+            "{file_label}:1:1: missing required Shader ABI 1 entry point"
+        ));
+    }
+
+    let mut layouter = naga::proc::Layouter::default();
+    layouter
+        .update(module.to_ctx())
+        .map_err(|err| format!("{file_label}:1:1: invalid shader type layout: {err}"))?;
+    for (handle, ty) in module.types.iter() {
+        let size = u64::from(layouter[handle].size);
+        if size > MAX_SHADER_MEMORY_BYTES {
+            let name = ty.name.as_deref().unwrap_or("<anonymous>");
+            return Err(format!(
+                "{file_label}:1:1: type `{name}` is {size} bytes, exceeding the {MAX_SHADER_MEMORY_BYTES}-byte limit"
+            ));
+        }
+    }
+    let mut private_bytes = 0u64;
+    for (_, gv) in module.global_variables.iter() {
+        if gv.space == naga::AddressSpace::Private {
+            private_bytes = private_bytes.saturating_add(u64::from(layouter[gv.ty].size));
+        }
+    }
+    if private_bytes > MAX_SHADER_MEMORY_BYTES {
+        return Err(format!(
+            "{file_label}:1:1: `var<private>` storage is {private_bytes} bytes, exceeding the {MAX_SHADER_MEMORY_BYTES}-byte limit"
+        ));
+    }
+    let mut const_bytes = 0u64;
+    for (_, constant) in module.constants.iter() {
+        const_bytes = const_bytes.saturating_add(u64::from(layouter[constant.ty].size));
+    }
+    if const_bytes > MAX_SHADER_MEMORY_BYTES {
+        return Err(format!(
+            "{file_label}:1:1: module `const` storage is {const_bytes} bytes, exceeding the {MAX_SHADER_MEMORY_BYTES}-byte limit"
+        ));
+    }
+
+    let mut fn_costs = Vec::with_capacity(module.functions.len());
+    let mut fn_stacks = Vec::with_capacity(module.functions.len());
+    let check_fn = |func: &naga::Function,
+                    label: &str,
+                    costs: &[u64],
+                    stacks: &[u64]|
+     -> Result<(u64, u64), String> {
+        let own_stack = func.local_variables.iter().fold(0u64, |acc, (_, lv)| {
+            acc.saturating_add(u64::from(layouter[lv.ty].size))
+        });
+        let stack = own_stack.saturating_add(max_callee_stack(&func.body, stacks));
+        if stack > MAX_SHADER_MEMORY_BYTES {
+            return Err(format!(
+                "{file_label}:1:1: function `{label}` uses {stack} bytes of local storage, exceeding the {MAX_SHADER_MEMORY_BYTES}-byte limit"
+            ));
+        }
+        let (cost, max_loop) = block_cost(&func.body, &func.expressions, costs);
+        if cost > MAX_INVOCATION_COST || max_loop > MAX_INVOCATION_COST {
+            return Err(format!(
+                "{file_label}:1:1: function `{label}` exceeds the Shader ABI 1 per-invocation complexity limit ({MAX_INVOCATION_COST})"
+            ));
+        }
+        Ok((cost, stack))
+    };
+    for (_, func) in module.functions.iter() {
+        let label = func.name.as_deref().unwrap_or("<fn>");
+        let (cost, stack) = check_fn(func, label, &fn_costs, &fn_stacks)?;
+        fn_costs.push(cost);
+        fn_stacks.push(stack);
+    }
+    for ep in &module.entry_points {
+        check_fn(&ep.function, &ep.name, &fn_costs, &fn_stacks)?;
+    }
+    Ok(())
+}
+
+fn max_callee_stack(block: &naga::Block, fn_stacks: &[u64]) -> u64 {
+    let mut best = 0u64;
+    for stmt in block.iter() {
+        let sub = match stmt {
+            naga::Statement::Call { function, .. } => fn_stacks
+                .get(function.index())
+                .copied()
+                .unwrap_or(MAX_SHADER_MEMORY_BYTES + 1),
+            naga::Statement::Block(inner) => max_callee_stack(inner, fn_stacks),
+            naga::Statement::If { accept, reject, .. } => {
+                max_callee_stack(accept, fn_stacks).max(max_callee_stack(reject, fn_stacks))
+            }
+            naga::Statement::Switch { cases, .. } => cases
+                .iter()
+                .map(|c| max_callee_stack(&c.body, fn_stacks))
+                .max()
+                .unwrap_or(0),
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => max_callee_stack(body, fn_stacks).max(max_callee_stack(continuing, fn_stacks)),
+            _ => 0,
+        };
+        best = best.max(sub);
+    }
+    best
+}
+
+fn expr_cost(expr: &naga::Expression) -> u64 {
+    match expr {
+        naga::Expression::ImageSample { .. } | naga::Expression::ImageLoad { .. } => 16,
+        naga::Expression::ImageQuery { .. } => 4,
+        _ => 1,
+    }
+}
+
+/// Returns `(non_loop_cost, max_single_loop_iteration_cost)`. Loops count as 1
+/// in their enclosing block because each executed iteration charges the shared
+/// `_isocast_loop_budget` counter in proportion to its own body cost.
+fn block_cost(
+    block: &naga::Block,
+    expressions: &naga::Arena<naga::Expression>,
+    fn_costs: &[u64],
+) -> (u64, u64) {
+    let mut cost = 0u64;
+    let mut max_loop = 0u64;
+    for stmt in block.iter() {
+        match stmt {
+            naga::Statement::Emit(range) => {
+                for handle in range.clone() {
+                    cost = cost.saturating_add(expr_cost(&expressions[handle]));
+                }
+            }
+            naga::Statement::Call { function, .. } => {
+                let callee = fn_costs
+                    .get(function.index())
+                    .copied()
+                    .unwrap_or(MAX_INVOCATION_COST + 1);
+                cost = cost.saturating_add(1).saturating_add(callee);
+            }
+            naga::Statement::Block(inner) => {
+                let (c, l) = block_cost(inner, expressions, fn_costs);
+                cost = cost.saturating_add(c);
+                max_loop = max_loop.max(l);
+            }
+            naga::Statement::If { accept, reject, .. } => {
+                let (ac, al) = block_cost(accept, expressions, fn_costs);
+                let (rc, rl) = block_cost(reject, expressions, fn_costs);
+                cost = cost.saturating_add(1).saturating_add(ac.max(rc));
+                max_loop = max_loop.max(al).max(rl);
+            }
+            naga::Statement::Switch { cases, .. } => {
+                let mut run = 0u64;
+                let mut best = 0u64;
+                for case in cases.iter().rev() {
+                    let (c, l) = block_cost(&case.body, expressions, fn_costs);
+                    run = if case.fall_through {
+                        c.saturating_add(run)
+                    } else {
+                        c
+                    };
+                    best = best.max(run);
+                    max_loop = max_loop.max(l);
+                }
+                cost = cost.saturating_add(1).saturating_add(best);
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                let (bc, bl) = block_cost(body, expressions, fn_costs);
+                let (cc, cl) = block_cost(continuing, expressions, fn_costs);
+                cost = cost.saturating_add(1);
+                max_loop = max_loop.max(bc.saturating_add(cc)).max(bl).max(cl);
+            }
+            _ => cost = cost.saturating_add(1),
+        }
+    }
+    (cost, max_loop)
 }
 
 fn detect_prev_use(module: &naga::Module, info: &naga::valid::ModuleInfo) -> bool {
@@ -1104,16 +1482,27 @@ pub fn inject_loop_guard(module: &mut naga::Module, max_iterations: u32) -> usiz
         naga::Span::UNDEFINED,
     );
 
+    let mut fn_costs = Vec::with_capacity(module.functions.len());
+    for (_, func) in module.functions.iter() {
+        fn_costs.push(block_cost(&func.body, &func.expressions, &fn_costs).0);
+    }
+
     let mut total = 0usize;
     for (_, func) in module.functions.iter_mut() {
         if block_has_loop(&func.body) {
-            total += guard_function_loops(func, counter_global, max_iterations, false);
+            total += guard_function_loops(func, counter_global, max_iterations, &fn_costs, false);
         }
     }
     for ep in &mut module.entry_points {
         let is_fs = ep.name == "_isocast_fs";
         if is_fs || block_has_loop(&ep.function.body) {
-            total += guard_function_loops(&mut ep.function, counter_global, max_iterations, is_fs);
+            total += guard_function_loops(
+                &mut ep.function,
+                counter_global,
+                max_iterations,
+                &fn_costs,
+                is_fs,
+            );
         }
     }
     total
@@ -1144,10 +1533,19 @@ fn block_has_loop(block: &naga::Block) -> bool {
     false
 }
 
+struct LoopGuardCtx<'a> {
+    ptr: naga::Handle<naga::Expression>,
+    limit: naga::Handle<naga::Expression>,
+    one: naga::Handle<naga::Expression>,
+    max_iterations: u32,
+    fn_costs: &'a [u64],
+}
+
 fn guard_function_loops(
     func: &mut naga::Function,
     counter_global: naga::Handle<naga::GlobalVariable>,
     max_iterations: u32,
+    fn_costs: &[u64],
     reset_at_entry: bool,
 ) -> usize {
     let ptr = func.expressions.append(
@@ -1162,9 +1560,16 @@ fn guard_function_loops(
         naga::Expression::Literal(naga::Literal::U32(1)),
         naga::Span::UNDEFINED,
     );
+    let ctx = LoopGuardCtx {
+        ptr,
+        limit,
+        one,
+        max_iterations,
+        fn_costs,
+    };
 
     let mut body = std::mem::take(&mut func.body);
-    let count = guard_block(&mut body, &mut func.expressions, ptr, limit, one);
+    let count = guard_block(&mut body, &mut func.expressions, &ctx);
     if reset_at_entry {
         let zero = func.expressions.append(
             naga::Expression::Literal(naga::Literal::U32(0)),
@@ -1185,9 +1590,7 @@ fn guard_function_loops(
 fn guard_block(
     block: &mut naga::Block,
     expressions: &mut naga::Arena<naga::Expression>,
-    ptr: naga::Handle<naga::Expression>,
-    limit: naga::Handle<naga::Expression>,
-    one: naga::Handle<naga::Expression>,
+    ctx: &LoopGuardCtx<'_>,
 ) -> usize {
     let mut count = 0usize;
     for (stmt, _) in block.span_iter_mut() {
@@ -1195,19 +1598,34 @@ fn guard_block(
             naga::Statement::Loop {
                 body, continuing, ..
             } => {
+                let iter_cost = block_cost(body, expressions, ctx.fn_costs)
+                    .0
+                    .saturating_add(block_cost(continuing, expressions, ctx.fn_costs).0);
+                let step = u32::try_from(iter_cost.div_ceil(LOOP_COST_UNIT).max(1))
+                    .unwrap_or(u32::MAX)
+                    .min(ctx.max_iterations.max(1));
                 count += 1;
-                count += guard_block(body, expressions, ptr, limit, one);
-                count += guard_block(continuing, expressions, ptr, limit, one);
+                count += guard_block(body, expressions, ctx);
+                count += guard_block(continuing, expressions, ctx);
 
+                // Literals must stay outside `Emit` ranges in naga IR.
+                let step_expr = if step == 1 {
+                    ctx.one
+                } else {
+                    expressions.append(
+                        naga::Expression::Literal(naga::Literal::U32(step)),
+                        naga::Span::UNDEFINED,
+                    )
+                };
                 let cur = expressions.append(
-                    naga::Expression::Load { pointer: ptr },
+                    naga::Expression::Load { pointer: ctx.ptr },
                     naga::Span::UNDEFINED,
                 );
                 let over = expressions.append(
                     naga::Expression::Binary {
                         op: naga::BinaryOperator::GreaterEqual,
                         left: cur,
-                        right: limit,
+                        right: ctx.limit,
                     },
                     naga::Span::UNDEFINED,
                 );
@@ -1215,7 +1633,7 @@ fn guard_block(
                     naga::Expression::Binary {
                         op: naga::BinaryOperator::Add,
                         left: cur,
-                        right: one,
+                        right: step_expr,
                     },
                     naga::Span::UNDEFINED,
                 );
@@ -1229,22 +1647,22 @@ fn guard_block(
                     },
                     naga::Statement::Emit(naga::Range::new_from_bounds(next, next)),
                     naga::Statement::Store {
-                        pointer: ptr,
+                        pointer: ctx.ptr,
                         value: next,
                     },
                 ]);
                 body.splice(0..0, guard);
             }
             naga::Statement::Block(inner) => {
-                count += guard_block(inner, expressions, ptr, limit, one);
+                count += guard_block(inner, expressions, ctx);
             }
             naga::Statement::If { accept, reject, .. } => {
-                count += guard_block(accept, expressions, ptr, limit, one);
-                count += guard_block(reject, expressions, ptr, limit, one);
+                count += guard_block(accept, expressions, ctx);
+                count += guard_block(reject, expressions, ctx);
             }
             naga::Statement::Switch { cases, .. } => {
                 for case in cases.iter_mut() {
-                    count += guard_block(&mut case.body, expressions, ptr, limit, one);
+                    count += guard_block(&mut case.body, expressions, ctx);
                 }
             }
             _ => {}
@@ -1288,12 +1706,66 @@ enum EntryState {
     Compiling {
         previous: Option<Arc<CompiledShaderPipeline>>,
     },
+    Deferred {
+        retry_at: Instant,
+        previous: Option<Arc<CompiledShaderPipeline>>,
+    },
     Ready(Arc<CompiledShaderPipeline>),
     Failed {
         message: String,
         warned: bool,
         previous: Option<Arc<CompiledShaderPipeline>>,
     },
+}
+
+impl EntryState {
+    fn previous(&self) -> Option<Arc<CompiledShaderPipeline>> {
+        match self {
+            Self::Ready(pipeline) => Some(pipeline.clone()),
+            Self::Compiling { previous }
+            | Self::Deferred { previous, .. }
+            | Self::Failed { previous, .. } => previous.clone(),
+        }
+    }
+}
+
+enum EntryAction {
+    Return(Option<Arc<CompiledShaderPipeline>>, Option<String>),
+    Retry(Option<FileStamp>, Option<Arc<CompiledShaderPipeline>>),
+}
+
+enum EnqueueError {
+    Full,
+    Failed(String),
+}
+
+fn read_entry(entry: &mut CacheEntry, now: Instant) -> EntryAction {
+    match &mut entry.state {
+        EntryState::Ready(pipeline) => EntryAction::Return(Some(pipeline.clone()), None),
+        EntryState::Compiling { previous } => EntryAction::Return(previous.clone(), None),
+        EntryState::Deferred { retry_at, previous } => {
+            let prev = previous.clone();
+            if now >= *retry_at {
+                entry.state = EntryState::Compiling {
+                    previous: prev.clone(),
+                };
+                EntryAction::Retry(entry.stamp, prev)
+            } else {
+                EntryAction::Return(prev, None)
+            }
+        }
+        EntryState::Failed {
+            message,
+            warned,
+            previous,
+        } => {
+            let warn = (!*warned).then(|| {
+                *warned = true;
+                message.clone()
+            });
+            EntryAction::Return(previous.clone(), warn)
+        }
+    }
 }
 
 /// Minimum interval between hot-path `stat()` checks on cached shader files so
@@ -1351,13 +1823,13 @@ impl ShaderCache {
             },
             count: None,
         };
-        let uniform_entry = |binding| wgpu::BindGroupLayoutEntry {
+        let uniform_entry = |binding, min_binding_size| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
-                min_binding_size: None,
+                min_binding_size,
             },
             count: None,
         };
@@ -1367,11 +1839,12 @@ impl ShaderCache {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         };
+        let globals_size = NonZeroU64::new(32);
 
         let filter_group0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shader-filter-g0"),
             entries: &[
-                uniform_entry(0),
+                uniform_entry(0, globals_size),
                 tex_entry(1),
                 sampler_entry(2),
                 tex_entry(3),
@@ -1380,7 +1853,7 @@ impl ShaderCache {
         let transition_group0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shader-transition-g0"),
             entries: &[
-                uniform_entry(0),
+                uniform_entry(0, globals_size),
                 tex_entry(1),
                 tex_entry(2),
                 sampler_entry(3),
@@ -1389,7 +1862,7 @@ impl ShaderCache {
         });
         let params_group1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shader-params-g1"),
-            entries: &[uniform_entry(0)],
+            entries: &[uniform_entry(0, None)],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shader-abi1-sampler"),
@@ -1435,58 +1908,45 @@ impl ShaderCache {
         let key = (kind, file.to_string());
         let now = Instant::now();
 
-        let mut map = self.entries.lock();
-        if let Some(entry) = map.get_mut(&key) {
-            let need_stat = sync || now.duration_since(entry.checked_at) >= FILE_STAMP_INTERVAL;
-            let unchanged = if need_stat {
-                let stamp = file_stamp(file);
-                entry.checked_at = now;
-                if entry.stamp == stamp {
-                    true
-                } else {
-                    let prev = match &entry.state {
-                        EntryState::Ready(p) => Some(p.clone()),
-                        EntryState::Compiling { previous }
-                        | EntryState::Failed { previous, .. } => previous.clone(),
-                    };
-                    if sync {
-                        drop(map);
-                        return self.compile_and_store_sync(gpu, kind, file, stamp, prev);
-                    }
-                    entry.stamp = stamp;
-                    entry.state = EntryState::Compiling {
-                        previous: prev.clone(),
-                    };
+        if !sync {
+            let mut map = lock_unpoisoned(&self.entries);
+            if let Some(entry) = map.get_mut(&key) {
+                if now.saturating_duration_since(entry.checked_at) < FILE_STAMP_INTERVAL {
+                    let action = read_entry(entry, now);
                     drop(map);
-                    self.spawn_compile(gpu.clone(), kind, file.to_string(), stamp, prev.clone());
-                    return prev;
+                    return self.finish_action(gpu, kind, file, action);
                 }
-            } else {
-                true
-            };
-            if unchanged {
-                return match &mut entry.state {
-                    EntryState::Ready(pipeline) => Some(pipeline.clone()),
-                    EntryState::Compiling { previous } => previous.clone(),
-                    EntryState::Failed {
-                        message,
-                        warned,
-                        previous,
-                    } => {
-                        if !*warned {
-                            *warned = true;
-                            isocast_diagnostics::diagnostic!(
-                                "warn";
-                                "isocastd: WGSL shader skipped ({file}): {message}"
-                            );
-                        }
-                        previous.clone()
-                    }
-                };
+                entry.checked_at = now;
             }
         }
 
+        // Stat outside `entries` so filesystem latency never blocks the
+        // background compile worker or other cache lookups.
         let stamp = file_stamp(file);
+
+        let mut map = lock_unpoisoned(&self.entries);
+        if let Some(entry) = map.get_mut(&key) {
+            entry.checked_at = now;
+            if entry.stamp == stamp && !(sync && matches!(entry.state, EntryState::Deferred { .. }))
+            {
+                let action = read_entry(entry, now);
+                drop(map);
+                return self.finish_action(gpu, kind, file, action);
+            }
+            let prev = entry.state.previous();
+            if sync {
+                drop(map);
+                return self.compile_and_store_sync(gpu, kind, file, stamp, prev);
+            }
+            entry.stamp = stamp;
+            entry.state = EntryState::Compiling {
+                previous: prev.clone(),
+            };
+            drop(map);
+            self.spawn_compile(gpu.clone(), kind, file.to_string(), stamp, prev.clone());
+            return prev;
+        }
+
         if sync {
             drop(map);
             return self.compile_and_store_sync(gpu, kind, file, stamp, None);
@@ -1505,6 +1965,30 @@ impl ShaderCache {
         None
     }
 
+    fn finish_action(
+        &self,
+        gpu: &Gpu,
+        kind: ShaderKind,
+        file: &str,
+        action: EntryAction,
+    ) -> Option<Arc<CompiledShaderPipeline>> {
+        match action {
+            EntryAction::Return(pipeline, warn) => {
+                if let Some(message) = warn {
+                    isocast_diagnostics::diagnostic!(
+                        "warn";
+                        "isocastd: WGSL shader skipped ({file}): {message}"
+                    );
+                }
+                pipeline
+            }
+            EntryAction::Retry(stamp, previous) => {
+                self.spawn_compile(gpu.clone(), kind, file.to_string(), stamp, previous.clone());
+                previous
+            }
+        }
+    }
+
     fn compile_and_store_sync(
         &self,
         gpu: &Gpu,
@@ -1515,11 +1999,10 @@ impl ShaderCache {
     ) -> Option<Arc<CompiledShaderPipeline>> {
         let key = (kind, file.to_string());
         let built = build_pipeline_from_file(gpu, &self.layouts, self.format, kind, file);
-        let mut map = self.entries.lock();
         match built {
             Ok(pipeline) => {
                 let pipeline = Arc::new(pipeline);
-                map.insert(
+                lock_unpoisoned(&self.entries).insert(
                     key,
                     CacheEntry {
                         stamp,
@@ -1530,11 +2013,8 @@ impl ShaderCache {
                 Some(pipeline)
             }
             Err(message) => {
-                isocast_diagnostics::diagnostic!(
-                    "warn";
-                    "isocastd: WGSL shader skipped ({file}): {message}"
-                );
-                map.insert(
+                let warn = message.clone();
+                lock_unpoisoned(&self.entries).insert(
                     key,
                     CacheEntry {
                         stamp,
@@ -1546,6 +2026,10 @@ impl ShaderCache {
                         },
                     },
                 );
+                isocast_diagnostics::diagnostic!(
+                    "warn";
+                    "isocastd: WGSL shader skipped ({file}): {warn}"
+                );
                 previous
             }
         }
@@ -1554,12 +2038,8 @@ impl ShaderCache {
     /// Evict cached shader entries (including `Failed` entries) no longer
     /// referenced by the active setup.
     pub fn retain(&self, keep: impl Fn(ShaderKind, &str) -> bool) {
-        self.entries
-            .lock()
-            .retain(|(kind, file), _| keep(*kind, file));
-        self.pending
-            .lock()
-            .retain(|(kind, file), _| keep(*kind, file));
+        lock_unpoisoned(&self.entries).retain(|(kind, file), _| keep(*kind, file));
+        lock_unpoisoned(&self.pending).retain(|(kind, file), _| keep(*kind, file));
     }
 
     fn spawn_compile(
@@ -1578,16 +2058,24 @@ impl ShaderCache {
             stamp,
             previous: previous.clone(),
         };
-        if let Err(message) = self.enqueue_compile(key.clone(), job) {
-            self.mark_compile_failed(&key, stamp, message, previous);
+        match self.enqueue_compile(key.clone(), job) {
+            Ok(()) => {}
+            Err(EnqueueError::Full) => self.mark_compile_deferred(&key, stamp, previous),
+            Err(EnqueueError::Failed(message)) => {
+                self.mark_compile_failed(&key, stamp, message, previous);
+            }
         }
     }
 
-    fn enqueue_compile(&self, key: (ShaderKind, String), job: CompileJob) -> Result<(), String> {
+    fn enqueue_compile(
+        &self,
+        key: (ShaderKind, String),
+        job: CompileJob,
+    ) -> Result<(), EnqueueError> {
         let stamp = job.stamp;
-        let mut tx_slot = self.worker_tx.lock();
+        let mut tx_slot = lock_unpoisoned(&self.worker_tx);
         {
-            let mut pending = self.pending.lock();
+            let mut pending = lock_unpoisoned(&self.pending);
             if pending.get(&key) == Some(&stamp) {
                 // Identical `(kind, file, stamp)` compile is already queued or running.
                 return Ok(());
@@ -1600,7 +2088,9 @@ impl ShaderCache {
                 Ok(tx) => *tx_slot = Some(tx),
                 Err(err) => {
                     self.clear_pending_if_matching(&key, stamp);
-                    return Err(format!("could not spawn shader compile worker: {err}"));
+                    return Err(EnqueueError::Failed(format!(
+                        "could not spawn shader compile worker: {err}"
+                    )));
                 }
             }
         }
@@ -1610,7 +2100,7 @@ impl ShaderCache {
             Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(_)) => {
                 self.clear_pending_if_matching(&key, stamp);
-                Err("shader compile queue is full".into())
+                Err(EnqueueError::Full)
             }
             Err(mpsc::TrySendError::Disconnected(job)) => {
                 *tx_slot = None;
@@ -1620,15 +2110,23 @@ impl ShaderCache {
                         *tx_slot = Some(tx);
                         match sent {
                             Ok(()) => Ok(()),
-                            Err(_) => {
+                            Err(mpsc::TrySendError::Full(_)) => {
                                 self.clear_pending_if_matching(&key, stamp);
-                                Err("shader compile worker unavailable".into())
+                                Err(EnqueueError::Full)
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                self.clear_pending_if_matching(&key, stamp);
+                                Err(EnqueueError::Failed(
+                                    "shader compile worker unavailable".into(),
+                                ))
                             }
                         }
                     }
                     Err(err) => {
                         self.clear_pending_if_matching(&key, stamp);
-                        Err(format!("could not restart shader compile worker: {err}"))
+                        Err(EnqueueError::Failed(format!(
+                            "could not restart shader compile worker: {err}"
+                        )))
                     }
                 }
             }
@@ -1636,9 +2134,29 @@ impl ShaderCache {
     }
 
     fn clear_pending_if_matching(&self, key: &(ShaderKind, String), stamp: Option<FileStamp>) {
-        let mut pending = self.pending.lock();
+        let mut pending = lock_unpoisoned(&self.pending);
         if pending.get(key) == Some(&stamp) {
             pending.remove(key);
+        }
+    }
+
+    fn mark_compile_deferred(
+        &self,
+        key: &(ShaderKind, String),
+        stamp: Option<FileStamp>,
+        previous: Option<Arc<CompiledShaderPipeline>>,
+    ) {
+        let now = Instant::now();
+        let mut map = lock_unpoisoned(&self.entries);
+        if let Some(entry) = map.get_mut(key)
+            && entry.stamp == stamp
+            && matches!(entry.state, EntryState::Compiling { .. })
+        {
+            entry.checked_at = now;
+            entry.state = EntryState::Deferred {
+                retry_at: now + QUEUE_FULL_BACKOFF,
+                previous,
+            };
         }
     }
 
@@ -1649,7 +2167,7 @@ impl ShaderCache {
         message: String,
         previous: Option<Arc<CompiledShaderPipeline>>,
     ) {
-        let mut map = self.entries.lock();
+        let mut map = lock_unpoisoned(&self.entries);
         if map.get(key).is_some_and(|e| e.stamp == stamp) {
             map.insert(
                 key.clone(),
@@ -1675,39 +2193,37 @@ impl ShaderCache {
         std::thread::Builder::new()
             .name("shader-compile".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
+                let mut guard = WorkerGuard {
+                    rx,
+                    active: None,
+                    entries,
+                    pending,
+                };
+                while let Ok(job) = guard.rx.recv() {
                     let key = (job.kind, job.file.clone());
-                    let still_wanted = entries
-                        .lock()
+                    let still_wanted = lock_unpoisoned(&guard.entries)
                         .get(&key)
                         .is_some_and(|e| e.stamp == job.stamp);
                     if !still_wanted {
-                        let mut pend = pending.lock();
+                        let mut pend = lock_unpoisoned(&guard.pending);
                         if pend.get(&key) == Some(&job.stamp) {
                             pend.remove(&key);
                         }
                         continue;
                     }
 
-                    let result = build_pipeline_from_file(
-                        &job.gpu,
-                        &layouts,
-                        format,
-                        job.kind,
-                        &job.file,
-                    );
+                    guard.active = Some((key.clone(), job.stamp, job.previous.clone()));
+                    let result =
+                        build_pipeline_from_file(&job.gpu, &layouts, format, job.kind, &job.file);
 
+                    let mut log_ok = None;
+                    let mut log_err = None;
                     {
-                        let mut map = entries.lock();
+                        let mut map = lock_unpoisoned(&guard.entries);
                         if map.get(&key).is_some_and(|e| e.stamp == job.stamp) {
                             match result {
                                 Ok(pipeline) => {
-                                    isocast_diagnostics::debug!(
-                                        "compositor: compiled WGSL shader {:?} in {:.2} ms (prev={})",
-                                        job.file,
-                                        pipeline.compile_ms,
-                                        pipeline.uses_prev
-                                    );
+                                    log_ok = Some((pipeline.compile_ms, pipeline.uses_prev));
                                     map.insert(
                                         key.clone(),
                                         CacheEntry {
@@ -1718,11 +2234,7 @@ impl ShaderCache {
                                     );
                                 }
                                 Err(message) => {
-                                    isocast_diagnostics::diagnostic!(
-                                        "warn";
-                                        "isocastd: WGSL shader skipped ({}): {message}",
-                                        job.file
-                                    );
+                                    log_err = Some(message.clone());
                                     map.insert(
                                         key.clone(),
                                         CacheEntry {
@@ -1739,10 +2251,27 @@ impl ShaderCache {
                             }
                         }
                     }
+                    {
+                        let mut pend = lock_unpoisoned(&guard.pending);
+                        if pend.get(&key) == Some(&job.stamp) {
+                            pend.remove(&key);
+                        }
+                    }
+                    guard.active = None;
 
-                    let mut pend = pending.lock();
-                    if pend.get(&key) == Some(&job.stamp) {
-                        pend.remove(&key);
+                    if let Some((compile_ms, uses_prev)) = log_ok {
+                        isocast_diagnostics::debug!(
+                            "compositor: compiled WGSL shader {:?} in {:.2} ms (prev={})",
+                            job.file,
+                            compile_ms,
+                            uses_prev
+                        );
+                    } else if let Some(message) = log_err {
+                        isocast_diagnostics::diagnostic!(
+                            "warn";
+                            "isocastd: WGSL shader skipped ({}): {message}",
+                            job.file
+                        );
                     }
                 }
             })?;
@@ -1938,6 +2467,66 @@ impl ShaderCache {
     }
 }
 
+type StrandedJob = (
+    ShaderCacheKey,
+    Option<FileStamp>,
+    Option<Arc<CompiledShaderPipeline>>,
+);
+
+/// Drains and clears any active or queued compile jobs if the worker thread
+/// exits unexpectedly, so keys are never stranded in `Compiling` / `pending`.
+struct WorkerGuard {
+    rx: mpsc::Receiver<CompileJob>,
+    active: Option<StrandedJob>,
+    entries: Arc<Mutex<HashMap<ShaderCacheKey, CacheEntry>>>,
+    pending: PendingCompiles,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let mut stranded: Vec<(StrandedJob, bool)> = Vec::new();
+        if let Some(active) = self.active.take() {
+            stranded.push((active, true));
+        }
+        while let Ok(job) = self.rx.try_recv() {
+            stranded.push((((job.kind, job.file), job.stamp, job.previous), false));
+        }
+        if stranded.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut map = lock_unpoisoned(&self.entries);
+            for ((key, stamp, previous), was_active) in &stranded {
+                if let Some(entry) = map.get_mut(key)
+                    && entry.stamp == *stamp
+                    && matches!(entry.state, EntryState::Compiling { .. })
+                {
+                    entry.checked_at = now;
+                    entry.state = if *was_active {
+                        EntryState::Failed {
+                            message: "shader compile worker exited unexpectedly".into(),
+                            warned: false,
+                            previous: previous.clone(),
+                        }
+                    } else {
+                        EntryState::Deferred {
+                            retry_at: now + QUEUE_FULL_BACKOFF,
+                            previous: previous.clone(),
+                        }
+                    };
+                }
+            }
+        }
+        let mut pend = lock_unpoisoned(&self.pending);
+        for ((key, stamp, _), _) in &stranded {
+            if pend.get(key) == Some(stamp) {
+                pend.remove(key);
+            }
+        }
+    }
+}
+
 fn build_pipeline_from_file(
     gpu: &Gpu,
     layouts: &ShaderLayouts,
@@ -1945,9 +2534,14 @@ fn build_pipeline_from_file(
     kind: ShaderKind,
     file: &str,
 ) -> Result<CompiledShaderPipeline, String> {
-    let source = read_shader_file(file)?;
-    let validated = compile_wgsl(kind, file, &source)?;
-    build_gpu_pipeline(gpu, layouts, format, kind, file, validated)
+    match isocast_diagnostics::contain("WGSL pipeline compile", || {
+        let source = read_shader_file(file)?;
+        let validated = compile_wgsl(kind, file, &source)?;
+        build_gpu_pipeline(gpu, layouts, format, kind, file, validated)
+    }) {
+        Ok(result) => result,
+        Err(message) => Err(format!("{file}: GPU shader compiler panicked: {message}")),
+    }
 }
 
 fn build_gpu_pipeline(
@@ -1963,7 +2557,22 @@ fn build_gpu_pipeline(
     let _build = gpu.pipeline_build_guard();
     let device = &gpu.device;
 
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    if let Some(params) = &validated.params {
+        let limit = device
+            .limits()
+            .max_uniform_buffer_binding_size
+            .min(u64::from(MAX_PARAMS_BYTES));
+        if u64::from(params.byte_size) > limit {
+            return Err(format!(
+                "{label}: struct Params is {} bytes, exceeding uniform buffer limit of {limit} bytes",
+                params.byte_size
+            ));
+        }
+    }
+
+    let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Naga(Cow::Owned(validated.module)),
@@ -2007,7 +2616,10 @@ fn build_gpu_pipeline(
         multiview_mask: None,
         cache: None,
     });
-    if let Some(err) = crate::gpu::block_on(scope.pop()) {
+    let internal = crate::gpu::block_on(internal_scope.pop());
+    let oom = crate::gpu::block_on(oom_scope.pop());
+    let val = crate::gpu::block_on(val_scope.pop());
+    if let Some(err) = internal.or(oom).or(val) {
         return Err(format!("{label}: GPU shader compilation failed: {err}"));
     }
 
@@ -2801,7 +3413,7 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
 
         let stamp1 = file_stamp_for_path(&shader).expect("stamp exists");
         let hits_after_first = {
-            let cache = VALIDATION_CACHE.lock();
+            let cache = lock_unpoisoned(&VALIDATION_CACHE);
             cache
                 .entries
                 .get(&ValidationCacheKey {
@@ -2817,7 +3429,7 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
         // Second call with unchanged file must hit cache and return identical result.
         assert!(validate_setup_shaders(&setup_ok).is_empty());
         let hits_after_second = {
-            let cache = VALIDATION_CACHE.lock();
+            let cache = lock_unpoisoned(&VALIDATION_CACHE);
             cache
                 .entries
                 .get(&ValidationCacheKey {
@@ -2863,7 +3475,7 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
             let s = validate_shader_file_cached(ShaderKind::Filter, &p.to_string_lossy());
             assert!(s.is_ok(), "shader {i} failed: {s:?}");
         }
-        let len = VALIDATION_CACHE.lock().entries.len();
+        let len = lock_unpoisoned(&VALIDATION_CACHE).entries.len();
         assert!(
             len <= VALIDATION_CACHE_MAX_ENTRIES,
             "validation cache grew to {len} > {VALIDATION_CACHE_MAX_ENTRIES}"
@@ -2920,11 +3532,11 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
                 .get_or_compile(&gpu, ShaderKind::Filter, &bad_str, true)
                 .is_none()
         );
-        assert_eq!(cache.entries.lock().len(), 2);
+        assert_eq!(lock_unpoisoned(&cache.entries).len(), 2);
 
         // Simulate a Compiling entry transitioning to Failed on worker spawn failure.
         let stuck_key = (ShaderKind::Filter, "spawn_fail.wgsl".to_string());
-        cache.entries.lock().insert(
+        lock_unpoisoned(&cache.entries).insert(
             stuck_key.clone(),
             CacheEntry {
                 stamp: None,
@@ -2933,7 +3545,7 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
             },
         );
         cache.mark_compile_failed(&stuck_key, None, "spawn failed".into(), None);
-        match &cache.entries.lock()[&stuck_key].state {
+        match &lock_unpoisoned(&cache.entries)[&stuck_key].state {
             EntryState::Failed {
                 message,
                 warned,
@@ -2949,7 +3561,7 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
         // Evict everything except `good_str`: both `bad_str` and `spawn_fail.wgsl` drop.
         cache.retain(|_, file| file == good_str);
         {
-            let map = cache.entries.lock();
+            let map = lock_unpoisoned(&cache.entries);
             assert_eq!(map.len(), 1);
             assert!(map.contains_key(&(ShaderKind::Filter, good_str.clone())));
             assert!(!map.contains_key(&(ShaderKind::Filter, bad_str)));
@@ -2958,8 +3570,160 @@ program = {{ encoder = {{ codec = "hevc", quality = 70 }} }}
 
         // Dropping all files leaves the cache completely empty.
         cache.retain(|_, _| false);
-        assert!(cache.entries.lock().is_empty());
+        assert!(lock_unpoisoned(&cache.entries).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_oversized_params_duplicate_bindings_overrides_and_dos_shaders() {
+        let mut dag = String::from("fn f0(x: f32) -> f32 { return x + 1.0; }\n");
+        for i in 1..=20 {
+            dag.push_str(&format!(
+                "fn f{i}(x: f32) -> f32 {{ return f{p}(x) + f{p}(x); }}\n",
+                p = i - 1
+            ));
+        }
+        dag.push_str("fn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(f20(uv.x)); }\n");
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "params_128k.wgsl",
+                "struct Params { @size(131072u) a: f32 }\n@group(1) @binding(0) var<uniform> params: Params;\nfn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0); }",
+            ),
+            (
+                "params_align_2g.wgsl",
+                "struct Params { @align(2147483648u) a: f32 }\n@group(1) @binding(0) var<uniform> params: Params;\nfn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0); }",
+            ),
+            (
+                "params_overflow.wgsl",
+                "struct Params { @size(2000000000u) a: f32, @size(3000000000u) b: f32 }\n@group(1) @binding(0) var<uniform> params: Params;\nfn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0); }",
+            ),
+            (
+                "dup_g1_b0.wgsl",
+                "struct Bad { m: mat4x4<f32> }\nstruct Ok { a: f32 }\n@group(1) @binding(0) var<uniform> bad: Bad;\n@group(1) @binding(0) var<uniform> ok: Ok;\nfn effect(uv: vec2<f32>) -> vec4<f32> { return bad.m[0]; }",
+            ),
+            (
+                "dup_g0_b0.wgsl",
+                "struct Big { a: vec4<f32>, b: vec4<f32>, c: vec4<f32> }\n@group(0) @binding(0) var<uniform> big: Big;\nfn effect(uv: vec2<f32>) -> vec4<f32> { return big.a; }",
+            ),
+            (
+                "extra_g0_b4.wgsl",
+                "@group(0) @binding(4) var extra: texture_2d<f32>;\nfn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0); }",
+            ),
+            (
+                "alias_g0_b3.wgsl",
+                "@group(0) @binding(3) var alias_prev: texture_2d<f32>;\nfn effect(uv: vec2<f32>) -> vec4<f32> { return textureSampleLevel(alias_prev, input_sampler, uv, 0.0); }",
+            ),
+            (
+                "workgroup.wgsl",
+                "var<workgroup> wg: u32;\nfn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0); }",
+            ),
+            (
+                "override.wgsl",
+                "override k: f32;\nfn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(k); }",
+            ),
+            (
+                "extra_entry.wgsl",
+                "@fragment fn extra_fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }\nfn effect(uv: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0); }",
+            ),
+            (
+                "huge_private.wgsl",
+                "var<private> buf: array<vec4<f32>, 2048>;\nfn effect(uv: vec2<f32>) -> vec4<f32> { return buf[0]; }",
+            ),
+            (
+                "huge_local.wgsl",
+                "fn effect(uv: vec2<f32>) -> vec4<f32> { var buf: array<vec4<f32>, 2048>; return buf[0]; }",
+            ),
+            (
+                "huge_const.wgsl",
+                "const BUF: array<vec4<f32>, 2048> = array<vec4<f32>, 2048>();\nfn effect(uv: vec2<f32>) -> vec4<f32> { return BUF[0]; }",
+            ),
+            ("call_dag.wgsl", &dag),
+        ];
+        for (name, src) in cases {
+            assert!(
+                compile_wgsl(ShaderKind::Filter, name, src).is_err(),
+                "{name} must be rejected"
+            );
+        }
+
+        // Validating a huge forged layout must not allocate `byte_size`, and
+        // `pack` must refuse sizes over `MAX_PARAMS_BYTES`.
+        let forged = ParamsLayout {
+            fields: vec![ParamField {
+                name: "a".into(),
+                ty: ParamType::F32,
+                offset: 0,
+                size: 4,
+            }],
+            byte_size: u32::MAX,
+        };
+        let mut map = BTreeMap::new();
+        map.insert("a".into(), json!(1.0));
+        assert!(forged.validate(&map).is_ok());
+        assert!(forged.pack(&map).is_err());
+
+        // Heavy loop body compiles with a weighted budget step > 1.
+        let mut heavy = String::from(
+            "fn effect(uv: vec2<f32>) -> vec4<f32> {\n var acc = vec4<f32>(0.0);\n for (var i = 0u; i < 2u; i = i + 1u) {\n",
+        );
+        for _ in 0..16 {
+            heavy.push_str("  acc = acc + sample_input(uv);\n");
+        }
+        heavy.push_str(" }\n return acc;\n}\n");
+        let validated = compile_wgsl(ShaderKind::Filter, "heavy.wgsl", &heavy).expect("valid");
+        assert_eq!(validated.loops_guarded, 1);
+        let effect = validated
+            .module
+            .functions
+            .iter()
+            .find(|(_, f)| f.name.as_deref() == Some("effect"))
+            .map(|(_, f)| f)
+            .expect("effect fn");
+        let has_weighted_step = effect.expressions.iter().any(|(_, expr)| {
+            matches!(expr, naga::Expression::Literal(naga::Literal::U32(v)) if *v >= 4 && *v < MAX_LOOP_ITERATIONS)
+        });
+        assert!(has_weighted_step, "expected loop budget step > 1");
+    }
+
+    #[test]
+    fn deferred_entry_retries_after_backoff_and_worker_guard_clears_active() {
+        let now = Instant::now();
+        let mut entry = CacheEntry {
+            stamp: None,
+            checked_at: now,
+            state: EntryState::Deferred {
+                retry_at: now + QUEUE_FULL_BACKOFF,
+                previous: None,
+            },
+        };
+        assert!(matches!(
+            read_entry(&mut entry, now),
+            EntryAction::Return(None, None)
+        ));
+        assert!(matches!(
+            read_entry(&mut entry, now + QUEUE_FULL_BACKOFF),
+            EntryAction::Retry(None, None)
+        ));
+        assert!(matches!(entry.state, EntryState::Compiling { .. }));
+
+        let entries = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingCompiles = Arc::new(Mutex::new(HashMap::new()));
+        let key = (ShaderKind::Filter, "active.wgsl".to_string());
+        lock_unpoisoned(&entries).insert(key.clone(), entry);
+        lock_unpoisoned(&pending).insert(key.clone(), None);
+        let (_tx, rx) = mpsc::sync_channel::<CompileJob>(1);
+        drop(WorkerGuard {
+            rx,
+            active: Some((key.clone(), None, None)),
+            entries: entries.clone(),
+            pending: pending.clone(),
+        });
+        assert!(lock_unpoisoned(&pending).is_empty());
+        assert!(matches!(
+            lock_unpoisoned(&entries)[&key].state,
+            EntryState::Failed { warned: false, .. }
+        ));
     }
 }

@@ -285,14 +285,11 @@ pub fn local_only_reason(method: &Method) -> Option<&'static str> {
 /// The method's name as requests spell it (`websocket_enable`), with the
 /// part that makes it local-only (`bug_report with submit`).
 fn method_label(method: &Method) -> String {
-    let name = serde_json::to_value(method)
-        .ok()
-        .and_then(|value| value.get("method")?.as_str().map(str::to_string))
-        .unwrap_or_else(|| "this method".into());
+    let name = method.name();
     match method {
         Method::BugReport(_) => format!("{name} with submit"),
         Method::TakeExportNle(_) => format!("{name} with replace"),
-        _ => name,
+        _ => name.to_string(),
     }
 }
 

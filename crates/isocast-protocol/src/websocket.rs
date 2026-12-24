@@ -60,7 +60,7 @@ impl Default for WebsocketSettings {
 }
 
 /// What `websocket_enable` changes; anything left out stays as it was.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WebsocketEnableParams {
     /// The TCP port, 1–65535.
@@ -85,9 +85,20 @@ pub struct WebsocketEnableParams {
     pub no_password: bool,
 }
 
+impl std::fmt::Debug for WebsocketEnableParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebsocketEnableParams")
+            .field("port", &self.port)
+            .field("bind", &self.bind)
+            .field("password", &self.password.as_ref().map(|_| "<hidden>"))
+            .field("no_password", &self.no_password)
+            .finish()
+    }
+}
+
 /// What `websocket_status`, `websocket_enable` and `websocket_disable`
 /// return.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebsocketStatus {
     /// Whether it is turned on.
     pub enabled: bool,
@@ -124,6 +135,29 @@ pub struct WebsocketStatus {
     /// 127.0.0.1 to keep it on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_warning: Option<String>,
+}
+
+impl std::fmt::Debug for WebsocketStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebsocketStatus")
+            .field("enabled", &self.enabled)
+            .field("running", &self.running)
+            .field("port", &self.port)
+            .field("bind", &self.bind)
+            .field("url", &self.url)
+            .field("authentication", &self.authentication)
+            .field("clients", &self.clients)
+            .field("obs_websocket_version", &self.obs_websocket_version)
+            .field("rpc_version", &self.rpc_version)
+            .field("last_error", &self.last_error)
+            .field(
+                "generated_password",
+                &self.generated_password.as_ref().map(|_| "<hidden>"),
+            )
+            .field("warning", &self.warning)
+            .field("bind_warning", &self.bind_warning)
+            .finish()
+    }
 }
 
 impl WebsocketSettings {
@@ -216,5 +250,38 @@ mod tests {
             ..open
         };
         assert!(local6.problem().is_none());
+    }
+
+    #[test]
+    fn debug_hides_passwords() {
+        let params = WebsocketEnableParams {
+            password: Some("my secret pass".into()),
+            ..Default::default()
+        };
+        let rendered = format!("{params:?}");
+        assert!(rendered.contains("Some(\"<hidden>\")"), "{rendered}");
+        assert!(!rendered.contains("my secret pass"), "{rendered}");
+        assert!(format!("{:?}", WebsocketEnableParams::default()).contains("password: None"));
+
+        let mut status = WebsocketStatus {
+            enabled: true,
+            running: true,
+            port: DEFAULT_PORT,
+            bind: DEFAULT_BIND.into(),
+            url: "ws://127.0.0.1:4455".into(),
+            authentication: true,
+            clients: 0,
+            obs_websocket_version: "5.0.0".into(),
+            rpc_version: 1,
+            last_error: None,
+            generated_password: Some("another secret pass".into()),
+            warning: None,
+            bind_warning: None,
+        };
+        let rendered = format!("{status:?}");
+        assert!(rendered.contains("Some(\"<hidden>\")"), "{rendered}");
+        assert!(!rendered.contains("another secret pass"), "{rendered}");
+        status.generated_password = None;
+        assert!(format!("{status:?}").contains("generated_password: None"));
     }
 }

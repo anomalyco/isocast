@@ -121,10 +121,9 @@ impl EncodeHealth {
             peak_ns: AtomicU64::new(0),
             frame_ns: 1_000_000_000 / u64::from(fps.max(1)),
         });
-        ENCODERS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::downgrade(&health));
+        let mut encoders = ENCODERS.lock().unwrap_or_else(|e| e.into_inner());
+        encoders.retain(|e| e.strong_count() > 0);
+        encoders.push(Arc::downgrade(&health));
         health
     }
 
@@ -157,7 +156,18 @@ impl EncodeHealth {
 struct Baseline {
     encoder: Weak<EncodeHealth>,
     started: bool,
+    changed: Instant,
     latency_ns: u64,
+}
+
+struct EncoderSample {
+    ready: bool,
+    cpu_ready: bool,
+    threatened: bool,
+    latency_ns: u64,
+    pending: u64,
+    active: bool,
+    recovery_ratio: f64,
 }
 
 /// How long to retain the last non-zero-delta `HOST_CPU_LOAD_INFO` sample
@@ -166,6 +176,14 @@ const CPU_HOLD: Duration = Duration::from_secs(2);
 /// Upper bound on the learned CPU baseline so starting or splitting on an
 /// already-loaded Mac (>= 85% CPU) cannot push `cpu_baseline + 15.0` past 100%.
 const MAX_CPU_BASELINE: f64 = 75.0;
+/// Settle window per protected encoder before its learned baseline is used.
+const SETTLE_WINDOW: Duration = Duration::from_secs(5);
+/// Warm-up skipped before recording a protected encoder's baseline latency.
+const BASELINE_WARMUP: Duration = Duration::from_secs(1);
+/// Cap on a learned per-encoder latency baseline (in frame periods) so a
+/// startup stall cannot mask later contention while keeping headroom above the
+/// 8-frame `limit` floor.
+const MAX_BASELINE_FRAMES: u64 = 8;
 
 fn cause_rank(cause: &str) -> u8 {
     match cause {
@@ -232,65 +250,16 @@ impl LoadMonitor {
                 .filter_map(Weak::upgrade)
                 .collect::<Vec<_>>()
         };
-        let changed = self.encoders.len() != encoders.len()
-            || self.encoders.iter().zip(&encoders).any(|(a, b)| {
-                a.encoder.as_ptr() != Arc::as_ptr(b)
-                    || a.started != (b.began.load(Ordering::Relaxed) != 0)
-            });
-        if changed {
-            self.changed = now;
-            self.cpu_baseline = 0.0;
-            self.encoders = encoders
-                .iter()
-                .map(|e| Baseline {
-                    encoder: Arc::downgrade(e),
-                    started: e.began.load(Ordering::Relaxed) != 0,
-                    latency_ns: e.frame_ns * 2,
-                })
-                .collect();
-        }
-        let settled = now.duration_since(self.changed);
-        let ready = settled >= Duration::from_secs(5);
         let cpu = self.cpu(now);
-        if !ready && let Some(cpu) = cpu {
-            self.cpu_baseline = self.cpu_baseline.max(cpu.min(MAX_CPU_BASELINE));
-        }
-        let mut threatened = false;
-        let mut latency_ns = 0;
-        let mut pending = 0;
-        let mut active = false;
-        let mut recovery_ratio = 0.0f64;
-        for (baseline, encoder) in self.encoders.iter_mut().zip(&encoders) {
-            let peak = encoder.peak_ns.swap(0, Ordering::Relaxed);
-            if !encoder.protected.load(Ordering::Relaxed) {
-                continue;
-            }
-            let queued = encoder.pending.load(Ordering::Acquire);
-            let completed = encoder.completed.load(Ordering::Relaxed);
-            // A parked stream has no pending picture and no recent callback.
-            active |= queued > 0
-                || (completed != 0
-                    && clock.saturating_sub(completed) < (encoder.frame_ns * 3).max(500_000_000));
-            let stalled = if queued > 0 {
-                clock.saturating_sub(completed.max(encoder.began.load(Ordering::Relaxed)))
-            } else {
-                0
-            };
-            let latency = peak.max(stalled);
-            if !ready && settled >= Duration::from_secs(1) {
-                baseline.latency_ns = baseline.latency_ns.max(latency);
-            }
-            // Both native encoders admit eight pictures. Normal ISO recovery
-            // can fill that window even with unchanged work; a fast startup
-            // baseline must not label this as another app's load (#90).
-            let limit = (baseline.latency_ns * 3 / 2)
-                .max(baseline.latency_ns + encoder.frame_ns * 2)
-                .max(encoder.frame_ns * 8);
-            recovery_ratio = recovery_ratio.max(latency as f64 / limit.max(1) as f64);
-            threatened |= ready && latency > limit;
-            latency_ns = latency_ns.max(latency);
-            pending = pending.max(queued);
-        }
+        let EncoderSample {
+            ready,
+            cpu_ready,
+            threatened,
+            latency_ns,
+            pending,
+            active,
+            recovery_ratio,
+        } = self.sample_encoders(now, clock, &encoders, cpu);
         let thermal = autoreleasepool(|_| NSProcessInfo::processInfo().thermalState().0);
         let failures = FAILURES.load(Ordering::Relaxed);
         let failed = failures != self.failures;
@@ -307,7 +276,9 @@ impl LoadMonitor {
                 "thermal",
                 "The Mac is hot; recording and streaming may lose frames",
             ))
-        } else if active && ready && cpu.is_some_and(|c| c >= 90.0 && c > self.cpu_baseline + 15.0)
+        } else if active
+            && cpu_ready
+            && cpu.is_some_and(|c| c >= 90.0 && c > self.cpu_baseline + 15.0)
         {
             Some((
                 "system_load",
@@ -365,6 +336,115 @@ impl LoadMonitor {
             *warning = None;
         }
         event
+    }
+
+    fn sample_encoders(
+        &mut self,
+        now: Instant,
+        clock: u64,
+        encoders: &[Arc<EncodeHealth>],
+        cpu: Option<f64>,
+    ) -> EncoderSample {
+        let mut protected = Vec::with_capacity(encoders.len());
+        for encoder in encoders {
+            if encoder.protected.load(Ordering::Relaxed) {
+                protected.push(encoder);
+            } else {
+                // Ignore unprotected monitor encoders so opening or closing a
+                // monitor never resets protected settle windows or baselines;
+                // clear peaks so stale monitor latency cannot leak on promotion.
+                encoder.peak_ns.store(0, Ordering::Relaxed);
+            }
+        }
+        let mut protected_changed = self.encoders.len() != protected.len();
+        let mut next = Vec::with_capacity(protected.len());
+        for &encoder in &protected {
+            let started = encoder.began.load(Ordering::Relaxed) != 0;
+            if let Some(existing) = self.encoders.iter().find(|b| {
+                std::ptr::eq(b.encoder.as_ptr(), Arc::as_ptr(encoder)) && b.started == started
+            }) {
+                next.push(Baseline {
+                    encoder: existing.encoder.clone(),
+                    started,
+                    changed: existing.changed,
+                    latency_ns: existing.latency_ns,
+                });
+            } else {
+                protected_changed = true;
+                next.push(Baseline {
+                    encoder: Arc::downgrade(encoder),
+                    started,
+                    changed: now,
+                    latency_ns: encoder.frame_ns.saturating_mul(2),
+                });
+            }
+        }
+        self.encoders = next;
+        if protected_changed {
+            self.changed = now;
+            self.cpu_baseline = 0.0;
+        }
+        let cpu_ready = now.saturating_duration_since(self.changed) >= SETTLE_WINDOW;
+        if !cpu_ready && let Some(cpu) = cpu {
+            self.cpu_baseline = self.cpu_baseline.max(cpu.min(MAX_CPU_BASELINE));
+        }
+        let mut all_ready = true;
+        let mut threatened = false;
+        let mut latency_ns = 0;
+        let mut pending = 0;
+        let mut active = false;
+        let mut recovery_ratio = 0.0f64;
+        for (baseline, encoder) in self.encoders.iter_mut().zip(&protected) {
+            let peak = encoder.peak_ns.swap(0, Ordering::Relaxed);
+            let queued = encoder.pending.load(Ordering::Acquire);
+            let completed = encoder.completed.load(Ordering::Relaxed);
+            // A parked stream has no pending picture and no recent callback.
+            active |= queued > 0
+                || (completed != 0
+                    && clock.saturating_sub(completed)
+                        < encoder.frame_ns.saturating_mul(3).max(500_000_000));
+            let stalled = if queued > 0 {
+                clock.saturating_sub(completed.max(encoder.began.load(Ordering::Relaxed)))
+            } else {
+                0
+            };
+            let latency = peak.max(stalled);
+            let settled = now.saturating_duration_since(baseline.changed);
+            let encoder_ready = settled >= SETTLE_WINDOW;
+            all_ready &= encoder_ready;
+            if !encoder_ready && settled >= BASELINE_WARMUP {
+                let cap = encoder.frame_ns.saturating_mul(MAX_BASELINE_FRAMES);
+                baseline.latency_ns = baseline.latency_ns.max(latency).min(cap);
+            }
+            // Both native encoders admit eight pictures. Normal ISO recovery
+            // can fill that window even with unchanged work; a fast startup
+            // baseline must not label this as another app's load (#90).
+            let limit = (baseline.latency_ns.saturating_mul(3) / 2)
+                .max(
+                    baseline
+                        .latency_ns
+                        .saturating_add(encoder.frame_ns.saturating_mul(2)),
+                )
+                .max(encoder.frame_ns.saturating_mul(8));
+            recovery_ratio = recovery_ratio.max(latency as f64 / limit.max(1) as f64);
+            threatened |= encoder_ready && latency > limit;
+            latency_ns = latency_ns.max(latency);
+            pending = pending.max(queued);
+        }
+        let ready = if self.encoders.is_empty() {
+            cpu_ready
+        } else {
+            all_ready
+        };
+        EncoderSample {
+            ready,
+            cpu_ready,
+            threatened,
+            latency_ns,
+            pending,
+            active,
+            recovery_ratio,
+        }
     }
 
     fn cpu(&mut self, now: Instant) -> Option<f64> {
@@ -499,5 +579,137 @@ mod tests {
         assert!(!should_escalate(Some("thermal"), "thermal"));
         assert!(!should_escalate(Some("thermal"), "system_load"));
         assert!(!should_escalate(Some("thermal"), "encoder_contention"));
+    }
+
+    fn fake_health(fps: u32, protected: bool, started: bool) -> Arc<EncodeHealth> {
+        Arc::new(EncodeHealth {
+            protected: AtomicBool::new(protected),
+            pending: AtomicU64::new(0),
+            began: AtomicU64::new(u64::from(started)),
+            completed: AtomicU64::new(if started { 1_000_000 } else { 0 }),
+            peak_ns: AtomicU64::new(0),
+            frame_ns: 1_000_000_000 / u64::from(fps.max(1)),
+        })
+    }
+
+    #[test]
+    fn settles_per_protected_encoder_and_ignores_monitors() {
+        let mut monitor = LoadMonitor::default();
+        let t0 = Instant::now();
+        let clock = 2_000_000;
+        let main = fake_health(50, true, true); // 20 ms frame_ns
+        let preview = fake_health(50, false, true);
+
+        let s0 = monitor.sample_encoders(t0, clock, std::slice::from_ref(&main), Some(30.0));
+        assert!(!s0.ready);
+        // Learn a 6-frame baseline during [1 s, 5 s).
+        main.peak_ns.store(main.frame_ns * 6, Ordering::Relaxed);
+        let s1 = monitor.sample_encoders(
+            t0 + Duration::from_secs(2),
+            clock,
+            std::slice::from_ref(&main),
+            Some(35.0),
+        );
+        assert!(!s1.ready);
+        assert_eq!(monitor.encoders[0].latency_ns, main.frame_ns * 6);
+
+        // Once settled, opening and removing an unprotected monitor keeps ready
+        // and both CPU and latency baselines untouched.
+        let t5 = t0 + Duration::from_secs(5);
+        preview
+            .peak_ns
+            .store(preview.frame_ns * 100, Ordering::Relaxed);
+        let s2 = monitor.sample_encoders(t5, clock, &[main.clone(), preview.clone()], Some(60.0));
+        assert!(s2.ready && s2.cpu_ready && !s2.threatened);
+        assert_eq!(monitor.cpu_baseline, 35.0);
+        assert_eq!(monitor.encoders[0].latency_ns, main.frame_ns * 6);
+        assert_eq!(preview.peak_ns.load(Ordering::Relaxed), 0);
+
+        // Adding a second protected encoder keeps `main`'s baseline and
+        // contention check active while `second` settles on its own.
+        let second = fake_health(50, true, true);
+        second
+            .peak_ns
+            .store(second.frame_ns * 50, Ordering::Relaxed);
+        let s3 = monitor.sample_encoders(
+            t5 + Duration::from_secs(1),
+            clock,
+            &[main.clone(), second.clone()],
+            Some(40.0),
+        );
+        assert!(!s3.ready && !s3.threatened);
+        assert_eq!(monitor.encoders[0].latency_ns, main.frame_ns * 6);
+
+        main.peak_ns.store(main.frame_ns * 10, Ordering::Relaxed); // > 6 * 3/2 = 9
+        let s4 = monitor.sample_encoders(
+            t5 + Duration::from_secs(2),
+            clock,
+            &[main.clone(), second],
+            Some(40.0),
+        );
+        assert!(s4.threatened);
+
+        // Removing `second` leaves `main` immediately ready.
+        let s5 = monitor.sample_encoders(
+            t5 + Duration::from_secs(3),
+            clock,
+            std::slice::from_ref(&main),
+            Some(30.0),
+        );
+        assert!(s5.ready);
+    }
+
+    #[test]
+    fn baseline_latency_caps_at_eight_frames_and_new_prunes_dead_weaks() {
+        let mut monitor = LoadMonitor::default();
+        let t0 = Instant::now();
+        let clock = 2_000_000;
+        let enc = fake_health(50, true, true); // 20 ms frame_ns
+        monitor.sample_encoders(t0, clock, std::slice::from_ref(&enc), None);
+        enc.peak_ns.store(5_000_000_000, Ordering::Relaxed);
+        monitor.sample_encoders(
+            t0 + Duration::from_secs(2),
+            clock,
+            std::slice::from_ref(&enc),
+            None,
+        );
+        assert_eq!(monitor.encoders[0].latency_ns, enc.frame_ns * 8);
+
+        // Limit is 8 * 3 / 2 = 12 frames.
+        enc.peak_ns.store(enc.frame_ns * 11, Ordering::Relaxed);
+        assert!(
+            !monitor
+                .sample_encoders(
+                    t0 + Duration::from_secs(5),
+                    clock,
+                    std::slice::from_ref(&enc),
+                    None,
+                )
+                .threatened
+        );
+        enc.peak_ns.store(enc.frame_ns * 13, Ordering::Relaxed);
+        assert!(
+            monitor
+                .sample_encoders(
+                    t0 + Duration::from_secs(6),
+                    clock,
+                    std::slice::from_ref(&enc),
+                    None,
+                )
+                .threatened
+        );
+
+        // Keep `dead_weak` alive so its allocation address cannot be reused by
+        // concurrent tests while checking that `EncodeHealth::new` pruned it.
+        let dead = EncodeHealth::new(30, false);
+        let dead_weak = Arc::downgrade(&dead);
+        drop(dead);
+        let _live = EncodeHealth::new(30, false);
+        let still_listed = ENCODERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|w| std::ptr::eq(w.as_ptr(), dead_weak.as_ptr()));
+        assert!(!still_listed);
     }
 }

@@ -13,11 +13,10 @@
 //! its arms in [`Processor::new`], [`Processor::set`] and
 //! [`Processor::process`].
 
-use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::{PI, SQRT_2};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use isocast_protocol::{AudioFilter, AudioFilterKind, Detection, Setup};
 use nnnoiseless::DenoiseState;
@@ -42,6 +41,27 @@ const HIGH_CROSSOVER: f64 = 4000.0;
 /// RNNoise works on frames of 10 ms, in 16-bit sample values.
 const DENOISE_FRAME: usize = DenoiseState::FRAME_SIZE;
 const DENOISE_SCALE: f32 = 32768.0;
+/// Ceiling for filtered samples (+36 dBFS, `10^(36/20)`), matching the
+/// program meter's ceiling.
+pub(crate) const MAX_FILTERED_SAMPLE: f32 = 63.095_734;
+
+/// Zero non-finite samples and clamp finite ones to `±MAX_FILTERED_SAMPLE`
+/// so one bad sample cannot poison stateful DSP or abort a downstream
+/// writer, while hot finite audio clips instead of dropping to silence.
+#[inline]
+pub(crate) fn clean_filtered_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-MAX_FILTERED_SAMPLE, MAX_FILTERED_SAMPLE)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_samples(samples: &mut [f32]) {
+    for sample in samples {
+        *sample = clean_filtered_sample(*sample);
+    }
+}
 
 /// Every source's audio filters, by source id, which can change while
 /// recording; the mixer and filtered ISO audio notice by the revision.
@@ -64,7 +84,7 @@ impl LiveAudioFilters {
             .filter(|(_, source)| !source.audio_filters.is_empty())
             .map(|(i, source)| (source.id.clone(), (i, source.audio_filters.clone())))
             .collect();
-        let mut current = self.filters.lock();
+        let mut current = self.filters.lock().unwrap_or_else(|e| e.into_inner());
         if *current != filters {
             *current = filters;
             self.revision.fetch_add(1, Ordering::SeqCst);
@@ -79,14 +99,14 @@ impl LiveAudioFilters {
 
     /// Source `id`'s filters.
     pub(crate) fn of(&self, id: &str) -> Vec<AudioFilter> {
-        let filters = self.filters.lock();
+        let filters = self.filters.lock().unwrap_or_else(|e| e.into_inner());
         filters.get(id).map(|(_, f)| f.clone()).unwrap_or_default()
     }
 
-    /// Where source `id`'s chain that filters for `runs_in` (`mix` or
-    /// `iso`) is, for its plugin filters' reports.
+    /// Where source `id`'s chain that filters for `runs_in` (`mix`,
+    /// `monitor` or `iso`) is, for its plugin filters' reports.
     pub(crate) fn place(&self, id: &str, runs_in: &'static str) -> Place {
-        let filters = self.filters.lock();
+        let filters = self.filters.lock().unwrap_or_else(|e| e.into_inner());
         Place {
             source: filters.get(id).map(|(i, _)| *i),
             runs_in,
@@ -120,8 +140,14 @@ impl AudioChain {
         }
     }
 
-    /// Say where the chain is (before [`AudioChain::update`]).
+    /// Say where the chain is (before [`AudioChain::update`]). Changing
+    /// `runs_in` drops plugin links so the next `update` rebuilds them for
+    /// the new role (for example, releasing a VST2 worker in a monitor).
     pub(crate) fn set_place(&mut self, place: Place) {
+        if self.place.runs_in != place.runs_in {
+            self.links
+                .retain(|link| !matches!(link.processor, Processor::Plugin(_)));
+        }
         self.place = place;
     }
 
@@ -138,9 +164,14 @@ impl AudioChain {
                 .position(|link| link.key == key && link.kind == kind)
                 .map(|i| old.remove(i));
             let processor = match kept {
-                // An off plugin must release its worker, even when the
-                // filter stays in the chain.
-                _ if !filter.enabled && matches!(filter.kind, AudioFilterKind::Plugin(_)) => {
+                // An off plugin must release its worker, and an off noise
+                // suppressor avoids allocating RNNoise state until enabled.
+                _ if !filter.enabled
+                    && matches!(
+                        filter.kind,
+                        AudioFilterKind::Plugin(_) | AudioFilterKind::NoiseSuppression(_)
+                    ) =>
+                {
                     Processor::Gain(1.0)
                 }
                 Some(mut link) if link.enabled || !filter.enabled => {
@@ -202,6 +233,17 @@ impl AudioChain {
         self.links.iter().filter(|link| link.enabled)
     }
 
+    /// Adopt any plugin instances that finished building off-thread so
+    /// [`AudioChain::latency`] reflects them before the caller reads
+    /// lookahead.
+    pub(crate) fn poll(&mut self) {
+        for link in self.links.iter_mut().filter(|link| link.enabled) {
+            if let Processor::Plugin(plugin) = &mut link.processor {
+                plugin.poll();
+            }
+        }
+    }
+
     /// Filter interleaved `samples` in place. `key` gives a sidechain
     /// source's sound for the same frames as stereo samples, or `None` when
     /// it is muted or not at hand.
@@ -210,9 +252,14 @@ impl AudioChain {
         samples: &mut [f32],
         key: &dyn Fn(&str) -> Option<&'k [f32]>,
     ) {
+        if self.is_empty() {
+            return;
+        }
+        sanitize_samples(samples);
         for link in self.links.iter_mut().filter(|link| link.enabled) {
             let key = link.processor.sidechain().map(key);
             link.processor.process(samples, self.channels, key);
+            sanitize_samples(samples);
         }
     }
 }
@@ -229,26 +276,36 @@ pub(crate) struct AudioStage {
 
 impl AudioStage {
     pub(crate) fn new(id: &str, channels: usize, live: Arc<LiveAudioFilters>) -> Self {
-        Self {
+        let mut stage = Self {
             id: id.to_string(),
             chain: AudioChain::new(channels),
             live,
             revision: None,
-        }
+        };
+        // Build the initial chain on the setup thread rather than on the
+        // first audio chunk under the route lock.
+        stage.sync();
+        stage
     }
 
-    /// `samples` filtered, and how many frames earlier than they were
-    /// captured they belong (the chain's latency).
-    pub(crate) fn process(&mut self, samples: &[f32]) -> (Vec<f32>, usize) {
+    fn sync(&mut self) {
         let revision = self.live.revision();
         if self.revision != Some(revision) {
             self.revision = Some(revision);
             self.chain.set_place(self.live.place(&self.id, "iso"));
             self.chain.update(&self.live.of(&self.id));
         }
+    }
+
+    /// `samples` filtered, and how many frames earlier than they were
+    /// captured they belong (the chain's latency).
+    pub(crate) fn process(&mut self, samples: &[f32]) -> (Vec<f32>, usize) {
+        self.sync();
         let mut samples = samples.to_vec();
         if !self.chain.is_empty() {
             self.chain.process(&mut samples, &|_| None);
+        } else {
+            sanitize_samples(&mut samples);
         }
         (samples, self.chain.latency())
     }
@@ -430,6 +487,11 @@ impl PeakHold {
     /// hold is over it is multiplied by `fall` each frame, never going
     /// below the frame's peak.
     fn next(&mut self, peak: f32, fall: f32) -> f32 {
+        let peak = if peak.is_finite() {
+            peak.clamp(0.0, MAX_FILTERED_SAMPLE)
+        } else {
+            0.0
+        };
         if peak >= self.level {
             self.level = peak;
             self.held = 0;
@@ -437,6 +499,9 @@ impl PeakHold {
             self.held += 1;
         } else {
             self.level = (self.level * fall).max(peak);
+            if self.level.is_subnormal() {
+                self.level = 0.0;
+            }
         }
         self.level
     }
@@ -455,7 +520,14 @@ impl Rms {
         if self.squares.is_empty() {
             self.squares = vec![0.0; RMS_WINDOW];
         }
-        let square = frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32;
+        let square = frame
+            .iter()
+            .map(|&s| {
+                let s = clean_filtered_sample(s);
+                s * s
+            })
+            .sum::<f32>()
+            / frame.len().max(1) as f32;
         self.sum += f64::from(square) - f64::from(self.squares[self.next]);
         self.squares[self.next] = square;
         self.next = (self.next + 1) % RMS_WINDOW;
@@ -576,7 +648,11 @@ impl Dynamics {
                 Some(key) => {
                     let level = key
                         .and_then(|key| key.get(2 * i..2 * i + 2))
-                        .map_or(0.0, |lr| lr[0].abs().max(lr[1].abs()));
+                        .map_or(0.0, |lr| {
+                            clean_filtered_sample(lr[0])
+                                .abs()
+                                .max(clean_filtered_sample(lr[1]).abs())
+                        });
                     self.peak.next(level, self.fall)
                 }
                 None if self.detection == Detection::Rms => self.rms.next(frame),
@@ -588,6 +664,9 @@ impl Dynamics {
                 self.release
             };
             self.level += (level - self.level) * speed;
+            if !self.level.is_finite() || self.level.is_subnormal() {
+                self.level = 0.0;
+            }
             let gain = amplitude(self.curve.gain_db(decibels(self.level))) * self.output;
             frame.iter_mut().for_each(|s| *s *= gain);
         }
@@ -714,8 +793,16 @@ impl Biquad {
 
     fn run(&mut self, x: f64) -> f64 {
         let y = self.b[0] * x + self.z[0];
-        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
-        self.z[1] = self.b[2] * x - self.a[1] * y;
+        let z0 = self.b[1] * x - self.a[0] * y + self.z[1];
+        let z1 = self.b[2] * x - self.a[1] * y;
+        if !y.is_finite() || !z0.is_finite() || !z1.is_finite() {
+            self.z = [0.0; 2];
+            return 0.0;
+        }
+        self.z = [
+            if z0.is_subnormal() { 0.0 } else { z0 },
+            if z1.is_subnormal() { 0.0 } else { z1 },
+        ];
         y
     }
 }
@@ -747,10 +834,19 @@ impl Suppressor {
         for frame in samples.chunks_exact(channels) {
             for (c, sample) in frame.iter().enumerate() {
                 let input = &mut self.input[c];
-                input.push(sample * DENOISE_SCALE);
+                let clamped = if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                input.push(clamped * DENOISE_SCALE);
                 if input.len() == DENOISE_FRAME {
                     self.states[c].process_frame(&mut self.scratch, input);
-                    self.output[c].extend(self.scratch.iter().map(|s| s / DENOISE_SCALE));
+                    self.output[c].extend(
+                        self.scratch
+                            .iter()
+                            .map(|s| clean_filtered_sample(s / DENOISE_SCALE)),
+                    );
                     input.clear();
                 }
             }
@@ -975,5 +1071,118 @@ mod tests {
                 assert!(!suppressor.output[c].is_empty());
             }
         }
+    }
+
+    #[test]
+    fn non_finite_and_extreme_samples_do_not_poison_filters_or_stage() {
+        assert_eq!(clean_filtered_sample(f32::NAN), 0.0);
+        assert_eq!(clean_filtered_sample(f32::INFINITY), 0.0);
+        assert_eq!(clean_filtered_sample(f32::NEG_INFINITY), 0.0);
+        assert_eq!(clean_filtered_sample(100.0), MAX_FILTERED_SAMPLE);
+        assert_eq!(clean_filtered_sample(-100.0), -MAX_FILTERED_SAMPLE);
+
+        let mut hot = chain(
+            1,
+            vec![
+                AudioFilterKind::Gain(Gain { gain_db: 30.0 }),
+                AudioFilterKind::Gain(Gain { gain_db: 30.0 }),
+            ],
+        );
+        let mut loud = vec![1.0, -1.0];
+        run(&mut hot, &mut loud);
+        assert_eq!(loud, [MAX_FILTERED_SAMPLE, -MAX_FILTERED_SAMPLE]);
+
+        let mut dsp = chain(
+            1,
+            vec![
+                AudioFilterKind::Equalizer(EqualizerSettings {
+                    low_db: 0.0,
+                    mid_db: 0.0,
+                    high_db: 0.0,
+                }),
+                AudioFilterKind::Compressor(Compressor {
+                    ratio: 4.0,
+                    threshold_db: -18.0,
+                    attack_ms: 1.0,
+                    release_ms: 20.0,
+                    ..Compressor::default()
+                }),
+                AudioFilterKind::Expander(Expander {
+                    detection: Detection::Rms,
+                    ..Expander::default()
+                }),
+                AudioFilterKind::NoiseGate(NoiseGate::default()),
+                AudioFilterKind::Limiter(LimiterSettings {
+                    threshold_db: -6.0,
+                    release_ms: 20.0,
+                }),
+            ],
+        );
+        let mut bad = vec![0.0; 480];
+        bad[..5].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e30]);
+        run(&mut dsp, &mut bad);
+        assert!(
+            bad.iter()
+                .all(|s| s.is_finite() && s.abs() <= MAX_FILTERED_SAMPLE)
+        );
+        let mut clean = sine(1000.0, 0.5, 1.0);
+        run(&mut dsp, &mut clean);
+        assert!(clean.iter().all(|s| s.is_finite()));
+        let settled = peak_db(&clean[24_000..]);
+        assert!(settled > -25.0 && settled <= -5.9, "settled={settled}");
+
+        // Gate must still close after an Inf/extreme spike, and a non-finite
+        // sidechain key must not poison a ducking compressor.
+        let mut quiet = sine(1000.0, amplitude(-40.0), 1.5);
+        run(&mut dsp, &mut quiet);
+        assert_eq!(peak(&quiet[48_000..]), 0.0);
+
+        let mut ducker = chain(
+            1,
+            vec![AudioFilterKind::Compressor(Compressor {
+                ratio: 4.0,
+                threshold_db: -18.0,
+                attack_ms: 1.0,
+                release_ms: 20.0,
+                sidechain_source: Some("k".into()),
+                ..Compressor::default()
+            })],
+        );
+        let bad_key = [f32::INFINITY, f32::NAN];
+        let mut one = [0.5_f32];
+        ducker.process(&mut one, &|_| Some(&bad_key[..]));
+        assert!(one[0].is_finite() && one[0] > 0.0);
+
+        let mut suppressor = Suppressor::new(1);
+        let mut noisy = [f32::NAN, f32::INFINITY, 100.0, -100.0].repeat(360);
+        suppressor.process(&mut noisy, 1);
+        assert!(
+            noisy
+                .iter()
+                .all(|s| s.is_finite() && s.abs() <= MAX_FILTERED_SAMPLE)
+        );
+
+        let live = Arc::new(LiveAudioFilters::default());
+        let mut stage = AudioStage::new("m", 1, live);
+        let (out, latency) = stage.process(&[f32::NAN, f32::INFINITY, -1e30, 0.25]);
+        assert_eq!(latency, 0);
+        assert_eq!(out, [0.0, 0.0, -MAX_FILTERED_SAMPLE, 0.25]);
+    }
+
+    #[test]
+    fn disabled_noise_suppression_skips_allocation() {
+        let filter = |enabled| AudioFilter {
+            id: None,
+            enabled,
+            kind: AudioFilterKind::NoiseSuppression(Default::default()),
+            unknown: Default::default(),
+        };
+        let mut chain = AudioChain::new(2);
+        chain.update(&[filter(false)]);
+        assert!(matches!(chain.links[0].processor, Processor::Gain(_)));
+        assert_eq!(chain.latency(), 0);
+        chain.update(&[filter(true)]);
+        assert!(matches!(chain.links[0].processor, Processor::Suppressor(_)));
+        assert_eq!(chain.latency(), Suppressor::LATENCY);
     }
 }

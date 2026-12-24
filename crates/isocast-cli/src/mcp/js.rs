@@ -44,6 +44,20 @@ const MAX_LOG_BYTES: usize = 64 * 1024;
 const MAX_LOG_LINES: usize = 500;
 /// Maximum JS source size (512 KiB).
 const MAX_CODE_BYTES: usize = 512 * 1024;
+/// Maximum serialized JSON payload for one `isocast.<method>` call or script
+/// return value (16 MiB; matches the daemon's request cap and fits snapshot PNGs).
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum serialized JSON payload for `isocast.wait(spec)` (64 KiB).
+const MAX_WAIT_SPEC_BYTES: usize = 64 * 1024;
+/// Maximum blocking threads in a `run` script's Tokio runtime.
+const MAX_BLOCKING_THREADS: usize = 8;
+/// Maximum concurrent in-flight engine RPCs and waits per `run` script.
+const MAX_CONCURRENT_CALLS: usize = 8;
+/// Maximum queued plus in-flight engine RPCs and waits per `run` script.
+const MAX_PENDING_CALLS: usize = 32;
+/// How long to wait for blocking tasks when tearing down the script runtime.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
+const LOG_TRUNCATED_MARKER: &str = "... (console output truncated)";
 /// Slice length for interruptible event waits on the watch socket.
 const WAIT_POLL_SLICE: Duration = Duration::from_millis(50);
 
@@ -138,9 +152,7 @@ impl EngineBridge for DaemonBridge {
                  `isocast.wait(...)` for events or `snapshot`/`frame` for pictures"
             ));
         }
-        let mut client = Client::connect_or_launch().map_err(|err| format!("{err:#}"))?;
-        client.set_by(&self.by);
-        crate::mcp::compact::call_engine_for_mcp(&mut client, method, params, Some(deadline))
+        crate::mcp::compact::invoke_engine_for_mcp(&self.by, method, params, Some(deadline))
     }
 
     fn wait(
@@ -203,6 +215,12 @@ fn wait_for_event(
                 EventKind::NAMES.join(", ")
             )
         })?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("wait cancelled".into());
+    }
+    if Instant::now() >= deadline {
+        return Err(format!("wait: timed out waiting for event {event_kind:?}"));
+    }
     let client = Client::connect_or_launch().map_err(|err| format!("{err:#}"))?;
     let (_, mut stream) = client
         .watch_stream(Some(WatchParams {
@@ -223,14 +241,18 @@ fn wait_for_event(
         if let Some(ev) = stream
             .next_timeout(slice)
             .map_err(|err| format!("{err:#}"))?
-            && event_matches(&ev, filter)
+            && event_matches(&ev, event_kind, filter)
         {
             return Ok(ev);
         }
     }
 }
 
-fn event_matches(event: &Value, filter: Option<&Map<String, Value>>) -> bool {
+fn event_matches(event: &Value, event_kind: &str, filter: Option<&Map<String, Value>>) -> bool {
+    // Remote watches also deliver `remote_heartbeat` regardless of `kinds`.
+    if event.get("type").and_then(Value::as_str) != Some(event_kind) {
+        return false;
+    }
     let Some(filter) = filter else {
         return true;
     };
@@ -246,6 +268,15 @@ fn wait_for_sources(
     cancel: Arc<AtomicBool>,
     deadline: Instant,
 ) -> Result<Value, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("wait cancelled".into());
+    }
+    if Instant::now() >= deadline {
+        return Err(format!(
+            "wait: timed out waiting for sources [{}] to reach {want_state:?}",
+            ids.join(", ")
+        ));
+    }
     // Open watch BEFORE reading status so no transition slips between them.
     let watch_client = Client::connect_or_launch().map_err(|err| format!("{err:#}"))?;
     let (_, mut stream) = watch_client
@@ -259,6 +290,7 @@ fn wait_for_sources(
     let status = query
         .call_value_until("status", None, deadline)
         .map_err(|err| format!("{err:#}"))?;
+    drop(query);
 
     let mut states: Map<String, Value> = Map::new();
     if let Some(sources) = status.pointer("/engine/sources").and_then(Value::as_array) {
@@ -358,20 +390,56 @@ struct LogBuffer {
 }
 
 impl LogBuffer {
-    fn push(&mut self, prefix: Option<&str>, line: String) {
-        if self.lines.len() >= MAX_LOG_LINES || self.bytes >= MAX_LOG_BYTES {
-            if !self.truncated {
-                self.truncated = true;
-                self.lines.push("... (console output truncated)".into());
-            }
-            return;
+    fn remaining_bytes(&self) -> Option<usize> {
+        if self.truncated || self.lines.len() >= MAX_LOG_LINES || self.bytes >= MAX_LOG_BYTES {
+            None
+        } else {
+            Some(MAX_LOG_BYTES - self.bytes)
         }
-        let formatted = match prefix {
-            Some(tag) => format!("[{tag}] {line}"),
-            None => line,
+    }
+
+    fn mark_truncated(&mut self) {
+        if !self.truncated {
+            self.truncated = true;
+            self.lines.push(LOG_TRUNCATED_MARKER.into());
+        }
+    }
+
+    fn push(&mut self, mut line: String, line_truncated: bool) {
+        let Some(remaining) = self.remaining_bytes() else {
+            self.mark_truncated();
+            return;
         };
-        self.bytes += formatted.len();
-        self.lines.push(formatted);
+        let mut cut = line_truncated;
+        if line.len() > remaining {
+            line.truncate(line.floor_char_boundary(remaining));
+            cut = true;
+        }
+        if !line.is_empty() || !cut {
+            self.bytes += line.len();
+            self.lines.push(line);
+        }
+        if cut {
+            self.mark_truncated();
+        }
+    }
+}
+
+struct CancelGuard(Arc<AtomicBool>);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+struct RuntimeGuard(Option<tokio::runtime::Runtime>);
+
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_timeout(SHUTDOWN_TIMEOUT);
+        }
     }
 }
 
@@ -408,6 +476,7 @@ pub fn execute_script<B: EngineBridge>(
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
+                .max_blocking_threads(MAX_BLOCKING_THREADS)
                 .build()
                 .map_err(|err| RunError {
                     message: format!("failed to create async runtime: {err}"),
@@ -415,10 +484,20 @@ pub fn execute_script<B: EngineBridge>(
                     timed_out: false,
                     cancelled: false,
                 })?;
+            let rt_guard = RuntimeGuard(Some(rt));
+            let cancel_guard = CancelGuard(cancel_worker.clone());
             let local = tokio::task::LocalSet::new();
-            local.block_on(&rt, async move {
-                run_in_quickjs(&code, started, deadline, cancel_worker, bridge, logs_worker).await
-            })
+            let result = local.block_on(
+                rt_guard.0.as_ref().expect("runtime is present"),
+                async move {
+                    run_in_quickjs(&code, started, deadline, cancel_worker, bridge, logs_worker)
+                        .await
+                },
+            );
+            drop(local);
+            drop(cancel_guard);
+            drop(rt_guard);
+            result
         })
         .map_err(|err| RunError {
             message: format!("failed to spawn JS worker thread: {err}"),
@@ -431,7 +510,7 @@ pub fn execute_script<B: EngineBridge>(
         Ok(res) => res,
         Err(_) => Err(RunError {
             message: "JS sandbox worker panicked".into(),
-            logs: logs.lock().unwrap_or_else(|e| e.into_inner()).lines.clone(),
+            logs: std::mem::take(&mut logs.lock().unwrap_or_else(|e| e.into_inner()).lines),
             timed_out: false,
             cancelled: false,
         }),
@@ -446,7 +525,7 @@ async fn run_in_quickjs<B: EngineBridge>(
     bridge: Arc<B>,
     logs: Arc<Mutex<LogBuffer>>,
 ) -> Result<RunOutput, RunError> {
-    let take_logs = || logs.lock().unwrap_or_else(|e| e.into_inner()).lines.clone();
+    let take_logs = || std::mem::take(&mut logs.lock().unwrap_or_else(|e| e.into_inner()).lines);
     let make_err = |message: String, timed_out: bool, cancelled: bool| RunError {
         message,
         logs: take_logs(),
@@ -487,7 +566,14 @@ async fn run_in_quickjs<B: EngineBridge>(
     let eval_outcome: Result<Result<Value, String>, rquickjs::JobError> = context
         .async_with(async |ctx| {
             // 1. Install `console`.
-            install_console(&ctx, logs_eval.clone()).map_err(|err| format_ctx_err(&ctx, err))?;
+            install_console(
+                &ctx,
+                logs_eval.clone(),
+                cancel_eval.clone(),
+                timed_out_eval.clone(),
+                deadline,
+            )
+            .map_err(|err| format_ctx_err(&ctx, err))?;
 
             // 2. Install internal async host bridges `__isocast_call` and `__isocast_wait`.
             install_host_bridges(
@@ -535,11 +621,7 @@ async fn run_in_quickjs<B: EngineBridge>(
             }
             match ctx.json_stringify(value).catch(&ctx) {
                 Ok(Some(json_str)) => {
-                    let s = json_str
-                        .to_string()
-                        .map_err(|e| format!("invalid UTF-8 result: {e}"))?;
-                    serde_json::from_str(&s)
-                        .map_err(|e| format!("failed to decode JSON result: {e}"))
+                    parse_bounded_js_json(json_str, MAX_JSON_BYTES, "return value")
                 }
                 Ok(None) => Ok(Value::Null),
                 Err(err) => Err(format_caught_error(err)),
@@ -604,7 +686,103 @@ async fn wait_cancelled(cancel: Arc<AtomicBool>) {
     }
 }
 
-fn install_console<'js>(ctx: &Ctx<'js>, logs: Arc<Mutex<LogBuffer>>) -> rquickjs::Result<()> {
+fn check_active(
+    cancel: &AtomicBool,
+    timed_out: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), &'static str> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("script cancelled");
+    }
+    if Instant::now() >= deadline {
+        timed_out.store(true, Ordering::SeqCst);
+        cancel.store(true, Ordering::SeqCst);
+        return Err("script timed out");
+    }
+    Ok(())
+}
+
+fn push_bounded_str(out: &mut String, text: &str, max_bytes: usize) -> bool {
+    let left = max_bytes.saturating_sub(out.len());
+    if text.len() <= left {
+        out.push_str(text);
+        false
+    } else {
+        out.push_str(&text[..text.floor_char_boundary(left)]);
+        true
+    }
+}
+
+fn push_bounded_js_string(
+    out: &mut String,
+    s: rquickjs::String<'_>,
+    max_bytes: usize,
+) -> rquickjs::Result<bool> {
+    let cstr = s.to_cstring()?;
+    let bytes = cstr.as_bytes();
+    let left = max_bytes.saturating_sub(out.len());
+    let truncated = bytes.len() > left;
+    let slice = &bytes[..bytes.len().min(left)];
+    match std::str::from_utf8(slice) {
+        Ok(text) => out.push_str(text),
+        Err(err) if err.error_len().is_none() => {
+            if let Ok(valid) = std::str::from_utf8(&slice[..err.valid_up_to()]) {
+                out.push_str(valid);
+            }
+        }
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(slice);
+            return Ok(push_bounded_str(out, &lossy, max_bytes) || truncated);
+        }
+    }
+    Ok(truncated)
+}
+
+fn check_js_string_len(
+    s: &rquickjs::String<'_>,
+    max_bytes: usize,
+    what: &str,
+) -> Result<(), String> {
+    let cstr = s
+        .clone()
+        .to_cstring()
+        .map_err(|e| format!("{what}: could not read string: {e}"))?;
+    if cstr.len() > max_bytes {
+        return Err(format!(
+            "{what} exceeds maximum size ({} bytes > {max_bytes})",
+            cstr.len()
+        ));
+    }
+    Ok(())
+}
+
+fn parse_bounded_js_json<T: serde::de::DeserializeOwned>(
+    s: rquickjs::String<'_>,
+    max_bytes: usize,
+    what: &str,
+) -> Result<T, String> {
+    let cstr = s
+        .to_cstring()
+        .map_err(|e| format!("{what}: could not read string: {e}"))?;
+    if cstr.len() > max_bytes {
+        return Err(format!(
+            "{what} exceeds maximum size ({} bytes > {max_bytes})",
+            cstr.len()
+        ));
+    }
+    let utf8 = cstr
+        .validate()
+        .map_err(|e| format!("{what}: invalid UTF-8: {e}"))?;
+    serde_json::from_str(utf8.as_str()).map_err(|e| format!("{what}: invalid JSON: {e}"))
+}
+
+fn install_console<'js>(
+    ctx: &Ctx<'js>,
+    logs: Arc<Mutex<LogBuffer>>,
+    cancel: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    deadline: Instant,
+) -> rquickjs::Result<()> {
     let console = rquickjs::Object::new(ctx.clone())?;
     for (name, prefix) in [
         ("log", None),
@@ -613,15 +791,42 @@ fn install_console<'js>(ctx: &Ctx<'js>, logs: Arc<Mutex<LogBuffer>>) -> rquickjs
         ("error", Some("error")),
     ] {
         let buf = logs.clone();
+        let cancel_fn = cancel.clone();
+        let timed_out_fn = timed_out.clone();
         let func = Func::from(
             move |ctx: Ctx<'js>, args: Rest<JsValue<'js>>| -> rquickjs::Result<()> {
-                let mut parts = Vec::with_capacity(args.0.len());
-                for v in args.0 {
-                    parts.push(format_js_arg(&ctx, v));
+                let budget = {
+                    let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(remaining) = guard.remaining_bytes() else {
+                        guard.mark_truncated();
+                        return Ok(());
+                    };
+                    remaining
+                };
+                let mut line = String::new();
+                let mut truncated = false;
+                if let Some(tag) = prefix {
+                    truncated = push_bounded_str(&mut line, &format!("[{tag}] "), budget);
+                }
+                for (idx, v) in args.0.into_iter().enumerate() {
+                    if truncated {
+                        break;
+                    }
+                    check_active(&cancel_fn, &timed_out_fn, deadline)
+                        .map_err(|msg| Exception::throw_message(&ctx, msg))?;
+                    if idx > 0 && push_bounded_str(&mut line, " ", budget) {
+                        truncated = true;
+                        break;
+                    }
+                    if append_js_arg(&ctx, v, &mut line, budget) {
+                        truncated = true;
+                    }
+                    check_active(&cancel_fn, &timed_out_fn, deadline)
+                        .map_err(|msg| Exception::throw_message(&ctx, msg))?;
                 }
                 buf.lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(prefix, parts.join(" "));
+                    .push(line, truncated);
                 Ok(())
             },
         );
@@ -631,24 +836,70 @@ fn install_console<'js>(ctx: &Ctx<'js>, logs: Arc<Mutex<LogBuffer>>) -> rquickjs
     Ok(())
 }
 
-fn format_js_arg<'js>(ctx: &Ctx<'js>, val: JsValue<'js>) -> String {
-    if let Some(s) = val.as_string()
-        && let Ok(text) = s.to_string()
-    {
-        return text;
+fn append_js_arg<'js>(
+    ctx: &Ctx<'js>,
+    val: JsValue<'js>,
+    out: &mut String,
+    max_bytes: usize,
+) -> bool {
+    if let Some(s) = val.as_string() {
+        return match push_bounded_js_string(out, s.clone(), max_bytes) {
+            Ok(cut) => cut,
+            Err(_) => push_bounded_str(out, "[string]", max_bytes),
+        };
     }
     if val.is_undefined() {
-        return "undefined".into();
+        return push_bounded_str(out, "undefined", max_bytes);
     }
     if val.is_null() {
-        return "null".into();
+        return push_bounded_str(out, "null", max_bytes);
     }
-    if let Ok(Some(json)) = ctx.json_stringify(val.clone())
-        && let Ok(text) = json.to_string()
+    if let Ok(Some(json)) = ctx.json_stringify(val.clone()).catch(ctx)
+        && let Ok(cut) = push_bounded_js_string(out, json, max_bytes)
     {
-        return text;
+        return cut;
     }
-    format!("{val:?}")
+    push_bounded_str(out, &format!("{val:?}"), max_bytes)
+}
+
+async fn acquire_slot(
+    active: Arc<tokio::sync::Semaphore>,
+    cancel: &Arc<AtomicBool>,
+    timed_out: &AtomicBool,
+    deadline: Instant,
+) -> Result<tokio::sync::OwnedSemaphorePermit, &'static str> {
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    tokio::select! {
+        permit = active.acquire_owned() => permit.map_err(|_| "script cancelled"),
+        _ = tokio::time::sleep_until(tokio_deadline) => {
+            timed_out.store(true, Ordering::SeqCst);
+            cancel.store(true, Ordering::SeqCst);
+            Err("script timed out")
+        }
+        _ = wait_cancelled(cancel.clone()) => Err("script cancelled"),
+    }
+}
+
+async fn await_blocking(
+    task: tokio::task::JoinHandle<Result<Value, String>>,
+    label: &str,
+    cancel: &Arc<AtomicBool>,
+    timed_out: &AtomicBool,
+    deadline: Instant,
+) -> Result<Value, String> {
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    tokio::select! {
+        joined = task => match joined {
+            Ok(inner) => inner,
+            Err(err) => Err(format!("isocast.{label}: worker failed: {err}")),
+        },
+        _ = tokio::time::sleep_until(tokio_deadline) => {
+            timed_out.store(true, Ordering::SeqCst);
+            cancel.store(true, Ordering::SeqCst);
+            Err("script timed out".into())
+        }
+        _ = wait_cancelled(cancel.clone()) => Err("script cancelled".into()),
+    }
 }
 
 fn install_host_bridges<'js, B: EngineBridge>(
@@ -658,56 +909,68 @@ fn install_host_bridges<'js, B: EngineBridge>(
     timed_out: Arc<AtomicBool>,
     deadline: Instant,
 ) -> rquickjs::Result<()> {
+    let active = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CALLS));
+    let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_CALLS));
+
     // `__isocast_call(method: string, params_json: string | null) -> Promise<string>`
     let bridge_call = bridge.clone();
     let cancel_call = cancel.clone();
     let timed_out_call = timed_out.clone();
+    let active_call = active.clone();
+    let pending_call = pending.clone();
     let call_fn = rquickjs::Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>,
               method: String,
-              params_json: Option<String>|
+              params_json: Option<rquickjs::String<'js>>|
               -> rquickjs::Result<Promised<_>> {
+            check_active(&cancel_call, &timed_out_call, deadline)
+                .map_err(|msg| Exception::throw_message(&ctx, msg))?;
+            let pending_permit = pending_call.clone().try_acquire_owned().map_err(|_| {
+                Exception::throw_message(
+                    &ctx,
+                    &format!(
+                        "too many pending isocast calls (at most {MAX_PENDING_CALLS}); await \
+                         earlier calls first"
+                    ),
+                )
+            })?;
+            if let Some(raw) = &params_json {
+                check_js_string_len(raw, MAX_JSON_BYTES, &format!("isocast.{method} params"))
+                    .map_err(|msg| Exception::throw_message(&ctx, &msg))?;
+            }
             let bridge = bridge_call.clone();
             let cancel = cancel_call.clone();
             let timed_out = timed_out_call.clone();
+            let active = active_call.clone();
             Ok(Promised::from(async move {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Exception::throw_message(&ctx, "script cancelled"));
-                }
-                if Instant::now() >= deadline {
-                    timed_out.store(true, Ordering::SeqCst);
-                    cancel.store(true, Ordering::SeqCst);
-                    return Err(Exception::throw_message(&ctx, "script timed out"));
-                }
+                let active_permit = acquire_slot(active, &cancel, &timed_out, deadline)
+                    .await
+                    .map_err(|msg| Exception::throw_message(&ctx, msg))?;
+                check_active(&cancel, &timed_out, deadline)
+                    .map_err(|msg| Exception::throw_message(&ctx, msg))?;
                 let params: Option<Value> = match params_json {
-                    Some(raw) => Some(serde_json::from_str(&raw).map_err(|err| {
-                        Exception::throw_message(
-                            &ctx,
-                            &format!("isocast.{method}: invalid params JSON: {err}"),
+                    Some(raw) => Some(
+                        parse_bounded_js_json(
+                            raw,
+                            MAX_JSON_BYTES,
+                            &format!("isocast.{method} params"),
                         )
-                    })?),
+                        .map_err(|msg| Exception::throw_message(&ctx, &msg))?,
+                    ),
                     None => None,
                 };
                 let method_for_task = method.clone();
+                let cancel_task = cancel.clone();
+                let timed_out_task = timed_out.clone();
                 let rpc = tokio::task::spawn_blocking(move || {
+                    let _pending = pending_permit;
+                    let _active = active_permit;
+                    check_active(&cancel_task, &timed_out_task, deadline)
+                        .map_err(str::to_string)?;
                     bridge.call(&method_for_task, params, deadline)
                 });
-                let tokio_deadline = tokio::time::Instant::from_std(deadline);
-                let res = tokio::select! {
-                    joined = rpc => match joined {
-                        Ok(inner) => inner,
-                        Err(err) => Err(format!("isocast.{method}: worker failed: {err}")),
-                    },
-                    _ = tokio::time::sleep_until(tokio_deadline) => {
-                        timed_out.store(true, Ordering::SeqCst);
-                        cancel.store(true, Ordering::SeqCst);
-                        Err("script timed out".into())
-                    }
-                    _ = wait_cancelled(cancel.clone()) => {
-                        Err("script cancelled".into())
-                    }
-                };
+                let res = await_blocking(rpc, &method, &cancel, &timed_out, deadline).await;
                 match res {
                     Ok(value) => serde_json::to_string(&value).map_err(|err| {
                         Exception::throw_message(
@@ -727,40 +990,43 @@ fn install_host_bridges<'js, B: EngineBridge>(
     // `__isocast_wait(spec_json: string) -> Promise<string>`
     let wait_fn = rquickjs::Function::new(
         ctx.clone(),
-        move |ctx: Ctx<'js>, spec_json: String| -> rquickjs::Result<Promised<_>> {
+        move |ctx: Ctx<'js>, spec_json: rquickjs::String<'js>| -> rquickjs::Result<Promised<_>> {
+            check_active(&cancel, &timed_out, deadline)
+                .map_err(|msg| Exception::throw_message(&ctx, msg))?;
+            let pending_permit = pending.clone().try_acquire_owned().map_err(|_| {
+                Exception::throw_message(
+                    &ctx,
+                    &format!(
+                        "too many pending isocast calls (at most {MAX_PENDING_CALLS}); await \
+                         earlier calls first"
+                    ),
+                )
+            })?;
+            check_js_string_len(&spec_json, MAX_WAIT_SPEC_BYTES, "isocast.wait spec")
+                .map_err(|msg| Exception::throw_message(&ctx, &msg))?;
             let bridge = bridge.clone();
             let cancel = cancel.clone();
             let timed_out = timed_out.clone();
+            let active = active.clone();
             Ok(Promised::from(async move {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(Exception::throw_message(&ctx, "script cancelled"));
-                }
-                if Instant::now() >= deadline {
-                    timed_out.store(true, Ordering::SeqCst);
-                    cancel.store(true, Ordering::SeqCst);
-                    return Err(Exception::throw_message(&ctx, "script timed out"));
-                }
-                let spec: WaitSpec = serde_json::from_str(&spec_json).map_err(|err| {
-                    Exception::throw_message(&ctx, &format!("isocast.wait: invalid spec: {err}"))
-                })?;
+                let active_permit = acquire_slot(active, &cancel, &timed_out, deadline)
+                    .await
+                    .map_err(|msg| Exception::throw_message(&ctx, msg))?;
+                check_active(&cancel, &timed_out, deadline)
+                    .map_err(|msg| Exception::throw_message(&ctx, msg))?;
+                let spec: WaitSpec =
+                    parse_bounded_js_json(spec_json, MAX_WAIT_SPEC_BYTES, "isocast.wait spec")
+                        .map_err(|msg| Exception::throw_message(&ctx, &msg))?;
                 let cancel_task = cancel.clone();
-                let task =
-                    tokio::task::spawn_blocking(move || bridge.wait(spec, cancel_task, deadline));
-                let tokio_deadline = tokio::time::Instant::from_std(deadline);
-                let res = tokio::select! {
-                    joined = task => match joined {
-                        Ok(inner) => inner,
-                        Err(err) => Err(format!("isocast.wait: worker failed: {err}")),
-                    },
-                    _ = tokio::time::sleep_until(tokio_deadline) => {
-                        timed_out.store(true, Ordering::SeqCst);
-                        cancel.store(true, Ordering::SeqCst);
-                        Err("script timed out".into())
-                    }
-                    _ = wait_cancelled(cancel.clone()) => {
-                        Err("script cancelled".into())
-                    }
-                };
+                let timed_out_task = timed_out.clone();
+                let task = tokio::task::spawn_blocking(move || {
+                    let _pending = pending_permit;
+                    let _active = active_permit;
+                    check_active(&cancel_task, &timed_out_task, deadline)
+                        .map_err(str::to_string)?;
+                    bridge.wait(spec, cancel_task, deadline)
+                });
+                let res = await_blocking(task, "wait", &cancel, &timed_out, deadline).await;
                 match res {
                     Ok(value) => serde_json::to_string(&value).map_err(|err| {
                         Exception::throw_message(
@@ -1140,5 +1406,160 @@ await isocast.status();
             total <= 2,
             "timed-out script must not keep dispatching calls (ran {total} of 5)"
         );
+    }
+
+    #[test]
+    fn console_bounds_memory_truncates_utf8_and_catches_stringify_errors() {
+        let bridge = MockBridge::new();
+        let circular = execute_script(
+            "const c = {}; c.self = c; console.log(c); console.log('after'); return 1;",
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+            bridge.clone(),
+        )
+        .unwrap();
+        assert_eq!(circular.result, 1);
+        assert_eq!(circular.logs.len(), 2, "{:?}", circular.logs);
+        assert_eq!(circular.logs[1], "after");
+
+        let huge = execute_script(
+            "console.log(...Array(500).fill('x'.repeat(10 << 20))); console.log('ignored'); return 2;",
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+            bridge.clone(),
+        )
+        .unwrap();
+        assert_eq!(huge.result, 2);
+        assert_eq!(huge.logs.len(), 2);
+        assert_eq!(huge.logs[0].len(), MAX_LOG_BYTES);
+        assert_eq!(huge.logs[1], LOG_TRUNCATED_MARKER);
+
+        // Odd remaining budget (MAX_LOG_BYTES - 1) splits a 2-byte 'é' cleanly.
+        let utf8 = execute_script(
+            "console.log('a'); console.log('é'.repeat(40000));",
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+            bridge,
+        )
+        .unwrap();
+        assert_eq!(utf8.logs.len(), 3);
+        assert_eq!(utf8.logs[0], "a");
+        assert_eq!(utf8.logs[1].len(), MAX_LOG_BYTES - 2);
+        assert!(utf8.logs[1].chars().all(|c| c == 'é'));
+        assert_eq!(utf8.logs[2], LOG_TRUNCATED_MARKER);
+    }
+
+    #[test]
+    fn host_bridge_caps_payload_sizes_concurrency_and_queue() {
+        struct CountingBridge {
+            in_flight: AtomicUsize,
+            peak: AtomicUsize,
+            calls: AtomicUsize,
+        }
+        impl EngineBridge for CountingBridge {
+            fn call(&self, _: &str, _: Option<Value>, _: Instant) -> Result<Value, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            fn wait(&self, _: WaitSpec, _: Arc<AtomicBool>, _: Instant) -> Result<Value, String> {
+                Ok(Value::Null)
+            }
+        }
+
+        let bridge = Arc::new(CountingBridge {
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+        });
+        let spec_err = execute_script(
+            "await isocast.wait({ source: 'x'.repeat(65 * 1024) });",
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+            bridge.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            spec_err.message.contains("exceeds maximum size"),
+            "{}",
+            spec_err.message
+        );
+
+        let ret_err = execute_script(
+            "return 'x'.repeat(16 * 1024 * 1024);",
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+            bridge.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            ret_err.message.contains("exceeds maximum size")
+                || ret_err.message.to_lowercase().contains("memory"),
+            "{}",
+            ret_err.message
+        );
+
+        let params_err = execute_script(
+            "await isocast.status({ x: 'x'.repeat(16 * 1024 * 1024) });",
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+            bridge.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            params_err.message.contains("exceeds maximum size")
+                || params_err.message.to_lowercase().contains("memory"),
+            "{}",
+            params_err.message
+        );
+        assert_eq!(bridge.calls.load(Ordering::SeqCst), 0);
+
+        let ok = execute_script(
+            "const r = await Promise.all(Array.from({ length: 12 }, () => isocast.status())); return r.length;",
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+            bridge.clone(),
+        )
+        .unwrap();
+        assert_eq!(ok.result, 12);
+        let peak = bridge.peak.load(Ordering::SeqCst);
+        assert!(peak <= MAX_CONCURRENT_CALLS, "peak concurrency {peak}");
+
+        let queue_err = execute_script(
+            "await Promise.all(Array.from({ length: 40 }, () => isocast.status()));",
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+            bridge,
+        )
+        .unwrap_err();
+        assert!(
+            queue_err.message.contains("too many pending isocast calls"),
+            "{}",
+            queue_err.message
+        );
+    }
+
+    #[test]
+    fn event_matches_requires_requested_event_type() {
+        let hb = serde_json::json!({ "type": "remote_heartbeat" });
+        assert!(!event_matches(&hb, "stopped", None));
+        let stopped = serde_json::json!({ "type": "stopped" });
+        assert!(event_matches(&stopped, "stopped", None));
+        let scene = serde_json::json!({ "type": "scene_changed", "scene": "live" });
+        let want_live = serde_json::json!({ "scene": "live" });
+        let want_brb = serde_json::json!({ "scene": "brb" });
+        assert!(event_matches(
+            &scene,
+            "scene_changed",
+            want_live.as_object()
+        ));
+        assert!(!event_matches(
+            &scene,
+            "scene_changed",
+            want_brb.as_object()
+        ));
     }
 }

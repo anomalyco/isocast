@@ -5,21 +5,31 @@
 //! reader reads them itself.
 //!
 //! A small, bounded reader of untrusted bytes (fuzzed: `fuzz/` mp4_edits):
-//! it walks at most `MAX_TOP_BOXES` top-level boxes, boxes only within
-//! their parents, reads at most `MAX_MOOV` bytes, never recurses, and gives
-//! up (`None`) on anything malformed rather than guessing.
+//! it walks at most `MAX_TOP_BOXES` top-level boxes and `MAX_CHILD_BOXES`
+//! boxes inside `moov`, seeks past `minf`/`stbl` and other unneeded boxes,
+//! reads at most `MAX_LEAF_BOX` (64 KiB) of each needed leaf header, never
+//! recurses, and gives up (`None`) on anything malformed rather than guessing.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 
-/// A larger movie header than this isn't read (a two-hour file's is a few MB).
+/// Legacy whole-`moov` size cap, kept for public API compatibility.
+/// [`read_from`] and [`movie_duration`] now seek past `minf`/`stbl` instead
+/// of buffering the entire `moov` box.
 pub const MAX_MOOV: u64 = 64 << 20;
 
 /// Top-level boxes looked at before the movie header (a real file has a
 /// handful), so a file of tiny boxes can't keep the reader seeking.
 pub const MAX_TOP_BOXES: usize = 1024;
+
+/// Total child boxes inspected inside `moov` (across `moov`, `trak`, `mdia`
+/// and `edts`), so a file of tiny `free` boxes can't cause a seek storm.
+const MAX_CHILD_BOXES: usize = 4096;
+
+/// Most bytes read from a single leaf box (`mvhd`, `mdhd`, `hdlr`, `elst`).
+const MAX_LEAF_BOX: usize = 64 << 10;
 
 /// Where a track's media starts showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,20 +53,61 @@ pub fn read(path: &Path) -> Option<Edits> {
     read_from(&mut File::open(path).ok()?)
 }
 
-/// The same, from any seekable bytes.
+/// The same, from any seekable bytes. Seeks past `minf`/`stbl` and reads
+/// only `mvhd`, `mdhd`, `hdlr`, and `elst` headers (each capped at 64 KiB).
 pub fn read_from<R: Read + Seek>(file: &mut R) -> Option<Edits> {
-    parse_moov(&read_moov(file)?)
+    let moov = find_moov(file)?;
+    let mut budget = MAX_CHILD_BOXES;
+    let mvhd = find_child(file, moov, b"mvhd", &mut budget).ok_box()?;
+    let movie_scale = timescale(&read_leaf(file, mvhd, 32)?)?;
+    let (mut video, mut audio) = (None, None);
+    let (mut at, end) = moov;
+    while at < end {
+        budget = budget.checked_sub(1)?;
+        let (kind, body_start, box_end) = read_box_header(file, at, end)?;
+        at = box_end;
+        if &kind != b"trak" {
+            continue;
+        }
+        let trak = (body_start, box_end);
+        let mdia = find_child(file, trak, b"mdia", &mut budget).ok_box()?;
+        let hdlr = find_child(file, mdia, b"hdlr", &mut budget).ok_box()?;
+        let hdlr_bytes = read_leaf(file, hdlr, 12)?;
+        let slot = match hdlr_bytes.get(8..12)? {
+            b"vide" if video.is_none() => &mut video,
+            b"soun" if audio.is_none() => &mut audio,
+            _ => continue,
+        };
+        let mdhd = find_child(file, mdia, b"mdhd", &mut budget).ok_box()?;
+        let media_scale = timescale(&read_leaf(file, mdhd, 24)?)?;
+        let track_edit = match find_child(file, trak, b"edts", &mut budget) {
+            Found::Missing => Edit::default(),
+            Found::Invalid => return None,
+            Found::Box(s, e) => {
+                let elst = find_child(file, (s, e), b"elst", &mut budget).ok_box()?;
+                let elst_bytes = read_leaf(file, elst, MAX_LEAF_BOX)?;
+                edit(&elst_bytes, movie_scale, media_scale)?
+            }
+        };
+        *slot = Some(track_edit);
+    }
+    Some(Edits {
+        video: video.unwrap_or_default(),
+        audio: audio.unwrap_or_default(),
+    })
 }
 
 /// Duration published in a finalized MOV/MP4 movie header. A fragment's
 /// zero/unknown placeholder does not describe how much media made it to disk.
 pub fn movie_duration(file: &mut (impl Read + Seek)) -> Option<Duration> {
-    let moov = read_moov(file)?;
-    let header = child(&moov, b"mvhd")?;
-    let scale = timescale(header)?;
+    let moov = find_moov(file)?;
+    let mut budget = MAX_CHILD_BOXES;
+    let mvhd = find_child(file, moov, b"mvhd", &mut budget).ok_box()?;
+    let header = read_leaf(file, mvhd, 32)?;
+    let scale = timescale(&header)?;
     let ticks = match header[0] {
-        0 => u64::from(be_u32(header, 16).filter(|&n| n != u32::MAX)?),
-        1 => be_u64(header, 24).filter(|&n| n != u64::MAX)?,
+        0 => u64::from(be_u32(&header, 16).filter(|&n| n != u32::MAX)?),
+        1 => be_u64(&header, 24).filter(|&n| n != u64::MAX)?,
         _ => return None,
     };
     if ticks == 0 {
@@ -66,17 +117,57 @@ pub fn movie_duration(file: &mut (impl Read + Seek)) -> Option<Duration> {
     }
 }
 
-fn read_moov(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
+enum Found {
+    Box(u64, u64),
+    Missing,
+    Invalid,
+}
+
+impl Found {
+    fn ok_box(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Box(start, end) => Some((start, end)),
+            Self::Missing | Self::Invalid => None,
+        }
+    }
+}
+
+/// Read one box header inside `[at, end)`, returning `(kind, body_start, box_end)`.
+fn read_box_header(
+    file: &mut (impl Read + Seek),
+    at: u64,
+    end: u64,
+) -> Option<([u8; 4], u64, u64)> {
+    if at.checked_add(8)? > end {
+        return None;
+    }
+    file.seek(SeekFrom::Start(at)).ok()?;
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header[..8]).ok()?;
+    let kind: [u8; 4] = header[4..8].try_into().ok()?;
+    let (size, header_len) = match u32::from_be_bytes(header[..4].try_into().ok()?) {
+        0 => (end - at, 8),
+        1 => {
+            if at.checked_add(16)? > end {
+                return None;
+            }
+            file.read_exact(&mut header[8..16]).ok()?;
+            (u64::from_be_bytes(header[8..16].try_into().ok()?), 16)
+        }
+        size => (u64::from(size), 8),
+    };
+    let box_end = at.checked_add(size)?;
+    if size < header_len || box_end > end {
+        return None;
+    }
+    Some((kind, at + header_len, box_end))
+}
+
+fn find_moov(file: &mut (impl Read + Seek)) -> Option<(u64, u64)> {
     let length = file.seek(SeekFrom::End(0)).ok()?;
     let mut at = 0u64;
     for index in 0..MAX_TOP_BOXES {
-        if at.checked_add(8)? > length {
-            return None;
-        }
-        file.seek(SeekFrom::Start(at)).ok()?;
-        let mut header = [0u8; 16];
-        file.read_exact(&mut header[..8]).ok()?;
-        let kind: [u8; 4] = header[4..8].try_into().ok()?;
+        let (kind, body_start, box_end) = read_box_header(file, at, length)?;
         if index == 0
             && !matches!(
                 &kind,
@@ -85,29 +176,47 @@ fn read_moov(file: &mut (impl Read + Seek)) -> Option<Vec<u8>> {
         {
             return None;
         }
-        let (size, header_len) = match u32::from_be_bytes(header[..4].try_into().ok()?) {
-            0 => (length - at, 8),
-            1 => {
-                file.read_exact(&mut header[8..16]).ok()?;
-                (u64::from_be_bytes(header[8..16].try_into().ok()?), 16)
-            }
-            size => (u64::from(size), 8),
-        };
-        if size < header_len || at.checked_add(size)? > length {
-            return None;
-        }
         if &kind == b"moov" {
-            let body = size - header_len;
-            if body > MAX_MOOV {
-                return None;
-            }
-            let mut moov = vec![0; usize::try_from(body).ok()?];
-            file.read_exact(&mut moov).ok()?;
-            return Some(moov);
+            return Some((body_start, box_end));
         }
-        at += size;
+        at = box_end;
     }
     None
+}
+
+fn find_child(
+    file: &mut (impl Read + Seek),
+    (mut at, end): (u64, u64),
+    target: &[u8; 4],
+    budget: &mut usize,
+) -> Found {
+    while at < end {
+        let Some(next) = budget.checked_sub(1) else {
+            return Found::Invalid;
+        };
+        *budget = next;
+        let Some((kind, body_start, box_end)) = read_box_header(file, at, end) else {
+            return Found::Invalid;
+        };
+        if &kind == target {
+            return Found::Box(body_start, box_end);
+        }
+        at = box_end;
+    }
+    Found::Missing
+}
+
+fn read_leaf(
+    file: &mut (impl Read + Seek),
+    (start, end): (u64, u64),
+    cap: usize,
+) -> Option<Vec<u8>> {
+    let len = end.checked_sub(start)?;
+    let take = len.min(cap.min(MAX_LEAF_BOX) as u64) as usize;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0u8; take];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
 }
 
 /// The children of a box body: (type, body).
@@ -404,5 +513,103 @@ pub(crate) mod tests {
     pub fn check(bytes: &[u8]) {
         let _ = parse_moov(bytes);
         let _ = read_from(&mut Cursor::new(bytes));
+    }
+
+    #[test]
+    fn seeks_past_large_minf_and_caps_child_boxes() {
+        /// A virtual file of `head` followed by trailing zero bytes,
+        /// counting total bytes actually read.
+        struct Sparse {
+            head: Vec<u8>,
+            total: u64,
+            pos: u64,
+            bytes_read: u64,
+        }
+        impl Read for Sparse {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.total || buf.is_empty() {
+                    return Ok(0);
+                }
+                let avail = (self.total - self.pos).min(buf.len() as u64) as usize;
+                let head_len = self.head.len() as u64;
+                if self.pos < head_len {
+                    let n = avail.min((head_len - self.pos) as usize);
+                    let start = self.pos as usize;
+                    buf[..n].copy_from_slice(&self.head[start..start + n]);
+                    self.pos += n as u64;
+                    self.bytes_read += n as u64;
+                    Ok(n)
+                } else {
+                    buf[..avail].fill(0);
+                    self.pos += avail as u64;
+                    self.bytes_read += avail as u64;
+                    Ok(avail)
+                }
+            }
+        }
+        impl Seek for Sparse {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let next = match pos {
+                    SeekFrom::Start(n) => n,
+                    SeekFrom::End(d) => self.total.checked_add_signed(d).unwrap(),
+                    SeekFrom::Current(d) => self.pos.checked_add_signed(d).unwrap(),
+                };
+                self.pos = next;
+                Ok(next)
+            }
+        }
+
+        // Build a moov larger than MAX_MOOV (80 MiB minf/stbl) without allocating it.
+        let stbl_body: u32 = 80 << 20;
+        let minf_size = 8 + 8 + stbl_body;
+        let mut mvhd_body = timed(1000);
+        mvhd_body[16..20].copy_from_slice(&2500u32.to_be_bytes());
+        let mvhd = bx(b"mvhd", &mvhd_body);
+        let mdhd = bx(b"mdhd", &timed(1000));
+        let mut hdlr_body = vec![0; 8];
+        hdlr_body.extend_from_slice(b"vide");
+        let hdlr = bx(b"hdlr", &hdlr_body);
+        let mdia_size = 8 + mdhd.len() as u32 + hdlr.len() as u32 + minf_size;
+        let trak_size = 8 + mdia_size;
+        let moov_size = 8 + mvhd.len() as u32 + trak_size;
+        let mut head = Vec::new();
+        head.extend_from_slice(&moov_size.to_be_bytes());
+        head.extend_from_slice(b"moov");
+        head.extend_from_slice(&mvhd);
+        head.extend_from_slice(&trak_size.to_be_bytes());
+        head.extend_from_slice(b"trak");
+        head.extend_from_slice(&mdia_size.to_be_bytes());
+        head.extend_from_slice(b"mdia");
+        head.extend_from_slice(&mdhd);
+        head.extend_from_slice(&hdlr);
+        head.extend_from_slice(&minf_size.to_be_bytes());
+        head.extend_from_slice(b"minf");
+        head.extend_from_slice(&(8 + stbl_body).to_be_bytes());
+        head.extend_from_slice(b"stbl");
+        assert_eq!(
+            head.len() as u64 + u64::from(stbl_body),
+            u64::from(moov_size)
+        );
+        assert!(u64::from(moov_size) > MAX_MOOV);
+
+        let mut sparse = Sparse {
+            head,
+            total: u64::from(moov_size),
+            pos: 0,
+            bytes_read: 0,
+        };
+        assert_eq!(
+            movie_duration(&mut sparse),
+            Some(Duration::from_millis(2500))
+        );
+        assert_eq!(read_from(&mut sparse), Some(Edits::default()));
+        assert!(sparse.bytes_read < 4096, "read {} bytes", sparse.bytes_read);
+
+        // Child-box storm inside moov stops at MAX_CHILD_BOXES.
+        let mut storm = bx(b"mvhd", &mvhd_body);
+        for _ in 0..=MAX_CHILD_BOXES {
+            storm.extend(bx(b"free", &[]));
+        }
+        assert_eq!(read_from(&mut Cursor::new(bx(b"moov", &storm))), None);
     }
 }

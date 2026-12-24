@@ -679,7 +679,7 @@ enum Command {
         revision: Option<u64>,
         /// One step of a gesture: apply at once and save to disk a moment
         /// later (for scripts sending many changes a second).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "checked")]
         live: bool,
         /// Apply through `apply_checked`: wait for touched sources, check
         /// problems, and optionally render a labelled contact sheet.
@@ -1652,15 +1652,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
             limit,
             json,
         } => {
-            let page: isocast_protocol::diagnostics::ReportFile = Client::connect_or_launch()?
-                .call(Method::ReportFile(
-                    isocast_protocol::diagnostics::ReportFileParams {
-                        preview_id,
-                        file,
-                        offset,
-                        limit,
-                    },
-                ))?;
+            let Some(mut client) = Client::connect()? else {
+                bail!(
+                    "isocastd isn't running; bug-report previews are kept in memory, so run \
+                     `isocast report --preview` again"
+                );
+            };
+            let page: isocast_protocol::diagnostics::ReportFile = client.call(
+                Method::ReportFile(isocast_protocol::diagnostics::ReportFileParams {
+                    preview_id,
+                    file,
+                    offset,
+                    limit,
+                }),
+            )?;
             if json {
                 println!("{}", serde_json::to_string(&page)?);
             } else {
@@ -1682,15 +1687,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             json,
         } => {
             let params = isocast_protocol::diagnostics::BugReportParams {
-                out: out
-                    .map(|p| {
-                        if p.starts_with("~") {
-                            Ok(p)
-                        } else {
-                            std::path::absolute(p)
-                        }
-                    })
-                    .transpose()?,
+                out: out.map(client::engine_path).transpose()?,
                 describe,
                 preview,
                 hash_paths,
@@ -1810,7 +1807,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 // The daemon may run in another folder: make a relative
                 // folder absolute here.
                 let folder = match folder {
-                    Some(f) if !f.starts_with('~') && !Path::new(&f).is_absolute() => {
+                    Some(f)
+                        if client::is_local_engine()?
+                            && !f.starts_with('~')
+                            && !Path::new(&f).is_absolute() =>
+                    {
                         Some(std::path::absolute(&f)?.display().to_string())
                     }
                     other => other,
@@ -1936,6 +1937,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 balance,
                 monitor,
             };
+            change.to_settings()?;
             let mut client = Client::connect_or_launch()?;
             let applied = client::set_audio(&mut client, &source, &change)?;
             if json {
@@ -1955,9 +1957,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             none,
             json,
         } => {
-            let mut client = Client::connect_or_launch()?;
             let Some(source) = source else {
-                let live: Live = client.call(Method::Get(None))?;
+                let live: Live = Client::connect_or_launch()?.call(Method::Get(None))?;
                 let Some(setup) = live.setup else {
                     bail!("there is no live setup; apply one first");
                 };
@@ -1988,6 +1989,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 );
             }
             let list = (!default).then_some(audio.as_slice());
+            let mut client = Client::connect_or_launch()?;
             let applied = client::set_iso_audio(&mut client, &source, list)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&applied)?);
@@ -2027,8 +2029,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 MachineCommand::Calibrate { json } => (Method::MachineCalibrate, json),
                 MachineCommand::Cancel { json } => (Method::MachineCancel, json),
             };
-            let result: isocast_protocol::machine::MachineStatus =
-                Client::connect_or_launch()?.call(method)?;
+            let mut client = if matches!(method, Method::MachineCancel) {
+                let Some(client) = Client::connect()? else {
+                    bail!("no calibration is running: isocastd isn't running");
+                };
+                client
+            } else {
+                Client::connect_or_launch()?
+            };
+            let result: isocast_protocol::machine::MachineStatus = client.call(method)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
@@ -2067,7 +2076,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 service,
                 server,
                 upload_kbps,
-                folder: folder.map(std::path::absolute).transpose()?,
+                folder: folder.map(client::engine_path).transpose()?,
                 apply,
             },
             json,
@@ -2234,10 +2243,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         },
         Command::Canvas { command } => {
             use isocast_protocol::api::Canvases;
-            let mut client = Client::connect_or_launch()?;
             let (method, json) = match command {
                 CanvasCommand::List { json } => {
-                    let status: Status = client.call(Method::Status)?;
+                    let status: Status = Client::connect_or_launch()?.call(Method::Status)?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&status.canvases)?);
                     } else {
@@ -2274,7 +2282,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     json,
                 ),
             };
-            let changed: Canvases = client.call(method)?;
+            let changed: Canvases = Client::connect_or_launch()?.call(method)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&changed)?);
             } else {
@@ -2441,8 +2449,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     canvas,
                     json,
                 } => {
-                    let mut client = Client::connect_or_launch()?;
                     let key = read_stream_key()?;
+                    let mut client = Client::connect_or_launch()?;
                     let stored: StreamKey =
                         client.call(Method::StreamKeySet(Box::new(StreamKeyParams {
                             key,
@@ -2523,18 +2531,23 @@ fn load(path: &Path) -> Result<Setup> {
         Some("json") => Setup::from_json(&text)?,
         _ => Setup::from_toml(&text)?,
     };
-    // Image paths in the file are relative to it.
-    let folder = std::path::absolute(path)?;
-    if let Some(folder) = folder.parent() {
-        setup.resolve_paths(folder);
+    if client::is_local_engine()? {
+        // Image paths in the file are relative to it; remote paths stay verbatim.
+        let folder = std::path::absolute(path)?;
+        if let Some(folder) = folder.parent() {
+            setup.resolve_paths(folder);
+        }
+        absolute_recording_folder(&mut setup)?;
     }
-    absolute_recording_folder(&mut setup)?;
     Ok(setup)
 }
 
 /// Make a relative recording folder absolute, from the current folder (as
 /// `record` uses it): isocastd runs in another folder, and refuses one.
 fn absolute_recording_folder(setup: &mut Setup) -> Result<()> {
+    if !client::is_local_engine()? {
+        return Ok(());
+    }
     let folder = &setup.recording.folder;
     if !folder.is_empty() && !Path::new(folder).is_absolute() && !folder.starts_with('~') {
         setup.recording.folder = std::path::absolute(folder)?.display().to_string();
@@ -2683,15 +2696,8 @@ fn import_obs(
     // The daemon may run in another folder: give it an absolute path to a
     // file (even a missing one, so its error names the path meant), or a
     // collection's name as it is.
-    let path_like = collection.contains('/') && !collection.starts_with('~');
-    let collection = match Path::new(&collection).exists() || path_like {
-        true => std::path::absolute(&collection)?.display().to_string(),
-        false => collection,
-    };
-    let profile = match profile {
-        Some(p) if Path::new(&p).exists() => Some(std::path::absolute(&p)?.display().to_string()),
-        other => other,
-    };
+    let collection = client::obs_path(collection)?;
+    let profile = profile.map(client::obs_path).transpose()?;
     let imported: Imported =
         Client::connect_or_launch()?.call(Method::ImportObs(Box::new(ImportObsParams {
             collection,
@@ -2972,23 +2978,19 @@ fn record(
 ) -> Result<ExitCode> {
     let setup = resolve_setup(setup, sources)?;
     duration(seconds)?;
-    let root = std::path::absolute(
-        folder.unwrap_or_else(|| isocast_engine::record::expand_home(&setup.recording.folder)),
-    )?;
-    // Keep the parent's recordings registry, not just the isolated daemon's
-    // temporary one. Project creation and all media I/O now belong to isocastd.
-    let remembered = if isocast_protocol::project::read(&root).is_some() {
-        root.parent().unwrap_or(&root)
-    } else {
-        &root
-    };
-    if let Err(err) = isocast_protocol::project::remember_root(remembered) {
-        isocast_diagnostics::diagnostic!("warn";
-            "warning: could not add {} to the recordings folders isocastd lists ({err}); \
-             its projects show in list_projects while it is the setup's recording.folder",
-            remembered.display()
+    let issues = setup.validate();
+    if !issues.is_empty() {
+        let lines: Vec<String> = issues.iter().map(issue_line).collect();
+        bail!(
+            "the setup has {}:\n  {}",
+            counted(issues.len(), "problem"),
+            lines.join("\n  ")
         );
     }
+    let root = std::path::absolute(match folder {
+        Some(folder) => client::expand_local_home(&folder),
+        None => isocast_engine::record::expand_home(&setup.recording.folder),
+    })?;
     let (report, cleanup) = record::run(setup, root, seconds, json)?;
     let code = print_report(&report, json)?;
     if let Some(error) = cleanup {
@@ -3071,7 +3073,7 @@ fn start(
     };
     duration(seconds)?;
     // The daemon may run in another folder; give it an absolute one.
-    let folder = folder.map(std::path::absolute).transpose()?;
+    let folder = folder.map(client::engine_path).transpose()?;
     let mut client = Client::connect_or_launch()?;
     client::check_engine(&mut client);
     let started: Started = client.call(Method::Start(Box::new(StartParams {
@@ -3628,20 +3630,19 @@ impl TransitionArgs {
         if let Some(ms) = self.duration {
             value["duration_ms"] = ms.into();
         }
-        // A stinger's video, given here, is relative to this folder.
-        if let Some(file) = value.get_mut("file")
-            && let Some(path) = file.as_str()
-            && !Path::new(path).is_absolute()
-            && !path.starts_with('~')
-        {
-            *file = std::env::current_dir()?.join(path).to_string_lossy().into();
-        }
-        if let Some(image) = value.get_mut("image")
-            && let Some(path) = image.as_str()
-            && !Path::new(path).is_absolute()
-            && !path.starts_with('~')
-        {
-            *image = std::env::current_dir()?.join(path).to_string_lossy().into();
+        // A stinger's video or luma wipe image is relative to this folder on a
+        // local engine; leave remote engine paths verbatim.
+        if client::is_local_engine()? {
+            for key in ["file", "image"] {
+                if let Some(entry) = value.get_mut(key)
+                    && let Some(path) = entry.as_str()
+                    && !path.is_empty()
+                {
+                    *entry = client::engine_path_for(Path::new(path), true)?
+                        .to_string_lossy()
+                        .into();
+                }
+            }
         }
         let transition = isocast_protocol::located::from_value(&value)
             .map_err(|err| anyhow::anyhow!("--transition: {err}"))?;
@@ -3802,7 +3803,7 @@ fn tune(setup: Option<&Path>, folder: Option<PathBuf>, json: bool) -> Result<Exi
     let setup = setup
         .map(|path| load(path).with_context(|| format!("{} is not a valid setup", path.display())))
         .transpose()?;
-    let folder = folder.map(std::path::absolute).transpose()?;
+    let folder = folder.map(client::engine_path).transpose()?;
     if !json {
         isocast_diagnostics::diagnostic!("Benchmarking encoders; this takes a little while…");
     }
@@ -4053,7 +4054,7 @@ fn run_doctor(
     setup: Option<&Setup>,
     folder: Option<&Path>,
 ) -> Result<isocast_protocol::api::Doctor> {
-    let folder = folder.map(std::path::absolute).transpose()?;
+    let folder = folder.map(client::engine_path).transpose()?;
     Client::connect_or_launch()?.call(Method::Doctor(Box::new(DoctorParams {
         setup: setup.cloned(),
         folder,
@@ -4400,11 +4401,14 @@ fn plan(file: Option<&Path>, patch: Option<&str>, json: bool) -> Result<ExitCode
     let change = match (change(file, patch), file) {
         (Ok(change), _) => change,
         // A file that doesn't parse is a problem, like one in a patch.
-        (Err(err), Some(path)) if json => {
-            let live: Live = Client::connect_or_launch()?.call(Method::Get(None))?;
+        (Err(err), Some(path)) if json && patch.is_none() => {
+            let revision = match Client::connect()? {
+                Some(mut client) => client.call::<Live>(Method::Get(None))?.revision,
+                None => 0,
+            };
             let issue = load_issue(&err);
             let plan = Plan {
-                revision: live.revision,
+                revision,
                 changes: Vec::new(),
                 problems: vec![isocast_protocol::Issue {
                     message: format!("{} is not a valid setup: {}", path.display(), issue.message),
@@ -4545,16 +4549,24 @@ fn apply_checked(
 ) -> Result<ExitCode> {
     let (setup_val, patch_val) = match (file, patch) {
         (Some(path), None) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("could not read {}", path.display()))?;
-            let val: serde_json::Value = match path.extension().and_then(|e| e.to_str()) {
-                Some("json") => serde_json::from_str(&text)
-                    .with_context(|| format!("invalid JSON in {}", path.display()))?,
-                _ => {
-                    let parsed: toml::Value = toml::from_str(&text)
-                        .with_context(|| format!("invalid TOML in {}", path.display()))?;
-                    serde_json::to_value(parsed)?
+            let val: serde_json::Value = match load(path) {
+                Ok(setup) => isocast_protocol::to_json(&setup)?,
+                Err(err) if err.downcast_ref::<isocast_protocol::LoadError>().is_some() => {
+                    // Fall back to raw JSON/TOML so apply_checked can report
+                    // every field problem together.
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("could not read {}", path.display()))?;
+                    match path.extension().and_then(|e| e.to_str()) {
+                        Some("json") => serde_json::from_str(&text)
+                            .with_context(|| format!("invalid JSON in {}", path.display()))?,
+                        _ => {
+                            let parsed: toml::Value = toml::from_str(&text)
+                                .with_context(|| format!("invalid TOML in {}", path.display()))?;
+                            serde_json::to_value(parsed)?
+                        }
+                    }
                 }
+                Err(err) => return Err(err),
             };
             (Some(val), None)
         }
@@ -4585,9 +4597,14 @@ fn apply_checked(
         std::fs::write(out_path, png)
             .with_context(|| format!("could not write {}", out_path.display()))?;
     }
+    let has_error = result
+        .problems
+        .iter()
+        .any(|p| p.severity == ProblemSeverity::Error);
+    let code = apply_checked_exit_code(result.applied, dry_run, has_error);
     if json {
         println!("{}", serde_json::to_string_pretty(&result)?);
-        return Ok(ExitCode::SUCCESS);
+        return Ok(code);
     }
     print_differences(&result.changes);
     for note in &result.notes {
@@ -4595,8 +4612,13 @@ fn apply_checked(
     }
     if result.applied {
         println!("Live setup is now at revision {}.", result.revision);
-    } else {
+    } else if dry_run {
         println!("Dry run at revision {} (nothing applied).", result.revision);
+    } else {
+        println!(
+            "Nothing applied (live setup is at revision {}).",
+            result.revision
+        );
     }
     if result.timed_out {
         println!("warning: timed out waiting for some sources to settle");
@@ -4622,7 +4644,15 @@ fn apply_checked(
             sheet.scenes.join(", ")
         );
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(code)
+}
+
+fn apply_checked_exit_code(applied: bool, dry_run: bool, has_error: bool) -> ExitCode {
+    if (!applied && !dry_run) || has_error {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn apply(
@@ -4837,6 +4867,11 @@ fn frames(
 ) -> Result<ExitCode> {
     use isocast_protocol::api::frames::{self, Record};
     use std::io::Write;
+    let length = duration(Some(seconds))?.expect("seconds was Some");
+    let path =
+        output.unwrap_or_else(|| PathBuf::from(format!("{}.h264", safe_filename_stem(&target))));
+    let file = std::fs::File::create(&path)
+        .with_context(|| format!("could not create {}", path.display()))?;
     let params = FramesParams {
         target: target.clone(),
         max_width: width,
@@ -4850,15 +4885,13 @@ fn frames(
         |at: std::time::Instant| reply.host_time + at.duration_since(started).as_nanos() as u64;
     // Hanging up at the end also ends a wait for a frame that never comes.
     let connection = reader.get_ref().try_clone()?;
-    let length = Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::ZERO);
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_timer = timed_out.clone();
     std::thread::spawn(move || {
         std::thread::sleep(length);
+        timed_out_timer.store(true, Ordering::SeqCst);
         let _ = connection.shutdown(std::net::Shutdown::Both);
     });
-    let path =
-        output.unwrap_or_else(|| PathBuf::from(format!("{}.h264", safe_filename_stem(&target))));
-    let file = std::fs::File::create(&path)
-        .with_context(|| format!("could not create {}", path.display()))?;
     let mut file = std::io::BufWriter::new(file);
     let mut parameter_sets: Vec<Vec<u8>> = Vec::new();
     let (mut count, mut keyframes, mut bytes, mut size) = (0u64, 0u64, 0u64, (0, 0));
@@ -4867,9 +4900,10 @@ fn frames(
     loop {
         let record = match Record::read(&mut reader) {
             Ok(Some(record)) => record,
-            Ok(None) => break,
-            // Hung up at the end of the time.
-            Err(_) if started.elapsed() >= length => break,
+            // Hung up at the end of the requested time.
+            Ok(None) if timed_out.load(Ordering::SeqCst) => break,
+            Ok(None) => bail!("lost the frame stream: isocastd closed the connection"),
+            Err(_) if timed_out.load(Ordering::SeqCst) || started.elapsed() >= length => break,
             Err(err) => return Err(err).context("lost the frame stream"),
         };
         match record.kind {
@@ -6274,5 +6308,78 @@ mod offline_report_tests {
 
         let dev_null = std::fs::File::open("/dev/null").unwrap();
         assert!(super::EchoOff::on_fd(dev_null.as_raw_fd()).is_err());
+    }
+
+    #[test]
+    fn apply_checked_conflicts_exit_code_and_duration_validation() {
+        use super::{Cli, apply_checked_exit_code, duration};
+        use clap::Parser;
+        use std::process::ExitCode;
+        use std::time::Duration;
+
+        assert!(
+            Cli::try_parse_from(["isocast", "apply", "--live", "--checked", "--patch", "{}"])
+                .is_err()
+        );
+        assert_eq!(
+            apply_checked_exit_code(true, false, false),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            apply_checked_exit_code(true, false, true),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            apply_checked_exit_code(false, true, false),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            apply_checked_exit_code(false, true, true),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            apply_checked_exit_code(false, false, false),
+            ExitCode::FAILURE
+        );
+
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(duration(Some(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(duration(Some(2.0)).unwrap(), Some(Duration::from_secs(2)));
+        assert!(crate::client::AudioChange::default().to_settings().is_err());
+    }
+
+    #[test]
+    fn engine_and_obs_paths_stay_verbatim_when_remote_and_expand_locally() {
+        use crate::client::{engine_path_for, obs_path_for};
+        use std::path::{Path, PathBuf};
+
+        let win = r"C:\Videos\take.session.json";
+        assert_eq!(
+            engine_path_for(Path::new(win), false).unwrap(),
+            PathBuf::from(win)
+        );
+        assert_eq!(
+            engine_path_for(Path::new("~/Videos"), false).unwrap(),
+            PathBuf::from("~/Videos")
+        );
+        assert_eq!(obs_path_for(win.into(), false).unwrap(), win);
+
+        let rel = engine_path_for(Path::new("relative-dir"), true).unwrap();
+        assert!(rel.is_absolute(), "{rel:?}");
+        let expected_home =
+            std::path::absolute(isocast_engine::record::expand_home("~/isocast-test")).unwrap();
+        assert_eq!(
+            engine_path_for(Path::new("~/isocast-test"), true).unwrap(),
+            expected_home
+        );
+        assert_eq!(
+            obs_path_for("definitely-not-a-file-obs-name-xyz".into(), true).unwrap(),
+            "definitely-not-a-file-obs-name-xyz"
+        );
+        assert_eq!(
+            obs_path_for("~/isocast-test".into(), true).unwrap(),
+            expected_home.display().to_string()
+        );
     }
 }

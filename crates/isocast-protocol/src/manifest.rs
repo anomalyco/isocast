@@ -30,11 +30,56 @@ impl VideoRecovery {
     /// failed writer), at that file's rate: they're in its `dropped_frames`
     /// tail, but no encoder dropped them.
     pub fn ended_early_slots(&self, owner: &str) -> u64 {
-        self.incidents
-            .iter()
-            .filter(|i| i.state == VideoRecoveryState::EndedEarly && i.owner_id == owner)
-            .map(|i| i.lost_slots)
-            .sum()
+        let matching = || {
+            self.incidents
+                .iter()
+                .filter(|i| i.state == VideoRecoveryState::EndedEarly && i.owner_id == owner)
+        };
+        let Some(target_fps) = matching()
+            .find(|i| i.scope == VideoRecoveryScope::Output && i.fps > 0)
+            .or_else(|| matching().find(|i| i.fps > 0))
+            .map(|i| i.fps)
+        else {
+            return 0;
+        };
+        let mut ranges: Vec<(u128, u128)> = Vec::new();
+        for incident in matching() {
+            if incident.fps == 0 || incident.end_slot_exclusive <= incident.first_lost_slot {
+                continue;
+            }
+            let (start, end) = if incident.fps == target_fps {
+                (
+                    u128::from(incident.first_lost_slot),
+                    u128::from(incident.end_slot_exclusive),
+                )
+            } else {
+                let to = u128::from(target_fps);
+                let from = u128::from(incident.fps);
+                (
+                    u128::from(incident.first_lost_slot) * to / from,
+                    (u128::from(incident.end_slot_exclusive) * to).div_ceil(from),
+                )
+            };
+            if end > start {
+                ranges.push((start, end));
+            }
+        }
+        if ranges.is_empty() {
+            return 0;
+        }
+        ranges.sort_unstable();
+        let mut total = 0u64;
+        let (mut cur_start, mut cur_end) = ranges[0];
+        for &(start, end) in &ranges[1..] {
+            if start <= cur_end {
+                cur_end = cur_end.max(end);
+            } else {
+                total =
+                    total.saturating_add(u64::try_from(cur_end - cur_start).unwrap_or(u64::MAX));
+                (cur_start, cur_end) = (start, end);
+            }
+        }
+        total.saturating_add(u64::try_from(cur_end - cur_start).unwrap_or(u64::MAX))
     }
 }
 
@@ -482,5 +527,55 @@ mod tests {
             (incident.owner_id.as_str(), incident.lost_slots),
             ("screen", 30)
         );
+    }
+
+    #[test]
+    fn ended_early_slots_unions_ranges_scales_fps_and_saturates() {
+        let make = |id: u64, scope, fps: u32, first: u64, end: u64| VideoIncident {
+            incident_id: id,
+            scope,
+            owner_id: "cam".into(),
+            state: VideoRecoveryState::EndedEarly,
+            fault_kind: VideoFaultKind::CaptureStopped,
+            attempts_started: 0,
+            reason: "stopped".into(),
+            fps,
+            first_lost_slot: first,
+            end_slot_exclusive: end,
+            lost_slots: end.saturating_sub(first),
+            rollover: None,
+        };
+        // Source [50, 150) at 30 fps == [100, 300) at 60 fps; overlaps Output
+        // [200, 300) at 60 fps, plus disjoint [400, 420), zero-fps, and inverted.
+        let recovery = VideoRecovery {
+            incident_count: 5,
+            history_limited: false,
+            incidents: vec![
+                make(1, VideoRecoveryScope::Source, 30, 50, 150),
+                make(2, VideoRecoveryScope::Output, 60, 200, 300),
+                make(3, VideoRecoveryScope::Output, 60, 400, 420),
+                make(4, VideoRecoveryScope::Source, 0, 0, 999),
+                make(5, VideoRecoveryScope::Output, 60, 500, 100),
+            ],
+        };
+        assert_eq!(recovery.ended_early_slots("cam"), 220);
+        assert_eq!(recovery.ended_early_slots("other"), 0);
+
+        let zero_only = VideoRecovery {
+            incident_count: 1,
+            history_limited: false,
+            incidents: vec![make(1, VideoRecoveryScope::Source, 0, 0, 10)],
+        };
+        assert_eq!(zero_only.ended_early_slots("cam"), 0);
+
+        let huge = VideoRecovery {
+            incident_count: 2,
+            history_limited: false,
+            incidents: vec![
+                make(1, VideoRecoveryScope::Source, 30, 0, u64::MAX),
+                make(2, VideoRecoveryScope::Output, 60, 0, 10),
+            ],
+        };
+        assert_eq!(huge.ended_early_slots("cam"), u64::MAX);
     }
 }

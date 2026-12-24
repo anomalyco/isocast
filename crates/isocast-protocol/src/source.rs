@@ -85,6 +85,7 @@ impl Kind for DisplaySource {
 
 /// An app a display source leaves out of its picture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct HiddenApp {
     /// Its bundle id, like `com.apple.MobileSMS`. Apps whose id goes on
     /// from it (`com.google.Chrome.app.…`, a web app) are left out too.
@@ -113,6 +114,8 @@ impl HiddenApp {
     pub fn is_id(id: &str) -> bool {
         !id.is_empty()
             && id.len() <= 255
+            && id.contains('.')
+            && !id.contains("..")
             && !id.starts_with('.')
             && !id.ends_with('.')
             && id
@@ -155,6 +158,10 @@ pub struct WindowSource {
 
 impl Kind for WindowSource {
     const VIDEO: bool = true;
+
+    fn check(&self, path: &str, issues: &mut Issues) {
+        check_app(path, &self.app, issues);
+    }
 }
 
 /// Every window of an app on a display (OBS's macOS Screen Capture,
@@ -173,6 +180,10 @@ pub struct ApplicationSource {
 
 impl Kind for ApplicationSource {
     const VIDEO: bool = true;
+
+    fn check(&self, path: &str, issues: &mut Issues) {
+        check_app(path, &self.app, issues);
+    }
 }
 
 /// The sound of one app (OBS's Application Audio Capture).
@@ -186,6 +197,19 @@ pub struct ApplicationAudioSource {
 
 impl Kind for ApplicationAudioSource {
     const AUDIO: bool = true;
+
+    fn check(&self, path: &str, issues: &mut Issues) {
+        check_app(path, &self.app, issues);
+    }
+}
+
+fn check_app(path: &str, app: &str, issues: &mut Issues) {
+    if app.trim().is_empty() {
+        issues.add(
+            format!("{path}.app"),
+            "give the app's name or bundle id (must not be blank)",
+        );
+    }
 }
 
 /// A camera, capture card, Continuity Camera, or an iPhone or iPad screen
@@ -213,12 +237,40 @@ pub struct CameraSource {
     pub fps: Option<u32>,
 }
 
-impl Kind for CameraSource {
-    const VIDEO: bool = true;
-
-    fn check(&self, path: &str, issues: &mut Issues) {
-        if self.width.is_some() != self.height.is_some() {
+impl CameraSource {
+    fn check_with_previous(
+        &self,
+        path: &str,
+        issues: &mut Issues,
+        check_new_limits: bool,
+        prev: Option<&Self>,
+    ) {
+        if self.device.trim().is_empty() {
             issues.add(
+                format!("{path}.device"),
+                "give a camera's id or name from `isocast devices`",
+            );
+        }
+        match (self.width, self.height) {
+            (None, None) => {}
+            (Some(w), Some(h)) => {
+                for (field, value, prev_val) in [
+                    ("width", w, prev.and_then(|p| p.width)),
+                    ("height", h, prev.and_then(|p| p.height)),
+                ] {
+                    if value == 0
+                        || (value > MAX_PICTURE_DIMENSION
+                            && check_new_limits
+                            && prev_val != Some(value))
+                    {
+                        issues.add(
+                            format!("{path}.{field}"),
+                            format!("must be from 1 to {MAX_PICTURE_DIMENSION}, got {value}"),
+                        );
+                    }
+                }
+            }
+            _ => issues.add(
                 format!(
                     "{path}.{}",
                     if self.width.is_none() {
@@ -228,8 +280,25 @@ impl Kind for CameraSource {
                     }
                 ),
                 "give both width and height, or neither for the camera's best size",
+            ),
+        }
+        if let Some(fps) = self.fps
+            && (fps == 0
+                || (fps > 240 && check_new_limits && prev.and_then(|p| p.fps) != Some(fps)))
+        {
+            issues.add(
+                format!("{path}.fps"),
+                format!("must be from 1 to 240, got {fps}"),
             );
         }
+    }
+}
+
+impl Kind for CameraSource {
+    const VIDEO: bool = true;
+
+    fn check(&self, path: &str, issues: &mut Issues) {
+        self.check_with_previous(path, issues, true, None);
     }
 }
 
@@ -401,7 +470,7 @@ impl Kind for ImageSource {
     const VIDEO: bool = true;
 
     fn check(&self, path: &str, issues: &mut Issues) {
-        if self.path.is_empty() {
+        if self.path.trim().is_empty() {
             issues.add(format!("{path}.path"), "give the image file");
         }
         check_size(path, self.width, self.height, issues);
@@ -434,12 +503,21 @@ pub struct SlideshowSource {
     pub height: Option<u32>,
 }
 
-impl Kind for SlideshowSource {
-    const VIDEO: bool = true;
-
-    fn check(&self, path: &str, issues: &mut Issues) {
+impl SlideshowSource {
+    fn check_with_previous(
+        &self,
+        path: &str,
+        issues: &mut Issues,
+        check_new_limits: bool,
+        prev: Option<&Self>,
+    ) {
         if self.files.is_empty() {
             issues.add(format!("{path}.files"), "give at least one image file");
+        }
+        for (i, file) in self.files.iter().enumerate() {
+            if file.trim().is_empty() {
+                issues.add(format!("{path}.files[{i}]"), "give the image file");
+            }
         }
         if self.slide_ms < 100 {
             issues.add(
@@ -466,8 +544,29 @@ impl Kind for SlideshowSource {
                 format!("{path}.transition.duration_ms"),
                 "must be shorter than slide_ms",
             );
+        } else if !self.transition.is_cut()
+            && self.transition.duration_ms > crate::MAX_TRANSITION_MS
+            && check_new_limits
+            && prev.map(|p| p.transition.duration_ms) != Some(self.transition.duration_ms)
+        {
+            issues.add(
+                format!("{path}.transition.duration_ms"),
+                format!(
+                    "must be at most {} (ms), got {}",
+                    crate::MAX_TRANSITION_MS,
+                    self.transition.duration_ms
+                ),
+            );
         }
         check_size(path, self.width, self.height, issues);
+    }
+}
+
+impl Kind for SlideshowSource {
+    const VIDEO: bool = true;
+
+    fn check(&self, path: &str, issues: &mut Issues) {
+        self.check_with_previous(path, issues, true, None);
     }
 }
 
@@ -584,6 +683,11 @@ impl TextSource {
         ];
         if given.into_iter().filter(|given| *given).count() != 1 {
             issues.add(path, "give one of text, file, data or countdown_seconds");
+        }
+        if let Some(file) = &self.file
+            && file.trim().is_empty()
+        {
+            issues.add(format!("{path}.file"), "give the text file");
         }
         if check_new_limits
             && let Some(text) = &self.text
@@ -808,6 +912,11 @@ impl Kind for MediaSource {
         if self.files.is_empty() {
             issues.add(format!("{path}.files"), "give at least one media file");
         }
+        for (i, file) in self.files.iter().enumerate() {
+            if file.trim().is_empty() {
+                issues.add(format!("{path}.files[{i}]"), "give the media file");
+            }
+        }
         if !(0.25..=4.0).contains(&self.speed) {
             issues.add(format!("{path}.speed"), "must be from 0.25 to 4");
         }
@@ -874,7 +983,11 @@ impl Kind for BrowserSource {
                     );
                 }
             }
-            (None, Some(_)) => {}
+            (None, Some(file)) => {
+                if file.trim().is_empty() {
+                    issues.add(format!("{path}.file"), "give the HTML file");
+                }
+            }
             _ => issues.add(path, "give either url or file"),
         }
         check_size(path, Some(self.width), Some(self.height), issues);
@@ -1238,14 +1351,29 @@ impl SourceKind {
         check_new_limits: bool,
         prev: Option<&Self>,
     ) {
-        if let Self::Text(settings) = self {
-            let prev_text = prev.and_then(|p| match p {
-                Self::Text(t) => Some(t),
-                _ => None,
-            });
-            settings.check_with_previous(path, issues, check_new_limits, prev_text);
-        } else {
-            self.check(path, issues);
+        match self {
+            Self::Text(settings) => {
+                let prev_text = prev.and_then(|p| match p {
+                    Self::Text(t) => Some(t),
+                    _ => None,
+                });
+                settings.check_with_previous(path, issues, check_new_limits, prev_text);
+            }
+            Self::Camera(settings) => {
+                let prev_cam = prev.and_then(|p| match p {
+                    Self::Camera(c) => Some(c),
+                    _ => None,
+                });
+                settings.check_with_previous(path, issues, check_new_limits, prev_cam);
+            }
+            Self::Slideshow(settings) => {
+                let prev_slide = prev.and_then(|p| match p {
+                    Self::Slideshow(s) => Some(s),
+                    _ => None,
+                });
+                settings.check_with_previous(path, issues, check_new_limits, prev_slide);
+            }
+            _ => self.check(path, issues),
         }
     }
 
