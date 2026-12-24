@@ -694,6 +694,13 @@ fn plugin_refusal(scope: &crate::plugins::Scope, cue: &Cue) -> Option<String> {
     scope
         .method_refusal("cue_set")
         .or_else(|| scope.method_refusal(method))
+        .or_else(|| {
+            if cue.action.action == "program.screenshot" {
+                crate::hotkeys::plugin_screenshot_write_refusal(scope)
+            } else {
+                None
+            }
+        })
 }
 
 /// A setter needs field paths and valid ids. Once accepted, explain a
@@ -1758,7 +1765,7 @@ impl Daemon {
                 );
             }
             let folder = path.parent().unwrap_or(path);
-            let root = crate::projects::root_of(folder);
+            let root = crate::plugin_root_of(field, folder)?;
             crate::plugin_folder_refusal(field, &root, &roots)?;
             if folder != root {
                 let real_dir = folder.symlink_metadata().is_ok_and(|m| m.is_dir());

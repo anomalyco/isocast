@@ -329,7 +329,7 @@ impl KeyStatusCache {
     }
 }
 
-fn current_key_epoch() -> u64 {
+pub(crate) fn current_key_epoch() -> u64 {
     let mut checked = crate::KEY_CHECKED.lock();
     let map = checked.get_or_insert_with(HashMap::new);
     if let Some((_, Some(tag))) = map.get(KEY_EPOCH_SENTINEL)
@@ -471,14 +471,14 @@ pub(crate) fn canvas_statuses(state: &State, canvas: CanvasId) -> Vec<StreamStat
     out
 }
 
-/// What `status.stream` says: the main destination's status (or, with no
-/// `[stream]` left in the setup, the first stream still known).
-pub(crate) fn stream_status(state: &State) -> Option<StreamStatus> {
-    let statuses = stream_statuses(state);
+/// What `status.stream` says, given `stream_statuses(state)`: the main
+/// destination's status (or, with no `[stream]` left in the setup, the first
+/// stream still known).
+pub(crate) fn stream_status(statuses: &[StreamStatus]) -> Option<StreamStatus> {
     statuses
         .iter()
         .find(|status| status.id == MAIN_DESTINATION)
-        .or(statuses.first())
+        .or_else(|| statuses.first())
         .cloned()
 }
 
@@ -756,7 +756,7 @@ impl Daemon {
         }
         let engine = self.ensure_engine()?;
         let mut cancelled_any = false;
-        let (pairs, recheck_capacity) = {
+        let (pairs, recheck_capacity, refreshed_keys) = {
             let mut state = self.state.lock();
             if let Some(err) = self.stream_start_block(&state, canvas, &token, &engine) {
                 guard.finish(&mut state);
@@ -812,13 +812,6 @@ impl Daemon {
                         return Err(err);
                     }
                 };
-                for (destination, key) in fresh.iter().zip(&fresh_keys) {
-                    isocast_diagnostics::redact::remember_secret(
-                        key_service(),
-                        &destination.key_account,
-                        key,
-                    );
-                }
                 fresh.into_iter().zip(fresh_keys).collect()
             } else {
                 let mut kept = Vec::new();
@@ -863,8 +856,17 @@ impl Daemon {
                     prepare_stream_capacity(&state, canvas, &dests).map(|check| (check, dests))
                 })
                 .flatten();
-            (pairs, recheck)
+            (pairs, recheck, changed)
         };
+        if refreshed_keys {
+            for (destination, key) in &pairs {
+                isocast_diagnostics::redact::remember_secret(
+                    key_service(),
+                    &destination.key_account,
+                    key,
+                );
+            }
+        }
         if let Some((check, dests)) = recheck_capacity {
             check.run(canvas, &dests)?;
         }
