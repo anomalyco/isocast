@@ -1,0 +1,176 @@
+name: Blood Windows
+
+# Optional Windows x64 check for the standalone Blood v0.0.21 companion tracks
+# under blood/. Path-filtered so Rust, app, and docs changes never trigger it,
+# and separate from CI / Engine E2E / Windows so it does not gate Rust releases.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'blood/**'
+      - '.github/workflows/blood-windows.yml'
+  pull_request:
+    paths:
+      - 'blood/**'
+      - '.github/workflows/blood-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-windows-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows:
+    name: blood tracks (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      BLOOD_VERSION: '0.0.21'
+      BLOOD_SHA256: '14a9f40f751ad9c623b910f37febeb1b6077b25432b237b0650890751e27f664'
+      SOURCE_DATE_EPOCH: '1700000000'
+    steps:
+      - name: Configure LF checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $global:LASTEXITCODE = 0
+          & git config --global core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw "git config core.autocrlf failed (exit $LASTEXITCODE)" }
+          $global:LASTEXITCODE = 0
+          & git config --global core.eol lf
+          if ($LASTEXITCODE -ne 0) { throw "git config core.eol failed (exit $LASTEXITCODE)" }
+
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Check shell script syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r s; do
+            [ -n "$s" ] || continue
+            bash -n "$s"
+            sh -n "$s"
+            count=$((count + 1))
+          done < <(git ls-files 'blood/*.sh' 'blood/**/*.sh')
+          echo "checked $count shell scripts"
+          [ "$count" -gt 0 ]
+
+      - name: Check build-windows.ps1 encoding and PowerShell 5.1 syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ps1 = Join-Path (Get-Location).Path 'blood\build-windows.ps1'
+          $bytes = [IO.File]::ReadAllBytes($ps1)
+          $nonAscii = @($bytes | Where-Object { $_ -ge 128 }).Count
+          $cr = @($bytes | Where-Object { $_ -eq 13 }).Count
+          if ($nonAscii -ne 0 -or $cr -ne 0) {
+            throw "blood/build-windows.ps1 must be pure ASCII LF (nonAscii=$nonAscii, cr=$cr)"
+          }
+          $global:LASTEXITCODE = 0
+          & powershell.exe -NoProfile -Command {
+            param($p)
+            $t = $null
+            $e = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($p, [ref]$t, [ref]$e)
+            if ($e.Count -gt 0) {
+              $e | ForEach-Object { Write-Error $_ }
+              exit 1
+            }
+          } -Args $ps1
+          if ($LASTEXITCODE -ne 0) { throw "PowerShell 5.1 parse failed (exit $LASTEXITCODE)" }
+
+      - name: Install Blood v0.0.21 (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+          $ver = $env:BLOOD_VERSION
+          $want = $env:BLOOD_SHA256.ToLowerInvariant()
+          $zip = Join-Path $env:RUNNER_TEMP "blood-$ver-windows-x86_64.zip"
+          $dest = Join-Path $env:RUNNER_TEMP "blood-$ver"
+          $url = "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-windows-x86_64.zip"
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 120
+          $got = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $want) {
+            throw "SHA-256 mismatch for ${zip}: got $got, expected $want"
+          }
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          $global:LASTEXITCODE = 0
+          & tar.exe -xf $zip -C $dest
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe extraction failed (exit $LASTEXITCODE)" }
+          $exe = Join-Path (Join-Path $dest 'bin') 'blood.exe'
+          $sysroot = Join-Path (Join-Path (Join-Path (Join-Path $dest 'share') 'blood') 'std-store') 'sysroot.k2'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "missing $exe" }
+          if (-not (Test-Path -LiteralPath $sysroot -PathType Leaf)) { throw "missing $sysroot" }
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'blood-cache'
+          $dbDir = Join-Path $env:RUNNER_TEMP 'blood-db'
+          $distDir = Join-Path $env:RUNNER_TEMP 'dist-blood'
+          "BLOOD_EXE=$exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_CACHE_DIR=$cacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_DB_DIR=$dbDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BLOOD_DIST_DIR=$distDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build, check, and test Windows-supported Blood tracks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\blood\build-windows.ps1 `
+            -Blood $env:BLOOD_EXE `
+            -OutDir $env:BLOOD_DIST_DIR `
+            -DbDir $env:BLOOD_DB_DIR `
+            -CacheDir $env:BLOOD_CACHE_DIR `
+            -WithVerify -Check -Test
+
+      - name: Smoke-test built artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = $env:BLOOD_DIST_DIR
+          foreach ($name in @(
+            'isoflac.dll', 'isoflac.lib', 'isoflac.h',
+            'isocast-flac.exe', 'isocast-audio-qa.exe',
+            'isocast-mcp.exe', 'isocast-take-qa.exe', 'gain-blood.wasm'
+          )) {
+            $item = Join-Path $dist $name
+            if (-not (Test-Path -LiteralPath $item -PathType Leaf)) { throw "missing artifact: $name" }
+            if ((Get-Item -LiteralPath $item).Length -le 0) { throw "empty artifact: $name" }
+          }
+          foreach ($pair in @(
+            @('isocast-take-qa.exe', '--version'),
+            @('isocast-mcp.exe', '--version'),
+            @('isocast-flac.exe', '--help'),
+            @('isocast-audio-qa.exe', '--help')
+          )) {
+            $exe = Join-Path $dist $pair[0]
+            $flag = $pair[1]
+            $global:LASTEXITCODE = 0
+            $prev = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+              $out = @(& $exe $flag 2>&1)
+              $rc = $LASTEXITCODE
+            } finally {
+              $ErrorActionPreference = $prev
+            }
+            if ($rc -ne 0) {
+              $out | ForEach-Object { Write-Host ([string]$_) }
+              throw "$($pair[0]) $flag failed (exit $rc)"
+            }
+            $first = if ($out.Count -gt 0) { [string]$out[0] } else { '' }
+            Write-Host "$($pair[0]) $flag -> $first"
+          }
